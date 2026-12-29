@@ -3,7 +3,10 @@
 pub mod auth;
 pub mod config;
 pub mod routes_admin;
+pub mod routes_attachments;
 pub mod routes_auth;
+pub mod routes_chats;
+pub mod routes_messages;
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -11,7 +14,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand};
@@ -42,6 +45,7 @@ pub struct AppState {
     pub events: Arc<dyn EventHub>,
     pub sessions: Arc<SessionCache>,
     pub rate_limiter: Arc<RateLimiter>,
+    pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -61,6 +65,9 @@ impl AppState {
             events,
             sessions: Arc::new(SessionCache::new()),
             rate_limiter: Arc::new(RateLimiter::default()),
+            image_transcode_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
+            )),
         })
     }
 }
@@ -92,9 +99,10 @@ pub async fn bootstrap_db(
     Ok(())
 }
 
-/// Builds the Axum HTTP router for health, auth, profile, users, and admin endpoints.
+/// Builds the Axum HTTP router for health, auth, profile, users, chats,
+/// messages, attachments, and admin endpoints.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let json_routes = Router::new()
         .route("/healthz", get(routes_auth::healthz))
         .route("/readyz", get(routes_auth::readyz))
         .route("/api/v1/server/info", get(routes_auth::server_info))
@@ -109,6 +117,46 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/me/upgrade", post(routes_auth::upgrade_me))
         .route("/api/v1/users", get(routes_auth::list_users))
+        .route("/api/v1/chats", get(routes_chats::list_chats))
+        .route("/api/v1/chats/dm", post(routes_chats::create_dm))
+        .route("/api/v1/chats/group", post(routes_chats::create_group))
+        .route("/api/v1/chats/{chat_id}", patch(routes_chats::update_chat))
+        .route(
+            "/api/v1/chats/{chat_id}/members",
+            post(routes_chats::add_member),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/members/{user_id}",
+            delete(routes_chats::remove_member),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/read",
+            post(routes_chats::mark_read),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/mute",
+            patch(routes_chats::mute_chat),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages",
+            get(routes_messages::list_messages).post(routes_messages::send_message),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages/{msg_id}",
+            patch(routes_messages::edit_message).delete(routes_messages::delete_message),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages/{msg_id}/reactions/{emoji}",
+            put(routes_messages::add_reaction).delete(routes_messages::remove_reaction),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/search",
+            get(routes_messages::search_messages),
+        )
+        .route(
+            "/api/v1/attachments/{attachment_id}",
+            get(routes_attachments::download_attachment),
+        )
         .route("/api/v1/admin/overview", get(routes_admin::overview))
         .route(
             "/api/v1/admin/invite/rotate",
@@ -135,7 +183,19 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/revoke-sessions",
             post(routes_admin::revoke_user_sessions),
         )
-        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT));
+
+    // Disable static Axum body limit on the streaming attachment upload route so
+    // dynamic `server_settings.max_attachment_bytes` (up to 1 GiB) is enforced on-the-fly.
+    let upload_routes = Router::new()
+        .route(
+            "/api/v1/chats/{chat_id}/attachments",
+            post(routes_attachments::upload_attachment),
+        )
+        .layer(DefaultBodyLimit::disable());
+
+    json_routes
+        .merge(upload_routes)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -212,6 +272,10 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     Arc::new(NoopLiveKitClient::healthy()),
                     Arc::new(NoopEventHub),
                 )?;
+                let _maintenance = routes_attachments::spawn_background_maintenance(
+                    state.pool.clone(),
+                    state.config.storage_dir.clone(),
+                );
                 let app = build_router(state);
                 let listener = tokio::net::TcpListener::bind(bind_addr).await?;
                 tracing::info!(%bind_addr, "rudis-server listening");

@@ -1,0 +1,761 @@
+//! Streaming attachment upload (WebP image transcoding + raw file), authorized download,
+//! orphan attachment GC, and 7-day `chat_events` pruning.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use rudis_media::{MediaError, detect_image_format, transcode_to_webp};
+use rudis_proto::{
+    AttachmentDto, AttachmentKind, AttachmentUploadMode, AttachmentUploadQuery, ErrorCode,
+    MAX_IMAGE_UPLOAD_BYTES, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS, sanitize_filename,
+};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{AppError, AuthUser, UserRateScope};
+use crate::routes_chats::require_active_member;
+
+/// Maximum longest-side dimension for transcoded WebP images.
+pub const TARGET_IMAGE_MAX_DIM: u32 = 2560;
+
+/// Maximum concurrent image transcode jobs on the blocking pool.
+pub const IMAGE_TRANSCODE_CONCURRENCY: usize = 2;
+
+/// Background maintenance interval (orphan GC + 7-day `chat_events` pruning).
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Maximum number of orphan rows processed per GC sweep.
+const ORPHAN_GC_BATCH_LIMIT: i64 = 200;
+
+/// Best-effort RAII guard that removes a temporary file if not disarmed.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
+/// Validates a client-provided MIME type for `mode=file`, falling back to
+/// `application/octet-stream` for empty, malformed, or active-content types.
+pub fn sanitize_file_mime(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "application/octet-stream".to_owned();
+    };
+    if candidate.len() > 128
+        || candidate
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7F || b == b';')
+    {
+        return "application/octet-stream".to_owned();
+    }
+    let Some((major, minor)) = candidate.split_once('/') else {
+        return "application/octet-stream".to_owned();
+    };
+    if major.is_empty()
+        || minor.is_empty()
+        || minor.contains('/')
+        || !major
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+        || !minor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    {
+        return "application/octet-stream".to_owned();
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("text/html") || lower == "image/svg+xml" || lower.contains("javascript") {
+        return "application/octet-stream".to_owned();
+    }
+    lower
+}
+
+/// Formats a safe `Content-Disposition: attachment` header value with an ASCII
+/// fallback and RFC 5987 `filename*=UTF-8''...` encoding.
+pub fn format_content_disposition(filename: &str) -> String {
+    let mut ascii_fallback = String::with_capacity(filename.len());
+    for ch in filename.chars() {
+        if ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';') {
+            ascii_fallback.push(ch);
+        } else if ch == ' ' {
+            ascii_fallback.push(' ');
+        } else {
+            ascii_fallback.push('_');
+        }
+    }
+    let ascii_fallback = ascii_fallback.trim();
+    let ascii_fallback = if ascii_fallback.is_empty() {
+        "download.bin"
+    } else {
+        ascii_fallback
+    };
+
+    let mut rfc5987 = String::with_capacity(filename.len());
+    for &b in filename.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            rfc5987.push(char::from(b));
+        } else {
+            rfc5987.push('%');
+            rfc5987.push_str(&hex_encode(&[b]).to_ascii_uppercase());
+        }
+    }
+
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{rfc5987}")
+}
+
+fn storage_relative_path(attachment_id: Uuid, ext: &str) -> String {
+    let simple = attachment_id.simple().to_string();
+    let aa = &simple[0..2];
+    let bb = &simple[2..4];
+    format!("{aa}/{bb}/{attachment_id}.{ext}")
+}
+
+fn map_media_error(err: MediaError) -> AppError {
+    match err {
+        MediaError::TooLarge => AppError::new(
+            ErrorCode::PayloadTooLarge,
+            "image dimensions or pixel count exceed upload limits",
+        ),
+        MediaError::InvalidInput | MediaError::DecodeFailed => AppError::new(
+            ErrorCode::AttachmentInvalid,
+            "invalid or corrupted image payload",
+        ),
+    }
+}
+
+/// `POST /api/v1/chats/{chat_id}/attachments?mode=image|file` — streaming attachment upload.
+pub async fn upload_attachment(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    AxumPath(chat_id): AxumPath<Uuid>,
+    Query(query): Query<AttachmentUploadQuery>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<AttachmentDto>), AppError> {
+    state
+        .rate_limiter
+        .check_user(auth.user_id, UserRateScope::AttachmentUpload)?;
+
+    {
+        let mut conn = state.pool.acquire().await?;
+        let _membership = require_active_member(&mut conn, chat_id, auth.user_id).await?;
+    }
+
+    let max_attachment_bytes: i64 =
+        sqlx::query_scalar("SELECT max_attachment_bytes FROM server_settings WHERE id = 1")
+            .fetch_one(&state.pool)
+            .await?;
+
+    let max_setting_u64 = u64::try_from(max_attachment_bytes).unwrap_or(0);
+    let effective_limit = match query.mode {
+        AttachmentUploadMode::Image => max_setting_u64.min(MAX_IMAGE_UPLOAD_BYTES),
+        AttachmentUploadMode::File => max_setting_u64,
+    };
+
+    let mut field = loop {
+        match multipart.next_field().await {
+            Ok(Some(f)) => {
+                if f.name() == Some("file") || f.file_name().is_some() {
+                    break f;
+                }
+            }
+            Ok(None) => {
+                return Err(AppError::new(
+                    ErrorCode::BadRequest,
+                    "multipart payload is missing a file field",
+                ));
+            }
+            Err(err) => {
+                return Err(AppError::new(
+                    ErrorCode::BadRequest,
+                    format!("invalid multipart upload: {err}"),
+                ));
+            }
+        }
+    };
+
+    let raw_filename = field.file_name().map(str::to_owned);
+    let original_filename = match raw_filename {
+        Some(raw) => sanitize_filename(&raw)?,
+        None => "upload.bin".to_owned(),
+    };
+    let field_content_type = field.content_type().map(str::to_owned);
+
+    let tmp_dir = state.config.storage_dir.join(".tmp");
+    tokio::fs::create_dir_all(&tmp_dir).await.map_err(|err| {
+        tracing::error!(error = %err, dir = %tmp_dir.display(), "failed to create attachment temp dir");
+        AppError::new(ErrorCode::InternalError, "storage error")
+    })?;
+
+    let tmp_path = tmp_dir.join(format!("upload-{}.part", Uuid::new_v4()));
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut tmp_file = File::create(&tmp_path).await.map_err(|err| {
+        tracing::error!(error = %err, path = %tmp_path.display(), "failed to create temp attachment file");
+        AppError::new(ErrorCode::InternalError, "storage error")
+    })?;
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut magic_prefix: Vec<u8> = Vec::with_capacity(32);
+
+    while let Some(chunk) = field.chunk().await.map_err(|err| {
+        AppError::new(
+            ErrorCode::BadRequest,
+            format!("failed to read multipart stream: {err}"),
+        )
+    })? {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > effective_limit {
+            drop(tmp_file);
+            tmp_guard.cleanup().await;
+            return Err(AppError::new(
+                ErrorCode::PayloadTooLarge,
+                "attachment exceeds maximum allowed size",
+            ));
+        }
+
+        if magic_prefix.len() < 32 {
+            let need = 32 - magic_prefix.len();
+            let take = need.min(chunk.len());
+            magic_prefix.extend_from_slice(&chunk[..take]);
+        }
+
+        hasher.update(&chunk);
+        tmp_file.write_all(&chunk).await.map_err(|err| {
+            tracing::error!(error = %err, "failed to write temp attachment chunk");
+            AppError::new(ErrorCode::InternalError, "storage error")
+        })?;
+    }
+
+    if total_bytes == 0 {
+        drop(tmp_file);
+        tmp_guard.cleanup().await;
+        return Err(AppError::new(
+            ErrorCode::AttachmentInvalid,
+            "empty attachment is not allowed",
+        ));
+    }
+
+    tmp_file.flush().await.map_err(|err| {
+        tracing::error!(error = %err, "failed to flush temp attachment file");
+        AppError::new(ErrorCode::InternalError, "storage error")
+    })?;
+    tmp_file.sync_all().await.map_err(|err| {
+        tracing::error!(error = %err, "failed to sync temp attachment file");
+        AppError::new(ErrorCode::InternalError, "storage error")
+    })?;
+    drop(tmp_file);
+
+    let attachment_id = Uuid::new_v4();
+
+    let (
+        kind,
+        kind_str,
+        mime_type,
+        size_bytes,
+        storage_rel_path,
+        width,
+        height,
+        thumbhash,
+        sha256_bytes,
+        final_path,
+    ) = match query.mode {
+        AttachmentUploadMode::Image => {
+            if detect_image_format(&magic_prefix).is_none() {
+                tmp_guard.cleanup().await;
+                return Err(AppError::new(
+                    ErrorCode::AttachmentInvalid,
+                    "unsupported image format",
+                ));
+            }
+
+            let raw_bytes = tokio::fs::read(&tmp_path).await.map_err(|err| {
+                tracing::error!(error = %err, "failed to read uploaded image temp file");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+            tmp_guard.cleanup().await;
+
+            let permit = state
+                .image_transcode_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::ServiceUnavailable,
+                        "image transcoder unavailable",
+                    )
+                })?;
+
+            let processed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                transcode_to_webp(
+                    &raw_bytes,
+                    MAX_UPLOAD_IMAGE_DIM,
+                    MAX_UPLOAD_IMAGE_PIXELS,
+                    TARGET_IMAGE_MAX_DIM,
+                )
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "image transcode task panicked");
+                AppError::new(ErrorCode::InternalError, "image transcoding failed")
+            })?
+            .map_err(map_media_error)?;
+
+            let webp_len = i64::try_from(processed.webp_bytes.len()).map_err(|_| {
+                AppError::new(ErrorCode::PayloadTooLarge, "transcoded image too large")
+            })?;
+            let webp_sha256: Vec<u8> = Sha256::digest(&processed.webp_bytes).to_vec();
+
+            let rel_path = storage_relative_path(attachment_id, "webp");
+            let dest_path = state.config.storage_dir.join(&rel_path);
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to create attachment shard dir");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            }
+
+            let webp_tmp = tmp_dir.join(format!("webp-{attachment_id}.part"));
+            let mut webp_guard = TempFileGuard::new(webp_tmp.clone());
+            let mut out_file = File::create(&webp_tmp).await.map_err(|err| {
+                tracing::error!(error = %err, "failed to create temp webp file");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+            out_file
+                .write_all(&processed.webp_bytes)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed to write webp bytes");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            out_file.sync_all().await.map_err(|err| {
+                tracing::error!(error = %err, "failed to sync webp file");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+            drop(out_file);
+
+            tokio::fs::rename(&webp_tmp, &dest_path)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed to move webp file into storage");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            webp_guard.disarm();
+
+            (
+                AttachmentKind::Image,
+                "image",
+                "image/webp".to_owned(),
+                webp_len,
+                rel_path,
+                Some(processed.width),
+                Some(processed.height),
+                Some(processed.thumbhash),
+                webp_sha256,
+                dest_path,
+            )
+        }
+        AttachmentUploadMode::File => {
+            let rel_path = storage_relative_path(attachment_id, "bin");
+            let dest_path = state.config.storage_dir.join(&rel_path);
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to create attachment shard dir");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            }
+
+            tokio::fs::rename(&tmp_path, &dest_path)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed to move uploaded file into storage");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            tmp_guard.disarm();
+
+            let file_len = i64::try_from(total_bytes)
+                .map_err(|_| AppError::new(ErrorCode::PayloadTooLarge, "attachment too large"))?;
+            let mime = sanitize_file_mime(field_content_type.as_deref());
+            let sha256_bytes: Vec<u8> = hasher.finalize().to_vec();
+
+            (
+                AttachmentKind::File,
+                "file",
+                mime,
+                file_len,
+                rel_path,
+                None,
+                None,
+                None,
+                sha256_bytes,
+                dest_path,
+            )
+        }
+    };
+
+    let width_i32 = width.and_then(|v| i32::try_from(v).ok());
+    let height_i32 = height.and_then(|v| i32::try_from(v).ok());
+
+    let insert_res = sqlx::query_scalar::<_, DateTime<Utc>>(
+        "INSERT INTO attachments \
+            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+             size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
+         VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, now()) \
+         RETURNING created_at",
+    )
+    .bind(attachment_id)
+    .bind(chat_id)
+    .bind(auth.user_id)
+    .bind(kind_str)
+    .bind(&original_filename)
+    .bind(&mime_type)
+    .bind(size_bytes)
+    .bind(&storage_rel_path)
+    .bind(width_i32)
+    .bind(height_i32)
+    .bind(thumbhash.as_deref())
+    .bind(&sha256_bytes)
+    .fetch_one(&state.pool)
+    .await;
+
+    let created_at = match insert_res {
+        Ok(ts) => ts,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&final_path).await;
+            return Err(err.into());
+        }
+    };
+
+    let dto = AttachmentDto {
+        id: attachment_id,
+        chat_id,
+        uploader_id: auth.user_id,
+        kind,
+        original_filename,
+        mime_type,
+        size_bytes,
+        width,
+        height,
+        thumbhash,
+        created_at,
+    };
+
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+/// `GET /api/v1/attachments/{attachment_id}` — authorized streaming download.
+pub async fn download_attachment(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    AxumPath(attachment_id): AxumPath<Uuid>,
+) -> Result<Response, AppError> {
+    let row = sqlx::query(
+        "SELECT a.chat_id, a.uploader_id, a.message_id, a.kind, a.original_filename, \
+                a.mime_type, a.size_bytes, a.storage_rel_path, a.sha256, \
+                m.deleted_at AS msg_deleted_at, \
+                EXISTS( \
+                    SELECT 1 FROM chat_members cm \
+                    WHERE cm.chat_id = a.chat_id \
+                      AND cm.user_id = $2 \
+                      AND cm.left_at IS NULL \
+                ) AS is_active_member \
+         FROM attachments a \
+         LEFT JOIN messages m ON m.id = a.message_id \
+         WHERE a.id = $1",
+    )
+    .bind(attachment_id)
+    .bind(auth.user_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "attachment not found"))?;
+
+    let is_active_member: bool = row.try_get("is_active_member")?;
+    let uploader_id: Uuid = row.try_get("uploader_id")?;
+    let message_id: Option<Uuid> = row.try_get("message_id")?;
+    let msg_deleted_at: Option<DateTime<Utc>> = row.try_get("msg_deleted_at")?;
+
+    // Per RBAC matrix §4.3: any unauthorized or deleted attachment returns 404 Not Found.
+    if !is_active_member {
+        return Err(AppError::new(ErrorCode::NotFound, "attachment not found"));
+    }
+    if message_id.is_none() && uploader_id != auth.user_id {
+        return Err(AppError::new(ErrorCode::NotFound, "attachment not found"));
+    }
+    if message_id.is_some() && msg_deleted_at.is_some() {
+        return Err(AppError::new(ErrorCode::NotFound, "attachment not found"));
+    }
+
+    let kind_str: String = row.try_get("kind")?;
+    let original_filename: String = row.try_get("original_filename")?;
+    let mime_type: String = row.try_get("mime_type")?;
+    let size_bytes: i64 = row.try_get("size_bytes")?;
+    let storage_rel_path: String = row.try_get("storage_rel_path")?;
+    let sha256: Vec<u8> = row.try_get("sha256")?;
+
+    let full_path = state.config.storage_dir.join(&storage_rel_path);
+    let file = File::open(&full_path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            AppError::new(ErrorCode::NotFound, "attachment not found")
+        } else {
+            tracing::error!(error = %err, path = %full_path.display(), "failed to open attachment");
+            AppError::new(ErrorCode::InternalError, "storage error")
+        }
+    })?;
+
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+
+    let mut resp = body.into_response();
+    let headers = resp.headers_mut();
+
+    if let Ok(val) = HeaderValue::from_str(&mime_type) {
+        headers.insert(CONTENT_TYPE, val);
+    } else {
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+    }
+    if let Ok(val) = HeaderValue::from_str(&size_bytes.to_string()) {
+        headers.insert(CONTENT_LENGTH, val);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=604800"),
+    );
+
+    let etag_val = format!("\"{}\"", hex_encode(&sha256));
+    if let Ok(val) = HeaderValue::from_str(&etag_val) {
+        headers.insert(ETAG, val);
+    }
+
+    if kind_str == "file" {
+        let disp = format_content_disposition(&original_filename);
+        if let Ok(val) = HeaderValue::from_str(&disp) {
+            headers.insert(CONTENT_DISPOSITION, val);
+        }
+    }
+
+    Ok(resp)
+}
+
+/// Runs one pass of the orphan attachment GC.
+///
+/// Atomically deletes each eligible DB row (`orphan_since < now() - interval '1 hour'`)
+/// via `DELETE ... RETURNING storage_rel_path` BEFORE unlinking the file on disk.
+pub async fn run_orphan_gc_once(pool: &PgPool, storage_dir: &Path) -> Result<u64, AppError> {
+    let candidate_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id \
+         FROM attachments \
+         WHERE orphan_since IS NOT NULL \
+           AND orphan_since < now() - interval '1 hour' \
+         ORDER BY orphan_since ASC \
+         LIMIT $1",
+    )
+    .bind(ORPHAN_GC_BATCH_LIMIT)
+    .fetch_all(pool)
+    .await?;
+
+    let mut deleted_count: u64 = 0;
+
+    for att_id in candidate_ids {
+        // Atomic DB delete BEFORE file unlink so a concurrent link (orphan_since = NULL)
+        // causes 0 rows affected and never deletes a live file.
+        let rel_path: Option<String> = sqlx::query_scalar(
+            "DELETE FROM attachments \
+             WHERE id = $1 \
+               AND orphan_since IS NOT NULL \
+               AND orphan_since < now() - interval '1 hour' \
+             RETURNING storage_rel_path",
+        )
+        .bind(att_id)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(rel_path) = rel_path {
+            deleted_count = deleted_count.saturating_add(1);
+            let full_path = storage_dir.join(&rel_path);
+            if let Err(err) = tokio::fs::remove_file(&full_path).await
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    attachment_id = %att_id,
+                    path = %full_path.display(),
+                    error = %err,
+                    "failed to unlink orphan attachment file"
+                );
+            }
+        }
+    }
+
+    Ok(deleted_count)
+}
+
+/// Prunes `chat_events` older than 7 days.
+pub async fn prune_old_chat_events_once(pool: &PgPool) -> Result<u64, AppError> {
+    let res = sqlx::query("DELETE FROM chat_events WHERE created_at < now() - interval '7 days'")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+/// Spawns the background maintenance worker that runs orphan attachment GC and
+/// 7-day `chat_events` pruning periodically.
+pub fn spawn_background_maintenance(
+    pool: PgPool,
+    storage_dir: PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(MAINTENANCE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match run_orphan_gc_once(&pool, &storage_dir).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(deleted = n, "orphan attachment GC sweep completed");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "orphan attachment GC sweep failed");
+                }
+            }
+            match prune_old_chat_events_once(&pool).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(pruned = n, "pruned expired chat_events");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "chat_events pruning failed");
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_escapes_quotes_and_encodes_utf8() {
+        let simple = format_content_disposition("report-2026.pdf");
+        assert_eq!(
+            simple,
+            "attachment; filename=\"report-2026.pdf\"; filename*=UTF-8''report-2026.pdf"
+        );
+
+        let tricky = format_content_disposition("my \"weird\";\\file.txt");
+        assert!(
+            tricky.starts_with("attachment; filename=\"my _weird___file.txt\"; filename*=UTF-8''")
+        );
+        assert!(!tricky.contains('\r'));
+        assert!(!tricky.contains('\n'));
+
+        let unicode = format_content_disposition("отчёт.txt");
+        assert!(unicode.contains("filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.txt"));
+    }
+
+    #[test]
+    fn sanitize_file_mime_blocks_active_and_malformed_types() {
+        assert_eq!(sanitize_file_mime(None), "application/octet-stream");
+        assert_eq!(
+            sanitize_file_mime(Some("application/pdf")),
+            "application/pdf"
+        );
+        assert_eq!(
+            sanitize_file_mime(Some("text/html; charset=utf-8")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_file_mime(Some("image/svg+xml")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_file_mime(Some("text/javascript")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_file_mime(Some("text/plain\r\nX-Evil: 1")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn filename_sanitization_blocks_path_traversal() {
+        assert_eq!(sanitize_filename("../../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(
+            sanitize_filename("..\\..\\windows\\system.ini").unwrap(),
+            "system.ini"
+        );
+        assert!(sanitize_filename("../../..").is_err());
+        assert!(sanitize_filename("///").is_err());
+    }
+
+    #[test]
+    fn magic_bytes_rejects_non_images() {
+        assert!(detect_image_format(b"hello world plain text").is_none());
+        assert!(detect_image_format(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_none());
+        assert!(detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).is_some());
+        assert!(detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]).is_some());
+    }
+
+    #[test]
+    fn storage_relative_path_uses_two_level_hex_shards() {
+        let id = Uuid::parse_str("a1b2c3d4-e5f6-4789-abcd-0123456789ef").unwrap();
+        assert_eq!(
+            storage_relative_path(id, "webp"),
+            "a1/b2/a1b2c3d4-e5f6-4789-abcd-0123456789ef.webp"
+        );
+        assert_eq!(
+            storage_relative_path(id, "bin"),
+            "a1/b2/a1b2c3d4-e5f6-4789-abcd-0123456789ef.bin"
+        );
+    }
+}
