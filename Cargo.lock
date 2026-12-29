@@ -5315,11 +5315,16 @@ dependencies = [
 name = "rudis-rtc"
 version = "0.1.0"
 dependencies = [
+ "cpal",
  "futures-util",
  "livekit",
+ "memmap2",
  "nokhwa",
  "rudis-core",
+ "rudis-platform",
  "rudis-proto",
+ "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
