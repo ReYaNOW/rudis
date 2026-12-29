@@ -1,0 +1,1244 @@
+//! WebSocket event hub, single-use WS ticket auth, per-chat sync, and presence refcount.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use rudis_proto::{
+    ApiError, CallKind, CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto,
+    ChatSyncSummary, ClientWsFrame, ErrorCode, ServerWsFrame, WsTicketResponse,
+};
+use sqlx::{PgConnection, PgPool, Row};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{AppError, AuthUser, UserRateScope};
+use crate::config::{EventHub, sha256_bytes};
+use crate::routes_chats::compute_unread_count;
+
+/// Single-use WebSocket ticket lifetime (30 seconds).
+pub const WS_TICKET_TTL_SECS: u64 = 30;
+/// Maximum number of active WS tickets kept in memory.
+const WS_TICKET_MAX_ENTRIES: usize = 50_000;
+/// Maximum number of persistent `chat_events` replayed inline per chat on reconnect.
+pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
+/// Outbound per-connection channel capacity.
+const CONN_CHANNEL_CAPACITY: usize = 512;
+
+/// Timing configuration for [`WsHub`] (defaults match Stage 1 spec).
+#[derive(Clone, Copy, Debug)]
+pub struct WsHubConfig {
+    pub hello_timeout: Duration,
+    pub ping_interval: Duration,
+    pub pong_timeout: Duration,
+    pub presence_grace: Duration,
+}
+
+impl Default for WsHubConfig {
+    fn default() -> Self {
+        Self {
+            hello_timeout: Duration::from_secs(5),
+            ping_interval: Duration::from_secs(20),
+            pong_timeout: Duration::from_secs(45),
+            presence_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum WsOutbound {
+    Frame(ServerWsFrame),
+    Revoke(Uuid),
+}
+
+#[derive(Debug)]
+struct TicketEntry {
+    user_id: Uuid,
+    session_id: Uuid,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct ConnEntry {
+    user_id: Uuid,
+    session_id: Uuid,
+    tx: mpsc::Sender<WsOutbound>,
+    chats: HashSet<Uuid>,
+    removed_during_handshake: HashSet<Uuid>,
+}
+
+#[derive(Debug, Default)]
+struct PresenceEntry {
+    active_conns: usize,
+    online: bool,
+    grace_gen: u64,
+}
+
+#[derive(Debug, Default)]
+struct HubInner {
+    connections: HashMap<u64, ConnEntry>,
+    user_conns: HashMap<Uuid, HashSet<u64>>,
+    chat_conns: HashMap<Uuid, HashSet<u64>>,
+    presence: HashMap<Uuid, PresenceEntry>,
+}
+
+/// Real in-memory WebSocket fan-out hub, ticket store, and presence tracker.
+#[derive(Debug)]
+pub struct WsHub {
+    pool: PgPool,
+    config: WsHubConfig,
+    next_conn_id: AtomicU64,
+    tickets: Mutex<HashMap<[u8; 32], TicketEntry>>,
+    inner: Mutex<HubInner>,
+}
+
+impl WsHub {
+    /// Creates a [`WsHub`] with default spec timings (5s hello, 20s ping, 45s pong, 5s grace).
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self::with_config(pool, WsHubConfig::default())
+    }
+
+    /// Creates a [`WsHub`] with explicit timing configuration (useful in tests).
+    #[must_use]
+    pub fn with_config(pool: PgPool, config: WsHubConfig) -> Self {
+        Self {
+            pool,
+            config,
+            next_conn_id: AtomicU64::new(1),
+            tickets: Mutex::new(HashMap::new()),
+            inner: Mutex::new(HubInner::default()),
+        }
+    }
+
+    /// Issues a single-use WS ticket valid for 30 seconds.
+    pub fn issue_ticket(&self, user_id: Uuid, session_id: Uuid) -> Result<String, AppError> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let ticket = URL_SAFE_NO_PAD.encode(raw);
+        let hash = sha256_bytes(&ticket);
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(WS_TICKET_TTL_SECS);
+
+        let mut guard = self
+            .tickets
+            .lock()
+            .map_err(|_| AppError::new(ErrorCode::InternalError, "ticket store unavailable"))?;
+
+        if guard.len() >= WS_TICKET_MAX_ENTRIES {
+            guard.retain(|_, entry| entry.expires_at > now);
+            if guard.len() >= WS_TICKET_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+
+        guard.insert(
+            hash,
+            TicketEntry {
+                user_id,
+                session_id,
+                expires_at,
+            },
+        );
+        Ok(ticket)
+    }
+
+    /// Atomically consumes a single-use WS ticket, returning `(user_id, session_id)` if valid.
+    #[must_use]
+    pub fn consume_ticket(&self, raw_ticket: &str) -> Option<(Uuid, Uuid)> {
+        if raw_ticket.is_empty() || raw_ticket.len() > 128 {
+            return None;
+        }
+        let hash = sha256_bytes(raw_ticket);
+        let entry = {
+            let mut guard = self.tickets.lock().ok()?;
+            guard.remove(&hash)?
+        };
+        if Instant::now() <= entry.expires_at {
+            Some((entry.user_id, entry.session_id))
+        } else {
+            None
+        }
+    }
+
+    /// Registers a new connection in `user_conns` and updates presence refcount.
+    ///
+    /// Returns `(conn_id, rx, became_online)`.
+    fn register_connection(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+    ) -> Option<(u64, mpsc::Receiver<WsOutbound>, bool)> {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
+
+        let became_online = {
+            let mut guard = self.inner.lock().ok()?;
+            guard.connections.insert(
+                conn_id,
+                ConnEntry {
+                    user_id,
+                    session_id,
+                    tx,
+                    chats: HashSet::new(),
+                    removed_during_handshake: HashSet::new(),
+                },
+            );
+            guard.user_conns.entry(user_id).or_default().insert(conn_id);
+
+            let pres = guard.presence.entry(user_id).or_default();
+            pres.active_conns = pres.active_conns.saturating_add(1);
+            pres.grace_gen = pres.grace_gen.wrapping_add(1);
+            if !pres.online {
+                pres.online = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        Some((conn_id, rx, became_online))
+    }
+
+    /// Subscribes `conn_id` to `chat_ids` unless concurrently removed during handshake.
+    fn subscribe_conn_chats(&self, conn_id: u64, chat_ids: &[Uuid]) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let mut to_subscribe = Vec::new();
+        if let Some(conn) = guard.connections.get_mut(&conn_id) {
+            for &chat_id in chat_ids {
+                if !conn.removed_during_handshake.contains(&chat_id) && conn.chats.insert(chat_id) {
+                    to_subscribe.push(chat_id);
+                }
+            }
+        }
+        for chat_id in to_subscribe {
+            guard.chat_conns.entry(chat_id).or_default().insert(conn_id);
+        }
+    }
+
+    /// Clears handshake removal tracking once snapshot/flush finishes.
+    fn finish_handshake(&self, conn_id: u64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(conn) = guard.connections.get_mut(&conn_id)
+        {
+            conn.removed_during_handshake.clear();
+        }
+    }
+
+    /// Returns `true` if `conn_id` is currently subscribed as an active member of `chat_id`.
+    #[must_use]
+    pub fn is_conn_in_chat(&self, conn_id: u64, chat_id: Uuid) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .connections
+                    .get(&conn_id)
+                    .map(|c| c.chats.contains(&chat_id))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Broadcasts an ephemeral frame to every connected client.
+    fn broadcast_all(&self, frame: ServerWsFrame) {
+        let senders: Vec<mpsc::Sender<WsOutbound>> = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            guard.connections.values().map(|c| c.tx.clone()).collect()
+        };
+        for tx in senders {
+            let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
+        }
+    }
+
+    /// Publishes a chat frame to all subscribers of `chat_id`, optionally skipping one user.
+    fn publish_chat_frame_inner(
+        &self,
+        chat_id: Uuid,
+        frame: ServerWsFrame,
+        exclude_user_id: Option<Uuid>,
+    ) {
+        let senders: Vec<mpsc::Sender<WsOutbound>> = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(conn_ids) = guard.chat_conns.get(&chat_id) else {
+                return;
+            };
+            conn_ids
+                .iter()
+                .filter_map(|cid| guard.connections.get(cid))
+                .filter(|conn| exclude_user_id != Some(conn.user_id))
+                .map(|conn| conn.tx.clone())
+                .collect()
+        };
+        for tx in senders {
+            let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
+        }
+    }
+
+    /// Unregisters a disconnected WS connection and schedules the 5s offline grace if refcount hits 0.
+    fn unregister_connection(self: &Arc<Self>, conn_id: u64) {
+        let grace_schedule = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(conn) = guard.connections.remove(&conn_id) else {
+                return;
+            };
+            for chat_id in conn.chats {
+                if let Some(set) = guard.chat_conns.get_mut(&chat_id) {
+                    set.remove(&conn_id);
+                    if set.is_empty() {
+                        guard.chat_conns.remove(&chat_id);
+                    }
+                }
+            }
+            if let Some(set) = guard.user_conns.get_mut(&conn.user_id) {
+                set.remove(&conn_id);
+                if set.is_empty() {
+                    guard.user_conns.remove(&conn.user_id);
+                }
+            }
+
+            let pres = guard.presence.entry(conn.user_id).or_default();
+            pres.active_conns = pres.active_conns.saturating_sub(1);
+            if pres.active_conns == 0 && pres.online {
+                pres.grace_gen = pres.grace_gen.wrapping_add(1);
+                Some((conn.user_id, pres.grace_gen))
+            } else {
+                None
+            }
+        };
+
+        if let Some((user_id, expected_gen)) = grace_schedule {
+            let hub = Arc::clone(self);
+            let grace = self.config.presence_grace;
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                let should_go_offline = {
+                    let Ok(mut guard) = hub.inner.lock() else {
+                        return;
+                    };
+                    if let Some(pres) = guard.presence.get_mut(&user_id)
+                        && pres.active_conns == 0
+                        && pres.online
+                        && pres.grace_gen == expected_gen
+                    {
+                        pres.online = false;
+                        guard.presence.remove(&user_id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if should_go_offline {
+                    let last_seen_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                        "UPDATE users SET last_seen_at = now() WHERE id = $1 RETURNING last_seen_at",
+                    )
+                    .bind(user_id)
+                    .fetch_optional(&hub.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .or_else(|| Some(Utc::now()));
+
+                    hub.broadcast_all(ServerWsFrame::PresenceChanged {
+                        user_id,
+                        online: false,
+                        last_seen_at,
+                    });
+                }
+            });
+        }
+    }
+
+    /// Snapshot of currently online user IDs.
+    #[must_use]
+    pub fn online_user_ids_sync(&self) -> Vec<Uuid> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        guard
+            .presence
+            .iter()
+            .filter_map(|(&uid, pres)| pres.online.then_some(uid))
+            .collect()
+    }
+}
+
+impl EventHub for WsHub {
+    fn publish_chat_event(&self, chat_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.publish_chat_frame_inner(chat_id, frame, None);
+        })
+    }
+
+    fn publish_user_event(&self, user_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let senders: Vec<mpsc::Sender<WsOutbound>> = {
+                let Ok(guard) = self.inner.lock() else {
+                    return;
+                };
+                let Some(conn_ids) = guard.user_conns.get(&user_id) else {
+                    return;
+                };
+                conn_ids
+                    .iter()
+                    .filter_map(|cid| guard.connections.get(cid))
+                    .map(|conn| conn.tx.clone())
+                    .collect()
+            };
+            for tx in senders {
+                let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
+            }
+        })
+    }
+
+    fn add_chat_member(&self, chat_id: Uuid, user_id: Uuid) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(conn_ids) = guard.user_conns.get(&user_id).cloned() else {
+                return;
+            };
+            for conn_id in conn_ids {
+                if let Some(conn) = guard.connections.get_mut(&conn_id) {
+                    conn.removed_during_handshake.remove(&chat_id);
+                    conn.chats.insert(chat_id);
+                }
+                guard.chat_conns.entry(chat_id).or_default().insert(conn_id);
+            }
+        })
+    }
+
+    fn remove_chat_member(&self, chat_id: Uuid, user_id: Uuid) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(conn_ids) = guard.user_conns.get(&user_id).cloned() else {
+                return;
+            };
+            for conn_id in conn_ids {
+                if let Some(conn) = guard.connections.get_mut(&conn_id) {
+                    conn.chats.remove(&chat_id);
+                    conn.removed_during_handshake.insert(chat_id);
+                }
+                if let Some(set) = guard.chat_conns.get_mut(&chat_id) {
+                    set.remove(&conn_id);
+                    if set.is_empty() {
+                        guard.chat_conns.remove(&chat_id);
+                    }
+                }
+            }
+        })
+    }
+
+    fn revoke_sessions(&self, user_id: Uuid, session_ids: Vec<Uuid>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if session_ids.is_empty() {
+                return;
+            }
+            let revoked_set: HashSet<Uuid> = session_ids.into_iter().collect();
+            let targets: Vec<(mpsc::Sender<WsOutbound>, Uuid)> = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                let Some(conn_ids) = guard.user_conns.get(&user_id).cloned() else {
+                    return;
+                };
+                let mut out = Vec::new();
+                for conn_id in conn_ids {
+                    let matching = guard.connections.get(&conn_id).and_then(|c| {
+                        revoked_set
+                            .contains(&c.session_id)
+                            .then(|| (c.tx.clone(), c.session_id, c.chats.clone()))
+                    });
+                    if let Some((tx, sid, chats)) = matching {
+                        // Detach from all chat fan-out immediately so no more chat events reach it.
+                        for chat_id in chats {
+                            if let Some(set) = guard.chat_conns.get_mut(&chat_id) {
+                                set.remove(&conn_id);
+                                if set.is_empty() {
+                                    guard.chat_conns.remove(&chat_id);
+                                }
+                            }
+                        }
+                        if let Some(conn) = guard.connections.get_mut(&conn_id) {
+                            conn.chats.clear();
+                        }
+                        out.push((tx, sid));
+                    }
+                }
+                out
+            };
+
+            for (tx, sid) in targets {
+                let _ = tx.try_send(WsOutbound::Revoke(sid));
+            }
+        })
+    }
+
+    fn online_user_ids(&self) -> BoxFuture<'_, Vec<Uuid>> {
+        Box::pin(async move { self.online_user_ids_sync() })
+    }
+}
+
+/// Sync plan for a single chat during `Hello` handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatSyncPlan {
+    UpToDate,
+    Replay {
+        from_exclusive: i64,
+        to_inclusive: i64,
+    },
+    ResyncRequired,
+}
+
+/// Pure decision logic for `resync_required` per chat.
+///
+/// Triggers `ResyncRequired` when:
+/// - the chat is new to the client (`client_cursor` is `None`),
+/// - `client_cursor < 0`,
+/// - `client_cursor > last_event_seq` (DB rollback / R3-M1),
+/// - `client_cursor < joined_event_seq` (offline kick + re-add),
+/// - `last_event_seq - client_cursor > 500`.
+#[must_use]
+pub const fn decide_chat_sync(
+    client_cursor: Option<i64>,
+    last_event_seq: i64,
+    joined_event_seq: i64,
+) -> ChatSyncPlan {
+    let Some(cursor) = client_cursor else {
+        return ChatSyncPlan::ResyncRequired;
+    };
+    if cursor < 0 || cursor > last_event_seq || cursor < joined_event_seq {
+        return ChatSyncPlan::ResyncRequired;
+    }
+    if cursor == last_event_seq {
+        return ChatSyncPlan::UpToDate;
+    }
+    let delta = last_event_seq.saturating_sub(cursor);
+    if delta > MAX_REPLAY_EVENTS_PER_CHAT {
+        return ChatSyncPlan::ResyncRequired;
+    }
+    ChatSyncPlan::Replay {
+        from_exclusive: cursor,
+        to_inclusive: last_event_seq,
+    }
+}
+
+/// Verifies that fetched `chat_events` rows form a contiguous sequence
+/// `(from_exclusive + 1)..=to_inclusive` with no 7-day pruning holes.
+#[must_use]
+pub fn validate_replay_contiguous(
+    from_exclusive: i64,
+    to_inclusive: i64,
+    rows: &[(i64, serde_json::Value)],
+) -> Option<Vec<ServerWsFrame>> {
+    let expected_delta = to_inclusive.checked_sub(from_exclusive)?;
+    let expected_len = usize::try_from(expected_delta).ok()?;
+    if rows.len() != expected_len {
+        return None;
+    }
+
+    let mut frames = Vec::with_capacity(expected_len);
+    for (idx, (seq, payload)) in rows.iter().enumerate() {
+        let offset = i64::try_from(idx).ok()?.checked_add(1)?;
+        let expected_seq = from_exclusive.checked_add(offset)?;
+        if *seq != expected_seq {
+            return None;
+        }
+        let frame: ServerWsFrame = serde_json::from_value(payload.clone()).ok()?;
+        frames.push(frame);
+    }
+    Some(frames)
+}
+
+/// Decides whether a buffered live frame should be delivered after `HelloAck` + replay.
+#[must_use]
+pub fn should_deliver_buffered_frame(
+    frame: &ServerWsFrame,
+    snapshot_cursors: &HashMap<Uuid, i64>,
+) -> bool {
+    if let Some((chat_id, event_seq)) = frame.persistent_event_cursor()
+        && snapshot_cursors
+            .get(&chat_id)
+            .is_some_and(|&snap_seq| event_seq <= snap_seq)
+    {
+        return false;
+    }
+    true
+}
+
+/// `POST /api/v1/ws-ticket` — mints a 30-second single-use WebSocket handshake ticket.
+pub async fn issue_ws_ticket(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<WsTicketResponse>, AppError> {
+    state
+        .rate_limiter
+        .check_user(auth.user_id, UserRateScope::WsTicket)?;
+
+    let ticket = state.ws_hub.issue_ticket(auth.user_id, auth.session_id)?;
+    Ok(Json(WsTicketResponse {
+        ticket,
+        expires_in_secs: WS_TICKET_TTL_SECS,
+    }))
+}
+
+/// `GET /api/v1/ws` — upgrades HTTP connection to WebSocket and executes the
+/// `subscribe(buffer) -> DB snapshot + catch-up -> HelloAck + replay -> flush` protocol.
+pub async fn ws_upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_connection(state, socket))
+}
+
+async fn send_ws_frame(socket: &mut WebSocket, frame: &ServerWsFrame) -> bool {
+    let Ok(json) = serde_json::to_string(frame) else {
+        return false;
+    };
+    socket.send(Message::Text(json.into())).await.is_ok()
+}
+
+async fn send_ws_error_and_close(socket: &mut WebSocket, code: ErrorCode, message: &str) {
+    let _ = send_ws_frame(
+        socket,
+        &ServerWsFrame::Error {
+            error: ApiError::new(code, message),
+        },
+    )
+    .await;
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+async fn recv_hello_frame(
+    socket: &mut WebSocket,
+    timeout: Duration,
+) -> Result<(String, BTreeMap<Uuid, i64>), (ErrorCode, &'static str)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err((ErrorCode::Unauthorized, "handshake timeout"));
+        }
+        let next = tokio::time::timeout(remaining, socket.recv()).await;
+        match next {
+            Err(_) => return Err((ErrorCode::Unauthorized, "handshake timeout")),
+            Ok(None) | Ok(Some(Err(_))) => {
+                return Err((ErrorCode::Unauthorized, "connection closed before hello"));
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                let _ = socket.send(Message::Pong(payload)).await;
+            }
+            Ok(Some(Ok(Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let parsed: ClientWsFrame = serde_json::from_str(&text)
+                    .map_err(|_| (ErrorCode::BadRequest, "invalid JSON in hello frame"))?;
+                match parsed {
+                    ClientWsFrame::Hello { ticket, cursors } => return Ok((ticket, cursors)),
+                    _ => return Err((ErrorCode::BadRequest, "first frame must be hello")),
+                }
+            }
+            Ok(Some(Ok(Message::Binary(_)))) => {
+                return Err((ErrorCode::BadRequest, "binary frames are not supported"));
+            }
+            Ok(Some(Ok(Message::Close(_)))) => {
+                return Err((ErrorCode::Unauthorized, "connection closed before hello"));
+            }
+        }
+    }
+}
+
+async fn verify_ws_session_active(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> Result<(), (ErrorCode, &'static str)> {
+    if state.sessions.is_revoked(session_id) {
+        return Err((ErrorCode::SessionRevoked, "session has been revoked"));
+    }
+
+    let row = sqlx::query(
+        "SELECT s.revoked_at, s.expires_at, u.disabled_at, u.deleted_at \
+         FROM sessions s \
+         JOIN users u ON u.id = s.user_id \
+         WHERE s.id = $1 AND s.user_id = $2",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| (ErrorCode::ServiceUnavailable, "database unavailable"))?
+    .ok_or((ErrorCode::Unauthorized, "session not found"))?;
+
+    let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").unwrap_or(None);
+    if revoked_at.is_some() {
+        state.sessions.mark_revoked(&[session_id]);
+        return Err((ErrorCode::SessionRevoked, "session has been revoked"));
+    }
+
+    let expires_at: DateTime<Utc> = row
+        .try_get("expires_at")
+        .map_err(|_| (ErrorCode::InternalError, "invalid session state"))?;
+    if expires_at <= Utc::now() {
+        return Err((ErrorCode::Unauthorized, "session expired"));
+    }
+
+    let disabled_at: Option<DateTime<Utc>> = row.try_get("disabled_at").unwrap_or(None);
+    let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at").unwrap_or(None);
+    if disabled_at.is_some() || deleted_at.is_some() {
+        state.sessions.mark_revoked(&[session_id]);
+        return Err((ErrorCode::Unauthorized, "account is inactive"));
+    }
+
+    Ok(())
+}
+
+struct SnapshotSyncResult {
+    summaries: Vec<ChatSyncSummary>,
+    snapshot_cursors: HashMap<Uuid, i64>,
+    replay_frames: Vec<ServerWsFrame>,
+    active_calls: Vec<CallSummaryDto>,
+    chat_ids: Vec<Uuid>,
+}
+
+async fn load_sync_snapshot(
+    pool: &PgPool,
+    user_id: Uuid,
+    client_cursors: &BTreeMap<Uuid, i64>,
+) -> Result<SnapshotSyncResult, AppError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
+    let chat_rows = sqlx::query(
+        "SELECT cm.chat_id, cm.joined_event_seq, cm.last_read_seq, \
+                cs.last_msg_seq, cs.last_event_seq \
+         FROM chat_members cm \
+         JOIN chats c ON c.id = cm.chat_id \
+         JOIN chat_sequences cs ON cs.chat_id = cm.chat_id \
+         WHERE cm.user_id = $1 AND cm.left_at IS NULL AND c.archived_at IS NULL \
+         ORDER BY cm.chat_id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut summaries = Vec::with_capacity(chat_rows.len());
+    let mut snapshot_cursors = HashMap::with_capacity(chat_rows.len());
+    let mut replay_frames = Vec::new();
+    let mut chat_ids = Vec::with_capacity(chat_rows.len());
+
+    for row in chat_rows {
+        let chat_id: Uuid = row.try_get("chat_id")?;
+        let joined_event_seq: i64 = row.try_get("joined_event_seq")?;
+        let last_read_seq: i64 = row.try_get("last_read_seq")?;
+        let last_msg_seq: i64 = row.try_get("last_msg_seq")?;
+        let last_event_seq: i64 = row.try_get("last_event_seq")?;
+
+        chat_ids.push(chat_id);
+        snapshot_cursors.insert(chat_id, last_event_seq);
+
+        let unread_count = compute_unread_count(&mut tx, chat_id, user_id, last_read_seq).await?;
+        let plan = decide_chat_sync(
+            client_cursors.get(&chat_id).copied(),
+            last_event_seq,
+            joined_event_seq,
+        );
+
+        let resync_required = match plan {
+            ChatSyncPlan::UpToDate => false,
+            ChatSyncPlan::ResyncRequired => true,
+            ChatSyncPlan::Replay {
+                from_exclusive,
+                to_inclusive,
+            } => {
+                let event_rows = sqlx::query(
+                    "SELECT event_seq, payload \
+                     FROM chat_events \
+                     WHERE chat_id = $1 AND event_seq > $2 AND event_seq <= $3 \
+                     ORDER BY event_seq ASC",
+                )
+                .bind(chat_id)
+                .bind(from_exclusive)
+                .bind(to_inclusive)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                let mut raw_events = Vec::with_capacity(event_rows.len());
+                for ev in event_rows {
+                    let seq: i64 = ev.try_get("event_seq")?;
+                    let payload: serde_json::Value = ev.try_get("payload")?;
+                    raw_events.push((seq, payload));
+                }
+
+                if let Some(frames) =
+                    validate_replay_contiguous(from_exclusive, to_inclusive, &raw_events)
+                {
+                    replay_frames.extend(frames);
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+
+        summaries.push(ChatSyncSummary {
+            chat_id,
+            last_event_seq,
+            last_msg_seq,
+            unread_count,
+            resync_required,
+        });
+    }
+
+    let active_calls = load_active_calls_for_chats(&mut tx, &chat_ids).await?;
+    tx.commit().await?;
+
+    Ok(SnapshotSyncResult {
+        summaries,
+        snapshot_cursors,
+        replay_frames,
+        active_calls,
+        chat_ids,
+    })
+}
+
+async fn load_active_calls_for_chats(
+    conn: &mut PgConnection,
+    chat_ids: &[Uuid],
+) -> Result<Vec<CallSummaryDto>, AppError> {
+    if chat_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let call_rows = sqlx::query(
+        "SELECT id, chat_id, kind, status, started_by, started_at \
+         FROM calls \
+         WHERE chat_id = ANY($1) AND status IN ('ringing', 'active') \
+         ORDER BY started_at ASC",
+    )
+    .bind(chat_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut out = Vec::with_capacity(call_rows.len());
+    for row in call_rows {
+        let call_id: Uuid = row.try_get("id")?;
+        let kind_str: String = row.try_get("kind")?;
+        let status_str: String = row.try_get("status")?;
+
+        let participant_rows = sqlx::query(
+            "SELECT user_id, state, muted, deafened, camera_on, joined_at \
+             FROM call_participants \
+             WHERE call_id = $1 \
+             ORDER BY joined_at ASC NULLS LAST, user_id ASC",
+        )
+        .bind(call_id)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let mut participants = Vec::with_capacity(participant_rows.len());
+        for p in participant_rows {
+            let state_str: String = p.try_get("state")?;
+            participants.push(CallParticipantDto {
+                user_id: p.try_get("user_id")?,
+                state: parse_participant_state(&state_str),
+                muted: p.try_get("muted")?,
+                deafened: p.try_get("deafened")?,
+                camera_on: p.try_get("camera_on")?,
+                joined_at: p.try_get("joined_at")?,
+            });
+        }
+
+        out.push(CallSummaryDto {
+            id: call_id,
+            chat_id: row.try_get("chat_id")?,
+            kind: if kind_str == "dm" {
+                CallKind::Dm
+            } else {
+                CallKind::Group
+            },
+            status: match status_str.as_str() {
+                "ringing" => CallStatus::Ringing,
+                "active" => CallStatus::Active,
+                _ => CallStatus::Ended,
+            },
+            started_by: row.try_get("started_by")?,
+            started_at: row.try_get("started_at")?,
+            participants,
+        });
+    }
+
+    Ok(out)
+}
+
+fn parse_participant_state(raw: &str) -> CallParticipantState {
+    match raw {
+        "ringing" => CallParticipantState::Ringing,
+        "joined" => CallParticipantState::Joined,
+        "declined" => CallParticipantState::Declined,
+        _ => CallParticipantState::Left,
+    }
+}
+
+async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
+    let hub = Arc::clone(&state.ws_hub);
+
+    // 1. Wait for Hello { ticket, cursors } within hello_timeout (5s).
+    let (ticket, cursors) = match recv_hello_frame(&mut socket, hub.config.hello_timeout).await {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            send_ws_error_and_close(&mut socket, code, msg).await;
+            return;
+        }
+    };
+
+    // 2. Consume single-use ticket & verify active session/user in Postgres.
+    let Some((user_id, session_id)) = hub.consume_ticket(&ticket) else {
+        send_ws_error_and_close(
+            &mut socket,
+            ErrorCode::Unauthorized,
+            "invalid or expired ws ticket",
+        )
+        .await;
+        return;
+    };
+
+    if let Err((code, msg)) = verify_ws_session_active(&state, user_id, session_id).await {
+        send_ws_error_and_close(&mut socket, code, msg).await;
+        return;
+    }
+
+    // 3. STRICT ORDERING: subscribe(buffer) BEFORE DB snapshot!
+    let Some((conn_id, mut rx, became_online)) = hub.register_connection(user_id, session_id)
+    else {
+        send_ws_error_and_close(&mut socket, ErrorCode::InternalError, "ws hub unavailable").await;
+        return;
+    };
+
+    // Pre-subscribe to currently active chats so any live event committed during
+    // the snapshot is buffered in `rx` and never lost in the gap.
+    let pre_chats: Vec<Uuid> = match sqlx::query_scalar(
+        "SELECT cm.chat_id \
+         FROM chat_members cm \
+         JOIN chats c ON c.id = cm.chat_id \
+         WHERE cm.user_id = $1 AND cm.left_at IS NULL AND c.archived_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(_) => {
+            hub.unregister_connection(conn_id);
+            send_ws_error_and_close(
+                &mut socket,
+                ErrorCode::ServiceUnavailable,
+                "database unavailable",
+            )
+            .await;
+            return;
+        }
+    };
+    hub.subscribe_conn_chats(conn_id, &pre_chats);
+
+    if became_online {
+        hub.broadcast_all(ServerWsFrame::PresenceChanged {
+            user_id,
+            online: true,
+            last_seen_at: None,
+        });
+    }
+
+    // 4. Consistent DB snapshot + catch-up replay.
+    let snapshot = match load_sync_snapshot(&state.pool, user_id, &cursors).await {
+        Ok(s) => s,
+        Err(err) => {
+            hub.unregister_connection(conn_id);
+            send_ws_error_and_close(&mut socket, err.0.code, &err.0.message).await;
+            return;
+        }
+    };
+    hub.subscribe_conn_chats(conn_id, &snapshot.chat_ids);
+    hub.finish_handshake(conn_id);
+
+    // 5. Send HelloAck + replay frames.
+    let hello_ack = ServerWsFrame::HelloAck {
+        chats: snapshot.summaries,
+        online_user_ids: hub.online_user_ids_sync(),
+        active_calls: snapshot.active_calls,
+    };
+    if !send_ws_frame(&mut socket, &hello_ack).await {
+        hub.unregister_connection(conn_id);
+        return;
+    }
+
+    for frame in &snapshot.replay_frames {
+        if !send_ws_frame(&mut socket, frame).await {
+            hub.unregister_connection(conn_id);
+            return;
+        }
+    }
+
+    // 6. Flush buffered live events, deduplicating persistent events <= snapshot_last_event_seq.
+    while let Ok(outbound) = rx.try_recv() {
+        match outbound {
+            WsOutbound::Revoke(sid) => {
+                let _ = send_ws_frame(
+                    &mut socket,
+                    &ServerWsFrame::SessionRevoked { session_id: sid },
+                )
+                .await;
+                let _ = socket.send(Message::Close(None)).await;
+                hub.unregister_connection(conn_id);
+                return;
+            }
+            WsOutbound::Frame(frame) => {
+                if should_deliver_buffered_frame(&frame, &snapshot.snapshot_cursors)
+                    && !send_ws_frame(&mut socket, &frame).await
+                {
+                    hub.unregister_connection(conn_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    // 7. Live event loop with 20s Ping / 45s Pong timeout.
+    let mut ping_interval = tokio::time::interval(hub.config.ping_interval);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so first ping fires after ping_interval.
+    ping_interval.tick().await;
+    let mut last_pong = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_pong.elapsed() >= hub.config.pong_timeout {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Some(WsOutbound::Frame(frame)) => {
+                        if !send_ws_frame(&mut socket, &frame).await {
+                            break;
+                        }
+                    }
+                    Some(WsOutbound::Revoke(sid)) => {
+                        let _ = send_ws_frame(
+                            &mut socket,
+                            &ServerWsFrame::SessionRevoked { session_id: sid },
+                        ).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Pong(_))) => {
+                        last_pong = Instant::now();
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ClientWsFrame>(&text) {
+                            Ok(ClientWsFrame::Ping { seq }) => {
+                                if !send_ws_frame(&mut socket, &ServerWsFrame::Pong { seq }).await {
+                                    break;
+                                }
+                            }
+                            Ok(ClientWsFrame::Typing { chat_id }) => {
+                                // Enforce active membership before broadcasting typing.
+                                if hub.is_conn_in_chat(conn_id, chat_id) {
+                                    hub.publish_chat_frame_inner(
+                                        chat_id,
+                                        ServerWsFrame::Typing { chat_id, user_id },
+                                        Some(user_id),
+                                    );
+                                } else {
+                                    let _ = send_ws_frame(
+                                        &mut socket,
+                                        &ServerWsFrame::Error {
+                                            error: ApiError::new(
+                                                ErrorCode::Forbidden,
+                                                "not an active member of this chat",
+                                            ),
+                                        },
+                                    ).await;
+                                }
+                            }
+                            Ok(ClientWsFrame::Hello { .. }) => {
+                                let _ = send_ws_frame(
+                                    &mut socket,
+                                    &ServerWsFrame::Error {
+                                        error: ApiError::new(
+                                            ErrorCode::BadRequest,
+                                            "handshake already completed",
+                                        ),
+                                    },
+                                ).await;
+                            }
+                            Err(_) => {
+                                let _ = send_ws_frame(
+                                    &mut socket,
+                                    &ServerWsFrame::Error {
+                                        error: ApiError::new(
+                                            ErrorCode::BadRequest,
+                                            "invalid websocket frame",
+                                        ),
+                                    },
+                                ).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        let _ = send_ws_frame(
+                            &mut socket,
+                            &ServerWsFrame::Error {
+                                error: ApiError::new(
+                                    ErrorCode::BadRequest,
+                                    "binary frames are not supported",
+                                ),
+                            },
+                        ).await;
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+
+    hub.unregister_connection(conn_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_chat_sync_covers_all_resync_and_replay_cases() {
+        // New chat for client -> resync.
+        assert_eq!(decide_chat_sync(None, 0, 0), ChatSyncPlan::ResyncRequired);
+        assert_eq!(decide_chat_sync(None, 10, 0), ChatSyncPlan::ResyncRequired);
+
+        // Negative cursor -> resync.
+        assert_eq!(
+            decide_chat_sync(Some(-1), 10, 0),
+            ChatSyncPlan::ResyncRequired
+        );
+
+        // DB rollback: client_cursor > last_event_seq (R3-M1) -> resync.
+        assert_eq!(
+            decide_chat_sync(Some(15), 10, 0),
+            ChatSyncPlan::ResyncRequired
+        );
+
+        // Offline kick + re-add: client_cursor < joined_event_seq -> resync.
+        assert_eq!(
+            decide_chat_sync(Some(5), 20, 12),
+            ChatSyncPlan::ResyncRequired
+        );
+
+        // Gap > 500 -> resync.
+        assert_eq!(
+            decide_chat_sync(Some(0), 501, 0),
+            ChatSyncPlan::ResyncRequired
+        );
+
+        // Gap == 500 -> replay allowed.
+        assert_eq!(
+            decide_chat_sync(Some(0), 500, 0),
+            ChatSyncPlan::Replay {
+                from_exclusive: 0,
+                to_inclusive: 500,
+            }
+        );
+
+        // Exact match -> up to date.
+        assert_eq!(decide_chat_sync(Some(10), 10, 5), ChatSyncPlan::UpToDate);
+    }
+
+    #[test]
+    fn validate_replay_contiguous_detects_pruning_holes() {
+        let chat_id = Uuid::new_v4();
+        let ev = |seq: i64| {
+            let frame = ServerWsFrame::ChatUpdated {
+                chat_id,
+                event_seq: seq,
+                title: Some(format!("T{seq}")),
+            };
+            (seq, serde_json::to_value(&frame).unwrap())
+        };
+
+        // Contiguous 3..=5 -> ok.
+        let rows = vec![ev(3), ev(4), ev(5)];
+        let frames = validate_replay_contiguous(2, 5, &rows).unwrap();
+        assert_eq!(frames.len(), 3);
+
+        // Missing seq 3 (pruned) -> None.
+        let pruned = vec![ev(4), ev(5)];
+        assert!(validate_replay_contiguous(2, 5, &pruned).is_none());
+
+        // Internal gap (3, 5) -> None.
+        let gapped = vec![ev(3), ev(5)];
+        assert!(validate_replay_contiguous(2, 5, &gapped).is_none());
+    }
+
+    #[test]
+    fn buffered_frame_deduplication_filters_already_snapshotted_events() {
+        let chat_id = Uuid::new_v4();
+        let mut cursors = HashMap::new();
+        cursors.insert(chat_id, 10);
+
+        let old_ev = ServerWsFrame::ChatUpdated {
+            chat_id,
+            event_seq: 10,
+            title: None,
+        };
+        let new_ev = ServerWsFrame::ChatUpdated {
+            chat_id,
+            event_seq: 11,
+            title: None,
+        };
+        let ephemeral = ServerWsFrame::Typing {
+            chat_id,
+            user_id: Uuid::new_v4(),
+        };
+
+        assert!(!should_deliver_buffered_frame(&old_ev, &cursors));
+        assert!(should_deliver_buffered_frame(&new_ev, &cursors));
+        assert!(should_deliver_buffered_frame(&ephemeral, &cursors));
+    }
+}

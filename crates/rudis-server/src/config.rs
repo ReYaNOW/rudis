@@ -158,6 +158,7 @@ pub fn parse_trusted_proxy_cidrs(raw: &str) -> Result<Vec<IpCidr>, ConfigError> 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
+    pub webhook_bind_addr: SocketAddr,
     pub database_url: String,
     pub server_name: String,
     pub master_secret: [u8; 32],
@@ -194,6 +195,16 @@ impl ServerConfig {
             _ => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
         };
 
+        let webhook_bind_addr = match std::env::var("RUDIS_WEBHOOK_BIND_ADDR") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                raw.trim().parse().map_err(|_| ConfigError::InvalidEnv {
+                    name: "RUDIS_WEBHOOK_BIND_ADDR",
+                    detail: format!("invalid socket address '{raw}'"),
+                })?
+            }
+            _ => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3001)),
+        };
+
         let server_name = std::env::var("RUDIS_SERVER_NAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -224,6 +235,7 @@ impl ServerConfig {
 
         Ok(Self {
             bind_addr,
+            webhook_bind_addr,
             database_url,
             server_name,
             master_secret,
@@ -242,6 +254,7 @@ impl ServerConfig {
     pub fn for_test(master_secret: [u8; 32], trusted_proxy_cidrs: Vec<IpCidr>) -> Self {
         Self {
             bind_addr: SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            webhook_bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             database_url: String::new(),
             server_name: "Rudis Test".to_owned(),
             master_secret,

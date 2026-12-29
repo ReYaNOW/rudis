@@ -2,11 +2,14 @@
 
 pub mod auth;
 pub mod config;
+pub mod livekit;
 pub mod routes_admin;
 pub mod routes_attachments;
 pub mod routes_auth;
+pub mod routes_calls;
 pub mod routes_chats;
 pub mod routes_messages;
+pub mod ws_hub;
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -43,6 +46,7 @@ pub struct AppState {
     pub keys: Arc<CryptoKeys>,
     pub livekit: Arc<dyn LiveKitClient>,
     pub events: Arc<dyn EventHub>,
+    pub ws_hub: Arc<ws_hub::WsHub>,
     pub sessions: Arc<SessionCache>,
     pub rate_limiter: Arc<RateLimiter>,
     pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
@@ -57,12 +61,39 @@ impl AppState {
         events: Arc<dyn EventHub>,
     ) -> Result<Self, ConfigError> {
         let keys = CryptoKeys::derive(&config.master_secret)?;
+        let ws_hub = Arc::new(ws_hub::WsHub::new(pool.clone()));
         Ok(Self {
             pool,
             config: Arc::new(config),
             keys: Arc::new(keys),
             livekit,
             events,
+            ws_hub,
+            sessions: Arc::new(SessionCache::new()),
+            rate_limiter: Arc::new(RateLimiter::default()),
+            image_transcode_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
+            )),
+        })
+    }
+
+    /// Builds an [`AppState`] wired to a live [`ws_hub::WsHub`] for both WS routes
+    /// and [`EventHub`] fan-out.
+    pub fn with_ws_hub(
+        pool: PgPool,
+        config: ServerConfig,
+        livekit: Arc<dyn LiveKitClient>,
+        ws_hub: Arc<ws_hub::WsHub>,
+    ) -> Result<Self, ConfigError> {
+        let keys = CryptoKeys::derive(&config.master_secret)?;
+        let events: Arc<dyn EventHub> = ws_hub.clone();
+        Ok(Self {
+            pool,
+            config: Arc::new(config),
+            keys: Arc::new(keys),
+            livekit,
+            events,
+            ws_hub,
             sessions: Arc::new(SessionCache::new()),
             rate_limiter: Arc::new(RateLimiter::default()),
             image_transcode_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -111,6 +142,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(routes_auth::login))
         .route("/api/v1/auth/refresh", post(routes_auth::refresh))
         .route("/api/v1/auth/logout", post(routes_auth::logout))
+        .route("/api/v1/ws-ticket", post(ws_hub::issue_ws_ticket))
+        .route("/api/v1/ws", get(ws_hub::ws_upgrade))
         .route(
             "/api/v1/me",
             get(routes_auth::get_me).patch(routes_auth::patch_me),
@@ -157,6 +190,34 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/attachments/{attachment_id}",
             get(routes_attachments::download_attachment),
         )
+        .route(
+            "/api/v1/chats/{chat_id}/calls",
+            post(routes_calls::start_call),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/accept",
+            post(routes_calls::accept_call),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/decline",
+            post(routes_calls::decline_call),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/join",
+            post(routes_calls::join_call),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/leave",
+            post(routes_calls::leave_call),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/token",
+            post(routes_calls::refresh_call_token),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/state",
+            post(routes_calls::update_call_state),
+        )
         .route("/api/v1/admin/overview", get(routes_admin::overview))
         .route(
             "/api/v1/admin/invite/rotate",
@@ -196,6 +257,19 @@ pub fn build_router(state: AppState) -> Router {
 
     json_routes
         .merge(upload_routes)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Builds the internal-only HTTP router (bound to `webhook_bind_addr`, default `:3001`)
+/// for LiveKit webhook delivery; never exposed through the public reverse proxy.
+pub fn build_internal_router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/internal/livekit/webhook",
+            post(routes_calls::livekit_webhook),
+        )
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -266,16 +340,25 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         match cli.command {
             CliCommand::Serve => {
                 let bind_addr = cfg.bind_addr;
-                let state = AppState::new(
-                    pool,
-                    cfg,
-                    Arc::new(NoopLiveKitClient::healthy()),
-                    Arc::new(NoopEventHub),
-                )?;
+                let webhook_bind_addr = cfg.webhook_bind_addr;
+                let livekit = Arc::new(livekit::HttpLiveKitClient::from_config(&cfg));
+                let ws_hub = Arc::new(ws_hub::WsHub::new(pool.clone()));
+                let state = AppState::with_ws_hub(pool, cfg, livekit, ws_hub)?;
                 let _maintenance = routes_attachments::spawn_background_maintenance(
                     state.pool.clone(),
                     state.config.storage_dir.clone(),
                 );
+                let _reconciler = routes_calls::spawn_call_reconciler(state.clone());
+
+                let internal_app = build_internal_router(state.clone());
+                let internal_listener = tokio::net::TcpListener::bind(webhook_bind_addr).await?;
+                tracing::info!(%webhook_bind_addr, "rudis-server internal webhook listening");
+                tokio::spawn(async move {
+                    if let Err(err) = axum::serve(internal_listener, internal_app).await {
+                        tracing::error!(error = %err, "internal webhook server terminated");
+                    }
+                });
+
                 let app = build_router(state);
                 let listener = tokio::net::TcpListener::bind(bind_addr).await?;
                 tracing::info!(%bind_addr, "rudis-server listening");
