@@ -258,6 +258,33 @@ pub async fn login(
 
     let user = row_to_user_dto(&row)?;
     let mut tx = state.pool.begin().await?;
+    let status_row =
+        sqlx::query("SELECT disabled_at, deleted_at FROM users WHERE id = $1 FOR SHARE")
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidCredentials,
+                    "invalid username or password",
+                )
+            })?;
+
+    let deleted_at: Option<DateTime<Utc>> = status_row.try_get("deleted_at")?;
+    if deleted_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidCredentials,
+            "invalid username or password",
+        ));
+    }
+    let disabled_at: Option<DateTime<Utc>> = status_row.try_get("disabled_at")?;
+    if disabled_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::UserDisabled,
+            "account is disabled",
+        ));
+    }
+
     let (session_id, refresh_token) = create_session_in_tx(&mut tx, user.id, &device_label).await?;
     tx.commit().await?;
 
@@ -488,12 +515,21 @@ pub async fn upgrade_me(
 
     let mut tx = state.pool.begin().await?;
     let existing = sqlx::query(
-        "SELECT kind, display_name FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT kind, display_name, disabled_at \
+         FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(auth.user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+
+    let disabled_at: Option<DateTime<Utc>> = existing.try_get("disabled_at")?;
+    if disabled_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::UserDisabled,
+            "account is disabled",
+        ));
+    }
 
     let kind: String = existing.try_get("kind")?;
     if kind != "guest" {

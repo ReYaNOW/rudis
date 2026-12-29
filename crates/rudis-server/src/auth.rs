@@ -451,12 +451,11 @@ pub fn extract_client_ip(
         return peer_ip;
     }
 
-    let Some(xff_raw) = headers.get(&X_FORWARDED_FOR).and_then(|v| v.to_str().ok()) else {
-        return peer_ip;
-    };
-
-    let parsed: Vec<IpAddr> = xff_raw
-        .split(',')
+    let parsed: Vec<IpAddr> = headers
+        .get_all(&X_FORWARDED_FOR)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(','))
         .filter_map(|part| part.trim().parse::<IpAddr>().ok())
         .collect();
     if parsed.is_empty() {
@@ -722,6 +721,21 @@ mod tests {
         // From untrusted peer -> ignores X-Forwarded-For completely.
         let from_untrusted = extract_client_ip("203.0.113.9".parse().unwrap(), &headers, &trusted);
         assert_eq!(from_untrusted, "203.0.113.9".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn extract_client_ip_collects_multiple_xff_headers_in_order() {
+        let trusted = parse_trusted_proxy_cidrs("172.16.0.0/12").unwrap();
+        let mut headers = HeaderMap::new();
+        // First header spoofed by client; second header appended by trusted proxy.
+        headers.append(X_FORWARDED_FOR.clone(), "198.51.100.99".parse().unwrap());
+        headers.append(
+            X_FORWARDED_FOR.clone(),
+            "203.0.113.42, 172.18.0.2".parse().unwrap(),
+        );
+
+        let resolved = extract_client_ip("172.18.0.5".parse().unwrap(), &headers, &trusted);
+        assert_eq!(resolved, "203.0.113.42".parse::<IpAddr>().unwrap());
     }
 
     #[tokio::test]
