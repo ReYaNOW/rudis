@@ -939,3 +939,456 @@ async fn negative_malformed_json_and_http_errors() {
     assert!(err_401.is_session_revoked());
     assert!(client.tokens().await.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// 11. Regression I1: cursors only advance after MessagesResynced / real frames
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_resync_failure_preserves_cursor_and_retries_on_reconnect() {
+    use tokio::sync::Mutex;
+
+    let (user_id, chat_resync, chat_normal) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+    #[derive(Clone)]
+    struct I1State {
+        user_id: Uuid,
+        chat_resync: Uuid,
+        chat_normal: Uuid,
+        ws_connects: Arc<AtomicUsize>,
+        msg_calls: Arc<AtomicUsize>,
+        seen_hellos: Arc<Mutex<Vec<BTreeMap<Uuid, i64>>>>,
+    }
+
+    let state = I1State {
+        user_id,
+        chat_resync,
+        chat_normal,
+        ws_connects: Arc::new(AtomicUsize::new(0)),
+        msg_calls: Arc::new(AtomicUsize::new(0)),
+        seen_hellos: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/v1/ws-ticket",
+            post(|| async {
+                Json(WsTicketResponse {
+                    ticket: "ticket-i1".to_string(),
+                    expires_in_secs: 30,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|State(st): State<I1State>| async move {
+                Json(vec![
+                    make_chat_dto(st.chat_resync, "Resync", 100, st.user_id),
+                    make_chat_dto(st.chat_normal, "Normal", 20, st.user_id),
+                ])
+            }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages",
+            get(
+                |Path(chat_id): Path<Uuid>, State(st): State<I1State>| async move {
+                    if st.msg_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ApiError::new(ErrorCode::InternalError, "transient failure")),
+                        )
+                            .into_response();
+                    }
+                    Json(MessagesPageResponse {
+                        messages: vec![make_message(
+                            chat_id,
+                            st.user_id,
+                            100,
+                            Uuid::new_v4(),
+                            "resynced-msg",
+                        )],
+                        has_more_before: false,
+                        has_more_after: false,
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/ws",
+            get(
+                |ws: WebSocketUpgrade, State(st): State<I1State>| async move {
+                    ws.on_upgrade(move |mut socket: WebSocket| async move {
+                        let conn = st.ws_connects.fetch_add(1, Ordering::SeqCst);
+                        if let Some(Ok(AxumWsMessage::Text(txt))) = socket.recv().await
+                            && let Ok(ClientWsFrame::Hello { cursors, .. }) =
+                                serde_json::from_str(&txt)
+                        {
+                            st.seen_hellos.lock().await.push(cursors);
+                        }
+                        let ack = ServerWsFrame::HelloAck {
+                            chats: vec![
+                                ChatSyncSummary {
+                                    chat_id: st.chat_resync,
+                                    last_event_seq: 100,
+                                    last_msg_seq: 100,
+                                    unread_count: 1,
+                                    resync_required: true,
+                                },
+                                ChatSyncSummary {
+                                    chat_id: st.chat_normal,
+                                    last_event_seq: 20,
+                                    last_msg_seq: 20,
+                                    unread_count: 0,
+                                    resync_required: false,
+                                },
+                            ],
+                            online_user_ids: Vec::new(),
+                            active_calls: Vec::new(),
+                        };
+                        let _ = socket
+                            .send(AxumWsMessage::Text(
+                                serde_json::to_string(&ack).unwrap().into(),
+                            ))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if conn == 0 {
+                            drop(socket);
+                        } else {
+                            let frame = ServerWsFrame::MessageCreated {
+                                chat_id: st.chat_normal,
+                                event_seq: 16,
+                                message: Box::new(make_message(
+                                    st.chat_normal,
+                                    st.user_id,
+                                    16,
+                                    Uuid::new_v4(),
+                                    "live-normal",
+                                )),
+                            };
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&frame).unwrap().into(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    })
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let http = HttpClient::new(&spawn_router(app).await).unwrap();
+    http.set_tokens(Some(SessionTokens {
+        access_token: "tok".to_string(),
+        refresh_token: "ref".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 900,
+    }))
+    .await;
+
+    let mut app_state = AppState::new();
+    app_state.replace_chats(vec![
+        make_chat_dto(chat_resync, "Resync", 10, user_id),
+        make_chat_dto(chat_normal, "Normal", 15, user_id),
+    ]);
+
+    let ws_client = WsSyncClient::new(http).with_backoff(BackoffPolicy {
+        base_ms: 20,
+        max_ms: 40,
+        jitter_ratio: 0.0,
+    });
+    let (handle, mut rx) = ws_client.spawn(app_state.chat_cursors.clone());
+
+    let (mut saw_err, mut saw_resynced, mut saw_live) = (false, false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_live {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            let is_err = matches!(ev, WsSyncEvent::ResyncError(_));
+            let is_resynced = matches!(ev, WsSyncEvent::MessagesResynced { .. });
+            let is_live = matches!(
+                ev,
+                WsSyncEvent::Frame(ServerWsFrame::MessageCreated {
+                    chat_id,
+                    event_seq: 16,
+                    ..
+                }) if chat_id == chat_normal
+            );
+            app_state.apply_ws_sync_event(ev);
+            if is_err {
+                saw_err = true;
+                assert_eq!(app_state.chat_cursors.get(&chat_resync), Some(&10));
+                assert_eq!(app_state.chat_cursors.get(&chat_normal), Some(&15));
+            }
+            if is_resynced {
+                saw_resynced = true;
+                assert_eq!(app_state.chat_cursors.get(&chat_resync), Some(&100));
+                assert_eq!(app_state.chat_cursors.get(&chat_normal), Some(&15));
+            }
+            if is_live {
+                saw_live = true;
+                assert_eq!(app_state.chat_cursors.get(&chat_normal), Some(&16));
+            }
+        }
+    }
+    handle.stop();
+
+    assert!(saw_err && saw_resynced && saw_live);
+    let hellos = state.seen_hellos.lock().await;
+    assert!(hellos.len() >= 2);
+    assert_eq!(hellos[1].get(&chat_resync), Some(&10));
+    assert_eq!(hellos[1].get(&chat_normal), Some(&15));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Regression I2: await_hello_ack emits Frame/AuthFailed/ProtocolError
+// ---------------------------------------------------------------------------
+
+async fn run_hello_ack_handshake_case(
+    first_frame: String,
+    reconnect_to_ack: bool,
+) -> (Vec<WsSyncEvent>, usize) {
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_ref = connects.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/ws-ticket",
+            post(|| async {
+                Json(WsTicketResponse {
+                    ticket: "t-i2".to_string(),
+                    expires_in_secs: 30,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let connects = connects_ref.clone();
+                let first_frame = first_frame.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket: WebSocket| async move {
+                        let n = connects.fetch_add(1, Ordering::SeqCst);
+                        let _ = socket.recv().await;
+                        if n == 0 || !reconnect_to_ack {
+                            let _ = socket.send(AxumWsMessage::Text(first_frame.into())).await;
+                        } else {
+                            let ack = ServerWsFrame::HelloAck {
+                                chats: Vec::new(),
+                                online_user_ids: Vec::new(),
+                                active_calls: Vec::new(),
+                            };
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&ack).unwrap().into(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    })
+                }
+            }),
+        );
+
+    let http = HttpClient::new(&spawn_router(app).await).unwrap();
+    http.set_tokens(Some(SessionTokens {
+        access_token: "tok".to_string(),
+        refresh_token: "ref".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 900,
+    }))
+    .await;
+    let ws = WsSyncClient::new(http).with_backoff(BackoffPolicy {
+        base_ms: 20,
+        max_ms: 40,
+        jitter_ratio: 0.0,
+    });
+    let (handle, mut rx) = ws.spawn(BTreeMap::new());
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
+            let done = if reconnect_to_ack {
+                matches!(ev, WsSyncEvent::StateChanged(WsConnectionState::Connected))
+            } else {
+                matches!(
+                    ev,
+                    WsSyncEvent::StateChanged(WsConnectionState::Disconnected)
+                )
+            };
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+    }
+    handle.stop();
+    (events, connects.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn ws_await_hello_ack_emits_events_for_revoked_auth_error_and_malformed_json() {
+    let revoked_json = serde_json::to_string(&ServerWsFrame::SessionRevoked {
+        session_id: Uuid::new_v4(),
+    })
+    .unwrap();
+    let (evs_a, connects_a) = run_hello_ack_handshake_case(revoked_json, false).await;
+    assert!(
+        evs_a
+            .iter()
+            .any(|e| matches!(e, WsSyncEvent::Frame(ServerWsFrame::SessionRevoked { .. })))
+    );
+    assert_eq!(connects_a, 1);
+
+    let disabled_json = serde_json::to_string(&ServerWsFrame::Error {
+        error: ApiError::new(ErrorCode::UserDisabled, "account disabled"),
+    })
+    .unwrap();
+    let (evs_b, connects_b) = run_hello_ack_handshake_case(disabled_json, false).await;
+    assert!(
+        evs_b
+            .iter()
+            .any(|e| matches!(e, WsSyncEvent::AuthFailed(_)))
+    );
+    assert_eq!(connects_b, 1);
+
+    let (evs_c, connects_c) = run_hello_ack_handshake_case("{{{bad-json".to_string(), true).await;
+    assert!(
+        evs_c
+            .iter()
+            .any(|e| matches!(e, WsSyncEvent::ProtocolError(_)))
+    );
+    assert_eq!(connects_c, 2);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Regression I4: ChatCreated cursor tracking + HelloAck removes absent chats
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_chat_created_tracks_cursor_and_hello_ack_removes_absent_chats() {
+    use tokio::sync::Mutex;
+
+    let (user_id, chat_created_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let ws_connects = Arc::new(AtomicUsize::new(0));
+    let seen_hellos: Arc<Mutex<Vec<BTreeMap<Uuid, i64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (connects_ref, hellos_ref) = (ws_connects.clone(), seen_hellos.clone());
+
+    let app = Router::new()
+        .route(
+            "/api/v1/ws-ticket",
+            post(|| async {
+                Json(WsTicketResponse {
+                    ticket: "t-i4".to_string(),
+                    expires_in_secs: 30,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let (connects, hellos) = (connects_ref.clone(), hellos_ref.clone());
+                async move {
+                    ws.on_upgrade(move |mut socket: WebSocket| async move {
+                        let n = connects.fetch_add(1, Ordering::SeqCst);
+                        if let Some(Ok(AxumWsMessage::Text(txt))) = socket.recv().await
+                            && let Ok(ClientWsFrame::Hello { cursors, .. }) =
+                                serde_json::from_str(&txt)
+                        {
+                            hellos.lock().await.push(cursors);
+                        }
+                        let ack = ServerWsFrame::HelloAck {
+                            chats: Vec::new(),
+                            online_user_ids: Vec::new(),
+                            active_calls: Vec::new(),
+                        };
+                        let _ = socket
+                            .send(AxumWsMessage::Text(
+                                serde_json::to_string(&ack).unwrap().into(),
+                            ))
+                            .await;
+                        if n == 0 {
+                            let created = ServerWsFrame::ChatCreated {
+                                chat: Box::new(make_chat_dto(
+                                    chat_created_id,
+                                    "NewChat",
+                                    7,
+                                    user_id,
+                                )),
+                            };
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&created).unwrap().into(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            drop(socket);
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    })
+                }
+            }),
+        );
+
+    let http = HttpClient::new(&spawn_router(app).await).unwrap();
+    http.set_tokens(Some(SessionTokens {
+        access_token: "tok".to_string(),
+        refresh_token: "ref".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 900,
+    }))
+    .await;
+
+    let ws = WsSyncClient::new(http).with_backoff(BackoffPolicy {
+        base_ms: 20,
+        max_ms: 40,
+        jitter_ratio: 0.0,
+    });
+    let (handle, mut rx) = ws.spawn(BTreeMap::new());
+    let mut connected_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && connected_count < 2 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            && matches!(ev, WsSyncEvent::StateChanged(WsConnectionState::Connected))
+        {
+            connected_count += 1;
+        }
+    }
+    handle.stop();
+
+    let hellos = seen_hellos.lock().await;
+    assert!(hellos.len() >= 2);
+    assert_eq!(hellos[1].get(&chat_created_id), Some(&7));
+
+    // Part B: AppState::apply_ws_sync_event(HelloAck) removes local chats/cursors absent from ack
+    let (chat_kept, chat_stale, chat_cursor_only) =
+        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mut app_state = AppState::new();
+    app_state.replace_chats(vec![
+        make_chat_dto(chat_kept, "Kept", 10, user_id),
+        make_chat_dto(chat_stale, "Stale", 5, user_id),
+    ]);
+    app_state.chat_cursors.insert(chat_cursor_only, 3);
+    app_state.selected_chat_id = Some(chat_stale);
+
+    app_state.apply_ws_sync_event(WsSyncEvent::HelloAck {
+        chats: vec![ChatSyncSummary {
+            chat_id: chat_kept,
+            last_event_seq: 10,
+            last_msg_seq: 10,
+            unread_count: 0,
+            resync_required: false,
+        }],
+        online_user_ids: Vec::new(),
+        active_calls: Vec::new(),
+        removed_chat_ids: Vec::new(),
+        resync_chat_ids: Vec::new(),
+    });
+
+    assert!(app_state.chats.contains_key(&chat_kept));
+    assert!(!app_state.chats.contains_key(&chat_stale));
+    assert!(!app_state.chat_cursors.contains_key(&chat_stale));
+    assert!(!app_state.chat_cursors.contains_key(&chat_cursor_only));
+    assert_eq!(app_state.selected_chat_id, None);
+}

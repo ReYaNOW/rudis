@@ -121,6 +121,7 @@ pub enum WsSyncEvent {
     ChatsReloaded(Vec<ChatDto>),
     MessagesResynced {
         chat_id: Uuid,
+        synced_event_seq: i64,
         page: MessagesPageResponse,
     },
     Frame(ServerWsFrame),
@@ -332,7 +333,10 @@ impl WsSyncClient {
             return SessionEnd::Reconnect;
         }
 
-        let hello_ack = match self.await_hello_ack(&mut ws_stream, stop_rx).await {
+        let hello_ack = match self
+            .await_hello_ack(&mut ws_stream, event_tx, stop_rx)
+            .await
+        {
             Ok(ack) => ack,
             Err(end) => return end,
         };
@@ -367,6 +371,12 @@ impl WsSyncClient {
                                         let entry = cursors.entry(chat_id).or_insert(0);
                                         if seq > *entry {
                                             *entry = seq;
+                                        }
+                                    }
+                                    if let ServerWsFrame::ChatCreated { ref chat } = frame {
+                                        let entry = cursors.entry(chat.id).or_insert(0);
+                                        if chat.last_event_seq > *entry {
+                                            *entry = chat.last_event_seq;
                                         }
                                     }
                                     let is_revoked = matches!(frame, ServerWsFrame::SessionRevoked { .. });
@@ -415,6 +425,7 @@ impl WsSyncClient {
     async fn await_hello_ack<S>(
         &self,
         ws_stream: &mut S,
+        event_tx: &mpsc::UnboundedSender<WsSyncEvent>,
         stop_rx: &mut watch::Receiver<bool>,
     ) -> Result<(Vec<ChatSyncSummary>, Vec<Uuid>, Vec<CallSummaryDto>), SessionEnd>
     where
@@ -436,26 +447,43 @@ impl WsSyncClient {
                 next = ws_stream.next() => {
                     match next {
                         Some(Ok(WsMessage::Text(text))) => {
-                            let frame = serde_json::from_str::<ServerWsFrame>(&text)
-                                .map_err(|_| SessionEnd::Reconnect)?;
+                            let frame = match serde_json::from_str::<ServerWsFrame>(&text) {
+                                Ok(frame) => frame,
+                                Err(err) => {
+                                    let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
+                                        "malformed ws hello_ack frame: {err}"
+                                    )));
+                                    return Err(SessionEnd::Reconnect);
+                                }
+                            };
                             match frame {
                                 ServerWsFrame::HelloAck {
                                     chats,
                                     online_user_ids,
                                     active_calls,
                                 } => return Ok((chats, online_user_ids, active_calls)),
-                                ServerWsFrame::SessionRevoked { .. } => return Err(SessionEnd::Stop),
+                                frame @ ServerWsFrame::SessionRevoked { .. } => {
+                                    let _ = event_tx.send(WsSyncEvent::Frame(frame));
+                                    return Err(SessionEnd::Stop);
+                                }
                                 ServerWsFrame::Error { error } => {
                                     if matches!(
                                         error.code,
                                         rudis_proto::ErrorCode::SessionRevoked
                                             | rudis_proto::ErrorCode::UserDisabled
                                     ) {
+                                        let _ = event_tx.send(WsSyncEvent::AuthFailed(error.to_string()));
                                         return Err(SessionEnd::Stop);
                                     }
+                                    let _ = event_tx.send(WsSyncEvent::ProtocolError(error.to_string()));
                                     return Err(SessionEnd::Reconnect);
                                 }
-                                _ => return Err(SessionEnd::Reconnect),
+                                _ => {
+                                    let _ = event_tx.send(WsSyncEvent::ProtocolError(
+                                        "unexpected ws frame while awaiting hello_ack".to_string(),
+                                    ));
+                                    return Err(SessionEnd::Reconnect);
+                                }
                             }
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
@@ -481,12 +509,10 @@ impl WsSyncClient {
         for removed in &plan.removed_chat_ids {
             cursors.remove(removed);
         }
-        for summary in &chats {
-            let entry = cursors.entry(summary.chat_id).or_insert(0);
-            if summary.resync_required || *entry > summary.last_event_seq {
-                *entry = summary.last_event_seq;
-            }
-        }
+        let target_seqs: BTreeMap<Uuid, i64> = chats
+            .iter()
+            .map(|summary| (summary.chat_id, summary.last_event_seq))
+            .collect();
 
         let _ = event_tx.send(WsSyncEvent::HelloAck {
             chats,
@@ -502,9 +528,6 @@ impl WsSyncClient {
 
         match self.http.list_chats().await {
             Ok(reloaded) => {
-                for chat in &reloaded {
-                    cursors.insert(chat.id, chat.last_event_seq);
-                }
                 let _ = event_tx.send(WsSyncEvent::ChatsReloaded(reloaded));
             }
             Err(err) => {
@@ -521,7 +544,13 @@ impl WsSyncClient {
                 .await
             {
                 Ok(page) => {
-                    let _ = event_tx.send(WsSyncEvent::MessagesResynced { chat_id, page });
+                    let synced_event_seq = target_seqs.get(&chat_id).copied().unwrap_or(0);
+                    cursors.insert(chat_id, synced_event_seq);
+                    let _ = event_tx.send(WsSyncEvent::MessagesResynced {
+                        chat_id,
+                        synced_event_seq,
+                        page,
+                    });
                 }
                 Err(err) => {
                     let _ = event_tx.send(WsSyncEvent::ResyncError(format!(

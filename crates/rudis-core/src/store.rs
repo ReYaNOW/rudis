@@ -575,7 +575,9 @@ impl AppState {
         for chat in chats {
             let chat_id = chat.id;
             order.push(chat_id);
-            self.chat_cursors.insert(chat_id, chat.last_event_seq);
+            self.chat_cursors
+                .entry(chat_id)
+                .or_insert(chat.last_event_seq);
             self.chat_members.insert(chat_id, chat.members.clone());
             if let Some(call) = chat.active_call.clone() {
                 self.active_calls_by_chat.insert(chat_id, call);
@@ -695,7 +697,19 @@ impl AppState {
                 removed_chat_ids,
                 resync_chat_ids: _,
             } => {
-                for removed in removed_chat_ids {
+                let server_ids: HashSet<Uuid> = chats.iter().map(|c| c.chat_id).collect();
+                let mut to_remove: HashSet<Uuid> = removed_chat_ids.into_iter().collect();
+                for &id in self.chats.keys() {
+                    if !server_ids.contains(&id) {
+                        to_remove.insert(id);
+                    }
+                }
+                for &id in self.chat_cursors.keys() {
+                    if !server_ids.contains(&id) {
+                        to_remove.insert(id);
+                    }
+                }
+                for removed in to_remove {
                     self.remove_chat(removed);
                 }
                 self.online_user_ids = online_user_ids.into_iter().collect();
@@ -707,10 +721,6 @@ impl AppState {
                 }
 
                 for summary in chats {
-                    let cursor = self.chat_cursors.entry(summary.chat_id).or_insert(0);
-                    if summary.resync_required || *cursor > summary.last_event_seq {
-                        *cursor = summary.last_event_seq;
-                    }
                     if let Some(chat) = self.chats.get_mut(&summary.chat_id) {
                         chat.last_msg_seq = summary.last_msg_seq;
                         chat.unread_count = summary.unread_count;
@@ -725,8 +735,13 @@ impl AppState {
             WsSyncEvent::ChatsReloaded(chats) => {
                 self.replace_chats(chats);
             }
-            WsSyncEvent::MessagesResynced { chat_id, page } => {
+            WsSyncEvent::MessagesResynced {
+                chat_id,
+                synced_event_seq,
+                page,
+            } => {
                 self.replace_chat_messages(chat_id, page);
+                self.chat_cursors.insert(chat_id, synced_event_seq);
             }
             WsSyncEvent::Frame(frame) => {
                 self.apply_server_ws_frame(frame);
@@ -888,7 +903,9 @@ impl AppState {
             ServerWsFrame::ChatCreated { chat } => {
                 let my_id = self.me.as_ref().map(|u| u.id);
                 let chat_id = chat.id;
-                self.chat_cursors.insert(chat_id, chat.last_event_seq);
+                self.chat_cursors
+                    .entry(chat_id)
+                    .or_insert(chat.last_event_seq);
                 self.chat_members.insert(chat_id, chat.members.clone());
                 let summary = chat_dto_to_summary(&chat, my_id, &self.online_user_ids);
                 self.chats.insert(chat_id, summary);
