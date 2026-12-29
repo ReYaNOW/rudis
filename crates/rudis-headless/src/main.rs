@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-const DEFAULT_OUT: &str = "/tmp/rudis-stage0-smoke.png";
+const DEFAULT_OUT_FILE: &str = "rudis-stage0-smoke.png";
 const DEFAULT_WIDTH: u32 = 960;
 const DEFAULT_HEIGHT: u32 = 540;
 const DEFAULT_SCALE: f32 = 2.0;
@@ -18,7 +18,7 @@ struct HeadlessConfig {
 impl Default for HeadlessConfig {
     fn default() -> Self {
         Self {
-            out: PathBuf::from(DEFAULT_OUT),
+            out: std::env::temp_dir().join(DEFAULT_OUT_FILE),
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             scale: DEFAULT_SCALE,

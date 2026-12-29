@@ -51,7 +51,7 @@ pub struct GlExecutor {
     /// unknown (or whose upload failed), so such quads draw nothing and raise
     /// no GL error.
     fallback: glow::Texture,
-    textures: HashMap<u32, glow::Texture>,
+    textures: HashMap<u32, (glow::Texture, u32, u32)>,
     /// `GL_MAX_TEXTURE_SIZE` of the context; larger uploads are dropped.
     max_texture_size: i32,
     u_viewport: Option<glow::UniformLocation>,
@@ -221,7 +221,7 @@ impl GlExecutor {
         gl: &glow::Context,
         atlas: glow::Texture,
         max_texture_size: i32,
-        textures: &mut HashMap<u32, glow::Texture>,
+        textures: &mut HashMap<u32, (glow::Texture, u32, u32)>,
         list: &DrawList,
     ) {
         unsafe {
@@ -237,67 +237,94 @@ impl GlExecutor {
                         {
                             continue;
                         }
-                        let len = u.w as usize * u.h as usize * 4;
-                        let end = u.offset + len;
+                        let Some(end) = (u.w as usize)
+                            .checked_mul(u.h as usize)
+                            .and_then(|n| n.checked_mul(4))
+                            .and_then(|len| u.offset.checked_add(len))
+                        else {
+                            continue;
+                        };
                         let pixels = list.texture_pixels();
                         if end > pixels.len() {
                             continue;
                         }
-                        let tex = match textures.get(&u.tex.0).copied() {
-                            Some(tex) => tex,
-                            None => match gl.create_texture() {
-                                Ok(tex) => {
-                                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                                    gl.tex_parameter_i32(
-                                        glow::TEXTURE_2D,
-                                        glow::TEXTURE_MIN_FILTER,
-                                        glow::LINEAR as i32,
-                                    );
-                                    gl.tex_parameter_i32(
-                                        glow::TEXTURE_2D,
-                                        glow::TEXTURE_MAG_FILTER,
-                                        glow::LINEAR as i32,
-                                    );
-                                    gl.tex_parameter_i32(
-                                        glow::TEXTURE_2D,
-                                        glow::TEXTURE_WRAP_S,
-                                        glow::CLAMP_TO_EDGE as i32,
-                                    );
-                                    gl.tex_parameter_i32(
-                                        glow::TEXTURE_2D,
-                                        glow::TEXTURE_WRAP_T,
-                                        glow::CLAMP_TO_EDGE as i32,
-                                    );
-                                    textures.insert(u.tex.0, tex);
-                                    tex
+                        match textures.get(&u.tex.0).copied() {
+                            Some((tex, prev_w, prev_h)) if prev_w == u.w && prev_h == u.h => {
+                                // Hot path: same dimensions — update in place without
+                                // reallocating storage or stalling on glGetError().
+                                gl.active_texture(glow::TEXTURE1);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                gl.tex_sub_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    0,
+                                    0,
+                                    u.w as i32,
+                                    u.h as i32,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
+                                );
+                            }
+                            existing => {
+                                let tex = match existing {
+                                    Some((tex, _, _)) => tex,
+                                    None => match gl.create_texture() {
+                                        Ok(tex) => {
+                                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                            gl.tex_parameter_i32(
+                                                glow::TEXTURE_2D,
+                                                glow::TEXTURE_MIN_FILTER,
+                                                glow::LINEAR as i32,
+                                            );
+                                            gl.tex_parameter_i32(
+                                                glow::TEXTURE_2D,
+                                                glow::TEXTURE_MAG_FILTER,
+                                                glow::LINEAR as i32,
+                                            );
+                                            gl.tex_parameter_i32(
+                                                glow::TEXTURE_2D,
+                                                glow::TEXTURE_WRAP_S,
+                                                glow::CLAMP_TO_EDGE as i32,
+                                            );
+                                            gl.tex_parameter_i32(
+                                                glow::TEXTURE_2D,
+                                                glow::TEXTURE_WRAP_T,
+                                                glow::CLAMP_TO_EDGE as i32,
+                                            );
+                                            tex
+                                        }
+                                        Err(_) => continue,
+                                    },
+                                };
+                                gl.active_texture(glow::TEXTURE1);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                gl.tex_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    glow::RGBA8 as i32,
+                                    u.w as i32,
+                                    u.h as i32,
+                                    0,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
+                                );
+                                // A texture whose upload failed is incomplete and would
+                                // sample as opaque black; drop it so image quads fall
+                                // back to the transparent 1x1 texture.
+                                let err = gl.get_error();
+                                if err != glow::NO_ERROR {
+                                    gl.delete_texture(tex);
+                                    textures.remove(&u.tex.0);
+                                } else {
+                                    textures.insert(u.tex.0, (tex, u.w, u.h));
                                 }
-                                Err(_) => continue,
-                            },
-                        };
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA8 as i32,
-                            u.w as i32,
-                            u.h as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
-                        );
-                        // A texture whose upload failed is incomplete and would
-                        // sample as opaque black; drop it so image quads fall
-                        // back to the transparent 1x1 texture.
-                        let err = gl.get_error();
-                        if err != glow::NO_ERROR {
-                            gl.delete_texture(tex);
-                            textures.remove(&u.tex.0);
+                            }
                         }
                     }
                     DrawCmd::FreeTexture(id) => {
-                        if let Some(tex) = textures.remove(&id.0) {
+                        if let Some((tex, _, _)) = textures.remove(&id.0) {
                             gl.delete_texture(tex);
                         }
                     }
@@ -408,8 +435,11 @@ impl Executor for GlExecutor {
                                 j += 1;
                             }
                             if let Some(id) = tex {
-                                let bound =
-                                    self.textures.get(&id).copied().unwrap_or(self.fallback);
+                                let bound = self
+                                    .textures
+                                    .get(&id)
+                                    .map(|&(tex, _, _)| tex)
+                                    .unwrap_or(self.fallback);
                                 gl.active_texture(glow::TEXTURE1);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(bound));
                             }
