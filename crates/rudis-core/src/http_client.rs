@@ -122,12 +122,17 @@ enum RefreshResponsePayload {
     Auth(AuthResponse),
 }
 
+struct TokenState {
+    epoch: u64,
+    tokens: Option<SessionTokens>,
+}
+
 /// Thread-safe HTTP client for `rudis-server` with single-flight `POST /auth/refresh`.
 #[derive(Clone)]
 pub struct HttpClient {
     base_url: Url,
     client: reqwest::Client,
-    tokens: Arc<RwLock<Option<SessionTokens>>>,
+    tokens: Arc<RwLock<TokenState>>,
     refresh_lock: Arc<Mutex<()>>,
     on_token_refresh: Arc<RwLock<Option<TokenRefreshHook>>>,
 }
@@ -157,7 +162,10 @@ impl HttpClient {
         Ok(Self {
             base_url,
             client,
-            tokens: Arc::new(RwLock::new(None)),
+            tokens: Arc::new(RwLock::new(TokenState {
+                epoch: 0,
+                tokens: None,
+            })),
             refresh_lock: Arc::new(Mutex::new(())),
             on_token_refresh: Arc::new(RwLock::new(None)),
         })
@@ -192,18 +200,19 @@ impl HttpClient {
         *guard = hook;
     }
 
-    /// Replaces the in-memory session tokens.
+    /// Replaces the in-memory session tokens and advances the session epoch.
     pub async fn set_tokens(&self, tokens: Option<SessionTokens>) {
         let mut guard = self.tokens.write().await;
-        *guard = tokens;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.tokens = tokens;
     }
 
     /// Returns a clone of the current in-memory session tokens, if any.
     pub async fn tokens(&self) -> Option<SessionTokens> {
-        self.tokens.read().await.clone()
+        self.tokens.read().await.tokens.clone()
     }
 
-    /// Clears the in-memory session tokens.
+    /// Clears the in-memory session tokens and advances the session epoch.
     pub async fn clear_tokens(&self) {
         self.set_tokens(None).await;
     }
@@ -306,24 +315,26 @@ impl HttpClient {
 
     /// Calls `POST /api/v1/auth/logout` and always clears local in-memory tokens.
     pub async fn logout(&self) -> Result<(), HttpError> {
-        let current = self.tokens().await;
-        let Some(tokens) = current else {
+        let tokens = {
+            let mut guard = self.tokens.write().await;
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.tokens.take()
+        };
+        let Some(tokens) = tokens else {
             return Ok(());
         };
         let url = self.endpoint(&["api", "v1", "auth", "logout"])?;
         let body = LogoutRequest {
             refresh_token: Some(tokens.refresh_token),
         };
-        let result = self
+        let resp = self
             .client
             .post(url)
             .bearer_auth(&tokens.access_token)
             .json(&body)
             .send()
             .await
-            .map_err(|err| HttpError::Transport(err.to_string()));
-        self.clear_tokens().await;
-        let resp = result?;
+            .map_err(|err| HttpError::Transport(err.to_string()))?;
         parse_empty_response(resp).await
     }
 
@@ -817,7 +828,7 @@ impl HttpClient {
     {
         let attempted_access = {
             let guard = self.tokens.read().await;
-            guard.as_ref().map(|t| t.access_token.clone())
+            guard.tokens.as_ref().map(|t| t.access_token.clone())
         };
         let Some(attempted_access) = attempted_access else {
             return Err(HttpError::NoSession);
@@ -848,7 +859,7 @@ impl HttpClient {
     ) -> Result<SessionTokens, HttpError> {
         let _guard = self.refresh_lock.lock().await;
 
-        let current = self.tokens.read().await.clone();
+        let current = self.tokens.read().await.tokens.clone();
         let Some(current) = current else {
             return Err(HttpError::NoSession);
         };
@@ -861,6 +872,7 @@ impl HttpClient {
     }
 
     async fn execute_refresh(&self, refresh_token: &str) -> Result<SessionTokens, HttpError> {
+        let start_epoch = self.tokens.read().await.epoch;
         let url = self.endpoint(&["api", "v1", "auth", "refresh"])?;
         let req = RefreshRequest {
             refresh_token: refresh_token.to_string(),
@@ -877,7 +889,11 @@ impl HttpClient {
             Ok(parsed) => parsed,
             Err(err) => {
                 if err.is_unauthorized() {
-                    self.clear_tokens().await;
+                    let mut guard = self.tokens.write().await;
+                    if guard.epoch == start_epoch {
+                        guard.epoch = guard.epoch.wrapping_add(1);
+                        guard.tokens = None;
+                    }
                 }
                 return Err(err);
             }
@@ -888,7 +904,14 @@ impl HttpClient {
             RefreshResponsePayload::Auth(auth) => auth.tokens,
         };
         let next = SessionTokens::from(dto);
-        self.set_tokens(Some(next.clone())).await;
+        {
+            let mut guard = self.tokens.write().await;
+            if guard.epoch != start_epoch {
+                return Err(HttpError::NoSession);
+            }
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.tokens = Some(next.clone());
+        }
 
         let hook = self.on_token_refresh.read().await.clone();
         if let Some(callback) = hook {

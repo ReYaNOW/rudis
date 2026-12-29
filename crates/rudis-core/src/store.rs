@@ -1109,12 +1109,13 @@ impl AppState {
 
         let is_own = self.me.as_ref().is_some_and(|u| u.id == msg_sender);
         if let Some(chat) = self.chats.get_mut(&chat_id) {
+            let advances_head = msg_seq > chat.last_msg_seq;
             if msg_seq >= chat.last_msg_seq {
                 chat.last_msg_seq = msg_seq;
                 chat.last_message_preview = Some(msg_preview);
                 chat.last_message_at = Some(msg_created_at);
             }
-            if is_new && !is_own && msg_seq > chat.last_read_seq {
+            if is_new && !is_own && advances_head && msg_seq > chat.last_read_seq {
                 chat.unread_count = chat.unread_count.saturating_add(1);
             }
         }
