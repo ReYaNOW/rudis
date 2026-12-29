@@ -1,0 +1,570 @@
+//! Frozen Stage 1 REST DTOs and query models.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::validation::{
+    DEFAULT_MESSAGES_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_MESSAGES_LIMIT, MAX_SEARCH_LIMIT,
+    ValidationError,
+};
+
+// ---------------------------------------------------------------------------
+// Health & server info
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyStatus {
+    Ok,
+    Degraded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyResponse {
+    pub postgres: DependencyStatus,
+    pub livekit: DependencyStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfoDto {
+    pub server_name: String,
+    pub require_invite_code: bool,
+    pub allow_guest_join: bool,
+    pub max_attachment_bytes: i64,
+    pub proto_version: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Domain enums
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserKind {
+    Registered,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatKind {
+    Dm,
+    Group,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMemberRole {
+    Owner,
+    Member,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentUploadMode {
+    Image,
+    #[default]
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    Dm,
+    Group,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallStatus {
+    Ringing,
+    Active,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallParticipantState {
+    Ringing,
+    Joined,
+    Declined,
+    Left,
+}
+
+// ---------------------------------------------------------------------------
+// Auth & users
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDto {
+    pub id: Uuid,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub kind: UserKind,
+    pub is_admin: bool,
+    pub disabled_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummaryDto {
+    pub id: Uuid,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub kind: UserKind,
+    pub online: bool,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthTokensDto {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in_secs: u64,
+    pub session_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub user: UserDto,
+    pub tokens: AuthTokensDto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+    pub device_label: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestLoginRequest {
+    pub display_name: String,
+    pub device_label: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    pub device_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProfileRequest {
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeGuestRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Chats & members
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMemberDto {
+    pub user_id: Uuid,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub kind: UserKind,
+    pub role: ChatMemberRole,
+    pub online: bool,
+    pub joined_at: DateTime<Utc>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDto {
+    pub id: Uuid,
+    pub kind: ChatKind,
+    pub title: Option<String>,
+    pub members: Vec<ChatMemberDto>,
+    pub last_msg_seq: i64,
+    pub last_event_seq: i64,
+    pub last_read_seq: i64,
+    pub unread_count: u64,
+    pub muted_until: Option<DateTime<Utc>>,
+    pub last_message: Option<MessageDto>,
+    pub active_call: Option<CallSummaryDto>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDmRequest {
+    pub peer_user_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    pub title: String,
+    #[serde(default)]
+    pub member_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateChatRequest {
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddChatMemberRequest {
+    pub user_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkReadRequest {
+    pub last_read_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkReadResponse {
+    pub chat_id: Uuid,
+    pub last_read_seq: i64,
+    pub unread_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuteChatRequest {
+    pub muted_until: Option<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------------------
+// Messages, attachments, reactions, pagination, search
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDto {
+    pub id: Uuid,
+    pub chat_id: Uuid,
+    pub uploader_id: Uuid,
+    pub kind: AttachmentKind,
+    pub original_filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbhash: Option<Vec<u8>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadQuery {
+    #[serde(default)]
+    pub mode: AttachmentUploadMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionDto {
+    pub emoji: String,
+    pub user_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDto {
+    pub id: Uuid,
+    pub chat_id: Uuid,
+    pub seq: i64,
+    pub sender_id: Uuid,
+    pub client_msg_id: Uuid,
+    pub reply_to_id: Option<Uuid>,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentDto>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionDto>,
+    pub created_at: DateTime<Utc>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+/// Pagination query for `GET /api/v1/chats/{chat_id}/messages`.
+///
+/// `before_seq`, `after_seq`, and `around_seq` are mutually exclusive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagesQuery {
+    #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub around_seq: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+impl MessagesQuery {
+    /// Validates mutual exclusivity of cursor parameters, cursor positivity,
+    /// and limit bounds, returning the effective limit (`1..=100`, default 50).
+    pub fn validate(&self) -> Result<u32, ValidationError> {
+        let cursor_count = usize::from(self.before_seq.is_some())
+            + usize::from(self.after_seq.is_some())
+            + usize::from(self.around_seq.is_some());
+        if cursor_count > 1 {
+            return Err(ValidationError::MultipleCursors);
+        }
+        for (field, value) in [
+            ("before_seq", self.before_seq),
+            ("after_seq", self.after_seq),
+            ("around_seq", self.around_seq),
+        ] {
+            if let Some(seq) = value
+                && seq <= 0
+            {
+                return Err(ValidationError::OutOfRangeI64 {
+                    field,
+                    min: 1,
+                    max: i64::MAX,
+                    actual: seq,
+                });
+            }
+        }
+        let limit = self.limit.unwrap_or(DEFAULT_MESSAGES_LIMIT);
+        if !(1..=MAX_MESSAGES_LIMIT).contains(&limit) {
+            return Err(ValidationError::LimitOutOfRange {
+                min: 1,
+                max: MAX_MESSAGES_LIMIT,
+                actual: limit,
+            });
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagesPageResponse {
+    pub messages: Vec<MessageDto>,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageRequest {
+    pub client_msg_id: Uuid,
+    pub body: String,
+    #[serde(default)]
+    pub reply_to_id: Option<Uuid>,
+    #[serde(default)]
+    pub attachment_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditMessageRequest {
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMessagesQuery {
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+impl SearchMessagesQuery {
+    /// Validates search query text and limit bounds, returning the effective limit.
+    pub fn validate(&self) -> Result<u32, ValidationError> {
+        if self.q.trim().is_empty() {
+            return Err(ValidationError::EmptyField("q"));
+        }
+        let limit = self.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
+            return Err(ValidationError::LimitOutOfRange {
+                min: 1,
+                max: MAX_SEARCH_LIMIT,
+                actual: limit,
+            });
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMessagesResponse {
+    pub messages: Vec<MessageDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallParticipantDto {
+    pub user_id: Uuid,
+    pub state: CallParticipantState,
+    pub muted: bool,
+    pub deafened: bool,
+    pub camera_on: bool,
+    pub joined_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSummaryDto {
+    pub id: Uuid,
+    pub chat_id: Uuid,
+    pub kind: CallKind,
+    pub status: CallStatus,
+    pub started_by: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub participants: Vec<CallParticipantDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallDto {
+    pub id: Uuid,
+    pub chat_id: Uuid,
+    pub kind: CallKind,
+    pub status: CallStatus,
+    pub livekit_room: String,
+    pub started_by: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub activated_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub end_reason: Option<String>,
+    pub participants: Vec<CallParticipantDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartCallRequest {
+    #[serde(default)]
+    pub with_video: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTokenResponse {
+    pub call_id: Uuid,
+    pub livekit_url: String,
+    pub token: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartCallResponse {
+    pub call: CallDto,
+    pub livekit_url: String,
+    pub token: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCallStateRequest {
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub deafened: Option<bool>,
+    #[serde(default)]
+    pub camera_on: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSettingsDto {
+    pub require_invite_code: bool,
+    pub allow_guest_join: bool,
+    pub max_attachment_bytes: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminOverviewDto {
+    pub settings: AdminSettingsDto,
+    pub static_invite_code: String,
+    pub total_users: u64,
+    pub active_users: u64,
+    pub online_users: u64,
+    pub active_calls: u64,
+    pub storage_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateStaticInviteResponse {
+    pub static_invite_code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteDto {
+    pub id: Uuid,
+    pub code_preview: String,
+    pub created_by: Uuid,
+    pub max_uses: Option<i32>,
+    pub uses_count: i32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    #[serde(default)]
+    pub max_uses: Option<i32>,
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInviteResponse {
+    pub invite: InviteDto,
+    pub plaintext_code: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAdminSettingsRequest {
+    #[serde(default)]
+    pub require_invite_code: Option<bool>,
+    #[serde(default)]
+    pub allow_guest_join: Option<bool>,
+    #[serde(default)]
+    pub max_attachment_bytes: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAdminUserRequest {
+    #[serde(default)]
+    pub is_admin: Option<bool>,
+    #[serde(default)]
+    pub disabled: Option<bool>,
+}

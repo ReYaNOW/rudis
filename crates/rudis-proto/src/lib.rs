@@ -1,1 +1,592 @@
-//! Shared protocol types for Rudis client and server.
+//! Shared REST, WebSocket, and domain protocol types for Rudis.
+
+pub mod error;
+pub mod models;
+pub mod validation;
+pub mod ws;
+
+pub use error::{ApiError, ErrorCode};
+pub use models::{
+    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind,
+    AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto, CallDto, CallKind,
+    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
+    ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
+    CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
+    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
+    MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
+    ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
+    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
+    StartCallRequest, StartCallResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
+    UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
+    UserKind, UserSummaryDto, WsTicketResponse,
+};
+pub use validation::{
+    DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MESSAGES_LIMIT, DEFAULT_SEARCH_LIMIT,
+    MAX_ATTACHMENT_BYTES_SETTING, MAX_ATTACHMENTS_PER_MSG, MAX_DEVICE_LABEL_LEN, MAX_EMOJI_LEN,
+    MAX_FILENAME_LEN, MAX_GROUP_MEMBERS, MAX_GROUP_TITLE_LEN, MAX_IMAGE_UPLOAD_BYTES,
+    MAX_INVITE_CODE_LEN, MAX_MESSAGE_LEN, MAX_MESSAGES_LIMIT, MAX_PASSWORD_BYTES,
+    MAX_REACTIONS_PER_MSG, MAX_SEARCH_LIMIT, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS,
+    MAX_USERNAME_LEN, MIN_ATTACHMENT_BYTES_SETTING, MIN_DISPLAY_NAME_LEN, MIN_GROUP_TITLE_LEN,
+    MIN_INVITE_CODE_LEN, MIN_PASSWORD_BYTES, MIN_USERNAME_LEN, PROTO_VERSION, ValidationError,
+    canonicalize_invite_code, canonicalize_username, is_single_emoji_cluster, sanitize_filename,
+    validate_device_label, validate_display_name, validate_group_title,
+    validate_max_attachment_bytes, validate_message_body, validate_password,
+    validate_reaction_emoji,
+};
+pub use ws::{ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::{TimeZone, Utc};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sample_ts() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn error_code_serde_roundtrip() {
+        for &code in ErrorCode::ALL {
+            let json = serde_json::to_string(&code).unwrap();
+            let back: ErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, code);
+            assert_eq!(json, format!("\"{code}\""));
+            assert!(code.http_status() >= 400);
+        }
+
+        // ApiError without active_call_id omits the field on the wire.
+        let plain = ApiError::new(ErrorCode::LastAdmin, "cannot remove last admin");
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("active_call_id"));
+        assert_eq!(
+            serde_json::from_str::<ApiError>(&plain_json).unwrap(),
+            plain
+        );
+
+        // DM glare 409 CALL_ALREADY_EXISTS includes active_call_id.
+        let call_id = Uuid::new_v4();
+        let glare = ApiError::call_already_exists("dm call already active", call_id);
+        let glare_json = serde_json::to_string(&glare).unwrap();
+        assert!(glare_json.contains("\"CALL_ALREADY_EXISTS\""));
+        assert!(glare_json.contains(&call_id.to_string()));
+        assert_eq!(
+            serde_json::from_str::<ApiError>(&glare_json).unwrap(),
+            glare
+        );
+
+        // Negative cases: unknown code, non-object JSON, malformed UUID.
+        assert!(serde_json::from_str::<ErrorCode>("\"NO_SUCH_CODE\"").is_err());
+        assert!(serde_json::from_str::<ApiError>("123").is_err());
+        assert!(serde_json::from_str::<ApiError>("not json").is_err());
+        assert!(
+            serde_json::from_str::<ApiError>(
+                r#"{"code":"CALL_ALREADY_EXISTS","message":"x","active_call_id":"not-a-uuid"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ws_frames_serde_roundtrip() {
+        let chat_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let ts = sample_ts();
+
+        let mut cursors = BTreeMap::new();
+        cursors.insert(chat_id, 42);
+
+        let client_frames = vec![
+            ClientWsFrame::Hello {
+                ticket: "ticket-abc".to_owned(),
+                cursors,
+            },
+            ClientWsFrame::Typing { chat_id },
+            ClientWsFrame::Ping { seq: 7 },
+        ];
+        for frame in client_frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            let back: ClientWsFrame = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, frame);
+        }
+
+        let call_summary = CallSummaryDto {
+            id: call_id,
+            chat_id,
+            kind: CallKind::Dm,
+            status: CallStatus::Active,
+            started_by: user_id,
+            started_at: ts,
+            participants: vec![CallParticipantDto {
+                user_id,
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                joined_at: Some(ts),
+            }],
+        };
+
+        let message = MessageDto {
+            id: msg_id,
+            chat_id,
+            seq: 10,
+            sender_id: user_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: "hello".to_owned(),
+            attachments: vec![],
+            reactions: vec![ReactionDto {
+                emoji: "\u{1F44D}".to_owned(),
+                user_ids: vec![user_id],
+            }],
+            created_at: ts,
+            edited_at: None,
+            deleted_at: None,
+        };
+
+        let chat = ChatDto {
+            id: chat_id,
+            kind: ChatKind::Group,
+            title: Some("General".to_owned()),
+            members: vec![ChatMemberDto {
+                user_id,
+                username: Some("alice".to_owned()),
+                display_name: "Alice".to_owned(),
+                kind: UserKind::Registered,
+                role: ChatMemberRole::Owner,
+                online: true,
+                joined_at: ts,
+                last_seen_at: Some(ts),
+            }],
+            last_msg_seq: 10,
+            last_event_seq: 12,
+            last_read_seq: 9,
+            unread_count: 1,
+            muted_until: None,
+            last_message: Some(message.clone()),
+            active_call: Some(call_summary.clone()),
+            created_at: ts,
+        };
+
+        let server_frames = vec![
+            ServerWsFrame::HelloAck {
+                chats: vec![ChatSyncSummary {
+                    chat_id,
+                    last_event_seq: 12,
+                    last_msg_seq: 10,
+                    unread_count: 1,
+                    resync_required: false,
+                }],
+                online_user_ids: vec![user_id],
+                active_calls: vec![call_summary.clone()],
+            },
+            ServerWsFrame::Pong { seq: 7 },
+            ServerWsFrame::Error {
+                error: ApiError::new(ErrorCode::Unauthorized, "invalid ticket"),
+            },
+            ServerWsFrame::MessageCreated {
+                chat_id,
+                event_seq: 13,
+                message: Box::new(message),
+            },
+            ServerWsFrame::MessageEdited {
+                chat_id,
+                event_seq: 14,
+                message_id: msg_id,
+                body: "edited".to_owned(),
+                edited_at: ts,
+            },
+            ServerWsFrame::MessageDeleted {
+                chat_id,
+                event_seq: 15,
+                message_id: msg_id,
+                deleted_at: ts,
+            },
+            ServerWsFrame::ReactionAdded {
+                chat_id,
+                event_seq: 16,
+                message_id: msg_id,
+                user_id,
+                emoji: "\u{2764}\u{FE0F}".to_owned(),
+            },
+            ServerWsFrame::ReactionRemoved {
+                chat_id,
+                event_seq: 17,
+                message_id: msg_id,
+                user_id,
+                emoji: "\u{2764}\u{FE0F}".to_owned(),
+            },
+            ServerWsFrame::ChatUpdated {
+                chat_id,
+                event_seq: 18,
+                title: Some("Renamed".to_owned()),
+            },
+            ServerWsFrame::ChatMemberChanged {
+                chat_id,
+                event_seq: 19,
+                user_id,
+                change: ChatMemberChangeKind::Added,
+                role: Some(ChatMemberRole::Member),
+            },
+            ServerWsFrame::ChatCreated {
+                chat: Box::new(chat),
+            },
+            ServerWsFrame::ReadReceipt {
+                chat_id,
+                last_read_seq: 10,
+                unread_count: 0,
+            },
+            ServerWsFrame::PresenceChanged {
+                user_id,
+                online: false,
+                last_seen_at: Some(ts),
+            },
+            ServerWsFrame::Typing { chat_id, user_id },
+            ServerWsFrame::CallRinging {
+                call: Box::new(call_summary.clone()),
+            },
+            ServerWsFrame::CallUpdated {
+                call: Box::new(call_summary),
+                accepted_session_id: Some(session_id),
+            },
+            ServerWsFrame::CallEnded {
+                call_id,
+                chat_id,
+                end_reason: Some("timeout".to_owned()),
+            },
+            ServerWsFrame::SessionRevoked { session_id },
+        ];
+
+        for frame in server_frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            let back: ServerWsFrame = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, frame);
+        }
+
+        // Persistent vs ephemeral cursor check.
+        let persistent = ServerWsFrame::ChatUpdated {
+            chat_id,
+            event_seq: 99,
+            title: None,
+        };
+        assert_eq!(persistent.persistent_event_cursor(), Some((chat_id, 99)));
+        assert_eq!(
+            ServerWsFrame::Pong { seq: 1 }.persistent_event_cursor(),
+            None
+        );
+
+        // Negative JSON cases for WS frames.
+        assert!(serde_json::from_str::<ClientWsFrame>("[]").is_err());
+        assert!(serde_json::from_str::<ClientWsFrame>(r#"{"type":"unknown"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ClientWsFrame>(r#"{"type":"typing","chat_id":"bad-uuid"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ServerWsFrame>("{broken").is_err());
+    }
+
+    #[test]
+    fn canonicalize_username_valid_and_invalid() {
+        assert_eq!(
+            canonicalize_username("  Alice_01.dev-2  ").unwrap(),
+            "alice_01.dev-2"
+        );
+        assert_eq!(canonicalize_username("abc").unwrap(), "abc");
+        assert_eq!(
+            canonicalize_username(&"a".repeat(32)).unwrap(),
+            "a".repeat(32)
+        );
+
+        assert!(matches!(
+            canonicalize_username(""),
+            Err(ValidationError::EmptyField("username"))
+        ));
+        assert!(matches!(
+            canonicalize_username("   "),
+            Err(ValidationError::EmptyField("username"))
+        ));
+        assert!(matches!(
+            canonicalize_username("ab"),
+            Err(ValidationError::InvalidLength {
+                field: "username",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_username(&"a".repeat(33)),
+            Err(ValidationError::InvalidLength {
+                field: "username",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_username("bad name"),
+            Err(ValidationError::InvalidCharacters {
+                field: "username",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_username("иван"),
+            Err(ValidationError::InvalidCharacters {
+                field: "username",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_username("user\0name"),
+            Err(ValidationError::InvalidCharacters {
+                field: "username",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn sanitize_filename_strips_traversal_and_nul() {
+        assert_eq!(sanitize_filename("photo.png").unwrap(), "photo.png");
+        assert_eq!(
+            sanitize_filename("archive.tar.gz").unwrap(),
+            "archive.tar.gz"
+        );
+        assert_eq!(sanitize_filename("../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(
+            sanitize_filename(r"C:\Windows\System32\..\cmd.exe").unwrap(),
+            "cmd.exe"
+        );
+        assert_eq!(
+            sanitize_filename("bad\0name\r\n.png").unwrap(),
+            "badname.png"
+        );
+        assert_eq!(sanitize_filename("foo..bar.txt").unwrap(), "foo.bar.txt");
+
+        let long_name = format!("{}.txt", "a".repeat(300));
+        let clamped = sanitize_filename(&long_name).unwrap();
+        assert_eq!(clamped.chars().count(), MAX_FILENAME_LEN);
+        assert!(!clamped.contains(".."));
+        assert!(!clamped.contains('\0'));
+
+        assert!(sanitize_filename("").is_err());
+        assert!(sanitize_filename("   ").is_err());
+        assert!(sanitize_filename("..").is_err());
+        assert!(sanitize_filename(".").is_err());
+        assert!(sanitize_filename("../../..").is_err());
+        assert!(sanitize_filename("\0\0/..").is_err());
+    }
+
+    #[test]
+    fn is_single_emoji_cluster_accepts_base_and_zwj_rejects_multi_and_text() {
+        // Base emoji, skin tone, VS16, keycap, ZWJ, regional flag.
+        assert!(is_single_emoji_cluster("\u{1F600}")); // grinning face
+        assert!(is_single_emoji_cluster("\u{1F44D}\u{1F3FD}")); // thumbs up + medium skin tone
+        assert!(is_single_emoji_cluster("\u{2764}\u{FE0F}")); // red heart + VS16
+        assert!(is_single_emoji_cluster("1\u{FE0F}\u{20E3}")); // keycap 1
+        assert!(is_single_emoji_cluster("\u{1F469}\u{200D}\u{1F4BB}")); // woman technologist ZWJ
+        assert!(is_single_emoji_cluster("\u{1F1EF}\u{1F1F5}")); // JP flag
+
+        // Reject empty, plain text, text presentation, >1 cluster, dangling ZWJ, overlong.
+        assert!(!is_single_emoji_cluster(""));
+        assert!(!is_single_emoji_cluster("hello"));
+        assert!(!is_single_emoji_cluster("a\u{1F600}"));
+        assert!(!is_single_emoji_cluster("\u{1F600}a"));
+        assert!(!is_single_emoji_cluster("\u{2764}")); // heart without VS16
+        assert!(!is_single_emoji_cluster("\u{2764}\u{FE0E}")); // text presentation VS15
+        assert!(!is_single_emoji_cluster("\u{1F600}\u{1F600}")); // 2 clusters
+        assert!(!is_single_emoji_cluster("\u{1F1EF}\u{1F1F5}\u{1F1EF}")); // flag + trailing regional
+        assert!(!is_single_emoji_cluster("\u{1F469}\u{200D}")); // dangling ZWJ
+        assert!(validate_reaction_emoji("not-emoji").is_err());
+    }
+
+    #[test]
+    fn messages_query_rejects_multiple_cursors() {
+        let default_q = MessagesQuery::default();
+        assert_eq!(default_q.validate().unwrap(), DEFAULT_MESSAGES_LIMIT);
+
+        let valid_before = MessagesQuery {
+            before_seq: Some(100),
+            limit: Some(25),
+            ..MessagesQuery::default()
+        };
+        assert_eq!(valid_before.validate().unwrap(), 25);
+
+        let valid_after = MessagesQuery {
+            after_seq: Some(10),
+            limit: Some(MAX_MESSAGES_LIMIT),
+            ..MessagesQuery::default()
+        };
+        assert_eq!(valid_after.validate().unwrap(), MAX_MESSAGES_LIMIT);
+
+        let valid_around = MessagesQuery {
+            around_seq: Some(50),
+            limit: None,
+            ..MessagesQuery::default()
+        };
+        assert_eq!(valid_around.validate().unwrap(), DEFAULT_MESSAGES_LIMIT);
+
+        // Mutually exclusive cursors.
+        let both_before_after = MessagesQuery {
+            before_seq: Some(100),
+            after_seq: Some(10),
+            ..MessagesQuery::default()
+        };
+        assert_eq!(
+            both_before_after.validate(),
+            Err(ValidationError::MultipleCursors)
+        );
+
+        let both_before_around = MessagesQuery {
+            before_seq: Some(100),
+            around_seq: Some(50),
+            ..MessagesQuery::default()
+        };
+        assert_eq!(
+            both_before_around.validate(),
+            Err(ValidationError::MultipleCursors)
+        );
+
+        let all_three = MessagesQuery {
+            before_seq: Some(100),
+            after_seq: Some(10),
+            around_seq: Some(50),
+            limit: Some(20),
+        };
+        assert_eq!(all_three.validate(), Err(ValidationError::MultipleCursors));
+
+        // Non-positive cursors and out-of-range limits.
+        let zero_cursor = MessagesQuery {
+            before_seq: Some(0),
+            ..MessagesQuery::default()
+        };
+        assert!(matches!(
+            zero_cursor.validate(),
+            Err(ValidationError::OutOfRangeI64 {
+                field: "before_seq",
+                ..
+            })
+        ));
+
+        let zero_limit = MessagesQuery {
+            limit: Some(0),
+            ..MessagesQuery::default()
+        };
+        assert!(matches!(
+            zero_limit.validate(),
+            Err(ValidationError::LimitOutOfRange { .. })
+        ));
+
+        let huge_limit = MessagesQuery {
+            limit: Some(MAX_MESSAGES_LIMIT + 1),
+            ..MessagesQuery::default()
+        };
+        assert!(matches!(
+            huge_limit.validate(),
+            Err(ValidationError::LimitOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn password_length_validation() {
+        assert!(validate_password("12345678").is_ok());
+        assert!(validate_password(&"p".repeat(128)).is_ok());
+        // 4 Cyrillic chars = 8 UTF-8 bytes -> valid.
+        assert!(validate_password("абвг").is_ok());
+
+        assert!(matches!(
+            validate_password(""),
+            Err(ValidationError::InvalidLength {
+                field: "password",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_password("1234567"),
+            Err(ValidationError::InvalidLength {
+                field: "password",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_password(&"p".repeat(129)),
+            Err(ValidationError::InvalidLength {
+                field: "password",
+                ..
+            })
+        ));
+        // 65 Cyrillic chars = 130 UTF-8 bytes > 128 -> invalid.
+        assert!(matches!(
+            validate_password(&"а".repeat(65)),
+            Err(ValidationError::InvalidLength {
+                field: "password",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn invite_code_canonicalization() {
+        assert_eq!(
+            canonicalize_invite_code("  ab12-cd_34 ").unwrap(),
+            "AB12-CD_34"
+        );
+        assert_eq!(canonicalize_invite_code("abcd").unwrap(), "ABCD");
+
+        assert!(matches!(
+            canonicalize_invite_code(""),
+            Err(ValidationError::EmptyField("invite_code"))
+        ));
+        assert!(matches!(
+            canonicalize_invite_code("abc"),
+            Err(ValidationError::InvalidLength {
+                field: "invite_code",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_invite_code(&"X".repeat(65)),
+            Err(ValidationError::InvalidLength {
+                field: "invite_code",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_invite_code("AB 12"),
+            Err(ValidationError::InvalidCharacters {
+                field: "invite_code",
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_invite_code("AB!12"),
+            Err(ValidationError::InvalidCharacters {
+                field: "invite_code",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn display_name_message_and_admin_validation() {
+        assert_eq!(validate_display_name("  Сергей  ").unwrap(), "Сергей");
+        assert!(validate_display_name("").is_err());
+        assert!(validate_display_name("bad\nname").is_err());
+        assert!(validate_display_name(&"x".repeat(49)).is_err());
+
+        assert!(validate_message_body("hi", 0).is_ok());
+        assert!(validate_message_body("   ", 1).is_ok());
+        assert!(validate_message_body("   ", 0).is_err());
+        assert!(validate_message_body("a\0b", 0).is_err());
+        assert!(validate_message_body(&"a".repeat(MAX_MESSAGE_LEN + 1), 0).is_err());
+        assert!(validate_message_body("hi", MAX_ATTACHMENTS_PER_MSG + 1).is_err());
+
+        assert!(validate_max_attachment_bytes(DEFAULT_MAX_ATTACHMENT_BYTES).is_ok());
+        assert!(validate_max_attachment_bytes(MIN_ATTACHMENT_BYTES_SETTING - 1).is_err());
+        assert!(validate_max_attachment_bytes(MAX_ATTACHMENT_BYTES_SETTING + 1).is_err());
+    }
+}
