@@ -1,0 +1,404 @@
+//! Frozen Stage 1 UI state snapshot and command contract between `rudis-core` and `rudis-ui`.
+//!
+//! This module contains zero dependencies on `rudis-platform`, `winit`, `glow`, or `livekit`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use rudis_media::DecodedRgba;
+use rudis_proto::{
+    AdminOverviewDto, AttachmentDto, AttachmentUploadMode, CallKind, CallParticipantState,
+    CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateInviteRequest,
+    InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::traits::{DeviceId, MediaDevice, VoiceMode};
+
+/// High-level authentication lifecycle phase rendered by the UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthPhase {
+    #[default]
+    LoggedOut,
+    Authenticating,
+    Authenticated,
+}
+
+/// WebSocket synchronization transport state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+}
+
+/// Sidebar/header summary of a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatSummaryView {
+    pub id: Uuid,
+    pub kind: ChatKind,
+    pub title: String,
+    pub raw_title: Option<String>,
+    pub peer_user_id: Option<Uuid>,
+    pub peer_online: bool,
+    pub member_count: usize,
+    pub my_role: Option<ChatMemberRole>,
+    pub last_msg_seq: i64,
+    pub last_read_seq: i64,
+    pub unread_count: u64,
+    pub muted_until: Option<DateTime<Utc>>,
+    pub last_message_preview: Option<String>,
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub active_call_id: Option<Uuid>,
+}
+
+/// Delivery status of an optimistic outbox message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxStatus {
+    Sending,
+    Failed(String),
+}
+
+/// Optimistic in-memory message awaiting server acknowledgment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxItemView {
+    pub client_msg_id: Uuid,
+    pub chat_id: Uuid,
+    pub body: String,
+    pub reply_to_id: Option<Uuid>,
+    pub attachment_ids: Vec<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub status: OutboxStatus,
+}
+
+/// Download/decode lifecycle state for an attachment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttachmentLoadState {
+    #[default]
+    Idle,
+    Loading {
+        progress_pct: Option<u8>,
+    },
+    Ready {
+        local_path: Option<String>,
+    },
+    Failed(String),
+}
+
+/// Per-participant state inside the active call panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallParticipantView {
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub state: CallParticipantState,
+    pub muted: bool,
+    pub deafened: bool,
+    pub camera_on: bool,
+    pub speaking: bool,
+    pub local_volume: f32,
+}
+
+/// State of the single active voice/video call joined by this client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveCallState {
+    pub call_id: Uuid,
+    pub chat_id: Uuid,
+    pub kind: CallKind,
+    pub status: CallStatus,
+    pub started_at: DateTime<Utc>,
+    pub connected: bool,
+    pub reconnecting: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub camera_on: bool,
+    pub participants: Vec<CallParticipantView>,
+}
+
+/// State of an incoming DM call overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingCallState {
+    pub call_id: Uuid,
+    pub chat_id: Uuid,
+    pub caller_id: Uuid,
+    pub caller_name: String,
+    pub with_video: bool,
+    pub received_at: DateTime<Utc>,
+}
+
+/// Live media transport telemetry for the active call.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConnectionQuality {
+    pub rtt_ms: Option<u32>,
+    pub loss_pct: f32,
+    pub transport: String,
+}
+
+/// Local client preferences persisted in `StateStorage`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientSettingsView {
+    pub minimize_to_tray: bool,
+    pub notifications_enabled: bool,
+    pub sounds_enabled: bool,
+    pub voice_mode: VoiceMode,
+    pub vad_threshold: f32,
+    pub ptt_key: String,
+    pub selected_audio_input: Option<DeviceId>,
+    pub selected_audio_output: Option<DeviceId>,
+    pub selected_camera: Option<DeviceId>,
+    #[serde(default)]
+    pub peer_volumes: HashMap<Uuid, f32>,
+}
+
+impl Default for ClientSettingsView {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+            notifications_enabled: true,
+            sounds_enabled: true,
+            voice_mode: VoiceMode::default(),
+            vad_threshold: -42.0,
+            ptt_key: "KeyV".to_string(),
+            selected_audio_input: None,
+            selected_audio_output: None,
+            selected_camera: None,
+            peer_volumes: HashMap::new(),
+        }
+    }
+}
+
+/// Complete immutable snapshot of client state consumed by `rudis-ui`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppStateSnapshot {
+    pub revision: u64,
+    pub auth_phase: AuthPhase,
+    pub ws_state: WsConnectionState,
+    pub server_url: String,
+    pub server_info: Option<ServerInfoDto>,
+    pub auth_error: Option<String>,
+    pub status_banner: Option<String>,
+    pub me: Option<UserDto>,
+    pub directory_users: Vec<UserSummaryDto>,
+    pub chats: Vec<ChatSummaryView>,
+    pub selected_chat_id: Option<Uuid>,
+    pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
+    pub messages: Vec<MessageDto>,
+    pub has_older_messages: bool,
+    pub has_newer_messages: bool,
+    pub outbox: Vec<OutboxItemView>,
+    pub pending_uploads: Vec<AttachmentDto>,
+    pub search_results: Vec<MessageDto>,
+    pub around_seq: Option<i64>,
+    pub decoded_images: HashMap<Uuid, Arc<DecodedRgba>>,
+    pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
+    pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
+    pub active_call: Option<ActiveCallState>,
+    pub incoming_call: Option<IncomingCallState>,
+    pub local_mic_level: f32,
+    pub connection_quality: ConnectionQuality,
+    pub livekit_degraded: bool,
+    pub mic_test_active: bool,
+    pub camera_preview_active: bool,
+    pub audio_inputs: Vec<MediaDevice>,
+    pub audio_outputs: Vec<MediaDevice>,
+    pub cameras: Vec<MediaDevice>,
+    pub settings: ClientSettingsView,
+    pub admin_overview: Option<AdminOverviewDto>,
+    pub admin_invites: Vec<InviteDto>,
+    pub admin_users: Vec<UserDto>,
+    pub last_created_invite_plaintext: Option<String>,
+    pub secret_store_warning: Option<String>,
+    pub online_user_ids: HashSet<Uuid>,
+}
+
+/// Complete closed set of commands sent from `rudis-ui` to `rudis-core`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CoreCommand {
+    // Auth & server discovery
+    ProbeServerInfo {
+        server_url: String,
+    },
+    Register {
+        server_url: String,
+        username: String,
+        display_name: String,
+        password: String,
+        invite_code: Option<String>,
+    },
+    Login {
+        server_url: String,
+        username: String,
+        password: String,
+    },
+    GuestLogin {
+        server_url: String,
+        display_name: String,
+        invite_code: Option<String>,
+    },
+    UpgradeGuest {
+        username: String,
+        password: String,
+        display_name: Option<String>,
+    },
+    Logout,
+
+    // Users, chats & window focus
+    LoadUsers,
+    SelectChat {
+        chat_id: Option<Uuid>,
+    },
+    CreateDm {
+        peer_user_id: Uuid,
+    },
+    CreateGroup {
+        title: String,
+        member_ids: Vec<Uuid>,
+    },
+    RenameGroup {
+        chat_id: Uuid,
+        title: String,
+    },
+    AddMember {
+        chat_id: Uuid,
+        user_id: Uuid,
+    },
+    KickMember {
+        chat_id: Uuid,
+        user_id: Uuid,
+    },
+    LeaveChat {
+        chat_id: Uuid,
+    },
+    MarkRead {
+        chat_id: Uuid,
+        last_read_seq: i64,
+    },
+    SetMute {
+        chat_id: Uuid,
+        muted_until: Option<DateTime<Utc>>,
+    },
+    SetWindowFocused(bool),
+
+    // Messages, search & attachments
+    LoadOlderMessages {
+        chat_id: Uuid,
+    },
+    LoadNewerMessages {
+        chat_id: Uuid,
+    },
+    SendMessage {
+        chat_id: Uuid,
+        body: String,
+        reply_to_id: Option<Uuid>,
+        attachment_ids: Vec<Uuid>,
+    },
+    RetryOutbox {
+        client_msg_id: Uuid,
+    },
+    EditMessage {
+        chat_id: Uuid,
+        message_id: Uuid,
+        body: String,
+    },
+    DeleteMessage {
+        chat_id: Uuid,
+        message_id: Uuid,
+    },
+    ToggleReaction {
+        chat_id: Uuid,
+        message_id: Uuid,
+        emoji: String,
+    },
+    SearchMessages {
+        chat_id: Uuid,
+        query: String,
+    },
+    JumpAroundSeq {
+        chat_id: Uuid,
+        seq: i64,
+    },
+    UploadAttachment {
+        chat_id: Uuid,
+        filename: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+        mode: AttachmentUploadMode,
+    },
+    DownloadAttachment {
+        attachment_id: Uuid,
+        save_path: Option<String>,
+    },
+    RequestImagePreview {
+        attachment_id: Uuid,
+    },
+
+    // Calls, voice/video controls & devices
+    StartCall {
+        chat_id: Uuid,
+        with_video: bool,
+    },
+    AcceptCall {
+        call_id: Uuid,
+        with_video: bool,
+    },
+    DeclineCall {
+        call_id: Uuid,
+    },
+    JoinCall {
+        call_id: Uuid,
+        with_video: bool,
+    },
+    LeaveCall,
+    SetMuted(bool),
+    SetDeafened(bool),
+    SetCameraEnabled(bool),
+    SetVoiceMode(VoiceMode),
+    SetVadThreshold(f32),
+    SetPttActive(bool),
+    SetPeerVolume {
+        user_id: Uuid,
+        gain: f32,
+    },
+    RefreshDevices,
+    SelectDevices {
+        audio_in: Option<DeviceId>,
+        audio_out: Option<DeviceId>,
+        camera: Option<DeviceId>,
+    },
+    SetMicTest(bool),
+    SetCameraPreview(bool),
+
+    // Profile & client settings
+    UpdateProfile {
+        display_name: String,
+    },
+    UpdateClientSettings(ClientSettingsView),
+
+    // Admin panel
+    AdminLoadOverview,
+    AdminUpdateSettings(UpdateAdminSettingsRequest),
+    AdminCreateInvite(CreateInviteRequest),
+    AdminRevokeInvite {
+        invite_id: Uuid,
+    },
+    AdminRotateStaticInvite,
+    AdminSetUserRole {
+        user_id: Uuid,
+        is_admin: bool,
+    },
+    AdminSetUserDisabled {
+        user_id: Uuid,
+        disabled: bool,
+    },
+    AdminRevokeUserSessions {
+        user_id: Uuid,
+    },
+    AdminDeleteUser {
+        user_id: Uuid,
+    },
+}
