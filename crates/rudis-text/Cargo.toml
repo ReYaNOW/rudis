@@ -1,0 +1,14 @@
+[package]
+name = "rudis-text"
+version = "0.1.0"
+edition = "2024"
+description = "Text shaping, paragraph layout, glyph atlas, fallback/emoji hooks, and vector icons for Rudis"
+
+[dependencies]
+rudis-draw = { path = "../rudis-draw" }
+swash = "0.2.10"
+zeno = "0.3.3"
+
+# `build.rs` shares `src/icons/parse.rs`, which validates SVG path `d` with zeno.
+[build-dependencies]
+zeno = "0.3.3"

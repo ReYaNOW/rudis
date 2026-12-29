@@ -1,0 +1,41 @@
+[package]
+name = "rudis-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform desktop window host for Rudis"
+
+[features]
+default = []
+linux-x11 = [
+    "glutin/glx",
+    "glutin/x11",
+    "glutin-winit/glx",
+    "glutin-winit/x11",
+    "winit/x11",
+]
+
+[dependencies]
+rudis-draw = { path = "../rudis-draw" }
+rudis-gl = { path = "../rudis-gl" }
+rudis-platform = { path = "../rudis-platform" }
+rudis-text = { path = "../rudis-text" }
+
+[target.'cfg(target_os = "linux")'.dependencies.winit]
+version = "0.30.13"
+default-features = false
+features = ["wayland"]
+
+[target.'cfg(target_os = "linux")'.dependencies.glutin]
+version = "0.32.3"
+default-features = false
+features = ["egl", "wayland"]
+
+[target.'cfg(target_os = "linux")'.dependencies.glutin-winit]
+version = "0.5.0"
+default-features = false
+features = ["egl", "wayland"]
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+winit = "0.30.13"
+glutin = "0.32.3"
+glutin-winit = "0.5.0"

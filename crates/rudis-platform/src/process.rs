@@ -1,0 +1,904 @@
+use crate::{CURRENT_PLATFORM, PlatformKind};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DROP_GRACE_PERIOD: Duration = Duration::from_millis(200);
+const PROCESS_OUTPUT_CHANNEL_CAPACITY: usize = 256;
+const PROCESS_OUTPUT_LINE_LIMIT: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessOutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// A child process whose complete descendant tree is owned by Rudis.
+///
+/// Unix children are placed in a dedicated process group before `exec`. Windows
+/// children are assigned to a Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping this handle therefore cannot
+/// leave helper processes or their descendants alive.
+pub struct ManagedChild {
+    child: Child,
+    tree: ProcessTree,
+    finished: bool,
+}
+
+impl ManagedChild {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        configure_managed_command(command);
+        let mut child = command.spawn()?;
+        let tree = match ProcessTree::attach_std_child(&child) {
+            Ok(tree) => tree,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            child,
+            tree,
+            finished: false,
+        })
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.finished = true;
+            self.tree.finish_after_owner_exit();
+        }
+        Ok(status)
+    }
+
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(
+                PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    pub fn terminate(&mut self, grace_period: Duration) -> io::Result<()> {
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+
+        self.tree.terminate_gracefully()?;
+        if self.wait_timeout(grace_period)?.is_some() {
+            return Ok(());
+        }
+
+        self.tree.terminate_forcefully()?;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.finished = true;
+        self.tree.finish_after_owner_exit();
+        Ok(())
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.terminate(DROP_GRACE_PERIOD);
+        }
+    }
+}
+
+/// Owns the OS primitive used to terminate a complete process tree.
+pub struct ProcessTree {
+    #[cfg(unix)]
+    process_group: i32,
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(any(unix, windows)))]
+    process_id: u32,
+    active: bool,
+}
+
+// A Windows HANDLE is an owned kernel handle. Moving the owner to another
+// thread is safe; all access is serialized by the containing process handle.
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
+
+impl ProcessTree {
+    fn attach_std_child(child: &Child) -> io::Result<Self> {
+        Self::attach_process_id(child.id())
+    }
+
+    pub fn attach_process_id(process_id: u32) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let process_group = i32::try_from(process_id)
+                .map_err(|_| io::Error::other("process id does not fit in pid_t"))?;
+            Ok(Self {
+                process_group,
+                active: true,
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            windows_process_tree(process_id)
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                process_id,
+                active: true,
+            })
+        }
+    }
+
+    fn terminate(&self, force: bool) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+            signal_process_group(self.process_group, signal)
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = force;
+            terminate_windows_job(self.job, 1)
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self.process_id, force);
+            Ok(())
+        }
+    }
+
+    pub fn terminate_gracefully(&self) -> io::Result<()> {
+        self.terminate(false)
+    }
+
+    pub fn terminate_forcefully(&self) -> io::Result<()> {
+        self.terminate(true)
+    }
+
+    /// The direct process has exited. Kill any descendants that still hold
+    /// inherited pipes or other resources, then disarm PID-based cleanup so a
+    /// later drop cannot target a recycled Unix process-group id.
+    pub(crate) fn finish_after_owner_exit(&mut self) {
+        if !self.active {
+            return;
+        }
+        if self.terminate_forcefully().is_ok() {
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.job);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = signal_process_group(self.process_group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(process_group: i32, signal: i32) -> io::Result<()> {
+    let result = unsafe { libc::kill(-process_group, signal) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_tree(process_id: u32) -> io::Result<ProcessTree> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() || job == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            let error = io::Error::last_os_error();
+            CloseHandle(job);
+            return Err(error);
+        }
+
+        let process = OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            process_id,
+        );
+        if process.is_null() || process == INVALID_HANDLE_VALUE {
+            let error = io::Error::last_os_error();
+            CloseHandle(job);
+            return Err(error);
+        }
+
+        let assigned = AssignProcessToJobObject(job, process);
+        let assign_error = if assigned == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        CloseHandle(process);
+        if let Some(error) = assign_error {
+            CloseHandle(job);
+            return Err(error);
+        }
+
+        Ok(ProcessTree { job, active: true })
+    }
+}
+
+#[cfg(windows)]
+fn terminate_windows_job(
+    job: windows_sys::Win32::Foundation::HANDLE,
+    exit_code: u32,
+) -> io::Result<()> {
+    let result =
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job, exit_code) };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn configure_background_command(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(windows))]
+pub fn configure_background_command(_command: &mut Command) {}
+
+fn configure_managed_command(command: &mut Command) {
+    configure_background_command(command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+pub fn command_for_executable(program: &Path) -> io::Result<Command> {
+    resolve_executable(program.as_os_str())
+        .map(Command::new)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("executable not found: {}", program.display()),
+            )
+        })
+}
+
+pub fn resolve_executable(program: &OsStr) -> Option<PathBuf> {
+    resolve_executable_with(
+        program,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+        CURRENT_PLATFORM,
+    )
+}
+
+pub(crate) fn resolve_executable_with(
+    program: &OsStr,
+    path: Option<&OsStr>,
+    path_ext: Option<&OsStr>,
+    platform: PlatformKind,
+) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+
+    let path = path?;
+    let extensions = executable_extensions_with(path_ext, platform);
+    for directory in std::env::split_paths(path) {
+        let direct = directory.join(candidate);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if platform == PlatformKind::Windows && candidate.extension().is_none() {
+            for extension in &extensions {
+                let mut file_name = candidate.as_os_str().to_os_string();
+                file_name.push(extension);
+                let file = directory.join(file_name);
+                if file.is_file() {
+                    return Some(file);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn executable_extensions_with(path_ext: Option<&OsStr>, platform: PlatformKind) -> Vec<OsString> {
+    if platform != PlatformKind::Windows {
+        return Vec::new();
+    }
+    path_ext
+        .map(|value| {
+            value
+                .to_string_lossy()
+                .split(';')
+                .filter(|extension| !extension.is_empty())
+                .map(|extension| {
+                    if extension.starts_with('.') {
+                        OsString::from(extension)
+                    } else {
+                        OsString::from(format!(".{extension}"))
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|extensions| !extensions.is_empty())
+        .unwrap_or_else(|| {
+            [".COM", ".EXE", ".BAT", ".CMD"]
+                .map(OsString::from)
+                .to_vec()
+        })
+}
+
+pub fn run_command_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    run_command_output_inner(command, timeout, None)
+}
+
+pub fn run_command_output_cancelable(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Output> {
+    run_command_output_inner(command, timeout, Some(cancel))
+}
+
+/// Runs a managed process while forwarding complete output lines as soon as
+/// they are available. Cancellation and timeout terminate the complete process
+/// tree, not only the direct child.
+pub fn run_command_streaming_cancelable<F>(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    mut on_line: F,
+) -> io::Result<ExitStatus>
+where
+    F: FnMut(ProcessOutputStream, String),
+{
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ManagedChild::spawn(command)?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
+    let (tx, rx) = mpsc::sync_channel(PROCESS_OUTPUT_CHANNEL_CAPACITY);
+    let stdout_reader = spawn_line_reader(stdout, ProcessOutputStream::Stdout, tx.clone())?;
+    let stderr_reader = match spawn_line_reader(stderr, ProcessOutputStream::Stderr, tx) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.terminate(DROP_GRACE_PERIOD);
+            let _ = join_line_reader(stdout_reader);
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + timeout;
+
+    let result = loop {
+        drain_process_lines(&rx, &mut on_line);
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.terminate(DROP_GRACE_PERIOD);
+            break Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "process was cancelled",
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.terminate(DROP_GRACE_PERIOD);
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("process exceeded timeout of {} ms", timeout.as_millis()),
+                ));
+            }
+            Ok(None) => thread::sleep(
+                PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(error) => {
+                let _ = child.terminate(DROP_GRACE_PERIOD);
+                break Err(error);
+            }
+        }
+    };
+
+    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+        drain_process_lines(&rx, &mut on_line);
+        thread::sleep(Duration::from_millis(1));
+    }
+    drain_process_lines(&rx, &mut on_line);
+    let stdout_result = join_line_reader(stdout_reader);
+    let stderr_result = join_line_reader(stderr_reader);
+    stdout_result?;
+    stderr_result?;
+    result
+}
+
+/// Result of [`run_command_stdout_with`]: stdout is whatever the caller's reader produced.
+pub struct StreamedOutput<T> {
+    pub status: ExitStatus,
+    pub stdout: T,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a managed process like [`run_command_output`], handing stdout to
+/// `read_stdout` on the reader thread instead of buffering all of it. Whatever
+/// `read_stdout` leaves unread is drained afterwards so the child never blocks
+/// on a full pipe.
+pub fn run_command_stdout_with<T, F>(
+    command: &mut Command,
+    timeout: Duration,
+    read_stdout: F,
+) -> io::Result<StreamedOutput<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ChildStdout) -> T + Send + 'static,
+{
+    run_command_with_stdout_reader(command, timeout, None, move |mut stdout: ChildStdout| {
+        let value = read_stdout(&mut stdout);
+        io::copy(&mut stdout, &mut io::sink())?;
+        Ok(value)
+    })
+}
+
+pub fn run_command_stdout_with_cancelable<T, F>(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    read_stdout: F,
+) -> io::Result<StreamedOutput<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ChildStdout) -> T + Send + 'static,
+{
+    run_command_with_stdout_reader(
+        command,
+        timeout,
+        Some(cancel),
+        move |mut stdout: ChildStdout| {
+            let value = read_stdout(&mut stdout);
+            io::copy(&mut stdout, &mut io::sink())?;
+            Ok(value)
+        },
+    )
+}
+
+fn run_command_output_inner(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Output> {
+    let output = run_command_with_stdout_reader(command, timeout, cancel, read_pipe)?;
+    Ok(Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+fn run_command_with_stdout_reader<T, F>(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    read_stdout: F,
+) -> io::Result<StreamedOutput<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
+{
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ManagedChild::spawn(command)?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
+    let stdout_reader = crate::spawn_named("rudis-process-stdout", move || read_stdout(stdout))?;
+    let stderr_reader = match crate::spawn_named("rudis-process-stderr", move || read_pipe(stderr))
+    {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.terminate(DROP_GRACE_PERIOD);
+            let _ = join_pipe_reader(stdout_reader);
+            return Err(error);
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            let _ = child.terminate(DROP_GRACE_PERIOD);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "process was cancelled",
+            ));
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.terminate(DROP_GRACE_PERIOD);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("process exceeded timeout of {} ms", timeout.as_millis()),
+            ));
+        }
+        thread::sleep(
+            PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    };
+
+    let stdout = join_pipe_reader(stdout_reader)?;
+    let stderr = join_pipe_reader(stderr_reader)?;
+    Ok(StreamedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    pipe.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn join_pipe_reader<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+    handle
+        .join()
+        .map_err(|_| io::Error::other("process output reader panicked"))?
+}
+
+fn spawn_line_reader<R>(
+    mut stream: R,
+    output_stream: ProcessOutputStream,
+    tx: mpsc::SyncSender<(ProcessOutputStream, String)>,
+) -> io::Result<thread::JoinHandle<io::Result<()>>>
+where
+    R: Read + Send + 'static,
+{
+    crate::spawn_named("rudis-process-line-reader", move || {
+        let mut read_buffer = [0u8; 4096];
+        let mut line = Vec::with_capacity(256);
+        let mut truncated = false;
+        loop {
+            let read = stream.read(&mut read_buffer)?;
+            if read == 0 {
+                break;
+            }
+            for byte in &read_buffer[..read] {
+                if *byte == b'\n' {
+                    emit_process_line(&tx, output_stream, &mut line, truncated)?;
+                    truncated = false;
+                } else if line.len() < PROCESS_OUTPUT_LINE_LIMIT {
+                    line.push(*byte);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        if !line.is_empty() || truncated {
+            emit_process_line(&tx, output_stream, &mut line, truncated)?;
+        }
+        Ok(())
+    })
+}
+
+fn emit_process_line(
+    tx: &mpsc::SyncSender<(ProcessOutputStream, String)>,
+    output_stream: ProcessOutputStream,
+    line: &mut Vec<u8>,
+    truncated: bool,
+) -> io::Result<()> {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    let mut text = String::from_utf8_lossy(line).into_owned();
+    if truncated {
+        text.push_str(" … [output line truncated]");
+    }
+    line.clear();
+    tx.send((output_stream, text))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed"))
+}
+
+fn drain_process_lines<F>(rx: &mpsc::Receiver<(ProcessOutputStream, String)>, on_line: &mut F)
+where
+    F: FnMut(ProcessOutputStream, String),
+{
+    while let Ok((stream, line)) = rx.try_recv() {
+        on_line(stream, line);
+    }
+}
+
+fn join_line_reader(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    handle
+        .join()
+        .map_err(|_| io::Error::other("process line reader panicked"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn sh_command() -> Command {
+        command_for_executable(Path::new("sh")).expect("sh must be on PATH")
+    }
+
+    #[test]
+    fn windows_executable_resolution_uses_pathext_without_shelling_out() {
+        let root = std::env::temp_dir().join(format!(
+            "rudis-platform-executable-{}",
+            crate::next_operation_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tool.EXE"), b"").unwrap();
+        let search_path = std::env::join_paths([&root]).unwrap();
+        let resolved = resolve_executable_with(
+            OsStr::new("tool"),
+            Some(search_path.as_os_str()),
+            Some(OsStr::new(".EXE;.CMD")),
+            PlatformKind::Windows,
+        );
+        assert_eq!(resolved, Some(root.join("tool.EXE")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_command_timeout_kills_the_process_group() {
+        let mut command = sh_command();
+        command.args(["-c", "sleep 30 & wait"]);
+        let started = Instant::now();
+        let error = run_command_output(&mut command, Duration::from_millis(80)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_child_exit_reaps_background_descendants() {
+        let root = std::env::temp_dir().join(format!(
+            "rudis-platform-process-tree-{}",
+            crate::next_operation_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("orphan-marker");
+
+        let mut command = sh_command();
+        command
+            .arg("-c")
+            .arg(r#"(sleep 0.2; printf orphan > "$1") & exit 0"#)
+            .arg("rudis-process-test")
+            .arg(&marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut command).unwrap();
+        assert!(
+            child
+                .wait_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_some()
+        );
+
+        thread::sleep(Duration::from_millis(350));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_command_collects_stdout_stderr_and_status() {
+        let mut command = sh_command();
+        command.args(["-c", "printf out; printf err >&2; exit 7"]);
+        let output = run_command_output(&mut command, Duration::from_secs(2)).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_reader_command_drains_what_the_reader_leaves_unread() {
+        let mut command = sh_command();
+        command.args([
+            "-c",
+            "printf head; head -c 1048576 /dev/zero; printf err >&2; exit 3",
+        ]);
+        let output = run_command_stdout_with(&mut command, Duration::from_secs(5), |stdout| {
+            let mut head = [0u8; 4];
+            Read::read_exact(stdout, &mut head).map(|()| head)
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(&output.stdout.unwrap(), b"head");
+        assert_eq!(output.stderr, b"err");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_streaming_command_forwards_stdout_and_stderr_lines() {
+        let cancel = AtomicBool::new(false);
+        let mut command = sh_command();
+        command.args([
+            "-c",
+            "printf 'first\\n'; printf 'problem\\r\\n' >&2; printf 'last'",
+        ]);
+        let mut lines = Vec::new();
+        let status = run_command_streaming_cancelable(
+            &mut command,
+            Duration::from_secs(2),
+            &cancel,
+            |stream, line| lines.push((stream, line)),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(lines.contains(&(ProcessOutputStream::Stdout, "first".to_string())));
+        assert!(lines.contains(&(ProcessOutputStream::Stderr, "problem".to_string())));
+        assert!(lines.contains(&(ProcessOutputStream::Stdout, "last".to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_streaming_command_bounds_a_single_unterminated_line() {
+        let cancel = AtomicBool::new(false);
+        let mut command = sh_command();
+        command.args([
+            "-c",
+            "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i + 1)); done",
+        ]);
+        let mut lines = Vec::new();
+        let status = run_command_streaming_cancelable(
+            &mut command,
+            Duration::from_secs(3),
+            &cancel,
+            |stream, line| lines.push((stream, line)),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, ProcessOutputStream::Stdout);
+        assert!(lines[0].1.ends_with("[output line truncated]"));
+        assert!(lines[0].1.len() < 17_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_commands_terminate_the_process_tree() {
+        use std::sync::Arc;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_for_thread.store(true, Ordering::Release);
+        });
+        let mut command = sh_command();
+        command.args(["-c", "printf 'started\\n'; sleep 30 & wait"]);
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        let error = run_command_streaming_cancelable(
+            &mut command,
+            Duration::from_secs(5),
+            &cancel,
+            |stream, line| lines.push((stream, line)),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(lines.contains(&(ProcessOutputStream::Stdout, "started".to_string())));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_for_thread.store(true, Ordering::Release);
+        });
+        let mut command = sh_command();
+        command.args(["-c", "sleep 30 & wait"]);
+        let started = Instant::now();
+        let error = run_command_output_cancelable(&mut command, Duration::from_secs(5), &cancel)
+            .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_background_command_configuration_is_available() {
+        let mut command = Command::new("cmd.exe");
+        configure_background_command(&mut command);
+    }
+}

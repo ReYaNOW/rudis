@@ -1,0 +1,9 @@
+[package]
+name = "rudis-gl"
+version = "0.1.0"
+edition = "2024"
+description = "OpenGL 3.3 Core / OpenGL ES 3.0 DrawList executor on glow"
+
+[dependencies]
+rudis-draw = { path = "../rudis-draw" }
+glow = "0.18"

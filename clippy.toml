@@ -1,0 +1,11 @@
+too-many-lines-threshold = 200
+cognitive-complexity-threshold = 40
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "route through rudis-platform (ManagedChild / run_command_output)" },
+    { path = "std::process::Command::output", reason = "route through rudis-platform (ManagedChild / run_command_output)" },
+    { path = "std::process::Command::status", reason = "route through rudis-platform (ManagedChild / run_command_output)" },
+    { path = "std::env::set_var", reason = "route through rudis-platform; do not mutate process-wide environment directly" },
+    { path = "std::env::remove_var", reason = "route through rudis-platform; do not mutate process-wide environment directly" },
+]

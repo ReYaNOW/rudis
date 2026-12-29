@@ -1,0 +1,17 @@
+[package]
+name = "rudis-media"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust media codecs: ThumbHash and progressive JXL decoding"
+
+[features]
+default = []
+toc = ["dep:jxl-oxide"]
+
+[dependencies]
+jxl = "0.8.0"
+thumbhash = "0.1.0"
+jxl-oxide = { version = "0.12.6", default-features = false, optional = true }
+
+[dev-dependencies]
+rudis-platform = { path = "../rudis-platform", default-features = false }

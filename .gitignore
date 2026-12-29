@@ -1,0 +1,13 @@
+target/
+dist/
+*.apk
+android/target/
+android/.cache/
+.worktrees/
+.superpowers/
+.claude/
+.DS_Store
+*.orig
+*.tmp
+__pycache__/
+*.pyc

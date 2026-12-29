@@ -1,0 +1,7 @@
+too-many-lines-threshold = 200
+cognitive-complexity-threshold = 40
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# rudis-platform is the OS process and environment boundary itself; all other
+# workspace crates inherit the root clippy.toml which disallows raw Command/env calls.
+disallowed-methods = []

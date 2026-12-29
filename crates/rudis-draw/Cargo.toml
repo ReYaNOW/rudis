@@ -1,0 +1,8 @@
+[package]
+name = "rudis-draw"
+version = "0.1.0"
+edition = "2024"
+description = "Backend-neutral drawing command list shared by Rudis UI and graphics executors"
+
+[dependencies]
+bytemuck = "1.25"

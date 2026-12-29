@@ -1,0 +1,20 @@
+[package]
+name = "rudis-headless"
+version = "0.1.0"
+edition = "2024"
+description = "Surfaceless EGL offscreen renderer and PNG smoke harness for Rudis"
+
+[lib]
+name = "rudis_headless"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rudis-headless"
+path = "src/main.rs"
+
+[dependencies]
+rudis-draw = { path = "../rudis-draw" }
+rudis-gl = { path = "../rudis-gl" }
+rudis-text = { path = "../rudis-text" }
+libc = "0.2"
+png = "0.18"
