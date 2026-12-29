@@ -17,6 +17,13 @@ Parallel tracks and narrow builds:
 - Keep a single owner per wave for `Cargo.toml`, `Cargo.lock`, and `migrations/`.
 - `cargo check -p rudis-desktop --no-default-features` — fast UI iteration without WebRTC (once the `rtc` feature is added).
 
+Build and test resource hygiene:
+
+- Run every `cargo`/`make` command under `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3` so at most one build or test run executes at a time (parallel workers only edit code and wait for the lock).
+- Always set `CARGO_TARGET_DIR=/home/reyan/projects/rudis/target`, `CARGO_BUILD_JOBS=4`, and pass `--test-threads=4` to test binaries; never create per-worktree `target/` directories (raise `CARGO_BUILD_JOBS` only on explicit user request).
+- Keep consistent fast-link debug flags across waves: `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only`, and `RUSTFLAGS="-C link-arg=-fuse-ld=mold"`.
+- Force software Mesa rendering (`LIBGL_ALWAYS_SOFTWARE=1`) for `rudis-headless` and all EGL tests so host GPU workloads are not disturbed.
+
 UI, build, and runtime checks:
 
 - `make headless-smoke` — render a smoke PNG via `rudis-headless` to `/tmp/rudis-stage0-smoke.png` (visual UI verification requires opening PNGs at `2560x1440` scale `1.333` by eye)
