@@ -138,6 +138,34 @@ pub async fn list_invites(
     Ok(Json(invites))
 }
 
+const MAX_INVITE_EXPIRES_IN_HOURS: u32 = 87_600;
+
+fn resolve_invite_expires_at(
+    now: DateTime<Utc>,
+    expires_in_hours: Option<u32>,
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    match expires_in_hours {
+        None => Ok(None),
+        Some(0) => Err(AppError::new(
+            ErrorCode::ValidationError,
+            "expires_in_hours must be positive",
+        )),
+        Some(hours) if hours > MAX_INVITE_EXPIRES_IN_HOURS => Err(AppError::new(
+            ErrorCode::ValidationError,
+            "expires_in_hours is out of range",
+        )),
+        Some(hours) => Duration::try_hours(i64::from(hours))
+            .and_then(|d| now.checked_add_signed(d))
+            .map(Some)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ValidationError,
+                    "expires_in_hours is out of range",
+                )
+            }),
+    }
+}
+
 /// `POST /api/v1/admin/invites` — creates a limited/one-time invite and returns plaintext once.
 pub async fn create_invite(
     State(state): State<AppState>,
@@ -152,16 +180,7 @@ pub async fn create_invite(
             "max_uses must be positive",
         ));
     }
-    let expires_at = match req.expires_in_hours {
-        Some(0) => {
-            return Err(AppError::new(
-                ErrorCode::ValidationError,
-                "expires_in_hours must be positive",
-            ));
-        }
-        Some(hours) => Some(Utc::now() + Duration::hours(i64::from(hours))),
-        None => None,
-    };
+    let expires_at = resolve_invite_expires_at(Utc::now(), req.expires_in_hours)?;
 
     let plaintext_code = generate_invite_code();
     let code_hash = sha256_bytes(&plaintext_code);
@@ -273,6 +292,12 @@ pub async fn patch_user(
 ) -> Result<Json<UserDto>, AppError> {
     let mut tx = state.pool.begin().await?;
 
+    // Serialize admin/user status mutations to prevent AB-BA deadlocks with
+    // `ensure_not_last_active_admin` when two admins modify each other concurrently.
+    sqlx::query("SELECT id FROM server_settings WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+
     let target = sqlx::query(
         "SELECT id, kind, is_admin, disabled_at \
          FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -368,6 +393,12 @@ pub async fn delete_user(
 ) -> Result<StatusCode, AppError> {
     let mut tx = state.pool.begin().await?;
 
+    // Serialize admin/user status mutations to prevent AB-BA deadlocks with
+    // `ensure_not_last_active_admin` when two admins modify each other concurrently.
+    sqlx::query("SELECT id FROM server_settings WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+
     let target = sqlx::query(
         "SELECT id, is_admin, disabled_at \
          FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -406,6 +437,7 @@ async fn ensure_not_last_active_admin(conn: &mut PgConnection) -> Result<(), App
     let active_admin_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM users \
          WHERE is_admin = TRUE AND disabled_at IS NULL AND deleted_at IS NULL \
+         ORDER BY id ASC \
          FOR UPDATE",
     )
     .fetch_all(conn)
@@ -463,8 +495,8 @@ async fn cleanup_group_memberships(
     user_id: Uuid,
     effects: &mut DeactivationEffects,
 ) -> Result<(), AppError> {
-    let memberships = sqlx::query(
-        "SELECT m.chat_id, m.role \
+    let chat_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.chat_id \
          FROM chat_members m \
          JOIN chats c ON c.id = m.chat_id \
          WHERE m.user_id = $1 AND m.left_at IS NULL AND c.kind = 'group' \
@@ -474,10 +506,7 @@ async fn cleanup_group_memberships(
     .fetch_all(&mut *conn)
     .await?;
 
-    for row in memberships {
-        let chat_id: Uuid = row.try_get("chat_id")?;
-        let role: String = row.try_get("role")?;
-
+    for chat_id in chat_ids {
         let mut last_event_seq: i64 = sqlx::query_scalar(
             "SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1 FOR UPDATE",
         )
@@ -485,11 +514,18 @@ async fn cleanup_group_memberships(
         .fetch_one(&mut *conn)
         .await?;
 
-        sqlx::query("UPDATE chat_members SET left_at = now() WHERE chat_id = $1 AND user_id = $2")
-            .bind(chat_id)
-            .bind(user_id)
-            .execute(&mut *conn)
-            .await?;
+        let Some(role): Option<String> = sqlx::query_scalar(
+            "UPDATE chat_members SET left_at = now() \
+             WHERE chat_id = $1 AND user_id = $2 AND left_at IS NULL \
+             RETURNING role",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            continue;
+        };
 
         last_event_seq = last_event_seq.saturating_add(1);
         let removed_frame = ServerWsFrame::ChatMemberChanged {
@@ -760,4 +796,43 @@ fn row_to_invite_dto(row: &sqlx::postgres::PgRow) -> Result<InviteDto, AppError>
         revoked_at: row.try_get("revoked_at")?,
         created_at: row.try_get("created_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_invite_expires_at_validates_bounds_without_panicking() {
+        let now = Utc::now();
+
+        assert_eq!(resolve_invite_expires_at(now, None).expect("none"), None);
+
+        let err_zero = resolve_invite_expires_at(now, Some(0)).expect_err("zero");
+        assert_eq!(err_zero.0.code, ErrorCode::ValidationError);
+
+        let valid = resolve_invite_expires_at(now, Some(24))
+            .expect("24h")
+            .expect("some");
+        assert_eq!(valid, now + Duration::hours(24));
+
+        let max_valid = resolve_invite_expires_at(now, Some(MAX_INVITE_EXPIRES_IN_HOURS))
+            .expect("max bound")
+            .expect("some");
+        assert_eq!(
+            max_valid,
+            now + Duration::hours(i64::from(MAX_INVITE_EXPIRES_IN_HOURS))
+        );
+
+        let err_above = resolve_invite_expires_at(now, Some(MAX_INVITE_EXPIRES_IN_HOURS + 1))
+            .expect_err("above max");
+        assert_eq!(err_above.0.code, ErrorCode::ValidationError);
+
+        let err_u32_max = resolve_invite_expires_at(now, Some(u32::MAX)).expect_err("u32::MAX");
+        assert_eq!(err_u32_max.0.code, ErrorCode::ValidationError);
+
+        let err_overflow =
+            resolve_invite_expires_at(DateTime::<Utc>::MAX_UTC, Some(1)).expect_err("overflow");
+        assert_eq!(err_overflow.0.code, ErrorCode::ValidationError);
+    }
 }

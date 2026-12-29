@@ -1120,3 +1120,368 @@ async fn negative_inputs_invalid_json_password_and_expired_jwt(pool: PgPool) {
         .expect("forged jwt");
     assert_eq!(forged_resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn create_invite_rejects_out_of_range_expires_in_hours(pool: PgPool) {
+    let srv = spawn_server(
+        pool.clone(),
+        Vec::new(),
+        Arc::new(NoopLiveKitClient::healthy()),
+        Arc::new(NoopEventHub),
+    )
+    .await;
+
+    seed_admin(&pool, "invite_bounds_admin", "admin-password-123").await;
+    let admin: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&LoginRequest {
+            username: "invite_bounds_admin".to_owned(),
+            password: "admin-password-123".to_owned(),
+            device_label: "AdminPC".to_owned(),
+        })
+        .send()
+        .await
+        .expect("login")
+        .json()
+        .await
+        .expect("json");
+
+    for bad_hours in [0_u32, 87_601_u32, u32::MAX] {
+        let resp = srv
+            .client
+            .post(format!("{}/api/v1/admin/invites", srv.base_url))
+            .bearer_auth(&admin.tokens.access_token)
+            .json(&CreateInviteRequest {
+                max_uses: Some(1),
+                expires_in_hours: Some(bad_hours),
+            })
+            .send()
+            .await
+            .expect("create invite");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: ApiError = resp.json().await.expect("err");
+        assert_eq!(err.code, ErrorCode::ValidationError);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_admin_demote_and_delete_preserves_last_admin_without_deadlock(pool: PgPool) {
+    let srv = spawn_server(
+        pool.clone(),
+        Vec::new(),
+        Arc::new(NoopLiveKitClient::healthy()),
+        Arc::new(NoopEventHub),
+    )
+    .await;
+
+    let admin_a_id = seed_admin(&pool, "admin_race_a", "admin-password-123").await;
+    let admin_b_id = seed_admin(&pool, "admin_race_b", "admin-password-123").await;
+
+    let admin_a: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&LoginRequest {
+            username: "admin_race_a".to_owned(),
+            password: "admin-password-123".to_owned(),
+            device_label: "AdminA".to_owned(),
+        })
+        .send()
+        .await
+        .expect("login a")
+        .json()
+        .await
+        .expect("json a");
+
+    let admin_b: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&LoginRequest {
+            username: "admin_race_b".to_owned(),
+            password: "admin-password-123".to_owned(),
+            device_label: "AdminB".to_owned(),
+        })
+        .send()
+        .await
+        .expect("login b")
+        .json()
+        .await
+        .expect("json b");
+
+    // Admin A demotes B while Admin B deletes A concurrently.
+    let req_demote_b = srv
+        .client
+        .patch(format!("{}/api/v1/admin/users/{admin_b_id}", srv.base_url))
+        .bearer_auth(&admin_a.tokens.access_token)
+        .json(&UpdateAdminUserRequest {
+            is_admin: Some(false),
+            disabled: None,
+        })
+        .send();
+
+    let req_delete_a = srv
+        .client
+        .delete(format!("{}/api/v1/admin/users/{admin_a_id}", srv.base_url))
+        .bearer_auth(&admin_b.tokens.access_token)
+        .send();
+
+    let (resp_b, resp_a) = tokio::join!(req_demote_b, req_delete_a);
+    let resp_b = resp_b.expect("resp b");
+    let resp_a = resp_a.expect("resp a");
+
+    let status_b = resp_b.status();
+    let status_a = resp_a.status();
+
+    let ok_and_conflict = (status_b == StatusCode::OK && status_a == StatusCode::CONFLICT)
+        || (status_b == StatusCode::CONFLICT && status_a == StatusCode::NO_CONTENT);
+    assert!(
+        ok_and_conflict,
+        "expected one success and one 409 LAST_ADMIN without deadlock, got patch={status_b} delete={status_a}"
+    );
+
+    if status_b == StatusCode::CONFLICT {
+        let err: ApiError = resp_b.json().await.expect("err b");
+        assert_eq!(err.code, ErrorCode::LastAdmin);
+    }
+    if status_a == StatusCode::CONFLICT {
+        let err: ApiError = resp_a.json().await.expect("err a");
+        assert_eq!(err.code, ErrorCode::LastAdmin);
+    }
+
+    let remaining_admins: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users \
+         WHERE is_admin = TRUE AND disabled_at IS NULL AND deleted_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count admins");
+    assert_eq!(remaining_admins, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn cleanup_group_memberships_skips_already_left_and_uses_fresh_role(pool: PgPool) {
+    let srv = spawn_server(
+        pool.clone(),
+        Vec::new(),
+        Arc::new(NoopLiveKitClient::healthy()),
+        Arc::new(NoopEventHub),
+    )
+    .await;
+
+    let admin_id = seed_admin(&pool, "group_cleanup_admin", "admin-password-123").await;
+    let admin: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&LoginRequest {
+            username: "group_cleanup_admin".to_owned(),
+            password: "admin-password-123".to_owned(),
+            device_label: "AdminPC".to_owned(),
+        })
+        .send()
+        .await
+        .expect("login")
+        .json()
+        .await
+        .expect("json");
+
+    // Register two regular users.
+    let target_left: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/register", srv.base_url))
+        .json(&RegisterRequest {
+            username: "target_already_left".to_owned(),
+            display_name: "Left".to_owned(),
+            password: "user-password-123".to_owned(),
+            device_label: "PC".to_owned(),
+            invite_code: Some(srv.static_invite.clone()),
+        })
+        .send()
+        .await
+        .expect("register left")
+        .json()
+        .await
+        .expect("json left");
+
+    let target_promoted: AuthResponse = srv
+        .client
+        .post(format!("{}/api/v1/auth/register", srv.base_url))
+        .json(&RegisterRequest {
+            username: "target_promoted".to_owned(),
+            display_name: "Promoted".to_owned(),
+            password: "user-password-123".to_owned(),
+            device_label: "PC".to_owned(),
+            invite_code: Some(srv.static_invite.clone()),
+        })
+        .send()
+        .await
+        .expect("register promoted")
+        .json()
+        .await
+        .expect("json promoted");
+
+    // Case 1: user leaves concurrently while ban waits on `chat_sequences FOR UPDATE`.
+    let group_left = Uuid::new_v4();
+    sqlx::query("INSERT INTO chats (id, kind, title, created_by) VALUES ($1, 'group', 'G1', $2)")
+        .bind(group_left)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .expect("group_left");
+    sqlx::query("INSERT INTO chat_sequences (chat_id) VALUES ($1)")
+        .bind(group_left)
+        .execute(&pool)
+        .await
+        .expect("seq1");
+    sqlx::query(
+        "INSERT INTO chat_members (chat_id, user_id, role) \
+         VALUES ($1, $2, 'owner'), ($1, $3, 'member')",
+    )
+    .bind(group_left)
+    .bind(admin_id)
+    .bind(target_left.user.id)
+    .execute(&pool)
+    .await
+    .expect("members1");
+
+    let mut tx_lock1 = pool.begin().await.expect("tx1");
+    let _: i64 = sqlx::query_scalar(
+        "SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1 FOR UPDATE",
+    )
+    .bind(group_left)
+    .fetch_one(&mut *tx_lock1)
+    .await
+    .expect("lock seq1");
+
+    let ban_client = srv.client.clone();
+    let ban_url = format!(
+        "{}/api/v1/admin/users/{}",
+        srv.base_url, target_left.user.id
+    );
+    let ban_token = admin.tokens.access_token.clone();
+    let ban_task = tokio::spawn(async move {
+        ban_client
+            .patch(ban_url)
+            .bearer_auth(ban_token)
+            .json(&UpdateAdminUserRequest {
+                is_admin: None,
+                disabled: Some(true),
+            })
+            .send()
+            .await
+            .expect("ban left")
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    sqlx::query("UPDATE chat_members SET left_at = now() WHERE chat_id = $1 AND user_id = $2")
+        .bind(group_left)
+        .bind(target_left.user.id)
+        .execute(&mut *tx_lock1)
+        .await
+        .expect("concurrent leave");
+    tx_lock1.commit().await.expect("commit tx1");
+
+    let ban_resp = ban_task.await.expect("join ban1");
+    assert_eq!(ban_resp.status(), StatusCode::OK);
+
+    let seq1: i64 =
+        sqlx::query_scalar("SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1")
+            .bind(group_left)
+            .fetch_one(&pool)
+            .await
+            .expect("read seq1");
+    let events1: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_events WHERE chat_id = $1")
+        .bind(group_left)
+        .fetch_one(&pool)
+        .await
+        .expect("count events1");
+    assert_eq!(
+        seq1, 0,
+        "already-left member must not advance chat_sequences"
+    );
+    assert_eq!(events1, 0, "already-left member must not emit chat_events");
+
+    // Case 2: user is promoted to owner concurrently before ban acquires `chat_sequences FOR UPDATE`.
+    let group_owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO chats (id, kind, title, created_by) VALUES ($1, 'group', 'G2', $2)")
+        .bind(group_owner)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .expect("group_owner");
+    sqlx::query("INSERT INTO chat_sequences (chat_id) VALUES ($1)")
+        .bind(group_owner)
+        .execute(&pool)
+        .await
+        .expect("seq2");
+    sqlx::query(
+        "INSERT INTO chat_members (chat_id, user_id, role) \
+         VALUES ($1, $2, 'owner'), ($1, $3, 'member')",
+    )
+    .bind(group_owner)
+    .bind(admin_id)
+    .bind(target_promoted.user.id)
+    .execute(&pool)
+    .await
+    .expect("members2");
+
+    let mut tx_lock2 = pool.begin().await.expect("tx2");
+    let _: i64 = sqlx::query_scalar(
+        "SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1 FOR UPDATE",
+    )
+    .bind(group_owner)
+    .fetch_one(&mut *tx_lock2)
+    .await
+    .expect("lock seq2");
+
+    let ban_client2 = srv.client.clone();
+    let ban_url2 = format!(
+        "{}/api/v1/admin/users/{}",
+        srv.base_url, target_promoted.user.id
+    );
+    let ban_token2 = admin.tokens.access_token.clone();
+    let ban_task2 = tokio::spawn(async move {
+        ban_client2
+            .patch(ban_url2)
+            .bearer_auth(ban_token2)
+            .json(&UpdateAdminUserRequest {
+                is_admin: None,
+                disabled: Some(true),
+            })
+            .send()
+            .await
+            .expect("ban promoted")
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    sqlx::query("UPDATE chat_members SET role = 'member' WHERE chat_id = $1 AND user_id = $2")
+        .bind(group_owner)
+        .bind(admin_id)
+        .execute(&mut *tx_lock2)
+        .await
+        .expect("demote admin");
+    sqlx::query("UPDATE chat_members SET role = 'owner' WHERE chat_id = $1 AND user_id = $2")
+        .bind(group_owner)
+        .bind(target_promoted.user.id)
+        .execute(&mut *tx_lock2)
+        .await
+        .expect("promote target");
+    tx_lock2.commit().await.expect("commit tx2");
+
+    let ban_resp2 = ban_task2.await.expect("join ban2");
+    assert_eq!(ban_resp2.status(), StatusCode::OK);
+
+    let admin_role: String =
+        sqlx::query_scalar("SELECT role FROM chat_members WHERE chat_id = $1 AND user_id = $2")
+            .bind(group_owner)
+            .bind(admin_id)
+            .fetch_one(&pool)
+            .await
+            .expect("admin role");
+    assert_eq!(
+        admin_role, "owner",
+        "fresh RETURNING role must trigger owner transfer back to remaining member"
+    );
+}
