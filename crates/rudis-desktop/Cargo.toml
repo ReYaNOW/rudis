@@ -5,7 +5,8 @@ edition = "2024"
 description = "Cross-platform desktop window host for Rudis"
 
 [features]
-default = []
+default = ["rtc"]
+rtc = ["dep:rudis-rtc"]
 linux-x11 = [
     "glutin/glx",
     "glutin/x11",
@@ -15,10 +16,20 @@ linux-x11 = [
 ]
 
 [dependencies]
+rudis-core = { path = "../rudis-core" }
 rudis-draw = { path = "../rudis-draw" }
 rudis-gl = { path = "../rudis-gl" }
+rudis-media = { path = "../rudis-media" }
 rudis-platform = { path = "../rudis-platform" }
+rudis-proto = { path = "../rudis-proto" }
+rudis-rtc = { path = "../rudis-rtc", optional = true }
 rudis-text = { path = "../rudis-text" }
+rudis-ui = { path = "../rudis-ui" }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies.winit]
 version = "0.30.13"

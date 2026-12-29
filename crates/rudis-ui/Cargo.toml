@@ -1,0 +1,16 @@
+[package]
+name = "rudis-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Platform-independent UI state, layout, and rendering for Rudis"
+
+[dependencies]
+chrono = { workspace = true }
+rudis-core = { path = "../rudis-core" }
+rudis-draw = { path = "../rudis-draw" }
+rudis-media = { path = "../rudis-media" }
+rudis-proto = { path = "../rudis-proto" }
+rudis-text = { path = "../rudis-text" }
+url = { workspace = true }
+uuid = { workspace = true }

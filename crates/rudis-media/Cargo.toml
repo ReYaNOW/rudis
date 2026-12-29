@@ -9,6 +9,8 @@ default = []
 toc = ["dep:jxl-oxide"]
 
 [dependencies]
+image = { workspace = true }
+image-webp = { workspace = true }
 jxl = "0.8.0"
 thumbhash = "0.1.0"
 jxl-oxide = { version = "0.12.6", default-features = false, optional = true }

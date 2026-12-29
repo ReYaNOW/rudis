@@ -13,8 +13,16 @@ name = "rudis-headless"
 path = "src/main.rs"
 
 [dependencies]
+rudis-core = { path = "../rudis-core" }
 rudis-draw = { path = "../rudis-draw" }
 rudis-gl = { path = "../rudis-gl" }
+rudis-media = { path = "../rudis-media" }
+rudis-proto = { path = "../rudis-proto" }
 rudis-text = { path = "../rudis-text" }
+rudis-ui = { path = "../rudis-ui" }
+chrono = { workspace = true }
+png = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-png = "0.18"

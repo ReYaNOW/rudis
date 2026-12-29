@@ -6,9 +6,13 @@ description = "Text shaping, paragraph layout, glyph atlas, fallback/emoji hooks
 
 [dependencies]
 rudis-draw = { path = "../rudis-draw" }
+png = { workspace = true }
 swash = "0.2.10"
 zeno = "0.3.3"
 
 # `build.rs` shares `src/icons/parse.rs`, which validates SVG path `d` with zeno.
 [build-dependencies]
 zeno = "0.3.3"
+
+[dev-dependencies]
+rudis-proto = { path = "../rudis-proto" }

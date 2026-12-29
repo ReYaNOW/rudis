@@ -1,0 +1,17 @@
+[package]
+name = "rudis-rtc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LiveKit voice and webcam video integration for Rudis"
+
+[dependencies]
+futures-util = { workspace = true }
+livekit = { workspace = true }
+nokhwa = { workspace = true }
+rudis-core = { path = "../rudis-core" }
+rudis-proto = { path = "../rudis-proto" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
