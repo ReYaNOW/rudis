@@ -1,6 +1,7 @@
 //! Pure-Rust media codecs: ThumbHash and progressive JXL decoding.
 
 mod jxl;
+mod raster;
 mod thumbhash;
 
 use std::fmt;
@@ -37,7 +38,12 @@ impl std::error::Error for MediaError {}
 
 #[cfg(feature = "toc")]
 pub use jxl::find_preview_prefix;
-pub use jxl::{decode_jxl_premul, decode_jxl_straight, is_jxl_magic};
+pub use jxl::{
+    decode_jxl_premul, decode_jxl_straight, decode_jxl_straight_with_limits, is_jxl_magic,
+};
+pub use raster::{
+    ImageFormat, ProcessedImage, decode_image_premul, detect_image_format, transcode_to_webp,
+};
 pub use thumbhash::{decode_thumbhash_premul, encode_thumbhash};
 
 pub(crate) fn straight_to_premul_in_place(rgba: &mut [u8]) {

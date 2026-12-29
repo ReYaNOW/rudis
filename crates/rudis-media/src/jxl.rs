@@ -14,12 +14,30 @@ pub fn is_jxl_magic(data: &[u8]) -> bool {
 
 /// Decodes a full or partial JPEG XL buffer into premultiplied RGBA, downscaling to `max_px` if > 0.
 pub fn decode_jxl_premul(data: &[u8], max_px: u32) -> Result<DecodedRgba, MediaError> {
-    decode_jxl_inner(data, max_px, true)
+    decode_jxl_inner(data, max_px, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, true)
 }
 
 /// Decodes a full or partial JPEG XL buffer into straight RGBA, downscaling to `max_px` if > 0.
 pub fn decode_jxl_straight(data: &[u8], max_px: u32) -> Result<DecodedRgba, MediaError> {
-    decode_jxl_inner(data, max_px, false)
+    decode_jxl_inner(data, max_px, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, false)
+}
+
+/// Decodes a full or partial JPEG XL buffer into straight RGBA enforcing caller-supplied
+/// dimension and pixel-count limits (`max_dim`, `max_pixels`) before allocating output buffers.
+pub fn decode_jxl_straight_with_limits(
+    data: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<DecodedRgba, MediaError> {
+    decode_jxl_inner(data, 0, max_dim, max_pixels, false)
+}
+
+pub(crate) fn decode_jxl_premul_with_limits(
+    data: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<DecodedRgba, MediaError> {
+    decode_jxl_inner(data, 0, max_dim, max_pixels, true)
 }
 
 fn map_jxl_err(err: jxl::error::Error) -> MediaError {
@@ -34,21 +52,27 @@ fn map_jxl_err(err: jxl::error::Error) -> MediaError {
     }
 }
 
-fn decode_jxl_inner(data: &[u8], max_px: u32, premul: bool) -> Result<DecodedRgba, MediaError> {
+fn decode_jxl_inner(
+    data: &[u8],
+    max_px: u32,
+    max_dim: u32,
+    max_pixels: u64,
+    premul: bool,
+) -> Result<DecodedRgba, MediaError> {
     if data.is_empty() || !is_jxl_magic(data) {
         return Err(MediaError::InvalidInput);
+    }
+    if max_dim == 0 || max_pixels == 0 {
+        return Err(MediaError::TooLarge);
     }
 
     let mut options = JxlDecoderOptions::default();
     options.adjust_orientation = true;
     options.alpha_mode = AlphaMode::Unpremultiplied;
-    // Allow up to MAX_IMAGE_PIXELS * 8 samples (covers 4096x4096 with up to 4 extra channels),
+    // Allow up to `max_pixels * 8` samples (covers RGBA + up to 4 extra channels),
     // while bounding internal decoder allocations on decompression bombs before BasicInfo.
-    options.sample_limit = Some(
-        (MAX_IMAGE_PIXELS as usize)
-            .saturating_mul(8)
-            .saturating_add(1),
-    );
+    let max_pixels_usize = usize::try_from(max_pixels).unwrap_or(usize::MAX);
+    options.sample_limit = Some(max_pixels_usize.saturating_mul(8).saturating_add(1));
 
     let mut decoder = JxlDecoder::new(options);
     let mut input: &[u8] = data;
@@ -78,9 +102,9 @@ fn decode_jxl_inner(data: &[u8], max_px: u32, premul: bool) -> Result<DecodedRgb
                 if w == 0 || h == 0 {
                     return Err(MediaError::InvalidInput);
                 }
-                if w > MAX_IMAGE_DIM as usize
-                    || h > MAX_IMAGE_DIM as usize
-                    || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
+                if w > max_dim as usize
+                    || h > max_dim as usize
+                    || (w as u64).saturating_mul(h as u64) > max_pixels
                 {
                     return Err(MediaError::TooLarge);
                 }
