@@ -25,11 +25,11 @@ pub use validation::{
     MAX_ATTACHMENT_BYTES_SETTING, MAX_ATTACHMENTS_PER_MSG, MAX_DEVICE_LABEL_LEN, MAX_EMOJI_LEN,
     MAX_FILENAME_LEN, MAX_GROUP_MEMBERS, MAX_GROUP_TITLE_LEN, MAX_IMAGE_UPLOAD_BYTES,
     MAX_INVITE_CODE_LEN, MAX_MESSAGE_LEN, MAX_MESSAGES_LIMIT, MAX_PASSWORD_BYTES,
-    MAX_REACTIONS_PER_MSG, MAX_SEARCH_LIMIT, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS,
-    MAX_USERNAME_LEN, MIN_ATTACHMENT_BYTES_SETTING, MIN_DISPLAY_NAME_LEN, MIN_GROUP_TITLE_LEN,
-    MIN_INVITE_CODE_LEN, MIN_PASSWORD_BYTES, MIN_USERNAME_LEN, PROTO_VERSION, ValidationError,
-    canonicalize_invite_code, canonicalize_username, is_single_emoji_cluster, sanitize_filename,
-    validate_device_label, validate_display_name, validate_group_title,
+    MAX_REACTIONS_PER_MSG, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MAX_UPLOAD_IMAGE_DIM,
+    MAX_UPLOAD_IMAGE_PIXELS, MAX_USERNAME_LEN, MIN_ATTACHMENT_BYTES_SETTING, MIN_DISPLAY_NAME_LEN,
+    MIN_GROUP_TITLE_LEN, MIN_INVITE_CODE_LEN, MIN_PASSWORD_BYTES, MIN_USERNAME_LEN, PROTO_VERSION,
+    ValidationError, canonicalize_invite_code, canonicalize_username, is_single_emoji_cluster,
+    sanitize_filename, validate_device_label, validate_display_name, validate_group_title,
     validate_max_attachment_bytes, validate_message_body, validate_password,
     validate_reaction_emoji,
 };
@@ -401,6 +401,11 @@ mod tests {
         assert!(!is_single_emoji_cluster("\u{1F600}\u{1F600}")); // 2 clusters
         assert!(!is_single_emoji_cluster("\u{1F1EF}\u{1F1F5}\u{1F1EF}")); // flag + trailing regional
         assert!(!is_single_emoji_cluster("\u{1F469}\u{200D}")); // dangling ZWJ
+        // Control characters must never pass via VS16 or ZWJ.
+        assert!(!is_single_emoji_cluster("\0\u{FE0F}"));
+        assert!(!is_single_emoji_cluster("\n\u{FE0F}"));
+        assert!(!is_single_emoji_cluster("\u{1F600}\u{200D}\0"));
+        assert!(!is_single_emoji_cluster("\u{1F600}\u{200D}\n"));
         assert!(validate_reaction_emoji("not-emoji").is_err());
     }
 
@@ -588,5 +593,57 @@ mod tests {
         assert!(validate_max_attachment_bytes(DEFAULT_MAX_ATTACHMENT_BYTES).is_ok());
         assert!(validate_max_attachment_bytes(MIN_ATTACHMENT_BYTES_SETTING - 1).is_err());
         assert!(validate_max_attachment_bytes(MAX_ATTACHMENT_BYTES_SETTING + 1).is_err());
+    }
+
+    #[test]
+    fn search_messages_query_validation() {
+        let valid = SearchMessagesQuery {
+            q: "hello".to_owned(),
+            limit: None,
+        };
+        assert_eq!(valid.validate().unwrap(), DEFAULT_SEARCH_LIMIT);
+
+        let max_len = SearchMessagesQuery {
+            q: "a".repeat(MAX_SEARCH_QUERY_LEN),
+            limit: Some(MAX_SEARCH_LIMIT),
+        };
+        assert_eq!(max_len.validate().unwrap(), MAX_SEARCH_LIMIT);
+
+        let empty = SearchMessagesQuery {
+            q: "   ".to_owned(),
+            limit: None,
+        };
+        assert_eq!(empty.validate(), Err(ValidationError::EmptyField("q")));
+
+        let with_nul = SearchMessagesQuery {
+            q: "hello\0world".to_owned(),
+            limit: None,
+        };
+        assert!(matches!(
+            with_nul.validate(),
+            Err(ValidationError::InvalidCharacters { field: "q", .. })
+        ));
+
+        let too_long = SearchMessagesQuery {
+            q: "a".repeat(MAX_SEARCH_QUERY_LEN + 1),
+            limit: None,
+        };
+        assert!(matches!(
+            too_long.validate(),
+            Err(ValidationError::InvalidLength {
+                field: "q",
+                max: MAX_SEARCH_QUERY_LEN,
+                ..
+            })
+        ));
+
+        let zero_limit = SearchMessagesQuery {
+            q: "hello".to_owned(),
+            limit: Some(0),
+        };
+        assert!(matches!(
+            zero_limit.validate(),
+            Err(ValidationError::LimitOutOfRange { .. })
+        ));
     }
 }

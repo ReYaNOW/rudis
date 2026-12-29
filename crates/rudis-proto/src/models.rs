@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::validation::{
     DEFAULT_MESSAGES_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_MESSAGES_LIMIT, MAX_SEARCH_LIMIT,
-    ValidationError,
+    MAX_SEARCH_QUERY_LEN, ValidationError,
 };
 
 // ---------------------------------------------------------------------------
@@ -405,8 +405,23 @@ pub struct SearchMessagesQuery {
 impl SearchMessagesQuery {
     /// Validates search query text and limit bounds, returning the effective limit.
     pub fn validate(&self) -> Result<u32, ValidationError> {
+        if self.q.contains('\0') {
+            return Err(ValidationError::InvalidCharacters {
+                field: "q",
+                detail: "NUL byte is not allowed",
+            });
+        }
         if self.q.trim().is_empty() {
             return Err(ValidationError::EmptyField("q"));
+        }
+        let char_len = self.q.chars().count();
+        if char_len > MAX_SEARCH_QUERY_LEN {
+            return Err(ValidationError::InvalidLength {
+                field: "q",
+                min: 1,
+                max: MAX_SEARCH_QUERY_LEN,
+                actual: char_len,
+            });
         }
         let limit = self.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
         if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {

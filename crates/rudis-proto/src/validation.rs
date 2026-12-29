@@ -29,6 +29,7 @@ pub const DEFAULT_MESSAGES_LIMIT: u32 = 50;
 pub const MAX_MESSAGES_LIMIT: u32 = 100;
 pub const DEFAULT_SEARCH_LIMIT: u32 = 30;
 pub const MAX_SEARCH_LIMIT: u32 = 100;
+pub const MAX_SEARCH_QUERY_LEN: usize = 256;
 
 pub const MIN_ATTACHMENT_BYTES_SETTING: i64 = 1_048_576;
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: i64 = 104_857_600;
@@ -421,7 +422,11 @@ fn emoji_cluster_len(s: &str) -> Option<usize> {
 /// [`MAX_EMOJI_LEN`] characters, consistent with `rudis-text::emoji::cluster_len`.
 #[must_use]
 pub fn is_single_emoji_cluster(s: &str) -> bool {
-    if s.is_empty() || s.ends_with(ZWJ) || s.chars().count() > MAX_EMOJI_LEN {
+    if s.is_empty()
+        || s.ends_with(ZWJ)
+        || s.chars().any(char::is_control)
+        || s.chars().count() > MAX_EMOJI_LEN
+    {
         return false;
     }
     emoji_cluster_len(s) == Some(s.len())
