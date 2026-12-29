@@ -252,16 +252,17 @@ pub fn write_welcome_card_png(
     Ok(rgba)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use rudis_draw::TextureId;
     use std::collections::HashSet;
 
     #[test]
     fn smoke_render_png() {
-        let path = Path::new("/tmp/rudis-stage0-smoke.png");
+        let path = std::env::temp_dir().join("rudis-stage0-smoke.png");
         let (w, h, scale) = (960, 540, 2.0);
-        let rgba = write_welcome_card_png(path, w, h, scale).expect("render welcome card PNG");
+        let rgba = write_welcome_card_png(&path, w, h, scale).expect("render welcome card PNG");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
 
         // Pixels must be non-black and non-uniform (bg, surface, accent, text, icons).
@@ -286,7 +287,7 @@ mod tests {
         );
 
         // Verify the file on disk is a valid RGBA8 PNG matching the rendered buffer.
-        let file = std::fs::File::open(path).expect("open written PNG");
+        let file = std::fs::File::open(&path).expect("open written PNG");
         let decoder = png::Decoder::new(std::io::BufReader::new(file));
         let mut reader = decoder.read_info().expect("decode PNG header");
         let info = reader.info();
@@ -324,5 +325,107 @@ mod tests {
         assert!(near(px(2, 2), palette::BG.to_rgba8()));
         // Corner of the rounded rect is background due to 12px radius.
         assert!(near(px(8, 8), palette::BG.to_rgba8()));
+    }
+
+    #[test]
+    fn texture_sub_image_update_same_size() {
+        let (w, h) = (32, 32);
+        let mut renderer = HeadlessRenderer::new(w, h).expect("HeadlessRenderer");
+        let tex = TextureId(7);
+        let rect = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let uv = [0.0, 0.0, 1.0, 1.0];
+        let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|i| (a[i] as i32 - b[i] as i32).abs() <= 2);
+
+        // Initial upload (tex_image_2d): 4x4 solid red.
+        let red_pixels = [255u8, 0, 0, 255].repeat(4 * 4);
+        let mut list = DrawList::new();
+        list.begin(w, h, 1.0, Some(palette::BG));
+        list.upload_texture(tex, 4, 4, &red_pixels);
+        list.image(rect, tex, uv, 0.0, 1.0);
+        let rgba1 = renderer.render(&list).expect("render initial texture");
+        let i = ((16 * w + 16) * 4) as usize;
+        assert!(
+            near(
+                [rgba1[i], rgba1[i + 1], rgba1[i + 2], rgba1[i + 3]],
+                [255, 0, 0, 255]
+            ),
+            "expected red pixel, got {:?}",
+            &rgba1[i..i + 4]
+        );
+
+        // Same-size update (tex_sub_image_2d hot path): 4x4 solid green.
+        let green_pixels = [0u8, 255, 0, 255].repeat(4 * 4);
+        list.begin(w, h, 1.0, Some(palette::BG));
+        list.upload_texture(tex, 4, 4, &green_pixels);
+        list.image(rect, tex, uv, 0.0, 1.0);
+        let rgba2 = renderer.render(&list).expect("render updated texture");
+        assert!(
+            near(
+                [rgba2[i], rgba2[i + 1], rgba2[i + 2], rgba2[i + 3]],
+                [0, 255, 0, 255]
+            ),
+            "expected green pixel after sub-image update, got {:?}",
+            &rgba2[i..i + 4]
+        );
+    }
+
+    #[test]
+    fn texture_reallocate_on_resize() {
+        let (w, h) = (32, 32);
+        let mut renderer = HeadlessRenderer::new(w, h).expect("HeadlessRenderer");
+        let tex = TextureId(9);
+        let rect = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let uv = [0.0, 0.0, 1.0, 1.0];
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|i| (a[i] as i32 - b[i] as i32).abs() <= 2);
+
+        // Initial 2x2 solid red texture.
+        let red_2x2 = [255u8, 0, 0, 255].repeat(2 * 2);
+        let mut list = DrawList::new();
+        list.begin(w, h, 1.0, Some(palette::BG));
+        list.upload_texture(tex, 2, 2, &red_2x2);
+        list.image(rect, tex, uv, 0.0, 1.0);
+        let rgba1 = renderer.render(&list).expect("render 2x2 texture");
+        assert!(near(px(&rgba1, 16, 16), [255, 0, 0, 255]));
+
+        // Resize to 4x4: left half blue, right half yellow.
+        let mut split_4x4 = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    split_4x4.extend_from_slice(&[0, 0, 255, 255]);
+                } else {
+                    split_4x4.extend_from_slice(&[255, 255, 0, 255]);
+                }
+            }
+        }
+        list.begin(w, h, 1.0, Some(palette::BG));
+        list.upload_texture(tex, 4, 4, &split_4x4);
+        list.image(rect, tex, uv, 0.0, 1.0);
+        let rgba2 = renderer.render(&list).expect("render resized 4x4 texture");
+        assert!(
+            near(px(&rgba2, 4, 16), [0, 0, 255, 255]),
+            "expected blue on left half after resize, got {:?}",
+            px(&rgba2, 4, 16)
+        );
+        assert!(
+            near(px(&rgba2, 28, 16), [255, 255, 0, 255]),
+            "expected yellow on right half after resize, got {:?}",
+            px(&rgba2, 28, 16)
+        );
+
+        // Follow-up same-size 4x4 update (proves cached dimensions updated to 4x4).
+        let cyan_4x4 = [0u8, 255, 255, 255].repeat(4 * 4);
+        list.begin(w, h, 1.0, Some(palette::BG));
+        list.upload_texture(tex, 4, 4, &cyan_4x4);
+        list.image(rect, tex, uv, 0.0, 1.0);
+        let rgba3 = renderer
+            .render(&list)
+            .expect("render post-resize sub-image update");
+        assert!(near(px(&rgba3, 4, 16), [0, 255, 255, 255]));
+        assert!(near(px(&rgba3, 28, 16), [0, 255, 255, 255]));
     }
 }

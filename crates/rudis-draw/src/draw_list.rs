@@ -195,6 +195,15 @@ impl DrawList {
         self.texture_pixels.clear();
     }
 
+    /// Releases excess capacity from transient frame buffers (`upload_pixels`,
+    /// `texture_pixels`, `quads`, `cmds`), e.g. after a call ends.
+    pub fn shrink_transient_buffers(&mut self) {
+        self.upload_pixels.shrink_to_fit();
+        self.texture_pixels.shrink_to_fit();
+        self.quads.shrink_to_fit();
+        self.cmds.shrink_to_fit();
+    }
+
     /// Density: physical pixels per dp.
     pub fn scale(&self) -> f32 {
         self.scale
@@ -842,5 +851,32 @@ mod tests {
         let bytes = bytemuck::cast_slice::<Quad, u8>(l.quads());
         assert_eq!(bytes.len(), std::mem::size_of::<Quad>());
         assert_eq!(bytemuck::bytes_of(&l.quads()[0]), bytes);
+    }
+
+    #[test]
+    fn shrink_transient_buffers_releases_excess_capacity() {
+        let mut l = list();
+        for i in 0..64 {
+            l.push_clip(Rect::new(0.0, 0.0, 100.0, 100.0));
+            l.rect(Rect::new(i as f32, 0.0, 4.0, 4.0), palette::TEXT);
+            l.pop_clip();
+        }
+        let atlas_bytes = vec![255u8; 4096];
+        l.upload_atlas_region(0, 0, 64, 64, &atlas_bytes);
+        let tex_bytes = vec![128u8; 64 * 64 * 4];
+        l.upload_texture(TextureId(1), 64, 64, &tex_bytes);
+
+        // `begin` clears lengths while preserving allocated capacities.
+        l.begin(100, 100, 1.0, None);
+        assert!(l.upload_pixels.capacity() >= atlas_bytes.len());
+        assert!(l.texture_pixels.capacity() >= tex_bytes.len());
+        assert!(l.quads.capacity() >= 64);
+        assert!(l.cmds.capacity() >= 64);
+
+        l.shrink_transient_buffers();
+        assert_eq!(l.upload_pixels.capacity(), 0);
+        assert_eq!(l.texture_pixels.capacity(), 0);
+        assert_eq!(l.quads.capacity(), 0);
+        assert_eq!(l.cmds.capacity(), 0);
     }
 }
