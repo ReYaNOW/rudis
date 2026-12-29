@@ -10,7 +10,8 @@ pub mod text;
 
 pub use icons::{Icon, IconRasterizer, IconUse, Raster, rasterize};
 pub use text::{
-    Cluster, EMOJI_CACHE_BYTES, EmojiBitmap, EmojiRaster, EmptyFallback, FALLBACK_BASE, Face,
-    FallbackFonts, FontData, Inline, InlinePlace, InlineSegment, Line, LineFrame, NoEmoji,
-    Paragraph, ShapedGlyph, TextStyle, TextSystem, Wrap, emoji, face_data, fallback, layout,
+    BitmapEmojiRaster, Cluster, EMOJI_CACHE_BYTES, EmojiBitmap, EmojiRaster, EmptyFallback,
+    FALLBACK_BASE, Face, FallbackFonts, FontData, Inline, InlinePlace, InlineSegment, Line,
+    LineFrame, NoEmoji, Paragraph, ShapedGlyph, SystemFallbackFonts, TextStyle, TextSystem, Wrap,
+    emoji, emoji_raster, face_data, fallback, fallback_sys, hit_test, layout,
 };
