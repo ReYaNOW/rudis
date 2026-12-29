@@ -759,8 +759,14 @@ impl CoreWorker {
                     Err(err) => AttachmentLoadState::Failed(err.to_string()),
                 }
             }
-            Ok((_, stored)) => AttachmentLoadState::Ready {
-                local_path: save_path.or(stored),
+            Ok((bytes, stored)) => match save_path {
+                Some(rel_path) => match self.storage.write_file(&rel_path, &bytes) {
+                    Ok(()) => AttachmentLoadState::Ready {
+                        local_path: Some(rel_path),
+                    },
+                    Err(err) => AttachmentLoadState::Failed(err.to_string()),
+                },
+                None => AttachmentLoadState::Ready { local_path: stored },
             },
             Err(err) => AttachmentLoadState::Failed(err.to_string()),
         };

@@ -302,8 +302,11 @@ impl CallFsm {
                 Ok(())
             }
             Err(err) => {
-                let is_gone =
-                    err.api_code() == Some(ErrorCode::CallNotActive) || err.status() == Some(404);
+                let is_gone = err.api_code() == Some(ErrorCode::CallNotActive)
+                    || err.api_code() == Some(ErrorCode::Forbidden)
+                    || err.status() == Some(404)
+                    || err.status() == Some(403)
+                    || err.is_session_revoked();
                 let msg = self.record_http_error("Call token refresh failed", err, state);
                 if is_gone {
                     let _ = media.leave_room().await;
@@ -472,11 +475,17 @@ impl CallFsm {
                 state.bump_revision();
             }
             MediaEvent::Reconnecting => {
-                if let Some(active) = state.active_call.as_mut() {
+                let has_active = if let Some(active) = state.active_call.as_mut() {
                     active.connected = false;
                     active.reconnecting = true;
-                }
+                    true
+                } else {
+                    false
+                };
                 state.bump_revision();
+                if has_active && let Some(http_client) = http {
+                    let _ = self.refresh_active_token(http_client, media, state).await;
+                }
             }
             MediaEvent::Disconnected { reason } => {
                 if let Some(active) = state.active_call.as_mut() {
