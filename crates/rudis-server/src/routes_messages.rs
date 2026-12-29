@@ -399,6 +399,10 @@ pub async fn send_message(
 
     let mut tx = state.pool.begin().await?;
 
+    // Acquire per-chat lock FIRST before membership/peer checks, then check idempotency
+    // BEFORE checking `attachment.message_id IS NULL` and before incrementing `chat_sequences`.
+    let (last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
+
     let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     // For DM chats, sending is forbidden if the peer user is disabled or deleted.
@@ -429,10 +433,6 @@ pub async fn send_message(
             ));
         }
     }
-
-    // Acquire per-chat lock FIRST, then immediately check idempotency BEFORE checking
-    // `attachment.message_id IS NULL` and before incrementing `chat_sequences`.
-    let (last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
 
     if let Some(existing_row) = sqlx::query(
         "SELECT id, chat_id, seq, sender_id, client_msg_id, reply_to_id, \
@@ -600,8 +600,8 @@ pub async fn edit_message(
 ) -> Result<Json<MessageDto>, AppError> {
     let mut tx = state.pool.begin().await?;
 
-    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     let msg_row = sqlx::query(
         "SELECT id, chat_id, seq, sender_id, client_msg_id, reply_to_id, \
@@ -686,8 +686,8 @@ pub async fn delete_message(
 ) -> Result<StatusCode, AppError> {
     let mut tx = state.pool.begin().await?;
 
-    let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
+    let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     let msg_row =
         sqlx::query("SELECT sender_id, deleted_at FROM messages WHERE id = $1 AND chat_id = $2")
@@ -770,8 +770,8 @@ pub async fn add_reaction(
 
     let mut tx = state.pool.begin().await?;
 
-    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     let deleted_at: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT deleted_at FROM messages WHERE id = $1 AND chat_id = $2")
@@ -875,8 +875,8 @@ pub async fn remove_reaction(
 
     let mut tx = state.pool.begin().await?;
 
-    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     let deleted_at: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT deleted_at FROM messages WHERE id = $1 AND chat_id = $2")

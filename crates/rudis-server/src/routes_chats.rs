@@ -674,6 +674,7 @@ pub async fn update_chat(
     let title = validate_group_title(&req.title)?;
     let mut tx = state.pool.begin().await?;
 
+    let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
     let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if membership.kind != ChatKind::Group {
         return Err(AppError::new(
@@ -688,7 +689,6 @@ pub async fn update_chat(
         ));
     }
 
-    let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
     let next_event_seq = last_event_seq.saturating_add(1);
 
     sqlx::query("UPDATE chats SET title = $2 WHERE id = $1")
@@ -728,6 +728,7 @@ pub async fn add_member(
 ) -> Result<Json<ChatDto>, AppError> {
     let mut tx = state.pool.begin().await?;
 
+    let (cur_msg_seq, cur_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
     let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if membership.kind != ChatKind::Group {
         return Err(AppError::new(
@@ -757,7 +758,6 @@ pub async fn add_member(
         ));
     }
 
-    let (cur_msg_seq, cur_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
     let next_event_seq = cur_event_seq.saturating_add(1);
 
     // Atomic insert/re-join: `WHERE chat_members.left_at IS NOT NULL` guarantees
@@ -849,6 +849,7 @@ pub async fn remove_member(
 ) -> Result<StatusCode, AppError> {
     let mut tx = state.pool.begin().await?;
 
+    let (_last_msg_seq, mut last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
     let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if membership.kind != ChatKind::Group {
         return Err(AppError::new(
@@ -864,8 +865,6 @@ pub async fn remove_member(
             "only group owner can remove other members",
         ));
     }
-
-    let (_last_msg_seq, mut last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
 
     let target_role_str: String = sqlx::query_scalar(
         "SELECT role FROM chat_members WHERE chat_id = $1 AND user_id = $2 AND left_at IS NULL",
@@ -1095,8 +1094,9 @@ pub async fn mark_read(
     .bind(chat_id)
     .bind(auth.user_id)
     .bind(req.last_read_seq)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::NotMember, "not an active member of this chat"))?;
 
     let unread_count = compute_unread_count(&mut tx, chat_id, auth.user_id, last_read_seq).await?;
     tx.commit().await?;
@@ -1130,7 +1130,7 @@ pub async fn mute_chat(
     let mut tx = state.pool.begin().await?;
     let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE chat_members \
          SET muted_until = $3 \
          WHERE chat_id = $1 AND user_id = $2 AND left_at IS NULL",
@@ -1140,6 +1140,13 @@ pub async fn mute_chat(
     .bind(req.muted_until)
     .execute(&mut *tx)
     .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::new(
+            ErrorCode::NotMember,
+            "not an active member of this chat",
+        ));
+    }
 
     tx.commit().await?;
 
