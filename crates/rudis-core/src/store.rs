@@ -1,0 +1,1180 @@
+//! Client state store, outbox deduplication, scoped attachment LRU cache, and keyring fallback.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use rudis_media::{DecodedRgba, MediaError};
+use rudis_proto::{
+    AdminOverviewDto, AttachmentDto, AuthResponse, CallSummaryDto, ChatDto, ChatKind,
+    ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, MessageDto,
+    MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, UserDto, UserSummaryDto,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::http_client::{HttpClient, SessionTokens};
+use crate::traits::{SecretStore, StateStorage, StorageError};
+use crate::ui_contract::{
+    ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, ChatSummaryView,
+    ClientSettingsView, ConnectionQuality, IncomingCallState, OutboxItemView, OutboxStatus,
+    WsConnectionState,
+};
+use crate::ws_sync::WsSyncEvent;
+
+/// Default per-account disk budget for [`AttachmentCache`] (256 MiB).
+pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+/// In-memory budget for decoded full-resolution images (64 MiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of simultaneously cached decoded images.
+pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
+/// Key under which the serialized session refresh token is stored in [`SecretStore`].
+pub const SESSION_SECRET_KEY: &str = "rudis_session_v1";
+/// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
+pub const SECRET_STORE_WARNING: &str =
+    "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска";
+
+/// Persisted refresh session blob saved inside [`SecretStore`] (never written to [`StateStorage`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub server_url: String,
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub refresh_token: String,
+}
+
+/// Optimistic in-memory message awaiting server acknowledgment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub client_msg_id: Uuid,
+    pub chat_id: Uuid,
+    pub body: String,
+    pub reply_to_id: Option<Uuid>,
+    pub attachment_ids: Vec<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub status: OutboxStatus,
+}
+
+impl OutboxEntry {
+    /// Creates a new `Sending` outbox entry.
+    #[must_use]
+    pub fn new(
+        client_msg_id: Uuid,
+        chat_id: Uuid,
+        body: String,
+        reply_to_id: Option<Uuid>,
+        attachment_ids: Vec<Uuid>,
+    ) -> Self {
+        Self {
+            client_msg_id,
+            chat_id,
+            body,
+            reply_to_id,
+            attachment_ids,
+            created_at: Utc::now(),
+            status: OutboxStatus::Sending,
+        }
+    }
+
+    /// Converts this entry into the frozen UI contract view.
+    #[must_use]
+    pub fn to_view(&self) -> OutboxItemView {
+        OutboxItemView {
+            client_msg_id: self.client_msg_id,
+            chat_id: self.chat_id,
+            body: self.body.clone(),
+            reply_to_id: self.reply_to_id,
+            attachment_ids: self.attachment_ids.clone(),
+            created_at: self.created_at,
+            status: self.status.clone(),
+        }
+    }
+}
+
+/// Disk-backed attachment LRU cache scoped by `SHA-256(server_url || NUL || user_id)`.
+#[derive(Clone)]
+pub struct AttachmentCache {
+    storage: Arc<dyn StateStorage>,
+    scope_dir: String,
+    budget_bytes: u64,
+    access_clock: Arc<AtomicU64>,
+    last_access: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl std::fmt::Debug for AttachmentCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentCache")
+            .field("scope_dir", &self.scope_dir)
+            .field("budget_bytes", &self.budget_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttachmentCache {
+    /// Creates a scoped cache with the default 256 MiB disk budget.
+    #[must_use]
+    pub fn new(storage: Arc<dyn StateStorage>, server_url: &str, user_id: Uuid) -> Self {
+        Self::with_budget_bytes(storage, server_url, user_id, DEFAULT_ATTACHMENT_CACHE_BYTES)
+    }
+
+    /// Creates a scoped cache with an explicit byte budget.
+    #[must_use]
+    pub fn with_budget_bytes(
+        storage: Arc<dyn StateStorage>,
+        server_url: &str,
+        user_id: Uuid,
+        budget_bytes: u64,
+    ) -> Self {
+        Self {
+            storage,
+            scope_dir: Self::scope_dir_for(server_url, user_id),
+            budget_bytes,
+            access_clock: Arc::new(AtomicU64::new(1)),
+            last_access: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Computes the deterministic relative cache directory for `(server_url, user_id)`.
+    #[must_use]
+    pub fn scope_dir_for(server_url: &str, user_id: Uuid) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(server_url.trim().trim_end_matches('/').as_bytes());
+        hasher.update([0u8]);
+        hasher.update(user_id.to_string().as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        format!("cache/{hex}")
+    }
+
+    /// Returns the relative scope directory managed by this cache.
+    #[must_use]
+    pub fn scope_dir(&self) -> &str {
+        &self.scope_dir
+    }
+
+    /// Returns the configured byte budget.
+    #[must_use]
+    pub const fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    /// Returns the relative file path for `attachment_id`.
+    #[must_use]
+    pub fn rel_path_for(&self, attachment_id: Uuid) -> String {
+        format!("{}/{attachment_id}.bin", self.scope_dir)
+    }
+
+    /// Reads an attachment from the scoped cache and updates its LRU recency.
+    pub fn get(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        let data = self.storage.read_file(&rel_path)?;
+        if data.is_some() {
+            self.touch(&rel_path);
+        }
+        Ok(data)
+    }
+
+    /// Writes an attachment to the scoped cache and evicts oldest entries above `budget_bytes`.
+    pub fn put(&self, attachment_id: Uuid, bytes: &[u8]) -> Result<String, StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        self.storage.write_file(&rel_path, bytes)?;
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(rel_path)
+    }
+
+    /// Writes an attachment and runs LRU eviction on a blocking thread off the UI/async worker.
+    pub async fn put_background(
+        &self,
+        attachment_id: Uuid,
+        bytes: Vec<u8>,
+    ) -> Result<String, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put(attachment_id, &bytes))
+            .await
+            .map_err(|err| StorageError::Io(format!("attachment cache task failed: {err}")))?
+    }
+
+    /// Decodes an image into premultiplied RGBA8 on a blocking thread outside the UI thread.
+    pub async fn decode_image_background(bytes: Vec<u8>) -> Result<Arc<DecodedRgba>, MediaError> {
+        tokio::task::spawn_blocking(move || {
+            rudis_media::decode_image_premul(
+                &bytes,
+                rudis_media::MAX_IMAGE_DIM,
+                rudis_media::MAX_IMAGE_PIXELS,
+            )
+        })
+        .await
+        .map_err(|_| MediaError::DecodeFailed)?
+        .map(Arc::new)
+    }
+
+    /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
+    pub fn clear(&self) -> Result<(), StorageError> {
+        if let Ok(mut map) = self.last_access.lock() {
+            map.clear();
+        }
+        self.storage.remove_dir_all(&self.scope_dir)
+    }
+
+    /// Returns total currently stored bytes inside this scoped cache.
+    pub fn total_bytes(&self) -> Result<u64, StorageError> {
+        let entries = self.storage.list_files(&self.scope_dir)?;
+        Ok(entries.iter().map(|e| e.size_bytes).sum())
+    }
+
+    fn touch(&self, rel_path: &str) {
+        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.insert(rel_path.to_string(), tick);
+        }
+    }
+
+    fn evict_over_budget(&self, keep_rel_path: Option<&str>) -> Result<usize, StorageError> {
+        let mut entries = self.storage.list_files(&self.scope_dir)?;
+        let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        if total <= self.budget_bytes {
+            return Ok(0);
+        }
+
+        let access_snapshot: HashMap<String, u64> = self
+            .last_access
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
+        entries.sort_by(|a, b| {
+            let a_tick = access_snapshot.get(&a.rel_path).copied().unwrap_or(0);
+            let b_tick = access_snapshot.get(&b.rel_path).copied().unwrap_or(0);
+            a_tick
+                .cmp(&b_tick)
+                .then_with(|| a.modified_unix_ms.cmp(&b.modified_unix_ms))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+
+        let mut evicted = 0usize;
+        for entry in entries {
+            if total <= self.budget_bytes {
+                break;
+            }
+            if keep_rel_path == Some(entry.rel_path.as_str()) {
+                continue;
+            }
+            self.storage.delete_file(&entry.rel_path)?;
+            if let Ok(mut map) = self.last_access.lock() {
+                map.remove(&entry.rel_path);
+            }
+            total = total.saturating_sub(entry.size_bytes);
+            evicted += 1;
+        }
+        Ok(evicted)
+    }
+}
+
+/// Bounded in-memory LRU cache for decoded full-resolution images (≤ 64 MiB and ≤ 16 entries).
+#[derive(Clone, Debug)]
+struct DecodedImageLru {
+    entries: HashMap<Uuid, (Arc<DecodedRgba>, u64)>,
+    total_bytes: usize,
+    clock: u64,
+    max_bytes: usize,
+    max_count: usize,
+}
+
+impl Default for DecodedImageLru {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_bytes: MAX_DECODED_IMAGE_BYTES,
+            max_count: MAX_DECODED_IMAGE_COUNT,
+        }
+    }
+}
+
+impl DecodedImageLru {
+    fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
+        let size = image.rgba.len();
+        if size > self.max_bytes {
+            return;
+        }
+        if let Some((prev, _)) = self.entries.remove(&attachment_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.rgba.len());
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(attachment_id, (image, self.clock));
+        self.total_bytes = self.total_bytes.saturating_add(size);
+
+        while self.entries.len() > self.max_count || self.total_bytes > self.max_bytes {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(id, _)| **id != attachment_id)
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(id, _)| *id);
+            let Some(evict_id) = oldest else {
+                break;
+            };
+            if let Some((removed, _)) = self.entries.remove(&evict_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.rgba.len());
+            }
+        }
+    }
+
+    fn get(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        self.entries.get_mut(&attachment_id).map(|(img, access)| {
+            *access = tick;
+            Arc::clone(img)
+        })
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn as_map(&self) -> HashMap<Uuid, Arc<DecodedRgba>> {
+        self.entries
+            .iter()
+            .map(|(&id, (img, _))| (id, Arc::clone(img)))
+            .collect()
+    }
+}
+
+/// Core client state store shared between network sync, outbox, cache, and UI snapshots.
+#[derive(Debug)]
+pub struct AppState {
+    pub revision: u64,
+    pub auth_phase: AuthPhase,
+    pub ws_state: WsConnectionState,
+    pub server_url: String,
+    pub server_info: Option<ServerInfoDto>,
+    pub auth_error: Option<String>,
+    pub status_banner: Option<String>,
+    pub me: Option<UserDto>,
+    pub session_id: Option<Uuid>,
+    pub directory_users: Vec<UserSummaryDto>,
+    pub chats: HashMap<Uuid, ChatSummaryView>,
+    pub chat_order: Vec<Uuid>,
+    pub chat_cursors: BTreeMap<Uuid, i64>,
+    pub selected_chat_id: Option<Uuid>,
+    pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
+    pub messages_by_chat: HashMap<Uuid, Vec<MessageDto>>,
+    pub has_older_by_chat: HashMap<Uuid, bool>,
+    pub has_newer_by_chat: HashMap<Uuid, bool>,
+    pub outbox: Vec<OutboxEntry>,
+    pub pending_uploads: Vec<AttachmentDto>,
+    pub search_results: Vec<MessageDto>,
+    pub around_seq: Option<i64>,
+    decoded_images: DecodedImageLru,
+    pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
+    pub attachment_cache: Option<AttachmentCache>,
+    pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
+    pub active_call: Option<ActiveCallState>,
+    pub incoming_call: Option<IncomingCallState>,
+    pub local_mic_level: f32,
+    pub connection_quality: ConnectionQuality,
+    pub livekit_degraded: bool,
+    pub mic_test_active: bool,
+    pub camera_preview_active: bool,
+    pub settings: ClientSettingsView,
+    pub admin_overview: Option<AdminOverviewDto>,
+    pub admin_invites: Vec<InviteDto>,
+    pub admin_users: Vec<UserDto>,
+    pub last_created_invite_plaintext: Option<String>,
+    pub secret_store_warning: Option<String>,
+    pub online_user_ids: HashSet<Uuid>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppState {
+    /// Creates an empty logged-out [`AppState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            revision: 0,
+            auth_phase: AuthPhase::LoggedOut,
+            ws_state: WsConnectionState::Disconnected,
+            server_url: String::new(),
+            server_info: None,
+            auth_error: None,
+            status_banner: None,
+            me: None,
+            session_id: None,
+            directory_users: Vec::new(),
+            chats: HashMap::new(),
+            chat_order: Vec::new(),
+            chat_cursors: BTreeMap::new(),
+            selected_chat_id: None,
+            chat_members: HashMap::new(),
+            messages_by_chat: HashMap::new(),
+            has_older_by_chat: HashMap::new(),
+            has_newer_by_chat: HashMap::new(),
+            outbox: Vec::new(),
+            pending_uploads: Vec::new(),
+            search_results: Vec::new(),
+            around_seq: None,
+            decoded_images: DecodedImageLru::default(),
+            attachment_states: HashMap::new(),
+            attachment_cache: None,
+            active_calls_by_chat: HashMap::new(),
+            active_call: None,
+            incoming_call: None,
+            local_mic_level: 0.0,
+            connection_quality: ConnectionQuality::default(),
+            livekit_degraded: false,
+            mic_test_active: false,
+            camera_preview_active: false,
+            settings: ClientSettingsView::default(),
+            admin_overview: None,
+            admin_invites: Vec::new(),
+            admin_users: Vec::new(),
+            last_created_invite_plaintext: None,
+            secret_store_warning: None,
+            online_user_ids: HashSet::new(),
+        }
+    }
+
+    /// Bumps the state revision counter.
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Transitions state to authenticated, initializes the scoped [`AttachmentCache`], and
+    /// persists the refresh token into [`SecretStore`].
+    ///
+    /// If [`SecretStore::save_secret`] fails (e.g. missing OS keyring), authentication still
+    /// succeeds in-memory with [`AppState::secret_store_warning`] set and without writing the
+    /// secret to [`StateStorage`].
+    pub fn on_authenticated(
+        &mut self,
+        server_url: String,
+        auth: AuthResponse,
+        secret_store: &dyn SecretStore,
+        storage: Arc<dyn StateStorage>,
+    ) {
+        let user_id = auth.user.id;
+        let session_id = auth.tokens.session_id;
+        let stored = StoredSession {
+            server_url: server_url.clone(),
+            user_id,
+            session_id,
+            refresh_token: auth.tokens.refresh_token.clone(),
+        };
+
+        self.server_url = server_url.clone();
+        self.me = Some(auth.user);
+        self.session_id = Some(session_id);
+        self.auth_phase = AuthPhase::Authenticated;
+        self.auth_error = None;
+        self.attachment_cache = Some(AttachmentCache::new(storage, &server_url, user_id));
+
+        self.persist_session_secret(&stored, secret_store);
+        self.bump_revision();
+    }
+
+    /// Persists rotated tokens into [`SecretStore`], degrading to in-memory warning on failure.
+    pub fn on_tokens_refreshed(&mut self, tokens: &SessionTokens, secret_store: &dyn SecretStore) {
+        let Some(me) = self.me.as_ref() else {
+            return;
+        };
+        let stored = StoredSession {
+            server_url: self.server_url.clone(),
+            user_id: me.id,
+            session_id: tokens.session_id,
+            refresh_token: tokens.refresh_token.clone(),
+        };
+        self.session_id = Some(tokens.session_id);
+        self.persist_session_secret(&stored, secret_store);
+        self.bump_revision();
+    }
+
+    /// Loads a previously persisted session from [`SecretStore`], if available.
+    pub fn load_stored_session(secret_store: &dyn SecretStore) -> Option<StoredSession> {
+        let bytes = secret_store.load_secret(SESSION_SECRET_KEY).ok()??;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Performs full logout: best-effort `POST /auth/logout`, deletes secret, clears outbox,
+    /// clears decoded images LRU, and removes the scoped disk cache via `StateStorage::remove_dir_all`.
+    pub async fn logout(&mut self, http: &HttpClient, secret_store: &dyn SecretStore) {
+        let _ = http.logout().await;
+        self.clear_local_session(secret_store);
+    }
+
+    /// Clears all local session state, secret, outbox, decoded images, and scoped disk cache.
+    pub fn clear_local_session(&mut self, secret_store: &dyn SecretStore) {
+        let _ = secret_store.delete_secret(SESSION_SECRET_KEY);
+        if let Some(cache) = self.attachment_cache.take() {
+            let _ = cache.clear();
+        }
+        self.auth_phase = AuthPhase::LoggedOut;
+        self.ws_state = WsConnectionState::Disconnected;
+        self.me = None;
+        self.session_id = None;
+        self.directory_users.clear();
+        self.chats.clear();
+        self.chat_order.clear();
+        self.chat_cursors.clear();
+        self.selected_chat_id = None;
+        self.chat_members.clear();
+        self.messages_by_chat.clear();
+        self.has_older_by_chat.clear();
+        self.has_newer_by_chat.clear();
+        self.outbox.clear();
+        self.pending_uploads.clear();
+        self.search_results.clear();
+        self.around_seq = None;
+        self.decoded_images.clear();
+        self.attachment_states.clear();
+        self.active_calls_by_chat.clear();
+        self.active_call = None;
+        self.incoming_call = None;
+        self.admin_overview = None;
+        self.admin_invites.clear();
+        self.admin_users.clear();
+        self.last_created_invite_plaintext = None;
+        self.secret_store_warning = None;
+        self.online_user_ids.clear();
+        self.bump_revision();
+    }
+
+    /// Replaces the local chat list from a `GET /chats` response.
+    pub fn replace_chats(&mut self, chats: Vec<ChatDto>) {
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let server_ids: HashSet<Uuid> = chats.iter().map(|c| c.id).collect();
+
+        self.chats.retain(|id, _| server_ids.contains(id));
+        self.chat_cursors.retain(|id, _| server_ids.contains(id));
+        self.chat_members.retain(|id, _| server_ids.contains(id));
+        self.messages_by_chat
+            .retain(|id, _| server_ids.contains(id));
+        self.active_calls_by_chat
+            .retain(|id, _| server_ids.contains(id));
+        if let Some(selected) = self.selected_chat_id
+            && !server_ids.contains(&selected)
+        {
+            self.selected_chat_id = None;
+        }
+
+        let mut order = Vec::with_capacity(chats.len());
+        for chat in chats {
+            let chat_id = chat.id;
+            order.push(chat_id);
+            self.chat_cursors.insert(chat_id, chat.last_event_seq);
+            self.chat_members.insert(chat_id, chat.members.clone());
+            if let Some(call) = chat.active_call.clone() {
+                self.active_calls_by_chat.insert(chat_id, call);
+            } else {
+                self.active_calls_by_chat.remove(&chat_id);
+            }
+            let summary = chat_dto_to_summary(&chat, my_id, &self.online_user_ids);
+            self.chats.insert(chat_id, summary);
+        }
+        self.chat_order = order;
+        self.bump_revision();
+    }
+
+    /// Immediately removes a chat (e.g. offline kick missing from `HelloAck.chats`).
+    pub fn remove_chat(&mut self, chat_id: Uuid) {
+        self.chats.remove(&chat_id);
+        self.chat_order.retain(|&id| id != chat_id);
+        self.chat_cursors.remove(&chat_id);
+        self.chat_members.remove(&chat_id);
+        self.messages_by_chat.remove(&chat_id);
+        self.has_older_by_chat.remove(&chat_id);
+        self.has_newer_by_chat.remove(&chat_id);
+        self.active_calls_by_chat.remove(&chat_id);
+        self.outbox.retain(|entry| entry.chat_id != chat_id);
+        if self.selected_chat_id == Some(chat_id) {
+            self.selected_chat_id = None;
+        }
+        self.bump_revision();
+    }
+
+    /// Replaces the message slice for `chat_id` after `GET /chats/{id}/messages` resync.
+    pub fn replace_chat_messages(&mut self, chat_id: Uuid, page: MessagesPageResponse) {
+        let mut msgs = page.messages;
+        msgs.sort_by_key(|m| m.seq);
+        msgs.dedup_by(|a, b| a.id == b.id || a.client_msg_id == b.client_msg_id);
+
+        let delivered_client_ids: HashSet<Uuid> = msgs.iter().map(|m| m.client_msg_id).collect();
+        self.outbox.retain(|entry| {
+            !(entry.chat_id == chat_id && delivered_client_ids.contains(&entry.client_msg_id))
+        });
+
+        self.messages_by_chat.insert(chat_id, msgs);
+        self.has_older_by_chat.insert(chat_id, page.has_more_before);
+        self.has_newer_by_chat.insert(chat_id, page.has_more_after);
+        self.bump_revision();
+    }
+
+    /// Enqueues an optimistic outbox message if not already present in outbox or timeline.
+    pub fn enqueue_outbox(&mut self, entry: OutboxEntry) {
+        let already_in_timeline = self
+            .messages_by_chat
+            .get(&entry.chat_id)
+            .is_some_and(|msgs| msgs.iter().any(|m| m.client_msg_id == entry.client_msg_id));
+        let already_in_outbox = self
+            .outbox
+            .iter()
+            .any(|o| o.client_msg_id == entry.client_msg_id);
+
+        if !already_in_timeline && !already_in_outbox {
+            self.outbox.push(entry);
+            self.bump_revision();
+        }
+    }
+
+    /// Records a confirmed message from HTTP `POST /messages` response, deduplicating against
+    /// any WS `MessageCreated` that may have arrived earlier.
+    pub fn on_send_message_ack(&mut self, message: MessageDto) {
+        self.upsert_message(message.chat_id, None, message);
+    }
+
+    /// Marks an outbox entry as failed if it was not already confirmed via WS.
+    pub fn on_send_message_failed(&mut self, client_msg_id: Uuid, error: String) {
+        if let Some(entry) = self
+            .outbox
+            .iter_mut()
+            .find(|o| o.client_msg_id == client_msg_id)
+        {
+            entry.status = OutboxStatus::Failed(error);
+            self.bump_revision();
+        }
+    }
+
+    /// Inserts a decoded image into the bounded in-memory LRU (≤ 64 MiB / 16 images).
+    pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
+        self.decoded_images.insert(attachment_id, image);
+        self.bump_revision();
+    }
+
+    /// Looks up a decoded image in the in-memory LRU, updating its recency.
+    pub fn get_decoded_image(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
+        self.decoded_images.get(attachment_id)
+    }
+
+    /// Returns the number of cached decoded images.
+    #[must_use]
+    pub fn decoded_image_count(&self) -> usize {
+        self.decoded_images.entries.len()
+    }
+
+    /// Returns the total unread count across all chats.
+    #[must_use]
+    pub fn total_unread_count(&self) -> u64 {
+        self.chats.values().map(|c| c.unread_count).sum()
+    }
+
+    /// Applies an event produced by [`crate::ws_sync::WsSyncClient`].
+    pub fn apply_ws_sync_event(&mut self, event: WsSyncEvent) {
+        match event {
+            WsSyncEvent::StateChanged(ws_state) => {
+                self.ws_state = ws_state;
+                self.bump_revision();
+            }
+            WsSyncEvent::HelloAck {
+                chats,
+                online_user_ids,
+                active_calls,
+                removed_chat_ids,
+                resync_chat_ids: _,
+            } => {
+                for removed in removed_chat_ids {
+                    self.remove_chat(removed);
+                }
+                self.online_user_ids = online_user_ids.into_iter().collect();
+                self.refresh_dm_presence();
+
+                self.active_calls_by_chat.clear();
+                for call in active_calls {
+                    self.active_calls_by_chat.insert(call.chat_id, call);
+                }
+
+                for summary in chats {
+                    let cursor = self.chat_cursors.entry(summary.chat_id).or_insert(0);
+                    if summary.resync_required || *cursor > summary.last_event_seq {
+                        *cursor = summary.last_event_seq;
+                    }
+                    if let Some(chat) = self.chats.get_mut(&summary.chat_id) {
+                        chat.last_msg_seq = summary.last_msg_seq;
+                        chat.unread_count = summary.unread_count;
+                        chat.active_call_id = self
+                            .active_calls_by_chat
+                            .get(&summary.chat_id)
+                            .map(|c| c.id);
+                    }
+                }
+                self.bump_revision();
+            }
+            WsSyncEvent::ChatsReloaded(chats) => {
+                self.replace_chats(chats);
+            }
+            WsSyncEvent::MessagesResynced { chat_id, page } => {
+                self.replace_chat_messages(chat_id, page);
+            }
+            WsSyncEvent::Frame(frame) => {
+                self.apply_server_ws_frame(frame);
+            }
+            WsSyncEvent::ResyncError(err) | WsSyncEvent::ProtocolError(err) => {
+                self.status_banner = Some(err);
+                self.bump_revision();
+            }
+            WsSyncEvent::AuthFailed(err) => {
+                self.auth_error = Some(err);
+                self.ws_state = WsConnectionState::Disconnected;
+                self.bump_revision();
+            }
+        }
+    }
+
+    /// Applies a single decoded [`ServerWsFrame`] to local state.
+    pub fn apply_server_ws_frame(&mut self, frame: ServerWsFrame) {
+        match frame {
+            ServerWsFrame::MessageCreated {
+                chat_id,
+                event_seq,
+                message,
+            } => {
+                self.upsert_message(chat_id, Some(event_seq), *message);
+            }
+            ServerWsFrame::MessageEdited {
+                chat_id,
+                event_seq,
+                message_id,
+                body,
+                edited_at,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.body = body;
+                    msg.edited_at = Some(edited_at);
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::MessageDeleted {
+                chat_id,
+                event_seq,
+                message_id,
+                deleted_at,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.body.clear();
+                    msg.attachments.clear();
+                    msg.reactions.clear();
+                    msg.deleted_at = Some(deleted_at);
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ReactionAdded {
+                chat_id,
+                event_seq,
+                message_id,
+                user_id,
+                emoji,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
+                {
+                    if let Some(reaction) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                        if !reaction.user_ids.contains(&user_id) {
+                            reaction.user_ids.push(user_id);
+                        }
+                    } else {
+                        msg.reactions.push(ReactionDto {
+                            emoji,
+                            user_ids: vec![user_id],
+                        });
+                    }
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ReactionRemoved {
+                chat_id,
+                event_seq,
+                message_id,
+                user_id,
+                emoji,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
+                {
+                    if let Some(reaction) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                        reaction.user_ids.retain(|&u| u != user_id);
+                    }
+                    msg.reactions.retain(|r| !r.user_ids.is_empty());
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ChatUpdated {
+                chat_id,
+                event_seq,
+                title,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.raw_title = title.clone();
+                    if let Some(t) = title {
+                        chat.title = t;
+                    }
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ChatMemberChanged {
+                chat_id,
+                event_seq,
+                user_id,
+                change,
+                role,
+            } => {
+                self.advance_cursor(chat_id, event_seq);
+                let is_me = self.me.as_ref().is_some_and(|u| u.id == user_id);
+                match change {
+                    ChatMemberChangeKind::Removed | ChatMemberChangeKind::Left => {
+                        if is_me {
+                            self.remove_chat(chat_id);
+                            return;
+                        }
+                        if let Some(members) = self.chat_members.get_mut(&chat_id) {
+                            members.retain(|m| m.user_id != user_id);
+                            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.member_count = members.len();
+                            }
+                        }
+                    }
+                    ChatMemberChangeKind::RoleChanged => {
+                        if let Some(new_role) = role {
+                            if let Some(members) = self.chat_members.get_mut(&chat_id)
+                                && let Some(member) =
+                                    members.iter_mut().find(|m| m.user_id == user_id)
+                            {
+                                member.role = new_role;
+                            }
+                            if is_me && let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.my_role = Some(new_role);
+                            }
+                        }
+                    }
+                    ChatMemberChangeKind::Added => {
+                        if let Some(chat) = self.chats.get_mut(&chat_id) {
+                            chat.member_count = chat.member_count.saturating_add(1);
+                        }
+                    }
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ChatCreated { chat } => {
+                let my_id = self.me.as_ref().map(|u| u.id);
+                let chat_id = chat.id;
+                self.chat_cursors.insert(chat_id, chat.last_event_seq);
+                self.chat_members.insert(chat_id, chat.members.clone());
+                let summary = chat_dto_to_summary(&chat, my_id, &self.online_user_ids);
+                self.chats.insert(chat_id, summary);
+                if !self.chat_order.contains(&chat_id) {
+                    self.chat_order.insert(0, chat_id);
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::ReadReceipt {
+                chat_id,
+                last_read_seq,
+                unread_count,
+            } => {
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.last_read_seq = chat.last_read_seq.max(last_read_seq);
+                    chat.unread_count = unread_count;
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::PresenceChanged {
+                user_id,
+                online,
+                last_seen_at,
+            } => {
+                if online {
+                    self.online_user_ids.insert(user_id);
+                } else {
+                    self.online_user_ids.remove(&user_id);
+                }
+                for user in &mut self.directory_users {
+                    if user.id == user_id {
+                        user.online = online;
+                        user.last_seen_at = last_seen_at;
+                    }
+                }
+                for members in self.chat_members.values_mut() {
+                    for member in members {
+                        if member.user_id == user_id {
+                            member.online = online;
+                            member.last_seen_at = last_seen_at;
+                        }
+                    }
+                }
+                self.refresh_dm_presence();
+                self.bump_revision();
+            }
+            ServerWsFrame::CallRinging { call } | ServerWsFrame::CallUpdated { call, .. } => {
+                let chat_id = call.chat_id;
+                let call_id = call.id;
+                self.active_calls_by_chat.insert(chat_id, *call);
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.active_call_id = Some(call_id);
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::CallEnded { chat_id, .. } => {
+                self.active_calls_by_chat.remove(&chat_id);
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.active_call_id = None;
+                }
+                self.bump_revision();
+            }
+            ServerWsFrame::Error { error } => {
+                self.status_banner = Some(error.to_string());
+                self.bump_revision();
+            }
+            ServerWsFrame::HelloAck { .. }
+            | ServerWsFrame::Pong { .. }
+            | ServerWsFrame::Typing { .. }
+            | ServerWsFrame::SessionRevoked { .. } => {}
+        }
+    }
+
+    /// Builds an immutable [`AppStateSnapshot`] for `rudis-ui`.
+    #[must_use]
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        let chats: Vec<ChatSummaryView> = self
+            .chat_order
+            .iter()
+            .filter_map(|id| self.chats.get(id).cloned())
+            .collect();
+        let messages = self
+            .selected_chat_id
+            .and_then(|id| self.messages_by_chat.get(&id).cloned())
+            .unwrap_or_default();
+        let has_older_messages = self
+            .selected_chat_id
+            .and_then(|id| self.has_older_by_chat.get(&id).copied())
+            .unwrap_or(false);
+        let has_newer_messages = self
+            .selected_chat_id
+            .and_then(|id| self.has_newer_by_chat.get(&id).copied())
+            .unwrap_or(false);
+        let outbox = self
+            .outbox
+            .iter()
+            .filter(|o| self.selected_chat_id.is_none_or(|id| o.chat_id == id))
+            .map(OutboxEntry::to_view)
+            .collect();
+
+        AppStateSnapshot {
+            revision: self.revision,
+            auth_phase: self.auth_phase,
+            ws_state: self.ws_state,
+            server_url: self.server_url.clone(),
+            server_info: self.server_info.clone(),
+            auth_error: self.auth_error.clone(),
+            status_banner: self.status_banner.clone(),
+            me: self.me.clone(),
+            directory_users: self.directory_users.clone(),
+            chats,
+            selected_chat_id: self.selected_chat_id,
+            chat_members: self.chat_members.clone(),
+            messages,
+            has_older_messages,
+            has_newer_messages,
+            outbox,
+            pending_uploads: self.pending_uploads.clone(),
+            search_results: self.search_results.clone(),
+            around_seq: self.around_seq,
+            decoded_images: self.decoded_images.as_map(),
+            attachment_states: self.attachment_states.clone(),
+            active_calls_by_chat: self.active_calls_by_chat.clone(),
+            active_call: self.active_call.clone(),
+            incoming_call: self.incoming_call.clone(),
+            local_mic_level: self.local_mic_level,
+            connection_quality: self.connection_quality.clone(),
+            livekit_degraded: self.livekit_degraded,
+            mic_test_active: self.mic_test_active,
+            camera_preview_active: self.camera_preview_active,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            cameras: Vec::new(),
+            settings: self.settings.clone(),
+            admin_overview: self.admin_overview.clone(),
+            admin_invites: self.admin_invites.clone(),
+            admin_users: self.admin_users.clone(),
+            last_created_invite_plaintext: self.last_created_invite_plaintext.clone(),
+            secret_store_warning: self.secret_store_warning.clone(),
+            online_user_ids: self.online_user_ids.clone(),
+        }
+    }
+
+    fn persist_session_secret(&mut self, stored: &StoredSession, secret_store: &dyn SecretStore) {
+        let Ok(bytes) = serde_json::to_vec(stored) else {
+            self.secret_store_warning = Some(SECRET_STORE_WARNING.to_string());
+            return;
+        };
+        match secret_store.save_secret(SESSION_SECRET_KEY, &bytes) {
+            Ok(()) => {
+                self.secret_store_warning = None;
+            }
+            Err(_) => {
+                self.secret_store_warning = Some(SECRET_STORE_WARNING.to_string());
+            }
+        }
+    }
+
+    fn advance_cursor(&mut self, chat_id: Uuid, event_seq: i64) {
+        let entry = self.chat_cursors.entry(chat_id).or_insert(0);
+        if event_seq > *entry {
+            *entry = event_seq;
+        }
+    }
+
+    fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, message: MessageDto) {
+        if let Some(seq) = event_seq {
+            self.advance_cursor(chat_id, seq);
+        }
+
+        self.outbox
+            .retain(|entry| entry.client_msg_id != message.client_msg_id);
+
+        let msgs = self.messages_by_chat.entry(chat_id).or_default();
+        let existing_idx = msgs
+            .iter()
+            .position(|m| m.id == message.id || m.client_msg_id == message.client_msg_id);
+
+        let is_new = existing_idx.is_none();
+        let msg_seq = message.seq;
+        let msg_sender = message.sender_id;
+        let msg_preview = if message.deleted_at.is_some() {
+            "Сообщение удалено".to_string()
+        } else if !message.body.is_empty() {
+            message.body.clone()
+        } else if !message.attachments.is_empty() {
+            format!("[{}]", message.attachments[0].original_filename)
+        } else {
+            String::new()
+        };
+        let msg_created_at = message.created_at;
+
+        if let Some(idx) = existing_idx {
+            msgs[idx] = message;
+        } else {
+            let insert_pos = msgs
+                .binary_search_by_key(&msg_seq, |m| m.seq)
+                .unwrap_or_else(|pos| pos);
+            msgs.insert(insert_pos, message);
+        }
+
+        let is_own = self.me.as_ref().is_some_and(|u| u.id == msg_sender);
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            if msg_seq >= chat.last_msg_seq {
+                chat.last_msg_seq = msg_seq;
+                chat.last_message_preview = Some(msg_preview);
+                chat.last_message_at = Some(msg_created_at);
+            }
+            if is_new && !is_own && msg_seq > chat.last_read_seq {
+                chat.unread_count = chat.unread_count.saturating_add(1);
+            }
+        }
+        self.bump_revision();
+    }
+
+    fn refresh_dm_presence(&mut self) {
+        for chat in self.chats.values_mut() {
+            if let Some(peer_id) = chat.peer_user_id {
+                chat.peer_online = self.online_user_ids.contains(&peer_id);
+            }
+        }
+    }
+}
+
+fn chat_dto_to_summary(
+    chat: &ChatDto,
+    my_id: Option<Uuid>,
+    online_user_ids: &HashSet<Uuid>,
+) -> ChatSummaryView {
+    let my_role: Option<ChatMemberRole> = my_id.and_then(|me| {
+        chat.members
+            .iter()
+            .find(|m| m.user_id == me)
+            .map(|m| m.role)
+    });
+
+    let (title, peer_user_id, peer_online) = match chat.kind {
+        ChatKind::Dm => {
+            let peer = chat.members.iter().find(|m| Some(m.user_id) != my_id);
+            match peer {
+                Some(p) => (
+                    p.display_name.clone(),
+                    Some(p.user_id),
+                    p.online || online_user_ids.contains(&p.user_id),
+                ),
+                None => (
+                    chat.title.clone().unwrap_or_else(|| "DM".to_string()),
+                    None,
+                    false,
+                ),
+            }
+        }
+        ChatKind::Group => (
+            chat.title.clone().unwrap_or_else(|| "Group".to_string()),
+            None,
+            false,
+        ),
+    };
+
+    let last_message_preview = chat.last_message.as_ref().map(|m| {
+        if m.deleted_at.is_some() {
+            "Сообщение удалено".to_string()
+        } else if !m.body.is_empty() {
+            m.body.clone()
+        } else if !m.attachments.is_empty() {
+            format!("[{}]", m.attachments[0].original_filename)
+        } else {
+            String::new()
+        }
+    });
+
+    ChatSummaryView {
+        id: chat.id,
+        kind: chat.kind,
+        title,
+        raw_title: chat.title.clone(),
+        peer_user_id,
+        peer_online,
+        member_count: chat.members.len(),
+        my_role,
+        last_msg_seq: chat.last_msg_seq,
+        last_read_seq: chat.last_read_seq,
+        unread_count: chat.unread_count,
+        muted_until: chat.muted_until,
+        last_message_preview,
+        last_message_at: chat.last_message.as_ref().map(|m| m.created_at),
+        active_call_id: chat.active_call.as_ref().map(|c| c.id),
+    }
+}

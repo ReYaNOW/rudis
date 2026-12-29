@@ -1,8 +1,16 @@
 //! Platform-independent client core for Rudis.
 
+pub mod http_client;
+pub mod store;
 pub mod traits;
 pub mod ui_contract;
+pub mod ws_sync;
 
+pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
+pub use store::{
+    AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
+    MAX_DECODED_IMAGE_COUNT, OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
+};
 pub use traits::{
     BoxFuture, CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage,
     JoinParams, MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine,
@@ -13,6 +21,9 @@ pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, IncomingCallState,
     OutboxItemView, OutboxStatus, WsConnectionState,
+};
+pub use ws_sync::{
+    BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,
 };
 
 #[cfg(test)]
