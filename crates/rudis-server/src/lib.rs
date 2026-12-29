@@ -1,7 +1,309 @@
 //! Pure-Rust backend server library for Rudis.
 
+pub mod auth;
+pub mod config;
+pub mod routes_admin;
+pub mod routes_auth;
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{delete, get, patch, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use clap::{Parser, Subcommand};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use rudis_proto::{canonicalize_username, validate_display_name, validate_password};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+pub use auth::{AdminUser, ApiJson, AppError, AuthUser, RateLimiter, SessionCache, UserRateScope};
+pub use config::{
+    ConfigError, CryptoKeys, EventHub, IpCidr, LiveKitClient, NoopEventHub, NoopLiveKitClient,
+    ServerConfig,
+};
+
+/// Default HTTP body limit for JSON endpoints (1 MiB).
+pub const DEFAULT_JSON_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Shared server state passed to Axum handlers and extractors.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub config: Arc<ServerConfig>,
+    pub keys: Arc<CryptoKeys>,
+    pub livekit: Arc<dyn LiveKitClient>,
+    pub events: Arc<dyn EventHub>,
+    pub sessions: Arc<SessionCache>,
+    pub rate_limiter: Arc<RateLimiter>,
+}
+
+impl AppState {
+    /// Builds an [`AppState`] with default session cache and rate limiter.
+    pub fn new(
+        pool: PgPool,
+        config: ServerConfig,
+        livekit: Arc<dyn LiveKitClient>,
+        events: Arc<dyn EventHub>,
+    ) -> Result<Self, ConfigError> {
+        let keys = CryptoKeys::derive(&config.master_secret)?;
+        Ok(Self {
+            pool,
+            config: Arc::new(config),
+            keys: Arc::new(keys),
+            livekit,
+            events,
+            sessions: Arc::new(SessionCache::new()),
+            rate_limiter: Arc::new(RateLimiter::default()),
+        })
+    }
+}
+
+/// Runs migrations and idempotently guarantees `server_settings (id = 1)` with a
+/// cryptographically random static invite code encrypted under `invite-chacha20poly1305`.
+pub async fn bootstrap_db(
+    pool: &PgPool,
+    keys: &CryptoKeys,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    sqlx::migrate!("./migrations").run(pool).await?;
+
+    let static_code = config::generate_invite_code();
+    let hash = config::sha256_bytes(&static_code);
+    let (encrypted, nonce) = keys.encrypt_invite(&static_code)?;
+
+    sqlx::query(
+        "INSERT INTO server_settings \
+         (id, static_invite_code_hash, static_invite_code_encrypted, static_invite_nonce) \
+         VALUES (1, $1, $2, $3) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(hash.as_slice())
+    .bind(encrypted.as_slice())
+    .bind(nonce.as_slice())
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Builds the Axum HTTP router for health, auth, profile, users, and admin endpoints.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(routes_auth::healthz))
+        .route("/readyz", get(routes_auth::readyz))
+        .route("/api/v1/server/info", get(routes_auth::server_info))
+        .route("/api/v1/auth/register", post(routes_auth::register))
+        .route("/api/v1/auth/guest", post(routes_auth::guest_login))
+        .route("/api/v1/auth/login", post(routes_auth::login))
+        .route("/api/v1/auth/refresh", post(routes_auth::refresh))
+        .route("/api/v1/auth/logout", post(routes_auth::logout))
+        .route(
+            "/api/v1/me",
+            get(routes_auth::get_me).patch(routes_auth::patch_me),
+        )
+        .route("/api/v1/me/upgrade", post(routes_auth::upgrade_me))
+        .route("/api/v1/users", get(routes_auth::list_users))
+        .route("/api/v1/admin/overview", get(routes_admin::overview))
+        .route(
+            "/api/v1/admin/invite/rotate",
+            post(routes_admin::rotate_static_invite),
+        )
+        .route(
+            "/api/v1/admin/invites",
+            get(routes_admin::list_invites).post(routes_admin::create_invite),
+        )
+        .route(
+            "/api/v1/admin/invites/{id}",
+            delete(routes_admin::delete_invite),
+        )
+        .route(
+            "/api/v1/admin/settings",
+            patch(routes_admin::patch_settings),
+        )
+        .route("/api/v1/admin/users", get(routes_admin::list_users))
+        .route(
+            "/api/v1/admin/users/{id}",
+            patch(routes_admin::patch_user).delete(routes_admin::delete_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/revoke-sessions",
+            post(routes_admin::revoke_user_sessions),
+        )
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "rudis-server", about = "Rudis pure-Rust backend server")]
+struct Cli {
+    #[command(subcommand)]
+    command: CliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CliCommand {
+    /// Start the HTTP/WebSocket server.
+    Serve,
+    /// Administrative bootstrap and maintenance commands.
+    Admin {
+        #[command(subcommand)]
+        action: AdminCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminCommand {
+    /// Create an initial or additional administrator account.
+    Create {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long, conflicts_with = "generate_password")]
+        password_stdin: bool,
+        #[arg(long, conflicts_with = "password_stdin")]
+        generate_password: bool,
+    },
+    /// Decrypt and display the current static server invite code.
+    ShowInvite,
+    /// Rotate the static server invite code and print the new code.
+    RotateInvite,
+}
+
 /// Entry point for the `rudis-server` CLI.
 pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
+    config::init_crypto_provider();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async move {
+        let cfg = ServerConfig::from_env()?;
+        let keys = CryptoKeys::derive(&cfg.master_secret)?;
+        let pool = PgPoolOptions::new()
+            .max_connections(16)
+            .connect(&cfg.database_url)
+            .await?;
+        bootstrap_db(&pool, &keys)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        match cli.command {
+            CliCommand::Serve => {
+                let bind_addr = cfg.bind_addr;
+                let state = AppState::new(
+                    pool,
+                    cfg,
+                    Arc::new(NoopLiveKitClient::healthy()),
+                    Arc::new(NoopEventHub),
+                )?;
+                let app = build_router(state);
+                let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+                tracing::info!(%bind_addr, "rudis-server listening");
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await?;
+            }
+            CliCommand::Admin { action } => {
+                run_admin_command(&pool, &keys, action).await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+async fn run_admin_command(
+    pool: &PgPool,
+    keys: &CryptoKeys,
+    action: AdminCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        AdminCommand::Create {
+            username,
+            display_name,
+            password_stdin,
+            generate_password,
+        } => {
+            let canonical_username = canonicalize_username(&username)?;
+            let display = match display_name {
+                Some(raw) => validate_display_name(&raw)?,
+                None => canonical_username.clone(),
+            };
+            let (password, generated) = if generate_password {
+                let mut bytes = [0u8; 24];
+                OsRng.fill_bytes(&mut bytes);
+                (URL_SAFE_NO_PAD.encode(bytes), true)
+            } else if password_stdin {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_owned();
+                (trimmed, false)
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "specify either --password-stdin or --generate-password",
+                )
+                .into());
+            };
+
+            validate_password(&password)?;
+            let password_hash = auth::hash_password(password.clone())
+                .await
+                .map_err(|e| std::io::Error::other(e.0.to_string()))?;
+
+            let user_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO users (id, username, display_name, password_hash, kind, is_admin) \
+                 VALUES ($1, $2, $3, $4, 'registered', TRUE)",
+            )
+            .bind(user_id)
+            .bind(&canonical_username)
+            .bind(&display)
+            .bind(&password_hash)
+            .execute(pool)
+            .await?;
+
+            println!("created admin user '{canonical_username}' (id: {user_id})");
+            if generated {
+                println!("generated password: {password}");
+            }
+        }
+        AdminCommand::ShowInvite => {
+            let row = sqlx::query(
+                "SELECT static_invite_code_encrypted, static_invite_nonce \
+                 FROM server_settings WHERE id = 1",
+            )
+            .fetch_one(pool)
+            .await?;
+            let ct: Vec<u8> = row.try_get("static_invite_code_encrypted")?;
+            let nonce: Vec<u8> = row.try_get("static_invite_nonce")?;
+            let plaintext = keys.decrypt_invite(&ct, &nonce)?;
+            println!("{plaintext}");
+        }
+        AdminCommand::RotateInvite => {
+            let new_code = routes_admin::rotate_static_invite_in_db(pool, keys)
+                .await
+                .map_err(|e| std::io::Error::other(e.0.to_string()))?;
+            println!("{new_code}");
+        }
+    }
     Ok(())
 }
 
