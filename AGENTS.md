@@ -16,7 +16,12 @@ Rudis is a native, cross-platform messenger and voice/video application (Windows
   - `cargo check --workspace --all-targets` (`make check`)
   - `cargo test --workspace` (`make test`)
   - `cargo clippy --workspace --all-targets` (`make clippy`)
-- During iteration, run narrow checks (`cargo test -p <crate>`) before running the full workspace gate.
+- Before committing server code (`rudis-server`) to `main`, additionally pass `make test-server-db` with `DATABASE_URL` set (fails with a non-zero exit code if `DATABASE_URL` is unset).
+- During iteration, run narrow checks (`cargo check -p <crate>`, `cargo test -p <crate>`) before running the full workspace gate.
+- **Parallel tracks and build hygiene:**
+  - In a parallel wave, implementing agents do not run `cargo test --workspace` or `cargo build --workspace`; use narrow `cargo check -p <crate>` and `cargo test -p <crate>` during the wave (full workspace gates run on integration to `main`).
+  - Keep a single owner per wave for `Cargo.toml`, `Cargo.lock`, and `migrations/`.
+  - `rudis-desktop` supports `cargo check -p rudis-desktop --no-default-features` for fast UI iteration without WebRTC (once the `rtc` feature is added).
 - Run `make fmt` instead of bare `cargo fmt` when operating from worktrees (`make -f <repo>/Makefile fmt DIR=<checkout>`).
 - Never silence clippy warnings with `#[allow(...)]` or disable lints to bypass a gate; fix the root cause.
 
