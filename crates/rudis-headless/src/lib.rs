@@ -406,8 +406,10 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
 
     let msg1_id = Uuid::from_u128(0x100);
     let msg2_id = Uuid::from_u128(0x101);
+    let msg3_id = Uuid::from_u128(0x102);
     let img_id = Uuid::from_u128(0x200);
     let file_id = Uuid::from_u128(0x201);
+    let gif_id = Uuid::from_u128(0x202);
 
     let messages = if with_messages {
         vec![
@@ -473,6 +475,32 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                 reactions: vec![],
                 created_at: t(23, 59),
                 edited_at: Some(t(23, 59)),
+                deleted_at: None,
+            },
+            MessageDto {
+                id: msg3_id,
+                chat_id: group_id,
+                seq: 13,
+                sender_id: me_id,
+                client_msg_id: Uuid::from_u128(0x112),
+                reply_to_id: None,
+                body: "И вот гифка с проверкой переподключения:".to_string(),
+                attachments: vec![AttachmentDto {
+                    id: gif_id,
+                    chat_id: group_id,
+                    uploader_id: me_id,
+                    kind: AttachmentKind::Image,
+                    original_filename: "reconnect-demo.gif".to_string(),
+                    mime_type: "image/gif".to_string(),
+                    size_bytes: 96 * 1024,
+                    width: Some(480),
+                    height: Some(270),
+                    thumbhash: None,
+                    created_at: t(23, 59),
+                }],
+                reactions: vec![],
+                created_at: t(23, 59),
+                edited_at: None,
                 deleted_at: None,
             },
         ]
@@ -846,6 +874,7 @@ fn synthetic_decoded_rgba(w: u32, h: u32) -> DecodedRgba {
         h,
         has_alpha: false,
         rgba,
+        frames: Vec::new(),
     }
 }
 

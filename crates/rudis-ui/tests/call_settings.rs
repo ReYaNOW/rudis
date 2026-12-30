@@ -1102,6 +1102,7 @@ fn logout_clears_modals_sensitive_fields_chat_feed_and_frees_textures() {
             h: 4,
             has_alpha: true,
             rgba: vec![255u8; 4 * 4 * 4],
+            frames: Vec::new(),
         }),
     );
 
@@ -1222,6 +1223,11 @@ fn admin_users_scroll_uses_positive_delta_for_scroll_down() {
         x_dp: cx,
         y_dp: cy,
     });
+    assert!(
+        app.has_active_animations(),
+        "smooth wheel scroll must activate animation loop"
+    );
+    app.tick_animations(0.016);
     assert!(
         app.settings_modal().admin_users_scroll.offset_dp(1.0) > 0.0,
         "positive delta_y_dp must scroll admin_users_scroll downward"

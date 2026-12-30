@@ -452,9 +452,13 @@ impl SettingsModalState {
                     self.pointer_pos = Some((*x_dp, *y_dp));
                 }
                 self.pointer_down = *state == ElementState::Pressed;
+                if *state == ElementState::Released {
+                    self.admin_users_scroll.handle_mouse_up();
+                }
             }
             UiInputEvent::FocusChanged(false) => {
                 self.pointer_down = false;
+                self.admin_users_scroll.handle_mouse_up();
             }
             _ => {}
         }
@@ -510,6 +514,17 @@ impl SettingsModalState {
                 }
                 _ => {}
             }
+        }
+
+        if self.active_tab == SettingsTab::Admin
+            && is_admin_user(snapshot)
+            && let Some(vp) = self.layout.admin_users_viewport_rect
+            && let UiInputEvent::MouseMove { x_dp, y_dp } = event
+            && self
+                .admin_users_scroll
+                .handle_mouse_move(*x_dp, *y_dp, vp, s)
+        {
+            return actions;
         }
 
         if let UiInputEvent::Scroll {
@@ -583,6 +598,12 @@ impl SettingsModalState {
                     self.handle_notifications_click(*x_dp, *y_dp, snapshot, &mut actions)
                 }
                 SettingsTab::Admin if is_admin_user(snapshot) => {
+                    if self.layout.admin_users_viewport_rect.is_some_and(|vp| {
+                        self.admin_users_scroll
+                            .handle_mouse_down(*x_dp, *y_dp, vp, s)
+                    }) {
+                        return actions;
+                    }
                     self.handle_admin_click(*x_dp, *y_dp, snapshot, &mut actions);
                 }
                 SettingsTab::Admin => {}

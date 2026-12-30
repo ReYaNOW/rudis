@@ -23,7 +23,7 @@ const SEARCH_ROW_HEIGHT_DP: f32 = 46.0;
 const SECTION_HEADER_HEIGHT_DP: f32 = 26.0;
 const CHAT_ROW_HEIGHT_DP: f32 = 56.0;
 const MINI_CALL_BAR_HEIGHT_DP: f32 = 56.0;
-const PROFILE_BAR_HEIGHT_DP: f32 = 58.0;
+const PROFILE_BAR_HEIGHT_DP: f32 = 64.0;
 
 /// Side-effect outcomes emitted by [`SidebarState`] for the parent [`crate::UiApp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +89,9 @@ impl SidebarState {
     }
 
     pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        if self.scroll.is_hovered() || self.scroll.is_dragging() {
+            return UiCursor::Pointer;
+        }
         let mut cursor = UiCursor::Default;
         apply_text_cursor(self.layout.search_rect, pointer, &mut cursor);
         for rect in [
@@ -260,7 +263,7 @@ impl SidebarState {
             )
         });
 
-        let pbtn = 28.0;
+        let pbtn = 34.0;
         let pbtn_y = snap_dp(profile_y + (PROFILE_BAR_HEIGHT_DP - pbtn) * 0.5, s);
         let settings_rect = snap_rect(Rect::new(panel.right() - pad - pbtn, pbtn_y, pbtn, pbtn), s);
         let deafen_rect = snap_rect(
@@ -302,6 +305,15 @@ impl SidebarState {
 
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if self
+                    .scroll
+                    .handle_mouse_move(*x_dp, *y_dp, self.layout.list_viewport_rect, s)
+                {
+                    self.hovered_button = None;
+                    self.hovered_chat = None;
+                    self.compute_layout(snapshot, panel_rect, s);
+                    return (actions, outcome);
+                }
                 self.hovered_button = self.hit_button(*x_dp, *y_dp);
                 self.hovered_chat = if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp) {
                     self.layout
@@ -344,6 +356,13 @@ impl SidebarState {
                 if input_out != TextInputOutcome::Ignored {
                     return (actions, outcome);
                 }
+                if self
+                    .scroll
+                    .handle_mouse_down(*x_dp, *y_dp, self.layout.list_viewport_rect, s)
+                {
+                    self.compute_layout(snapshot, panel_rect, s);
+                    return (actions, outcome);
+                }
                 if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp)
                     && let Some((chat_id, _)) = self
                         .layout
@@ -363,6 +382,9 @@ impl SidebarState {
                 y_dp,
                 ..
             } => {
+                if self.scroll.handle_mouse_up() {
+                    return (actions, outcome);
+                }
                 let was = self.pressed_button.take();
                 if let Some(btn) = was
                     && self.hit_button(*x_dp, *y_dp) == Some(btn)
@@ -385,6 +407,12 @@ impl SidebarState {
                     }
                     return (actions, outcome);
                 }
+                self.search_input
+                    .handle_event(event, self.layout.search_rect, ts, s);
+            }
+            UiInputEvent::FocusChanged(false) => {
+                self.scroll.handle_mouse_up();
+                self.pressed_button = None;
                 self.search_input
                     .handle_event(event, self.layout.search_rect, ts, s);
             }
@@ -893,9 +921,9 @@ impl SidebarState {
         let av = snap_rect(
             Rect::new(
                 panel.x + 12.0,
-                bar_y + (PROFILE_BAR_HEIGHT_DP - 32.0) * 0.5,
-                32.0,
-                32.0,
+                bar_y + (PROFILE_BAR_HEIGHT_DP - 36.0) * 0.5,
+                36.0,
+                36.0,
             ),
             s,
         );
@@ -906,32 +934,45 @@ impl SidebarState {
             WsConnectionState::Connecting | WsConnectionState::Reconnecting => palette::WARNING,
             WsConnectionState::Disconnected => palette::TEXT_MUTED,
         };
-        let dot = snap_rect(Rect::new(av.right() - 8.0, av.bottom() - 8.0, 8.0, 8.0), s);
-        list.rounded_rect(dot, [4.0; 4], status_color);
+        let dot = snap_rect(
+            Rect::new(av.right() - 10.0, av.bottom() - 10.0, 10.0, 10.0),
+            s,
+        );
+        list.rounded_rect(dot, [5.0; 4], status_color);
 
         let text_x = snap_dp(av.right() + 9.0, s);
-        let text_w = (layout.mute_rect.x - 8.0 - text_x).max(40.0);
-        let mut name_p = Paragraph::new(Wrap::Words);
-        name_p.push(
-            me_name,
-            TextStyle::sans_bold(13.0, palette::TEXT).ellipsis(),
-        );
-        name_p.layout(ts, text_w, s);
-        ts.draw_paragraph(list, &name_p, text_x, snap_dp(bar_y + 11.0, s));
+        let text_w = (layout.mute_rect.x - 8.0 - text_x).max(0.0);
+        if text_w >= 8.0 {
+            let mut name_p = Paragraph::new(Wrap::Words);
+            name_p.push(
+                me_name,
+                TextStyle::sans_bold(14.0, palette::TEXT).ellipsis(),
+            );
+            name_p.layout(ts, text_w, s);
 
-        let status_label = match snapshot.ws_state {
-            WsConnectionState::Connected => "В сети",
-            WsConnectionState::Connecting => "Подключение...",
-            WsConnectionState::Reconnecting => "Переподключение...",
-            WsConnectionState::Disconnected => "Офлайн",
-        };
-        let mut st_p = Paragraph::new(Wrap::Words);
-        st_p.push(
-            status_label,
-            TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
-        );
-        st_p.layout(ts, text_w, s);
-        ts.draw_paragraph(list, &st_p, text_x, snap_dp(bar_y + 29.0, s));
+            let status_label = match snapshot.ws_state {
+                WsConnectionState::Connected => "В сети",
+                WsConnectionState::Connecting => "Подключение...",
+                WsConnectionState::Reconnecting => "Переподключение...",
+                WsConnectionState::Disconnected => "Офлайн",
+            };
+            let mut st_p = Paragraph::new(Wrap::Words);
+            st_p.push(
+                status_label,
+                TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
+            );
+            st_p.layout(ts, text_w, s);
+
+            let name_h = name_p.height_px() as f32 / s;
+            let st_h = st_p.height_px() as f32 / s;
+            let gap = 2.0;
+            let block_h = name_h + gap + st_h;
+            let name_y = snap_dp(bar_y + (PROFILE_BAR_HEIGHT_DP - block_h) * 0.5, s);
+            let st_y = snap_dp(name_y + name_h + gap, s);
+
+            ts.draw_paragraph(list, &name_p, text_x, name_y);
+            ts.draw_paragraph(list, &st_p, text_x, st_y);
+        }
 
         let muted = snapshot.is_muted();
         let deafened = snapshot.is_deafened();
@@ -949,14 +990,15 @@ impl SidebarState {
             } else {
                 palette::ERROR.with_alpha(0.16)
             };
-            list.rounded_rect(layout.mute_rect, [7.0; 4], bg);
+            list.rounded_rect(layout.mute_rect, [8.0; 4], bg);
         }
-        draw_icon_pill(
+        draw_icon_pill_sized(
             list,
             ts,
             icons,
             layout.mute_rect,
             if muted { Icon::MicOff } else { Icon::Mic },
+            (19.0, 8.0),
             IconPillStyle {
                 hovered: !muted && mute_hovered,
                 pressed: !muted && mute_pressed,
@@ -977,9 +1019,9 @@ impl SidebarState {
             } else {
                 palette::ERROR.with_alpha(0.16)
             };
-            list.rounded_rect(layout.deafen_rect, [7.0; 4], bg);
+            list.rounded_rect(layout.deafen_rect, [8.0; 4], bg);
         }
-        draw_icon_pill(
+        draw_icon_pill_sized(
             list,
             ts,
             icons,
@@ -989,6 +1031,7 @@ impl SidebarState {
             } else {
                 Icon::Headphones
             },
+            (19.0, 8.0),
             IconPillStyle {
                 hovered: !deafened && deafen_hovered,
                 pressed: !deafened && deafen_pressed,
@@ -1001,12 +1044,13 @@ impl SidebarState {
                 },
             },
         );
-        draw_icon_pill(
+        draw_icon_pill_sized(
             list,
             ts,
             icons,
             layout.settings_rect,
             Icon::Settings,
+            (19.0, 8.0),
             IconPillStyle {
                 hovered: settings_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::Settings),
@@ -1103,14 +1147,26 @@ pub(crate) fn draw_icon_pill(
     icon: Icon,
     style: IconPillStyle,
 ) {
+    draw_icon_pill_sized(list, ts, icons, rect, icon, (16.0, 7.0), style);
+}
+
+pub(crate) fn draw_icon_pill_sized(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    rect: Rect,
+    icon: Icon,
+    (icon_size, radius): (f32, f32),
+    style: IconPillStyle,
+) {
     let s = safe_scale(list.scale());
     let r = snap_rect(rect, s);
     if style.pressed {
-        list.rounded_rect(r, [7.0; 4], palette::CODE_BG);
+        list.rounded_rect(r, [radius; 4], palette::CODE_BG);
     } else if style.hovered {
-        list.rounded_rect(r, [7.0; 4], palette::SURFACE);
+        list.rounded_rect(r, [radius; 4], palette::SURFACE);
     }
-    let icon_sz = 16.0f32.min(r.w - 6.0).max(12.0);
+    let icon_sz = icon_size.min(r.w - 6.0).max(12.0);
     let ir = snap_rect(
         Rect::new(
             r.x + (r.w - icon_sz) * 0.5,

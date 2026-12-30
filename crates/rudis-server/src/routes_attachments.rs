@@ -13,7 +13,9 @@ use axum::http::header::{
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use rudis_media::{MediaError, detect_image_format, transcode_to_webp};
+use rudis_media::{
+    ImageFormat, MediaError, detect_image_format, transcode_to_webp, validate_gif_and_thumbhash,
+};
 use rudis_proto::{
     AttachmentDto, AttachmentKind, AttachmentUploadMode, AttachmentUploadQuery, ErrorCode,
     MAX_IMAGE_UPLOAD_BYTES, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS, sanitize_filename,
@@ -31,6 +33,12 @@ use crate::routes_chats::require_active_member;
 
 /// Maximum longest-side dimension for transcoded WebP images.
 pub const TARGET_IMAGE_MAX_DIM: u32 = 2560;
+
+/// Maximum longest-side dimension for uploaded GIFs (stored verbatim without resizing).
+pub const MAX_GIF_UPLOAD_DIM: u32 = 2560;
+
+/// Maximum pixel count for uploaded GIFs (strictly within client decode limits).
+pub const MAX_GIF_UPLOAD_PIXELS: u64 = 4_194_304;
 
 /// Maximum concurrent image transcode jobs on the blocking pool.
 pub const IMAGE_TRANSCODE_CONCURRENCY: usize = 2;
@@ -305,19 +313,18 @@ pub async fn upload_attachment(
         final_path,
     ) = match query.mode {
         AttachmentUploadMode::Image => {
-            if detect_image_format(&magic_prefix).is_none() {
+            let Some(detected_fmt) = detect_image_format(&magic_prefix) else {
                 tmp_guard.cleanup().await;
                 return Err(AppError::new(
                     ErrorCode::AttachmentInvalid,
                     "unsupported image format",
                 ));
-            }
+            };
 
             let raw_bytes = tokio::fs::read(&tmp_path).await.map_err(|err| {
                 tracing::error!(error = %err, "failed to read uploaded image temp file");
                 AppError::new(ErrorCode::InternalError, "storage error")
             })?;
-            tmp_guard.cleanup().await;
 
             let permit = state
                 .image_transcode_sem
@@ -331,75 +338,146 @@ pub async fn upload_attachment(
                     )
                 })?;
 
-            let processed = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                transcode_to_webp(
-                    &raw_bytes,
-                    MAX_UPLOAD_IMAGE_DIM,
-                    MAX_UPLOAD_IMAGE_PIXELS,
-                    TARGET_IMAGE_MAX_DIM,
+            if detected_fmt == ImageFormat::Gif {
+                let validated = match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    validate_gif_and_thumbhash(
+                        &raw_bytes,
+                        MAX_GIF_UPLOAD_DIM,
+                        MAX_GIF_UPLOAD_PIXELS,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        tmp_guard.cleanup().await;
+                        return Err(map_media_error(err));
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "gif validation task panicked");
+                        tmp_guard.cleanup().await;
+                        return Err(AppError::new(
+                            ErrorCode::InternalError,
+                            "gif validation failed",
+                        ));
+                    }
+                };
+
+                let gif_len = match i64::try_from(total_bytes) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        tmp_guard.cleanup().await;
+                        return Err(AppError::new(
+                            ErrorCode::PayloadTooLarge,
+                            "attachment too large",
+                        ));
+                    }
+                };
+                let gif_sha256: Vec<u8> = hasher.finalize().to_vec();
+
+                let rel_path = storage_relative_path(attachment_id, "gif");
+                let dest_path = state.config.storage_dir.join(&rel_path);
+                if let Some(parent) = dest_path.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        tracing::error!(error = %err, "failed to create attachment shard dir");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                }
+
+                tokio::fs::rename(&tmp_path, &dest_path)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed to move gif file into storage");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                tmp_guard.disarm();
+
+                (
+                    AttachmentKind::Image,
+                    "image",
+                    "image/gif".to_owned(),
+                    gif_len,
+                    rel_path,
+                    Some(validated.width),
+                    Some(validated.height),
+                    Some(validated.thumbhash),
+                    gif_sha256,
+                    dest_path,
                 )
-            })
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "image transcode task panicked");
-                AppError::new(ErrorCode::InternalError, "image transcoding failed")
-            })?
-            .map_err(map_media_error)?;
+            } else {
+                tmp_guard.cleanup().await;
 
-            let webp_len = i64::try_from(processed.webp_bytes.len()).map_err(|_| {
-                AppError::new(ErrorCode::PayloadTooLarge, "transcoded image too large")
-            })?;
-            let webp_sha256: Vec<u8> = Sha256::digest(&processed.webp_bytes).to_vec();
+                let processed = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    transcode_to_webp(
+                        &raw_bytes,
+                        MAX_UPLOAD_IMAGE_DIM,
+                        MAX_UPLOAD_IMAGE_PIXELS,
+                        TARGET_IMAGE_MAX_DIM,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "image transcode task panicked");
+                    AppError::new(ErrorCode::InternalError, "image transcoding failed")
+                })?
+                .map_err(map_media_error)?;
 
-            let rel_path = storage_relative_path(attachment_id, "webp");
-            let dest_path = state.config.storage_dir.join(&rel_path);
-            if let Some(parent) = dest_path.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                    tracing::error!(error = %err, "failed to create attachment shard dir");
+                let webp_len = i64::try_from(processed.webp_bytes.len()).map_err(|_| {
+                    AppError::new(ErrorCode::PayloadTooLarge, "transcoded image too large")
+                })?;
+                let webp_sha256: Vec<u8> = Sha256::digest(&processed.webp_bytes).to_vec();
+
+                let rel_path = storage_relative_path(attachment_id, "webp");
+                let dest_path = state.config.storage_dir.join(&rel_path);
+                if let Some(parent) = dest_path.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        tracing::error!(error = %err, "failed to create attachment shard dir");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                }
+
+                let webp_tmp = tmp_dir.join(format!("webp-{attachment_id}.part"));
+                let mut webp_guard = TempFileGuard::new(webp_tmp.clone());
+                let mut out_file = File::create(&webp_tmp).await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to create temp webp file");
                     AppError::new(ErrorCode::InternalError, "storage error")
                 })?;
+                out_file
+                    .write_all(&processed.webp_bytes)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed to write webp bytes");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                out_file.sync_all().await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to sync webp file");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+                drop(out_file);
+
+                tokio::fs::rename(&webp_tmp, &dest_path)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed to move webp file into storage");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                webp_guard.disarm();
+
+                (
+                    AttachmentKind::Image,
+                    "image",
+                    "image/webp".to_owned(),
+                    webp_len,
+                    rel_path,
+                    Some(processed.width),
+                    Some(processed.height),
+                    Some(processed.thumbhash),
+                    webp_sha256,
+                    dest_path,
+                )
             }
-
-            let webp_tmp = tmp_dir.join(format!("webp-{attachment_id}.part"));
-            let mut webp_guard = TempFileGuard::new(webp_tmp.clone());
-            let mut out_file = File::create(&webp_tmp).await.map_err(|err| {
-                tracing::error!(error = %err, "failed to create temp webp file");
-                AppError::new(ErrorCode::InternalError, "storage error")
-            })?;
-            out_file
-                .write_all(&processed.webp_bytes)
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "failed to write webp bytes");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-            out_file.sync_all().await.map_err(|err| {
-                tracing::error!(error = %err, "failed to sync webp file");
-                AppError::new(ErrorCode::InternalError, "storage error")
-            })?;
-            drop(out_file);
-
-            tokio::fs::rename(&webp_tmp, &dest_path)
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "failed to move webp file into storage");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-            webp_guard.disarm();
-
-            (
-                AttachmentKind::Image,
-                "image",
-                "image/webp".to_owned(),
-                webp_len,
-                rel_path,
-                Some(processed.width),
-                Some(processed.height),
-                Some(processed.thumbhash),
-                webp_sha256,
-                dest_path,
-            )
         }
         AttachmentUploadMode::File => {
             let rel_path = storage_relative_path(attachment_id, "bin");
@@ -744,6 +822,8 @@ mod tests {
         assert!(detect_image_format(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_none());
         assert!(detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).is_some());
         assert!(detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]).is_some());
+        assert_eq!(detect_image_format(b"GIF87a123456"), Some(ImageFormat::Gif));
+        assert_eq!(detect_image_format(b"GIF89a123456"), Some(ImageFormat::Gif));
     }
 
     #[test]
@@ -754,8 +834,49 @@ mod tests {
             "a1/b2/a1b2c3d4-e5f6-4789-abcd-0123456789ef.webp"
         );
         assert_eq!(
+            storage_relative_path(id, "gif"),
+            "a1/b2/a1b2c3d4-e5f6-4789-abcd-0123456789ef.gif"
+        );
+        assert_eq!(
             storage_relative_path(id, "bin"),
             "a1/b2/a1b2c3d4-e5f6-4789-abcd-0123456789ef.bin"
         );
+    }
+
+    #[test]
+    fn gif_validation_accepts_minimal_gif_and_rejects_corrupt() {
+        // Valid 1x1 GIF89a with a single transparent pixel.
+        let minimal_gif: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x0A, 0x00, 0x00, 0x00, 0x2C,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+            0x3B,
+        ];
+        assert_eq!(detect_image_format(minimal_gif), Some(ImageFormat::Gif));
+        let validated =
+            validate_gif_and_thumbhash(minimal_gif, MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS)
+                .expect("minimal gif validates");
+        assert_eq!((validated.width, validated.height), (1, 1));
+        assert_eq!(validated.frame_count, 1);
+        assert!(!validated.thumbhash.is_empty());
+
+        let err = validate_gif_and_thumbhash(
+            b"GIF89a\x01\x00",
+            MAX_GIF_UPLOAD_DIM,
+            MAX_GIF_UPLOAD_PIXELS,
+        )
+        .expect_err("truncated gif must fail");
+        assert_eq!(map_media_error(err).0.code, ErrorCode::AttachmentInvalid);
+
+        // Server GIF upload limits stay strictly within client decode limits and reject oversized headers.
+        assert!(MAX_GIF_UPLOAD_DIM <= rudis_media::MAX_IMAGE_DIM);
+        assert!(MAX_GIF_UPLOAD_PIXELS <= rudis_media::MAX_IMAGE_PIXELS);
+        let mut oversized_gif = b"GIF89a".to_vec();
+        oversized_gif.extend_from_slice(&((MAX_GIF_UPLOAD_DIM + 1) as u16).to_le_bytes());
+        oversized_gif.extend_from_slice(&1u16.to_le_bytes());
+        let err =
+            validate_gif_and_thumbhash(&oversized_gif, MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS)
+                .expect_err("oversized gif header must fail");
+        assert_eq!(map_media_error(err).0.code, ErrorCode::PayloadTooLarge);
     }
 }

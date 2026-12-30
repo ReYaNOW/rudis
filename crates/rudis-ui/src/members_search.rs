@@ -213,6 +213,9 @@ impl MembersSearchState {
         if !self.panel_open || self.panel_layout.panel_rect.w <= 0.0 {
             return cursor;
         }
+        if self.members_scroll.is_hovered() || self.members_scroll.is_dragging() {
+            return UiCursor::Pointer;
+        }
         if let Some(rect) = self.panel_layout.rename_group_rect {
             apply_pointer_cursor(rect, pointer, false, &mut cursor);
         }
@@ -234,6 +237,14 @@ impl MembersSearchState {
         let mut cursor = UiCursor::Default;
         if !self.has_open_modal() {
             return cursor;
+        }
+        let modal_scroll_active = if self.modal == ActiveModal::Search {
+            self.search_scroll.is_hovered() || self.search_scroll.is_dragging()
+        } else {
+            self.modal_list_scroll.is_hovered() || self.modal_list_scroll.is_dragging()
+        };
+        if modal_scroll_active {
+            return UiCursor::Pointer;
         }
         apply_pointer_cursor(self.modal_layout.close_rect, pointer, false, &mut cursor);
         if let Some(rect) = self.modal_layout.primary_input_rect {
@@ -375,6 +386,16 @@ impl MembersSearchState {
 
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if self.members_scroll.handle_mouse_move(
+                    *x_dp,
+                    *y_dp,
+                    self.panel_layout.list_viewport_rect,
+                    s,
+                ) {
+                    self.hovered_panel_btn = None;
+                    self.compute_panel_layout(snapshot, panel_rect, s);
+                    return actions;
+                }
                 self.hovered_panel_btn = if self
                     .panel_layout
                     .rename_group_rect
@@ -411,6 +432,15 @@ impl MembersSearchState {
                 y_dp,
                 ..
             } => {
+                if self.members_scroll.handle_mouse_down(
+                    *x_dp,
+                    *y_dp,
+                    self.panel_layout.list_viewport_rect,
+                    s,
+                ) {
+                    self.compute_panel_layout(snapshot, panel_rect, s);
+                    return actions;
+                }
                 let Some(chat) = selected_chat(snapshot) else {
                     return actions;
                 };
@@ -435,6 +465,14 @@ impl MembersSearchState {
                         break;
                     }
                 }
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                ..
+            }
+            | UiInputEvent::FocusChanged(false) => {
+                self.members_scroll.handle_mouse_up();
             }
             _ => {}
         }
@@ -628,6 +666,20 @@ impl MembersSearchState {
                 (true, actions)
             }
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if let Some(vp) = self.modal_layout.list_viewport_rect {
+                    let dragged = if self.modal == ActiveModal::Search {
+                        self.search_scroll.handle_mouse_move(*x_dp, *y_dp, vp, s)
+                    } else {
+                        self.modal_list_scroll
+                            .handle_mouse_move(*x_dp, *y_dp, vp, s)
+                    };
+                    if dragged {
+                        self.hovered_search_row = None;
+                        self.hovered_user_row = None;
+                        self.compute_modal_layout(snapshot, viewport);
+                        return (true, actions);
+                    }
+                }
                 self.hovered_modal_close =
                     rect_contains(self.modal_layout.close_rect, *x_dp, *y_dp);
                 self.hovered_modal_submit = self
@@ -685,6 +737,18 @@ impl MembersSearchState {
                     self.submit_modal(snapshot, &mut actions);
                     return (true, actions);
                 }
+                if let Some(vp) = self.modal_layout.list_viewport_rect {
+                    let consumed = if self.modal == ActiveModal::Search {
+                        self.search_scroll.handle_mouse_down(*x_dp, *y_dp, vp, s)
+                    } else {
+                        self.modal_list_scroll
+                            .handle_mouse_down(*x_dp, *y_dp, vp, s)
+                    };
+                    if consumed {
+                        self.compute_modal_layout(snapshot, viewport);
+                        return (true, actions);
+                    }
+                }
                 if self.modal == ActiveModal::Search {
                     for (chat_id, seq, r) in &self.modal_layout.search_result_rows {
                         if rect_contains(*r, *x_dp, *y_dp) {
@@ -726,6 +790,17 @@ impl MembersSearchState {
                         }
                     }
                 }
+                self.route_modal_input(event, ts, s, &mut actions, snapshot);
+                (true, actions)
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                ..
+            }
+            | UiInputEvent::FocusChanged(false) => {
+                self.search_scroll.handle_mouse_up();
+                self.modal_list_scroll.handle_mouse_up();
                 self.route_modal_input(event, ts, s, &mut actions, snapshot);
                 (true, actions)
             }

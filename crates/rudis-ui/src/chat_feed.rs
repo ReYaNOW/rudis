@@ -26,8 +26,8 @@ use crate::chat_overlays::{
     render_file_card, render_image_viewer_shell, render_no_chat_selected,
 };
 pub use crate::chat_overlays::{
-    InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message, can_edit_message,
-    is_safe_http_url, parse_message_blocks,
+    InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
+    can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
 };
 use crate::members_search::resolve_sender_name;
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, format_short_time};
@@ -41,7 +41,9 @@ use crate::{
 };
 
 const HEADER_H: f32 = 52.0;
-const COMPOSER_MIN_H: f32 = 56.0;
+const COMPOSER_MIN_H: f32 = 66.0;
+const MESSAGE_GAP_GROUPED_DP: f32 = 3.0;
+const MESSAGE_GAP_NEW_GROUP_DP: f32 = 14.0;
 const OVERSCAN_DP: f32 = 220.0;
 const UI_TEX_BASE: u32 = 0x4000_0000;
 
@@ -118,6 +120,13 @@ struct CachedTexture {
     uploaded: bool,
 }
 
+struct GifAnimState {
+    frame_idx: usize,
+    elapsed_ms: f32,
+    uploaded_frame_idx: Option<usize>,
+    frame_delays: Vec<u32>,
+}
+
 /// Local UI state for the center chat feed, composer, emoji picker, and viewer.
 pub struct ChatFeedState {
     pub scroll: ScrollArea,
@@ -133,11 +142,14 @@ pub struct ChatFeedState {
     hovered_btn: Option<ChatButton>,
     hovered_file_id: Option<Uuid>,
     last_chat_id: Option<Uuid>,
-    cached_heights: HashMap<(Uuid, u32, usize), f32>,
+    last_load_older_seq: Option<i64>,
+    cached_heights: HashMap<(Uuid, u32, bool, usize), f32>,
     y_offsets: Vec<f32>,
     next_tex_id: u32,
     thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
     decoded_textures: HashMap<Uuid, (TextureId, usize)>,
+    gif_anims: HashMap<Uuid, GifAnimState>,
+    visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
     requested_attachments: HashSet<Uuid>,
     pending_commands: Vec<CoreCommand>,
@@ -155,7 +167,9 @@ impl ChatFeedState {
     pub fn new() -> Self {
         Self {
             scroll: ScrollArea::new(),
-            composer: TextInput::multiline("Написать сообщение...").with_font_size(14.0),
+            composer: TextInput::multiline("Написать сообщение...")
+                .with_font_size(15.0)
+                .with_padding(14.0, 10.0),
             reply_to: None,
             editing_message_id: None,
             local_error: None,
@@ -167,11 +181,14 @@ impl ChatFeedState {
             hovered_btn: None,
             hovered_file_id: None,
             last_chat_id: None,
+            last_load_older_seq: None,
             cached_heights: HashMap::new(),
             y_offsets: Vec::new(),
             next_tex_id: UI_TEX_BASE,
             thumbhash_textures: HashMap::new(),
             decoded_textures: HashMap::new(),
+            gif_anims: HashMap::new(),
+            visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
             requested_attachments: HashSet::new(),
             pending_commands: Vec::new(),
@@ -186,6 +203,94 @@ impl ChatFeedState {
 
     pub fn last_rendered_messages(&self) -> usize {
         self.last_rendered_messages
+    }
+
+    /// Advances smooth scroll, composer animations, and visible animated GIFs.
+    /// Returns `true` if any animation progressed or a GIF frame changed.
+    pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
+        let scroll_active = self.scroll.tick(dt_secs);
+        let composer_active = self.composer.tick_animations(dt_secs);
+        let mut gif_frame_changed = false;
+        if dt_secs.is_finite() && dt_secs > 0.0 && !self.visible_animated_gifs.is_empty() {
+            let dt_ms = (dt_secs * 1000.0).min(500.0);
+            const MAX_STEPS_PER_TICK: usize = 8;
+            for att_id in &self.visible_animated_gifs {
+                let Some(anim) = self.gif_anims.get_mut(att_id) else {
+                    continue;
+                };
+                let frame_count = anim.frame_delays.len();
+                if frame_count <= 1 {
+                    continue;
+                }
+                anim.elapsed_ms += dt_ms;
+                let mut steps = 0usize;
+                while steps < MAX_STEPS_PER_TICK {
+                    let delay = anim
+                        .frame_delays
+                        .get(anim.frame_idx)
+                        .copied()
+                        .unwrap_or(100)
+                        .max(10) as f32;
+                    if anim.elapsed_ms < delay {
+                        break;
+                    }
+                    anim.elapsed_ms -= delay;
+                    anim.frame_idx = (anim.frame_idx + 1) % frame_count;
+                    gif_frame_changed = true;
+                    steps += 1;
+                }
+                if steps == MAX_STEPS_PER_TICK {
+                    anim.elapsed_ms = 0.0;
+                }
+            }
+        }
+        scroll_active || composer_active || gif_frame_changed
+    }
+
+    /// Returns `true` when smooth scroll, composer, or any visible animated GIF is active.
+    pub fn has_active_animations(&self) -> bool {
+        self.scroll.is_animating()
+            || self.composer.is_animating()
+            || !self.visible_animated_gifs.is_empty()
+    }
+
+    /// Returns the delay until the next animation wake-up is needed, or `None` when idle.
+    pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
+        if self.scroll.is_animating() || self.composer.is_animating() {
+            return Some(std::time::Duration::from_millis(4));
+        }
+        if self.visible_animated_gifs.is_empty() {
+            return None;
+        }
+        let mut min_rem_ms: Option<f32> = None;
+        for att_id in &self.visible_animated_gifs {
+            let Some(anim) = self.gif_anims.get(att_id) else {
+                continue;
+            };
+            if anim.frame_delays.len() <= 1 {
+                continue;
+            }
+            let delay = anim
+                .frame_delays
+                .get(anim.frame_idx)
+                .copied()
+                .unwrap_or(100)
+                .max(10) as f32;
+            let rem = (delay - anim.elapsed_ms).max(0.0);
+            min_rem_ms = Some(match min_rem_ms {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        min_rem_ms.map(|ms| {
+            let clamped = ms.ceil().clamp(4.0, 1000.0) as u64;
+            std::time::Duration::from_millis(clamped)
+        })
+    }
+
+    /// Returns `true` while the multiline composer scrollbar thumb is actively dragged.
+    pub fn composer_scrollbar_dragging(&self) -> bool {
+        self.composer.is_scrollbar_dragging()
     }
 
     pub fn set_hovered_message(&mut self, msg_id: Option<Uuid>) {
@@ -220,6 +325,12 @@ impl ChatFeedState {
     }
 
     pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        if self.scroll.is_hovered()
+            || self.scroll.is_dragging()
+            || self.composer.is_scrollbar_active()
+        {
+            return UiCursor::Pointer;
+        }
         chat_feed_desired_cursor(&self.layout, pointer)
     }
 
@@ -240,6 +351,7 @@ impl ChatFeedState {
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
         if self.last_chat_id != snapshot.selected_chat_id {
             self.last_chat_id = snapshot.selected_chat_id;
+            self.last_load_older_seq = None;
             self.reply_to = None;
             self.editing_message_id = None;
             self.local_error = None;
@@ -247,11 +359,23 @@ impl ChatFeedState {
             self.emoji_picker = None;
             self.hovered_message_id = None;
             self.cached_heights.clear();
+            self.gif_anims.clear();
+            self.visible_animated_gifs.clear();
+            self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
+        } else {
+            self.prune_evicted_decoded_textures(snapshot);
         }
         let Some(chat_id) = snapshot.selected_chat_id else {
             return;
         };
+        if let (Some(last_seq), Some(cur_first)) = (
+            self.last_load_older_seq,
+            Self::oldest_message_seq(snapshot, chat_id),
+        ) && cur_first < last_seq
+        {
+            self.last_load_older_seq = None;
+        }
         let recent_imgs = snapshot
             .messages
             .iter()
@@ -290,11 +414,18 @@ impl ChatFeedState {
         self.hovered_btn = None;
         self.hovered_file_id = None;
         self.last_chat_id = None;
+        self.last_load_older_seq = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
+        self.gif_anims.clear();
+        self.visible_animated_gifs.clear();
         self.requested_attachments.clear();
         self.pending_commands.clear();
         self.scroll.set_offset_dp(0.0, 1.0);
+        self.reclaim_all_attachment_textures();
+    }
+
+    fn reclaim_all_attachment_textures(&mut self) {
         for (_, (tid, _)) in self.decoded_textures.drain() {
             self.pending_free_textures.push(tid);
         }
@@ -305,6 +436,45 @@ impl ChatFeedState {
                 self.pending_free_textures.push(entry.tex_id);
             }
         }
+    }
+
+    fn prune_evicted_decoded_textures(&mut self, snapshot: &AppStateSnapshot) {
+        self.decoded_textures.retain(|att_id, (tid, _)| {
+            if snapshot.decoded_images.contains_key(att_id) {
+                true
+            } else {
+                self.pending_free_textures.push(*tid);
+                false
+            }
+        });
+        self.gif_anims
+            .retain(|att_id, _| snapshot.decoded_images.contains_key(att_id));
+    }
+
+    fn oldest_message_seq(snapshot: &AppStateSnapshot, chat_id: Uuid) -> Option<i64> {
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| m.chat_id == chat_id)
+            .map(|m| m.seq)
+            .min()
+    }
+
+    fn maybe_request_load_older(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        chat_id: Uuid,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !snapshot.has_older_messages {
+            return;
+        }
+        let key = Self::oldest_message_seq(snapshot, chat_id).unwrap_or(i64::MAX);
+        if self.last_load_older_seq == Some(key) {
+            return;
+        }
+        self.last_load_older_seq = Some(key);
+        actions.push(UiAction::Core(CoreCommand::LoadOlderMessages { chat_id }));
     }
 
     /// Emits `DrawCmd::FreeTexture` for any queued reclaimed attachment textures.
@@ -550,6 +720,20 @@ impl ChatFeedState {
 
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                let prev_offset = self.scroll.offset_dp(s);
+                if self
+                    .scroll
+                    .handle_mouse_move(*x_dp, *y_dp, self.layout.feed_viewport_rect, s)
+                {
+                    self.hovered_message_id = None;
+                    self.hovered_file_id = None;
+                    self.hovered_btn = None;
+                    let new_offset = self.scroll.offset_dp(s);
+                    if prev_offset > 1.0 && new_offset <= 1.0 {
+                        self.maybe_request_load_older(snapshot, chat_id, &mut actions);
+                    }
+                    return (actions, outcome);
+                }
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.hovered_message_id = self
                         .layout
@@ -583,8 +767,10 @@ impl ChatFeedState {
             } => {
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.scroll.scroll_by(*delta_y_dp, s);
-                    if self.scroll.offset_dp(s) <= 1.0 && snapshot.has_older_messages {
-                        actions.push(UiAction::Core(CoreCommand::LoadOlderMessages { chat_id }));
+                    if *delta_y_dp < 0.0
+                        && (self.scroll.offset_dp(s) <= 1.0 || self.scroll.target_dp() <= 1.0)
+                    {
+                        self.maybe_request_load_older(snapshot, chat_id, &mut actions);
                     }
                 } else if rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
                     self.composer
@@ -598,6 +784,17 @@ impl ChatFeedState {
                 y_dp,
                 ..
             } => {
+                let prev_offset = self.scroll.offset_dp(s);
+                if self
+                    .scroll
+                    .handle_mouse_down(*x_dp, *y_dp, self.layout.feed_viewport_rect, s)
+                {
+                    let new_offset = self.scroll.offset_dp(s);
+                    if prev_offset > 1.0 && new_offset <= 1.0 {
+                        self.maybe_request_load_older(snapshot, chat_id, &mut actions);
+                    }
+                    return (actions, outcome);
+                }
                 if self
                     .layout
                     .header_voice_rect
@@ -756,6 +953,20 @@ impl ChatFeedState {
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
             }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                ..
+            } => {
+                self.scroll.handle_mouse_up();
+                self.composer
+                    .handle_event(event, self.layout.composer_input_rect, ts, s);
+            }
+            UiInputEvent::FocusChanged(false) => {
+                self.scroll.handle_mouse_up();
+                self.composer
+                    .handle_event(event, self.layout.composer_input_rect, ts, s);
+            }
             _ => {
                 if self.composer.is_focused() {
                     match self
@@ -837,6 +1048,9 @@ impl ChatFeedState {
             ..ChatFeedLayout::default()
         };
         self.last_rendered_messages = 0;
+        self.visible_animated_gifs.clear();
+        self.prune_evicted_decoded_textures(snapshot);
+        self.flush_pending_texture_frees(list);
 
         list.rect(area, palette::BG);
 
@@ -932,6 +1146,9 @@ impl ChatFeedState {
                 .map(|a| a.original_filename.as_str())
                 .unwrap_or("Изображение");
             let img = if let Some(dec) = snapshot.decoded_images.get(&att_id) {
+                if dec.is_animated() {
+                    self.visible_animated_gifs.insert(att_id);
+                }
                 let tex_id = self.ensure_decoded_texture(list, att_id, dec);
                 Some(ViewerImage {
                     tex_id,
@@ -1004,7 +1221,16 @@ impl ChatFeedState {
         self.y_offsets.clear();
         self.y_offsets.reserve(snapshot.messages.len() + 1);
         let mut total_h = 16.0f32;
-        for msg in &snapshot.messages {
+        for (idx, msg) in snapshot.messages.iter().enumerate() {
+            let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
+            let grouped = is_message_grouped(prev, msg);
+            if idx > 0 {
+                total_h += if grouped {
+                    MESSAGE_GAP_GROUPED_DP
+                } else {
+                    MESSAGE_GAP_NEW_GROUP_DP
+                };
+            }
             self.y_offsets.push(total_h);
             let sig = msg.body.len()
                 + msg.attachments.len() * 31
@@ -1013,13 +1239,13 @@ impl ChatFeedState {
                 + usize::from(msg.reply_to_id.is_some()) * 13;
             let h = self
                 .cached_heights
-                .get(&(msg.id, width_bucket, sig))
+                .get(&(msg.id, width_bucket, grouped, sig))
                 .copied()
-                .unwrap_or_else(|| estimate_message_height(msg));
-            total_h += h + 10.0;
+                .unwrap_or_else(|| estimate_message_height(msg, grouped));
+            total_h += h;
         }
         self.y_offsets.push(total_h);
-        total_h += 12.0;
+        total_h += 16.0;
 
         self.scroll.set_bounds(vp.h, total_h, s);
         let scroll_off = self.scroll.offset_dp(s);
@@ -1042,6 +1268,8 @@ impl ChatFeedState {
             if msg_y_content > vis_bot {
                 break;
             }
+            let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
+            let grouped = is_message_grouped(prev, msg);
             let draw_y = snap_dp(vp.y + msg_y_content - scroll_off, s);
             let measured_h = self.render_single_message(
                 list,
@@ -1052,6 +1280,7 @@ impl ChatFeedState {
                 MessageRenderCtx {
                     my_role,
                     origin: Rect::new(vp.x + 16.0, draw_y, (vp.w - 32.0).max(120.0), 0.0),
+                    is_grouped: grouped,
                 },
             );
             let sig = msg.body.len()
@@ -1060,7 +1289,7 @@ impl ChatFeedState {
                 + usize::from(msg.deleted_at.is_some()) * 7
                 + usize::from(msg.reply_to_id.is_some()) * 13;
             self.cached_heights
-                .insert((msg.id, width_bucket, sig), measured_h);
+                .insert((msg.id, width_bucket, grouped, sig), measured_h);
             self.last_rendered_messages += 1;
         }
 
@@ -1080,66 +1309,86 @@ impl ChatFeedState {
         let s = safe_scale(list.scale());
         let my_role = ctx.my_role;
         let origin = ctx.origin;
+        let is_grouped = ctx.is_grouped;
         let hovered = self.hovered_message_id == Some(msg.id);
         let highlighted = snapshot.around_seq == Some(msg.seq);
-        let av_size = 34.0;
-        let content_x = snap_dp(origin.x + av_size + 12.0, s);
-        let content_w = (origin.w - av_size - 12.0).max(80.0);
+        let av_size = 38.0;
+        let av_gap = 14.0;
+        let content_x = snap_dp(origin.x + av_size + av_gap, s);
+        let content_w = (origin.w - av_size - av_gap).max(80.0);
 
-        let mut cy = origin.y + 4.0;
+        let mut cy = snap_dp(origin.y + if is_grouped { 2.0 } else { 4.0 }, s);
 
-        // Reply quote line.
-        if let Some(reply_id) = msg.reply_to_id {
-            let reply_text = snapshot
-                .messages
-                .iter()
-                .find(|m| m.id == reply_id)
-                .map(|m| {
-                    let who = resolve_sender_name(snapshot, msg.chat_id, m.sender_id);
-                    format!("{who}: {}", m.body)
-                })
-                .unwrap_or_else(|| "Ответ на сообщение".to_string());
-            let bar = snap_rect(Rect::new(content_x, cy + 2.0, 2.0, 16.0), s);
-            list.rect(bar, palette::ACCENT);
-            let mut rp = Paragraph::new(Wrap::Words);
-            rp.push(
-                &reply_text,
-                TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
+        if !is_grouped {
+            // Reply quote line.
+            if let Some(reply_id) = msg.reply_to_id {
+                let reply_text = snapshot
+                    .messages
+                    .iter()
+                    .find(|m| m.id == reply_id)
+                    .map(|m| {
+                        let who = resolve_sender_name(snapshot, msg.chat_id, m.sender_id);
+                        format!("{who}: {}", m.body)
+                    })
+                    .unwrap_or_else(|| "Ответ на сообщение".to_string());
+                let bar = snap_rect(Rect::new(content_x, cy + 2.0, 2.0, 16.0), s);
+                list.rect(bar, palette::ACCENT);
+                let mut rp = Paragraph::new(Wrap::Words);
+                rp.push(
+                    &reply_text,
+                    TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
+                );
+                rp.layout(ts, (content_w - 10.0).max(40.0), s);
+                ts.draw_paragraph(list, &rp, snap_dp(content_x + 8.0, s), snap_dp(cy, s));
+                cy = snap_dp(cy + 22.0, s);
+            }
+
+            let sender_name = resolve_sender_name(snapshot, msg.chat_id, msg.sender_id);
+            let av_rect = snap_rect(Rect::new(origin.x, cy, av_size, av_size), s);
+            draw_avatar(list, ts, av_rect, &sender_name, msg.sender_id, false, s);
+
+            // Author + time + edited label.
+            let mut header_p = Paragraph::new(Wrap::Words);
+            header_p.push(&sender_name, TextStyle::sans_bold(15.0, palette::TEXT));
+            header_p.push("  ", TextStyle::sans(12.0, palette::TEXT_MUTED));
+            header_p.push(
+                &format_short_time(msg.created_at),
+                TextStyle::sans(12.0, palette::TEXT_MUTED).tnum(),
             );
-            rp.layout(ts, (content_w - 10.0).max(40.0), s);
-            ts.draw_paragraph(list, &rp, snap_dp(content_x + 8.0, s), snap_dp(cy, s));
-            cy += 22.0;
+            if msg.edited_at.is_some() && msg.deleted_at.is_none() {
+                header_p.push("  изм.", TextStyle::sans(11.5, palette::TEXT_MUTED));
+            }
+            header_p.layout(ts, content_w, s);
+            ts.draw_paragraph(list, &header_p, content_x, snap_dp(cy, s));
+            cy = snap_dp(cy + (header_p.height_px() as f32 / s).max(21.0) + 4.0, s);
+        } else if hovered {
+            // Subtle HH:MM timestamp in the left avatar gutter on hover.
+            let mut tp = Paragraph::new(Wrap::Words);
+            tp.push(
+                &format_short_time(msg.created_at),
+                TextStyle::sans(10.5, palette::TEXT_MUTED).tnum().ellipsis(),
+            );
+            tp.layout(ts, av_size, s);
+            let tw = (tp.max_line_width_px() / s).min(av_size);
+            let th = tp.height_px() as f32 / s;
+            let tx = round_px(origin.x + ((av_size - tw) * 0.5).max(0.0), s) / s;
+            let ty = round_px(cy + ((21.0 - th) * 0.5).max(0.0), s) / s;
+            let gutter_clip = snap_rect(Rect::new(origin.x, cy, av_size, 21.0f32.max(th)), s);
+            list.push_clip(gutter_clip);
+            ts.draw_paragraph(list, &tp, tx, ty);
+            list.pop_clip();
         }
-
-        let sender_name = resolve_sender_name(snapshot, msg.chat_id, msg.sender_id);
-        let av_rect = snap_rect(Rect::new(origin.x, cy, av_size, av_size), s);
-        draw_avatar(list, ts, av_rect, &sender_name, msg.sender_id, false, s);
-
-        // Author + time + edited label.
-        let mut header_p = Paragraph::new(Wrap::Words);
-        header_p.push(&sender_name, TextStyle::sans_bold(13.5, palette::TEXT));
-        header_p.push("  ", TextStyle::sans(11.5, palette::TEXT_MUTED));
-        header_p.push(
-            &format_short_time(msg.created_at),
-            TextStyle::sans(11.5, palette::TEXT_MUTED).tnum(),
-        );
-        if msg.edited_at.is_some() && msg.deleted_at.is_none() {
-            header_p.push("  изм.", TextStyle::sans(11.0, palette::TEXT_MUTED));
-        }
-        header_p.layout(ts, content_w, s);
-        ts.draw_paragraph(list, &header_p, content_x, snap_dp(cy, s));
-        cy += (header_p.height_px() as f32 / s).max(18.0) + 4.0;
 
         // Message body.
         if msg.deleted_at.is_some() {
             let mut dp = Paragraph::new(Wrap::Words);
             dp.push(
                 "Сообщение удалено",
-                TextStyle::sans(13.0, palette::TEXT_MUTED).italic(),
+                TextStyle::sans(14.5, palette::TEXT_MUTED).italic(),
             );
             dp.layout(ts, content_w, s);
             ts.draw_paragraph(list, &dp, content_x, snap_dp(cy, s));
-            cy += (dp.height_px() as f32 / s).max(18.0) + 4.0;
+            cy = snap_dp(cy + (dp.height_px() as f32 / s).max(21.0) + 4.0, s);
         } else {
             let blocks = parse_message_blocks(&msg.body);
             for block in blocks {
@@ -1158,12 +1407,12 @@ impl ChatFeedState {
                         if let Some(l) = lang {
                             cp.push(
                                 &format!("{l}\n"),
-                                TextStyle::mono(11.0, palette::SYN_COMMENT),
+                                TextStyle::mono(11.5, palette::SYN_COMMENT),
                             );
                         }
-                        cp.push(&code, TextStyle::mono(12.5, palette::TEXT));
+                        cp.push(&code, TextStyle::mono(13.5, palette::TEXT));
                         cp.layout(ts, (content_w - pad * 2.0).max(60.0), s);
-                        let bh = (cp.height_px() as f32 / s).max(20.0) + pad * 2.0;
+                        let bh = (cp.height_px() as f32 / s).max(21.0) + pad * 2.0;
                         let box_r =
                             snap_rect(Rect::new(content_x, cy, content_w.min(580.0), bh), s);
                         draw_card_with_fill(list, box_r, 8.0, palette::CODE_BG, palette::BORDER, s);
@@ -1173,7 +1422,7 @@ impl ChatFeedState {
                             snap_dp(box_r.x + pad, s),
                             snap_dp(box_r.y + pad, s),
                         );
-                        cy += bh + 6.0;
+                        cy = snap_dp(cy + bh + 6.0, s);
                     }
                 }
             }
@@ -1263,7 +1512,8 @@ impl ChatFeedState {
             cy += pill_h + 4.0;
         }
 
-        let total_h = (cy - origin.y).max(av_size + 8.0);
+        let min_row_h = if is_grouped { 24.0 } else { av_size + 8.0 };
+        let total_h = (cy - origin.y).max(min_row_h);
         let row_rect = snap_rect(
             Rect::new(origin.x - 6.0, origin.y, origin.w + 12.0, total_h),
             s,
@@ -1344,19 +1594,19 @@ impl ChatFeedState {
         let mut link_urls = Vec::new();
         for tok in tokens {
             match tok {
-                InlineToken::Plain(t) => para.push(t, TextStyle::sans(13.5, palette::TEXT)),
-                InlineToken::Bold(t) => para.push(t, TextStyle::sans_bold(13.5, palette::TEXT)),
+                InlineToken::Plain(t) => para.push(t, TextStyle::sans(15.0, palette::TEXT)),
+                InlineToken::Bold(t) => para.push(t, TextStyle::sans_bold(15.0, palette::TEXT)),
                 InlineToken::InlineCode(t) => {
-                    para.push(t, TextStyle::mono(13.0, palette::SYN_KEYWORD));
+                    para.push(t, TextStyle::mono(14.0, palette::SYN_KEYWORD));
                 }
                 InlineToken::Link(url) => {
-                    para.push(url, TextStyle::sans(13.5, Color::hex(0x7CC7FF)));
+                    para.push(url, TextStyle::sans(15.0, Color::hex(0x7CC7FF)));
                     link_urls.push(url.clone());
                 }
             }
         }
         para.layout(ts, max_w, s);
-        let h = (para.height_px() as f32 / s).max(18.0);
+        let h = (para.height_px() as f32 / s).max(21.0);
         ts.draw_paragraph(list, &para, snap_dp(x, s), snap_dp(y, s));
 
         if !link_urls.is_empty() {
@@ -1368,7 +1618,7 @@ impl ChatFeedState {
                 self.layout.link_hits.push((link_rect, url));
             }
         }
-        y + h + 4.0
+        snap_dp(y + h + 4.0, s)
     }
 
     fn render_image_attachment(
@@ -1383,7 +1633,20 @@ impl ChatFeedState {
         let s = safe_scale(list.scale());
         draw_card_with_fill(list, rect, 10.0, palette::CODE_BG, palette::BORDER, s);
 
-        let tex_id = if let Some(decoded) = snapshot.decoded_images.get(&att.id) {
+        let decoded_opt = snapshot.decoded_images.get(&att.id);
+        let feed_vp = self.layout.feed_viewport_rect;
+        let is_visible_in_feed = rect.bottom() > feed_vp.y
+            && rect.y < feed_vp.bottom()
+            && rect.right() > feed_vp.x
+            && rect.x < feed_vp.right();
+        if let Some(decoded) = decoded_opt
+            && decoded.is_animated()
+            && is_visible_in_feed
+        {
+            self.visible_animated_gifs.insert(att.id);
+        }
+
+        let tex_id = if let Some(decoded) = decoded_opt {
             Some(self.ensure_decoded_texture(list, att.id, decoded))
         } else {
             self.ensure_thumbhash_texture(list, att)
@@ -1404,6 +1667,26 @@ impl ChatFeedState {
             ts.draw_icon(list, icons, Icon::Image, ir, palette::TEXT_MUTED);
         }
 
+        let is_gif = att.mime_type.eq_ignore_ascii_case("image/gif")
+            || decoded_opt.is_some_and(|d| d.is_animated());
+
+        if is_gif {
+            let mut gp = Paragraph::new(Wrap::Words);
+            gp.push("GIF", TextStyle::sans_bold(11.0, Color::hex(0xFFFFFF)));
+            gp.layout(ts, (rect.w - 16.0).max(24.0), s);
+            let text_w = gp.max_line_width_px() / s;
+            let text_h = gp.height_px() as f32 / s;
+            let badge_w = (text_w + 12.0).max(32.0).min((rect.w - 16.0).max(20.0));
+            let badge_h = (text_h + 6.0).max(20.0);
+            let badge_rect = snap_rect(Rect::new(rect.x + 8.0, rect.y + 8.0, badge_w, badge_h), s);
+            list.push_clip(rect);
+            list.rounded_rect(badge_rect, [5.0; 4], Color::hex(0x111318).with_alpha(0.80));
+            let gx = round_px(badge_rect.x + (badge_rect.w - text_w) * 0.5, s) / s;
+            let gy = round_px(badge_rect.y + (badge_rect.h - text_h) * 0.5, s) / s;
+            ts.draw_paragraph(list, &gp, gx, gy);
+            list.pop_clip();
+        }
+
         // Bottom caption strip.
         let strip = snap_rect(Rect::new(rect.x, rect.bottom() - 24.0, rect.w, 24.0), s);
         list.rounded_rect(
@@ -1411,9 +1694,15 @@ impl ChatFeedState {
             [0.0, 0.0, 10.0, 10.0],
             Color::hex(0x16181F).with_alpha(0.78),
         );
+        let format_label = if is_gif { "GIF" } else { "WebP" };
         let dims = match (att.width, att.height) {
-            (Some(w), Some(h)) => format!("WebP · {w}×{h} · {}", format_bytes(att.size_bytes)),
-            _ => format!("WebP · {}", format_bytes(att.size_bytes)),
+            (Some(w), Some(h)) => {
+                format!(
+                    "{format_label} · {w}×{h} · {}",
+                    format_bytes(att.size_bytes)
+                )
+            }
+            _ => format!("{format_label} · {}", format_bytes(att.size_bytes)),
         };
         let mut cp = Paragraph::new(Wrap::Words);
         cp.push(
@@ -1436,6 +1725,46 @@ impl ChatFeedState {
         decoded: &Arc<DecodedRgba>,
     ) -> TextureId {
         let ptr_key = Arc::as_ptr(decoded) as usize;
+        if decoded.is_animated() {
+            let (tid, ptr_changed) = match self.decoded_textures.get(&att_id).copied() {
+                Some((tid, seen_ptr)) => {
+                    let changed = seen_ptr != ptr_key;
+                    if changed {
+                        self.decoded_textures.insert(att_id, (tid, ptr_key));
+                    }
+                    (tid, changed)
+                }
+                None => {
+                    let tid = self.alloc_tex_id();
+                    self.decoded_textures.insert(att_id, (tid, ptr_key));
+                    (tid, true)
+                }
+            };
+            let anim = self
+                .gif_anims
+                .entry(att_id)
+                .or_insert_with(|| GifAnimState {
+                    frame_idx: 0,
+                    elapsed_ms: 0.0,
+                    uploaded_frame_idx: None,
+                    frame_delays: decoded.frames.iter().map(|f| f.delay_ms.max(10)).collect(),
+                });
+            if ptr_changed {
+                anim.frame_delays = decoded.frames.iter().map(|f| f.delay_ms.max(10)).collect();
+                if anim.frame_idx >= decoded.frames.len() {
+                    anim.frame_idx = 0;
+                }
+                anim.uploaded_frame_idx = None;
+            }
+            let frame_idx = anim.frame_idx.min(decoded.frames.len().saturating_sub(1));
+            if anim.uploaded_frame_idx != Some(frame_idx)
+                && let Some(frame) = decoded.frames.get(frame_idx)
+            {
+                list.upload_texture(tid, decoded.w, decoded.h, &frame.rgba);
+                anim.uploaded_frame_idx = Some(frame_idx);
+            }
+            return tid;
+        }
         if let Some(&(tid, seen_ptr)) = self.decoded_textures.get(&att_id) {
             if seen_ptr == ptr_key {
                 return tid;
@@ -1493,4 +1822,5 @@ impl ChatFeedState {
 struct MessageRenderCtx {
     my_role: Option<ChatMemberRole>,
     origin: Rect,
+    is_grouped: bool,
 }

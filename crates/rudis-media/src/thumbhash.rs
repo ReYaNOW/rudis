@@ -59,5 +59,6 @@ pub fn decode_thumbhash_premul(hash: &[u8]) -> Result<DecodedRgba, MediaError> {
         h: h as u32,
         has_alpha,
         rgba,
+        frames: Vec::new(),
     })
 }

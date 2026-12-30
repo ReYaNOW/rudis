@@ -8,6 +8,7 @@
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 
+use crate::scroll::{DEFAULT_SCROLL_ANIM_SPEED, ScrollState, ScrollbarGeometry};
 use crate::{ElementState, KeyCode, Modifiers, MouseButtonKind, UiCursor, UiInputEvent};
 
 /// Normalizes a scale factor to a safe finite positive value.
@@ -339,61 +340,134 @@ fn button_colors(style: ButtonStyle, state: ButtonState) -> (Color, Color, Color
     }
 }
 
-/// Vertical scroll area with integer-pixel snapped offset and NaN/Inf guards.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Vertical scroll area with smooth velocity-damped physics, draggable
+/// scrollbar, integer-pixel snapped offset, and NaN/Inf guards.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScrollArea {
-    offset_dp: f32,
-    viewport_height_dp: f32,
-    content_height_dp: f32,
+    state: ScrollState,
+    viewport_h: f32,
+    content_h: f32,
+    hovered: bool,
+    last_viewport: Option<Rect>,
+}
+
+impl Default for ScrollArea {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScrollArea {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED),
+            viewport_h: 0.0,
+            content_h: 0.0,
+            hovered: false,
+            last_viewport: None,
+        }
     }
 
-    /// Updates viewport and content heights, clamping and snapping the offset.
-    pub fn set_bounds(&mut self, viewport_height_dp: f32, content_height_dp: f32, scale: f32) {
-        self.viewport_height_dp = if viewport_height_dp.is_finite() {
+    /// Updates viewport and content heights, clamping target and current offsets.
+    pub fn set_bounds(&mut self, viewport_height_dp: f32, content_height_dp: f32, _scale: f32) {
+        self.viewport_h = if viewport_height_dp.is_finite() {
             viewport_height_dp.max(0.0)
         } else {
             0.0
         };
-        self.content_height_dp = if content_height_dp.is_finite() {
+        self.content_h = if content_height_dp.is_finite() {
             content_height_dp.max(0.0)
         } else {
             0.0
         };
-        self.clamp_and_snap(scale);
+        let max = self.max_scroll_dp();
+        self.state.clamp_target(0.0, max);
+        self.state.clamp_current(0.0, max);
     }
 
     /// Maximum scrollable distance in dp.
     pub fn max_scroll_dp(&self) -> f32 {
-        (self.content_height_dp - self.viewport_height_dp).max(0.0)
+        (self.content_h - self.viewport_h).max(0.0)
     }
 
-    /// Applies a vertical scroll delta in dp (positive scrolls down).
+    /// Applies a smooth vertical wheel delta in dp (positive scrolls down).
     /// Non-finite (`NaN` / `±inf`) deltas are safely ignored.
-    pub fn scroll_by(&mut self, delta_y_dp: f32, scale: f32) {
+    pub fn scroll_by(&mut self, delta_y_dp: f32, _scale: f32) {
         if !delta_y_dp.is_finite() {
             return;
         }
-        self.offset_dp += delta_y_dp;
-        self.clamp_and_snap(scale);
+        self.state.scroll_by(delta_y_dp);
+        let max = self.max_scroll_dp();
+        self.state.clamp_target(0.0, max);
     }
 
-    /// Sets the scroll offset directly in dp, clamped and snapped to whole pixels.
-    pub fn set_offset_dp(&mut self, offset_dp: f32, scale: f32) {
+    /// Instantly jumps to `offset_dp`, cancelling any active scroll animation or drag.
+    pub fn jump_to(&mut self, offset_dp: f32) {
         if !offset_dp.is_finite() {
             return;
         }
-        self.offset_dp = offset_dp;
-        self.clamp_and_snap(scale);
+        let clamped = offset_dp.clamp(0.0, self.max_scroll_dp());
+        self.state.jump_to(clamped);
+    }
+
+    /// Instantly sets the scroll offset in dp (alias for [`Self::jump_to`]).
+    pub fn set_offset(&mut self, offset_dp: f32) {
+        self.jump_to(offset_dp);
+    }
+
+    /// Sets the scroll offset directly in dp, clamped to valid bounds.
+    pub fn set_offset_dp(&mut self, offset_dp: f32, _scale: f32) {
+        self.jump_to(offset_dp);
+    }
+
+    /// Advances smooth scroll physics by `dt_secs` seconds.
+    /// Returns `true` when `current` changed on this tick.
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        if self.state.is_dragging {
+            return false;
+        }
+        let changed = self.state.update(dt_secs);
+        let max = self.max_scroll_dp();
+        self.state.clamp_target(0.0, max);
+        self.state.clamp_current(0.0, max);
+        changed
+    }
+
+    /// Returns `true` while smooth wheel animation is still converging.
+    pub fn is_animating(&self) -> bool {
+        !self.state.is_settled() && !self.state.is_dragging
+    }
+
+    /// Snaps any running smooth scroll animation immediately to its target.
+    pub fn settle(&mut self) {
+        let max = self.max_scroll_dp();
+        self.state.clamp_target(0.0, max);
+        self.state.jump_to(self.state.target);
+    }
+
+    /// Returns `true` while the user is actively dragging the scrollbar thumb.
+    pub fn is_dragging(&self) -> bool {
+        self.state.is_dragging
+    }
+
+    /// Returns `true` while the pointer hovers the interactive scrollbar lane.
+    pub fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
+    /// Pixel-stable rounded scroll offset in dp.
+    pub fn offset(&self) -> f32 {
+        self.state.current.round()
+    }
+
+    /// Current animation target offset in dp.
+    pub fn target_dp(&self) -> f32 {
+        self.state.target
     }
 
     /// Current scroll offset in exact integer physical pixels.
     pub fn offset_px(&self, scale: f32) -> f32 {
-        round_px(self.offset_dp, scale)
+        round_px(self.state.current, scale)
     }
 
     /// Current scroll offset in dp, snapped to an integer physical pixel.
@@ -402,37 +476,93 @@ impl ScrollArea {
         self.offset_px(s) / s
     }
 
-    /// Draws a subtle flat vertical scrollbar when content overflows the viewport.
-    pub fn draw_scrollbar(&self, list: &mut DrawList, viewport: Rect, scale: f32) {
-        let max_scroll = self.max_scroll_dp();
-        if max_scroll <= 0.5 || viewport.h <= 16.0 {
-            return;
-        }
-        let s = safe_scale(scale);
-        let track_h = (viewport.h - 8.0).max(8.0);
-        let ratio = (self.viewport_height_dp / self.content_height_dp.max(1.0)).clamp(0.08, 1.0);
-        let thumb_h = (track_h * ratio).max(24.0).min(track_h);
-        let progress = (self.offset_dp(s) / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = viewport.y + 4.0 + (track_h - thumb_h) * progress;
-        let thumb_w = 5.0;
-        let thumb = snap_rect(
-            Rect::new(viewport.right() - thumb_w - 3.0, thumb_y, thumb_w, thumb_h),
-            s,
-        );
-        list.rounded_rect(thumb, [2.5; 4], palette::TEXT_MUTED.with_alpha(0.45));
+    /// Computes shared scrollbar geometry for `viewport` at `scale`.
+    pub fn geometry(&self, viewport: Rect, scale: f32) -> Option<ScrollbarGeometry> {
+        ScrollbarGeometry::compute(
+            viewport,
+            self.viewport_h,
+            self.content_h,
+            self.state.current,
+            self.hovered || self.state.is_dragging,
+            scale,
+        )
     }
 
-    fn clamp_and_snap(&mut self, scale: f32) {
-        let max_scroll = self.max_scroll_dp();
-        let clamped = if self.offset_dp.is_finite() {
-            self.offset_dp.clamp(0.0, max_scroll)
-        } else {
-            0.0
+    /// Handles a left mouse press in `viewport`. Returns `true` if the press
+    /// landed in the scrollbar lane and initiated a thumb drag or track jump.
+    pub fn handle_mouse_down(&mut self, x: f32, y: f32, viewport: Rect, scale: f32) -> bool {
+        self.last_viewport = Some(viewport);
+        if self.max_scroll_dp() <= 0.5 {
+            return false;
+        }
+        let Some(geom) = self.geometry(viewport, scale) else {
+            return false;
         };
-        let s = safe_scale(scale);
-        let max_px = (max_scroll * s).floor().max(0.0);
-        let snapped_px = (clamped * s).round().clamp(0.0, max_px);
-        self.offset_dp = snapped_px / s;
+        if !geom.lane_contains(x, y) {
+            return false;
+        }
+        let Some((grab_offset, target)) = geom.press_target(y) else {
+            return false;
+        };
+        self.state.stop_anim();
+        self.state.current = target;
+        self.state.target = target;
+        self.state.velocity = 0.0;
+        self.state.is_dragging = true;
+        self.state.drag_offset = grab_offset;
+        self.hovered = true;
+        true
+    }
+
+    /// Updates scrollbar hover state and applies active thumb drag movement.
+    /// Returns `true` while actively dragging (even if `x` leaves the lane).
+    pub fn handle_mouse_move(&mut self, x: f32, y: f32, viewport: Rect, scale: f32) -> bool {
+        self.last_viewport = Some(viewport);
+        let Some(geom) = self.geometry(viewport, scale) else {
+            self.hovered = false;
+            if self.state.is_dragging {
+                self.state.end_drag();
+            }
+            return false;
+        };
+        self.hovered = geom.lane_contains(x, y);
+        if self.state.is_dragging {
+            if let Some(target) = geom.drag_target(y, self.state.drag_offset) {
+                self.state.current = target;
+                self.state.target = target;
+                self.state.velocity = 0.0;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Releases an active scrollbar thumb drag. Returns `true` if a drag ended.
+    pub fn handle_mouse_up(&mut self) -> bool {
+        if self.state.is_dragging {
+            self.state.end_drag();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Draws a flat vertical scrollbar when content overflows the viewport.
+    pub fn draw_scrollbar(&self, list: &mut DrawList, viewport: Rect, scale: f32) {
+        if self.max_scroll_dp() <= 0.5 || viewport.h <= 16.0 {
+            return;
+        }
+        let Some(geom) = self.geometry(viewport, scale) else {
+            return;
+        };
+        let color = if self.state.is_dragging {
+            palette::TEXT.with_alpha(0.85)
+        } else if self.hovered {
+            palette::TEXT_SECONDARY.with_alpha(0.75)
+        } else {
+            palette::TEXT_MUTED.with_alpha(0.45)
+        };
+        list.rounded_rect(geom.thumb_rect, [geom.radius; 4], color);
     }
 }
 
@@ -524,6 +654,16 @@ impl TextInput {
         self
     }
 
+    pub fn with_padding(mut self, pad_x: f32, pad_y: f32) -> Self {
+        if pad_x.is_finite() && pad_x >= 0.0 {
+            self.pad_x = pad_x;
+        }
+        if pad_y.is_finite() && pad_y >= 0.0 {
+            self.pad_y = pad_y;
+        }
+        self
+    }
+
     pub fn value(&self) -> &str {
         &self.value
     }
@@ -587,9 +727,43 @@ impl TextInput {
         self.preedit.as_ref().map(|(s, _)| s.as_str())
     }
 
-    /// Returns [`UiCursor::Text`] when `pointer` lies inside `rect`, else [`UiCursor::Default`].
+    /// Advances smooth vertical scroll animation for multiline inputs.
+    pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
+        if self.multiline {
+            self.scroll_y.tick(dt_secs)
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when multiline vertical scroll is still animating.
+    pub fn is_animating(&self) -> bool {
+        self.multiline && self.scroll_y.is_animating()
+    }
+
+    /// Immediately snaps multiline vertical scroll animation to its target.
+    pub fn settle_animations(&mut self) {
+        if self.multiline {
+            self.scroll_y.settle();
+        }
+    }
+
+    /// Returns `true` when multiline scrollbar is hovered or dragged.
+    pub fn is_scrollbar_active(&self) -> bool {
+        self.multiline && (self.scroll_y.is_hovered() || self.scroll_y.is_dragging())
+    }
+
+    /// Returns `true` while the multiline scrollbar thumb is actively dragged.
+    pub fn is_scrollbar_dragging(&self) -> bool {
+        self.multiline && self.scroll_y.is_dragging()
+    }
+
+    /// Returns [`UiCursor::Pointer`] on the multiline scrollbar, [`UiCursor::Text`]
+    /// when `pointer` lies inside `rect`, else [`UiCursor::Default`].
     pub fn desired_cursor(&self, rect: Rect, pointer: Option<(f32, f32)>) -> UiCursor {
-        if pointer.is_some_and(|(x, y)| rect_contains(rect, x, y)) {
+        if self.is_scrollbar_active() {
+            UiCursor::Pointer
+        } else if pointer.is_some_and(|(x, y)| rect_contains(rect, x, y)) {
             UiCursor::Text
         } else {
             UiCursor::Default
@@ -628,6 +802,9 @@ impl TextInput {
                 y_dp,
                 modifiers,
             } => {
+                if self.multiline && self.scroll_y.handle_mouse_down(*x_dp, *y_dp, rect, s) {
+                    return TextInputOutcome::Consumed;
+                }
                 if !rect_contains(rect, *x_dp, *y_dp) {
                     if self.focused {
                         self.set_focused(false);
@@ -645,6 +822,9 @@ impl TextInput {
                 TextInputOutcome::Consumed
             }
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if self.multiline && self.scroll_y.handle_mouse_move(*x_dp, *y_dp, rect, s) {
+                    return TextInputOutcome::Consumed;
+                }
                 if !self.dragging || !self.focused {
                     return TextInputOutcome::Ignored;
                 }
@@ -658,8 +838,12 @@ impl TextInput {
                 state: ElementState::Released,
                 ..
             } => {
+                let mut consumed = self.scroll_y.handle_mouse_up();
                 if self.dragging {
                     self.dragging = false;
+                    consumed = true;
+                }
+                if consumed {
                     TextInputOutcome::Consumed
                 } else {
                     TextInputOutcome::Ignored
@@ -680,6 +864,7 @@ impl TextInput {
             }
             UiInputEvent::FocusChanged(false) => {
                 self.dragging = false;
+                self.scroll_y.handle_mouse_up();
                 TextInputOutcome::Ignored
             }
             _ => {

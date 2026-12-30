@@ -12,11 +12,11 @@ use axum::{Json, Router};
 use chrono::Utc;
 use rudis_core::{
     AppState, AttachmentCache, AuthPhase, BackoffPolicy, DEFAULT_ATTACHMENT_CACHE_BYTES,
-    HttpClient, HttpError, InMemorySecretStore, InMemoryStorage, MAX_DECODED_IMAGE_COUNT,
-    OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, SecretStore, SessionTokens,
-    StateStorage, WsConnectionState, WsSyncClient, WsSyncEvent,
+    HttpClient, HttpError, InMemorySecretStore, InMemoryStorage, MAX_DECODED_IMAGE_BYTES,
+    MAX_DECODED_IMAGE_COUNT, OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, SecretStore,
+    SessionTokens, StateStorage, WsConnectionState, WsSyncClient, WsSyncEvent,
 };
-use rudis_media::DecodedRgba;
+use rudis_media::{DecodedFrame, DecodedRgba};
 use rudis_proto::{
     ApiError, AuthResponse, AuthTokensDto, ChatDto, ChatKind, ChatMemberDto, ChatMemberRole,
     ChatSyncSummary, ClientWsFrame, ErrorCode, MessageDto, MessagesPageResponse, RefreshRequest,
@@ -662,6 +662,7 @@ async fn logout_clears_secret_outbox_and_scoped_cache() {
             h: 2,
             has_alpha: false,
             rgba: vec![255; 16],
+            frames: Vec::new(),
         }),
     );
     assert_eq!(state.decoded_image_count(), 1);
@@ -741,10 +742,42 @@ async fn attachment_lru_evicts_over_256mib_budget() {
                 h: 1,
                 has_alpha: false,
                 rgba: vec![0, 0, 0, 255],
+                frames: Vec::new(),
             }),
         );
     }
     assert_eq!(state.decoded_image_count(), MAX_DECODED_IMAGE_COUNT);
+
+    // Multi-frame animated images must be accounted by approx_bytes() (rgba + frames) in LRU budget.
+    let mut anim_state = AppState::new();
+    let frame_size = MAX_DECODED_IMAGE_BYTES / 3;
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let make_anim = || {
+        Arc::new(DecodedRgba {
+            w: 1,
+            h: 1,
+            has_alpha: false,
+            rgba: vec![0u8; 4],
+            frames: vec![
+                DecodedFrame {
+                    rgba: vec![0u8; frame_size],
+                    delay_ms: 100,
+                },
+                DecodedFrame {
+                    rgba: vec![0u8; frame_size],
+                    delay_ms: 100,
+                },
+            ],
+        })
+    };
+    anim_state.cache_decoded_image(first_id, make_anim());
+    assert_eq!(anim_state.decoded_image_count(), 1);
+    // Second animated image pushes total approx_bytes over MAX_DECODED_IMAGE_BYTES, evicting first.
+    anim_state.cache_decoded_image(second_id, make_anim());
+    assert_eq!(anim_state.decoded_image_count(), 1);
+    assert!(anim_state.get_decoded_image(first_id).is_none());
+    assert!(anim_state.get_decoded_image(second_id).is_some());
 }
 
 // ---------------------------------------------------------------------------

@@ -38,7 +38,6 @@ const DEFAULT_WIDTH: f64 = 1120.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
 const SCROLL_LINE_STEP_DP: f32 = 40.0;
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
-const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -1192,13 +1191,14 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         let anim_tick = if !self.hidden_to_tray && self.ui.has_active_animations() {
             let dt = self
                 .last_anim_tick
-                .map(|t| t.elapsed().as_secs_f32().clamp(0.0, 0.05))
-                .unwrap_or(1.0 / 60.0);
-            self.last_anim_tick = Some(Instant::now());
-            let still_active = self.ui.tick_animations(dt);
-            timer_fired = true;
-            if still_active {
-                Some(now + ANIMATION_FRAME_INTERVAL)
+                .map(|t| t.elapsed().as_secs_f32().clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            self.last_anim_tick = Some(now);
+            if self.ui.tick_animations(dt) {
+                timer_fired = true;
+            }
+            if let Some(wake) = self.ui.next_animation_wake() {
+                Some(now + wake)
             } else {
                 self.last_anim_tick = None;
                 None

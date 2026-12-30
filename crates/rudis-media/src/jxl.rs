@@ -175,6 +175,7 @@ fn decode_jxl_inner(
         h,
         has_alpha,
         rgba,
+        frames: Vec::new(),
     })
 }
 

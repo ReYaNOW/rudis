@@ -10,7 +10,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::chat_feed::{ChatFeedLayout, EmojiPickerTarget, HoverActionKind};
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
+use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, draw_icon_pill_sized};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, TextInput, apply_pointer_cursor, apply_text_cursor,
     draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -904,15 +904,35 @@ pub(crate) fn image_preview_size(att: &AttachmentDto) -> (f32, f32) {
     (260.0, 156.0)
 }
 
-pub(crate) fn estimate_message_height(msg: &MessageDto) -> f32 {
-    let mut h = 34.0;
+/// Maximum interval in seconds between two consecutive messages from the same
+/// author to be visually grouped together (Discord-style 5-minute window).
+pub const MESSAGE_GROUP_WINDOW_SECS: i64 = 300;
+
+/// Returns `true` when `msg` should be visually grouped under `prev`
+/// (same author, within 5 minutes, and `msg` is not a reply).
+pub fn is_message_grouped(prev: Option<&MessageDto>, msg: &MessageDto) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
     if msg.reply_to_id.is_some() {
+        return false;
+    }
+    if prev.sender_id != msg.sender_id {
+        return false;
+    }
+    let dt = msg.created_at.signed_duration_since(prev.created_at);
+    dt >= chrono::Duration::zero() && dt < chrono::Duration::seconds(MESSAGE_GROUP_WINDOW_SECS)
+}
+
+pub(crate) fn estimate_message_height(msg: &MessageDto, is_grouped: bool) -> f32 {
+    let mut h = if is_grouped { 6.0 } else { 34.0 };
+    if !is_grouped && msg.reply_to_id.is_some() {
         h += 22.0;
     }
-    let lines = (msg.body.len() / 96 + msg.body.matches('\n').count() + 1).min(24) as f32;
-    h += lines * 18.0;
+    let lines = (msg.body.len() / 84 + msg.body.matches('\n').count() + 1).min(24) as f32;
+    h += lines * 21.0;
     if msg.body.contains("```") {
-        h += 24.0;
+        h += 26.0;
     }
     if !msg.attachments.is_empty() {
         let has_image = msg
@@ -924,7 +944,7 @@ pub(crate) fn estimate_message_height(msg: &MessageDto) -> f32 {
     if !msg.reactions.is_empty() {
         h += 28.0;
     }
-    h
+    if is_grouped { h.max(24.0) } else { h.max(46.0) }
 }
 
 pub(crate) fn find_attachment(snapshot: &AppStateSnapshot, att_id: Uuid) -> Option<&AttachmentDto> {
@@ -973,7 +993,7 @@ pub(crate) fn render_composer_bar(
         palette::BORDER,
     );
 
-    let mut bar_y = rect.y + 8.0;
+    let banner_y = rect.y + 8.0;
     let banner_info = if let Some(err) = state.local_error {
         Some((err.to_string(), palette::ERROR))
     } else if state.editing_message_id.is_some() {
@@ -1005,9 +1025,10 @@ pub(crate) fn render_composer_bar(
         }
     };
 
+    let has_banner = banner_info.is_some();
     if let Some((txt, txt_color)) = banner_info {
         let br = snap_rect(
-            Rect::new(rect.x + 16.0, bar_y, (rect.w - 32.0).max(80.0), 24.0),
+            Rect::new(rect.x + 16.0, banner_y, (rect.w - 32.0).max(80.0), 24.0),
             s,
         );
         draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
@@ -1035,22 +1056,41 @@ pub(crate) fn render_composer_bar(
                 },
             },
         );
-        bar_y += 30.0;
     }
 
-    let row_h = 38.0;
+    let row_h = 44.0;
+    let icon_btn_sz = 38.0;
+    let bar_y = if has_banner {
+        let content_top = rect.y + 32.0;
+        let rem_h = (rect.bottom() - content_top).max(row_h);
+        snap_dp(content_top + (rem_h - row_h) * 0.5, s)
+    } else {
+        snap_dp(rect.y + (rect.h - row_h) * 0.5, s)
+    };
+    let icon_btn_y = snap_dp(bar_y + (row_h - icon_btn_sz) * 0.5, s);
     let send_label = if state.editing_message_id.is_some() {
         "Сохранить"
     } else {
         "Отправить"
     };
-    let attach_r = snap_rect(Rect::new(rect.x + 14.0, bar_y + 2.0, 34.0, 34.0), s);
-    let send_w = measure_button_width(ts, send_label, true, true, 108.0, s);
+    let attach_r = snap_rect(
+        Rect::new(rect.x + 14.0, icon_btn_y, icon_btn_sz, icon_btn_sz),
+        s,
+    );
+    let send_w = measure_send_button_width(ts, send_label, 124.0, s);
     let send_r = snap_rect(
         Rect::new(rect.right() - 14.0 - send_w, bar_y, send_w, row_h),
         s,
     );
-    let emoji_r = snap_rect(Rect::new(send_r.x - 8.0 - 34.0, bar_y + 2.0, 34.0, 34.0), s);
+    let emoji_r = snap_rect(
+        Rect::new(
+            send_r.x - 8.0 - icon_btn_sz,
+            icon_btn_y,
+            icon_btn_sz,
+            icon_btn_sz,
+        ),
+        s,
+    );
     let input_x = attach_r.right() + 8.0;
     let input_w = (emoji_r.x - 8.0 - input_x).max(80.0);
     let input_r = snap_rect(Rect::new(input_x, bar_y, input_w, row_h), s);
@@ -1061,12 +1101,13 @@ pub(crate) fn render_composer_bar(
     state.layout.send_btn_rect = send_r;
 
     let attach_hovered = state.attach_menu_open || state.hovered_btn == Some(ChatButton::Attach);
-    draw_icon_pill(
+    draw_icon_pill_sized(
         list,
         ts,
         icons,
         attach_r,
         Icon::Clip,
+        (18.0, 8.0),
         IconPillStyle {
             hovered: attach_hovered,
             pressed: false,
@@ -1079,12 +1120,13 @@ pub(crate) fn render_composer_bar(
     );
     state.composer.render(list, ts, input_r, s);
     let emoji_hovered = state.emoji_picker_open || state.hovered_btn == Some(ChatButton::Emoji);
-    draw_icon_pill(
+    draw_icon_pill_sized(
         list,
         ts,
         icons,
         emoji_r,
         Icon::Smile,
+        (18.0, 8.0),
         IconPillStyle {
             hovered: emoji_hovered,
             pressed: false,
@@ -1095,22 +1137,86 @@ pub(crate) fn render_composer_bar(
             },
         },
     );
-    draw_button(
+    draw_send_button(
         list,
         ts,
         icons,
         send_r,
-        Button {
-            label: send_label,
-            icon: Some(Icon::Send),
-            style: ButtonStyle::Primary,
-            state: ButtonState {
-                hovered: state.hovered_btn == Some(ChatButton::Send),
-                ..ButtonState::default()
-            },
-        },
+        send_label,
+        state.hovered_btn == Some(ChatButton::Send),
         s,
     );
+}
+
+fn measure_send_button_width(ts: &mut TextSystem, label: &str, min_w: f32, scale: f32) -> f32 {
+    let s = safe_scale(scale);
+    let icon_w = 17.0;
+    let gap = 8.0;
+    let mut p = Paragraph::new(Wrap::Words);
+    p.push(label, TextStyle::sans_bold(14.5, palette::TEXT));
+    p.layout(ts, 10_000.0, s);
+    let text_w = (p.max_line_width_px() / s).ceil();
+    (icon_w + gap + text_w + 30.0).ceil().max(min_w)
+}
+
+fn draw_send_button(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    rect: Rect,
+    label: &str,
+    hovered: bool,
+    scale: f32,
+) {
+    let s = safe_scale(scale);
+    let snapped = snap_rect(rect, s);
+    let fill = if hovered {
+        Color::hex(0x7F65BE)
+    } else {
+        palette::ACCENT
+    };
+    let fg = palette::TEXT;
+    list.rounded_rect(snapped, [8.0; 4], fill);
+    if hovered {
+        list.rounded_rect_border(snapped, [8.0; 4], 1.0, Color::hex(0x9A82D6));
+    }
+
+    let font_size = 14.5;
+    let icon_size = 17.0;
+    let icon_gap = 8.0;
+    let pad_x = 10.0;
+    let inner_w = (snapped.w - pad_x * 2.0).max(0.0);
+    let avail_text_w = (inner_w - icon_size - icon_gap).max(1.0);
+
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(label, TextStyle::sans_bold(font_size, fg).ellipsis());
+    para.layout(ts, avail_text_w, s);
+
+    let text_w_dp = para.max_line_width_px() / s;
+    let content_w = icon_size + icon_gap + text_w_dp;
+    let start_x_px = round_px(snapped.x + ((snapped.w - content_w) * 0.5).max(pad_x), s);
+
+    let clip = snap_rect(
+        Rect::new(
+            snapped.x + pad_x,
+            snapped.y + 1.0,
+            inner_w,
+            (snapped.h - 2.0).max(0.0),
+        ),
+        s,
+    );
+    list.push_clip(clip);
+
+    let icon_y_px = round_px(snapped.y + ((snapped.h - icon_size) * 0.5).max(0.0), s);
+    let icon_rect = Rect::new(start_x_px / s, icon_y_px / s, icon_size, icon_size);
+    ts.draw_icon(list, icons, Icon::Send, icon_rect, fg);
+
+    let text_x_px = start_x_px + round_px(icon_size + icon_gap, s);
+    let text_h_px = para.height_px() as f32;
+    let text_y_px = (snapped.y * s + ((snapped.h * s - text_h_px) * 0.5).max(0.0)).round();
+    ts.draw_paragraph(list, &para, text_x_px / s, text_y_px / s);
+
+    list.pop_clip();
 }
 
 pub(crate) fn chat_feed_desired_cursor(

@@ -1,17 +1,28 @@
-//! Raster image decoding (PNG, JPEG, WebP, JXL), EXIF auto-orientation, and WebP transcoding.
+//! Raster image decoding (PNG, JPEG, WebP, JXL, GIF), EXIF auto-orientation, and WebP transcoding.
 
 use std::io::Cursor;
 
+use image::codecs::gif::GifDecoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, Limits};
+use image::{AnimationDecoder, Delay, DynamicImage, ImageDecoder, ImageError, ImageReader, Limits};
 use image_webp::{ColorType as WebpColorType, EncoderParams, EncodingError, WebPEncoder};
 
-use crate::{DecodedRgba, MediaError};
+use crate::{DecodedFrame, DecodedRgba, MediaError};
 
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
+const GIF87A_MAGIC: [u8; 6] = *b"GIF87a";
+const GIF89A_MAGIC: [u8; 6] = *b"GIF89a";
 const LOSSY_WEBP_QUALITY: u8 = 82;
 const MIN_DECODER_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of frames decoded from an animated GIF.
+pub const MAX_GIF_FRAMES: usize = 300;
+/// Maximum total decoded RGBA bytes across all frames of an animated GIF (48 MiB).
+pub const MAX_GIF_DECODED_BYTES: usize = 48 * 1024 * 1024;
+const MIN_GIF_DELAY_MS: u32 = 20;
+const DEFAULT_GIF_DELAY_MS: u32 = 100;
+const MAX_GIF_DELAY_MS: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -19,6 +30,7 @@ pub enum ImageFormat {
     Jpeg,
     WebP,
     Jxl,
+    Gif,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +39,14 @@ pub struct ProcessedImage {
     pub width: u32,
     pub height: u32,
     pub thumbhash: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedGif {
+    pub width: u32,
+    pub height: u32,
+    pub thumbhash: Vec<u8>,
+    pub frame_count: usize,
 }
 
 /// Detects supported raster image formats strictly from magic bytes.
@@ -42,6 +62,9 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
     if crate::jxl::is_jxl_magic(bytes) {
         return Some(ImageFormat::Jxl);
+    }
+    if bytes.starts_with(&GIF87A_MAGIC) || bytes.starts_with(&GIF89A_MAGIC) {
+        return Some(ImageFormat::Gif);
     }
     None
 }
@@ -77,6 +100,7 @@ fn decode_raster_straight(
         ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
         ImageFormat::WebP => image::ImageFormat::WebP,
+        ImageFormat::Gif => image::ImageFormat::Gif,
         ImageFormat::Jxl => {
             return crate::jxl::decode_jxl_straight_with_limits(bytes, max_dim, max_pixels);
         }
@@ -116,10 +140,254 @@ fn decode_raster_straight(
         h: out_h,
         has_alpha,
         rgba,
+        frames: Vec::new(),
     })
 }
 
-/// Decodes PNG, JPEG, WebP, or JXL into premultiplied RGBA with EXIF auto-orientation applied.
+fn normalize_gif_delay_ms(delay: Delay) -> u32 {
+    let (numer, denom) = delay.numer_denom_ms();
+    let ms = if denom == 0 {
+        0
+    } else {
+        (u64::from(numer) / u64::from(denom)).min(u64::from(u32::MAX)) as u32
+    };
+    if ms < MIN_GIF_DELAY_MS {
+        DEFAULT_GIF_DELAY_MS
+    } else {
+        ms.min(MAX_GIF_DELAY_MS)
+    }
+}
+
+fn parse_gif_header_dims(bytes: &[u8]) -> Result<(u32, u32), MediaError> {
+    if bytes.len() < 10 || (!bytes.starts_with(&GIF87A_MAGIC) && !bytes.starts_with(&GIF89A_MAGIC))
+    {
+        return Err(MediaError::InvalidInput);
+    }
+    let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if w == 0 || h == 0 {
+        return Err(MediaError::InvalidInput);
+    }
+    Ok((w, h))
+}
+
+fn open_gif_decoder(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<(GifDecoder<Cursor<&[u8]>>, u32, u32), MediaError> {
+    if max_dim == 0 || max_pixels == 0 {
+        return Err(MediaError::TooLarge);
+    }
+
+    // Check logical screen dimensions from the 10-byte GIF header before instantiating
+    // GifDecoder so oversized headers are rejected without allocating decoder buffers.
+    let (hdr_w, hdr_h) = parse_gif_header_dims(bytes)?;
+    let hdr_pixels = (hdr_w as u64).saturating_mul(hdr_h as u64);
+    if hdr_w > max_dim
+        || hdr_h > max_dim
+        || hdr_pixels > max_pixels
+        || hdr_pixels.saturating_mul(4) > MAX_GIF_DECODED_BYTES as u64
+    {
+        return Err(MediaError::TooLarge);
+    }
+
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(map_image_err)?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return Err(MediaError::InvalidInput);
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if w > max_dim
+        || h > max_dim
+        || pixels > max_pixels
+        || pixels.saturating_mul(4) > MAX_GIF_DECODED_BYTES as u64
+    {
+        return Err(MediaError::TooLarge);
+    }
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(MAX_GIF_DECODED_BYTES as u64);
+    decoder.set_limits(limits).map_err(map_image_err)?;
+
+    Ok((decoder, w, h))
+}
+
+fn decode_gif_premul(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<DecodedRgba, MediaError> {
+    let (decoder, w, h) = open_gif_decoder(bytes, max_dim, max_pixels)?;
+    let frame_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(MediaError::TooLarge)?;
+
+    let mut decoded_frames: Vec<DecodedFrame> = Vec::new();
+    let mut total_decoded_bytes: usize = 0;
+    let mut first_frame_bytes: usize = 0;
+    let mut has_alpha = false;
+
+    for frame_res in decoder.into_frames() {
+        if decoded_frames.len() >= MAX_GIF_FRAMES {
+            break;
+        }
+        // When >= 2 frames are decoded, `DecodedRgba::rgba` holds a clone of frame 0 in addition
+        // to `frames`, so account for `first_frame_bytes` to keep `approx_bytes()` within budget.
+        let extra_first_clone = if decoded_frames.is_empty() {
+            0
+        } else {
+            first_frame_bytes
+        };
+        if total_decoded_bytes
+            .saturating_add(frame_bytes)
+            .saturating_add(extra_first_clone)
+            > MAX_GIF_DECODED_BYTES
+        {
+            if decoded_frames.is_empty() {
+                return Err(MediaError::TooLarge);
+            }
+            break;
+        }
+
+        let frame = frame_res.map_err(map_image_err)?;
+        let delay_ms = normalize_gif_delay_ms(frame.delay());
+        let buf = frame.into_buffer();
+        let (fw, fh) = buf.dimensions();
+        if fw == 0 || fh == 0 {
+            return Err(MediaError::InvalidInput);
+        }
+        if fw > max_dim || fh > max_dim || (fw as u64).saturating_mul(fh as u64) > max_pixels {
+            return Err(MediaError::TooLarge);
+        }
+
+        let mut rgba = buf.into_raw();
+        let next_total = total_decoded_bytes.saturating_add(rgba.len());
+        let approx_after = next_total.saturating_add(extra_first_clone);
+        if approx_after > MAX_GIF_DECODED_BYTES {
+            if decoded_frames.is_empty() {
+                return Err(MediaError::TooLarge);
+            }
+            break;
+        }
+
+        if rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255) {
+            has_alpha = true;
+        }
+        crate::straight_to_premul_in_place(&mut rgba);
+        if decoded_frames.is_empty() {
+            first_frame_bytes = rgba.len();
+        }
+        total_decoded_bytes = next_total;
+        decoded_frames.push(DecodedFrame { rgba, delay_ms });
+    }
+
+    if decoded_frames.is_empty() {
+        return Err(MediaError::InvalidInput);
+    }
+    if decoded_frames.len() == 1 {
+        let first = decoded_frames.remove(0);
+        return Ok(DecodedRgba {
+            w,
+            h,
+            has_alpha,
+            rgba: first.rgba,
+            frames: Vec::new(),
+        });
+    }
+
+    let first_rgba = decoded_frames
+        .first()
+        .map(|f| f.rgba.clone())
+        .unwrap_or_default();
+    Ok(DecodedRgba {
+        w,
+        h,
+        has_alpha,
+        rgba: first_rgba,
+        frames: decoded_frames,
+    })
+}
+
+/// Validates a GIF payload against dimension/pixel/frame/decoded-byte limits and computes a
+/// ThumbHash from the first frame without re-encoding the original GIF bytes.
+pub fn validate_gif_and_thumbhash(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<ValidatedGif, MediaError> {
+    if detect_image_format(bytes) != Some(ImageFormat::Gif) {
+        return Err(MediaError::InvalidInput);
+    }
+
+    let (decoder, w, h) = open_gif_decoder(bytes, max_dim, max_pixels)?;
+    let frame_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(MediaError::TooLarge)?;
+
+    let mut first_rgba: Option<Vec<u8>> = None;
+    let mut frame_count: usize = 0;
+    let mut total_decoded_bytes: usize = 0;
+    let mut first_frame_bytes: usize = 0;
+
+    for frame_res in decoder.into_frames() {
+        if frame_count >= MAX_GIF_FRAMES {
+            return Err(MediaError::TooLarge);
+        }
+        let extra_first_clone = if frame_count == 0 {
+            0
+        } else {
+            first_frame_bytes
+        };
+        if total_decoded_bytes
+            .saturating_add(frame_bytes)
+            .saturating_add(extra_first_clone)
+            > MAX_GIF_DECODED_BYTES
+        {
+            return Err(MediaError::TooLarge);
+        }
+
+        let frame = frame_res.map_err(map_image_err)?;
+        let buf = frame.into_buffer();
+        let (fw, fh) = buf.dimensions();
+        if fw == 0 || fh == 0 {
+            return Err(MediaError::InvalidInput);
+        }
+        if fw > max_dim || fh > max_dim || (fw as u64).saturating_mul(fh as u64) > max_pixels {
+            return Err(MediaError::TooLarge);
+        }
+
+        let raw_len = buf.len();
+        let next_total = total_decoded_bytes.saturating_add(raw_len);
+        let approx_after = next_total.saturating_add(extra_first_clone);
+        if approx_after > MAX_GIF_DECODED_BYTES {
+            return Err(MediaError::TooLarge);
+        }
+
+        if first_rgba.is_none() {
+            first_frame_bytes = raw_len;
+            first_rgba = Some(buf.into_raw());
+        }
+        total_decoded_bytes = next_total;
+        frame_count = frame_count.saturating_add(1);
+    }
+
+    let first_rgba = first_rgba.ok_or(MediaError::InvalidInput)?;
+    let thumbhash = crate::encode_thumbhash(&first_rgba, w, h)?;
+
+    Ok(ValidatedGif {
+        width: w,
+        height: h,
+        thumbhash,
+        frame_count,
+    })
+}
+
+/// Decodes PNG, JPEG, WebP, JXL, or GIF into premultiplied RGBA with EXIF auto-orientation applied.
 ///
 /// Rejects images exceeding `max_dim` on either side or `max_pixels` total pixels before
 /// allocating full-frame pixel buffers.
@@ -131,6 +399,9 @@ pub fn decode_image_premul(
     let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
     if fmt == ImageFormat::Jxl {
         return crate::jxl::decode_jxl_premul_with_limits(bytes, max_dim, max_pixels);
+    }
+    if fmt == ImageFormat::Gif {
+        return decode_gif_premul(bytes, max_dim, max_pixels);
     }
 
     let mut decoded = decode_raster_straight(bytes, fmt, max_dim, max_pixels)?;
@@ -335,8 +606,11 @@ mod tests {
             Some(ImageFormat::Jxl)
         );
 
+        assert_eq!(detect_image_format(b"GIF87a123456"), Some(ImageFormat::Gif));
+        assert_eq!(detect_image_format(b"GIF89a123456"), Some(ImageFormat::Gif));
+
         assert_eq!(detect_image_format(&[]), None);
-        assert_eq!(detect_image_format(b"GIF89a123456"), None);
+        assert_eq!(detect_image_format(b"GIF88a123456"), None);
         assert_eq!(detect_image_format(b"RIFF\x00\x00\x00\x00WAVE"), None);
         assert_eq!(detect_image_format(&[0x89, b'P', b'N', b'G']), None);
         assert_eq!(detect_image_format(b"not an image"), None);
@@ -595,5 +869,232 @@ mod tests {
 
         let corrupt_jxl = vec![0xFF, 0x0A, 0xFF, 0xFF, 0xFF];
         assert!(decode_image_premul(&corrupt_jxl, 4096, 16_777_216).is_err());
+
+        let corrupt_gif = b"GIF89a\x04\x00\x04\x00\xFF\x00\x00".to_vec();
+        assert!(decode_image_premul(&corrupt_gif, 4096, 16_777_216).is_err());
+        assert!(validate_gif_and_thumbhash(&corrupt_gif, 4096, 16_777_216).is_err());
+        assert_eq!(
+            validate_gif_and_thumbhash(&[], 4096, 16_777_216),
+            Err(MediaError::InvalidInput)
+        );
+    }
+
+    fn encode_test_gif(w: u32, h: u32, frames_spec: &[([u8; 4], u32)]) -> Vec<u8> {
+        use image::Frame;
+        use image::codecs::gif::GifEncoder;
+
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            for &(px, delay_ms) in frames_spec {
+                let mut raw = Vec::with_capacity((w * h * 4) as usize);
+                for _ in 0..(w * h) {
+                    raw.extend_from_slice(&px);
+                }
+                let img = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, raw).expect("valid rgba");
+                let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_animated_gif_and_validate() {
+        let gif = encode_test_gif(6, 4, &[([240, 20, 30, 255], 120), ([20, 220, 40, 255], 0)]);
+        assert_eq!(detect_image_format(&gif), Some(ImageFormat::Gif));
+
+        let decoded = decode_image_premul(&gif, 4096, 16_777_216).expect("decode animated gif");
+        assert_eq!((decoded.w, decoded.h), (6, 4));
+        assert!(decoded.is_animated());
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.frames[0].delay_ms, 120);
+        // Delay < 20ms normalizes to 100ms.
+        assert_eq!(decoded.frames[1].delay_ms, 100);
+        assert_eq!(decoded.rgba, decoded.frames[0].rgba);
+        assert_eq!(decoded.approx_bytes(), 3 * (6 * 4 * 4));
+        // Frame 0 is reddish, frame 1 is greenish.
+        assert!(decoded.frames[0].rgba[0] > 200 && decoded.frames[0].rgba[1] < 50);
+        assert!(decoded.frames[1].rgba[1] > 180 && decoded.frames[1].rgba[0] < 50);
+
+        let validated =
+            validate_gif_and_thumbhash(&gif, 4096, 16_777_216).expect("validate animated gif");
+        assert_eq!(validated.width, 6);
+        assert_eq!(validated.height, 4);
+        assert_eq!(validated.frame_count, 2);
+        assert!(!validated.thumbhash.is_empty());
+
+        // Exceeding max_dim returns TooLarge.
+        assert_eq!(
+            decode_image_premul(&gif, 4, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+        assert_eq!(
+            validate_gif_and_thumbhash(&gif, 4, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+
+        // Single-frame GIF stays non-animated with empty `frames`.
+        let static_gif = encode_test_gif(4, 4, &[([10, 20, 230, 255], 100)]);
+        let static_dec = decode_image_premul(&static_gif, 4096, 16_777_216).expect("static gif");
+        assert!(!static_dec.is_animated());
+        assert!(static_dec.frames.is_empty());
+        assert_eq!(static_dec.approx_bytes(), 4 * 4 * 4);
+    }
+
+    /// Fast encoder for a valid solid-color multi-frame GIF89a using minimal LZW over all-zero
+    /// palette indices, allowing large-dimension budget tests to run in milliseconds.
+    fn encode_solid_zero_gif(w: u16, h: u16, frame_count: usize) -> Vec<u8> {
+        let mut lzw_bytes = Vec::new();
+        let mut bit_buf: u32 = 0;
+        let mut bit_count: u32 = 0;
+        let mut push_code = |code: u16, size: u32| {
+            bit_buf |= u32::from(code) << bit_count;
+            bit_count += size;
+            while bit_count >= 8 {
+                lzw_bytes.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_count -= 8;
+            }
+        };
+
+        let mut rem = usize::from(w) * usize::from(h);
+        let mut code_size: u32 = 3;
+        let mut next_code: u16 = 6;
+        let mut cur_len: usize = 1;
+        let mut first_after_clear = true;
+        push_code(4, code_size); // Clear
+
+        while rem > 0 {
+            let take = rem.min(cur_len);
+            let code = if take == 1 { 0 } else { (take + 4) as u16 };
+            push_code(code, code_size);
+            rem -= take;
+            if first_after_clear {
+                first_after_clear = false;
+            } else {
+                next_code += 1;
+                if next_code == (1 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+            if rem > 0 {
+                if next_code >= 4096 {
+                    push_code(4, code_size); // Clear
+                    code_size = 3;
+                    next_code = 6;
+                    cur_len = 1;
+                    first_after_clear = true;
+                } else {
+                    cur_len += 1;
+                }
+            }
+        }
+        push_code(5, code_size); // EOI
+        if bit_count > 0 {
+            lzw_bytes.push((bit_buf & 0xFF) as u8);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag, 2 colors
+        out.extend_from_slice(&[0x40, 0x80, 0xC0, 0x00, 0x00, 0x00]); // 2-entry palette
+
+        for _ in 0..frame_count {
+            // Graphic Control Extension (100ms delay)
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            // Image Descriptor
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.push(0x00);
+            // LZW minimum code size = 2
+            out.push(2);
+            for chunk in lzw_bytes.chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0x00); // Block terminator
+        }
+        out.push(0x3B); // Trailer
+        out
+    }
+
+    #[test]
+    fn gif_header_precheck_rejects_oversized_and_zero_dims() {
+        let mut oversized_header = b"GIF89a".to_vec();
+        oversized_header.extend_from_slice(&5000u16.to_le_bytes());
+        oversized_header.extend_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(
+            validate_gif_and_thumbhash(&oversized_header, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+        assert_eq!(
+            decode_image_premul(&oversized_header, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+
+        let mut pixel_limit_header = b"GIF89a".to_vec();
+        pixel_limit_header.extend_from_slice(&2500u16.to_le_bytes());
+        pixel_limit_header.extend_from_slice(&2000u16.to_le_bytes());
+        assert_eq!(
+            validate_gif_and_thumbhash(&pixel_limit_header, 4096, 4_194_304),
+            Err(MediaError::TooLarge)
+        );
+
+        let mut zero_dim_header = b"GIF89a".to_vec();
+        zero_dim_header.extend_from_slice(&0u16.to_le_bytes());
+        zero_dim_header.extend_from_slice(&16u16.to_le_bytes());
+        assert_eq!(
+            validate_gif_and_thumbhash(&zero_dim_header, 4096, 16_777_216),
+            Err(MediaError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn validate_gif_rejects_frame_count_over_limit() {
+        let at_limit = encode_solid_zero_gif(1, 1, MAX_GIF_FRAMES);
+        let validated =
+            validate_gif_and_thumbhash(&at_limit, 4096, 16_777_216).expect("300 frames allowed");
+        assert_eq!(validated.frame_count, MAX_GIF_FRAMES);
+
+        let over_limit = encode_solid_zero_gif(1, 1, MAX_GIF_FRAMES + 1);
+        assert_eq!(
+            validate_gif_and_thumbhash(&over_limit, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn gif_decoded_bytes_budget_enforced_in_validate_and_decode() {
+        // 2560x2048 = 5,242,880 px = 20 MiB per RGBA frame.
+        // 2 frames + frame-0 clone in `DecodedRgba::rgba` would be 60 MiB > 48 MiB.
+        let two_large_frames = encode_solid_zero_gif(2560, 2048, 2);
+        assert_eq!(
+            validate_gif_and_thumbhash(&two_large_frames, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+        let decoded_single =
+            decode_image_premul(&two_large_frames, 4096, 16_777_216).expect("fallback to frame 0");
+        assert!(!decoded_single.is_animated());
+        assert!(decoded_single.approx_bytes() <= MAX_GIF_DECODED_BYTES);
+
+        // 2048x2048 = 4,194,304 px = 16 MiB per RGBA frame.
+        // 2 frames fit exactly: (2 + 1) * 16 MiB = 48 MiB == MAX_GIF_DECODED_BYTES.
+        // 3 frames would require 64 MiB > 48 MiB.
+        let three_medium_frames = encode_solid_zero_gif(2048, 2048, 3);
+        assert_eq!(
+            validate_gif_and_thumbhash(&three_medium_frames, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+        let decoded_anim = decode_image_premul(&three_medium_frames, 4096, 16_777_216)
+            .expect("decode capped animated gif");
+        assert!(decoded_anim.is_animated());
+        assert_eq!(decoded_anim.frames.len(), 2);
+        assert_eq!(decoded_anim.approx_bytes(), MAX_GIF_DECODED_BYTES);
     }
 }

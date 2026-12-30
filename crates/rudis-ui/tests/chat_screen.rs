@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use rudis_core::ui_contract::{
-    AppStateSnapshot, AuthPhase, ChatSummaryView, CoreCommand, WsConnectionState,
+    AppStateSnapshot, AuthPhase, ChatSummaryView, CoreCommand, IncomingCallState, WsConnectionState,
 };
-use rudis_draw::{DrawList, QuadKind, palette};
-use rudis_media::{DecodedRgba, encode_thumbhash};
+use rudis_draw::{DrawCmd, DrawList, QuadKind, palette};
+use rudis_media::{DecodedFrame, DecodedRgba, encode_thumbhash};
 use rudis_proto::{
     AttachmentDto, AttachmentKind, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
     ReactionDto, UserDto, UserKind, UserSummaryDto,
@@ -15,8 +16,8 @@ use rudis_text::{BitmapEmojiRaster, IconRasterizer, TextSystem};
 use rudis_ui::{
     ElementState, EmojiPickerTarget, HoverActionKind, InlineToken, KeyCode, MemberRowAction,
     MessageBlock, Modifiers, MouseButtonKind, UiAction, UiApp, UiInputEvent, VENDORED_EMOJIS,
-    Viewport, can_delete_message, can_edit_message, can_kick_member, is_safe_http_url,
-    parse_message_blocks,
+    Viewport, can_delete_message, can_edit_message, can_kick_member, is_message_grouped,
+    is_safe_http_url, parse_message_blocks,
 };
 use uuid::Uuid;
 
@@ -494,6 +495,7 @@ fn feed_image_thumbhash_and_file_card_actions() {
             h: 4,
             has_alpha: false,
             rgba: px,
+            frames: Vec::new(),
         }),
     );
     app.apply_snapshot(snap);
@@ -799,4 +801,908 @@ fn group_modals_recheck_owner_rbac_on_submit_and_selection() {
         "AddMember must not be emitted after removal from group, got {actions:?}"
     );
     assert!(!app.members_search().has_open_modal());
+}
+
+#[test]
+fn chat_scrollbar_drag_scrolls_without_clicking_message_and_loads_older() {
+    let me = make_user(Uuid::new_v4(), "Алексей", false);
+    let peer = make_user(Uuid::new_v4(), "Мария", false);
+    let chat_id = Uuid::new_v4();
+    let messages: Vec<MessageDto> = (1..=40)
+        .map(|seq| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id: peer.id,
+            client_msg_id: Uuid::new_v4(),
+            body: format!("Сообщение #{seq} с длинным текстом https://example.com/{seq}"),
+            reply_to_id: None,
+            edited_at: None,
+            deleted_at: None,
+            created_at: ts_now(),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        })
+        .collect();
+
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me.clone()),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 40,
+            last_read_seq: 40,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: Some("Сообщение #40".to_string()),
+            last_message_at: Some(ts_now()),
+            active_call_id: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages,
+        has_older_messages: true,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    render_once(&mut app);
+
+    let vp = app.chat_feed().layout().feed_viewport_rect;
+    let lane_x = vp.right() - 4.0;
+    let geom = app
+        .chat_feed()
+        .scroll
+        .geometry(vp, 1.0)
+        .expect("overflowing chat feed must have scrollbar geometry");
+
+    // Hover over scrollbar lane -> Pointer cursor.
+    app.handle_event(UiInputEvent::MouseMove {
+        x_dp: lane_x,
+        y_dp: geom.thumb_rect.y + 10.0,
+    });
+    render_once(&mut app);
+    assert_eq!(app.desired_cursor(), rudis_ui::UiCursor::Pointer);
+
+    // Press in track below thumb -> jumps scroll down without clicking message content.
+    let press_actions = app.handle_event(click(lane_x, vp.bottom() - 20.0));
+    assert!(
+        press_actions.is_empty(),
+        "scrollbar click must not click through to message content, got {press_actions:?}"
+    );
+    assert!(app.chat_feed().scroll.is_dragging());
+    assert!(app.chat_feed().scroll.offset_dp(1.0) > 100.0);
+
+    // Drag up to the very top even with x far left of the lane -> emits LoadOlderMessages.
+    let drag_actions = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: vp.x - 100.0,
+        y_dp: vp.y,
+    });
+    assert_eq!(app.chat_feed().scroll.offset_dp(1.0), 0.0);
+    assert!(
+        drag_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { chat_id: id }) if *id == chat_id)),
+        "dragging chat scrollbar to top must emit LoadOlderMessages"
+    );
+
+    // Release mouse -> drag ends cleanly and animations are idle (0 CPU).
+    app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: vp.x - 100.0,
+        y_dp: vp.y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(!app.chat_feed().scroll.is_dragging());
+    assert!(!app.has_active_animations());
+}
+
+#[test]
+fn consecutive_messages_group_under_five_minutes_and_break_on_author_time_or_reply() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+    let t0 = ts_now();
+
+    let mk_msg =
+        |seq: i64, sender_id: Uuid, offset_secs: i64, reply_to_id: Option<Uuid>| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            body: format!("Короткое сообщение #{seq}"),
+            reply_to_id,
+            edited_at: None,
+            deleted_at: None,
+            created_at: t0 + chrono::Duration::seconds(offset_secs),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        };
+
+    let m1 = mk_msg(1, peer.id, 0, None);
+    let m2_grouped = mk_msg(2, peer.id, 120, None);
+    let m2_boundary_in = mk_msg(10, peer.id, 299, None);
+    let m2_boundary_out = mk_msg(11, peer.id, 300, None);
+    let m3_reply = mk_msg(3, peer.id, 150, Some(m1.id));
+    let m4_late = mk_msg(4, peer.id, 150 + 301, None);
+    let m5_other = mk_msg(5, me.id, 150 + 320, None);
+
+    assert!(!is_message_grouped(None, &m1));
+    assert!(is_message_grouped(Some(&m1), &m2_grouped));
+    assert!(
+        is_message_grouped(Some(&m1), &m2_boundary_in),
+        "299s delta must still group"
+    );
+    assert!(
+        !is_message_grouped(Some(&m1), &m2_boundary_out),
+        "exact 300s delta must not group"
+    );
+    assert!(!is_message_grouped(Some(&m2_grouped), &m3_reply));
+    assert!(!is_message_grouped(Some(&m3_reply), &m4_late));
+    assert!(!is_message_grouped(Some(&m4_late), &m5_other));
+
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me.clone()),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 5,
+            last_read_seq: 5,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: Some(m5_other.body.clone()),
+            last_message_at: Some(m5_other.created_at),
+            active_call_id: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: vec![
+            m1.clone(),
+            m2_grouped.clone(),
+            m3_reply.clone(),
+            m4_late.clone(),
+            m5_other.clone(),
+        ],
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    // First render measures actual heights and populates the height cache;
+    // second render positions rows using those exact cached heights.
+    render_once(&mut app);
+    render_once(&mut app);
+
+    let rows = &app.chat_feed().layout().message_rows;
+    assert_eq!(rows.len(), 5, "all 5 messages should be visible");
+
+    let r1 = rows.iter().find(|(id, _)| *id == m1.id).unwrap().1;
+    let r2 = rows.iter().find(|(id, _)| *id == m2_grouped.id).unwrap().1;
+    let r3 = rows.iter().find(|(id, _)| *id == m3_reply.id).unwrap().1;
+    let r4 = rows.iter().find(|(id, _)| *id == m4_late.id).unwrap().1;
+    let r5 = rows.iter().find(|(id, _)| *id == m5_other.id).unwrap().1;
+
+    assert!(
+        r2.h < r1.h - 15.0,
+        "grouped message height ({}) should be noticeably smaller than ungrouped ({})",
+        r2.h,
+        r1.h
+    );
+    assert!(
+        r4.h > r2.h + 15.0 && r5.h > r2.h + 15.0 && r3.h > r2.h + 15.0,
+        "reply, >5m gap, and new author messages must not be grouped"
+    );
+
+    let gap_grouped = r2.y - r1.bottom();
+    let gap_new_group = r4.y - r3.bottom();
+    let gap_other_author = r5.y - r4.bottom();
+    assert!(
+        (gap_grouped - 3.0).abs() <= 1.5,
+        "expected ~3dp gap before grouped message, got {gap_grouped}"
+    );
+    assert!(
+        (gap_new_group - 14.0).abs() <= 1.5,
+        "expected ~14dp gap before >5m message, got {gap_new_group}"
+    );
+    assert!(
+        (gap_other_author - 14.0).abs() <= 1.5,
+        "expected ~14dp gap before new author message, got {gap_other_author}"
+    );
+}
+
+#[test]
+fn animated_gif_plays_reuses_texture_shows_badge_and_stops_on_chat_switch() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let gif_id = Uuid::new_v4();
+
+    let frame0_rgba = vec![
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let frame1_rgba = vec![
+        0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+    ];
+    let decoded_gif = Arc::new(DecodedRgba {
+        w: 2,
+        h: 2,
+        has_alpha: false,
+        rgba: frame0_rgba.clone(),
+        frames: vec![
+            DecodedFrame {
+                rgba: frame0_rgba.clone(),
+                delay_ms: 80,
+            },
+            DecodedFrame {
+                rgba: frame1_rgba.clone(),
+                delay_ms: 80,
+            },
+        ],
+    });
+
+    let chats = vec![
+        ChatSummaryView {
+            id: chat_a,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: Some("GIF".to_string()),
+            last_message_at: Some(ts_now()),
+            active_call_id: None,
+        },
+        ChatSummaryView {
+            id: chat_b,
+            kind: ChatKind::Dm,
+            title: "Пустой чат".to_string(),
+            raw_title: None,
+            peer_user_id: Some(Uuid::new_v4()),
+            peer_online: false,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 0,
+            last_read_seq: 0,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        },
+    ];
+
+    let msg = MessageDto {
+        id: Uuid::new_v4(),
+        chat_id: chat_a,
+        seq: 1,
+        sender_id: peer.id,
+        client_msg_id: Uuid::new_v4(),
+        body: "Смотри гифку".to_string(),
+        reply_to_id: None,
+        edited_at: None,
+        deleted_at: None,
+        created_at: ts_now(),
+        attachments: vec![AttachmentDto {
+            id: gif_id,
+            chat_id: chat_a,
+            uploader_id: peer.id,
+            kind: AttachmentKind::Image,
+            original_filename: "party.gif".to_string(),
+            mime_type: "image/gif".to_string(),
+            size_bytes: 12_345,
+            width: Some(320),
+            height: Some(240),
+            thumbhash: None,
+            created_at: ts_now(),
+        }],
+        reactions: Vec::new(),
+    };
+
+    let mut decoded_images = HashMap::new();
+    decoded_images.insert(gif_id, decoded_gif);
+
+    let snap_a = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me.clone()),
+        ws_state: WsConnectionState::Connected,
+        chats: chats.clone(),
+        selected_chat_id: Some(chat_a),
+        messages: vec![msg],
+        decoded_images,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap_a);
+
+    // Frame 0 render: uploads frame 0, marks GIF active, and renders the GIF badge.
+    let list0 = render_once(&mut app);
+    assert!(
+        app.has_active_animations(),
+        "visible animated GIF must keep has_active_animations() == true"
+    );
+
+    let uploads0: Vec<_> = list0
+        .cmds()
+        .iter()
+        .filter_map(|c| match *c {
+            DrawCmd::UploadTexture(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        uploads0.len(),
+        1,
+        "expected exactly 1 texture upload for frame 0"
+    );
+    let tex_id = uploads0[0].tex;
+    let px0 = &list0.texture_pixels()[uploads0[0].offset..uploads0[0].offset + frame0_rgba.len()];
+    assert_eq!(
+        px0,
+        frame0_rgba.as_slice(),
+        "first upload must be frame 0 pixels"
+    );
+
+    // Verify GIF badge rounded rect + "GIF" glyph quads inside the top-left of the image card.
+    let img_rect = app
+        .chat_feed()
+        .layout()
+        .image_hits
+        .iter()
+        .find(|(id, _)| *id == gif_id)
+        .expect("GIF image hit-box must be recorded")
+        .1;
+    let badge_quad = list0
+        .quads()
+        .iter()
+        .find(|q| {
+            q.kind() == QuadKind::Rounded
+                && (q.rect[0] - (img_rect.x + 8.0)).abs() <= 1.5
+                && (q.rect[1] - (img_rect.y + 8.0)).abs() <= 1.5
+                && q.rect[2] >= 24.0
+                && q.rect[2] <= 64.0
+                && q.rect[3] >= 16.0
+                && q.rect[3] <= 32.0
+        })
+        .expect("expected GIF badge rounded rect in top-left corner of image card");
+    let badge_glyph_count = list0
+        .quads()
+        .iter()
+        .filter(|q| {
+            q.kind() == QuadKind::Glyph
+                && q.rect[0] >= badge_quad.rect[0] - 1.0
+                && q.rect[1] >= badge_quad.rect[1] - 1.0
+                && q.rect[0] + q.rect[2] <= badge_quad.rect[0] + badge_quad.rect[2] + 1.0
+                && q.rect[1] + q.rect[3] <= badge_quad.rect[1] + badge_quad.rect[3] + 1.0
+        })
+        .count();
+    assert_eq!(
+        badge_glyph_count, 3,
+        "expected 3 glyphs ('G', 'I', 'F') inside GIF badge"
+    );
+
+    // Re-rendering without advancing past delay_ms must NOT request redraw or re-upload texture.
+    assert!(
+        !app.tick_animations(0.030),
+        "tick_animations must return false before GIF frame delay elapses"
+    );
+    assert!(app.has_active_animations());
+    let list_same = render_once(&mut app);
+    let uploads_same = list_same
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture(_)))
+        .count();
+    assert_eq!(
+        uploads_same, 0,
+        "no redundant texture upload before GIF frame delay elapses"
+    );
+
+    // Advancing past 80ms switches to frame 1 and reuses the exact same TextureId.
+    assert!(app.tick_animations(0.060));
+    let list1 = render_once(&mut app);
+    let uploads1: Vec<_> = list1
+        .cmds()
+        .iter()
+        .filter_map(|c| match *c {
+            DrawCmd::UploadTexture(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uploads1.len(), 1, "expected 1 upload on frame switch");
+    assert_eq!(
+        uploads1[0].tex, tex_id,
+        "animated GIF must reuse the same TextureId across frames"
+    );
+    let px1 = &list1.texture_pixels()[uploads1[0].offset..uploads1[0].offset + frame1_rgba.len()];
+    assert_eq!(
+        px1,
+        frame1_rgba.as_slice(),
+        "second upload must be frame 1 pixels"
+    );
+
+    // Switching to another chat with no GIF stops animations (0 CPU).
+    let snap_b = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats,
+        selected_chat_id: Some(chat_b),
+        messages: Vec::new(),
+        ..AppStateSnapshot::default()
+    };
+    app.apply_snapshot(snap_b);
+    let _ = render_once(&mut app);
+    assert!(
+        !app.has_active_animations(),
+        "has_active_animations() must be false after switching to a chat without animated GIFs"
+    );
+}
+
+#[test]
+fn gif_tick_animations_avoids_redundant_redraws_and_reports_wake_delay() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+    let gif_id = Uuid::new_v4();
+
+    let frame0_rgba = vec![
+        255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let frame1_rgba = vec![
+        0u8, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+    ];
+    let decoded_gif = Arc::new(DecodedRgba {
+        w: 2,
+        h: 2,
+        rgba: frame0_rgba.clone(),
+        has_alpha: false,
+        frames: vec![
+            DecodedFrame {
+                rgba: frame0_rgba,
+                delay_ms: 100,
+            },
+            DecodedFrame {
+                rgba: frame1_rgba,
+                delay_ms: 100,
+            },
+        ],
+    });
+
+    let msg = MessageDto {
+        id: Uuid::new_v4(),
+        chat_id,
+        seq: 1,
+        sender_id: peer.id,
+        client_msg_id: Uuid::new_v4(),
+        body: "GIF 100ms".to_string(),
+        reply_to_id: None,
+        edited_at: None,
+        deleted_at: None,
+        created_at: ts_now(),
+        attachments: vec![AttachmentDto {
+            id: gif_id,
+            chat_id,
+            uploader_id: peer.id,
+            kind: AttachmentKind::Image,
+            original_filename: "loop.gif".to_string(),
+            mime_type: "image/gif".to_string(),
+            size_bytes: 2048,
+            width: Some(120),
+            height: Some(120),
+            thumbhash: None,
+            created_at: ts_now(),
+        }],
+        reactions: Vec::new(),
+    };
+
+    let mut decoded_images = HashMap::new();
+    decoded_images.insert(gif_id, decoded_gif);
+
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: vec![msg],
+        decoded_images,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    assert_eq!(app.next_animation_wake(), Some(Duration::from_millis(100)));
+    assert!(
+        !app.tick_animations(0.016),
+        "16ms elapsed on 100ms GIF must not request a redraw"
+    );
+    assert!(app.has_active_animations());
+    assert_eq!(app.next_animation_wake(), Some(Duration::from_millis(84)));
+    assert!(
+        app.tick_animations(0.084),
+        "reaching 100ms delay must advance GIF frame and return true"
+    );
+}
+
+#[test]
+fn evicted_decoded_image_queues_free_texture_on_next_render() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+    let img_id = Uuid::new_v4();
+
+    let rgba = vec![
+        10u8, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+    ];
+    let decoded = Arc::new(DecodedRgba {
+        w: 2,
+        h: 2,
+        rgba,
+        has_alpha: false,
+        frames: Vec::new(),
+    });
+
+    let msg = MessageDto {
+        id: Uuid::new_v4(),
+        chat_id,
+        seq: 1,
+        sender_id: peer.id,
+        client_msg_id: Uuid::new_v4(),
+        body: "Фото".to_string(),
+        reply_to_id: None,
+        edited_at: None,
+        deleted_at: None,
+        created_at: ts_now(),
+        attachments: vec![AttachmentDto {
+            id: img_id,
+            chat_id,
+            uploader_id: peer.id,
+            kind: AttachmentKind::Image,
+            original_filename: "photo.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 1024,
+            width: Some(120),
+            height: Some(120),
+            thumbhash: None,
+            created_at: ts_now(),
+        }],
+        reactions: Vec::new(),
+    };
+
+    let mut decoded_images = HashMap::new();
+    decoded_images.insert(img_id, decoded);
+
+    let snap_loaded = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: vec![msg],
+        decoded_images,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap_loaded.clone());
+    let list0 = render_once(&mut app);
+    let uploaded_tex = list0
+        .cmds()
+        .iter()
+        .find_map(|c| match *c {
+            DrawCmd::UploadTexture(u) => Some(u.tex),
+            _ => None,
+        })
+        .expect("decoded image must upload a texture");
+
+    // Simulate LRU eviction from snapshot.decoded_images.
+    let mut snap_evicted = snap_loaded;
+    snap_evicted.decoded_images.clear();
+    app.apply_snapshot(snap_evicted);
+    let list1 = render_once(&mut app);
+    let freed = list1
+        .cmds()
+        .iter()
+        .any(|c| matches!(*c, DrawCmd::FreeTexture(tid) if tid == uploaded_tex));
+    assert!(
+        freed,
+        "evicted decoded image texture must emit DrawCmd::FreeTexture"
+    );
+}
+
+#[test]
+fn load_older_messages_only_on_upward_scroll_and_deduplicated() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+
+    let make_messages = |start_seq: i64, end_seq: i64| -> Vec<MessageDto> {
+        (start_seq..=end_seq)
+            .map(|seq| MessageDto {
+                id: Uuid::new_v4(),
+                chat_id,
+                seq,
+                sender_id: peer.id,
+                client_msg_id: Uuid::new_v4(),
+                body: format!("Длинное сообщение #{seq} для переполнения ленты чата"),
+                reply_to_id: None,
+                edited_at: None,
+                deleted_at: None,
+                created_at: ts_now() + chrono::Duration::seconds(seq * 400),
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+            })
+            .collect()
+    };
+
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me.clone()),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 80,
+            last_read_seq: 80,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: make_messages(50, 80),
+        has_older_messages: true,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    let vp = app.chat_feed().layout().feed_viewport_rect;
+    let cx = vp.x + vp.w * 0.5;
+    let cy = vp.y + vp.h * 0.5;
+
+    // Start at the very top (offset == 0). Scrolling DOWN must NOT trigger LoadOlderMessages.
+    let acts_down = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: 40.0,
+        x_dp: cx,
+        y_dp: cy,
+    });
+    assert!(
+        !acts_down
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { .. }))),
+        "scrolling down from top must not emit LoadOlderMessages"
+    );
+
+    // Return to top and scroll UP: emits LoadOlderMessages once.
+    app.settle_animations();
+    let acts_up1 = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: -80.0,
+        x_dp: cx,
+        y_dp: cy,
+    });
+    let load_count1 = acts_up1
+        .iter()
+        .filter(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { .. })))
+        .count();
+    assert_eq!(
+        load_count1, 1,
+        "first upward scroll at top must emit LoadOlderMessages"
+    );
+
+    // Repeated upward scrolls and scrollbar MouseMove drags must be deduplicated for same first seq.
+    let acts_up2 = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: -40.0,
+        x_dp: cx,
+        y_dp: cy,
+    });
+    assert!(
+        !acts_up2
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { .. }))),
+        "repeated upward scroll before older messages arrive must be deduplicated"
+    );
+
+    let lane_x = vp.right() - 4.0;
+    let _ = app.handle_event(click(lane_x, vp.y + 40.0));
+    let drag_acts1 = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: lane_x,
+        y_dp: vp.y + 2.0,
+    });
+    let drag_acts2 = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: lane_x,
+        y_dp: vp.y + 1.0,
+    });
+    assert!(
+        !drag_acts1
+            .iter()
+            .chain(drag_acts2.iter())
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { .. }))),
+        "scrollbar drag moves must not spam LoadOlderMessages for the same oldest seq"
+    );
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: lane_x,
+        y_dp: vp.y + 1.0,
+        modifiers: Modifiers::default(),
+    });
+
+    // Once older messages arrive (seq 20..80), deduplication resets.
+    let mut snap_older = snap;
+    snap_older.messages = make_messages(20, 80);
+    app.apply_snapshot(snap_older);
+    let _ = render_once(&mut app);
+    let acts_up3 = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: -40.0,
+        x_dp: cx,
+        y_dp: cy,
+    });
+    assert!(
+        acts_up3
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadOlderMessages { .. }))),
+        "LoadOlderMessages must fire again after older messages lower the oldest seq"
+    );
+}
+
+#[test]
+fn scrollbar_drag_release_works_with_active_incoming_call() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+
+    let messages: Vec<MessageDto> = (1..=40)
+        .map(|seq| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id: peer.id,
+            client_msg_id: Uuid::new_v4(),
+            body: format!("Сообщение #{seq} для переполнения ленты и появления скроллбара"),
+            reply_to_id: None,
+            edited_at: None,
+            deleted_at: None,
+            created_at: ts_now() + chrono::Duration::seconds(seq * 400),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        })
+        .collect();
+
+    let mut snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 40,
+            last_read_seq: 40,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    let vp = app.chat_feed().layout().feed_viewport_rect;
+    let lane_x = vp.right() - 4.0;
+    let _ = app.handle_event(click(lane_x, vp.y + 40.0));
+    assert!(
+        app.chat_feed().scroll.is_dragging(),
+        "clicking feed scrollbar lane must start drag"
+    );
+
+    // Incoming DM call card appears while the user is dragging the scrollbar.
+    snap.incoming_call = Some(IncomingCallState {
+        call_id: Uuid::new_v4(),
+        chat_id,
+        caller_id: peer.id,
+        caller_name: peer.display_name.clone(),
+        with_video: false,
+        received_at: ts_now(),
+    });
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    let card = app.call_panel().incoming_layout().card_rect;
+    let rel_x = card.x + card.w * 0.5;
+    let rel_y = card.y + card.h * 0.5;
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: rel_x,
+        y_dp: rel_y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !app.chat_feed().scroll.is_dragging(),
+        "MouseUp over incoming call card must still release active scrollbar drag"
+    );
 }

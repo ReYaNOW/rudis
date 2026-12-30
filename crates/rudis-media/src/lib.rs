@@ -10,11 +10,32 @@ pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedRgba {
     pub w: u32,
     pub h: u32,
     pub has_alpha: bool,
     pub rgba: Vec<u8>,
+    pub frames: Vec<DecodedFrame>,
+}
+
+impl DecodedRgba {
+    /// Returns `true` when the decoded image contains multiple animation frames.
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
+    /// Approximate total pixel-buffer memory in bytes across `rgba` and all animation frames.
+    pub fn approx_bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .fold(self.rgba.len(), |acc, f| acc.saturating_add(f.rgba.len()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +63,8 @@ pub use jxl::{
     decode_jxl_premul, decode_jxl_straight, decode_jxl_straight_with_limits, is_jxl_magic,
 };
 pub use raster::{
-    ImageFormat, ProcessedImage, decode_image_premul, detect_image_format, transcode_to_webp,
+    ImageFormat, MAX_GIF_DECODED_BYTES, MAX_GIF_FRAMES, ProcessedImage, ValidatedGif,
+    decode_image_premul, detect_image_format, transcode_to_webp, validate_gif_and_thumbhash,
 };
 pub use thumbhash::{decode_thumbhash_premul, encode_thumbhash};
 

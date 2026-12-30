@@ -10,6 +10,7 @@ pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_overlays;
 pub mod members_search;
+pub mod scroll;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;
@@ -31,14 +32,16 @@ pub use call_panel::{
 };
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, HoverActionHit,
-    HoverActionKind, InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message,
-    can_edit_message, is_safe_http_url, parse_message_blocks,
+    HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS,
+    can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
+    parse_message_blocks,
 };
 pub use members_search::{
     ActiveModal, MEMBERS_PANEL_WIDTH_DP, MemberRowAction, MembersPanelLayout, MembersSearchState,
     ModalLayout, can_kick_member, can_leave_group, can_manage_group,
 };
 pub use rudis_core::traits::{FrameSink, UiVideoFrame, VideoSlot};
+pub use scroll::{ScrollState, ScrollbarGeometry, ScrollbarThumb};
 pub use settings_modal::{
     AdminUserAction, DeviceDropdownKind, SettingsModalLayout, SettingsModalState, SettingsTab,
     is_admin_user, synced_settings_with_vad,
@@ -338,19 +341,62 @@ impl UiApp {
         }
     }
 
-    /// Advances active UI animations by `dt_secs` and returns `true` while any remain active.
+    /// Advances active UI animations by `dt_secs` and returns `true` only when
+    /// visible state actually changed (scroll moved, settings modal moved, or a GIF frame advanced).
     pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
-        self.settings_modal.tick_animation(dt_secs, self.viewport)
+        let settings_was_active = self.settings_modal.has_active_animation();
+        let _ = self.settings_modal.tick_animation(dt_secs, self.viewport);
+        let settings_changed = settings_was_active && dt_secs.is_finite() && dt_secs > 0.0;
+        let admin_scroll_changed = self.settings_modal.admin_users_scroll.tick(dt_secs);
+        let feed_changed = self.chat_feed.tick_animations(dt_secs);
+        let sidebar_changed = self.sidebar.scroll.tick(dt_secs);
+        let members_changed = self.members_search.members_scroll.tick(dt_secs);
+        let search_changed = self.members_search.search_scroll.tick(dt_secs);
+        let modal_list_changed = self.members_search.modal_list_scroll.tick(dt_secs);
+        settings_changed
+            || admin_scroll_changed
+            || feed_changed
+            || sidebar_changed
+            || members_changed
+            || search_changed
+            || modal_list_changed
     }
 
     /// Returns `true` when any UI animation is currently in progress.
     pub fn has_active_animations(&self) -> bool {
         self.settings_modal.has_active_animation()
+            || self.settings_modal.admin_users_scroll.is_animating()
+            || self.chat_feed.has_active_animations()
+            || self.sidebar.scroll.is_animating()
+            || self.members_search.members_scroll.is_animating()
+            || self.members_search.search_scroll.is_animating()
+            || self.members_search.modal_list_scroll.is_animating()
+    }
+
+    /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
+    pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
+        if self.settings_modal.has_active_animation()
+            || self.settings_modal.admin_users_scroll.is_animating()
+            || self.sidebar.scroll.is_animating()
+            || self.members_search.members_scroll.is_animating()
+            || self.members_search.search_scroll.is_animating()
+            || self.members_search.modal_list_scroll.is_animating()
+        {
+            return Some(std::time::Duration::from_millis(4));
+        }
+        self.chat_feed.next_animation_wake()
     }
 
     /// Immediately completes all running UI animations to their target state.
     pub fn settle_animations(&mut self) {
         self.settings_modal.settle_animation();
+        self.settings_modal.admin_users_scroll.settle();
+        self.chat_feed.scroll.settle();
+        self.chat_feed.composer.settle_animations();
+        self.sidebar.scroll.settle();
+        self.members_search.members_scroll.settle();
+        self.members_search.search_scroll.settle();
+        self.members_search.modal_list_scroll.settle();
     }
 
     /// Sets a dismissible local error message displayed in the active chat banner.
@@ -492,6 +538,54 @@ impl UiApp {
             return actions;
         }
 
+        let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
+        let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
+
+        // Keep active scrollbar drag captured even if the pointer moves across panels
+        // or over floating overlays such as an incoming call card.
+        if matches!(
+            event,
+            UiInputEvent::MouseMove { .. }
+                | UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Released,
+                    ..
+                }
+        ) {
+            if self.sidebar.scroll.is_dragging() {
+                let (side_actions, _) = self.sidebar.handle_event(
+                    &event,
+                    &self.snapshot,
+                    &mut self.scratch_text,
+                    sidebar_rect,
+                    self.viewport.scale,
+                );
+                actions.extend(side_actions);
+                return actions;
+            }
+            if self.chat_feed.scroll.is_dragging() || self.chat_feed.composer_scrollbar_dragging() {
+                let (feed_actions, _) = self.chat_feed.handle_event(
+                    &event,
+                    &self.snapshot,
+                    &mut self.scratch_text,
+                    feed_rect,
+                    self.viewport,
+                );
+                actions.extend(feed_actions);
+                return actions;
+            }
+            if self.members_search.members_scroll.is_dragging() {
+                let panel_actions = self.members_search.handle_panel_event(
+                    &event,
+                    &self.snapshot,
+                    members_rect,
+                    self.viewport.scale,
+                );
+                actions.extend(panel_actions);
+                return actions;
+            }
+        }
+
         // Floating incoming DM call card takes priority over background widgets.
         let (incoming_consumed, incoming_actions) =
             self.call_panel
@@ -514,9 +608,6 @@ impl UiApp {
                 return actions;
             }
         }
-
-        let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
-        let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
 
         if self.chat_feed.has_blocking_overlay() {
             let (feed_actions, _) = self.chat_feed.handle_event(

@@ -301,12 +301,12 @@ impl Default for DecodedImageLru {
 
 impl DecodedImageLru {
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
-        let size = image.rgba.len();
+        let size = image.approx_bytes();
         if size > self.max_bytes {
             return;
         }
         if let Some((prev, _)) = self.entries.remove(&attachment_id) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.rgba.len());
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes());
         }
         self.clock = self.clock.saturating_add(1);
         self.entries.insert(attachment_id, (image, self.clock));
@@ -323,7 +323,7 @@ impl DecodedImageLru {
                 break;
             };
             if let Some((removed, _)) = self.entries.remove(&evict_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.rgba.len());
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes());
             }
         }
     }

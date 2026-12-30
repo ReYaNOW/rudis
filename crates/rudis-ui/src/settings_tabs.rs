@@ -924,6 +924,10 @@ impl SettingsModalState {
                 );
             }
             list.pop_clip();
+            self.admin_users_scroll.draw_scrollbar(list, list_rect, s);
+            if self.admin_users_scroll.is_hovered() || self.admin_users_scroll.is_dragging() {
+                *cursor = UiCursor::Pointer;
+            }
         }
     }
 }

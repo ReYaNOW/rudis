@@ -61,6 +61,8 @@ fn text_input_selection_caret_baseline_rounded() {
     scroll.scroll_by(f32::NEG_INFINITY, scale);
     assert_eq!(scroll.offset_px(scale), 0.0);
     scroll.scroll_by(37.4, scale);
+    assert!(scroll.is_animating());
+    assert!(scroll.tick(0.016));
     assert_eq!(scroll.offset_px(scale).fract(), 0.0);
     assert!(scroll.offset_px(scale) > 0.0);
 }
@@ -420,4 +422,53 @@ fn auth_clears_password_and_invite_on_login_and_logout() {
     assert!(app.auth_screen().password.value().is_empty());
     assert!(app.auth_screen().invite_code.value().is_empty());
     assert!(app.auth_screen().local_error.is_none());
+}
+
+#[test]
+fn scroll_area_smooth_wheel_thumb_drag_and_track_click() {
+    let scale = 1.333_f32;
+    let vp = Rect::new(0.0, 40.0, 320.0, 400.0);
+    let mut area = ScrollArea::new();
+    area.set_bounds(vp.h, 2400.0, scale);
+    assert!(!area.is_animating());
+
+    // Smooth wheel scroll animates toward target and settles with 0 idle ticks.
+    area.scroll_by(180.0, scale);
+    assert!(area.is_animating());
+    let mut steps = 0;
+    while area.is_animating() && steps < 300 {
+        area.tick(1.0 / 120.0);
+        steps += 1;
+    }
+    assert!(!area.is_animating(), "scroll must settle cleanly");
+    assert_eq!(area.offset(), 180.0);
+    assert!(!area.tick(1.0 / 120.0));
+
+    // Thumb drag preserves grab offset and moves smoothly even when x leaves the lane.
+    let geom = area.geometry(vp, scale).expect("overflowing scrollbar");
+    let thumb_mid_y = geom.thumb_rect.y + geom.thumb_rect.h * 0.5;
+    let lane_x = vp.right() - 4.0;
+    assert!(area.handle_mouse_down(lane_x, thumb_mid_y, vp, scale));
+    assert!(area.is_dragging());
+    assert!(
+        !area.is_animating(),
+        "dragging must not trigger wheel animation"
+    );
+    let before_drag = area.offset();
+
+    // Dragging downward far to the left of the lane still moves the scroll offset.
+    assert!(area.handle_mouse_move(vp.x - 50.0, thumb_mid_y + 120.0, vp, scale));
+    assert!(area.offset() > before_drag + 200.0);
+
+    // Mouse up releases the drag.
+    assert!(area.handle_mouse_up());
+    assert!(!area.is_dragging());
+    assert!(!area.handle_mouse_up());
+
+    // Track click above thumb jumps upward and starts drag.
+    let after_drag = area.offset();
+    assert!(area.handle_mouse_down(lane_x, vp.y + 10.0, vp, scale));
+    assert!(area.is_dragging());
+    assert!(area.offset() < after_drag);
+    assert!(area.handle_mouse_up());
 }
