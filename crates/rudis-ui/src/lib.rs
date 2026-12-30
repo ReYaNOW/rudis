@@ -13,6 +13,7 @@ pub mod members_search;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;
+pub mod update_modal;
 pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,10 @@ pub use settings_modal::{
     is_admin_user, synced_settings_with_vad,
 };
 pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
+pub use update_modal::{
+    UpdateModalButtonKind, UpdateModalButtonLayout, UpdateModalLayout, UpdateModalState,
+    truncate_path_middle,
+};
 pub use widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputGeometry, TextInputOutcome,
     apply_button_cursor, apply_pointer_cursor, apply_text_cursor, draw_button, draw_card,
@@ -204,6 +209,7 @@ pub enum UiAction {
         attachment_id: Uuid,
     },
     OpenUrl(String),
+    RevealPath(String),
     MinimizeToTray,
     Quit,
 }
@@ -217,6 +223,7 @@ pub struct UiApp {
     members_search: MembersSearchState,
     call_panel: CallPanelState,
     settings_modal: SettingsModalState,
+    update_modal: UpdateModalState,
     video_frames: HashMap<VideoSlot, UiVideoFrame>,
     video_textures: VideoTexturePool,
     viewport: Viewport,
@@ -250,6 +257,7 @@ impl UiApp {
             members_search: MembersSearchState::new(),
             call_panel: CallPanelState::new(),
             settings_modal: SettingsModalState::new(),
+            update_modal: UpdateModalState::new(),
             video_frames: HashMap::new(),
             video_textures: VideoTexturePool::new(),
             viewport: Viewport::new(1280, 720, 1.0),
@@ -314,6 +322,14 @@ impl UiApp {
         &mut self.settings_modal
     }
 
+    pub fn update_modal(&self) -> &UpdateModalState {
+        &self.update_modal
+    }
+
+    pub fn update_modal_mut(&mut self) -> &mut UpdateModalState {
+        &mut self.update_modal
+    }
+
     pub fn video_frame(&self, slot: VideoSlot) -> Option<&UiVideoFrame> {
         self.video_frames.get(&slot)
     }
@@ -365,6 +381,9 @@ impl UiApp {
 
     /// Returns `true` when any editable `TextInput` currently holds keyboard focus.
     pub fn is_any_text_input_focused(&self) -> bool {
+        if UpdateModalState::is_visible(&self.snapshot.update) {
+            return false;
+        }
         self.sidebar.search_input.is_focused()
             || self.chat_feed.composer.is_focused()
             || self.members_search.search_input.is_focused()
@@ -456,6 +475,20 @@ impl UiApp {
             }
         }
 
+        // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
+        if self.handle_hotkey_key_up(&event, &mut actions) {
+            return actions;
+        }
+
+        // Global update modal captures all remaining input while visible.
+        if UpdateModalState::is_visible(&self.snapshot.update) {
+            let modal_actions =
+                self.update_modal
+                    .handle_event(&event, &self.snapshot.update, self.viewport);
+            actions.extend(modal_actions);
+            return actions;
+        }
+
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
             if self.snapshot.restoring_session {
                 return actions;
@@ -467,11 +500,6 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(auth_actions);
-            return actions;
-        }
-
-        // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
-        if self.handle_hotkey_key_up(&event, &mut actions) {
             return actions;
         }
 
@@ -811,6 +839,14 @@ impl UiApp {
                 self.set_cursor(self.chat_feed.desired_cursor(self.pointer_pos));
                 self.set_cursor(self.members_search.desired_panel_cursor(self.pointer_pos));
             }
+        }
+
+        if UpdateModalState::is_visible(&self.snapshot.update) {
+            self.update_modal
+                .render(list, ts, icons, &self.snapshot.update, vp);
+            self.desired_cursor = self
+                .update_modal
+                .desired_cursor(&self.snapshot.update, self.pointer_pos);
         }
     }
 }
