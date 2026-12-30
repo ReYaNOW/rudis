@@ -56,6 +56,7 @@ struct WorkerSession {
     stdout_thread: Option<JoinHandle<()>>,
     shm_thread: Option<JoinHandle<()>>,
     shm_path: PathBuf,
+    shutdown_done: bool,
 }
 
 impl WorkerSession {
@@ -71,12 +72,18 @@ impl WorkerSession {
             .map_err(|err| MediaEngineError::OperationFailed(format!("IPC write error: {err}")))
     }
 
-    fn shutdown(mut self) {
+    fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        self.stop_flag.store(true, Ordering::Release);
         let _ = self.send_command(&WorkerCommand::Leave);
         // Dropping stdin signals EOF to the worker's command loop.
         let _ = self.stdin.take();
-        self.stop_flag.store(true, Ordering::Release);
-        let _ = self.child.terminate(WORKER_GRACE_PERIOD);
+        if !matches!(self.child.wait_timeout(WORKER_GRACE_PERIOD), Ok(Some(_))) {
+            let _ = self.child.terminate(WORKER_GRACE_PERIOD);
+        }
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
@@ -87,12 +94,19 @@ impl WorkerSession {
     }
 }
 
+impl Drop for WorkerSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Dormant-by-default [`MediaEngine`] implementation backed by an isolated `rudis-media-worker`
 /// child process (Fallback O2).
 pub struct LiveKitMediaEngine {
     event_tx: broadcast::Sender<MediaEvent>,
     video_buffer: Arc<VideoFrameDoubleBuffer>,
     config: Arc<Mutex<EngineConfig>>,
+    lifecycle: tokio::sync::Mutex<()>,
     worker: Mutex<Option<WorkerSession>>,
     mic_test: Mutex<Option<MicTestSession>>,
     camera_preview: Mutex<Option<CameraPreviewSession>>,
@@ -114,6 +128,7 @@ impl LiveKitMediaEngine {
             event_tx,
             video_buffer: Arc::new(VideoFrameDoubleBuffer::new()),
             config: Arc::new(Mutex::new(EngineConfig::default())),
+            lifecycle: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
             mic_test: Mutex::new(None),
             camera_preview: Mutex::new(None),
@@ -213,9 +228,8 @@ impl LiveKitMediaEngine {
 
     fn teardown_worker_and_buffers(&self) {
         self.stop_local_previews();
-        if let Ok(mut guard) = self.worker.lock()
-            && let Some(session) = guard.take()
-        {
+        let existing = self.worker.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut session) = existing {
             session.shutdown();
         }
         self.video_buffer.clear();
@@ -360,6 +374,7 @@ impl MediaEngine for LiveKitMediaEngine {
     fn join_room(&self, params: JoinParams) -> BoxFuture<'_, Result<(), MediaEngineError>> {
         Box::pin(async move {
             validate_join_params(&params)?;
+            let _lifecycle_guard = self.lifecycle.lock().await;
             self.teardown_worker_and_buffers();
 
             let worker_bin = self.resolve_worker_binary()?;
@@ -393,17 +408,27 @@ impl MediaEngine for LiveKitMediaEngine {
             })?;
 
             let stop_flag = Arc::new(AtomicBool::new(false));
-            let stdout_thread = spawn_stdout_reader(
+            let mut session = WorkerSession {
+                child,
+                stdin: Some(stdin),
+                stop_flag: Arc::clone(&stop_flag),
+                stdout_thread: None,
+                shm_thread: None,
+                shm_path: shm_path.clone(),
+                shutdown_done: false,
+            };
+
+            session.stdout_thread = Some(spawn_stdout_reader(
                 stdout,
                 self.event_tx.clone(),
                 Arc::clone(&self.config),
                 Arc::clone(&stop_flag),
-            )?;
-            let shm_thread = spawn_shm_reader(
+            )?);
+            session.shm_thread = Some(spawn_shm_reader(
                 shm_ring,
                 Arc::clone(&self.video_buffer),
                 Arc::clone(&stop_flag),
-            )?;
+            )?);
 
             let (voice_mode, mic_muted, deafened, peer_volumes) = {
                 let mut cfg = self.config.lock().map_err(|_| {
@@ -425,15 +450,6 @@ impl MediaEngine for LiveKitMediaEngine {
                     cfg.deafened,
                     cfg.peer_volumes.clone(),
                 )
-            };
-
-            let mut session = WorkerSession {
-                child,
-                stdin: Some(stdin),
-                stop_flag,
-                stdout_thread: Some(stdout_thread),
-                shm_thread: Some(shm_thread),
-                shm_path: shm_path.clone(),
             };
 
             let join_cmd = WorkerCommand::Join {
@@ -473,15 +489,26 @@ impl MediaEngine for LiveKitMediaEngine {
                     "refreshed LiveKit token must not be empty".to_string(),
                 ));
             }
+            let mut guard = self.worker.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+            })?;
+            let Some(session) = guard.as_mut() else {
+                return Err(MediaEngineError::NotInRoom);
+            };
+            session.send_command(&WorkerCommand::RefreshToken {
+                token: token.clone(),
+            })?;
+            drop(guard);
             if let Ok(mut cfg) = self.config.lock() {
-                cfg.latest_token = Some(token.clone());
+                cfg.latest_token = Some(token);
             }
-            self.forward_to_worker(&WorkerCommand::RefreshToken { token })
+            Ok(())
         })
     }
 
     fn leave_room(&self) -> BoxFuture<'_, Result<(), MediaEngineError>> {
         Box::pin(async move {
+            let _lifecycle_guard = self.lifecycle.lock().await;
             self.teardown_worker_and_buffers();
             Ok(())
         })
@@ -563,7 +590,14 @@ fn spawn_stdout_reader(
             while !stop_flag.load(Ordering::Acquire) {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if !stop_flag.swap(true, Ordering::AcqRel) {
+                            let _ = event_tx.send(MediaEvent::Disconnected {
+                                reason: "worker_exited".to_string(),
+                            });
+                        }
+                        break;
+                    }
                     Ok(_) => match decode_json_line::<WorkerEvent>(&line) {
                         Ok(WorkerEvent::TokenRefreshed { token }) => {
                             if let Ok(mut cfg) = config.lock() {
@@ -579,7 +613,14 @@ fn spawn_stdout_reader(
                             tracing::debug!("ignoring malformed worker IPC line: {err}");
                         }
                     },
-                    Err(_) => break,
+                    Err(_) => {
+                        if !stop_flag.swap(true, Ordering::AcqRel) {
+                            let _ = event_tx.send(MediaEvent::Disconnected {
+                                reason: "worker_exited".to_string(),
+                            });
+                        }
+                        break;
+                    }
                 }
             }
         })

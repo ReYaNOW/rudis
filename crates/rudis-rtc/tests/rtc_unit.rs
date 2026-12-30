@@ -3,7 +3,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use rudis_core::traits::{
-    FrameSink, JoinParams, MediaEngine, MediaEngineError, UiVideoFrame, VideoSlot, VoiceMode,
+    FrameSink, JoinParams, MediaEngine, MediaEngineError, MediaEvent, UiVideoFrame, VideoSlot,
+    VoiceMode,
 };
 use rudis_rtc::LiveKitMediaEngine;
 use rudis_rtc::audio::{
@@ -490,4 +491,177 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
     drop(align_owner);
     drop(align_writer);
     assert!(!align_path.exists());
+}
+
+#[tokio::test]
+async fn refresh_token_when_idle_returns_not_in_room() {
+    let engine = LiveKitMediaEngine::new();
+    let err = engine
+        .refresh_token("fresh-jwt-token".to_string())
+        .await
+        .expect_err("refresh_token while idle must return NotInRoom");
+    assert!(
+        matches!(err, MediaEngineError::NotInRoom),
+        "expected NotInRoom, got {err:?}"
+    );
+    assert_eq!(
+        engine.latest_token(),
+        None,
+        "idle refresh_token must not mutate latest_token"
+    );
+}
+
+#[cfg(unix)]
+fn write_mock_worker_script(name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("rudis-mock-worker-{name}-{}.sh", Uuid::new_v4()));
+    std::fs::write(&path, body).expect("write mock worker script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x mock worker script");
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-crash-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "crash",
+        &format!(
+            "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > \"{}\"\nexit 1\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "test-jwt".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join_room with crashing mock worker");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for Disconnected event")
+        .expect("event channel closed");
+    assert_eq!(
+        event,
+        MediaEvent::Disconnected {
+            reason: "worker_exited".to_string(),
+        }
+    );
+
+    let logged = std::fs::read_to_string(&log_path).expect("read captured Join command");
+    let first_line = logged.lines().next().expect("Join line logged");
+    let shm_path = match decode_json_line::<WorkerCommand>(first_line).expect("decode Join") {
+        WorkerCommand::Join { shm_path, .. } => std::path::PathBuf::from(shm_path),
+        other => panic!("expected WorkerCommand::Join, got {other:?}"),
+    };
+
+    engine.leave_room().await.expect("leave_room after crash");
+    assert!(
+        !shm_path.exists(),
+        "shm file must be removed after leave_room: {}",
+        shm_path.display()
+    );
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-graceful-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "graceful",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let mut rx = engine.subscribe_events();
+
+    let params1 = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "jwt-1".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+    let params2 = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "jwt-2".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+
+    // Concurrent join_room calls must be serialized by the lifecycle mutex without leaking.
+    let (r1, r2) = tokio::join!(engine.join_room(params1), engine.join_room(params2));
+    r1.expect("first concurrent join_room");
+    r2.expect("second concurrent join_room");
+    assert!(engine.is_worker_running());
+
+    // refresh_token succeeds while a worker session is active.
+    engine
+        .refresh_token("jwt-refreshed".to_string())
+        .await
+        .expect("refresh_token while in room");
+    assert_eq!(engine.latest_token().as_deref(), Some("jwt-refreshed"));
+
+    // Dropping the engine invokes WorkerSession::Drop -> graceful Leave + wait_timeout + shm cleanup.
+    drop(engine);
+
+    // Graceful shutdown must not emit a spurious worker_exited Disconnected event.
+    assert!(
+        rx.try_recv().is_err(),
+        "graceful shutdown must not emit spurious Disconnected event"
+    );
+
+    let logged = std::fs::read_to_string(&log_path).expect("read graceful mock worker log");
+    let mut shm_paths = Vec::new();
+    let mut leave_count = 0_usize;
+    let mut refresh_count = 0_usize;
+    for line in logged.lines() {
+        match decode_json_line::<WorkerCommand>(line).expect("decode logged WorkerCommand") {
+            WorkerCommand::Join { shm_path, .. } => {
+                shm_paths.push(std::path::PathBuf::from(shm_path));
+            }
+            WorkerCommand::Leave => leave_count += 1,
+            WorkerCommand::RefreshToken { .. } => refresh_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(shm_paths.len(), 2, "expected 2 Join commands logged");
+    assert_eq!(leave_count, 2, "expected 2 graceful Leave commands logged");
+    assert_eq!(refresh_count, 1, "expected 1 RefreshToken command logged");
+    for path in &shm_paths {
+        assert!(
+            !path.exists(),
+            "shm file must be cleaned up on teardown/drop: {}",
+            path.display()
+        );
+    }
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
 }
