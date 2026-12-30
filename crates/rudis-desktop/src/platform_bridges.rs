@@ -45,6 +45,7 @@ pub enum DesktopUserEvent {
         attachment_id: Uuid,
         dest_path: PathBuf,
     },
+    RestartForUpdate(rudis_platform::updater::PreparedUpdate),
     Shutdown,
 }
 
