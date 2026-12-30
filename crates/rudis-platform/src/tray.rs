@@ -17,7 +17,9 @@ const SHOW_ITEM_ID: &str = "rudis.tray.show";
 const QUIT_ITEM_ID: &str = "rudis.tray.quit";
 const SHOW_ITEM_LABEL: &str = "Открыть Rudis";
 const QUIT_ITEM_LABEL: &str = "Выйти";
-const DEFAULT_ICON_SIZE: u32 = 16;
+const TRAY_ICON_SIZE: u32 = 32;
+const FALLBACK_ICON_SIZE: u32 = 16;
+const EMBEDDED_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -314,8 +316,128 @@ fn try_build_tray_icon(
         .ok()
 }
 
-fn build_default_icon() -> Option<Icon> {
-    let size = DEFAULT_ICON_SIZE as usize;
+fn decode_embedded_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(EMBEDDED_TRAY_ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut raw = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let width = info.width;
+    let height = info.height;
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            let expected = pixel_count.checked_mul(4)?;
+            raw.get(..expected)?.to_vec()
+        }
+        png::ColorType::Rgb => {
+            let expected = pixel_count.checked_mul(3)?;
+            let src = raw.get(..expected)?;
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for chunk in src.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 0xFF]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let expected = pixel_count.checked_mul(2)?;
+            let src = raw.get(..expected)?;
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for chunk in src.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let src = raw.get(..pixel_count)?;
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for &g in src {
+                out.extend_from_slice(&[g, g, g, 0xFF]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    let scaled = downscale_rgba_box(&rgba, width, height, TRAY_ICON_SIZE, TRAY_ICON_SIZE)?;
+    Some((scaled, TRAY_ICON_SIZE, TRAY_ICON_SIZE))
+}
+
+fn downscale_rgba_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let src_w_usize = src_w as usize;
+    let src_h_usize = src_h as usize;
+    let expected_src = src_w_usize.checked_mul(src_h_usize)?.checked_mul(4)?;
+    if src.len() < expected_src {
+        return None;
+    }
+
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut out = Vec::with_capacity(out_len);
+
+    for dy in 0..dst_h {
+        let y0 = (u64::from(dy) * u64::from(src_h) / u64::from(dst_h)) as usize;
+        let y1 = ((u64::from(dy) + 1) * u64::from(src_h)).div_ceil(u64::from(dst_h)) as usize;
+        let y1 = y1.max(y0.saturating_add(1)).min(src_h_usize);
+
+        for dx in 0..dst_w {
+            let x0 = (u64::from(dx) * u64::from(src_w) / u64::from(dst_w)) as usize;
+            let x1 = ((u64::from(dx) + 1) * u64::from(src_w)).div_ceil(u64::from(dst_w)) as usize;
+            let x1 = x1.max(x0.saturating_add(1)).min(src_w_usize);
+
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
+            let mut count: u64 = 0;
+
+            for sy in y0..y1 {
+                let row_offset = sy * src_w_usize;
+                for sx in x0..x1 {
+                    let idx = (row_offset + sx) * 4;
+                    if let Some(px) = src.get(idx..idx + 4) {
+                        let a = u64::from(px[3]);
+                        sum_r += u64::from(px[0]) * a;
+                        sum_g += u64::from(px[1]) * a;
+                        sum_b += u64::from(px[2]) * a;
+                        sum_a += a;
+                        count += 1;
+                    }
+                }
+            }
+
+            if count == 0 || sum_a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let a = ((sum_a + count / 2) / count).min(255) as u8;
+                let r = ((sum_r + sum_a / 2) / sum_a).min(255) as u8;
+                let g = ((sum_g + sum_a / 2) / sum_a).min(255) as u8;
+                let b = ((sum_b + sum_a / 2) / sum_a).min(255) as u8;
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+
+    Some(out)
+}
+
+fn build_fallback_icon() -> Option<Icon> {
+    let size = FALLBACK_ICON_SIZE as usize;
     let mut rgba = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
@@ -327,7 +449,16 @@ fn build_default_icon() -> Option<Icon> {
             }
         }
     }
-    Icon::from_rgba(rgba, DEFAULT_ICON_SIZE, DEFAULT_ICON_SIZE).ok()
+    Icon::from_rgba(rgba, FALLBACK_ICON_SIZE, FALLBACK_ICON_SIZE).ok()
+}
+
+fn build_default_icon() -> Option<Icon> {
+    if let Some((rgba, width, height)) = decode_embedded_tray_icon_rgba()
+        && let Ok(icon) = Icon::from_rgba(rgba, width, height)
+    {
+        return Some(icon);
+    }
+    build_fallback_icon()
 }
 
 #[cfg(test)]
@@ -391,6 +522,31 @@ mod tests {
     #[test]
     fn default_icon_builds_valid_rgba() {
         assert!(build_default_icon().is_some());
+    }
+
+    #[test]
+    fn embedded_tray_icon_decodes_to_non_placeholder_32x32_rgba() {
+        let (rgba, width, height) =
+            decode_embedded_tray_icon_rgba().expect("embedded assets/icon.png should decode");
+        assert_eq!(width, TRAY_ICON_SIZE);
+        assert_eq!(height, TRAY_ICON_SIZE);
+        assert_eq!(
+            rgba.len(),
+            (TRAY_ICON_SIZE as usize) * (TRAY_ICON_SIZE as usize) * 4
+        );
+
+        let has_opaque = rgba.chunks_exact(4).any(|px| px[3] > 0);
+        assert!(has_opaque, "decoded tray icon should have visible pixels");
+
+        let placeholder_fill = [0x58, 0x65, 0xF2, 0xFF];
+        let placeholder_border = [0x1E, 0x22, 0x2A, 0xFF];
+        let is_placeholder_only = rgba
+            .chunks_exact(4)
+            .all(|px| px == placeholder_fill || px == placeholder_border);
+        assert!(
+            !is_placeholder_only,
+            "decoded tray icon must not be the blue square placeholder"
+        );
     }
 
     #[test]

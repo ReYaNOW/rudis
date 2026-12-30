@@ -13,12 +13,11 @@ use rudis_text::{Icon, TextStyle, TextSystem};
 use uuid::Uuid;
 
 use crate::call_panel::{CallRenderCtx, draw_text};
-use crate::sidebar::{IconPillStyle, draw_icon_pill};
 use crate::widgets::{
-    ScrollArea, TextInput, TextInputOutcome, draw_card_with_fill, rect_contains, safe_scale,
-    snap_dp, snap_rect,
+    ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome, apply_pointer_cursor,
+    draw_card_with_fill, measure_button_width, rect_contains, safe_scale, snap_dp, snap_rect,
 };
-use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport};
+use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent, Viewport};
 
 const MODAL_MAX_W: f32 = 840.0;
 const MODAL_MAX_H: f32 = 620.0;
@@ -128,6 +127,12 @@ pub struct SettingsModalState {
     pub capturing_ptt_key: bool,
     pub admin_users_scroll: ScrollArea,
     synced_user_id: Option<Uuid>,
+    pointer_pos: Option<(f32, f32)>,
+    pointer_down: bool,
+    desired_cursor: UiCursor,
+    anim_y: Option<f32>,
+    animating_close: bool,
+    last_open_y: f32,
     pub(crate) layout: SettingsModalLayout,
 }
 
@@ -156,12 +161,94 @@ impl SettingsModalState {
             capturing_ptt_key: false,
             admin_users_scroll: ScrollArea::new(),
             synced_user_id: None,
+            pointer_pos: None,
+            pointer_down: false,
+            desired_cursor: UiCursor::Default,
+            anim_y: None,
+            animating_close: false,
+            last_open_y: 0.0,
             layout: SettingsModalLayout::default(),
         }
     }
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Returns `true` while the modal is open or playing its closing animation.
+    pub fn is_visible(&self) -> bool {
+        self.open || self.animating_close
+    }
+
+    /// Returns the desired OS cursor computed during the latest modal render.
+    pub fn desired_cursor(&self) -> UiCursor {
+        self.desired_cursor
+    }
+
+    pub(crate) fn set_pointer_pos(&mut self, pos: Option<(f32, f32)>) {
+        self.pointer_pos = pos;
+    }
+
+    pub(crate) fn pointer_pos(&self) -> Option<(f32, f32)> {
+        self.pointer_pos
+    }
+
+    pub(crate) fn is_hovered(&self, rect: Rect) -> bool {
+        self.pointer_pos
+            .is_some_and(|(x, y)| rect_contains(rect, x, y))
+    }
+
+    pub(crate) fn is_pressed(&self, rect: Rect) -> bool {
+        self.pointer_down && self.is_hovered(rect)
+    }
+
+    pub(crate) fn button_state(&self, rect: Rect, disabled: bool) -> ButtonState {
+        let hovered = !disabled && self.is_hovered(rect);
+        ButtonState {
+            hovered,
+            pressed: hovered && self.pointer_down,
+            disabled,
+        }
+    }
+
+    /// Returns `true` while the open/close slide animation is in progress.
+    pub fn has_active_animation(&self) -> bool {
+        self.anim_y.is_some() || self.animating_close
+    }
+
+    /// Immediately finishes any running open/close slide animation.
+    pub fn settle_animation(&mut self) {
+        self.anim_y = None;
+        self.animating_close = false;
+    }
+
+    /// Advances the slide-up / slide-down animation by `dt_secs` (`tau = 100ms`).
+    /// Returns `true` while the animation is still active.
+    pub fn tick_animation(&mut self, dt_secs: f32, viewport: Viewport) -> bool {
+        if !self.has_active_animation() {
+            return false;
+        }
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return true;
+        }
+        let open_y = open_card_y(viewport);
+        let start_y = closed_card_y(viewport);
+        self.last_open_y = open_y;
+        let target = if self.open { open_y } else { start_y };
+        let mut y = self
+            .anim_y
+            .unwrap_or(if self.open { start_y } else { open_y });
+        y += (target - y) * (10.0 * dt_secs).min(1.0);
+        if (target - y).abs() <= 1.5 {
+            self.anim_y = None;
+            if !self.open {
+                self.animating_close = false;
+            }
+            false
+        } else {
+            self.anim_y = Some(y);
+            true
+        }
     }
 
     pub fn active_tab(&self) -> SettingsTab {
@@ -184,9 +271,12 @@ impl SettingsModalState {
         &self.layout
     }
 
-    /// Opens the modal on `tab` (refusing `Admin` for non-admin users).
+    /// Opens the modal on `tab` immediately settled (refusing `Admin` for non-admin users).
     pub fn open_on_tab(&mut self, tab: SettingsTab, snapshot: &AppStateSnapshot) -> Vec<UiAction> {
         self.open = true;
+        self.animating_close = false;
+        self.anim_y = None;
+        self.pointer_down = false;
         self.open_dropdown = None;
         self.dragging_vad = false;
         self.capturing_ptt_key = false;
@@ -195,11 +285,39 @@ impl SettingsModalState {
         self.select_tab(tab, snapshot)
     }
 
-    /// Closes the modal and stops any active mic test or camera preview.
+    /// Opens the modal on `tab` with a slide-up animation from below `viewport`.
+    pub fn open_on_tab_animated(
+        &mut self,
+        tab: SettingsTab,
+        snapshot: &AppStateSnapshot,
+        viewport: Viewport,
+    ) -> Vec<UiAction> {
+        let start_y = closed_card_y(viewport);
+        self.last_open_y = open_card_y(viewport);
+        if self.anim_y.is_none() {
+            self.anim_y = Some(start_y);
+        }
+        self.open = true;
+        self.animating_close = false;
+        self.pointer_down = false;
+        self.open_dropdown = None;
+        self.dragging_vad = false;
+        self.capturing_ptt_key = false;
+        self.upgrade_error = None;
+        self.sync_profile_fields(snapshot);
+        self.select_tab(tab, snapshot)
+    }
+
+    /// Closes the modal (starting the slide-down animation) and stops any active mic test or camera preview.
     pub fn close(&mut self, snapshot: &AppStateSnapshot) -> Vec<UiAction> {
         let mut actions = Vec::new();
         if self.open {
             self.open = false;
+            self.animating_close = true;
+            if self.anim_y.is_none() {
+                self.anim_y = Some(self.last_open_y);
+            }
+            self.pointer_down = false;
             self.open_dropdown = None;
             self.dragging_vad = false;
             self.capturing_ptt_key = false;
@@ -255,6 +373,10 @@ impl SettingsModalState {
     /// Resets session-bound state and sensitive fields (used on logout or account switch).
     pub fn reset_session_state(&mut self) {
         self.open = false;
+        self.animating_close = false;
+        self.anim_y = None;
+        self.pointer_down = false;
+        self.desired_cursor = UiCursor::Default;
         self.active_tab = SettingsTab::Profile;
         self.profile_display_name.set_value("");
         self.upgrade_username.set_value("");
@@ -315,10 +437,31 @@ impl SettingsModalState {
         if !self.open {
             return Vec::new();
         }
+        match event {
+            UiInputEvent::MouseMove { x_dp, y_dp } if x_dp.is_finite() && y_dp.is_finite() => {
+                self.pointer_pos = Some((*x_dp, *y_dp));
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state,
+                x_dp,
+                y_dp,
+                ..
+            } => {
+                if x_dp.is_finite() && y_dp.is_finite() {
+                    self.pointer_pos = Some((*x_dp, *y_dp));
+                }
+                self.pointer_down = *state == ElementState::Pressed;
+            }
+            UiInputEvent::FocusChanged(false) => {
+                self.pointer_down = false;
+            }
+            _ => {}
+        }
         if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
         }
-        self.compute_layout(snapshot, viewport);
+        self.compute_layout(snapshot, ts, viewport);
         let s = safe_scale(viewport.scale);
         let mut actions = Vec::new();
 
@@ -810,28 +953,40 @@ impl SettingsModalState {
         }
     }
 
-    /// Renders the Settings modal overlay when open.
+    /// Renders the Settings modal overlay when open or animating closed.
     pub fn render(
         &mut self,
         ctx: &mut CallRenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
-        if !self.open {
+        if !self.is_visible() {
+            self.desired_cursor = UiCursor::Default;
             return;
         }
         if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
         }
-        self.compute_layout(snapshot, viewport);
+        self.compute_layout(snapshot, ctx.ts, viewport);
         let s = safe_scale(viewport.scale);
         let list = &mut *ctx.list;
         let ts = &mut *ctx.ts;
         let icons = &mut *ctx.icons;
 
+        let open_y = open_card_y(viewport);
+        let start_y = closed_card_y(viewport);
+        let current_y = self
+            .anim_y
+            .unwrap_or(if self.open { open_y } else { start_y });
+        let p = ((start_y - current_y) / (start_y - open_y).max(1.0)).clamp(0.0, 1.0);
+        let smooth = p * p * (3.0 - 2.0 * p);
+        let backdrop_alpha = smooth * 0.6;
+
+        let mut cursor = UiCursor::Default;
+
         list.rect(
             Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp()),
-            Color::hex(0x0D0E14).with_alpha(0.68),
+            Color::hex(0x0D0E14).with_alpha(backdrop_alpha),
         );
         let card = self.layout.card_rect;
         draw_card_with_fill(list, card, 14.0, palette::SURFACE, palette::BORDER, s);
@@ -854,8 +1009,17 @@ impl SettingsModalState {
 
         for (tab, r) in &self.layout.nav_tabs {
             let active = *tab == self.active_tab;
+            let hovered = self.open && self.is_hovered(*r);
+            let pressed = hovered && self.pointer_down;
+            if hovered {
+                apply_pointer_cursor(*r, self.pointer_pos, false, &mut cursor);
+            }
             if active {
                 list.rounded_rect(*r, [8.0; 4], palette::SURFACE);
+            } else if pressed {
+                list.rounded_rect(*r, [8.0; 4], palette::CODE_BG);
+            } else if hovered {
+                list.rounded_rect(*r, [8.0; 4], palette::SURFACE.with_alpha(0.65));
             }
             let (label, icon) = match tab {
                 SettingsTab::Profile => ("Профиль", None),
@@ -863,7 +1027,7 @@ impl SettingsModalState {
                 SettingsTab::NotificationsTray => ("Уведомления и трей", None),
                 SettingsTab::Admin => ("Админ", Some(Icon::Shield)),
             };
-            let fg = if active {
+            let fg = if active || hovered {
                 palette::TEXT
             } else {
                 palette::TEXT_SECONDARY
@@ -912,42 +1076,72 @@ impl SettingsModalState {
             TextStyle::sans_bold(18.0, palette::TEXT),
             s,
         );
-        draw_icon_pill(
-            list,
-            ts,
-            icons,
-            self.layout.close_rect,
-            Icon::Close,
-            IconPillStyle {
-                hovered: false,
-                pressed: false,
-                color: palette::TEXT_SECONDARY,
-            },
+
+        let close_r = self.layout.close_rect;
+        let close_hovered = self.open && self.is_hovered(close_r);
+        let close_pressed = close_hovered && self.pointer_down;
+        if close_hovered {
+            apply_pointer_cursor(close_r, self.pointer_pos, false, &mut cursor);
+        }
+        if close_pressed {
+            list.rounded_rect(close_r, [8.0; 4], Color::hex(0x3B3E4D));
+            list.rounded_rect_border(close_r, [8.0; 4], 1.0, palette::TEXT_MUTED);
+        } else if close_hovered {
+            list.rounded_rect(close_r, [8.0; 4], palette::CODE_BG);
+            list.rounded_rect_border(close_r, [8.0; 4], 1.0, palette::BORDER);
+        }
+        let close_icon_color = if close_hovered || close_pressed {
+            palette::TEXT
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        let close_icon_sz = 16.0;
+        let close_ir = snap_rect(
+            Rect::new(
+                close_r.x + (close_r.w - close_icon_sz) * 0.5,
+                close_r.y + (close_r.h - close_icon_sz) * 0.5,
+                close_icon_sz,
+                close_icon_sz,
+            ),
+            s,
         );
+        ts.draw_icon(list, icons, Icon::Close, close_ir, close_icon_color);
 
         let body = Rect::new(cx, card.y + 58.0, cw, (card.h - 76.0).max(160.0));
         match self.active_tab {
-            SettingsTab::Profile => self.render_profile_tab(list, ts, icons, snapshot, body, s),
-            SettingsTab::AudioVideo => self.render_audio_video_tab(ctx, snapshot, body, s),
+            SettingsTab::Profile => self.render_profile_tab(ctx, snapshot, body, s, &mut cursor),
+            SettingsTab::AudioVideo => {
+                self.render_audio_video_tab(ctx, snapshot, body, s, &mut cursor)
+            }
             SettingsTab::NotificationsTray => {
-                self.render_notifications_tab(list, ts, snapshot, body, s)
+                self.render_notifications_tab(list, ts, snapshot, body, s, &mut cursor)
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
-                self.render_admin_tab(list, ts, icons, snapshot, body, s);
+                self.render_admin_tab(ctx, snapshot, body, s, &mut cursor);
             }
             SettingsTab::Admin => {}
         }
+
+        self.desired_cursor = if self.open { cursor } else { UiCursor::Default };
     }
 
-    fn compute_layout(&mut self, snapshot: &AppStateSnapshot, viewport: Viewport) {
+    fn compute_layout(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        ts: &mut TextSystem,
+        viewport: Viewport,
+    ) {
         let s = safe_scale(viewport.scale);
         let (vw, vh) = (viewport.width_dp(), viewport.height_dp());
         let card_w = MODAL_MAX_W.min((vw - 48.0).max(560.0));
         let card_h = MODAL_MAX_H.min((vh - 48.0).max(440.0));
-        let card = snap_rect(
-            Rect::new((vw - card_w) * 0.5, (vh - card_h) * 0.5, card_w, card_h),
-            s,
-        );
+        let open_y = open_card_y(viewport);
+        let start_y = closed_card_y(viewport);
+        self.last_open_y = open_y;
+        let current_y = self
+            .anim_y
+            .unwrap_or(if self.open { open_y } else { start_y });
+        let card = snap_rect(Rect::new((vw - card_w) * 0.5, current_y, card_w, card_h), s);
 
         let mut layout = SettingsModalLayout {
             card_rect: card,
@@ -984,16 +1178,22 @@ impl SettingsModalState {
 
         match self.active_tab {
             SettingsTab::Profile => {
+                let save_w = btn_w(ts, "Сохранить", Some(Icon::Check), ButtonStyle::Primary, s)
+                    .max(116.0)
+                    .min((cw - 196.0).max(108.0));
+                let logout_w = btn_w(ts, "Выйти из аккаунта", None, ButtonStyle::Danger, s)
+                    .max(156.0)
+                    .min((cw - 120.0).max(140.0));
                 layout.profile_name_rect = Some(snap_rect(
-                    Rect::new(cx + 16.0, cy + 92.0, (cw - 148.0).max(160.0), 36.0),
+                    Rect::new(cx + 16.0, cy + 92.0, (cw - 40.0 - save_w).max(160.0), 36.0),
                     s,
                 ));
                 layout.profile_save_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 124.0, cy + 92.0, 108.0, 36.0),
+                    Rect::new(cx + cw - 16.0 - save_w, cy + 92.0, save_w, 36.0),
                     s,
                 ));
                 layout.profile_logout_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 172.0, cy + 20.0, 156.0, 32.0),
+                    Rect::new(cx + cw - 16.0 - logout_w, cy + 20.0, logout_w, 32.0),
                     s,
                 ));
                 if snapshot
@@ -1002,14 +1202,25 @@ impl SettingsModalState {
                     .is_some_and(|u| u.kind == UserKind::Guest)
                 {
                     let (uy, fw) = (cy + 164.0, (cw - 32.0).max(160.0));
+                    let submit_w = btn_w(
+                        ts,
+                        "Создать постоянный аккаунт",
+                        Some(Icon::Check),
+                        ButtonStyle::Primary,
+                        s,
+                    )
+                    .max(224.0)
+                    .min(fw);
                     layout.upgrade_username_rect =
                         Some(snap_rect(Rect::new(cx + 16.0, uy + 62.0, fw, 36.0), s));
                     layout.upgrade_password_rect =
                         Some(snap_rect(Rect::new(cx + 16.0, uy + 108.0, fw, 36.0), s));
                     layout.upgrade_display_name_rect =
                         Some(snap_rect(Rect::new(cx + 16.0, uy + 154.0, fw, 36.0), s));
-                    layout.upgrade_submit_rect =
-                        Some(snap_rect(Rect::new(cx + 16.0, uy + 204.0, 224.0, 36.0), s));
+                    layout.upgrade_submit_rect = Some(snap_rect(
+                        Rect::new(cx + 16.0, uy + 204.0, submit_w, 36.0),
+                        s,
+                    ));
                 }
             }
             SettingsTab::AudioVideo => {
@@ -1067,16 +1278,58 @@ impl SettingsModalState {
                         ));
                     }
                     VoiceMode::PushToTalk { .. } => {
+                        let ptt_w = btn_w(ts, "Назначить", None, ButtonStyle::Secondary, s)
+                            .max(btn_w(ts, "Нажмите...", None, ButtonStyle::Primary, s))
+                            .max(120.0)
+                            .min((cw - 120.0).max(110.0));
                         layout.ptt_capture_rect = Some(snap_rect(
-                            Rect::new(cx + cw - 136.0, voice_y + 88.0, 120.0, 32.0),
+                            Rect::new(cx + cw - 16.0 - ptt_w, voice_y + 88.0, ptt_w, 32.0),
                             s,
                         ));
                     }
                 }
                 let btn_y = voice_y + 146.0;
-                layout.mic_test_rect = Some(snap_rect(Rect::new(cx + 16.0, btn_y, 174.0, 34.0), s));
-                layout.camera_preview_rect =
-                    Some(snap_rect(Rect::new(cx + 200.0, btn_y, 166.0, 34.0), s));
+                let mut mic_w = btn_w(
+                    ts,
+                    "Проверить микрофон",
+                    Some(Icon::Mic),
+                    ButtonStyle::Secondary,
+                    s,
+                )
+                .max(btn_w(
+                    ts,
+                    "Остановить тест",
+                    Some(Icon::Mic),
+                    ButtonStyle::Danger,
+                    s,
+                ))
+                .max(196.0);
+                let mut cam_w = btn_w(
+                    ts,
+                    "Проверить камеру",
+                    Some(Icon::Video),
+                    ButtonStyle::Secondary,
+                    s,
+                )
+                .max(btn_w(
+                    ts,
+                    "Остановить превью",
+                    Some(Icon::Video),
+                    ButtonStyle::Danger,
+                    s,
+                ))
+                .max(188.0);
+                let avail_row = (cw - 42.0).max(200.0);
+                if mic_w + cam_w > avail_row {
+                    let ratio = avail_row / (mic_w + cam_w);
+                    mic_w = (mic_w * ratio).floor();
+                    cam_w = (avail_row - mic_w).max(80.0);
+                }
+                layout.mic_test_rect = Some(snap_rect(Rect::new(cx + 16.0, btn_y, mic_w, 34.0), s));
+                layout.camera_preview_rect = Some(snap_rect(
+                    Rect::new(cx + 16.0 + mic_w + 10.0, btn_y, cam_w, 34.0),
+                    s,
+                ));
                 if snapshot.camera_preview_active {
                     layout.camera_preview_frame_rect = Some(snap_rect(
                         Rect::new(cx + 16.0, btn_y + 44.0, 192.0, 108.0),
@@ -1095,22 +1348,35 @@ impl SettingsModalState {
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 let inv_y = cy + 88.0;
+                let rotate_w = btn_w(ts, "Перевыпустить", None, ButtonStyle::Secondary, s)
+                    .max(140.0)
+                    .min((cw * 0.32).max(120.0));
+                let copy_w = btn_w(ts, "Копировать", Some(Icon::Copy), ButtonStyle::Primary, s)
+                    .max(132.0)
+                    .min((cw * 0.3).max(116.0));
+                let rotate_x = cx + cw - 16.0 - rotate_w;
+                let copy_x = rotate_x - 8.0 - copy_w;
                 layout.admin_rotate_static_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 164.0, inv_y + 38.0, 148.0, 34.0),
+                    Rect::new(rotate_x, inv_y + 38.0, rotate_w, 34.0),
                     s,
                 ));
-                layout.admin_copy_static_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 300.0, inv_y + 38.0, 128.0, 34.0),
-                    s,
-                ));
+                layout.admin_copy_static_rect =
+                    Some(snap_rect(Rect::new(copy_x, inv_y + 38.0, copy_w, 34.0), s));
                 let sw_x = cx + cw - 58.0;
                 layout.admin_toggle_require_invite_rect =
                     Some(snap_rect(Rect::new(sw_x, inv_y + 84.0, 42.0, 22.0), s));
                 layout.admin_toggle_allow_guest_rect =
                     Some(snap_rect(Rect::new(sw_x, inv_y + 116.0, 42.0, 22.0), s));
                 if snapshot.last_created_invite_plaintext.is_some() {
+                    let onetime_copy_w =
+                        btn_w(ts, "Копировать", None, ButtonStyle::Secondary, s).max(104.0);
                     layout.admin_copy_onetime_rect = Some(snap_rect(
-                        Rect::new(cx + cw - 120.0, inv_y + 148.0, 104.0, 26.0),
+                        Rect::new(
+                            cx + cw - 16.0 - onetime_copy_w,
+                            inv_y + 148.0,
+                            onetime_copy_w,
+                            26.0,
+                        ),
                         s,
                     ));
                 }
@@ -1120,8 +1386,17 @@ impl SettingsModalState {
                     } else {
                         158.0
                     };
+                let create_inv_w =
+                    btn_w(ts, "+ Одноразовый инвайт", None, ButtonStyle::Secondary, s)
+                        .max(204.0)
+                        .min((cw - 160.0).max(180.0));
                 layout.admin_create_invite_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 232.0, users_y + 8.0, 216.0, 30.0),
+                    Rect::new(
+                        cx + cw - 16.0 - create_inv_w,
+                        users_y + 8.0,
+                        create_inv_w,
+                        30.0,
+                    ),
                     s,
                 ));
                 let list_h = (card.bottom() - 24.0 - (users_y + 46.0)).max(90.0);
@@ -1137,15 +1412,30 @@ impl SettingsModalState {
                 );
                 let scroll_y = self.admin_users_scroll.offset_dp(s);
                 let me_id = snapshot.me.as_ref().map(|m| m.id);
+                let right_btn_w = btn_w(ts, "Разбан", None, ButtonStyle::Secondary, s)
+                    .max(btn_w(ts, "Удалить", None, ButtonStyle::Danger, s))
+                    .max(84.0);
+                let rev_btn_w =
+                    btn_w(ts, "Сбросить сессии", None, ButtonStyle::Secondary, s).max(152.0);
                 for (idx, user) in snapshot.admin_users.iter().enumerate() {
                     let ry = list_rect.y + idx as f32 * row_h - scroll_y;
                     if ry + row_h < list_rect.y || ry > list_rect.bottom() || me_id == Some(user.id)
                     {
                         continue;
                     }
-                    let right_r =
-                        snap_rect(Rect::new(list_rect.right() - 86.0, ry + 6.0, 80.0, 28.0), s);
-                    let rev_r = snap_rect(Rect::new(right_r.x - 158.0, ry + 6.0, 152.0, 28.0), s);
+                    let right_r = snap_rect(
+                        Rect::new(
+                            list_rect.right() - 6.0 - right_btn_w,
+                            ry + 6.0,
+                            right_btn_w,
+                            28.0,
+                        ),
+                        s,
+                    );
+                    let rev_r = snap_rect(
+                        Rect::new(right_r.x - 6.0 - rev_btn_w, ry + 6.0, rev_btn_w, 28.0),
+                        s,
+                    );
                     layout
                         .admin_user_actions
                         .push((AdminUserAction::RevokeSessions(user.id), rev_r));
@@ -1164,6 +1454,26 @@ impl SettingsModalState {
         }
         self.layout = layout;
     }
+}
+
+fn btn_w(
+    ts: &mut TextSystem,
+    label: &str,
+    icon: Option<Icon>,
+    style: ButtonStyle,
+    scale: f32,
+) -> f32 {
+    measure_button_width(ts, label, icon, style, scale)
+}
+
+fn open_card_y(viewport: Viewport) -> f32 {
+    let vh = viewport.height_dp();
+    let card_h = MODAL_MAX_H.min((vh - 48.0).max(440.0));
+    (vh - card_h) * 0.5
+}
+
+fn closed_card_y(viewport: Viewport) -> f32 {
+    viewport.height_dp() + 100.0
 }
 
 fn slider_x_to_vad_db(x_dp: f32, slider: Rect) -> f32 {

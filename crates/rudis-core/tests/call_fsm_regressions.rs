@@ -655,7 +655,7 @@ async fn r3_download_attachment_write_error_transitions_to_failed() {
 }
 
 #[tokio::test]
-async fn c3_enter_call_room_resets_mute_and_deafen_for_next_call() {
+async fn c3_enter_call_room_persists_mute_and_deafen_for_next_call() {
     let h = start_harness(CallFsmConfig::default()).await;
 
     h.runtime.send_command(CoreCommand::StartCall {
@@ -680,6 +680,12 @@ async fn c3_enter_call_room_resets_mute_and_deafen_for_next_call() {
     })
     .await;
 
+    let idle_snap = h.runtime.snapshot();
+    assert!(
+        idle_snap.local_deafened && idle_snap.local_muted,
+        "mute/deafen preferences must persist after leaving a call"
+    );
+
     h.runtime.send_command(CoreCommand::StartCall {
         chat_id: h.chat_id,
         with_video: false,
@@ -690,8 +696,48 @@ async fn c3_enter_call_room_resets_mute_and_deafen_for_next_call() {
     .await;
 
     let media_snap = h.media.snapshot();
-    assert!(!media_snap.deafened, "next call must start undeafened");
-    assert!(!media_snap.muted, "next call must start unmuted");
+    assert!(
+        media_snap.deafened,
+        "next call must inherit persistent deafened state"
+    );
+    assert!(
+        media_snap.muted,
+        "next call must inherit persistent muted state"
+    );
+
+    h.runtime.send_command(CoreCommand::LeaveCall);
+    wait_until(Duration::from_secs(2), || {
+        h.runtime.snapshot().active_call.is_none()
+    })
+    .await;
+
+    // Explicit undeafen + unmute outside a call applies to the subsequent call.
+    h.runtime.send_command(CoreCommand::SetDeafened(false));
+    h.runtime.send_command(CoreCommand::SetMuted(false));
+    wait_until(Duration::from_secs(2), || {
+        let snap = h.runtime.snapshot();
+        !snap.local_deafened && !snap.local_muted
+    })
+    .await;
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_some()
+    })
+    .await;
+
+    let media_snap = h.media.snapshot();
+    assert!(
+        !media_snap.deafened,
+        "explicit undeafen before call must start undeafened"
+    );
+    assert!(
+        !media_snap.muted,
+        "explicit unmute before call must start unmuted"
+    );
 }
 
 #[tokio::test]

@@ -101,6 +101,10 @@ pub enum MediaEvent {
         speaking: bool,
     },
     LocalMicLevel(f32),
+    RemoteAudioLevel {
+        user_id: Uuid,
+        level: f32,
+    },
     ConnectionQualityChanged {
         rtt_ms: u32,
         loss_pct: f32,
@@ -199,6 +203,12 @@ pub trait NotificationSink: Send + Sync + 'static {
     fn stop_ringtone(&self);
     fn play_message_sound(&self);
     fn set_unread_badge(&self, count: u32);
+    fn play_mute_sound(&self) {}
+    fn play_unmute_sound(&self) {}
+    fn play_deafen_sound(&self) {}
+    fn play_undeafen_sound(&self) {}
+    fn play_call_join_sound(&self) {}
+    fn play_call_leave_sound(&self) {}
 }
 
 /// Platform-independent handle used by background tasks to wake the UI event loop.

@@ -14,10 +14,19 @@ use crate::sidebar::{
     IconPillStyle, draw_avatar, draw_icon_pill, draw_section_header, format_short_time,
 };
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome, draw_button,
-    draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
+    Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome,
+    apply_pointer_cursor, apply_text_cursor, draw_button, draw_card_with_fill, rect_contains,
+    round_px, safe_scale, snap_dp, snap_rect,
 };
-use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport};
+use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent, Viewport};
+
+#[path = "confirm_modal.rs"]
+mod confirm_modal;
+
+pub(crate) use confirm_modal::resolve_sender_name;
+pub use confirm_modal::{
+    ConfirmModalLayout, PendingMemberRemoval, can_kick_member, can_leave_group,
+};
 
 /// Default logical width of the collapsible right members panel.
 pub const MEMBERS_PANEL_WIDTH_DP: f32 = 240.0;
@@ -29,19 +38,6 @@ const SECTION_HEADER_H: f32 = 26.0;
 /// RBAC §4.3: renaming a group or adding members is allowed only for group owners.
 pub fn can_manage_group(chat: &ChatSummaryView) -> bool {
     chat.kind == ChatKind::Group && chat.my_role == Some(ChatMemberRole::Owner)
-}
-
-/// RBAC §4.3: kicking another user is allowed only in a group when the current
-/// user is the group owner and `target_id != me_id`.
-pub fn can_kick_member(chat: &ChatSummaryView, me_id: Uuid, target_id: Uuid) -> bool {
-    chat.kind == ChatKind::Group
-        && chat.my_role == Some(ChatMemberRole::Owner)
-        && target_id != me_id
-}
-
-/// RBAC §4.3: leaving a group is allowed for the current user (`target_id == me_id`).
-pub fn can_leave_group(chat: &ChatSummaryView, me_id: Uuid, target_id: Uuid) -> bool {
-    chat.kind == ChatKind::Group && chat.my_role.is_some() && target_id == me_id
 }
 
 /// Active modal managed by [`MembersSearchState`].
@@ -84,6 +80,13 @@ pub struct ModalLayout {
     pub user_rows: Vec<(Uuid, Rect)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelButton {
+    RenameGroup,
+    AddMember,
+    MemberAction(MemberRowAction),
+}
+
 /// Combined state for the collapsible right members panel and chat modals.
 #[derive(Clone, Debug)]
 pub struct MembersSearchState {
@@ -98,8 +101,12 @@ pub struct MembersSearchState {
     pub modal_list_scroll: ScrollArea,
     hovered_search_row: Option<usize>,
     hovered_user_row: Option<Uuid>,
+    hovered_panel_btn: Option<PanelButton>,
+    hovered_modal_close: bool,
+    hovered_modal_submit: bool,
     panel_layout: MembersPanelLayout,
     modal_layout: ModalLayout,
+    confirm_modal: confirm_modal::ConfirmModalState,
 }
 
 impl Default for MembersSearchState {
@@ -123,8 +130,12 @@ impl MembersSearchState {
             modal_list_scroll: ScrollArea::new(),
             hovered_search_row: None,
             hovered_user_row: None,
+            hovered_panel_btn: None,
+            hovered_modal_close: false,
+            hovered_modal_submit: false,
             panel_layout: MembersPanelLayout::default(),
             modal_layout: ModalLayout::default(),
+            confirm_modal: confirm_modal::ConfirmModalState::default(),
         }
     }
 
@@ -136,15 +147,26 @@ impl MembersSearchState {
         &self.modal_layout
     }
 
+    pub fn confirm_modal_layout(&self) -> &ConfirmModalLayout {
+        self.confirm_modal.layout()
+    }
+
+    pub fn pending_member_removal(&self) -> Option<&PendingMemberRemoval> {
+        self.confirm_modal.pending()
+    }
+
     pub fn has_open_modal(&self) -> bool {
-        self.modal != ActiveModal::None
+        self.modal != ActiveModal::None || self.confirm_modal.is_open()
     }
 
     pub fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
+        self.confirm_modal.close();
         self.search_input.set_focused(false);
         self.title_input.set_focused(false);
         self.user_filter_input.set_focused(false);
+        self.hovered_modal_close = false;
+        self.hovered_modal_submit = false;
         self.modal_layout = ModalLayout::default();
     }
 
@@ -184,6 +206,57 @@ impl MembersSearchState {
 
     pub fn toggle_panel(&mut self) {
         self.panel_open = !self.panel_open;
+    }
+
+    pub fn desired_panel_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        let mut cursor = UiCursor::Default;
+        if !self.panel_open || self.panel_layout.panel_rect.w <= 0.0 {
+            return cursor;
+        }
+        if let Some(rect) = self.panel_layout.rename_group_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(rect) = self.panel_layout.add_member_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if pointer.is_some_and(|(x, y)| rect_contains(self.panel_layout.list_viewport_rect, x, y)) {
+            for (_, rect) in &self.panel_layout.member_actions {
+                apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+            }
+        }
+        cursor
+    }
+
+    pub fn desired_modal_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        if self.confirm_modal.is_open() {
+            return self.confirm_modal.desired_cursor(pointer);
+        }
+        let mut cursor = UiCursor::Default;
+        if !self.has_open_modal() {
+            return cursor;
+        }
+        apply_pointer_cursor(self.modal_layout.close_rect, pointer, false, &mut cursor);
+        if let Some(rect) = self.modal_layout.primary_input_rect {
+            apply_text_cursor(rect, pointer, &mut cursor);
+        }
+        if let Some(rect) = self.modal_layout.submit_rect {
+            let disabled = matches!(
+                self.modal,
+                ActiveModal::CreateGroup | ActiveModal::RenameGroup { .. }
+            ) && self.title_input.value().trim().is_empty();
+            apply_pointer_cursor(rect, pointer, disabled, &mut cursor);
+        }
+        if let Some(vp) = self.modal_layout.list_viewport_rect
+            && pointer.is_some_and(|(x, y)| rect_contains(vp, x, y))
+        {
+            for (_, _, rect) in &self.modal_layout.search_result_rows {
+                apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+            }
+            for (_, rect) in &self.modal_layout.user_rows {
+                apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+            }
+        }
+        cursor
     }
 
     /// Computes hit-boxes for the right members panel.
@@ -301,6 +374,27 @@ impl MembersSearchState {
         }
 
         match event {
+            UiInputEvent::MouseMove { x_dp, y_dp } => {
+                self.hovered_panel_btn = if self
+                    .panel_layout
+                    .rename_group_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    Some(PanelButton::RenameGroup)
+                } else if self
+                    .panel_layout
+                    .add_member_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    Some(PanelButton::AddMember)
+                } else {
+                    self.panel_layout
+                        .member_actions
+                        .iter()
+                        .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
+                        .map(|(act, _)| PanelButton::MemberAction(*act))
+                };
+            }
             UiInputEvent::Scroll {
                 delta_y_dp,
                 x_dp,
@@ -335,26 +429,9 @@ impl MembersSearchState {
                     actions.push(UiAction::Core(CoreCommand::LoadUsers));
                     return actions;
                 }
-                let me_id = snapshot.me.as_ref().map(|u| u.id);
                 for (act, r) in &self.panel_layout.member_actions {
                     if rect_contains(*r, *x_dp, *y_dp) {
-                        match *act {
-                            MemberRowAction::Kick(uid) => {
-                                if me_id.is_some_and(|me| can_kick_member(chat, me, uid)) {
-                                    actions.push(UiAction::Core(CoreCommand::KickMember {
-                                        chat_id: chat.id,
-                                        user_id: uid,
-                                    }));
-                                }
-                            }
-                            MemberRowAction::Leave(uid) => {
-                                if me_id.is_some_and(|me| can_leave_group(chat, me, uid)) {
-                                    actions.push(UiAction::Core(CoreCommand::LeaveChat {
-                                        chat_id: chat.id,
-                                    }));
-                                }
-                            }
-                        }
+                        self.confirm_modal.open_for_action(snapshot, chat, *act);
                         break;
                     }
                 }
@@ -402,7 +479,7 @@ impl MembersSearchState {
 
         match &self.modal {
             ActiveModal::Search => {
-                let btn_w = 88.0;
+                let btn_w = 104.0;
                 let input_w = (card.w - 32.0 - btn_w - 8.0).max(80.0);
                 let in_r = snap_rect(Rect::new(card.x + 16.0, card.y + 54.0, input_w, 36.0), s);
                 let sub_r = snap_rect(Rect::new(in_r.right() + 8.0, card.y + 54.0, btn_w, 36.0), s);
@@ -499,7 +576,7 @@ impl MembersSearchState {
                     s,
                 );
                 let sub_r = snap_rect(
-                    Rect::new(card.right() - 146.0, card.bottom() - 50.0, 130.0, 34.0),
+                    Rect::new(card.right() - 156.0, card.bottom() - 50.0, 140.0, 34.0),
                     s,
                 );
                 primary_input_rect = Some(in_r);
@@ -528,6 +605,11 @@ impl MembersSearchState {
         ts: &mut TextSystem,
         viewport: Viewport,
     ) -> (bool, Vec<UiAction>) {
+        if self.confirm_modal.is_open() {
+            return self
+                .confirm_modal
+                .handle_event(event, snapshot, ts, viewport);
+        }
         if !self.has_open_modal() {
             return (false, Vec::new());
         }
@@ -546,6 +628,12 @@ impl MembersSearchState {
                 (true, actions)
             }
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                self.hovered_modal_close =
+                    rect_contains(self.modal_layout.close_rect, *x_dp, *y_dp);
+                self.hovered_modal_submit = self
+                    .modal_layout
+                    .submit_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp));
                 self.hovered_search_row = self
                     .modal_layout
                     .search_result_rows
@@ -770,6 +858,7 @@ impl MembersSearchState {
         ts.draw_paragraph(list, &header_p, snap_dp(panel.x + 14.0, s), hy);
 
         if let Some(ren_r) = layout.rename_group_rect {
+            let hovered = self.hovered_panel_btn == Some(PanelButton::RenameGroup);
             draw_icon_pill(
                 list,
                 ts,
@@ -777,13 +866,18 @@ impl MembersSearchState {
                 ren_r,
                 Icon::Edit,
                 IconPillStyle {
-                    hovered: false,
+                    hovered,
                     pressed: false,
-                    color: palette::TEXT_SECONDARY,
+                    color: if hovered {
+                        palette::TEXT
+                    } else {
+                        palette::TEXT_SECONDARY
+                    },
                 },
             );
         }
         if let Some(add_r) = layout.add_member_rect {
+            let hovered = self.hovered_panel_btn == Some(PanelButton::AddMember);
             draw_icon_pill(
                 list,
                 ts,
@@ -791,9 +885,13 @@ impl MembersSearchState {
                 add_r,
                 Icon::Plus,
                 IconPillStyle {
-                    hovered: false,
+                    hovered,
                     pressed: false,
-                    color: palette::TEXT_SECONDARY,
+                    color: if hovered {
+                        palette::TEXT
+                    } else {
+                        palette::TEXT_SECONDARY
+                    },
                 },
             );
         }
@@ -830,6 +928,10 @@ impl MembersSearchState {
                     s,
                 );
                 if row.bottom() >= vp.y && row.y <= vp.bottom() {
+                    let hovered_action = match self.hovered_panel_btn {
+                        Some(PanelButton::MemberAction(act)) => Some(act),
+                        _ => None,
+                    };
                     render_member_row(
                         list,
                         ts,
@@ -840,6 +942,7 @@ impl MembersSearchState {
                             chat: selected_chat,
                             me_id,
                             row,
+                            hovered_action,
                         },
                     );
                 }
@@ -870,6 +973,10 @@ impl MembersSearchState {
                     s,
                 );
                 if row.bottom() >= vp.y && row.y <= vp.bottom() {
+                    let hovered_action = match self.hovered_panel_btn {
+                        Some(PanelButton::MemberAction(act)) => Some(act),
+                        _ => None,
+                    };
                     render_member_row(
                         list,
                         ts,
@@ -880,6 +987,7 @@ impl MembersSearchState {
                             chat: selected_chat,
                             me_id,
                             row,
+                            hovered_action,
                         },
                     );
                 }
@@ -900,6 +1008,11 @@ impl MembersSearchState {
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
+        if self.confirm_modal.is_open() {
+            self.confirm_modal
+                .render(list, ts, icons, snapshot, viewport);
+            return;
+        }
         if !self.has_open_modal() {
             return;
         }
@@ -946,9 +1059,13 @@ impl MembersSearchState {
             layout.close_rect,
             Icon::Close,
             IconPillStyle {
-                hovered: false,
+                hovered: self.hovered_modal_close,
                 pressed: false,
-                color: palette::TEXT_SECONDARY,
+                color: if self.hovered_modal_close {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
             },
         );
 
@@ -967,7 +1084,10 @@ impl MembersSearchState {
                             label: "Найти",
                             icon: Some(Icon::Search),
                             style: ButtonStyle::Primary,
-                            state: ButtonState::default(),
+                            state: ButtonState {
+                                hovered: self.hovered_modal_submit,
+                                ..ButtonState::default()
+                            },
                         },
                         s,
                     );
@@ -992,6 +1112,7 @@ impl MembersSearchState {
                     self.render_user_picker(list, ts, icons, snapshot, vp, true);
                 }
                 if let Some(sub_r) = layout.submit_rect {
+                    let disabled = self.title_input.value().trim().is_empty();
                     draw_button(
                         list,
                         ts,
@@ -1002,7 +1123,8 @@ impl MembersSearchState {
                             icon: Some(Icon::Check),
                             style: ButtonStyle::Primary,
                             state: ButtonState {
-                                disabled: self.title_input.value().trim().is_empty(),
+                                hovered: !disabled && self.hovered_modal_submit,
+                                disabled,
                                 ..ButtonState::default()
                             },
                         },
@@ -1015,6 +1137,7 @@ impl MembersSearchState {
                     self.title_input.render(list, ts, in_r, s);
                 }
                 if let Some(sub_r) = layout.submit_rect {
+                    let disabled = self.title_input.value().trim().is_empty();
                     draw_button(
                         list,
                         ts,
@@ -1025,7 +1148,8 @@ impl MembersSearchState {
                             icon: Some(Icon::Check),
                             style: ButtonStyle::Primary,
                             state: ButtonState {
-                                disabled: self.title_input.value().trim().is_empty(),
+                                hovered: !disabled && self.hovered_modal_submit,
+                                disabled,
                                 ..ButtonState::default()
                             },
                         },
@@ -1215,6 +1339,7 @@ struct MemberRowCtx<'a> {
     chat: Option<&'a ChatSummaryView>,
     me_id: Option<Uuid>,
     row: Rect,
+    hovered_action: Option<MemberRowAction>,
 }
 
 fn render_member_row(
@@ -1229,6 +1354,7 @@ fn render_member_row(
         chat,
         me_id,
         row,
+        hovered_action,
     } = ctx;
     let s = safe_scale(list.scale());
     let av = snap_rect(
@@ -1284,6 +1410,12 @@ fn render_member_row(
             Rect::new(row.right() - 28.0, row.y + (row.h - 24.0) * 0.5, 24.0, 24.0),
             s,
         );
+        let expected_act = if can_leave {
+            MemberRowAction::Leave(member.user_id)
+        } else {
+            MemberRowAction::Kick(member.user_id)
+        };
+        let hovered = hovered_action == Some(expected_act);
         draw_icon_pill(
             list,
             ts,
@@ -1291,10 +1423,12 @@ fn render_member_row(
             act_r,
             if can_kick { Icon::Trash } else { Icon::Close },
             IconPillStyle {
-                hovered: false,
+                hovered,
                 pressed: false,
                 color: if can_kick {
                     palette::ERROR
+                } else if hovered {
+                    palette::TEXT
                 } else {
                     palette::TEXT_MUTED
                 },
@@ -1338,25 +1472,4 @@ fn split_online_offline<'a>(
         }
     }
     (online, offline)
-}
-
-pub(crate) fn resolve_sender_name(
-    snapshot: &AppStateSnapshot,
-    chat_id: Uuid,
-    sender_id: Uuid,
-) -> String {
-    if let Some(me) = &snapshot.me
-        && me.id == sender_id
-    {
-        return me.display_name.clone();
-    }
-    if let Some(members) = snapshot.chat_members.get(&chat_id)
-        && let Some(m) = members.iter().find(|m| m.user_id == sender_id)
-    {
-        return m.display_name.clone();
-    }
-    if let Some(u) = snapshot.directory_users.iter().find(|u| u.id == sender_id) {
-        return u.display_name.clone();
-    }
-    "Пользователь".to_string()
 }

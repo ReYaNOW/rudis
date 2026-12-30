@@ -46,9 +46,19 @@ pub use settings_modal::{
 pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
 pub use widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputGeometry, TextInputOutcome,
-    draw_button, draw_card, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp,
+    apply_button_cursor, apply_pointer_cursor, apply_text_cursor, draw_button, draw_card,
+    draw_card_with_fill, measure_button_width, rect_contains, round_px, safe_scale, snap_dp,
     snap_rect,
 };
+
+/// Desired OS mouse cursor shape for the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
 
 /// Render target viewport dimensions and HiDPI scale factor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,6 +223,8 @@ pub struct UiApp {
     window_focused: bool,
     ptt_key_held: Option<KeyCode>,
     mute_key_held: bool,
+    desired_cursor: UiCursor,
+    pointer_pos: Option<(f32, f32)>,
     scratch_text: TextSystem,
 }
 
@@ -244,6 +256,8 @@ impl UiApp {
             window_focused: true,
             ptt_key_held: None,
             mute_key_held: false,
+            desired_cursor: UiCursor::Default,
+            pointer_pos: None,
             scratch_text: TextSystem::without_fallback(),
         }
     }
@@ -312,6 +326,33 @@ impl UiApp {
         self.window_focused
     }
 
+    /// Returns the desired OS cursor shape computed during the latest frame.
+    pub fn desired_cursor(&self) -> UiCursor {
+        self.desired_cursor
+    }
+
+    /// Updates the desired cursor for the current frame (`Pointer`/`Text` override `Default`).
+    pub fn set_cursor(&mut self, cursor: UiCursor) {
+        if cursor != UiCursor::Default {
+            self.desired_cursor = cursor;
+        }
+    }
+
+    /// Advances active UI animations by `dt_secs` and returns `true` while any remain active.
+    pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
+        self.settings_modal.tick_animation(dt_secs, self.viewport)
+    }
+
+    /// Returns `true` when any UI animation is currently in progress.
+    pub fn has_active_animations(&self) -> bool {
+        self.settings_modal.has_active_animation()
+    }
+
+    /// Immediately completes all running UI animations to their target state.
+    pub fn settle_animations(&mut self) {
+        self.settings_modal.settle_animation();
+    }
+
     /// Sets a dismissible local error message displayed in the active chat banner.
     pub fn set_local_error(&mut self, message: impl Into<String>) {
         self.chat_feed.local_error = Some(message.into());
@@ -371,6 +412,11 @@ impl UiApp {
         self.snapshot = snapshot;
     }
 
+    /// Drains background [`CoreCommand`]s queued during snapshot sync (e.g. image prefetch).
+    pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
+        self.chat_feed.drain_pending_commands()
+    }
+
     /// Updates the latest decoded premultiplied RGBA video frame for a slot.
     /// Frames with zero dimensions or mismatched byte lengths are ignored.
     pub fn update_video_frame(&mut self, frame: UiVideoFrame) {
@@ -389,6 +435,16 @@ impl UiApp {
     /// Processes a single UI input event and returns any resulting [`UiAction`]s.
     pub fn handle_event(&mut self, event: UiInputEvent) -> Vec<UiAction> {
         let mut actions = Vec::new();
+        match &event {
+            UiInputEvent::MouseMove { x_dp, y_dp }
+            | UiInputEvent::MouseButton { x_dp, y_dp, .. }
+            | UiInputEvent::Scroll { x_dp, y_dp, .. }
+                if x_dp.is_finite() && y_dp.is_finite() =>
+            {
+                self.pointer_pos = Some((*x_dp, *y_dp));
+            }
+            _ => {}
+        }
         if let UiInputEvent::FocusChanged(focused) = event {
             self.window_focused = focused;
             actions.push(UiAction::Core(CoreCommand::SetWindowFocused(focused)));
@@ -401,6 +457,9 @@ impl UiApp {
         }
 
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
+            if self.snapshot.restoring_session {
+                return actions;
+            }
             let auth_actions = self.auth.handle_event(
                 &event,
                 &self.snapshot,
@@ -479,9 +538,12 @@ impl UiApp {
         );
         actions.extend(call_actions);
         if call_outcome == CallPanelOutcome::OpenAudioSettings {
-            let open_actions = self
-                .settings_modal
-                .open_on_tab(SettingsTab::AudioVideo, &self.snapshot);
+            self.settings_modal.set_pointer_pos(self.pointer_pos);
+            let open_actions = self.settings_modal.open_on_tab_animated(
+                SettingsTab::AudioVideo,
+                &self.snapshot,
+                self.viewport,
+            );
             actions.extend(open_actions);
             return actions;
         }
@@ -507,9 +569,12 @@ impl UiApp {
                 actions.push(UiAction::Core(CoreCommand::LoadUsers));
             }
             SidebarOutcome::OpenSettings => {
-                let open_actions = self
-                    .settings_modal
-                    .open_on_tab(SettingsTab::Profile, &self.snapshot);
+                self.settings_modal.set_pointer_pos(self.pointer_pos);
+                let open_actions = self.settings_modal.open_on_tab_animated(
+                    SettingsTab::Profile,
+                    &self.snapshot,
+                    self.viewport,
+                );
                 actions.extend(open_actions);
             }
             SidebarOutcome::None => {}
@@ -596,7 +661,7 @@ impl UiApp {
         if *key == KeyCode::M && !modifiers.primary() && !modifiers.alt {
             if !self.mute_key_held {
                 self.mute_key_held = true;
-                let muted = self.snapshot.active_call.as_ref().is_some_and(|c| c.muted);
+                let muted = self.snapshot.is_muted();
                 actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
             }
             return true;
@@ -654,6 +719,7 @@ impl UiApp {
     ) {
         let vp = Viewport::new(viewport.width_px, viewport.height_px, viewport.scale);
         self.viewport = vp;
+        self.desired_cursor = UiCursor::Default;
         icons.set_scale(vp.scale);
         list.begin(vp.width_px, vp.height_px, vp.scale, Some(palette::BG));
         ts.begin_frame(list);
@@ -668,7 +734,21 @@ impl UiApp {
         }
 
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
-            self.auth.render(list, ts, icons, &self.snapshot, vp);
+            if self.snapshot.restoring_session {
+                let s = vp.scale;
+                let mut label = Paragraph::new(Wrap::Words);
+                label.push("Подключение...", TextStyle::sans(15.0, palette::TEXT_MUTED));
+                label.layout(ts, vp.width_dp().max(80.0), s);
+                let x_px = round_px(
+                    ((vp.width_dp() - label.max_line_width_px() / s) * 0.5).max(0.0),
+                    s,
+                );
+                let y_px = round_px(((vp.height_dp() - label.height_dp()) * 0.5).max(0.0), s);
+                ts.draw_paragraph(list, &label, x_px / s, y_px / s);
+            } else {
+                self.auth.render(list, ts, icons, &self.snapshot, vp);
+                self.set_cursor(self.auth.desired_cursor(&self.snapshot, self.pointer_pos));
+            }
         } else {
             let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
             let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
@@ -711,8 +791,122 @@ impl UiApp {
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
+            if self.settings_modal.is_visible() {
+                self.set_cursor(self.settings_modal.desired_cursor());
+            } else if self.members_search.has_open_modal() {
+                self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
+            } else if let Some(call_overlay_cursor) =
+                call_panel_overlay_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(call_overlay_cursor);
+            } else if self.chat_feed.has_blocking_overlay() {
+                self.set_cursor(self.chat_feed.desired_overlay_cursor(self.pointer_pos));
+            } else {
+                self.set_cursor(self.sidebar.desired_cursor(self.pointer_pos));
+                self.set_cursor(call_panel_top_cursor(
+                    &self.call_panel,
+                    &self.snapshot,
+                    self.pointer_pos,
+                ));
+                self.set_cursor(self.chat_feed.desired_cursor(self.pointer_pos));
+                self.set_cursor(self.members_search.desired_panel_cursor(self.pointer_pos));
+            }
         }
     }
+}
+
+/// Computes the desired cursor over the active call top zone or group call banner.
+fn call_panel_top_cursor(
+    panel: &CallPanelState,
+    snapshot: &AppStateSnapshot,
+    pointer: Option<(f32, f32)>,
+) -> UiCursor {
+    let mut cursor = UiCursor::Default;
+    let call_layout = panel.call_layout();
+    if let Some(call) = snapshot.active_call.as_ref()
+        && call_layout.panel_rect.w > 0.0
+        && call_layout.panel_rect.h > 0.0
+    {
+        apply_pointer_cursor(call_layout.collapse_btn_rect, pointer, false, &mut cursor);
+        for rect in [
+            call_layout.mute_btn_rect,
+            call_layout.deafen_btn_rect,
+            call_layout.settings_btn_rect,
+            call_layout.leave_btn_rect,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(rect) = call_layout.camera_btn_rect {
+            let disabled = snapshot.cameras.is_empty() && !call.camera_on;
+            apply_pointer_cursor(rect, pointer, disabled, &mut cursor);
+        }
+        for (_, rect) in &call_layout.volume_btn_rects {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+    } else if active_group_banner_summary(snapshot).is_some()
+        && panel.banner_layout().banner_rect.w > 0.0
+        && panel.banner_layout().banner_rect.h > 0.0
+    {
+        let banner = panel.banner_layout();
+        apply_pointer_cursor(
+            banner.join_audio_rect,
+            pointer,
+            snapshot.livekit_degraded,
+            &mut cursor,
+        );
+        apply_pointer_cursor(
+            banner.join_video_rect,
+            pointer,
+            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
+            &mut cursor,
+        );
+    }
+    cursor
+}
+
+/// Returns `Some(cursor)` when `pointer` lies over a floating call overlay
+/// (incoming DM call card or per-peer volume popover).
+fn call_panel_overlay_cursor(
+    panel: &CallPanelState,
+    snapshot: &AppStateSnapshot,
+    pointer: Option<(f32, f32)>,
+) -> Option<UiCursor> {
+    let (x, y) = pointer?;
+    let incoming = panel.incoming_layout();
+    if snapshot.incoming_call.is_some() && rect_contains(incoming.card_rect, x, y) {
+        let mut cursor = UiCursor::Default;
+        apply_pointer_cursor(
+            incoming.accept_audio_rect,
+            pointer,
+            snapshot.livekit_degraded,
+            &mut cursor,
+        );
+        apply_pointer_cursor(
+            incoming.accept_video_rect,
+            pointer,
+            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
+            &mut cursor,
+        );
+        apply_pointer_cursor(incoming.decline_rect, pointer, false, &mut cursor);
+        return Some(cursor);
+    }
+    let call_layout = panel.call_layout();
+    if snapshot.active_call.is_some()
+        && panel.volume_popover.is_some()
+        && call_layout
+            .popover_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+    {
+        let mut cursor = UiCursor::Default;
+        if let Some(slider) = call_layout.popover_slider_rect {
+            apply_pointer_cursor(slider, pointer, false, &mut cursor);
+        }
+        return Some(cursor);
+    }
+    None
 }
 
 /// Collects the set of video slots that are currently active for `snapshot`.

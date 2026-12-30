@@ -96,6 +96,9 @@ impl CoreRuntime {
             sanitize_settings(&mut settings);
             initial_state.settings = settings;
         }
+        if AppState::load_stored_session(secret_store.as_ref()).is_some() {
+            initial_state.restoring_session = true;
+        }
         let initial_snapshot = initial_state.snapshot();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -262,6 +265,7 @@ impl CoreWorker {
         loop {
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
             let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
+            let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
 
             tokio::select! {
                 biased;
@@ -331,8 +335,23 @@ impl CoreWorker {
                     if let Some(http) = self.http.clone() {
                         let _ = self
                             .call_fsm
-                            .refresh_active_token(&http, self.media.as_ref(), &mut self.state)
+                            .refresh_active_token(
+                                &http,
+                                self.media.as_ref(),
+                                self.notifications.as_ref(),
+                                &mut self.state,
+                            )
                             .await;
+                        self.publish_snapshot();
+                    }
+                }
+                () = async {
+                    match speaking_hold_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if self.call_fsm.on_speaking_hold_timeout(&mut self.state) {
                         self.publish_snapshot();
                     }
                 }
@@ -517,7 +536,13 @@ impl CoreWorker {
     async fn handle_media_event(&mut self, event: MediaEvent) {
         let http = self.http.clone();
         self.call_fsm
-            .on_media_event(event, http.as_ref(), self.media.as_ref(), &mut self.state)
+            .on_media_event(
+                event,
+                http.as_ref(),
+                self.media.as_ref(),
+                self.notifications.as_ref(),
+                &mut self.state,
+            )
             .await;
         self.publish_snapshot();
     }
@@ -564,15 +589,24 @@ impl CoreWorker {
 
     fn fail_auth(&mut self, err: HttpError) {
         self.state.auth_phase = AuthPhase::LoggedOut;
+        self.state.restoring_session = false;
         self.state.auth_error = Some(err.to_string());
         self.commit();
     }
 
     async fn restore_stored_session(&mut self) {
         let Some(stored) = AppState::load_stored_session(self.secret_store.as_ref()) else {
+            if self.state.restoring_session {
+                self.state.restoring_session = false;
+                self.commit();
+            }
             return;
         };
         let Some(client) = self.begin_auth(&stored.server_url) else {
+            if self.state.restoring_session {
+                self.state.restoring_session = false;
+                self.commit();
+            }
             return;
         };
         let tokens = match client.refresh_with_token(&stored.refresh_token).await {
@@ -945,7 +979,12 @@ impl CoreWorker {
                 self.ws_rx = None;
                 if let Some(http) = self.http.take() {
                     self.call_fsm
-                        .leave_call(&http, self.media.as_ref(), &mut self.state)
+                        .leave_call(
+                            &http,
+                            self.media.as_ref(),
+                            self.notifications.as_ref(),
+                            &mut self.state,
+                        )
                         .await;
                     self.call_fsm
                         .force_reset(

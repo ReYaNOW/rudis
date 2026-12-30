@@ -54,6 +54,7 @@ struct HeadlessConfig {
     width: u32,
     height: u32,
     scale: f32,
+    scene: Option<String>,
     dump_stage1_scenes: Option<PathBuf>,
 }
 
@@ -64,6 +65,7 @@ impl Default for HeadlessConfig {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             scale: DEFAULT_SCALE,
+            scene: None,
             dump_stage1_scenes: None,
         }
     }
@@ -96,6 +98,20 @@ fn parse_non_empty_dir(flag: &str, value: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(value))
 }
 
+fn parse_non_empty_scene(flag: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} requires a non-empty scene name"));
+    }
+    if !rudis_headless::NAMED_SCENES.contains(&trimmed) {
+        return Err(format!(
+            "unknown {flag} value '{trimmed}'; expected one of: {}",
+            rudis_headless::NAMED_SCENES.join(", ")
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConfig, String> {
     let mut config = HeadlessConfig::default();
     let mut iter = args.into_iter();
@@ -125,7 +141,15 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         } else if let Some(value) = arg.strip_prefix("--scale=") {
             config.scale = parse_positive_f32("--scale", value)?;
         } else if arg == "--smoke" {
+            config.scene = None;
             config.dump_stage1_scenes = None;
+        } else if arg == "--scene" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--scene requires a scene name".to_string())?;
+            config.scene = Some(parse_non_empty_scene("--scene", &value)?);
+        } else if let Some(value) = arg.strip_prefix("--scene=") {
+            config.scene = Some(parse_non_empty_scene("--scene", value)?);
         } else if arg == "--dump-stage1-scenes" {
             let value = iter
                 .next()
@@ -134,10 +158,10 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         } else if let Some(value) = arg.strip_prefix("--dump-stage1-scenes=") {
             config.dump_stage1_scenes = Some(parse_non_empty_dir("--dump-stage1-scenes", value)?);
         } else if arg == "--help" || arg == "-h" {
-            return Err(
-                "Usage: rudis-headless [--smoke] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>"
-                    .to_string(),
-            );
+            return Err(format!(
+                "Usage: rudis-headless [--smoke] [--scene <name>] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>\nScenes: {}",
+                rudis_headless::NAMED_SCENES.join(", ")
+            ));
         } else if arg.starts_with('-') {
             return Err(format!("unknown argument: {arg}"));
         } else if !positional_seen {
@@ -146,6 +170,10 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         } else {
             return Err(format!("unexpected extra positional argument: {arg}"));
         }
+    }
+
+    if config.scene.is_some() && config.dump_stage1_scenes.is_some() {
+        return Err("--scene and --dump-stage1-scenes cannot be combined".to_string());
     }
 
     Ok(config)
@@ -189,6 +217,25 @@ fn main() {
                     println!("{}", path.display());
                 }
             }
+            Err(err) => {
+                eprintln!("rudis-headless failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(scene_name) = config.scene.as_deref() {
+        match rudis_headless::build_named_scene(scene_name).and_then(|mut app| {
+            rudis_headless::render_ui_scene_png(
+                &config.out,
+                config.width,
+                config.height,
+                config.scale,
+                &mut app,
+            )
+        }) {
+            Ok(_) => println!("{}", config.out.display()),
             Err(err) => {
                 eprintln!("rudis-headless failed: {err}");
                 std::process::exit(1);
@@ -268,6 +315,44 @@ mod tests {
             parse_cli_args([
                 "rudis-headless".to_string(),
                 "--dump-stage1-scenes=".to_string()
+            ])
+            .is_err()
+        );
+        let scene = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--scene".to_string(),
+            "lightbox".to_string(),
+            "--width".to_string(),
+            "2560".to_string(),
+            "--height".to_string(),
+            "1440".to_string(),
+            "--scale".to_string(),
+            "1.333".to_string(),
+            "/tmp/lightbox.png".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(scene.scene.as_deref(), Some("lightbox"));
+        assert_eq!(scene.width, 2560);
+        assert_eq!(scene.height, 1440);
+        assert!((scene.scale - 1.333).abs() < 1e-6);
+        assert_eq!(scene.out, PathBuf::from("/tmp/lightbox.png"));
+
+        let scene_eq = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--scene=settings-admin".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(scene_eq.scene.as_deref(), Some("settings-admin"));
+
+        assert!(parse_cli_args(["rudis-headless".to_string(), "--scene".to_string()]).is_err());
+        assert!(
+            parse_cli_args(["rudis-headless".to_string(), "--scene=nope".to_string()]).is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--scene=chat".to_string(),
+                "--dump-stage1-scenes=/tmp/out".to_string(),
             ])
             .is_err()
         );

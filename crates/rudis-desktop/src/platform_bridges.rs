@@ -525,6 +525,30 @@ impl NotificationSink for PlatformNotificationSink {
         self.sound.play_message_sound();
     }
 
+    fn play_mute_sound(&self) {
+        self.sound.play_mute_sound();
+    }
+
+    fn play_unmute_sound(&self) {
+        self.sound.play_unmute_sound();
+    }
+
+    fn play_deafen_sound(&self) {
+        self.sound.play_deafen_sound();
+    }
+
+    fn play_undeafen_sound(&self) {
+        self.sound.play_undeafen_sound();
+    }
+
+    fn play_call_join_sound(&self) {
+        self.sound.play_call_join_sound();
+    }
+
+    fn play_call_leave_sound(&self) {
+        self.sound.play_call_leave_sound();
+    }
+
     fn set_unread_badge(&self, count: u32) {
         self.last_unread_badge.store(count, Ordering::SeqCst);
         if let Some(proxy) = &self.badge_proxy {
@@ -766,6 +790,12 @@ mod tests {
 
         sink.notify_message(chat_id, "Alice", "Привет!");
         sink.play_message_sound();
+        sink.play_mute_sound();
+        sink.play_unmute_sound();
+        sink.play_deafen_sound();
+        sink.play_undeafen_sound();
+        sink.play_call_join_sound();
+        sink.play_call_leave_sound();
         sink.start_ringtone(call_id, "Bob");
         assert!(sink.sound().is_ringtone_active());
 

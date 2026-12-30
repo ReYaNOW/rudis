@@ -10,7 +10,8 @@ pub mod ws_sync;
 
 pub use call_fsm::{
     CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, DEFAULT_RINGING_TIMEOUT, DEFAULT_VAD_THRESHOLD_DB,
-    MAX_PEER_VOLUME, MIN_PEER_VOLUME, clamp_peer_volume, sanitize_vad_threshold,
+    MAX_PEER_VOLUME, MIN_PEER_VOLUME, SPEAKING_HOLD_DURATION, SPEAKING_LEVEL_THRESHOLD,
+    clamp_peer_volume, sanitize_vad_threshold,
 };
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};

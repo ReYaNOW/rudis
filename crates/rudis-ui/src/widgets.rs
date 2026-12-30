@@ -8,7 +8,7 @@
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 
-use crate::{ElementState, KeyCode, Modifiers, MouseButtonKind, UiInputEvent};
+use crate::{ElementState, KeyCode, Modifiers, MouseButtonKind, UiCursor, UiInputEvent};
 
 /// Normalizes a scale factor to a safe finite positive value.
 pub fn safe_scale(scale: f32) -> f32 {
@@ -119,6 +119,64 @@ pub struct Button<'a> {
     pub state: ButtonState,
 }
 
+/// Sets `cursor` to [`UiCursor::Pointer`] when a button is hovered and enabled.
+pub fn apply_button_cursor(state: ButtonState, cursor: &mut UiCursor) {
+    if state.hovered && !state.disabled {
+        *cursor = UiCursor::Pointer;
+    }
+}
+
+/// Sets `cursor` to [`UiCursor::Pointer`] when `pointer` lies inside `rect` and not disabled.
+pub fn apply_pointer_cursor(
+    rect: Rect,
+    pointer: Option<(f32, f32)>,
+    disabled: bool,
+    cursor: &mut UiCursor,
+) {
+    if !disabled && pointer.is_some_and(|(x, y)| rect_contains(rect, x, y)) {
+        *cursor = UiCursor::Pointer;
+    }
+}
+
+/// Sets `cursor` to [`UiCursor::Text`] when `pointer` lies inside `rect`.
+pub fn apply_text_cursor(rect: Rect, pointer: Option<(f32, f32)>, cursor: &mut UiCursor) {
+    if pointer.is_some_and(|(x, y)| rect_contains(rect, x, y)) {
+        *cursor = UiCursor::Text;
+    }
+}
+
+/// Measures the width in dp needed for a single-line button with `label` and optional `icon`.
+pub fn measure_button_width(
+    ts: &mut TextSystem,
+    label: &str,
+    icon: Option<Icon>,
+    style: ButtonStyle,
+    scale: f32,
+) -> f32 {
+    let s = safe_scale(scale);
+    let font_size = 14.0;
+    let icon_size = if icon.is_some() { 16.0 } else { 0.0 };
+    let icon_gap = if icon.is_some() && !label.is_empty() {
+        8.0
+    } else {
+        0.0
+    };
+    let text_w_dp = if label.is_empty() {
+        0.0
+    } else {
+        let mut para = Paragraph::new(Wrap::Words);
+        let text_style = if matches!(style, ButtonStyle::Primary) {
+            TextStyle::sans_bold(font_size, palette::TEXT)
+        } else {
+            TextStyle::sans(font_size, palette::TEXT)
+        };
+        para.push(label, text_style);
+        para.layout(ts, 10_000.0, s);
+        (para.max_line_width_px() / s).ceil()
+    };
+    (icon_size + icon_gap + text_w_dp + 28.0).ceil()
+}
+
 /// Draws a flat rounded button with optional vector stroke icon and centered label.
 pub fn draw_button(
     list: &mut DrawList,
@@ -148,20 +206,35 @@ pub fn draw_button(
         0.0
     };
 
+    let pad_x = if button.label.is_empty() { 4.0 } else { 8.0 };
+    let inner_w = (snapped.w - pad_x * 2.0).max(0.0);
+    let avail_text_w = (inner_w - icon_size - icon_gap).max(1.0);
+
     let mut para = Paragraph::new(Wrap::Words);
     if !button.label.is_empty() {
         let text_style = if matches!(button.style, ButtonStyle::Primary) {
-            TextStyle::sans_bold(font_size, fg)
+            TextStyle::sans_bold(font_size, fg).ellipsis()
         } else {
-            TextStyle::sans(font_size, fg)
+            TextStyle::sans(font_size, fg).ellipsis()
         };
         para.push(button.label, text_style);
-        para.layout(ts, (snapped.w - 16.0).max(16.0), s);
+        para.layout(ts, avail_text_w, s);
     }
 
     let text_w_dp = para.max_line_width_px() / s;
     let content_w = icon_size + icon_gap + text_w_dp;
-    let start_x_px = round_px(snapped.x + ((snapped.w - content_w) * 0.5).max(8.0), s);
+    let start_x_px = round_px(snapped.x + ((snapped.w - content_w) * 0.5).max(pad_x), s);
+
+    let clip = snap_rect(
+        Rect::new(
+            snapped.x + pad_x,
+            snapped.y + 1.0,
+            inner_w,
+            (snapped.h - 2.0).max(0.0),
+        ),
+        s,
+    );
+    list.push_clip(clip);
 
     if let Some(ic) = button.icon {
         let icon_y_px = round_px(snapped.y + ((snapped.h - icon_size) * 0.5).max(0.0), s);
@@ -175,6 +248,8 @@ pub fn draw_button(
         let text_y_px = (snapped.y * s + ((snapped.h * s - text_h_px) * 0.5).max(0.0)).round();
         ts.draw_paragraph(list, &para, text_x_px / s, text_y_px / s);
     }
+
+    list.pop_clip();
 }
 
 fn button_colors(style: ButtonStyle, state: ButtonState) -> (Color, Color, Color) {
@@ -194,7 +269,12 @@ fn button_colors(style: ButtonStyle, state: ButtonState) -> (Color, Color, Color
             } else {
                 palette::ACCENT
             };
-            (bg, Color::TRANSPARENT, palette::TEXT)
+            let border = if state.hovered && !state.pressed {
+                Color::hex(0x9A82D6)
+            } else {
+                Color::TRANSPARENT
+            };
+            (bg, border, palette::TEXT)
         }
         ButtonStyle::Secondary => {
             let bg = if state.pressed {
@@ -204,37 +284,57 @@ fn button_colors(style: ButtonStyle, state: ButtonState) -> (Color, Color, Color
             } else {
                 palette::CODE_BG
             };
-            (bg, palette::BORDER, palette::TEXT)
+            let border = if state.hovered && !state.pressed {
+                palette::TEXT_MUTED
+            } else {
+                palette::BORDER
+            };
+            (bg, border, palette::TEXT)
         }
         ButtonStyle::Ghost => {
             let bg = if state.pressed {
-                palette::CODE_BG
+                palette::TEXT.with_alpha(0.14)
             } else if state.hovered {
-                palette::SURFACE
+                palette::TEXT.with_alpha(0.08)
             } else {
                 Color::TRANSPARENT
             };
-            (bg, Color::TRANSPARENT, palette::TEXT_SECONDARY)
+            let fg = if state.hovered || state.pressed {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            (bg, Color::TRANSPARENT, fg)
         }
         ButtonStyle::Danger => {
             let bg = if state.pressed {
-                Color::hex(0xC94751)
+                Color::hex(0xB83C46)
             } else if state.hovered {
-                Color::hex(0xE05660)
+                Color::hex(0xE4606A)
             } else {
                 Color::hex(0xD44D57)
             };
-            (bg, Color::TRANSPARENT, palette::TEXT)
+            let border = if state.hovered && !state.pressed {
+                Color::hex(0xF0838B)
+            } else {
+                Color::TRANSPARENT
+            };
+            (bg, border, palette::TEXT)
         }
         ButtonStyle::Success => {
             let bg = if state.pressed {
-                Color::hex(0x4E9E6A)
+                Color::hex(0x469261)
             } else if state.hovered {
-                Color::hex(0x63BA82)
+                Color::hex(0x68BF87)
             } else {
                 Color::hex(0x57AD75)
             };
-            (bg, Color::TRANSPARENT, palette::TEXT)
+            let border = if state.hovered && !state.pressed {
+                Color::hex(0x88D4A2)
+            } else {
+                Color::TRANSPARENT
+            };
+            (bg, border, palette::TEXT)
         }
     }
 }
@@ -485,6 +585,15 @@ impl TextInput {
 
     pub fn preedit_text(&self) -> Option<&str> {
         self.preedit.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    /// Returns [`UiCursor::Text`] when `pointer` lies inside `rect`, else [`UiCursor::Default`].
+    pub fn desired_cursor(&self, rect: Rect, pointer: Option<(f32, f32)>) -> UiCursor {
+        if pointer.is_some_and(|(x, y)| rect_contains(rect, x, y)) {
+            UiCursor::Text
+        } else {
+            UiCursor::Default
+        }
     }
 
     /// Unified rounded baseline helper computing the exact integer physical

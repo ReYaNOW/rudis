@@ -4,6 +4,7 @@
 //! WebSocket events (`ServerWsFrame`), real-time media (`MediaEngine`), and
 //! ringtone notifications (`NotificationSink`).
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -35,6 +36,12 @@ pub const DEFAULT_PEER_VOLUME: f32 = 1.0;
 
 /// Default VAD threshold in dBFS used when sanitizing non-finite values.
 pub const DEFAULT_VAD_THRESHOLD_DB: f32 = -42.0;
+
+/// Linear RMS audio level threshold above which a participant is marked as speaking.
+pub const SPEAKING_LEVEL_THRESHOLD: f32 = 0.02;
+
+/// Hold duration after audio drops below [`SPEAKING_LEVEL_THRESHOLD`] to prevent syllable flicker.
+pub const SPEAKING_HOLD_DURATION: Duration = Duration::from_millis(200);
 
 /// Fallback retry delay after a transient token refresh failure (avoids hot loops).
 const TOKEN_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -80,6 +87,11 @@ impl Default for CallFsmConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LevelVadState {
+    hold_deadline: Option<Instant>,
+}
+
 /// Client-side call finite state machine enforcing single-active-call, glare resolution,
 /// multidevice ringtone sync, periodic LiveKit token refresh, and media controls.
 #[derive(Debug)]
@@ -88,6 +100,7 @@ pub struct CallFsm {
     incoming_ring_deadline: Option<Instant>,
     token_refresh_deadline: Option<Instant>,
     worker_exit_recoveries: u32,
+    vad_by_user: HashMap<Uuid, LevelVadState>,
 }
 
 impl Default for CallFsm {
@@ -111,6 +124,7 @@ impl CallFsm {
             incoming_ring_deadline: None,
             token_refresh_deadline: None,
             worker_exit_recoveries: 0,
+            vad_by_user: HashMap::new(),
         }
     }
 
@@ -124,6 +138,41 @@ impl CallFsm {
     #[must_use]
     pub const fn token_refresh_deadline(&self) -> Option<Instant> {
         self.token_refresh_deadline
+    }
+
+    /// Returns the earliest speaking-hold expiration deadline among active call participants.
+    #[must_use]
+    pub fn speaking_hold_deadline(&self) -> Option<Instant> {
+        self.vad_by_user
+            .values()
+            .filter_map(|v| v.hold_deadline)
+            .min()
+    }
+
+    /// Clears `speaking` for any participant whose level-VAD hold window has expired.
+    ///
+    /// Returns `true` if any participant's `speaking` state changed.
+    pub fn on_speaking_hold_timeout(&mut self, state: &mut AppState) -> bool {
+        let now = Instant::now();
+        let mut expired_users = Vec::new();
+        for (&user_id, vad) in &mut self.vad_by_user {
+            if let Some(deadline) = vad.hold_deadline
+                && now >= deadline
+            {
+                vad.hold_deadline = None;
+                expired_users.push(user_id);
+            }
+        }
+        let mut changed = false;
+        for user_id in expired_users {
+            if set_participant_speaking(state, user_id, false) {
+                changed = true;
+            }
+        }
+        if changed {
+            state.bump_revision();
+        }
+        changed
     }
 
     /// Starts an outgoing DM or group call in `chat_id`.
@@ -144,7 +193,8 @@ impl CallFsm {
             if existing.chat_id == chat_id {
                 return Ok(());
             }
-            self.leave_active_call(http, media, state).await;
+            self.leave_active_call(http, media, notifications, state)
+                .await;
         }
 
         let req = StartCallRequest { with_video };
@@ -204,7 +254,8 @@ impl CallFsm {
                 self.clear_incoming_if_matches(call_id, notifications, state);
                 return Ok(());
             }
-            self.leave_active_call(http, media, state).await;
+            self.leave_active_call(http, media, notifications, state)
+                .await;
         }
 
         self.clear_incoming_if_matches(call_id, notifications, state);
@@ -253,7 +304,8 @@ impl CallFsm {
             if existing.call_id == call_id {
                 return Ok(());
             }
-            self.leave_active_call(http, media, state).await;
+            self.leave_active_call(http, media, notifications, state)
+                .await;
         }
 
         self.clear_incoming_if_matches(call_id, notifications, state);
@@ -274,9 +326,11 @@ impl CallFsm {
         &mut self,
         http: &HttpClient,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
-        self.leave_active_call(http, media, state).await;
+        self.leave_active_call(http, media, notifications, state)
+            .await;
     }
 
     /// Refreshes the LiveKit Room JWT for the currently active call.
@@ -284,9 +338,10 @@ impl CallFsm {
         &mut self,
         http: &HttpClient,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) -> Result<(), String> {
-        self.refresh_active_token_inner(http, media, state, false)
+        self.refresh_active_token_inner(http, media, notifications, state, false)
             .await
     }
 
@@ -294,6 +349,7 @@ impl CallFsm {
         &mut self,
         http: &HttpClient,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
         worker_exit_already_counted: bool,
     ) -> Result<(), String> {
@@ -313,7 +369,7 @@ impl CallFsm {
                                 self.worker_exit_recoveries.saturating_add(1);
                         }
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
-                            self.leave_call(http, media, state).await;
+                            self.leave_call(http, media, notifications, state).await;
                             state.status_banner =
                                 Some("Media worker crashed repeatedly; call ended".to_string());
                             state.bump_revision();
@@ -339,7 +395,7 @@ impl CallFsm {
                 let msg = self.record_http_error("Call token refresh failed", err, state);
                 if is_gone {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(state);
+                    self.clear_active_call_local(notifications, state);
                 } else {
                     if let Some(active) = state.active_call.as_mut() {
                         active.reconnecting = true;
@@ -387,7 +443,7 @@ impl CallFsm {
                 self.sync_active_call_from_summary(summary, state);
             } else {
                 let _ = media.leave_room().await;
-                self.clear_active_call_local(state);
+                self.clear_active_call_local(notifications, state);
             }
         }
 
@@ -466,7 +522,7 @@ impl CallFsm {
                 {
                     if call.status == CallStatus::Ended {
                         let _ = media.leave_room().await;
-                        self.clear_active_call_local(state);
+                        self.clear_active_call_local(notifications, state);
                     } else {
                         self.sync_active_call_from_summary(call, state);
                     }
@@ -480,7 +536,7 @@ impl CallFsm {
                     .is_some_and(|act| act.call_id == *call_id)
                 {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(state);
+                    self.clear_active_call_local(notifications, state);
                 }
             }
             _ => {}
@@ -493,6 +549,7 @@ impl CallFsm {
         event: MediaEvent,
         http: Option<&HttpClient>,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
         match event {
@@ -514,7 +571,9 @@ impl CallFsm {
                 };
                 state.bump_revision();
                 if has_active && let Some(http_client) = http {
-                    let _ = self.refresh_active_token(http_client, media, state).await;
+                    let _ = self
+                        .refresh_active_token(http_client, media, notifications, state)
+                        .await;
                 }
             }
             MediaEvent::Disconnected { reason } => {
@@ -530,10 +589,11 @@ impl CallFsm {
                     if is_worker_exited {
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
                             if let Some(http_client) = http {
-                                self.leave_call(http_client, media, state).await;
+                                self.leave_call(http_client, media, notifications, state)
+                                    .await;
                             } else {
                                 let _ = media.leave_room().await;
-                                self.clear_active_call_local(state);
+                                self.clear_active_call_local(notifications, state);
                             }
                             state.status_banner =
                                 Some("Media worker crashed repeatedly; call ended".to_string());
@@ -549,7 +609,13 @@ impl CallFsm {
                     state.bump_revision();
                     if let Some(http_client) = http {
                         let _ = self
-                            .refresh_active_token_inner(http_client, media, state, is_worker_exited)
+                            .refresh_active_token_inner(
+                                http_client,
+                                media,
+                                notifications,
+                                state,
+                                is_worker_exited,
+                            )
                             .await;
                     }
                     return;
@@ -557,22 +623,61 @@ impl CallFsm {
                 state.bump_revision();
             }
             MediaEvent::SpeakingChanged { user_id, speaking } => {
-                if let Some(active) = state.active_call.as_mut() {
-                    for participant in &mut active.participants {
-                        if participant.user_id == user_id {
-                            participant.speaking = speaking;
-                        }
+                // Use server ActiveSpeakersChanged only as a fallback when no 50ms level
+                // events have been observed for this participant in the current call.
+                if !self.vad_by_user.contains_key(&user_id) {
+                    let is_local_muted = state.me.as_ref().is_some_and(|u| u.id == user_id)
+                        && (state.local_muted
+                            || state.active_call.as_ref().is_some_and(|c| c.muted));
+                    let effective = speaking && !is_local_muted;
+                    if set_participant_speaking(state, user_id, effective) {
+                        state.bump_revision();
                     }
                 }
-                state.bump_revision();
             }
             MediaEvent::LocalMicLevel(level) => {
-                state.local_mic_level = if level.is_finite() {
+                let clamped = if level.is_finite() {
                     level.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
+                state.local_mic_level = clamped;
+                if state.active_call.is_some()
+                    && let Some(local_user_id) = state.me.as_ref().map(|u| u.id)
+                {
+                    let is_muted =
+                        state.local_muted || state.active_call.as_ref().is_some_and(|c| c.muted);
+                    if is_muted {
+                        self.vad_by_user
+                            .entry(local_user_id)
+                            .and_modify(|v| v.hold_deadline = None)
+                            .or_insert(LevelVadState {
+                                hold_deadline: None,
+                            });
+                        let _ = set_participant_speaking(state, local_user_id, false);
+                    } else {
+                        let _ = self.apply_audio_level(
+                            local_user_id,
+                            clamped,
+                            false,
+                            Instant::now(),
+                            state,
+                        );
+                    }
+                }
                 state.bump_revision();
+            }
+            MediaEvent::RemoteAudioLevel { user_id, level } => {
+                if state.active_call.is_some() {
+                    let clamped = if level.is_finite() {
+                        level.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if self.apply_audio_level(user_id, clamped, true, Instant::now(), state) {
+                        state.bump_revision();
+                    }
+                }
             }
             MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
@@ -597,14 +702,17 @@ impl CallFsm {
         }
     }
 
-    /// Toggles microphone mute, syncing with [`MediaEngine`] and `POST /calls/{id}/state`.
+    /// Toggles microphone mute, updating persistent user state, [`MediaEngine`], and
+    /// `POST /calls/{id}/state` when in a call.
     pub async fn set_muted(
         &mut self,
         muted: bool,
         http: Option<&HttpClient>,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
+        let prev_muted = state.local_muted;
         if let Err(err) = media.set_mic_muted(muted) {
             state.status_banner = Some(format!("Failed to update mute: {err}"));
             state.bump_revision();
@@ -612,9 +720,18 @@ impl CallFsm {
         }
         // Unmuting while deafened also clears deafen so audio state stays consistent.
         let mut undeafened = false;
-        if !muted && state.active_call.as_ref().is_some_and(|c| c.deafened) {
+        if !muted
+            && (state.local_deafened || state.active_call.as_ref().is_some_and(|c| c.deafened))
+        {
             let _ = media.set_deafened(false);
             undeafened = true;
+        }
+        state.local_muted = muted;
+        if undeafened {
+            state.local_deafened = false;
+        }
+        if muted {
+            self.clear_local_speaking(state);
         }
         if let Some(active) = state.active_call.as_mut() {
             active.muted = muted;
@@ -631,21 +748,35 @@ impl CallFsm {
                 let _ = client.update_call_state(call_id, &req).await;
             }
         }
+        if prev_muted != muted && state.settings.sounds_enabled {
+            if muted {
+                notifications.play_mute_sound();
+            } else {
+                notifications.play_unmute_sound();
+            }
+        }
         state.bump_revision();
     }
 
-    /// Toggles deafen (which also enables mute when `deafened == true`).
+    /// Toggles deafen (which also enables mute when `deafened == true`), persisting outside calls.
     pub async fn set_deafened(
         &mut self,
         deafened: bool,
         http: Option<&HttpClient>,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
+        let prev_deafened = state.local_deafened;
         if let Err(err) = media.set_deafened(deafened) {
             state.status_banner = Some(format!("Failed to update deafen: {err}"));
             state.bump_revision();
             return;
+        }
+        state.local_deafened = deafened;
+        if deafened {
+            state.local_muted = true;
+            self.clear_local_speaking(state);
         }
         if let Some(active) = state.active_call.as_mut() {
             active.deafened = deafened;
@@ -660,6 +791,13 @@ impl CallFsm {
             };
             if let Some(client) = http {
                 let _ = client.update_call_state(call_id, &req).await;
+            }
+        }
+        if prev_deafened != deafened && state.settings.sounds_enabled {
+            if deafened {
+                notifications.play_deafen_sound();
+            } else {
+                notifications.play_undeafen_sound();
             }
         }
         state.bump_revision();
@@ -779,6 +917,7 @@ impl CallFsm {
         self.incoming_ring_deadline = None;
         self.token_refresh_deadline = None;
         self.worker_exit_recoveries = 0;
+        self.vad_by_user.clear();
 
         if state.incoming_call.take().is_some() {
             notifications.stop_ringtone();
@@ -862,18 +1001,20 @@ impl CallFsm {
             }
             CoreCommand::LeaveCall => {
                 if let Some(client) = http {
-                    self.leave_call(client, media, state).await;
+                    self.leave_call(client, media, notifications, state).await;
                 } else {
                     self.force_reset(media, notifications, state).await;
                 }
                 false
             }
             CoreCommand::SetMuted(muted) => {
-                self.set_muted(muted, http, media, state).await;
+                self.set_muted(muted, http, media, notifications, state)
+                    .await;
                 false
             }
             CoreCommand::SetDeafened(deafened) => {
-                self.set_deafened(deafened, http, media, state).await;
+                self.set_deafened(deafened, http, media, notifications, state)
+                    .await;
                 false
             }
             CoreCommand::SetCameraEnabled(enabled) => {
@@ -908,9 +1049,11 @@ impl CallFsm {
         &mut self,
         http: &HttpClient,
         media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
         self.worker_exit_recoveries = 0;
+        self.vad_by_user.clear();
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
             return;
@@ -920,6 +1063,9 @@ impl CallFsm {
         let _ = media.leave_room().await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
+        if state.settings.sounds_enabled {
+            notifications.play_call_leave_sound();
+        }
         state.bump_revision();
     }
 
@@ -959,18 +1105,36 @@ impl CallFsm {
             return Err(msg);
         }
 
-        // Ensure new calls start unmuted/undeafened and apply saved voice mode and peer volumes.
-        let _ = media.set_deafened(false);
-        let _ = media.set_mic_muted(false);
+        // Apply persistent user mute/deafen preferences, voice mode, and per-peer volumes.
+        let initial_deafened = state.local_deafened;
+        let initial_muted = state.local_muted || initial_deafened;
+        state.local_muted = initial_muted;
+        let _ = media.set_deafened(initial_deafened);
+        let _ = media.set_mic_muted(initial_muted);
         let _ = media.set_voice_mode(state.settings.voice_mode);
         for (&peer_id, &gain) in &state.settings.peer_volumes {
             let _ = media.set_peer_volume(peer_id, clamp_peer_volume(gain));
         }
+        if initial_muted || initial_deafened {
+            let req = UpdateCallStateRequest {
+                muted: Some(initial_muted),
+                deafened: Some(initial_deafened),
+                camera_on: None,
+            };
+            let _ = http.update_call_state(resp.call.id, &req).await;
+        }
 
         self.worker_exit_recoveries = 0;
+        self.vad_by_user.clear();
 
-        let participants =
+        let mut participants =
             build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
+        for p in &mut participants {
+            if p.user_id == local_user_id {
+                p.muted = initial_muted;
+                p.deafened = initial_deafened;
+            }
+        }
         let active_state = ActiveCallState {
             call_id: resp.call.id,
             chat_id: resp.call.chat_id,
@@ -979,8 +1143,8 @@ impl CallFsm {
             started_at: resp.call.started_at,
             connected: false,
             reconnecting: false,
-            muted: false,
-            deafened: false,
+            muted: initial_muted,
+            deafened: initial_deafened,
             camera_on: with_video,
             participants,
         };
@@ -996,6 +1160,9 @@ impl CallFsm {
         state.active_call = Some(active_state);
         self.token_refresh_deadline =
             Some(Instant::now() + self.compute_refresh_delay(resp.expires_in_secs));
+        if state.settings.sounds_enabled {
+            notifications.play_call_join_sound();
+        }
         state.bump_revision();
         Ok(())
     }
@@ -1044,20 +1211,71 @@ impl CallFsm {
         }
     }
 
-    fn clear_active_call_local(&mut self, state: &mut AppState) {
+    fn clear_active_call_local(
+        &mut self,
+        notifications: &dyn NotificationSink,
+        state: &mut AppState,
+    ) {
         self.token_refresh_deadline = None;
         self.worker_exit_recoveries = 0;
-        state.active_call = None;
+        self.vad_by_user.clear();
+        let had_active = state.active_call.take().is_some();
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
+        if had_active && state.settings.sounds_enabled {
+            notifications.play_call_leave_sound();
+        }
         state.bump_revision();
     }
 
-    fn sync_active_call_from_summary(&self, summary: &CallSummaryDto, state: &mut AppState) {
+    fn apply_audio_level(
+        &mut self,
+        user_id: Uuid,
+        level: f32,
+        immediate_zero: bool,
+        now: Instant,
+        state: &mut AppState,
+    ) -> bool {
+        let entry = self.vad_by_user.entry(user_id).or_insert(LevelVadState {
+            hold_deadline: None,
+        });
+
+        let speaking = if level > SPEAKING_LEVEL_THRESHOLD {
+            entry.hold_deadline = Some(now + SPEAKING_HOLD_DURATION);
+            true
+        } else if immediate_zero && level <= 0.0 {
+            entry.hold_deadline = None;
+            false
+        } else if let Some(deadline) = entry.hold_deadline {
+            if now >= deadline {
+                entry.hold_deadline = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        set_participant_speaking(state, user_id, speaking)
+    }
+
+    fn clear_local_speaking(&mut self, state: &mut AppState) {
+        if let Some(local_user_id) = state.me.as_ref().map(|u| u.id) {
+            if let Some(vad) = self.vad_by_user.get_mut(&local_user_id) {
+                vad.hold_deadline = None;
+            }
+            let _ = set_participant_speaking(state, local_user_id, false);
+        }
+    }
+
+    fn sync_active_call_from_summary(&mut self, summary: &CallSummaryDto, state: &mut AppState) {
         let Some(prev_participants) = state.active_call.as_ref().map(|a| a.participants.clone())
         else {
             return;
         };
+        let active_ids: HashSet<Uuid> = summary.participants.iter().map(|p| p.user_id).collect();
+        self.vad_by_user.retain(|uid, _| active_ids.contains(uid));
         let participants = build_participant_views(
             &summary.participants,
             &prev_participants,
@@ -1131,6 +1349,19 @@ fn resolve_user_display_name(user_id: Uuid, chat_id: Uuid, state: &AppState) -> 
     "Unknown".to_string()
 }
 
+fn set_participant_speaking(state: &mut AppState, user_id: Uuid, speaking: bool) -> bool {
+    let mut changed = false;
+    if let Some(active) = state.active_call.as_mut() {
+        for participant in &mut active.participants {
+            if participant.user_id == user_id && participant.speaking != speaking {
+                participant.speaking = speaking;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn build_participant_views(
     dtos: &[CallParticipantDto],
     previous: &[CallParticipantView],
@@ -1162,3 +1393,7 @@ fn build_participant_views(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "call_fsm_tests.rs"]
+mod tests;

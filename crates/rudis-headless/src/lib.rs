@@ -6,6 +6,7 @@
 //! system.
 
 pub mod egl;
+pub mod layout_audit;
 
 pub use egl::HeadlessGl;
 
@@ -16,10 +17,11 @@ use rudis_core::ui_contract::{
 };
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
+use rudis_media::DecodedRgba;
 use rudis_proto::{
     AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind, CallKind,
     CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto,
-    ChatMemberRole, MessageDto, ReactionDto, ServerInfoDto, UserDto, UserKind,
+    ChatMemberRole, MessageDto, ReactionDto, ServerInfoDto, UserDto, UserKind, UserSummaryDto,
 };
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
 use rudis_ui::{AuthTab, EmojiPickerTarget, SettingsTab, UiApp, Viewport};
@@ -224,6 +226,31 @@ pub fn scene_auth_login() -> UiApp {
     auth.username.set_focused(false);
     auth.password.set_value("super-secret-pw");
     auth.password.set_focused(true);
+    app
+}
+
+/// Builds the Register (`Регистрация`) auth scene with invite code field visible.
+pub fn scene_auth_register() -> UiApp {
+    let mut app = UiApp::new();
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        server_url: "https://chat.wexy-dev.ru".to_string(),
+        server_info: Some(ServerInfoDto {
+            server_name: "Домашний сервер".to_string(),
+            require_invite_code: true,
+            allow_guest_join: true,
+            max_attachment_bytes: 100 * 1024 * 1024,
+            proto_version: 1,
+        }),
+        ..AppStateSnapshot::default()
+    });
+    let auth = app.auth_screen_mut();
+    auth.set_tab(AuthTab::Register);
+    auth.server_url.set_value("https://chat.wexy-dev.ru");
+    auth.invite_code.set_value("RUDIS-2026-HOME");
+    auth.username.set_value("sergey");
+    auth.display_name.set_value("Сергей");
+    auth.password.set_value("super-secret-pw");
     app
 }
 
@@ -801,6 +828,185 @@ pub fn scene_settings_admin() -> UiApp {
         .settings_modal_mut()
         .open_on_tab(SettingsTab::Admin, &snap);
     app
+}
+
+fn synthetic_decoded_rgba(w: u32, h: u32) -> DecodedRgba {
+    let cap = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let mut rgba = Vec::with_capacity(cap);
+    for y in 0..h {
+        for x in 0..w {
+            let r = (28 + (x * 110 / w.max(1))) as u8;
+            let g = (48 + (y * 120 / h.max(1))) as u8;
+            let b = (92 + ((x + y) * 80 / (w + h).max(1))) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    DecodedRgba {
+        w,
+        h,
+        has_alpha: false,
+        rgba,
+    }
+}
+
+/// Builds the populated chat scene with an open reply banner and sidebar muted/deafened indicators.
+pub fn scene_chat_muted_deafened() -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.local_muted = true;
+    snap.local_deafened = true;
+    app.apply_snapshot(snap);
+    app.chat_feed_mut().reply_to = Some(Uuid::from_u128(0x100));
+    app
+}
+
+/// Builds the chat scene with the full-screen image lightbox open for a 1600x900 (16:9) image.
+pub fn scene_chat_lightbox() -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let img_id = Uuid::from_u128(0x200);
+    for msg in &mut snap.messages {
+        for att in &mut msg.attachments {
+            if att.id == img_id {
+                att.width = Some(1600);
+                att.height = Some(900);
+            }
+        }
+    }
+    snap.decoded_images
+        .insert(img_id, Arc::new(synthetic_decoded_rgba(1600, 900)));
+    app.apply_snapshot(snap);
+    app.chat_feed_mut().image_viewer_attachment = Some(img_id);
+    app
+}
+
+/// Builds the Settings -> Profile modal scene.
+pub fn scene_settings_profile() -> UiApp {
+    let mut app = scene_chat_filled();
+    let snap = app.snapshot().clone();
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Profile, &snap);
+    app
+}
+
+/// Builds the Settings -> Notifications & Tray modal scene.
+pub fn scene_settings_notifications() -> UiApp {
+    let mut app = scene_chat_filled();
+    let snap = app.snapshot().clone();
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::NotificationsTray, &snap);
+    app
+}
+
+/// Builds the Settings -> Admin modal scene with a 48-character static invite code
+/// and a freshly generated one-time invite code.
+pub fn scene_settings_admin_long_invite() -> UiApp {
+    let mut app = scene_settings_admin();
+    let mut snap = app.snapshot().clone();
+    if let Some(overview) = snap.admin_overview.as_mut() {
+        overview.static_invite_code =
+            "RUDIS-2026-HOME-STATIC-INVITE-CODE-48CH-01234567".to_string();
+    }
+    snap.last_created_invite_plaintext = Some("RUDIS-ONCE-9F4A-7C2E-8B1D-3A6F".to_string());
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Admin, &snap);
+    app
+}
+
+/// Builds the chat scene with the Create Group modal open and populated directory users.
+pub fn scene_create_group_modal() -> UiApp {
+    use chrono::{TimeZone, Utc};
+
+    let t = Utc
+        .with_ymd_and_hms(2026, 12, 30, 23, 50, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.directory_users = vec![
+        UserSummaryDto {
+            id: Uuid::from_u128(0x02),
+            username: Some("oleg".to_string()),
+            display_name: "Олег".to_string(),
+            kind: UserKind::Registered,
+            online: true,
+            last_seen_at: Some(t),
+        },
+        UserSummaryDto {
+            id: Uuid::from_u128(0x03),
+            username: Some("alex".to_string()),
+            display_name: "Алексей".to_string(),
+            kind: UserKind::Registered,
+            online: true,
+            last_seen_at: Some(t),
+        },
+        UserSummaryDto {
+            id: Uuid::from_u128(0x04),
+            username: None,
+            display_name: "Макс".to_string(),
+            kind: UserKind::Guest,
+            online: false,
+            last_seen_at: Some(t),
+        },
+    ];
+    app.apply_snapshot(snap);
+    app.members_search_mut().open_create_group();
+    app.members_search_mut().title_input.set_value("Команда");
+    app
+}
+
+/// All named scenes accepted by [`build_named_scene`] and `rudis-headless --scene`.
+pub const NAMED_SCENES: &[&str] = &[
+    "chat",
+    "settings-audio",
+    "settings-admin",
+    "lightbox",
+    "call",
+    "auth-guest",
+    "auth-login",
+    "auth-register",
+    "auth-error",
+    "chat-empty",
+    "chat-filled",
+    "chat-search",
+    "chat-emoji-picker",
+    "call-incoming",
+    "call-group-banner",
+    "settings-profile",
+    "settings-notifications",
+    "create-group",
+];
+
+/// Resolves a CLI scene name into a configured [`UiApp`] ready for offscreen rendering.
+pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
+    match name {
+        "chat" => Ok(scene_chat_muted_deafened()),
+        "settings-audio" => Ok(scene_settings_audio_video()),
+        "settings-admin" => Ok(scene_settings_admin_long_invite()),
+        "lightbox" => Ok(scene_chat_lightbox()),
+        "call" => Ok(scene_call_active_grid()),
+        "auth-guest" => Ok(scene_auth_guest()),
+        "auth-login" => Ok(scene_auth_login()),
+        "auth-register" => Ok(scene_auth_register()),
+        "auth-error" => Ok(scene_auth_error()),
+        "chat-empty" => Ok(scene_chat_empty()),
+        "chat-filled" => Ok(scene_chat_filled()),
+        "chat-search" => Ok(scene_chat_search()),
+        "chat-emoji-picker" => Ok(scene_chat_emoji_picker()),
+        "call-incoming" => Ok(scene_call_incoming_dm()),
+        "call-group-banner" => Ok(scene_call_group_banner()),
+        "settings-profile" => Ok(scene_settings_profile()),
+        "settings-notifications" => Ok(scene_settings_notifications()),
+        "create-group" => Ok(scene_create_group_modal()),
+        other => Err(format!(
+            "unknown scene '{other}'; expected one of: {}",
+            NAMED_SCENES.join(", ")
+        )),
+    }
 }
 
 /// Renders the Stage 0 welcome card offscreen and returns RGBA8 pixels.

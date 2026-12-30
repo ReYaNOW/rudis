@@ -8,10 +8,10 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use url::Url;
 
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, TextInput, TextInputOutcome, draw_button, draw_card,
-    rect_contains, round_px, safe_scale, snap_rect,
+    Button, ButtonState, ButtonStyle, TextInput, TextInputOutcome, apply_pointer_cursor,
+    apply_text_cursor, draw_button, draw_card, rect_contains, round_px, safe_scale, snap_rect,
 };
-use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport};
+use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent, Viewport};
 
 /// Active authentication tab on the login screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,6 +178,36 @@ impl AuthScreenState {
         self.local_error = None;
         self.probe_in_flight = false;
         self.clear_all_focus();
+    }
+
+    pub fn desired_cursor(
+        &self,
+        snapshot: &AppStateSnapshot,
+        pointer: Option<(f32, f32)>,
+    ) -> UiCursor {
+        let mut cursor = UiCursor::Default;
+        for (_, rect) in &self.layout.tab_rects {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        apply_text_cursor(self.layout.server_url_rect, pointer, &mut cursor);
+        for opt_rect in [
+            self.layout.invite_code_rect,
+            self.layout.username_rect,
+            self.layout.display_name_rect,
+            self.layout.password_rect,
+        ] {
+            if let Some(rect) = opt_rect {
+                apply_text_cursor(rect, pointer, &mut cursor);
+            }
+        }
+        let is_busy = snapshot.auth_phase == AuthPhase::Authenticating;
+        apply_pointer_cursor(
+            self.layout.submit_button_rect,
+            pointer,
+            is_busy,
+            &mut cursor,
+        );
+        cursor
     }
 
     /// Returns whether the invite code field should be shown for the current tab
@@ -501,12 +531,12 @@ impl AuthScreenState {
             label.push(
                 tab.label(),
                 if is_active {
-                    TextStyle::sans_bold(13.0, fg)
+                    TextStyle::sans_bold(13.0, fg).ellipsis()
                 } else {
-                    TextStyle::sans(13.0, fg)
+                    TextStyle::sans(13.0, fg).ellipsis()
                 },
             );
-            label.layout(ts, rect.w, s);
+            label.layout(ts, (rect.w - 8.0).max(20.0), s);
             let lx_px = round_px(
                 rect.x + ((rect.w - label.max_line_width_px() / s) * 0.5).max(0.0),
                 s,

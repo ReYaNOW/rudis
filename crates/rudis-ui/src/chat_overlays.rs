@@ -9,13 +9,187 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use url::Url;
 use uuid::Uuid;
 
-use crate::Viewport;
-use crate::chat_feed::{ChatFeedLayout, EmojiPickerTarget};
+use crate::chat_feed::{ChatFeedLayout, EmojiPickerTarget, HoverActionKind};
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, draw_button, draw_card_with_fill, round_px, safe_scale,
-    snap_dp, snap_rect,
+    Button, ButtonState, ButtonStyle, TextInput, apply_pointer_cursor, apply_text_cursor,
+    draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
 };
+use crate::{UiCursor, Viewport};
+
+/// Clickable controls inside the chat feed and its overlays for hover tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatButton {
+    HeaderVoice,
+    HeaderVideo,
+    HeaderSearch,
+    HeaderMembers,
+    EmptyNewDm,
+    EmptyNewGroup,
+    Attach,
+    AttachPhoto,
+    AttachFile,
+    Emoji,
+    Send,
+    BannerClose,
+    ViewerSave,
+    ViewerClose,
+    HoverAction(Uuid, HoverActionKind),
+}
+
+pub(crate) fn hit_chat_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option<ChatButton> {
+    let opt_hits = [
+        (layout.header_voice_rect, ChatButton::HeaderVoice),
+        (layout.header_video_rect, ChatButton::HeaderVideo),
+        (layout.header_search_rect, ChatButton::HeaderSearch),
+        (layout.header_members_rect, ChatButton::HeaderMembers),
+        (layout.banner_close_rect, ChatButton::BannerClose),
+    ];
+    for (rect, btn) in opt_hits {
+        if rect.is_some_and(|r| rect_contains(r, x, y)) {
+            return Some(btn);
+        }
+    }
+    if let Some(hit) = layout
+        .hover_actions
+        .iter()
+        .find(|h| rect_contains(h.rect, x, y))
+    {
+        return Some(ChatButton::HoverAction(hit.message_id, hit.kind));
+    }
+    for (r, btn) in [
+        (layout.attach_btn_rect, ChatButton::Attach),
+        (layout.emoji_btn_rect, ChatButton::Emoji),
+        (layout.send_btn_rect, ChatButton::Send),
+    ] {
+        if rect_contains(r, x, y) {
+            return Some(btn);
+        }
+    }
+    None
+}
+
+pub(crate) fn hit_viewer_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option<ChatButton> {
+    if layout
+        .viewer_save_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::ViewerSave)
+    } else if layout
+        .viewer_close_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::ViewerClose)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn hit_attach_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option<ChatButton> {
+    if layout
+        .attach_photo_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::AttachPhoto)
+    } else if layout
+        .attach_file_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::AttachFile)
+    } else if rect_contains(layout.attach_btn_rect, x, y) {
+        Some(ChatButton::Attach)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn hit_empty_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option<ChatButton> {
+    if layout
+        .empty_new_dm_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::EmptyNewDm)
+    } else if layout
+        .empty_new_group_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::EmptyNewGroup)
+    } else {
+        None
+    }
+}
+
+/// Measures the minimum logical width (dp) needed for [`draw_button`] to fit
+/// `label` (plus optional 16 dp icon and 8 dp gap) on a single line without
+/// overflowing or wrapping.
+pub(crate) fn measure_button_width(
+    ts: &mut TextSystem,
+    label: &str,
+    has_icon: bool,
+    is_primary: bool,
+    min_w: f32,
+    scale: f32,
+) -> f32 {
+    let s = safe_scale(scale);
+    let icon_w = if has_icon { 16.0 } else { 0.0 };
+    let gap = if has_icon && !label.is_empty() {
+        8.0
+    } else {
+        0.0
+    };
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        let style = if is_primary {
+            TextStyle::sans_bold(14.0, palette::TEXT)
+        } else {
+            TextStyle::sans(14.0, palette::TEXT)
+        };
+        let mut p = Paragraph::new(Wrap::Words);
+        p.push(label, style);
+        p.layout(ts, 10_000.0, s);
+        (p.max_line_width_px() / s).ceil()
+    };
+    (icon_w + gap + text_w + 26.0).ceil().max(min_w)
+}
+
+/// Image texture and natural pixel dimensions passed to the lightbox viewer.
+pub(crate) struct ViewerImage {
+    pub tex_id: TextureId,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub allow_upscale: bool,
+}
+
+/// Computes an aspect-fit, centered destination rectangle inside `avail` for an
+/// image of `(src_w, src_h)` pixels. When `allow_upscale` is `false`, images
+/// smaller than `avail` are kept at 1:1 physical pixel size instead of being
+/// stretched.
+pub(crate) fn fit_image_rect(
+    avail: Rect,
+    src_w: u32,
+    src_h: u32,
+    allow_upscale: bool,
+    scale: f32,
+) -> Rect {
+    let s = safe_scale(scale);
+    if src_w == 0 || src_h == 0 || avail.w <= 0.0 || avail.h <= 0.0 {
+        return snap_rect(avail, s);
+    }
+    let nat_w = src_w as f32 / s;
+    let nat_h = src_h as f32 / s;
+    let raw_fit = (avail.w / nat_w).min(avail.h / nat_h);
+    let fit = if allow_upscale {
+        raw_fit
+    } else {
+        raw_fit.min(1.0)
+    };
+    let draw_w = (nat_w * fit).clamp(1.0, avail.w);
+    let draw_h = (nat_h * fit).clamp(1.0, avail.h);
+    let dx = avail.x + (avail.w - draw_w) * 0.5;
+    let dy = avail.y + (avail.h - draw_h) * 0.5;
+    snap_rect(Rect::new(dx, dy, draw_w, draw_h), s)
+}
 
 /// Exact 64 vendored emojis matching `crates/rudis-text/assets/emoji/manifest.txt`.
 pub const VENDORED_EMOJIS: [&str; 64] = [
@@ -220,6 +394,7 @@ fn push_text_with_safe_links(segment: &str, out: &mut Vec<InlineToken>) {
 
 pub(crate) fn render_chat_header(
     layout: &mut ChatFeedLayout,
+    hovered_btn: Option<ChatButton>,
     list: &mut DrawList,
     ts: &mut TextSystem,
     icons: &mut IconRasterizer,
@@ -245,13 +420,27 @@ pub(crate) fn render_chat_header(
 
     let btn_h = 30.0;
     let btn_y = snap_dp(header.y + (header_h - btn_h) * 0.5, s);
+    let members_w = measure_button_width(ts, "Участники", true, false, 108.0, s);
+    let search_w = measure_button_width(ts, "Поиск", true, false, 82.0, s);
+    let video_w = measure_button_width(ts, "Видео", true, false, 82.0, s);
+    let voice_w = measure_button_width(ts, "Голос", true, false, 80.0, s);
+
     let members_r = snap_rect(
-        Rect::new(header.right() - 14.0 - 108.0, btn_y, 108.0, btn_h),
+        Rect::new(header.right() - 14.0 - members_w, btn_y, members_w, btn_h),
         s,
     );
-    let search_r = snap_rect(Rect::new(members_r.x - 6.0 - 82.0, btn_y, 82.0, btn_h), s);
-    let video_r = snap_rect(Rect::new(search_r.x - 6.0 - 82.0, btn_y, 82.0, btn_h), s);
-    let voice_r = snap_rect(Rect::new(video_r.x - 6.0 - 80.0, btn_y, 80.0, btn_h), s);
+    let search_r = snap_rect(
+        Rect::new(members_r.x - 6.0 - search_w, btn_y, search_w, btn_h),
+        s,
+    );
+    let video_r = snap_rect(
+        Rect::new(search_r.x - 6.0 - video_w, btn_y, video_w, btn_h),
+        s,
+    );
+    let voice_r = snap_rect(
+        Rect::new(video_r.x - 6.0 - voice_w, btn_y, voice_w, btn_h),
+        s,
+    );
 
     layout.header_members_rect = Some(members_r);
     layout.header_search_rect = Some(search_r);
@@ -298,11 +487,16 @@ pub(crate) fn render_chat_header(
         ts.draw_paragraph(list, &sp, text_x, snap_dp(header.y + 28.0, s));
     }
 
-    for (rect, label, icon) in [
-        (voice_r, "Голос", Icon::Phone),
-        (video_r, "Видео", Icon::Video),
-        (search_r, "Поиск", Icon::Search),
-        (members_r, "Участники", Icon::Users),
+    for (rect, btn_id, label, icon) in [
+        (voice_r, ChatButton::HeaderVoice, "Голос", Icon::Phone),
+        (video_r, ChatButton::HeaderVideo, "Видео", Icon::Video),
+        (search_r, ChatButton::HeaderSearch, "Поиск", Icon::Search),
+        (
+            members_r,
+            ChatButton::HeaderMembers,
+            "Участники",
+            Icon::Users,
+        ),
     ] {
         draw_button(
             list,
@@ -313,7 +507,10 @@ pub(crate) fn render_chat_header(
                 label,
                 icon: Some(icon),
                 style: ButtonStyle::Ghost,
-                state: ButtonState::default(),
+                state: ButtonState {
+                    hovered: hovered_btn == Some(btn_id),
+                    ..ButtonState::default()
+                },
             },
             s,
         );
@@ -322,13 +519,17 @@ pub(crate) fn render_chat_header(
 
 pub(crate) fn render_no_chat_selected(
     layout: &mut ChatFeedLayout,
+    hovered_btn: Option<ChatButton>,
     list: &mut DrawList,
     ts: &mut TextSystem,
     icons: &mut IconRasterizer,
     area: Rect,
 ) {
     let s = safe_scale(list.scale());
-    let cw = 380.0f32.min((area.w - 40.0).max(200.0));
+    let dm_min = measure_button_width(ts, "Новый диалог", true, true, 140.0, s);
+    let grp_min = measure_button_width(ts, "Новая группа", true, false, 140.0, s);
+    let min_card_w = (dm_min + grp_min + 44.0).max(380.0);
+    let cw = min_card_w.min((area.w - 40.0).max(200.0));
     let ch = 186.0;
     let card = snap_rect(
         Rect::new(
@@ -391,7 +592,10 @@ pub(crate) fn render_no_chat_selected(
             label: "Новый диалог",
             icon: Some(Icon::Plus),
             style: ButtonStyle::Primary,
-            state: ButtonState::default(),
+            state: ButtonState {
+                hovered: hovered_btn == Some(ChatButton::EmptyNewDm),
+                ..ButtonState::default()
+            },
         },
         s,
     );
@@ -404,7 +608,10 @@ pub(crate) fn render_no_chat_selected(
             label: "Новая группа",
             icon: Some(Icon::Users),
             style: ButtonStyle::Secondary,
-            state: ButtonState::default(),
+            state: ButtonState {
+                hovered: hovered_btn == Some(ChatButton::EmptyNewGroup),
+                ..ButtonState::default()
+            },
         },
         s,
     );
@@ -412,12 +619,15 @@ pub(crate) fn render_no_chat_selected(
 
 pub(crate) fn render_attach_menu(
     layout: &mut ChatFeedLayout,
+    hovered_btn: Option<ChatButton>,
     list: &mut DrawList,
     ts: &mut TextSystem,
     icons: &mut IconRasterizer,
 ) {
     let s = safe_scale(list.scale());
-    let menu_w = 196.0;
+    let photo_w = measure_button_width(ts, "Фото (WebP)", true, false, 160.0, s);
+    let file_w = measure_button_width(ts, "Как файл", true, false, 160.0, s);
+    let menu_w = (photo_w.max(file_w) + 12.0).max(196.0);
     let menu_h = 84.0;
     let anchor = layout.attach_btn_rect;
     let card = snap_rect(
@@ -446,7 +656,10 @@ pub(crate) fn render_attach_menu(
             label: "Фото (WebP)",
             icon: Some(Icon::Image),
             style: ButtonStyle::Ghost,
-            state: ButtonState::default(),
+            state: ButtonState {
+                hovered: hovered_btn == Some(ChatButton::AttachPhoto),
+                ..ButtonState::default()
+            },
         },
         s,
     );
@@ -459,7 +672,10 @@ pub(crate) fn render_attach_menu(
             label: "Как файл",
             icon: Some(Icon::File),
             style: ButtonStyle::Ghost,
-            state: ButtonState::default(),
+            state: ButtonState {
+                hovered: hovered_btn == Some(ChatButton::AttachFile),
+                ..ButtonState::default()
+            },
         },
         s,
     );
@@ -534,11 +750,12 @@ pub(crate) fn render_emoji_picker(
 
 pub(crate) fn render_image_viewer_shell(
     layout: &mut ChatFeedLayout,
+    hovered_btn: Option<ChatButton>,
     list: &mut DrawList,
     ts: &mut TextSystem,
     icons: &mut IconRasterizer,
     name: &str,
-    tex: Option<TextureId>,
+    img: Option<ViewerImage>,
     viewport: Viewport,
 ) {
     let s = safe_scale(viewport.scale);
@@ -558,7 +775,12 @@ pub(crate) fn render_image_viewer_shell(
     draw_card_with_fill(list, card, 12.0, palette::SURFACE, palette::BORDER, s);
 
     let close_r = snap_rect(Rect::new(card.right() - 40.0, card.y + 10.0, 28.0, 28.0), s);
-    let save_r = snap_rect(Rect::new(close_r.x - 110.0, card.y + 10.0, 102.0, 28.0), s);
+    let save_w = measure_button_width(ts, "Скачать", true, false, 96.0, s);
+    let save_r = snap_rect(
+        Rect::new(close_r.x - 8.0 - save_w, card.y + 10.0, save_w, 28.0),
+        s,
+    );
+    layout.viewer_card_rect = Some(card);
     layout.viewer_close_rect = Some(close_r);
     layout.viewer_save_rect = Some(save_r);
 
@@ -581,7 +803,10 @@ pub(crate) fn render_image_viewer_shell(
             label: "Скачать",
             icon: Some(Icon::Download),
             style: ButtonStyle::Secondary,
-            state: ButtonState::default(),
+            state: ButtonState {
+                hovered: hovered_btn == Some(ChatButton::ViewerSave),
+                ..ButtonState::default()
+            },
         },
         s,
     );
@@ -592,19 +817,25 @@ pub(crate) fn render_image_viewer_shell(
         close_r,
         Icon::Close,
         IconPillStyle {
-            hovered: false,
+            hovered: hovered_btn == Some(ChatButton::ViewerClose),
             pressed: false,
-            color: palette::TEXT_SECONDARY,
+            color: if hovered_btn == Some(ChatButton::ViewerClose) {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            },
         },
     );
 
-    let img_r = snap_rect(
+    let img_area = snap_rect(
         Rect::new(card.x + 16.0, card.y + 48.0, card.w - 32.0, card.h - 64.0),
         s,
     );
-    list.rounded_rect(img_r, [8.0; 4], palette::CODE_BG);
-    if let Some(tid) = tex {
-        list.image(img_r, tid, [0.0, 0.0, 1.0, 1.0], 8.0, 1.0);
+    list.rounded_rect(img_area, [8.0; 4], palette::CODE_BG);
+    if let Some(vimg) = img {
+        let dst = fit_image_rect(img_area, vimg.src_w, vimg.src_h, vimg.allow_upscale, s);
+        let radius = 8.0f32.min(dst.w * 0.5).min(dst.h * 0.5);
+        list.image(dst, vimg.tex_id, [0.0, 0.0, 1.0, 1.0], radius, 1.0);
     }
 }
 
@@ -614,9 +845,15 @@ pub(crate) fn render_file_card(
     icons: &mut IconRasterizer,
     att: &AttachmentDto,
     rect: Rect,
+    hovered: bool,
 ) {
     let s = safe_scale(list.scale());
-    draw_card_with_fill(list, rect, 10.0, palette::SURFACE, palette::BORDER, s);
+    let (fill, border) = if hovered {
+        (Color::hex(0x3B3E4D), palette::ACCENT_FOCUS)
+    } else {
+        (palette::SURFACE, palette::BORDER)
+    };
+    draw_card_with_fill(list, rect, 10.0, fill, border, s);
     let icon_r = snap_rect(
         Rect::new(rect.x + 12.0, rect.y + (rect.h - 20.0) * 0.5, 20.0, 20.0),
         s,
@@ -707,4 +944,252 @@ pub(crate) fn format_bytes(bytes: i64) -> String {
     } else {
         format!("{:.0} Б", b)
     }
+}
+
+pub(crate) struct ComposerRenderState<'a> {
+    pub layout: &'a mut ChatFeedLayout,
+    pub composer: &'a mut TextInput,
+    pub local_error: Option<&'a str>,
+    pub reply_to: Option<Uuid>,
+    pub editing_message_id: Option<Uuid>,
+    pub attach_menu_open: bool,
+    pub emoji_picker_open: bool,
+    pub hovered_btn: Option<ChatButton>,
+}
+
+pub(crate) fn render_composer_bar(
+    state: ComposerRenderState<'_>,
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    snapshot: &AppStateSnapshot,
+    chat_id: Uuid,
+    rect: Rect,
+) {
+    let s = safe_scale(list.scale());
+    list.rect(rect, palette::BG);
+    list.rect(
+        snap_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), s),
+        palette::BORDER,
+    );
+
+    let mut bar_y = rect.y + 8.0;
+    let banner_info = if let Some(err) = state.local_error {
+        Some((err.to_string(), palette::ERROR))
+    } else if state.editing_message_id.is_some() {
+        Some((
+            "Редактирование сообщения".to_string(),
+            palette::TEXT_SECONDARY,
+        ))
+    } else if let Some(reply_id) = state.reply_to {
+        let snippet = snapshot
+            .messages
+            .iter()
+            .find(|m| m.id == reply_id)
+            .map(|m| m.body.as_str())
+            .unwrap_or("сообщение");
+        Some((format!("Ответ: {snippet}"), palette::TEXT_SECONDARY))
+    } else {
+        let pending_count = snapshot
+            .pending_uploads
+            .iter()
+            .filter(|a| a.chat_id == chat_id)
+            .count();
+        if pending_count > 0 {
+            Some((
+                format!("Прикреплено файлов: {pending_count}"),
+                palette::TEXT_SECONDARY,
+            ))
+        } else {
+            None
+        }
+    };
+
+    if let Some((txt, txt_color)) = banner_info {
+        let br = snap_rect(
+            Rect::new(rect.x + 16.0, bar_y, (rect.w - 32.0).max(80.0), 24.0),
+            s,
+        );
+        draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
+        let mut bp = Paragraph::new(Wrap::Words);
+        bp.push(&txt, TextStyle::sans(12.0, txt_color).ellipsis());
+        bp.layout(ts, (br.w - 36.0).max(40.0), s);
+        ts.draw_paragraph(list, &bp, snap_dp(br.x + 8.0, s), snap_dp(br.y + 4.0, s));
+
+        let close_r = snap_rect(Rect::new(br.right() - 22.0, br.y + 2.0, 20.0, 20.0), s);
+        state.layout.banner_close_rect = Some(close_r);
+        let close_hovered = state.hovered_btn == Some(ChatButton::BannerClose);
+        draw_icon_pill(
+            list,
+            ts,
+            icons,
+            close_r,
+            Icon::Close,
+            IconPillStyle {
+                hovered: close_hovered,
+                pressed: false,
+                color: if close_hovered {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_MUTED
+                },
+            },
+        );
+        bar_y += 30.0;
+    }
+
+    let row_h = 38.0;
+    let send_label = if state.editing_message_id.is_some() {
+        "Сохранить"
+    } else {
+        "Отправить"
+    };
+    let attach_r = snap_rect(Rect::new(rect.x + 14.0, bar_y + 2.0, 34.0, 34.0), s);
+    let send_w = measure_button_width(ts, send_label, true, true, 108.0, s);
+    let send_r = snap_rect(
+        Rect::new(rect.right() - 14.0 - send_w, bar_y, send_w, row_h),
+        s,
+    );
+    let emoji_r = snap_rect(Rect::new(send_r.x - 8.0 - 34.0, bar_y + 2.0, 34.0, 34.0), s);
+    let input_x = attach_r.right() + 8.0;
+    let input_w = (emoji_r.x - 8.0 - input_x).max(80.0);
+    let input_r = snap_rect(Rect::new(input_x, bar_y, input_w, row_h), s);
+
+    state.layout.attach_btn_rect = attach_r;
+    state.layout.composer_input_rect = input_r;
+    state.layout.emoji_btn_rect = emoji_r;
+    state.layout.send_btn_rect = send_r;
+
+    let attach_hovered = state.attach_menu_open || state.hovered_btn == Some(ChatButton::Attach);
+    draw_icon_pill(
+        list,
+        ts,
+        icons,
+        attach_r,
+        Icon::Clip,
+        IconPillStyle {
+            hovered: attach_hovered,
+            pressed: false,
+            color: if attach_hovered {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        },
+    );
+    state.composer.render(list, ts, input_r, s);
+    let emoji_hovered = state.emoji_picker_open || state.hovered_btn == Some(ChatButton::Emoji);
+    draw_icon_pill(
+        list,
+        ts,
+        icons,
+        emoji_r,
+        Icon::Smile,
+        IconPillStyle {
+            hovered: emoji_hovered,
+            pressed: false,
+            color: if emoji_hovered {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        },
+    );
+    draw_button(
+        list,
+        ts,
+        icons,
+        send_r,
+        Button {
+            label: send_label,
+            icon: Some(Icon::Send),
+            style: ButtonStyle::Primary,
+            state: ButtonState {
+                hovered: state.hovered_btn == Some(ChatButton::Send),
+                ..ButtonState::default()
+            },
+        },
+        s,
+    );
+}
+
+pub(crate) fn chat_feed_desired_cursor(
+    layout: &ChatFeedLayout,
+    pointer: Option<(f32, f32)>,
+) -> UiCursor {
+    let mut cursor = UiCursor::Default;
+    for rect in [
+        layout.empty_new_dm_rect,
+        layout.empty_new_group_rect,
+        layout.header_voice_rect,
+        layout.header_video_rect,
+        layout.header_search_rect,
+        layout.header_members_rect,
+        layout.banner_close_rect,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        apply_pointer_cursor(rect, pointer, false, &mut cursor);
+    }
+    apply_text_cursor(layout.composer_input_rect, pointer, &mut cursor);
+    for rect in [
+        layout.attach_btn_rect,
+        layout.emoji_btn_rect,
+        layout.send_btn_rect,
+    ] {
+        apply_pointer_cursor(rect, pointer, false, &mut cursor);
+    }
+    if pointer.is_some_and(|(x, y)| rect_contains(layout.feed_viewport_rect, x, y)) {
+        for hit in &layout.hover_actions {
+            apply_pointer_cursor(hit.rect, pointer, false, &mut cursor);
+        }
+        for (rect, _) in &layout.link_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (_, _, rect) in &layout.reaction_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (_, rect) in &layout.image_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (_, _, rect) in &layout.file_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+    }
+    cursor
+}
+
+pub(crate) fn chat_overlays_desired_cursor(
+    layout: &ChatFeedLayout,
+    image_viewer_open: bool,
+    emoji_picker_open: bool,
+    attach_menu_open: bool,
+    pointer: Option<(f32, f32)>,
+) -> UiCursor {
+    let mut cursor = UiCursor::Default;
+    if image_viewer_open {
+        if let Some(rect) = layout.viewer_save_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(rect) = layout.viewer_close_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        return cursor;
+    }
+    if emoji_picker_open {
+        for (_, rect) in &layout.emoji_cells {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        return cursor;
+    }
+    if attach_menu_open {
+        if let Some(rect) = layout.attach_photo_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(rect) = layout.attach_file_rect {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+    }
+    cursor
 }

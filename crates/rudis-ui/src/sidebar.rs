@@ -10,10 +10,10 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::widgets::{
-    ScrollArea, TextInput, TextInputOutcome, rect_contains, round_px, safe_scale, snap_dp,
-    snap_rect,
+    ScrollArea, TextInput, TextInputOutcome, apply_pointer_cursor, apply_text_cursor,
+    rect_contains, round_px, safe_scale, snap_dp, snap_rect,
 };
-use crate::{ElementState, MouseButtonKind, UiAction, UiInputEvent};
+use crate::{ElementState, MouseButtonKind, UiAction, UiCursor, UiInputEvent};
 
 /// Default logical width of the left sidebar column.
 pub const SIDEBAR_WIDTH_DP: f32 = 290.0;
@@ -86,6 +86,29 @@ impl SidebarState {
             pressed_button: None,
             layout: SidebarLayout::default(),
         }
+    }
+
+    pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        let mut cursor = UiCursor::Default;
+        apply_text_cursor(self.layout.search_rect, pointer, &mut cursor);
+        for rect in [
+            self.layout.new_dm_rect,
+            self.layout.new_group_rect,
+            self.layout.mute_rect,
+            self.layout.deafen_rect,
+            self.layout.settings_rect,
+        ] {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(leave_rect) = self.layout.mini_call_leave_rect {
+            apply_pointer_cursor(leave_rect, pointer, false, &mut cursor);
+        }
+        if pointer.is_some_and(|(x, y)| rect_contains(self.layout.list_viewport_rect, x, y)) {
+            for (_, row) in &self.layout.chat_rows {
+                apply_pointer_cursor(*row, pointer, false, &mut cursor);
+            }
+        }
+        cursor
     }
 
     pub fn layout(&self) -> &SidebarLayout {
@@ -352,13 +375,12 @@ impl SidebarState {
                             actions.push(UiAction::Core(CoreCommand::LeaveCall));
                         }
                         SidebarButton::Mute => {
-                            let muted = snapshot.active_call.as_ref().is_some_and(|c| c.muted);
-                            actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
+                            let next_muted = !snapshot.is_muted();
+                            actions.push(UiAction::Core(CoreCommand::SetMuted(next_muted)));
                         }
                         SidebarButton::Deafen => {
-                            let deafened =
-                                snapshot.active_call.as_ref().is_some_and(|c| c.deafened);
-                            actions.push(UiAction::Core(CoreCommand::SetDeafened(!deafened)));
+                            let next_deafened = !snapshot.is_deafened();
+                            actions.push(UiAction::Core(CoreCommand::SetDeafened(next_deafened)));
                         }
                     }
                     return (actions, outcome);
@@ -477,6 +499,7 @@ impl SidebarState {
         ) / s;
         ts.draw_paragraph(list, &title, snap_dp(badge.right() + 10.0, s), ty);
 
+        let dm_hovered = self.hovered_button == Some(SidebarButton::NewDm);
         draw_icon_pill(
             list,
             ts,
@@ -484,11 +507,16 @@ impl SidebarState {
             layout.new_dm_rect,
             Icon::Plus,
             IconPillStyle {
-                hovered: self.hovered_button == Some(SidebarButton::NewDm),
+                hovered: dm_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::NewDm),
-                color: palette::TEXT_SECONDARY,
+                color: if dm_hovered {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
             },
         );
+        let grp_hovered = self.hovered_button == Some(SidebarButton::NewGroup);
         draw_icon_pill(
             list,
             ts,
@@ -496,9 +524,13 @@ impl SidebarState {
             layout.new_group_rect,
             Icon::Users,
             IconPillStyle {
-                hovered: self.hovered_button == Some(SidebarButton::NewGroup),
+                hovered: grp_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::NewGroup),
-                color: palette::TEXT_SECONDARY,
+                color: if grp_hovered {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
             },
         );
     }
@@ -743,7 +775,7 @@ impl SidebarState {
             .as_deref()
             .unwrap_or("Нет сообщений");
         let preview_w = (right_cursor - text_x).max(30.0);
-        let mut prev_p = Paragraph::new(Wrap::Words);
+        let mut prev_p = Paragraph::new(Wrap::Chars);
         prev_p.push(
             preview,
             TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
@@ -901,9 +933,24 @@ impl SidebarState {
         st_p.layout(ts, text_w, s);
         ts.draw_paragraph(list, &st_p, text_x, snap_dp(bar_y + 29.0, s));
 
-        let muted = snapshot.active_call.as_ref().is_some_and(|c| c.muted);
-        let deafened = snapshot.active_call.as_ref().is_some_and(|c| c.deafened);
+        let muted = snapshot.is_muted();
+        let deafened = snapshot.is_deafened();
+        let mute_hovered = self.hovered_button == Some(SidebarButton::Mute);
+        let mute_pressed = self.pressed_button == Some(SidebarButton::Mute);
+        let deafen_hovered = self.hovered_button == Some(SidebarButton::Deafen);
+        let deafen_pressed = self.pressed_button == Some(SidebarButton::Deafen);
+        let settings_hovered = self.hovered_button == Some(SidebarButton::Settings);
 
+        if muted {
+            let bg = if mute_pressed {
+                palette::ERROR.with_alpha(0.32)
+            } else if mute_hovered {
+                palette::ERROR.with_alpha(0.24)
+            } else {
+                palette::ERROR.with_alpha(0.16)
+            };
+            list.rounded_rect(layout.mute_rect, [7.0; 4], bg);
+        }
         draw_icon_pill(
             list,
             ts,
@@ -911,15 +958,27 @@ impl SidebarState {
             layout.mute_rect,
             if muted { Icon::MicOff } else { Icon::Mic },
             IconPillStyle {
-                hovered: self.hovered_button == Some(SidebarButton::Mute),
-                pressed: self.pressed_button == Some(SidebarButton::Mute),
+                hovered: !muted && mute_hovered,
+                pressed: !muted && mute_pressed,
                 color: if muted {
                     palette::ERROR
+                } else if mute_hovered {
+                    palette::TEXT
                 } else {
                     palette::TEXT_SECONDARY
                 },
             },
         );
+        if deafened {
+            let bg = if deafen_pressed {
+                palette::ERROR.with_alpha(0.32)
+            } else if deafen_hovered {
+                palette::ERROR.with_alpha(0.24)
+            } else {
+                palette::ERROR.with_alpha(0.16)
+            };
+            list.rounded_rect(layout.deafen_rect, [7.0; 4], bg);
+        }
         draw_icon_pill(
             list,
             ts,
@@ -931,10 +990,12 @@ impl SidebarState {
                 Icon::Headphones
             },
             IconPillStyle {
-                hovered: self.hovered_button == Some(SidebarButton::Deafen),
-                pressed: self.pressed_button == Some(SidebarButton::Deafen),
+                hovered: !deafened && deafen_hovered,
+                pressed: !deafened && deafen_pressed,
                 color: if deafened {
                     palette::ERROR
+                } else if deafen_hovered {
+                    palette::TEXT
                 } else {
                     palette::TEXT_SECONDARY
                 },
@@ -947,9 +1008,13 @@ impl SidebarState {
             layout.settings_rect,
             Icon::Settings,
             IconPillStyle {
-                hovered: self.hovered_button == Some(SidebarButton::Settings),
+                hovered: settings_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::Settings),
-                color: palette::TEXT_SECONDARY,
+                color: if settings_hovered {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
             },
         );
     }

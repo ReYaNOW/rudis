@@ -66,18 +66,52 @@ impl SoundPlayer {
         self.headless || crate::is_headless()
     }
 
-    /// Plays the built-in short message notification chime on a short-lived
-    /// background thread. No-op in headless mode or when no audio device exists.
-    pub fn play_message_sound(&self) {
+    fn play_oneshot_wav(&self, thread_name: &str, synthesize: fn() -> Vec<u8>) {
         if self.is_headless() {
             return;
         }
-        let wav = synthesize_message_wav();
-        if let Ok(worker) = crate::spawn_named("rudis-sound-notify", move || {
+        let wav = synthesize();
+        if let Ok(worker) = crate::spawn_named(thread_name, move || {
             play_wav_once(wav);
         }) {
             crate::reap_unit_thread(worker);
         }
+    }
+
+    /// Plays the built-in short message notification chime on a short-lived
+    /// background thread. No-op in headless mode or when no audio device exists.
+    pub fn play_message_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-notify", synthesize_message_wav);
+    }
+
+    /// Plays a soft descending two-tone click when muting the microphone.
+    pub fn play_mute_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-mute", synthesize_mute_wav);
+    }
+
+    /// Plays a soft ascending two-tone click when unmuting the microphone.
+    pub fn play_unmute_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-unmute", synthesize_unmute_wav);
+    }
+
+    /// Plays a deeper descending two-tone click when deafening audio.
+    pub fn play_deafen_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-deafen", synthesize_deafen_wav);
+    }
+
+    /// Plays a deeper ascending two-tone click when undeafening audio.
+    pub fn play_undeafen_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-undeafen", synthesize_undeafen_wav);
+    }
+
+    /// Plays a warm ascending chime when joining a call.
+    pub fn play_call_join_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-call-join", synthesize_call_join_wav);
+    }
+
+    /// Plays a soft descending chime when leaving a call.
+    pub fn play_call_leave_sound(&self) {
+        self.play_oneshot_wav("rudis-sound-call-leave", synthesize_call_leave_wav);
     }
 
     fn lock_ringtone(&self) -> MutexGuard<'_, Option<ActiveRingtone>> {
@@ -228,6 +262,76 @@ fn synthesize_ringtone_wav() -> Vec<u8> {
     encode_pcm16_wav(&samples, SAMPLE_RATE)
 }
 
+/// Synthesizes a soft descending two-tone click (~520 Hz -> ~370 Hz, ~110 ms).
+fn synthesize_mute_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(520.0, 55), (370.0, 55)], 0.22)
+}
+
+/// Synthesizes a soft ascending two-tone click (~370 Hz -> ~560 Hz, ~110 ms).
+fn synthesize_unmute_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(370.0, 55), (560.0, 55)], 0.22)
+}
+
+/// Synthesizes a deeper descending two-tone click (~420 Hz -> ~260 Hz, ~130 ms).
+fn synthesize_deafen_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(420.0, 65), (260.0, 65)], 0.22)
+}
+
+/// Synthesizes a deeper ascending two-tone click (~260 Hz -> ~440 Hz, ~130 ms).
+fn synthesize_undeafen_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(260.0, 65), (440.0, 65)], 0.22)
+}
+
+/// Synthesizes a warm ascending triad chime (523 -> 659 -> 784 Hz, ~220 ms).
+fn synthesize_call_join_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(523.25, 70), (659.25, 70), (783.99, 80)], 0.22)
+}
+
+/// Synthesizes a soft descending chime (659 -> 440 Hz, ~200 ms).
+fn synthesize_call_leave_wav() -> Vec<u8> {
+    synthesize_tone_sequence(&[(659.25, 95), (440.0, 105)], 0.22)
+}
+
+fn synthesize_tone_sequence(notes: &[(f32, u32)], gain: f32) -> Vec<u8> {
+    let total_samples: usize = notes
+        .iter()
+        .map(|&(_, ms)| (SAMPLE_RATE as usize * ms as usize) / 1000)
+        .sum();
+    let mut samples = Vec::with_capacity(total_samples);
+
+    for &(freq, ms) in notes {
+        let seg_len = (SAMPLE_RATE as usize * ms as usize) / 1000;
+        for local_i in 0..seg_len {
+            let env = smooth_envelope(local_i, seg_len);
+            let t = local_i as f32 / SAMPLE_RATE as f32;
+            let phase = 2.0 * std::f32::consts::PI * freq * t;
+            let wave = 0.85 * phase.sin() + 0.15 * (2.0 * phase).sin();
+            let value = (wave * env * gain).clamp(-1.0, 1.0);
+            samples.push((value * i16::MAX as f32) as i16);
+        }
+    }
+
+    encode_pcm16_wav(&samples, SAMPLE_RATE)
+}
+
+fn smooth_envelope(index: usize, length: usize) -> f32 {
+    if length <= 1 {
+        return 0.0;
+    }
+    let attack = (length / 6).max(1);
+    let release = (length / 3).max(1);
+    if index < attack {
+        let frac = index as f32 / attack as f32;
+        0.5 * (1.0 - (std::f32::consts::PI * frac).cos())
+    } else if index + release >= length {
+        let rem = length.saturating_sub(1).saturating_sub(index);
+        let frac = rem as f32 / release as f32;
+        0.5 * (1.0 - (std::f32::consts::PI * frac).cos())
+    } else {
+        1.0
+    }
+}
+
 fn envelope(index: usize, length: usize) -> f32 {
     if length == 0 {
         return 0.0;
@@ -347,5 +451,69 @@ mod tests {
                 .all(|cancel| cancel.load(Ordering::Acquire)),
             "all ringtone cancel flags must be set to true after stop_ringtone"
         );
+    }
+
+    #[test]
+    fn ui_sound_wavs_have_valid_headers_samples_and_no_clipping() {
+        let clips: [(&str, Vec<u8>); 6] = [
+            ("mute", synthesize_mute_wav()),
+            ("unmute", synthesize_unmute_wav()),
+            ("deafen", synthesize_deafen_wav()),
+            ("undeafen", synthesize_undeafen_wav()),
+            ("call_join", synthesize_call_join_wav()),
+            ("call_leave", synthesize_call_leave_wav()),
+        ];
+
+        for (name, wav) in clips {
+            assert!(wav.len() > 44, "{name} WAV must contain header and samples");
+            assert_eq!(&wav[0..4], b"RIFF", "{name} missing RIFF header");
+            assert_eq!(&wav[8..12], b"WAVE", "{name} missing WAVE header");
+            assert_eq!(&wav[12..16], b"fmt ", "{name} missing fmt chunk");
+            assert_eq!(&wav[36..40], b"data", "{name} missing data chunk");
+
+            let pcm = &wav[44..];
+            assert!(
+                !pcm.is_empty() && pcm.len().is_multiple_of(2),
+                "{name} invalid PCM length"
+            );
+
+            let mut max_abs: i32 = 0;
+            for pair in pcm.chunks_exact(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                max_abs = max_abs.max(i32::from(sample).abs());
+            }
+            assert!(
+                max_abs > 100,
+                "{name} samples should be audible (non-silent)"
+            );
+            assert!(
+                max_abs < i32::from(i16::MAX),
+                "{name} samples must not clip (max_abs={max_abs})"
+            );
+
+            let decoded = Decoder::new_wav(Cursor::new(wav)).unwrap();
+            assert_eq!(decoded.channels(), 1, "{name} should be mono");
+            assert_eq!(
+                decoded.sample_rate(),
+                SAMPLE_RATE,
+                "{name} sample rate mismatch"
+            );
+            assert!(
+                decoded.take(16).count() == 16,
+                "{name} should decode samples"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_player_ui_sounds_are_safe_noops() {
+        let player = SoundPlayer::headless();
+        assert!(player.is_headless());
+        player.play_mute_sound();
+        player.play_unmute_sound();
+        player.play_deafen_sound();
+        player.play_undeafen_sound();
+        player.play_call_join_sound();
+        player.play_call_leave_sound();
     }
 }

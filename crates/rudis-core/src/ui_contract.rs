@@ -177,6 +177,7 @@ impl Default for ClientSettingsView {
 pub struct AppStateSnapshot {
     pub revision: u64,
     pub auth_phase: AuthPhase,
+    pub restoring_session: bool,
     pub ws_state: WsConnectionState,
     pub server_url: String,
     pub server_info: Option<ServerInfoDto>,
@@ -199,6 +200,8 @@ pub struct AppStateSnapshot {
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
     pub active_call: Option<ActiveCallState>,
     pub incoming_call: Option<IncomingCallState>,
+    pub local_muted: bool,
+    pub local_deafened: bool,
     pub local_mic_level: f32,
     pub connection_quality: ConnectionQuality,
     pub livekit_degraded: bool,
@@ -214,6 +217,20 @@ pub struct AppStateSnapshot {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+}
+
+impl AppStateSnapshot {
+    /// Returns the user's current microphone mute state (both in-call and outside a call).
+    #[must_use]
+    pub const fn is_muted(&self) -> bool {
+        self.local_muted
+    }
+
+    /// Returns the user's current deafen state (both in-call and outside a call).
+    #[must_use]
+    pub const fn is_deafened(&self) -> bool {
+        self.local_deafened
+    }
 }
 
 /// Complete closed set of commands sent from `rudis-ui` to `rudis-core`.

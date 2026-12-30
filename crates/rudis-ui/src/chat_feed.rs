@@ -4,10 +4,12 @@
 //! emoji reactions, RBAC hover actions (Spec §4.3), composer with attachment
 //! menu, and 64-emoji vendored picker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rudis_core::ui_contract::{AppStateSnapshot, ChatSummaryView, CoreCommand};
+use rudis_core::ui_contract::{
+    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand,
+};
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
 use rudis_proto::{
@@ -16,23 +18,26 @@ use rudis_proto::{
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::chat_overlays::{
+    ChatButton, ComposerRenderState, ViewerImage, chat_feed_desired_cursor,
+    chat_overlays_desired_cursor, estimate_message_height, find_attachment, format_bytes,
+    hit_attach_button, hit_chat_button, hit_empty_button, hit_viewer_button, image_preview_size,
+    render_attach_menu, render_chat_header, render_composer_bar, render_emoji_picker,
+    render_file_card, render_image_viewer_shell, render_no_chat_selected,
+};
 pub use crate::chat_overlays::{
     InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message, can_edit_message,
     is_safe_http_url, parse_message_blocks,
 };
-use crate::chat_overlays::{
-    estimate_message_height, find_attachment, format_bytes, image_preview_size, render_attach_menu,
-    render_chat_header, render_emoji_picker, render_file_card, render_image_viewer_shell,
-    render_no_chat_selected,
-};
 use crate::members_search::resolve_sender_name;
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, format_short_time};
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome, draw_button,
-    draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
+    ScrollArea, TextInput, TextInputOutcome, draw_card_with_fill, rect_contains, round_px,
+    safe_scale, snap_dp, snap_rect,
 };
 use crate::{
-    ElementState, FilePickMode, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport,
+    ElementState, FilePickMode, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent,
+    Viewport,
 };
 
 const HEADER_H: f32 = 52.0;
@@ -98,6 +103,7 @@ pub struct ChatFeedLayout {
     pub banner_close_rect: Option<Rect>,
     pub emoji_picker_rect: Option<Rect>,
     pub emoji_cells: Vec<(&'static str, Rect)>,
+    pub viewer_card_rect: Option<Rect>,
     pub viewer_close_rect: Option<Rect>,
     pub viewer_save_rect: Option<Rect>,
     pub empty_new_dm_rect: Option<Rect>,
@@ -124,6 +130,8 @@ pub struct ChatFeedState {
     pub image_viewer_attachment: Option<Uuid>,
     pub hovered_message_id: Option<Uuid>,
     hovered_emoji: Option<usize>,
+    hovered_btn: Option<ChatButton>,
+    hovered_file_id: Option<Uuid>,
     last_chat_id: Option<Uuid>,
     cached_heights: HashMap<(Uuid, u32, usize), f32>,
     y_offsets: Vec<f32>,
@@ -131,6 +139,8 @@ pub struct ChatFeedState {
     thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
     decoded_textures: HashMap<Uuid, (TextureId, usize)>,
     pending_free_textures: Vec<TextureId>,
+    requested_attachments: HashSet<Uuid>,
+    pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
 }
@@ -145,10 +155,7 @@ impl ChatFeedState {
     pub fn new() -> Self {
         Self {
             scroll: ScrollArea::new(),
-            composer: TextInput::multiline(
-                "Написать сообщение... (Enter — отправить, Shift+Enter — перенос)",
-            )
-            .with_font_size(14.0),
+            composer: TextInput::multiline("Написать сообщение...").with_font_size(14.0),
             reply_to: None,
             editing_message_id: None,
             local_error: None,
@@ -157,6 +164,8 @@ impl ChatFeedState {
             image_viewer_attachment: None,
             hovered_message_id: None,
             hovered_emoji: None,
+            hovered_btn: None,
+            hovered_file_id: None,
             last_chat_id: None,
             cached_heights: HashMap::new(),
             y_offsets: Vec::new(),
@@ -164,6 +173,8 @@ impl ChatFeedState {
             thumbhash_textures: HashMap::new(),
             decoded_textures: HashMap::new(),
             pending_free_textures: Vec::new(),
+            requested_attachments: HashSet::new(),
+            pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
         }
@@ -208,6 +219,24 @@ impl ChatFeedState {
             || self.attach_menu_open
     }
 
+    pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        chat_feed_desired_cursor(&self.layout, pointer)
+    }
+
+    pub fn desired_overlay_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
+        chat_overlays_desired_cursor(
+            &self.layout,
+            self.image_viewer_attachment.is_some(),
+            self.emoji_picker.is_some(),
+            self.attach_menu_open,
+            pointer,
+        )
+    }
+
+    pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
         if self.last_chat_id != snapshot.selected_chat_id {
             self.last_chat_id = snapshot.selected_chat_id;
@@ -219,6 +248,29 @@ impl ChatFeedState {
             self.hovered_message_id = None;
             self.cached_heights.clear();
             self.scroll.set_offset_dp(0.0, 1.0);
+        }
+        let Some(chat_id) = snapshot.selected_chat_id else {
+            return;
+        };
+        let recent_imgs = snapshot
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
+            .flat_map(|m| m.attachments.iter().rev())
+            .filter(|a| a.kind == AttachmentKind::Image && a.mime_type.starts_with("image/"))
+            .take(20);
+        for att in recent_imgs {
+            let st = snapshot.attachment_states.get(&att.id);
+            let idle = st.is_none() || st == Some(&AttachmentLoadState::Idle);
+            if idle
+                && !snapshot.decoded_images.contains_key(&att.id)
+                && self.requested_attachments.insert(att.id)
+            {
+                let attachment_id = att.id;
+                self.pending_commands
+                    .push(CoreCommand::RequestImagePreview { attachment_id });
+            }
         }
     }
 
@@ -235,9 +287,13 @@ impl ChatFeedState {
         self.image_viewer_attachment = None;
         self.hovered_message_id = None;
         self.hovered_emoji = None;
+        self.hovered_btn = None;
+        self.hovered_file_id = None;
         self.last_chat_id = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
+        self.requested_attachments.clear();
+        self.pending_commands.clear();
         self.scroll.set_offset_dp(0.0, 1.0);
         for (_, (tid, _)) in self.decoded_textures.drain() {
             self.pending_free_textures.push(tid);
@@ -308,6 +364,11 @@ impl ChatFeedState {
                     ..
                 } => {
                     self.image_viewer_attachment = None;
+                    self.hovered_btn = None;
+                    return (actions, outcome);
+                }
+                UiInputEvent::MouseMove { x_dp, y_dp } => {
+                    self.hovered_btn = hit_viewer_button(&self.layout, *x_dp, *y_dp);
                     return (actions, outcome);
                 }
                 UiInputEvent::MouseButton {
@@ -328,7 +389,18 @@ impl ChatFeedState {
                         }
                         return (actions, outcome);
                     }
-                    self.image_viewer_attachment = None;
+                    let clicked_close = self
+                        .layout
+                        .viewer_close_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp));
+                    let clicked_outside = self
+                        .layout
+                        .viewer_card_rect
+                        .is_none_or(|r| !rect_contains(r, *x_dp, *y_dp));
+                    if clicked_close || clicked_outside {
+                        self.image_viewer_attachment = None;
+                        self.hovered_btn = None;
+                    }
                     return (actions, outcome);
                 }
                 _ => return (actions, outcome),
@@ -398,59 +470,74 @@ impl ChatFeedState {
         }
 
         // Attach menu popover.
-        if self.attach_menu_open
-            && let UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Pressed,
-                x_dp,
-                y_dp,
-                ..
-            } = event
-        {
-            if let Some(r) = self.layout.attach_photo_rect
-                && rect_contains(r, *x_dp, *y_dp)
-            {
-                self.attach_menu_open = false;
-                actions.push(UiAction::PickFile {
-                    mode: FilePickMode::Image,
-                });
-                return (actions, outcome);
+        if self.attach_menu_open {
+            match event {
+                UiInputEvent::MouseMove { x_dp, y_dp } => {
+                    self.hovered_btn = hit_attach_button(&self.layout, *x_dp, *y_dp);
+                    return (actions, outcome);
+                }
+                UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Pressed,
+                    x_dp,
+                    y_dp,
+                    ..
+                } => {
+                    if let Some(r) = self.layout.attach_photo_rect
+                        && rect_contains(r, *x_dp, *y_dp)
+                    {
+                        self.attach_menu_open = false;
+                        self.hovered_btn = None;
+                        actions.push(UiAction::PickFile {
+                            mode: FilePickMode::Image,
+                        });
+                        return (actions, outcome);
+                    }
+                    if let Some(r) = self.layout.attach_file_rect
+                        && rect_contains(r, *x_dp, *y_dp)
+                    {
+                        self.attach_menu_open = false;
+                        self.hovered_btn = None;
+                        actions.push(UiAction::PickFile {
+                            mode: FilePickMode::File,
+                        });
+                        return (actions, outcome);
+                    }
+                    self.attach_menu_open = false;
+                    self.hovered_btn = None;
+                }
+                _ => {}
             }
-            if let Some(r) = self.layout.attach_file_rect
-                && rect_contains(r, *x_dp, *y_dp)
-            {
-                self.attach_menu_open = false;
-                actions.push(UiAction::PickFile {
-                    mode: FilePickMode::File,
-                });
-                return (actions, outcome);
-            }
-            self.attach_menu_open = false;
         }
 
         // Empty state buttons when no chat is selected.
         if snapshot.selected_chat_id.is_none() {
-            if let UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Pressed,
-                x_dp,
-                y_dp,
-                ..
-            } = event
-            {
-                if self
-                    .layout
-                    .empty_new_dm_rect
-                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
-                {
-                    outcome = ChatFeedOutcome::OpenNewDm;
-                } else if self
-                    .layout
-                    .empty_new_group_rect
-                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
-                {
-                    outcome = ChatFeedOutcome::OpenNewGroup;
+            match event {
+                UiInputEvent::MouseMove { x_dp, y_dp } => {
+                    self.hovered_btn = hit_empty_button(&self.layout, *x_dp, *y_dp);
                 }
+                UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Pressed,
+                    x_dp,
+                    y_dp,
+                    ..
+                } => {
+                    if self
+                        .layout
+                        .empty_new_dm_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                    {
+                        outcome = ChatFeedOutcome::OpenNewDm;
+                    } else if self
+                        .layout
+                        .empty_new_group_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                    {
+                        outcome = ChatFeedOutcome::OpenNewGroup;
+                    }
+                }
+                _ => {}
             }
             return (actions, outcome);
         }
@@ -478,6 +565,13 @@ impl ChatFeedState {
                 {
                     self.hovered_message_id = None;
                 }
+                self.hovered_file_id = self
+                    .layout
+                    .file_hits
+                    .iter()
+                    .find(|(_, _, r)| rect_contains(*r, *x_dp, *y_dp))
+                    .map(|(id, _, _)| *id);
+                self.hovered_btn = hit_chat_button(&self.layout, *x_dp, *y_dp);
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
             }
@@ -747,12 +841,21 @@ impl ChatFeedState {
         list.rect(area, palette::BG);
 
         let Some(chat_id) = snapshot.selected_chat_id else {
-            render_no_chat_selected(&mut self.layout, list, ts, icons, area);
+            render_no_chat_selected(&mut self.layout, self.hovered_btn, list, ts, icons, area);
             return;
         };
         let chat = snapshot.chats.iter().find(|c| c.id == chat_id);
 
-        render_chat_header(&mut self.layout, list, ts, icons, snapshot, chat, area);
+        render_chat_header(
+            &mut self.layout,
+            self.hovered_btn,
+            list,
+            ts,
+            icons,
+            snapshot,
+            chat,
+            area,
+        );
 
         let has_banner = self.local_error.is_some()
             || self.reply_to.is_some()
@@ -780,7 +883,24 @@ impl ChatFeedState {
             Rect::new(area.x, feed_rect.bottom(), area.w, composer_area_h),
             s,
         );
-        self.render_composer(list, ts, icons, snapshot, chat_id, composer_rect);
+        render_composer_bar(
+            ComposerRenderState {
+                layout: &mut self.layout,
+                composer: &mut self.composer,
+                local_error: self.local_error.as_deref(),
+                reply_to: self.reply_to,
+                editing_message_id: self.editing_message_id,
+                attach_menu_open: self.attach_menu_open,
+                emoji_picker_open: self.emoji_picker.is_some(),
+                hovered_btn: self.hovered_btn,
+            },
+            list,
+            ts,
+            icons,
+            snapshot,
+            chat_id,
+            composer_rect,
+        );
     }
 
     /// Renders popovers (attach menu, emoji picker, full-screen image viewer)
@@ -794,7 +914,7 @@ impl ChatFeedState {
         viewport: Viewport,
     ) {
         if self.attach_menu_open {
-            render_attach_menu(&mut self.layout, list, ts, icons);
+            render_attach_menu(&mut self.layout, self.hovered_btn, list, ts, icons);
         }
         if let Some(target) = self.emoji_picker {
             render_emoji_picker(
@@ -807,16 +927,53 @@ impl ChatFeedState {
             );
         }
         if let Some(att_id) = self.image_viewer_attachment {
-            let name = find_attachment(snapshot, att_id)
+            let att = find_attachment(snapshot, att_id);
+            let name = att
                 .map(|a| a.original_filename.as_str())
                 .unwrap_or("Изображение");
-            let tex = if let Some(dec) = snapshot.decoded_images.get(&att_id) {
-                Some(self.ensure_decoded_texture(list, att_id, dec))
+            let img = if let Some(dec) = snapshot.decoded_images.get(&att_id) {
+                let tex_id = self.ensure_decoded_texture(list, att_id, dec);
+                Some(ViewerImage {
+                    tex_id,
+                    src_w: dec.w,
+                    src_h: dec.h,
+                    allow_upscale: false,
+                })
+            } else if let Some(a) = att {
+                self.ensure_thumbhash_texture_with_dims(list, a)
+                    .map(|(tex_id, tw, th)| {
+                        if let (Some(aw), Some(ah)) = (a.width, a.height)
+                            && aw > 0
+                            && ah > 0
+                        {
+                            ViewerImage {
+                                tex_id,
+                                src_w: aw as u32,
+                                src_h: ah as u32,
+                                allow_upscale: false,
+                            }
+                        } else {
+                            ViewerImage {
+                                tex_id,
+                                src_w: tw,
+                                src_h: th,
+                                allow_upscale: true,
+                            }
+                        }
+                    })
             } else {
-                find_attachment(snapshot, att_id)
-                    .and_then(|att| self.ensure_thumbhash_texture(list, att))
+                None
             };
-            render_image_viewer_shell(&mut self.layout, list, ts, icons, name, tex, viewport);
+            render_image_viewer_shell(
+                &mut self.layout,
+                self.hovered_btn,
+                list,
+                ts,
+                icons,
+                name,
+                img,
+                viewport,
+            );
         }
     }
 
@@ -1051,7 +1208,14 @@ impl ChatFeedState {
                             row_max_h = 0.0;
                         }
                         let rect = snap_rect(Rect::new(ax, cy, fw, fh), s);
-                        render_file_card(list, ts, icons, att, rect);
+                        render_file_card(
+                            list,
+                            ts,
+                            icons,
+                            att,
+                            rect,
+                            self.hovered_file_id == Some(att.id),
+                        );
                         self.layout
                             .file_hits
                             .push((att.id, att.original_filename.clone(), rect));
@@ -1138,6 +1302,7 @@ impl ChatFeedState {
             let mut bx = bar_r.x + 4.0;
             for (kind, icon, color) in btns {
                 let r = snap_rect(Rect::new(bx, bar_r.y + 2.0, bsz, bsz), s);
+                let btn_hovered = self.hovered_btn == Some(ChatButton::HoverAction(msg.id, kind));
                 draw_icon_pill(
                     list,
                     ts,
@@ -1145,9 +1310,13 @@ impl ChatFeedState {
                     r,
                     icon,
                     IconPillStyle {
-                        hovered: false,
+                        hovered: btn_hovered,
                         pressed: false,
-                        color,
+                        color: if btn_hovered && kind != HoverActionKind::Delete {
+                            palette::TEXT
+                        } else {
+                            color
+                        },
                     },
                 );
                 self.layout.hover_actions.push(HoverActionHit {
@@ -1286,6 +1455,15 @@ impl ChatFeedState {
         list: &mut DrawList,
         att: &AttachmentDto,
     ) -> Option<TextureId> {
+        self.ensure_thumbhash_texture_with_dims(list, att)
+            .map(|(tid, _, _)| tid)
+    }
+
+    fn ensure_thumbhash_texture_with_dims(
+        &mut self,
+        list: &mut DrawList,
+        att: &AttachmentDto,
+    ) -> Option<(TextureId, u32, u32)> {
         if !self.thumbhash_textures.contains_key(&att.id) {
             let cached = att
                 .thumbhash
@@ -1308,144 +1486,7 @@ impl ChatFeedState {
             list.upload_texture(entry.tex_id, entry.w, entry.h, &entry.rgba_premul);
             entry.uploaded = true;
         }
-        Some(entry.tex_id)
-    }
-
-    fn render_composer(
-        &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
-        snapshot: &AppStateSnapshot,
-        chat_id: Uuid,
-        rect: Rect,
-    ) {
-        let s = safe_scale(list.scale());
-        list.rect(rect, palette::BG);
-        list.rect(
-            snap_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), s),
-            palette::BORDER,
-        );
-
-        let mut bar_y = rect.y + 8.0;
-        let banner_info = if let Some(err) = self.local_error.as_ref() {
-            Some((err.clone(), palette::ERROR))
-        } else if self.editing_message_id.is_some() {
-            Some((
-                "Редактирование сообщения".to_string(),
-                palette::TEXT_SECONDARY,
-            ))
-        } else if let Some(reply_id) = self.reply_to {
-            let snippet = snapshot
-                .messages
-                .iter()
-                .find(|m| m.id == reply_id)
-                .map(|m| m.body.as_str())
-                .unwrap_or("сообщение");
-            Some((format!("Ответ: {snippet}"), palette::TEXT_SECONDARY))
-        } else {
-            let pending_count = snapshot
-                .pending_uploads
-                .iter()
-                .filter(|a| a.chat_id == chat_id)
-                .count();
-            if pending_count > 0 {
-                Some((
-                    format!("Прикреплено файлов: {pending_count}"),
-                    palette::TEXT_SECONDARY,
-                ))
-            } else {
-                None
-            }
-        };
-
-        if let Some((txt, txt_color)) = banner_info {
-            let br = snap_rect(
-                Rect::new(rect.x + 16.0, bar_y, (rect.w - 32.0).max(80.0), 24.0),
-                s,
-            );
-            draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
-            let mut bp = Paragraph::new(Wrap::Words);
-            bp.push(&txt, TextStyle::sans(12.0, txt_color).ellipsis());
-            bp.layout(ts, (br.w - 36.0).max(40.0), s);
-            ts.draw_paragraph(list, &bp, snap_dp(br.x + 8.0, s), snap_dp(br.y + 4.0, s));
-
-            let close_r = snap_rect(Rect::new(br.right() - 22.0, br.y + 2.0, 20.0, 20.0), s);
-            self.layout.banner_close_rect = Some(close_r);
-            draw_icon_pill(
-                list,
-                ts,
-                icons,
-                close_r,
-                Icon::Close,
-                IconPillStyle {
-                    hovered: false,
-                    pressed: false,
-                    color: palette::TEXT_MUTED,
-                },
-            );
-            bar_y += 30.0;
-        }
-
-        let row_h = 38.0;
-        let attach_r = snap_rect(Rect::new(rect.x + 14.0, bar_y + 2.0, 34.0, 34.0), s);
-        let send_w = 108.0;
-        let send_r = snap_rect(
-            Rect::new(rect.right() - 14.0 - send_w, bar_y, send_w, row_h),
-            s,
-        );
-        let emoji_r = snap_rect(Rect::new(send_r.x - 8.0 - 34.0, bar_y + 2.0, 34.0, 34.0), s);
-        let input_x = attach_r.right() + 8.0;
-        let input_w = (emoji_r.x - 8.0 - input_x).max(80.0);
-        let input_r = snap_rect(Rect::new(input_x, bar_y, input_w, row_h), s);
-
-        self.layout.attach_btn_rect = attach_r;
-        self.layout.composer_input_rect = input_r;
-        self.layout.emoji_btn_rect = emoji_r;
-        self.layout.send_btn_rect = send_r;
-
-        draw_icon_pill(
-            list,
-            ts,
-            icons,
-            attach_r,
-            Icon::Clip,
-            IconPillStyle {
-                hovered: self.attach_menu_open,
-                pressed: false,
-                color: palette::TEXT_SECONDARY,
-            },
-        );
-        self.composer.render(list, ts, input_r, s);
-        draw_icon_pill(
-            list,
-            ts,
-            icons,
-            emoji_r,
-            Icon::Smile,
-            IconPillStyle {
-                hovered: self.emoji_picker.is_some(),
-                pressed: false,
-                color: palette::TEXT_SECONDARY,
-            },
-        );
-        draw_button(
-            list,
-            ts,
-            icons,
-            send_r,
-            Button {
-                label: if self.editing_message_id.is_some() {
-                    "Сохранить"
-                } else {
-                    "Отправить"
-                },
-                icon: Some(Icon::Send),
-                style: ButtonStyle::Primary,
-                state: ButtonState::default(),
-            },
-            s,
-        );
+        Some((entry.tex_id, entry.w, entry.h))
     }
 }
 

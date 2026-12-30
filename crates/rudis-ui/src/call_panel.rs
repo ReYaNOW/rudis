@@ -5,26 +5,29 @@
 use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::{UiVideoFrame, VideoSlot, VoiceMode};
-use rudis_core::ui_contract::{
-    ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, IncomingCallState,
-};
-use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
+use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, CoreCommand, IncomingCallState};
+use rudis_draw::{DrawList, Rect, TextureId, palette};
 use rudis_proto::CallSummaryDto;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, draw_button, draw_card, draw_card_with_fill, rect_contains,
-    round_px, safe_scale, snap_dp, snap_rect,
+    Button, ButtonState, ButtonStyle, draw_button, draw_card, rect_contains, safe_scale, snap_dp,
+    snap_rect,
 };
 use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport};
+
+#[path = "call_panel_overlay.rs"]
+mod overlay;
+
+use overlay::{TileRenderInfo, render_participant_tile, render_volume_popover};
 
 const CALL_VIDEO_TEX_BASE: u32 = 0x5000_0000;
 const CALL_HEADER_H: f32 = 38.0;
 const CALL_CONTROLS_H: f32 = 46.0;
 const GROUP_BANNER_H: f32 = 48.0;
-const INCOMING_CARD_W: f32 = 332.0;
+const INCOMING_CARD_W: f32 = 348.0;
 const INCOMING_CARD_H: f32 = 114.0;
 const POPOVER_W: f32 = 248.0;
 const POPOVER_H: f32 = 88.0;
@@ -184,6 +187,7 @@ pub struct CallPanelState {
     pub volume_popover: Option<VolumePopoverState>,
     hovered_button: Option<CallButton>,
     pressed_button: Option<CallButton>,
+    hovered_volume_user: Option<Uuid>,
     call_layout: CallPanelLayout,
     banner_layout: GroupCallBannerLayout,
     incoming_layout: IncomingCallLayout,
@@ -385,7 +389,7 @@ impl CallPanelState {
         if self.volume_popover.is_some()
             && let Some(call) = snapshot.active_call.as_ref()
         {
-            self.compute_call_layout(call, top_rect, viewport);
+            self.compute_call_layout(call, snapshot.cameras.is_empty(), top_rect, viewport);
             if self.handle_popover_event(event, &mut actions) {
                 return (true, actions, outcome);
             }
@@ -396,7 +400,7 @@ impl CallPanelState {
         }
 
         if let Some(call) = snapshot.active_call.as_ref() {
-            self.compute_call_layout(call, top_rect, viewport);
+            self.compute_call_layout(call, snapshot.cameras.is_empty(), top_rect, viewport);
             let consumed = self.handle_active_call_event(
                 event,
                 snapshot,
@@ -502,6 +506,17 @@ impl CallPanelState {
         actions: &mut Vec<UiAction>,
         outcome: &mut CallPanelOutcome,
     ) -> bool {
+        if let UiInputEvent::MouseMove { x_dp, y_dp } = event {
+            self.hovered_volume_user = if rect_contains(top_rect, *x_dp, *y_dp) {
+                self.call_layout
+                    .volume_btn_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
+                    .map(|(uid, _)| *uid)
+            } else {
+                None
+            };
+        }
         if let UiInputEvent::MouseButton {
             button: MouseButtonKind::Left,
             state: ElementState::Pressed,
@@ -617,7 +632,7 @@ impl CallPanelState {
         }
         let s = safe_scale(viewport.scale);
         if let Some(call) = snapshot.active_call.as_ref() {
-            self.compute_call_layout(call, top_rect, viewport);
+            self.compute_call_layout(call, snapshot.cameras.is_empty(), top_rect, viewport);
             self.render_active_call(ctx, snapshot, call, s);
         } else if let Some(summary) = active_group_banner_summary(snapshot) {
             self.compute_banner_layout(top_rect, s);
@@ -658,12 +673,18 @@ impl CallPanelState {
         }
     }
 
-    fn compute_call_layout(&mut self, call: &ActiveCallState, rect: Rect, viewport: Viewport) {
+    fn compute_call_layout(
+        &mut self,
+        call: &ActiveCallState,
+        no_camera: bool,
+        rect: Rect,
+        viewport: Viewport,
+    ) {
         let s = safe_scale(viewport.scale);
         let snapped = snap_rect(rect, s);
         let mut layout = CallPanelLayout {
             panel_rect: snapped,
-            collapse_btn_rect: srect(snapped.right() - 110.0, snapped.y + 6.0, 96.0, 26.0, s),
+            collapse_btn_rect: srect(snapped.right() - 126.0, snapped.y + 6.0, 112.0, 26.0, s),
             ..CallPanelLayout::default()
         };
 
@@ -701,7 +722,12 @@ impl CallPanelState {
 
             let ctrl_y = snapped.bottom() - CALL_CONTROLS_H + 6.0;
             let (btn_h, gap_b) = (34.0, 8.0);
-            let widths = [112.0, 88.0, 104.0, 36.0, 94.0];
+            let cam_w = if no_camera && !call.camera_on {
+                134.0
+            } else {
+                112.0
+            };
+            let widths = [124.0, 92.0, cam_w, 36.0, 100.0];
             let total_w: f32 = widths.iter().sum::<f32>() + gap_b * 4.0;
             let mut x = snap_dp(snapped.x + ((snapped.w - total_w) * 0.5).max(12.0), s);
             let slots = [
@@ -740,8 +766,8 @@ impl CallPanelState {
         let s = safe_scale(scale);
         let snapped = snap_rect(rect, s);
         let btn_y = snapped.y + (snapped.h - 30.0) * 0.5;
-        let join_cam = srect(snapped.right() - 134.0, btn_y, 120.0, 30.0, s);
-        let join_audio = srect(join_cam.x - 182.0, btn_y, 172.0, 30.0, s);
+        let join_cam = srect(snapped.right() - 146.0, btn_y, 132.0, 30.0, s);
+        let join_audio = srect(join_cam.x - 194.0, btn_y, 184.0, 30.0, s);
         self.banner_layout = GroupCallBannerLayout {
             banner_rect: snapped,
             join_audio_rect: join_audio,
@@ -761,9 +787,9 @@ impl CallPanelState {
             s,
         );
         let btn_y = card.bottom() - 48.0;
-        let accept_w = (card.w - 28.0 - 40.0 - 118.0 - 16.0).max(86.0);
+        let accept_w = (card.w - 28.0 - 40.0 - 130.0 - 16.0).max(90.0);
         let accept_audio = srect(card.x + 14.0, btn_y, accept_w, 34.0, s);
-        let accept_video = srect(accept_audio.right() + 8.0, btn_y, 118.0, 34.0, s);
+        let accept_video = srect(accept_audio.right() + 8.0, btn_y, 130.0, 34.0, s);
         let decline = srect(accept_video.right() + 8.0, btn_y, 40.0, 34.0, s);
         self.incoming_layout = IncomingCallLayout {
             card_rect: card,
@@ -918,6 +944,11 @@ impl CallPanelState {
             } else {
                 VideoSlot::Remote(p.user_id)
             };
+            let vol_hovered = self.hovered_volume_user == Some(p.user_id)
+                || self
+                    .volume_popover
+                    .as_ref()
+                    .is_some_and(|pop| pop.user_id == p.user_id);
             let info = TileRenderInfo {
                 tile: *tile,
                 participant: p,
@@ -925,6 +956,7 @@ impl CallPanelState {
                 voice_tag,
                 frame: ctx.video_frames.get(&slot),
                 vol_rect: self.call_layout.volume_btn_rects.get(idx).map(|(_, r)| *r),
+                vol_hovered,
                 scale: s,
             };
             render_participant_tile(list, ts, icons, ctx.video_textures, info);
@@ -1171,223 +1203,6 @@ impl CallPanelState {
     }
 }
 
-struct TileRenderInfo<'a> {
-    tile: Rect,
-    participant: &'a CallParticipantView,
-    is_self: bool,
-    voice_tag: &'a str,
-    frame: Option<&'a UiVideoFrame>,
-    vol_rect: Option<Rect>,
-    scale: f32,
-}
-
-fn render_participant_tile(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    video_textures: &mut VideoTexturePool,
-    info: TileRenderInfo<'_>,
-) {
-    let (tile, p, s) = (info.tile, info.participant, safe_scale(info.scale));
-    let speaking = p.speaking && !p.muted;
-    let badge_bg = Color::hex(0x161820).with_alpha(0.78);
-
-    list.rounded_rect(tile, [10.0; 4], palette::CODE_BG);
-    if p.camera_on
-        && let Some(frame) = info.frame
-        && frame.width > 0
-        && frame.height > 0
-    {
-        let tex_id = video_textures.bind_frame(list, frame);
-        let uv = cover_uv(tile.w, tile.h, frame.width as f32, frame.height as f32);
-        list.image(tile, tex_id, uv, 10.0, 1.0);
-        let tag_r = srect(tile.x + 8.0, tile.y + 8.0, 96.0, 20.0, s);
-        list.rounded_rect(tag_r, [6.0; 4], Color::hex(0x161820).with_alpha(0.75));
-        let res = format!("{}x{}", frame.width, frame.height);
-        let st = TextStyle::mono(10.5, palette::TEXT_SECONDARY);
-        draw_text(
-            list,
-            ts,
-            (tag_r.x + 6.0, tag_r.y + 3.0),
-            tag_r.w - 8.0,
-            &res,
-            st,
-            s,
-        );
-    } else {
-        let av_sz = (tile.h * 0.36).clamp(40.0, 64.0);
-        let ax = tile.x + (tile.w - av_sz) * 0.5;
-        let ay = tile.y + (tile.h - av_sz) * 0.46;
-        draw_avatar(
-            list,
-            ts,
-            srect(ax, ay, av_sz, av_sz, s),
-            &p.display_name,
-            p.user_id,
-            true,
-            s,
-        );
-        if info.is_self {
-            let st = TextStyle::sans(11.0, palette::TEXT_MUTED);
-            draw_text(
-                list,
-                ts,
-                (tile.x + 10.0, tile.y + 8.0),
-                tile.w - 16.0,
-                "Вы · превью",
-                st,
-                s,
-            );
-        }
-    }
-
-    let label = if info.is_self {
-        format!("{} (Вы)", p.display_name)
-    } else {
-        p.display_name.clone()
-    };
-    let name_st = TextStyle::sans(12.0, palette::TEXT).ellipsis();
-    let name_p = layout_para(ts, &label, name_st, (tile.w - 104.0).max(52.0), s);
-    let extra_w =
-        if speaking { 12.0 } else { 0.0 } + if p.muted || p.deafened { 18.0 } else { 0.0 };
-    let pill_w =
-        (name_p.max_line_width_px() / s + 16.0 + extra_w).clamp(44.0, (tile.w - 92.0).max(44.0));
-    let pill = srect(tile.x + 8.0, tile.bottom() - 32.0, pill_w, 24.0, s);
-    list.rounded_rect(pill, [6.0; 4], badge_bg);
-
-    let mut cx = pill.x + 8.0;
-    if speaking {
-        list.rounded_rect(
-            srect(cx, pill.y + 9.0, 6.0, 6.0, s),
-            [3.0; 4],
-            palette::SUCCESS,
-        );
-        cx += 10.0;
-    }
-    let ny = snap_dp(pill.y + ((pill.h - name_p.height_dp()) * 0.5).max(2.0), s);
-    ts.draw_paragraph(list, &name_p, snap_dp(cx, s), ny);
-    if p.muted || p.deafened {
-        let ic = if p.deafened {
-            Icon::HeadphonesOff
-        } else {
-            Icon::MicOff
-        };
-        ts.draw_icon(
-            list,
-            icons,
-            ic,
-            srect(pill.right() - 18.0, pill.y + 5.0, 14.0, 14.0, s),
-            palette::ERROR,
-        );
-    }
-
-    if let Some(vr) = info.vol_rect {
-        list.rounded_rect(vr, [6.0; 4], badge_bg);
-        if info.is_self {
-            let vp = layout_para(
-                ts,
-                info.voice_tag,
-                TextStyle::sans(11.0, palette::TEXT_SECONDARY),
-                vr.w - 8.0,
-                s,
-            );
-            let vx = snap_dp(
-                vr.x + ((vr.w - vp.max_line_width_px() / s) * 0.5).max(4.0),
-                s,
-            );
-            let vy = snap_dp(vr.y + ((vr.h - vp.height_dp()) * 0.5).max(2.0), s);
-            ts.draw_paragraph(list, &vp, vx, vy);
-        } else {
-            let ir = srect(vr.x + 6.0, vr.y + 5.0, 14.0, 14.0, s);
-            ts.draw_icon(list, icons, Icon::Volume, ir, palette::TEXT_SECONDARY);
-            let pct = format!(
-                "{}%",
-                (p.local_volume.clamp(0.0, 2.0) * 100.0).round() as u32
-            );
-            let st = TextStyle::sans(11.5, palette::TEXT_SECONDARY);
-            draw_text(
-                list,
-                ts,
-                (vr.x + 24.0, vr.y + 5.0),
-                vr.w - 24.0,
-                &pct,
-                st,
-                s,
-            );
-        }
-    }
-
-    let (bw, bc) = if speaking {
-        (2.0, palette::SUCCESS)
-    } else {
-        (1.0, palette::BORDER)
-    };
-    list.rounded_rect_border(tile, [10.0; 4], bw, bc);
-}
-
-fn render_volume_popover(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    pop_rect: Rect,
-    slider_rect: Rect,
-    display_name: &str,
-    gain: f32,
-    scale: f32,
-) {
-    let s = safe_scale(scale);
-    draw_card_with_fill(list, pop_rect, 10.0, palette::SURFACE, palette::BORDER, s);
-
-    let pct = (gain.clamp(0.0, 2.0) * 100.0).round() as u32;
-    let title = format!("Громкость: {display_name}");
-    draw_text(
-        list,
-        ts,
-        (pop_rect.x + 14.0, pop_rect.y + 12.0),
-        (pop_rect.w - 72.0).max(60.0),
-        &title,
-        TextStyle::sans_bold(12.5, palette::TEXT).ellipsis(),
-        s,
-    );
-    let pct_p = layout_para(
-        ts,
-        &format!("{pct}%"),
-        TextStyle::sans_bold(12.5, palette::TEXT),
-        52.0,
-        s,
-    );
-    let pct_x = snap_dp(pop_rect.right() - 14.0 - pct_p.max_line_width_px() / s, s);
-    ts.draw_paragraph(list, &pct_p, pct_x, snap_dp(pop_rect.y + 12.0, s));
-
-    list.rounded_rect(slider_rect, [4.0; 4], palette::CODE_BG);
-    let fill_w = (slider_rect.w * (gain / 2.0).clamp(0.0, 1.0)).max(0.0);
-    if fill_w > 0.0 {
-        list.rounded_rect(
-            srect(slider_rect.x, slider_rect.y, fill_w, slider_rect.h, s),
-            [4.0; 4],
-            palette::ACCENT,
-        );
-    }
-    let kx = round_px(slider_rect.x + fill_w - 7.0, s) / s;
-    let ky = round_px(slider_rect.y + (slider_rect.h - 14.0) * 0.5, s) / s;
-    list.rounded_rect(srect(kx, ky, 14.0, 14.0, s), [7.0; 4], palette::TEXT);
-
-    let ly = snap_dp(slider_rect.bottom() + 10.0, s);
-    for (text, frac_x) in [("0%", 0.0f32), ("100%", 0.5f32), ("200%", 1.0f32)] {
-        let lp = layout_para(
-            ts,
-            text,
-            TextStyle::sans(10.5, palette::TEXT_MUTED),
-            40.0,
-            s,
-        );
-        let lx = snap_dp(
-            slider_rect.x + slider_rect.w * frac_x - (lp.max_line_width_px() / s) * frac_x,
-            s,
-        );
-        ts.draw_paragraph(list, &lp, lx, ly);
-    }
-}
-
 fn srect(x: f32, y: f32, w: f32, h: f32, s: f32) -> Rect {
     snap_rect(Rect::new(x, y, w, h), s)
 }
@@ -1449,20 +1264,6 @@ fn slider_x_to_gain(x_dp: f32, slider: Rect) -> f32 {
         return 1.0;
     }
     (((x_dp - slider.x) / slider.w).clamp(0.0, 1.0) * 200.0).round() / 100.0
-}
-
-fn cover_uv(dst_w: f32, dst_h: f32, src_w: f32, src_h: f32) -> [f32; 4] {
-    if dst_w <= 0.0 || dst_h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
-        return [0.0, 0.0, 1.0, 1.0];
-    }
-    let (dst_ar, src_ar) = (dst_w / dst_h, src_w / src_h);
-    if src_ar > dst_ar {
-        let pad = (1.0 - (dst_ar / src_ar).clamp(0.01, 1.0)) * 0.5;
-        [pad, 0.0, 1.0 - pad, 1.0]
-    } else {
-        let pad = (1.0 - (src_ar / dst_ar).clamp(0.01, 1.0)) * 0.5;
-        [0.0, pad, 1.0, 1.0 - pad]
-    }
 }
 
 fn plural_participants(n: usize) -> &'static str {

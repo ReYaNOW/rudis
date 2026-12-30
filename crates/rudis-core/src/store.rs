@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use rudis_media::{DecodedRgba, MediaError};
 use rudis_proto::{
-    AdminOverviewDto, AttachmentDto, AuthResponse, CallSummaryDto, ChatDto, ChatKind,
-    ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, MessageDto,
+    AdminOverviewDto, AttachmentDto, AttachmentKind, AuthResponse, CallSummaryDto, ChatDto,
+    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, MessageDto,
     MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
@@ -355,6 +355,7 @@ impl DecodedImageLru {
 pub struct AppState {
     pub revision: u64,
     pub auth_phase: AuthPhase,
+    pub restoring_session: bool,
     pub ws_state: WsConnectionState,
     pub server_url: String,
     pub server_info: Option<ServerInfoDto>,
@@ -382,6 +383,8 @@ pub struct AppState {
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
     pub active_call: Option<ActiveCallState>,
     pub incoming_call: Option<IncomingCallState>,
+    pub local_muted: bool,
+    pub local_deafened: bool,
     pub local_mic_level: f32,
     pub connection_quality: ConnectionQuality,
     pub livekit_degraded: bool,
@@ -409,6 +412,7 @@ impl AppState {
         Self {
             revision: 0,
             auth_phase: AuthPhase::LoggedOut,
+            restoring_session: false,
             ws_state: WsConnectionState::Disconnected,
             server_url: String::new(),
             server_info: None,
@@ -436,6 +440,8 @@ impl AppState {
             active_calls_by_chat: HashMap::new(),
             active_call: None,
             incoming_call: None,
+            local_muted: false,
+            local_deafened: false,
             local_mic_level: 0.0,
             connection_quality: ConnectionQuality::default(),
             livekit_degraded: false,
@@ -454,6 +460,18 @@ impl AppState {
     /// Bumps the state revision counter.
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Returns the user's current microphone mute state (both in-call and outside a call).
+    #[must_use]
+    pub const fn is_muted(&self) -> bool {
+        self.local_muted
+    }
+
+    /// Returns the user's current deafen state (both in-call and outside a call).
+    #[must_use]
+    pub const fn is_deafened(&self) -> bool {
+        self.local_deafened
     }
 
     /// Transitions state to authenticated, initializes the scoped [`AttachmentCache`], and
@@ -482,6 +500,7 @@ impl AppState {
         self.me = Some(auth.user);
         self.session_id = Some(session_id);
         self.auth_phase = AuthPhase::Authenticated;
+        self.restoring_session = false;
         self.auth_error = None;
         self.attachment_cache = Some(AttachmentCache::new(storage, &server_url, user_id));
 
@@ -525,6 +544,7 @@ impl AppState {
             let _ = cache.clear();
         }
         self.auth_phase = AuthPhase::LoggedOut;
+        self.restoring_session = false;
         self.ws_state = WsConnectionState::Disconnected;
         self.me = None;
         self.session_id = None;
@@ -547,6 +567,8 @@ impl AppState {
         self.active_calls_by_chat.clear();
         self.active_call = None;
         self.incoming_call = None;
+        self.local_muted = false;
+        self.local_deafened = false;
         self.admin_overview = None;
         self.admin_invites.clear();
         self.admin_users.clear();
@@ -1037,6 +1059,7 @@ impl AppState {
         AppStateSnapshot {
             revision: self.revision,
             auth_phase: self.auth_phase,
+            restoring_session: self.restoring_session,
             ws_state: self.ws_state,
             server_url: self.server_url.clone(),
             server_info: self.server_info.clone(),
@@ -1059,6 +1082,8 @@ impl AppState {
             active_calls_by_chat: self.active_calls_by_chat.clone(),
             active_call: self.active_call.clone(),
             incoming_call: self.incoming_call.clone(),
+            local_muted: self.local_muted,
+            local_deafened: self.local_deafened,
             local_mic_level: self.local_mic_level,
             connection_quality: self.connection_quality.clone(),
             livekit_degraded: self.livekit_degraded,
@@ -1110,6 +1135,31 @@ impl AppState {
             });
         }
 
+        let msg_seq = message.seq;
+        let msg_sender = message.sender_id;
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let is_own = my_id == Some(msg_sender);
+        let chat_kind = self
+            .chats
+            .get(&chat_id)
+            .map_or(ChatKind::Dm, |chat| chat.kind);
+        let sender_name = if is_own {
+            None
+        } else {
+            self.chat_members
+                .get(&chat_id)
+                .and_then(|members| members.iter().find(|m| m.user_id == msg_sender))
+                .map(|m| m.display_name.as_str())
+                .or_else(|| {
+                    self.directory_users
+                        .iter()
+                        .find(|u| u.id == msg_sender)
+                        .map(|u| u.display_name.as_str())
+                })
+        };
+        let msg_preview = format_last_message_preview(&message, chat_kind, my_id, sender_name);
+        let msg_created_at = message.created_at;
+
         let msgs = self.messages_by_chat.entry(chat_id).or_default();
         let existing_idx = msgs.iter().position(|m| {
             m.id == message.id
@@ -1119,18 +1169,6 @@ impl AppState {
         });
 
         let is_new = existing_idx.is_none();
-        let msg_seq = message.seq;
-        let msg_sender = message.sender_id;
-        let msg_preview = if message.deleted_at.is_some() {
-            "Сообщение удалено".to_string()
-        } else if !message.body.is_empty() {
-            message.body.clone()
-        } else if !message.attachments.is_empty() {
-            format!("[{}]", message.attachments[0].original_filename)
-        } else {
-            String::new()
-        };
-        let msg_created_at = message.created_at;
 
         if let Some(idx) = existing_idx {
             msgs[idx] = message;
@@ -1141,7 +1179,6 @@ impl AppState {
             msgs.insert(insert_pos, message);
         }
 
-        let is_own = self.me.as_ref().is_some_and(|u| u.id == msg_sender);
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             let advances_head = msg_seq > chat.last_msg_seq;
             if msg_seq >= chat.last_msg_seq {
@@ -1201,15 +1238,12 @@ fn chat_dto_to_summary(
     };
 
     let last_message_preview = chat.last_message.as_ref().map(|m| {
-        if m.deleted_at.is_some() {
-            "Сообщение удалено".to_string()
-        } else if !m.body.is_empty() {
-            m.body.clone()
-        } else if !m.attachments.is_empty() {
-            format!("[{}]", m.attachments[0].original_filename)
-        } else {
-            String::new()
-        }
+        let sender_name = chat
+            .members
+            .iter()
+            .find(|member| member.user_id == m.sender_id)
+            .map(|member| member.display_name.as_str());
+        format_last_message_preview(m, chat.kind, my_id, sender_name)
     });
 
     ChatSummaryView {
@@ -1228,5 +1262,51 @@ fn chat_dto_to_summary(
         last_message_preview,
         last_message_at: chat.last_message.as_ref().map(|m| m.created_at),
         active_call_id: chat.active_call.as_ref().map(|c| c.id),
+    }
+}
+
+fn format_last_message_preview(
+    message: &MessageDto,
+    chat_kind: ChatKind,
+    my_id: Option<Uuid>,
+    sender_display_name: Option<&str>,
+) -> String {
+    if message.deleted_at.is_some() {
+        return "Сообщение удалено".to_string();
+    }
+
+    let trimmed_body = message.body.trim();
+    let content = if !trimmed_body.is_empty() {
+        if trimmed_body.contains(['\n', '\r']) {
+            trimmed_body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            trimmed_body.to_string()
+        }
+    } else if let Some(first) = message.attachments.first() {
+        if first.kind == AttachmentKind::Image || first.mime_type.starts_with("image/") {
+            "Фото".to_string()
+        } else {
+            let name = first.original_filename.trim();
+            if name.is_empty() {
+                "Файл".to_string()
+            } else {
+                format!("Файл: {name}")
+            }
+        }
+    } else {
+        return String::new();
+    };
+
+    if my_id == Some(message.sender_id) {
+        format!("Вы: {content}")
+    } else if chat_kind == ChatKind::Group
+        && let Some(name) = sender_display_name.map(str::trim).filter(|n| !n.is_empty())
+    {
+        format!("{name}: {content}")
+    } else {
+        content
     }
 }
