@@ -1,0 +1,400 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".gitignore"
+      - "LICENSE*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Target release tag (leave empty for latest-main prerelease)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark manual release as prerelease"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' && inputs.tag || 'latest-main') || (github.ref_type == 'tag' && github.ref_name || 'latest-main') }}
+  cancel-in-progress: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.tag == '' || inputs.tag == 'latest-main')) }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-21
+      CXX: clang++-21
+      LIBCLANG_PATH: /usr/lib/llvm-21/lib
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies and LLVM 21
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release software-properties-common \
+            pkg-config cmake ninja-build \
+            libv4l-dev libasound2-dev libglib2.0-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
+            libssl-dev libdbus-1-dev
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends libclang-21-dev
+          clang-21 --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache webrtc-sys-build / LiveKit prebuilt
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/scratch
+            target/release/build/webrtc-sys-*
+            ~/.cache/livekit-webrtc
+          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-webrtc-sys-
+
+      - name: Build and package Linux release
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p rudis-desktop
+          cargo build --release --locked -p rudis-rtc --bin rudis-media-worker
+
+          VERSION="$(python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from build_common import read_cargo_version; print(read_cargo_version(pathlib.Path("."), pathlib.Path("crates/rudis-desktop/Cargo.toml")))')"
+          if [[ -z "${VERSION}" ]]; then
+            echo "Failed to resolve Rudis version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          PKG_NAME="Rudis-${VERSION}-linux-x86_64"
+          STAGE_DIR="dist/linux/${PKG_NAME}"
+          ARCHIVE="dist/linux/${PKG_NAME}.tar.gz"
+
+          rm -rf "${STAGE_DIR}" "${ARCHIVE}"
+          mkdir -p "${STAGE_DIR}"
+          install -m 0755 target/release/rudis-desktop "${STAGE_DIR}/rudis-desktop"
+          install -m 0755 target/release/rudis-media-worker "${STAGE_DIR}/rudis-media-worker"
+
+          tar -czf "${ARCHIVE}" -C dist/linux "${PKG_NAME}"
+          test -s "${ARCHIVE}"
+          ls -lh "${ARCHIVE}"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rudis-linux-x86_64
+          path: dist/linux/Rudis-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache webrtc-sys-build / LiveKit prebuilt
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/scratch
+            target/*/release/build/webrtc-sys-*
+            ~/.cache/livekit-webrtc
+          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-webrtc-sys-
+
+      - name: Build and package Windows release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "${PYTHON}" scripts/build_windows.py --installer --yes
+
+          VERSION="$("${PYTHON}" -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from build_common import read_cargo_version; print(read_cargo_version(pathlib.Path("."), pathlib.Path("crates/rudis-desktop/Cargo.toml")))')"
+          if [[ -z "${VERSION}" ]]; then
+            echo "Failed to resolve Rudis version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          ZIP_PATH="dist/windows/Rudis-${VERSION}-x86_64-portable.zip"
+          SETUP_PATH="dist/windows/Rudis-${VERSION}-x86_64-setup.exe"
+          test -s "${ZIP_PATH}"
+          test -s "${SETUP_PATH}"
+          ls -lh "${ZIP_PATH}" "${SETUP_PATH}"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rudis-windows-x86_64
+          path: |
+            dist/windows/Rudis-*-x86_64-portable.zip
+            dist/windows/Rudis-*-x86_64-setup.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache webrtc-sys-build / LiveKit prebuilt
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/scratch
+            target/*/release/build/webrtc-sys-*
+            ~/.cache/livekit-webrtc
+          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-webrtc-sys-
+
+      - name: Build and package macOS release
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_macos.py --yes
+
+          VERSION="$(python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from build_common import read_cargo_version; print(read_cargo_version(pathlib.Path("."), pathlib.Path("crates/rudis-desktop/Cargo.toml")))')"
+          if [[ -z "${VERSION}" ]]; then
+            echo "Failed to resolve Rudis version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          shopt -s nullglob
+          dmgs=(dist/macos/Rudis-"${VERSION}"-*.dmg)
+          if (( ${#dmgs[@]} == 0 )); then
+            echo "Expected macOS DMG not found in dist/macos/" >&2
+            exit 1
+          fi
+          for dmg in "${dmgs[@]}"; do
+            test -s "${dmg}"
+          done
+          ls -lh "${dmgs[@]}"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rudis-macos
+          path: dist/macos/Rudis-*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-windows, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-assets/*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No release assets downloaded" >&2
+            exit 1
+          fi
+          (
+            cd release-assets
+            LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          if [[ -n "${INPUT_TAG}" ]]; then
+            if [[ ! "${INPUT_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || ! git check-ref-format "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+              echo "Invalid tag input: ${INPUT_TAG}" >&2
+              exit 1
+            fi
+          fi
+
+          assets=(release-assets/*)
+          if (( ${#assets[@]} == 0 )); then
+            echo "No release assets found to publish" >&2
+            exit 1
+          fi
+
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -z "${INPUT_TAG}" || "${INPUT_TAG}" == "latest-main" ]]; then
+              if [[ "${REF_TYPE}" != "branch" || "${REF_NAME}" != "main" ]]; then
+                echo "Refusing to publish latest-main from ${REF_TYPE}/${REF_NAME}; only refs/heads/main is allowed" >&2
+                exit 1
+              fi
+              TAG="latest-main"
+              IS_PRERELEASE="true"
+              TITLE="Rudis latest-main (prerelease)"
+            else
+              TAG="${INPUT_TAG}"
+              if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+                IS_PRERELEASE="true"
+              else
+                IS_PRERELEASE="false"
+              fi
+              TITLE="Rudis ${TAG}"
+            fi
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            TAG="${REF_NAME}"
+            if [[ "${TAG}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            TITLE="Rudis ${TAG}"
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "branch" && "${REF_NAME}" == "main" ]]; then
+            TAG="latest-main"
+            IS_PRERELEASE="true"
+            TITLE="Rudis latest-main (prerelease)"
+          else
+            echo "Unsupported publish trigger: event=${EVENT_NAME} ref_type=${REF_TYPE} ref_name=${REF_NAME}" >&2
+            exit 1
+          fi
+
+          if [[ "${TAG}" == "latest-main" ]]; then
+            if [[ "${REF_TYPE}" != "branch" || "${REF_NAME}" != "main" ]]; then
+              echo "Refusing to publish latest-main from ${REF_TYPE}/${REF_NAME}; only refs/heads/main is allowed" >&2
+              exit 1
+            fi
+
+            NOTES=$(cat <<EOF
+          Automated prerelease build from \`main\` at commit \`${SHORT_SHA}\` (${COMMIT_SHA}).
+
+          Warning: this rolling prerelease is rebuilt automatically from \`main\` and may contain unfinished changes.
+          EOF
+            )
+
+            git tag -f "${TAG}" "${COMMIT_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              existing_output="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+
+              gh release upload "${TAG}" "${assets[@]}" --clobber
+              gh release edit "${TAG}" \
+                --title "${TITLE}" \
+                --notes "${NOTES}" \
+                --prerelease \
+                --latest=false
+
+              declare -A new_asset_names=()
+              for asset in "${assets[@]}"; do
+                new_asset_names["$(basename "${asset}")"]=1
+              done
+
+              while IFS= read -r old_asset; do
+                [[ -z "${old_asset}" ]] && continue
+                if [[ -z "${new_asset_names["${old_asset}"]+x}" ]]; then
+                  gh release delete-asset "${TAG}" "${old_asset}" --yes
+                fi
+              done <<< "${existing_output}"
+            else
+              gh release create "${TAG}" "${assets[@]}" \
+                --target "${COMMIT_SHA}" \
+                --title "${TITLE}" \
+                --notes "${NOTES}" \
+                --prerelease \
+                --latest=false
+            fi
+          else
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+
+            remote_refs="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+            if [[ -n "${remote_refs}" ]]; then
+              remote_direct_sha=""
+              remote_peeled_sha=""
+              while IFS=$'\t' read -r sha ref; do
+                [[ -z "${sha}" ]] && continue
+                if [[ "${ref}" == "refs/tags/${TAG}^{}" ]]; then
+                  remote_peeled_sha="${sha}"
+                elif [[ "${ref}" == "refs/tags/${TAG}" ]]; then
+                  remote_direct_sha="${sha}"
+                fi
+              done <<< "${remote_refs}"
+
+              remote_tag_sha="${remote_peeled_sha:-${remote_direct_sha}}"
+              if [[ -n "${remote_tag_sha}" && "${remote_tag_sha}" != "${COMMIT_SHA}" ]]; then
+                echo "Remote tag ${TAG} points to ${remote_tag_sha}, expected ${COMMIT_SHA}" >&2
+                exit 1
+              fi
+            fi
+
+            create_flags=(--target "${COMMIT_SHA}" --title "${TITLE}" --generate-notes)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              create_flags+=(--prerelease --latest=false)
+            else
+              create_flags+=(--latest)
+            fi
+            gh release create "${TAG}" "${assets[@]}" "${create_flags[@]}"
+          fi
