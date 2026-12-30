@@ -7,6 +7,8 @@
 
 pub mod audio;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod pulse_linux;
 #[cfg(feature = "worker")]
 pub mod stats;
 pub mod video;
@@ -389,6 +391,10 @@ impl LiveKitMediaEngine {
     }
 
     fn forward_to_worker(&self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
+        self.forward_to_worker_if_active(cmd).map(|_| ())
+    }
+
+    fn forward_to_worker_if_active(&self, cmd: &WorkerCommand) -> Result<bool, MediaEngineError> {
         let Ok(mut guard) = self.worker.lock() else {
             return Err(MediaEngineError::OperationFailed(
                 "worker mutex poisoned".to_string(),
@@ -396,8 +402,9 @@ impl LiveKitMediaEngine {
         };
         if let Some(session) = guard.as_mut() {
             session.send_command(cmd)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -466,23 +473,47 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        if let Ok(mut guard) = self.mic_test.lock()
+            && guard.is_some()
+        {
+            let replacement = MicTestSession::start(device_id.clone(), self.event_tx.clone())?;
+            if let Some(mut previous) = guard.replace(replacement) {
+                previous.stop();
+            }
+        }
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioInput {
+            device_id: device_id.clone(),
+        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
                 active.audio_in = device_id.clone();
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetAudioInput { device_id })
+        if !forwarded {
+            let _ = self
+                .event_tx
+                .send(MediaEvent::AudioInputSwitched(device_id));
+        }
+        Ok(())
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioOutput {
+            device_id: device_id.clone(),
+        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_out = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
                 active.audio_out = device_id.clone();
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetAudioOutput { device_id })
+        if !forwarded {
+            let _ = self
+                .event_tx
+                .send(MediaEvent::AudioOutputSwitched(device_id));
+        }
+        Ok(())
     }
 
     fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {

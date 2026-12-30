@@ -345,6 +345,7 @@ impl SettingsModalState {
                 &snapshot.audio_inputs,
                 snapshot.settings.selected_audio_input.as_deref(),
                 "Микрофон не найден",
+                true,
             ),
             (
                 self.layout.audio_out_rect,
@@ -352,6 +353,7 @@ impl SettingsModalState {
                 &snapshot.audio_outputs,
                 snapshot.settings.selected_audio_output.as_deref(),
                 "Устройство вывода не найдено",
+                true,
             ),
             (
                 self.layout.camera_rect,
@@ -359,17 +361,26 @@ impl SettingsModalState {
                 &snapshot.cameras,
                 snapshot.settings.selected_camera.as_deref(),
                 "Камера не найдена",
+                false,
             ),
         ];
-        for (rect_opt, label, devs, sel, empty_msg) in selectors {
+        for (rect_opt, label, devs, sel, empty_msg, is_audio) in selectors {
             if let Some(r) = rect_opt {
-                let disabled = devs.is_empty();
+                let disabled = if is_audio {
+                    devs.is_empty() && sel.is_none()
+                } else {
+                    devs.is_empty()
+                };
                 let hovered = !disabled && !pointer_in_dropdown && self.open && self.is_hovered(r);
                 let pressed = hovered && self.is_pressed(r);
                 if hovered {
                     apply_pointer_cursor(r, bg_pointer, disabled, cursor);
                 }
-                let cur = resolve_device_label(devs, sel, empty_msg);
+                let cur = if is_audio {
+                    resolve_audio_device_label(devs, sel, empty_msg)
+                } else {
+                    resolve_device_label(devs, sel, empty_msg)
+                };
                 draw_device_selector(
                     list,
                     ts,
@@ -591,7 +602,14 @@ impl SettingsModalState {
             };
             if let Some(menu_r) = dropdown_menu_rect {
                 draw_card_with_fill(list, menu_r, 8.0, palette::SURFACE, palette::BORDER, s);
-                for (dev, (_, _, r)) in devices.iter().zip(self.layout.dropdown_items.iter()) {
+                for (_, dev_id, r) in &self.layout.dropdown_items {
+                    let item_label = match dev_id {
+                        None => SYSTEM_DEVICE_LABEL,
+                        Some(id) => devices
+                            .iter()
+                            .find(|d| d.id == *id)
+                            .map_or(id.as_str(), |d| d.name.as_str()),
+                    };
                     let hovered = self.open && self.is_hovered(*r);
                     if hovered {
                         apply_pointer_cursor(*r, pointer, false, cursor);
@@ -611,7 +629,7 @@ impl SettingsModalState {
                         ts,
                         (snap_dp(r.x + 10.0, s), snap_dp(r.y + 7.0, s)),
                         r.w - 20.0,
-                        &dev.name,
+                        item_label,
                         TextStyle::sans(12.5, palette::TEXT).ellipsis(),
                         s,
                     );
@@ -1424,6 +1442,29 @@ fn render_admin_user_row(
     }
 }
 
+const SYSTEM_DEVICE_LABEL: &str = "Система";
+const UNAVAILABLE_DEVICE_LABEL: &str = "Устройство недоступно";
+
+fn resolve_audio_device_label(
+    devices: &[MediaDevice],
+    selected: Option<&str>,
+    empty_fallback: &str,
+) -> String {
+    if devices.is_empty() && selected.is_none() {
+        return empty_fallback.to_string();
+    }
+    let Some(id) = selected else {
+        return SYSTEM_DEVICE_LABEL.to_string();
+    };
+    if matches!(id, "default" | "pipewire" | "pulse") {
+        return SYSTEM_DEVICE_LABEL.to_string();
+    }
+    if let Some(dev) = devices.iter().find(|d| d.id == id) {
+        return dev.name.clone();
+    }
+    UNAVAILABLE_DEVICE_LABEL.to_string()
+}
+
 fn resolve_device_label(
     devices: &[MediaDevice],
     selected: Option<&str>,
@@ -1444,3 +1485,7 @@ fn resolve_device_label(
         .map(|d| d.name.clone())
         .unwrap_or_else(|| empty_fallback.to_string())
 }
+
+#[cfg(test)]
+#[path = "settings_tabs_tests.rs"]
+mod tests;

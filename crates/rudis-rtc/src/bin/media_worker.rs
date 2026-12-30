@@ -4,7 +4,9 @@
 //! the duration of a call and terminated on `Leave` or `stdin` EOF so 100% of `libwebrtc` memory
 //! and OS threads are returned to the OS when idle.
 
-use std::borrow::Cow;
+#[path = "media_worker/audio_io.rs"]
+mod audio_io;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::path::Path;
@@ -13,15 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cpal::SampleFormat;
-use cpal::traits::{DeviceTrait, StreamTrait};
 use futures_util::StreamExt;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
     RoomOptions, TrackSource,
 };
-use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
@@ -37,12 +36,10 @@ use uuid::Uuid;
 
 use rudis_rtc::audio::{
     FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, compute_rms_and_db,
-    fill_synthetic_tone_pcm, mix_streams_48k, preferred_stream_config, resample_f32_to_mono_48k,
-    resample_mono_48k_to_f32, resolve_input_device, resolve_output_device,
 };
 use rudis_rtc::ipc::{
-    MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID,
-    ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
+    MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
+    decode_json_line, encode_json_line,
 };
 use rudis_rtc::stats::{InboundLossTracker, extract_webrtc_quality, update_active_speakers};
 use rudis_rtc::video::{
@@ -51,10 +48,14 @@ use rudis_rtc::video::{
     rgb24_to_i420, rgb24_to_premul_rgba,
 };
 
+use self::audio_io::{
+    AudioSwitchKind, AudioSwitchOutcome, AudioSwitchTracker, discard_audio_switch_outcome,
+    spawn_audio_capture_thread, spawn_audio_playout_thread,
+};
+
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
 const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 15;
-const PLAYOUT_TARGET_MS: usize = 40;
-const PLAYOUT_MAX_MS: usize = 150;
+const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
 const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const SYNTHETIC_TONE_FREQ_HZ: f64 = 440.0;
@@ -64,35 +65,6 @@ const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-fn push_bounded_drop_oldest<T: Copy>(queue: &mut VecDeque<T>, samples: &[T], max_len: usize) {
-    if max_len == 0 {
-        queue.clear();
-        return;
-    }
-    if samples.len() >= max_len {
-        queue.clear();
-        let start = samples.len() - max_len;
-        queue.extend(samples[start..].iter().copied());
-        return;
-    }
-    let new_len = queue.len().saturating_add(samples.len());
-    if new_len > max_len {
-        let excess = new_len - max_len;
-        queue.drain(..excess);
-    }
-    queue.extend(samples.iter().copied());
-}
-
-fn playout_samples_for_ms(dst_rate: u32, dst_channels: usize, ms: usize) -> usize {
-    let frames = usize::try_from(dst_rate)
-        .unwrap_or(TARGET_SAMPLE_RATE as usize)
-        .saturating_mul(ms)
-        / 1000;
-    frames
-        .saturating_mul(dst_channels.max(1))
-        .max(FRAME_SAMPLES_10MS)
-}
-
 struct SharedAudioState {
     voice_gate: VoiceGate,
     mic_muted: bool,
@@ -100,6 +72,8 @@ struct SharedAudioState {
     peer_volumes: HashMap<Uuid, f32>,
     peer_queues: HashMap<Uuid, VecDeque<i16>>,
     apm: AudioProcessingModule,
+    #[cfg(test)]
+    capture_frames_published: usize,
 }
 
 impl SharedAudioState {
@@ -113,6 +87,8 @@ impl SharedAudioState {
             peer_volumes: HashMap::new(),
             peer_queues: HashMap::new(),
             apm,
+            #[cfg(test)]
+            capture_frames_published: 0,
         }
     }
 }
@@ -155,6 +131,8 @@ struct ActiveCall {
     playout_stop_flag: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
     playout_thread: Option<JoinHandle<()>>,
+    capture_switch: AudioSwitchTracker,
+    playout_switch: AudioSwitchTracker,
     camera_handle: Option<CameraPublisherHandle>,
     remote_tasks: Vec<tokio::task::JoinHandle<()>>,
     last_quality_transport: String,
@@ -164,7 +142,14 @@ struct ActiveCall {
 
 impl ActiveCall {
     async fn teardown_room_streams(&mut self) {
+        if let Some(pending_in) = self.capture_switch.cancel_pending() {
+            self.audio_in = pending_in;
+        }
+        if let Some(pending_out) = self.playout_switch.cancel_pending() {
+            self.audio_out = pending_out;
+        }
         self.capture_stop_flag.store(true, Ordering::Release);
+        self.playout_stop_flag.store(true, Ordering::Release);
         if let Some(mut cam) = self.camera_handle.take() {
             cam.stop();
         }
@@ -172,7 +157,16 @@ impl ActiveCall {
             task.abort();
         }
         if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        if let Some(handle) = self.playout_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
         }
         self.audio_source = None;
         self.active_speakers.clear();
@@ -187,43 +181,159 @@ impl ActiveCall {
         }
     }
 
-    fn restart_audio_capture(&mut self, device_id: Option<DeviceId>) {
-        self.audio_in = device_id.clone();
-        self.capture_stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
+    fn begin_audio_capture_switch(
+        &mut self,
+        device_id: Option<DeviceId>,
+        switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
+    ) {
+        if self.disconnected {
+            let _ = self.capture_switch.cancel_pending();
+            self.audio_in = device_id.clone();
+            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
+            return;
         }
-        if !self.disconnected
-            && let Some(audio_source) = self.audio_source.clone()
-        {
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let rt_handle = tokio::runtime::Handle::current();
-            let thread = spawn_audio_capture_thread(
+        let Some(audio_source) = self.audio_source.clone() else {
+            let _ = self.capture_switch.cancel_pending();
+            self.audio_in = device_id.clone();
+            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
+            return;
+        };
+        let (generation, stop_flag, activate_flag) = self.capture_switch.start(device_id.clone());
+        let stop_for_task = Arc::clone(&stop_flag);
+        let activate_for_task = Arc::clone(&activate_flag);
+        let audio_state = Arc::clone(&self.audio_state);
+        let rt_handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let result = if stop_for_task.load(Ordering::Acquire) {
+                Err("superseded before open".to_string())
+            } else {
+                spawn_audio_capture_thread(
+                    device_id.clone(),
+                    audio_source,
+                    audio_state,
+                    Arc::clone(&stop_for_task),
+                    Arc::clone(&activate_for_task),
+                    rt_handle,
+                )
+            };
+            let _ = switch_tx.send(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Input,
+                generation,
                 device_id,
-                audio_source,
-                Arc::clone(&self.audio_state),
-                Arc::clone(&stop_flag),
-                rt_handle,
-            );
-            self.capture_stop_flag = stop_flag;
-            self.capture_thread = thread;
-        }
+                stop_flag: stop_for_task,
+                activate_flag: activate_for_task,
+                result,
+            });
+        });
     }
 
-    fn restart_audio_playout(&mut self, device_id: Option<DeviceId>) {
-        self.audio_out = device_id.clone();
-        self.playout_stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.playout_thread.take() {
-            let _ = handle.join();
+    fn begin_audio_playout_switch(
+        &mut self,
+        device_id: Option<DeviceId>,
+        switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
+    ) {
+        if self.disconnected {
+            let _ = self.playout_switch.cancel_pending();
+            self.audio_out = device_id.clone();
+            emit_event(&WorkerEvent::AudioOutputSwitched { device_id });
+            return;
         }
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let thread = spawn_audio_playout_thread(
-            device_id,
-            Arc::clone(&self.audio_state),
-            Arc::clone(&stop_flag),
-        );
-        self.playout_stop_flag = stop_flag;
-        self.playout_thread = thread;
+        let (generation, stop_flag, activate_flag) = self.playout_switch.start(device_id.clone());
+        let stop_for_task = Arc::clone(&stop_flag);
+        let activate_for_task = Arc::clone(&activate_flag);
+        let audio_state = Arc::clone(&self.audio_state);
+        tokio::task::spawn_blocking(move || {
+            let result = if stop_for_task.load(Ordering::Acquire) {
+                Err("superseded before open".to_string())
+            } else {
+                spawn_audio_playout_thread(
+                    device_id.clone(),
+                    audio_state,
+                    Arc::clone(&stop_for_task),
+                    Arc::clone(&activate_for_task),
+                )
+            };
+            let _ = switch_tx.send(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Output,
+                generation,
+                device_id,
+                stop_flag: stop_for_task,
+                activate_flag: activate_for_task,
+                result,
+            });
+        });
+    }
+
+    async fn complete_audio_switch(&mut self, outcome: AudioSwitchOutcome) {
+        match outcome.kind {
+            AudioSwitchKind::Input => {
+                if self.disconnected
+                    || self.audio_source.is_none()
+                    || !self
+                        .capture_switch
+                        .accept(outcome.generation, &outcome.stop_flag)
+                {
+                    discard_audio_switch_outcome(outcome);
+                    return;
+                }
+                match outcome.result {
+                    Ok(new_thread) => {
+                        self.capture_stop_flag.store(true, Ordering::Release);
+                        if let Some(old_handle) = self.capture_thread.take() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = old_handle.join();
+                            })
+                            .await;
+                        }
+                        outcome.activate_flag.store(true, Ordering::Release);
+                        self.audio_in = outcome.device_id.clone();
+                        self.capture_stop_flag = outcome.stop_flag;
+                        self.capture_thread = Some(new_thread);
+                        emit_event(&WorkerEvent::AudioInputSwitched {
+                            device_id: outcome.device_id,
+                        });
+                    }
+                    Err(msg) => {
+                        emit_event(&WorkerEvent::Error {
+                            message: format!("failed to switch audio input: {msg}"),
+                        });
+                    }
+                }
+            }
+            AudioSwitchKind::Output => {
+                if self.disconnected
+                    || !self
+                        .playout_switch
+                        .accept(outcome.generation, &outcome.stop_flag)
+                {
+                    discard_audio_switch_outcome(outcome);
+                    return;
+                }
+                match outcome.result {
+                    Ok(new_thread) => {
+                        self.playout_stop_flag.store(true, Ordering::Release);
+                        if let Some(old_handle) = self.playout_thread.take() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = old_handle.join();
+                            })
+                            .await;
+                        }
+                        outcome.activate_flag.store(true, Ordering::Release);
+                        self.audio_out = outcome.device_id.clone();
+                        self.playout_stop_flag = outcome.stop_flag;
+                        self.playout_thread = Some(new_thread);
+                        emit_event(&WorkerEvent::AudioOutputSwitched {
+                            device_id: outcome.device_id,
+                        });
+                    }
+                    Err(msg) => {
+                        emit_event(&WorkerEvent::Error {
+                            message: format!("failed to switch audio output: {msg}"),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
@@ -238,21 +348,22 @@ impl ActiveCall {
             Arc::clone(&self.shm_writer),
         )
         .await?;
+        let (playout_stop_flag, playout_thread) =
+            open_initial_playout_thread(self.audio_out.clone(), Arc::clone(&self.audio_state))
+                .await;
         self.room = Some(connected.room);
         self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
         self.capture_thread = connected.capture_thread;
+        self.playout_stop_flag = playout_stop_flag;
+        self.playout_thread = playout_thread;
         self.camera_handle = connected.camera_handle;
         self.disconnected = false;
         Ok(connected.rx)
     }
 
     async fn shutdown(mut self) {
-        self.playout_stop_flag.store(true, Ordering::Release);
         self.teardown_room_streams().await;
-        if let Some(handle) = self.playout_thread.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -283,6 +394,7 @@ fn main() {
 
 async fn run_worker() {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
+    let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<AudioSwitchOutcome>();
     spawn_stdin_reader(cmd_tx);
     emit_event(&WorkerEvent::Ready);
 
@@ -343,9 +455,16 @@ async fn run_worker() {
                     }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
-                            handle_runtime_command(call, &mut room_events, other).await;
+                            handle_runtime_command(call, &mut room_events, &switch_tx, other).await;
                         }
                     }
+                }
+            }
+            Some(outcome) = switch_rx.recv() => {
+                if let Some(call) = active_call.as_mut() {
+                    call.complete_audio_switch(outcome).await;
+                } else {
+                    discard_audio_switch_outcome(outcome);
                 }
             }
             ev = recv_room_event(&mut room_events) => {
@@ -544,14 +663,31 @@ async fn connect_and_publish(
     }
 
     let capture_stop_flag = Arc::new(AtomicBool::new(false));
+    let capture_stop_for_open = Arc::clone(&capture_stop_flag);
+    let audio_source_for_open = audio_source.clone();
     let rt_handle = tokio::runtime::Handle::current();
-    let capture_thread = spawn_audio_capture_thread(
-        audio_in,
-        audio_source.clone(),
-        audio_state,
-        Arc::clone(&capture_stop_flag),
-        rt_handle,
-    );
+    let capture_thread = match tokio::task::spawn_blocking(move || {
+        spawn_audio_capture_thread(
+            audio_in,
+            audio_source_for_open,
+            audio_state,
+            capture_stop_for_open,
+            Arc::new(AtomicBool::new(true)),
+            rt_handle,
+        )
+    })
+    .await
+    {
+        Ok(Ok(handle)) => Some(handle),
+        Ok(Err(err)) => {
+            tracing::warn!("initial audio capture stream unavailable: {err}");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("initial audio capture task panicked: {err}");
+            None
+        }
+    };
 
     let camera_handle = if camera_enabled {
         match start_camera_publisher(&room, camera_device, shm_writer).await {
@@ -573,6 +709,35 @@ async fn connect_and_publish(
         capture_thread,
         camera_handle,
     })
+}
+
+async fn open_initial_playout_thread(
+    audio_out: Option<DeviceId>,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+    let playout_stop_flag = Arc::new(AtomicBool::new(false));
+    let playout_stop_for_open = Arc::clone(&playout_stop_flag);
+    let playout_thread = match tokio::task::spawn_blocking(move || {
+        spawn_audio_playout_thread(
+            audio_out,
+            audio_state,
+            playout_stop_for_open,
+            Arc::new(AtomicBool::new(true)),
+        )
+    })
+    .await
+    {
+        Ok(Ok(handle)) => Some(handle),
+        Ok(Err(err)) => {
+            tracing::warn!("initial audio playout stream unavailable: {err}");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("initial audio playout task panicked: {err}");
+            None
+        }
+    };
+    (playout_stop_flag, playout_thread)
 }
 
 async fn start_call(
@@ -608,12 +773,8 @@ async fn start_call(
     )
     .await?;
 
-    let playout_stop_flag = Arc::new(AtomicBool::new(false));
-    let playout_thread = spawn_audio_playout_thread(
-        audio_out.clone(),
-        Arc::clone(&audio_state),
-        Arc::clone(&playout_stop_flag),
-    );
+    let (playout_stop_flag, playout_thread) =
+        open_initial_playout_thread(audio_out.clone(), Arc::clone(&audio_state)).await;
 
     Ok((
         ActiveCall {
@@ -633,6 +794,8 @@ async fn start_call(
             playout_stop_flag,
             capture_thread: connected.capture_thread,
             playout_thread,
+            capture_switch: AudioSwitchTracker::default(),
+            playout_switch: AudioSwitchTracker::default(),
             camera_handle: connected.camera_handle,
             remote_tasks: Vec::new(),
             last_quality_transport: String::new(),
@@ -646,6 +809,7 @@ async fn start_call(
 async fn handle_runtime_command(
     call: &mut ActiveCall,
     room_events: &mut Option<mpsc::UnboundedReceiver<RoomEvent>>,
+    switch_tx: &mpsc::UnboundedSender<AudioSwitchOutcome>,
     cmd: WorkerCommand,
 ) {
     match cmd {
@@ -711,10 +875,10 @@ async fn handle_runtime_command(
             }
         }
         WorkerCommand::SetAudioInput { device_id } => {
-            call.restart_audio_capture(device_id);
+            call.begin_audio_capture_switch(device_id, switch_tx.clone());
         }
         WorkerCommand::SetAudioOutput { device_id } => {
-            call.restart_audio_playout(device_id);
+            call.begin_audio_playout_switch(device_id, switch_tx.clone());
         }
         WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
     }
@@ -1090,354 +1254,10 @@ async fn start_camera_publisher(
     })
 }
 
-fn process_and_publish_capture_frame(
-    frame_10ms: &mut [i16],
-    audio_state: &Arc<Mutex<SharedAudioState>>,
-    audio_source: &NativeAudioSource,
-    rt_handle: &tokio::runtime::Handle,
-    last_level_emit: &mut Option<Instant>,
-    last_emitted_zero: &mut bool,
-    peak_rms: &mut f32,
-) {
-    let now = Instant::now();
-    let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
-        let _ = state
-            .apm
-            .process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
-        let gate = state.voice_gate.evaluate(frame_10ms, now);
-        let tx = !state.mic_muted && !state.deafened && gate.transmitting;
-        (tx, gate.rms)
-    } else {
-        (false, 0.0)
-    };
-
-    *peak_rms = peak_rms.max(rms);
-    let due = last_level_emit
-        .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
-    if due {
-        let is_zero = *peak_rms <= 0.0;
-        if !is_zero || !*last_emitted_zero {
-            emit_event(&WorkerEvent::LocalMicLevel { level: *peak_rms });
-            *last_emitted_zero = is_zero;
-        }
-        *last_level_emit = Some(now);
-        *peak_rms = 0.0;
-    }
-    if !transmitting {
-        frame_10ms.fill(0);
-    }
-    let audio_frame = AudioFrame {
-        data: Cow::Borrowed(frame_10ms),
-        sample_rate: TARGET_SAMPLE_RATE,
-        num_channels: 1,
-        samples_per_channel: FRAME_SAMPLES_10MS as u32,
-    };
-    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
-}
-
-fn spawn_audio_capture_thread(
-    device_id: Option<DeviceId>,
-    audio_source: NativeAudioSource,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-    stop_flag: Arc<AtomicBool>,
-    rt_handle: tokio::runtime::Handle,
-) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
-        .name("rudis-worker-audio-in".to_string())
-        .spawn(move || {
-            let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
-            let mut last_level_emit: Option<Instant> = None;
-            let mut last_emitted_zero = false;
-            let mut peak_rms = 0.0_f32;
-
-            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
-                let mut phase = 0.0_f64;
-                let mut next_tick = Instant::now();
-                while !stop_flag.load(Ordering::Acquire) {
-                    fill_synthetic_tone_pcm(
-                        &mut phase,
-                        SYNTHETIC_TONE_FREQ_HZ,
-                        TARGET_SAMPLE_RATE,
-                        SYNTHETIC_TONE_AMPLITUDE,
-                        &mut frame_10ms,
-                    );
-                    process_and_publish_capture_frame(
-                        &mut frame_10ms,
-                        &audio_state,
-                        &audio_source,
-                        &rt_handle,
-                        &mut last_level_emit,
-                        &mut last_emitted_zero,
-                        &mut peak_rms,
-                    );
-                    next_tick += Duration::from_millis(10);
-                    let now = Instant::now();
-                    if let Some(rem) = next_tick.checked_duration_since(now) {
-                        thread::sleep(rem);
-                    } else if now.saturating_duration_since(next_tick) > Duration::from_millis(50) {
-                        next_tick = now;
-                    }
-                }
-                return;
-            }
-
-            let Ok(device) = resolve_input_device(device_id.as_deref()) else {
-                return;
-            };
-            let Ok(supported) = device.default_input_config() else {
-                return;
-            };
-            let (config, sample_format) = preferred_stream_config(supported);
-            let src_rate = config.sample_rate.0;
-            let src_channels = usize::from(config.channels);
-            let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-                MAX_CAPTURE_PENDING_SAMPLES,
-            )));
-            let pending_cb = Arc::clone(&pending);
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        &config,
-                        move |data: &[f32], _| {
-                            resample_f32_to_mono_48k(data, src_rate, src_channels, &mut resampled);
-                            if let Ok(mut q) = pending_cb.lock() {
-                                push_bounded_drop_oldest(
-                                    &mut q,
-                                    &resampled,
-                                    MAX_CAPTURE_PENDING_SAMPLES,
-                                );
-                            }
-                        },
-                        |_| {},
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let mut f32_buf = Vec::new();
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        &config,
-                        move |data: &[i16], _| {
-                            f32_buf.clear();
-                            f32_buf.extend(data.iter().map(|&s| f32::from(s) / 32_768.0));
-                            resample_f32_to_mono_48k(
-                                &f32_buf,
-                                src_rate,
-                                src_channels,
-                                &mut resampled,
-                            );
-                            if let Ok(mut q) = pending_cb.lock() {
-                                push_bounded_drop_oldest(
-                                    &mut q,
-                                    &resampled,
-                                    MAX_CAPTURE_PENDING_SAMPLES,
-                                );
-                            }
-                        },
-                        |_| {},
-                        None,
-                    )
-                }
-                _ => return,
-            };
-
-            let Ok(stream) = stream else {
-                return;
-            };
-            if stream.play().is_err() {
-                return;
-            }
-
-            while !stop_flag.load(Ordering::Acquire) {
-                let ready = if let Ok(mut q) = pending.lock() {
-                    if q.len() >= FRAME_SAMPLES_10MS {
-                        for slot in &mut frame_10ms {
-                            *slot = q.pop_front().unwrap_or(0);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !ready {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-
-                process_and_publish_capture_frame(
-                    &mut frame_10ms,
-                    &audio_state,
-                    &audio_source,
-                    &rt_handle,
-                    &mut last_level_emit,
-                    &mut last_emitted_zero,
-                    &mut peak_rms,
-                );
-            }
-            drop(stream);
-        })
-        .ok()
-}
-
-fn spawn_audio_playout_thread(
-    device_id: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-    stop_flag: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
-        .name("rudis-worker-audio-out".to_string())
-        .spawn(move || {
-            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
-                while !stop_flag.load(Ordering::Acquire) {
-                    if let Ok(mut state) = audio_state.lock() {
-                        for queue in state.peer_queues.values_mut() {
-                            let n = queue.len().min(FRAME_SAMPLES_10MS);
-                            queue.drain(..n);
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                return;
-            }
-
-            let Ok(device) = resolve_output_device(device_id.as_deref()) else {
-                return;
-            };
-            let Ok(supported) = device.default_output_config() else {
-                return;
-            };
-            let (config, sample_format) = preferred_stream_config(supported);
-            let dst_rate = config.sample_rate.0;
-            let dst_channels = usize::from(config.channels);
-            let target_playout_samples =
-                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_TARGET_MS);
-            let max_playout_samples =
-                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_MAX_MS);
-            let out_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
-                max_playout_samples,
-            )));
-            let out_cb = Arc::clone(&out_queue);
-
-            let stream = match sample_format {
-                SampleFormat::F32 => device.build_output_stream(
-                    &config,
-                    move |data: &mut [f32], _| {
-                        if let Ok(mut q) = out_cb.lock() {
-                            for slot in data.iter_mut() {
-                                *slot = q.pop_front().unwrap_or(0.0);
-                            }
-                        } else {
-                            data.fill(0.0);
-                        }
-                    },
-                    |_| {},
-                    None,
-                ),
-                SampleFormat::I16 => device.build_output_stream(
-                    &config,
-                    move |data: &mut [i16], _| {
-                        if let Ok(mut q) = out_cb.lock() {
-                            for slot in data.iter_mut() {
-                                let val = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                *slot = (val * 32_767.0).round() as i16;
-                            }
-                        } else {
-                            data.fill(0);
-                        }
-                    },
-                    |_| {},
-                    None,
-                ),
-                _ => return,
-            };
-
-            let Ok(stream) = stream else {
-                return;
-            };
-            if stream.play().is_err() {
-                return;
-            }
-
-            let mut peer_chunks: Vec<(Vec<i16>, f32)> = Vec::new();
-            let mut mixed_10ms = Vec::with_capacity(FRAME_SAMPLES_10MS);
-            let mut resampled_out = Vec::new();
-
-            while !stop_flag.load(Ordering::Acquire) {
-                let queued = out_queue
-                    .lock()
-                    .map(|q| q.len())
-                    .unwrap_or(max_playout_samples);
-                if queued >= target_playout_samples {
-                    thread::sleep(Duration::from_millis(3));
-                    continue;
-                }
-
-                peer_chunks.clear();
-                let deafened = if let Ok(mut state) = audio_state.lock() {
-                    let deaf = state.deafened;
-                    let volumes = state.peer_volumes.clone();
-                    for (peer_id, queue) in state.peer_queues.iter_mut() {
-                        if queue.is_empty() {
-                            continue;
-                        }
-                        let mut chunk = Vec::with_capacity(FRAME_SAMPLES_10MS);
-                        for _ in 0..FRAME_SAMPLES_10MS {
-                            if let Some(s) = queue.pop_front() {
-                                chunk.push(s);
-                            } else {
-                                break;
-                            }
-                        }
-                        let gain = volumes.get(peer_id).copied().unwrap_or(1.0);
-                        peer_chunks.push((chunk, gain));
-                    }
-                    deaf
-                } else {
-                    true
-                };
-
-                if peer_chunks.is_empty() {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-
-                let refs: Vec<(&[i16], f32)> = peer_chunks
-                    .iter()
-                    .map(|(buf, g)| (buf.as_slice(), *g))
-                    .collect();
-                mix_streams_48k(&refs, &mut mixed_10ms);
-                if mixed_10ms.len() < FRAME_SAMPLES_10MS {
-                    mixed_10ms.resize(FRAME_SAMPLES_10MS, 0);
-                }
-
-                if deafened {
-                    mixed_10ms.fill(0);
-                } else if let Ok(mut state) = audio_state.lock() {
-                    let _ = state.apm.process_reverse_stream(
-                        &mut mixed_10ms,
-                        TARGET_SAMPLE_RATE as i32,
-                        1,
-                    );
-                }
-
-                resample_mono_48k_to_f32(&mixed_10ms, dst_rate, dst_channels, &mut resampled_out);
-                if let Ok(mut q) = out_queue.lock() {
-                    push_bounded_drop_oldest(&mut q, &resampled_out, max_playout_samples);
-                }
-            }
-            drop(stream);
-        })
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rudis_rtc::audio::{playout_samples_for_ms, push_bounded_drop_oldest};
 
     #[test]
     fn bounded_audio_queue_drops_oldest_on_overflow() {
@@ -1489,5 +1309,95 @@ mod tests {
             Some("cam-2".to_string())
         );
         assert_eq!(saved.as_deref(), Some("cam-2"));
+    }
+
+    #[test]
+    fn teardown_room_streams_preserves_pending_audio_devices_for_reconnect() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let shm_path =
+                std::env::temp_dir().join(format!("rudis-worker-f3-{}.shm", Uuid::new_v4()));
+            let shm_ring =
+                ShmVideoRing::create(shm_path.clone(), 1, 64).expect("create temp shm ring");
+            let mut call = ActiveCall {
+                url: "wss://example.invalid".to_string(),
+                latest_token: "tok".to_string(),
+                audio_in: Some("mic-A".to_string()),
+                audio_out: Some("spk-A".to_string()),
+                camera_device: None,
+                camera_enabled: false,
+                disconnected: false,
+                room: None,
+                audio_source: None,
+                active_speakers: HashSet::new(),
+                audio_state: Arc::new(Mutex::new(SharedAudioState::new(
+                    VoiceMode::default(),
+                    false,
+                    false,
+                ))),
+                shm_writer: Arc::new(Mutex::new(shm_ring)),
+                capture_stop_flag: Arc::new(AtomicBool::new(false)),
+                playout_stop_flag: Arc::new(AtomicBool::new(false)),
+                capture_thread: None,
+                playout_thread: None,
+                capture_switch: AudioSwitchTracker::default(),
+                playout_switch: AudioSwitchTracker::default(),
+                camera_handle: None,
+                remote_tasks: Vec::new(),
+                last_quality_transport: String::new(),
+                last_quality: None,
+                inbound_loss_tracker: InboundLossTracker::default(),
+            };
+
+            let (in_gen, in_stop, in_act) = call.capture_switch.start(Some("mic-B".to_string()));
+            let (out_gen, out_stop, out_act) = call.playout_switch.start(Some("spk-B".to_string()));
+
+            call.teardown_room_streams().await;
+            call.disconnected = true;
+
+            assert_eq!(
+                call.audio_in.as_deref(),
+                Some("mic-B"),
+                "pending audio_in must be preserved across disconnect/teardown"
+            );
+            assert_eq!(
+                call.audio_out.as_deref(),
+                Some("spk-B"),
+                "pending audio_out must be preserved across disconnect/teardown"
+            );
+            assert!(in_stop.load(Ordering::Acquire));
+            assert!(out_stop.load(Ordering::Acquire));
+            assert!(!in_act.load(Ordering::Acquire));
+            assert!(!out_act.load(Ordering::Acquire));
+
+            // Late outcomes from the cancelled switches must be rejected without activation.
+            call.complete_audio_switch(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Input,
+                generation: in_gen,
+                device_id: Some("mic-B".to_string()),
+                stop_flag: Arc::clone(&in_stop),
+                activate_flag: Arc::clone(&in_act),
+                result: Err("cancelled".to_string()),
+            })
+            .await;
+            call.complete_audio_switch(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Output,
+                generation: out_gen,
+                device_id: Some("spk-B".to_string()),
+                stop_flag: Arc::clone(&out_stop),
+                activate_flag: Arc::clone(&out_act),
+                result: Err("cancelled".to_string()),
+            })
+            .await;
+            assert!(!in_act.load(Ordering::Acquire));
+            assert!(!out_act.load(Ordering::Acquire));
+
+            let _ = std::fs::remove_file(&shm_path);
+        });
     }
 }
