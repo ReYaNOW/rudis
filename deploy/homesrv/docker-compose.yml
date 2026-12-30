@@ -47,9 +47,11 @@ services:
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}
       RUDIS_STORAGE_DIR: /var/lib/rudis/attachments
+      RUDIS_RELEASES_DIR: /var/lib/rudis/releases
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - attachments:/var/lib/rudis/attachments
+      - ${RELEASES_DIR:-./releases}:/var/lib/rudis/releases:ro
     networks:
       - rudis
 

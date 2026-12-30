@@ -42,6 +42,10 @@ pub const REFRESH_GRACE_SECS: i64 = 30;
 pub const RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
 /// Per-IP rate limit for auth mutation endpoints (requests per minute).
 pub const AUTH_MUTATION_RPM: u32 = 10;
+/// Per-IP rate limit for `GET /api/v1/updates/manifest` (requests per minute).
+pub const UPDATE_MANIFEST_RPM: u32 = 60;
+/// Per-IP rate limit for `GET /api/v1/updates/artifacts/{filename}` (requests per minute).
+pub const UPDATE_ARTIFACT_RPM: u32 = 20;
 /// Per-user rate limit for `POST /api/v1/ws-ticket` (requests per minute).
 pub const WS_TICKET_RPM: u32 = 30;
 /// Per-user rate limit for `POST /api/v1/chats/{id}/attachments` (requests per minute).
@@ -497,6 +501,14 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
+/// Rate-limit scope for per-IP buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpRateScope {
+    Auth,
+    UpdateManifest,
+    UpdateArtifact,
+}
+
 /// Rate-limit scope for per-user buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UserRateScope {
@@ -578,6 +590,8 @@ impl<K: Eq + std::hash::Hash + Copy> BoundedBuckets<K> {
 #[derive(Debug)]
 pub struct RateLimiter {
     ip_auth: Mutex<BoundedBuckets<IpAddr>>,
+    ip_update_manifest: Mutex<BoundedBuckets<IpAddr>>,
+    ip_update_artifact: Mutex<BoundedBuckets<IpAddr>>,
     user_buckets: Mutex<BoundedBuckets<(Uuid, UserRateScope)>>,
     auth_rpm: u32,
 }
@@ -594,6 +608,8 @@ impl RateLimiter {
     pub fn new(max_entries: usize, auth_rpm: u32) -> Self {
         Self {
             ip_auth: Mutex::new(BoundedBuckets::new(max_entries)),
+            ip_update_manifest: Mutex::new(BoundedBuckets::new(max_entries)),
+            ip_update_artifact: Mutex::new(BoundedBuckets::new(max_entries)),
             user_buckets: Mutex::new(BoundedBuckets::new(max_entries)),
             auth_rpm,
         }
@@ -617,6 +633,51 @@ impl RateLimiter {
                 ErrorCode::RateLimited,
                 "too many authentication requests; please retry shortly",
             ))
+        }
+    }
+
+    /// Checks and consumes 1 token for a per-IP scoped endpoint.
+    pub fn check_ip_scope(&self, ip: IpAddr, scope: IpRateScope) -> Result<(), AppError> {
+        self.check_ip_scope_at(ip, scope, Instant::now())
+    }
+
+    /// Checks and consumes 1 token for a per-IP scoped endpoint at an explicit timestamp.
+    pub fn check_ip_scope_at(
+        &self,
+        ip: IpAddr,
+        scope: IpRateScope,
+        now: Instant,
+    ) -> Result<(), AppError> {
+        match scope {
+            IpRateScope::Auth => self.check_auth_ip_at(ip, now),
+            IpRateScope::UpdateManifest => {
+                let allowed = match self.ip_update_manifest.lock() {
+                    Ok(mut guard) => guard.allow(ip, UPDATE_MANIFEST_RPM, RATE_LIMIT_WINDOW, now),
+                    Err(_) => true,
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AppError::new(
+                        ErrorCode::RateLimited,
+                        "too many update manifest requests; please retry shortly",
+                    ))
+                }
+            }
+            IpRateScope::UpdateArtifact => {
+                let allowed = match self.ip_update_artifact.lock() {
+                    Ok(mut guard) => guard.allow(ip, UPDATE_ARTIFACT_RPM, RATE_LIMIT_WINDOW, now),
+                    Err(_) => true,
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AppError::new(
+                        ErrorCode::RateLimited,
+                        "too many update artifact requests; please retry shortly",
+                    ))
+                }
+            }
         }
     }
 
