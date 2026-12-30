@@ -137,12 +137,15 @@ pub(crate) fn blocking_swap_interval() -> SwapInterval {
     SwapInterval::Wait(NonZeroU32::MIN)
 }
 
+/// Field drop order is critical on Wayland + NVIDIA EGL:
+/// `executor` (GL objects) -> `context` (unbind + destroy EGLContext) ->
+/// `surface` (eglDestroySurface while wl_surface is alive) -> `_config` -> `window`.
 pub(crate) struct BootstrappedWindow {
-    pub window: Arc<WindowHost>,
-    pub _config: Config,
+    pub executor: GlExecutor,
     pub context: PossiblyCurrentContext,
     pub surface: Surface<WindowSurface>,
-    pub executor: GlExecutor,
+    pub _config: Config,
+    pub window: Arc<WindowHost>,
     pub requested_context: String,
 }
 

@@ -1315,6 +1315,12 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         let flow = compute_control_flow(now, inputs);
         event_loop.set_control_flow(flow);
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Tear down GL/EGL resources and the native window while the event loop
+        // (and its Wayland display connection) is still alive.
+        let _ = self.runtime.take();
+    }
 }
 
 fn init_tracing() {
