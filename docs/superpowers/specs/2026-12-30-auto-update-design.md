@@ -1,6 +1,6 @@
 # Спека: Система автообновления Rudis
 
-Дата: 2026-12-30 (rev1)
+Дата: 2026-12-30 (rev2)
 Ветка / worktree: `feat/auto-update` (`.worktrees/auto-update`)
 Охват: `rudis-proto`, `rudis-server`, `rudis-platform`, `rudis-core`, `rudis-ui`, `rudis-desktop`, `rudis-headless`, `scripts/`, `deploy/homesrv/` (0 миграций БД).
 
@@ -24,7 +24,7 @@
 |---|---|---|
 | Q1 | Откуда клиент берёт сервер для проверки обновлений при старте? | Базовый сервер по умолчанию — `https://rudis.wexy-dev.ru` (переопределяемый при сборке через `RUDIS_DEFAULT_SERVER_URL`). Он предзаполнен в поле сервера на экране входа (для чата вводить не нужно, можно сменить вручную) и используется для проверки обновлений при отсутствии сохранённой сессии. При наличии сохранённой сессии стартовая проверка идёт по `stored.server_url`; при ручном входе на другой сервер — по введённому URL. При 404/сетевой ошибке/5xx — fail-open. |
 | Q2 | Как `rudis-server` хранит манифест и раздаёт файлы? | Опциональный каталог на диске через `RUDIS_RELEASES_DIR` с `manifest.json` и (опционально) локальными архивами. Чтение `manifest.json` с кэшем по метаданным файла (без перезапуска сервера при выкладке). Два публичных эндпоинта: `GET /api/v1/updates/manifest` и `GET /api/v1/updates/artifacts/{filename}`. В манифесте допустимы и внешние `https://` URL. |
-| Q3 | Формат пакета и случай отсутствия прав записи (например `Program Files`)? | Единый `.zip` на все ОС с обоими бинарями (`rudis-desktop` + `rudis-media-worker` для Linux/Windows; `Rudis.app` для macOS). На Windows без прав записи в каталог установки: если в манифесте задан `installer_url` + `installer_sha256`, скачиваем и проверяем `.exe` установщик, запускаем его через `ShellExecuteW("runas", ...)` (UAC + `/DIR` + `runasoriginaluser` перезапуск) и закрываем клиент; иначе показываем понятное сообщение и кнопку «Открыть папку». |
+| Q3 | Формат пакета и случай отсутствия прав записи (например `Program Files`)? | Единый `.zip` на все ОС с обоими бинарями (`rudis-desktop` + `rudis-media-worker` для Linux/Windows; `Rudis.app` для macOS). На Windows без прав записи в каталог установки: если в манифесте задан `installer_url` + `installer_sha256`, скачиваем и проверяем `.exe` установщик, запускаем его через не-повышенный helper-процесс (`ShellExecuteExW("open", ...)` — сам Inno Setup запрашивает UAC по `/ALLUSERS`, а не-повышенный helper по завершении перезапускает клиент от исходного пользователя и очищает staging); иначе показываем понятное сообщение и кнопку «Открыть папку». |
 | Q4 | Поведение для `patch`, «Позже» и `0.x`? | `patch` ведёт себя как `minor` (необязательное предложение). «Позже» скрывает модалку до следующего запуска приложения. Обязательная блокировка включается при `latest.major > current.major` **или** `current < min_supported_version` (опциональное поле в манифесте). |
 | Q5 | Охват ветки `.worktrees/auto-update` и проверка подлинности? | Полный охват в `.worktrees/auto-update`: 6 крейтов + `rudis-headless`, скрипты упаковки/генерации манифеста (`scripts/`, включая `build_windows.py`, `build_macos.py`, `build_linux.py`, `build_manifest.py`) и volume релизов в `deploy/homesrv/docker-compose.yml` + прокси в `openresty/rudis.conf`. Проверка подлинности: `HTTPS (rustls) + SHA-256` из манифеста (без Ed25519 в ядре). |
 
@@ -183,15 +183,15 @@
 - **Изоляция тестов:** `CoreRuntimeConfig::default()` задаёт `default_server_url: None` и `NoopUpdateInstaller`, чтобы все существующие тесты (`rudis-core`, `e2e_core_server.rs`, `e2e_rtc_call.rs`) не делали сетевых походов в интернет. Реальный `Some(DEFAULT_SERVER_URL.to_owned())` и `PlatformUpdateInstaller` передаются явно через `CoreRuntimeConfig::for_desktop(...)` в `crates/rudis-desktop/src/main.rs`.
 
 ### 5.2. Абстракция установщика (`UpdateInstaller` trait)
-В `crates/rudis-core/src/traits.rs` добавляется `UpdateInstaller: Send + Sync + 'static` (без зависимости `rudis-core` от `rudis-platform`):
+В `crates/rudis-core/src/traits.rs` добавляется `UpdateInstaller: Send + Sync + std::fmt::Debug + 'static` (без зависимости `rudis-core` от `rudis-platform`; `CoreRuntimeConfig` сохраняет `#[derive(Clone, Debug)]`):
 - `fn check_install_target(&self) -> UpdateTargetAccess` (`Writable`, `ReadOnlyRequiresElevation { install_dir }`, `Unsupported { reason }`).
 - `fn staging_root(&self) -> Result<PathBuf, UpdateError>` (`<app_paths.cache>/updates`).
-- `fn prepare_update(&self, staged_archive: &Path, kind: StagedArtifactKind, version: &str) -> Result<PreparedUpdate, UpdateError>` — распаковывает и валидирует архив/установщик; на Linux выполняет атомарную подмену бинарей с откатом ещё при открытом UI.
+- `fn prepare_update(&self, staged_archive: &Path, kind: StagedArtifactKind, version: &str) -> Result<PreparedUpdate, UpdateError>` — распаковывает и валидирует архив/установщик (для `WindowsInstaller` проверяет PE `MZ` + CPU-архитектуру и подготавливает `stage-<rand>/` с копией текущего `rudis-desktop.exe` и проверенным `setup.exe`); на Linux выполняет атомарную подмену бинарей с откатом ещё при открытом UI.
 - `fn take_last_update_error(&self) -> Option<String>` — однократно читает и удаляет `<app_paths.state>/last-update-error.txt`.
 - `fn cleanup_stale_staging(&self)` — best-effort уборка старых `run-*`/`stage-*` каталогов и `*.bak.*` от прерванных прошлых попыток.
 - `fn notify_restart_ready(&self, prepared: PreparedUpdate)` — отправляет `DesktopUserEvent::RestartForUpdate(prepared)` в `rudis-desktop`.
 
-Все блокирующие методы `UpdateInstaller` (`check_install_target`, `prepare_update`, `cleanup_stale_staging`) вызываются из `CoreWorker` строго через `tokio::task::spawn_blocking`.
+Все блокирующие методы `UpdateInstaller` (`check_install_target`, `prepare_update`, `take_last_update_error`, `cleanup_stale_staging`) вызываются из `CoreWorker` строго через `tokio::task::spawn_blocking`.
 
 ### 5.3. HTTPS-клиент обновлений и матрица отказов
 Для всех запросов обновлений (и `GET /api/v1/updates/manifest`, и скачивания артефакта/установщика) используется выделенный `reqwest::Client` с единой политикой безопасности:
@@ -205,30 +205,35 @@
 - Для артефакта: заголовок `Accept-Encoding: identity`, таймаут `600 s`, ранняя проверка `Content-Length` (если присутствует и `!= expected_size_bytes` → немедленная ошибка до выкачивания тела), поточная запись чанков в `<staging_root>/run-<rand>/<artifact_filename>` с одновременным подсчётом `sha2::Sha256` (обрыв при превышении `expected_size_bytes` или `256 MiB`).
 - **Матрица HTTP-кодов:**
   - Стартовая проверка и проверка перед входом: `200` → `evaluate_update`; `404` / `429` / `5xx` / таймаут / сетевая ошибка / невалидный JSON → **fail-open** (`Idle` + `tracing::warn!`).
-  - `RetryUpdate`: сетевые ошибки, `429`, `5xx`, невалидный JSON → `Failed` с понятной причиной; `404` или `UpToDate` (релиз откатили на сервере) → `Idle`.
+  - `RetryUpdate`: сетевые ошибки, `429`, `5xx`, невалидный JSON → `Failed` с понятной причиной; `404` или `UpToDate` (релиз откатили на сервере) → `Idle`; `MandatoryUnsupportedPlatform` (если сервер убрал платформу из манифеста) → `UpdateUiState::MandatoryUnsupported`.
 
 ### 5.4. Конкурентность `CoreWorker::run` и жизненный цикл проверок
 1. **Инициализация без зависания `shutdown_rx`:**
-   - При старте `CoreWorker::run` вызывает `spawn_blocking(cleanup_stale_staging)` и `take_last_update_error()`. Если найдена ошибка прошлого отката: при `LoggedOut` она записывается в `auth_error`, при успешном автологине — в `status_banner` (если доступно обновление — отображается в `UpdateUiState::Failed`).
+   - При старте `CoreWorker::run` в одном `spawn_blocking` вызывает `cleanup_stale_staging()` и `take_last_update_error()`. Если найдена ошибка прошлого отката: при `LoggedOut` она записывается в `auth_error`, при успешном автологине — в `status_banner` (если асинхронная проверка затем находит доступное обновление и переводит `update` в `UpdateUiState::Failed` с этим текстом, дублирующий `auth_error` очищается).
    - **С сохранённой сессией (`StoredSession`):** проверка манифеста на `stored.server_url` (таймаут `8 s`, connect `5 s`) и последующий `restore_stored_session()` оборачиваются в `tokio::select!` с `shutdown_rx` (гарантирует мгновенное завершение при закрытии окна, `SIGTERM`, `--smoke-exit-ms` и `measure_rss.py`).
      - `Mandatory` / `MandatoryUnsupportedPlatform`: `restoring_session = false`, `auth_phase = LoggedOut`, refresh-токен в `SecretStore` **не удаляется**, `update` переходит в блокирующее состояние (`can_switch_server = false`).
      - `Optional` / `UpToDate` / fail-open: выполняется штатный `restore_stored_session()`; при `Optional` модалка рисуется поверх приложения.
    - **Без сохранённой сессии:** `state.server_url` инициализируется `default_server_url` (если задан), а стартовая проверка манифеста и начальный `ProbeServerInfo` запускаются фоновыми `tokio::spawn`-задачами с отменой по `watch::Sender<bool>` и `check_generation: u64`, доставляя результат через `mpsc`-канал в главный `select!` цикла `CoreWorker::run`.
 2. **Защита от гонок между серверами и ручной вход (`Login`, `Register`, `GuestLogin`):**
-   - `checked_server_url: Option<String>` (нормализованный `normalize_base_url`) запоминается **только** после валидного HTTP-ответа (`200`/`404`), но **не** после сетевой ошибки/таймаута/`5xx`.
+   - `checked_server_url: Option<String>` (нормализованный `normalize_base_url`) запоминается **только** после не-блокирующего валидного HTTP-исхода (`UpToDate` / `Optional` / `404`), и **никогда** при `Mandatory` / `MandatoryUnsupportedPlatform`, сетевой ошибке, таймауте или `5xx`.
    - При поступлении `Login` / `Register` / `GuestLogin` на `target_url`:
-     - Если `checked_server_url != Some(normalized_target)` (включая случай, когда стартовая проверка на тот же URL ещё идёт или ранее упала по сети): инкрементируется `check_generation` (отменяя фоновую проверку), старое `update`-состояние от другого сервера сбрасывается в `Idle`, и **до** отправки учётных данных выполняется проверка манифеста на `target_url` (таймаут `5 s`, под `select!` с `shutdown_rx`).
-     - Если `Mandatory` / `MandatoryUnsupportedPlatform`: вход прерывается, `auth_phase = LoggedOut`, сессия не сохраняется. Если `normalized_target` отличается от `default_server_url` и нет сохранённой сессии, выставляется `can_switch_server = true`.
+     - Если `checked_server_url != Some(normalized_target)` (включая случай, когда стартовая проверка на тот же URL ещё идёт, ранее упала по сети или давала `Mandatory`): инкрементируется `check_generation` (отменяя фоновую проверку), старое `update`-состояние от другого сервера сбрасывается в `Idle`, и **до** отправки учётных данных выполняется проверка манифеста на `target_url` (таймаут `5 s`, под `select!` с `shutdown_rx`).
+     - Если `Mandatory` / `MandatoryUnsupportedPlatform`: вход прерывается, `auth_phase = LoggedOut`, сессия не сохраняется, `checked_server_url` не кэшируется. Если `normalized_target` отличается от `default_server_url` и нет сохранённой сессии, выставляется `can_switch_server = true`.
+     - Если `Optional`: сохраняется новое предложение от `target_url` в `update`, и вход продолжается штатно.
      - Если `UpToDate` / `404` / fail-open: `update` остаётся `Idle`, вход продолжается штатно.
-3. **Загрузка, проверка SHA-256, отмена и остановка медиа:**
+3. **Выбор цели до скачивания, загрузка, проверка SHA-256, отмена и остановка медиа:**
    - Задача загрузки запускается отдельным `tokio::spawn` (`single-flight`: повторный `StartUpdateDownload` или `RetryUpdate` во время `Downloading`/`Verifying`/`Installing` игнорируется) с отменой через `tokio::sync::watch<bool>` (без новой фичи `tokio-util/sync`) и `mpsc`-каналом событий `UpdateTaskEvent` в главный `select!`.
+   - **До начала скачивания** вызывается `spawn_blocking(installer.check_install_target())`:
+     - `UpdateTargetAccess::Unsupported { reason }` (например, macOS `AppTranslocation`) → немедленный переход в `ManualActionRequired { info, message: reason, archive_path: None }` без скачивания;
+     - `UpdateTargetAccess::ReadOnlyRequiresElevation { .. }` на Windows при наличии `installer_url` + `installer_sha256` + `installer_size_bytes` → выбирается артефакт `StagedArtifactKind::WindowsInstaller` с параметрами `(installer_url, installer_sha256, installer_size_bytes)`, а в `UpdateOfferView` обновляются `size_bytes` и `download_host` для отображения в `Downloading`;
+     - `UpdateTargetAccess::ReadOnlyRequiresElevation { .. }` в остальных случаях (нет `installer_url` на Windows, либо Linux/macOS без прав записи) → выбирается `(url, sha256, size_bytes)` для ручной установки после проверки;
+     - `UpdateTargetAccess::Writable` → выбирается `StagedArtifactKind::ZipArchive` с `(url, sha256, size_bytes)`.
    - Прогресс публикуется в `AppStateSnapshot` с троттлингом не чаще 1 раза в `80 ms` (и обязательно на 100%).
    - При переходе в `Downloading` (а также пока активно `Mandatory`/`Verifying`/`Installing`) подавляется/останавливается ringtone входящих звонков.
-   - После проверки `size_bytes` и `SHA-256`:
-     - При `ReadOnlyRequiresElevation` на Windows с `installer_url` → файл сохраняется с суффиксом `.exe` и проверяется PE `MZ` + архитектура (`StagedArtifactKind::WindowsInstaller`).
-     - При `ReadOnlyRequiresElevation` без `installer_url` → проверенный `.zip` сохраняется в `<staging_root>/<filename>`, переход в `ManualActionRequired` с путём к файлу.
-     - При `Writable` → в `spawn_blocking` вызывается `installer.prepare_update(...)`.
-   - **После** успешного `prepare_update` (чтобы ошибка распаковки не рвала активный звонок), прямо перед `notify_restart_ready`: `CoreWorker` вызывает `call_fsm.leave_call` (если в звонке) и `call_fsm.force_reset` (останавливает звонок, mic test, camera preview, ringtone и `rudis-media-worker`), переводит `update` в `ReadyToRestart` и вызывает `installer.notify_restart_ready(prepared)`.
+   - **После проверки `size_bytes` и `SHA-256`:**
+     - `ReadOnlyRequiresElevation` без `installer_url` → проверенный `.zip` сохраняется в `<staging_root>/run-<rand>/<filename>`, переход в `ManualActionRequired { info, message, archive_path: Some(...) }`.
+     - `Writable` (`ZipArchive`) или Windows `ReadOnlyRequiresElevation` с `installer_url` (`WindowsInstaller`) → в `spawn_blocking` вызывается `installer.prepare_update(staged_path, kind, version)`.
+   - **После** успешного `prepare_update` (чтобы ошибка распаковки/валидации не рвала активный звонок), прямо перед `notify_restart_ready`: `CoreWorker` вызывает `call_fsm.leave_call` (если в звонке) и `call_fsm.force_reset` (останавливает звонок, mic test, camera preview, ringtone и `rudis-media-worker`), переводит `update` в `ReadyToRestart` и вызывает `installer.notify_restart_ready(prepared)`.
    - При `CancelUpdateDownload` во время `Downloading` или при `shutdown_rx`: посылается сигнал в `watch`-канал отмены, задача абортается, временный `run-*` каталог удаляется; при `CancelUpdateDownload` состояние возвращается в `Available { mandatory, dismissed: false, .. }`.
 
 ### 5.5. Контракт `UpdateUiState`, `CoreCommand` и `UiAction`
@@ -273,7 +278,7 @@ pub enum UpdateUiState {
   - `StartUpdateDownload`
   - `CancelUpdateDownload`
   - `RetryUpdate`
-  - `DismissUpdate` (в `CoreWorker` закрывает модалку из `Available`, `Failed` и `ManualActionRequired` строго если `!info.mandatory`; при `mandatory && can_switch_server` сбрасывает `update` в `Idle` и возвращает на экран входа)
+  - `DismissUpdate` (в `CoreWorker` закрывает модалку из `Available`, `Failed` и `ManualActionRequired` строго если `!info.mandatory`; при `mandatory && can_switch_server` в `Available`, `Failed`, `ManualActionRequired` **и** `MandatoryUnsupported` сбрасывает `update` в `Idle` и очищает `checked_server_url = None`, возвращая на экран входа)
 - В `UiAction` (`crates/rudis-ui/src/lib.rs`) добавляется `RevealPath(String)`.
 
 ## 6. Атомарная замена бинарей и перезапуск (`rudis-platform` + `rudis-desktop`)
@@ -305,7 +310,7 @@ pub enum UpdateUiState {
 Создание и работа `event_loop`, `_signal_guard`, `core`, `tray` и `app` выносятся в отдельную функцию/блок `run_desktop_session(...) -> Result<Option<PreparedUpdate>, ExitCode>`, чтобы к моменту вызова `rudis_platform::updater::finalize_and_restart(prepared)` в `main()` **все** ресурсы (окно, OpenGL, сокеты Wayland/X11, `_signal_guard`, `CoreRuntime`, `rudis-media-worker`, `tray`) были гарантированно дропнуты.
 
 **Общий механизм ожидания выхода родителя на Windows и macOS (без PID reuse):**
-Родитель создаёт анонимный OS-pipe `(read_end, write_end)`, передаёт `read_end` как `stdin` в `spawn_detached_with_stdin` (`--apply-update --wait-stdin ...`) и держит `write_end` до выхода процесса (ОС закрывает `write_end` автоматически при завершении родителя). Helper читает `stdin` до EOF в отдельном потоке с таймаутом `15 s`. При таймауте без EOF helper **прерывает операцию** (никогда не пишет поверх живого процесса), записывает ошибку в `last-update-error.txt` через `atomic_write` и выходит.
+Родитель создаёт анонимный OS-pipe через `std::io::pipe()` (что гарантирует `FD_CLOEXEC` / `HANDLE_FLAG_INHERIT = 0` для `write_end`, исключая его наследование дочерним процессом), передаёт `read_end` как `stdin` в `spawn_detached_with_stdin` (`--apply-update --wait-stdin ...` или `--apply-installer --wait-stdin ...`) и удерживает `write_end` до выхода процесса (`std::mem::forget(write_end)` перед возвратом из `finalize_and_restart`, чтобы ОС закрыла его автоматически при завершении родителя). Helper читает `stdin` до EOF в отдельном потоке с таймаутом `15 s`. При таймауте без EOF helper **прерывает операцию** (никогда не пишет поверх живого процесса), записывает ошибку в `last-update-error.txt` через `atomic_write` и выходит.
 
 1. **Linux:**
    - В `prepare_update` (до закрытия окна):
@@ -316,7 +321,7 @@ pub enum UpdateUiState {
      5. Атомарная замена: `rename(.rudis-media-worker.new, rudis-media-worker)` → `rename(.rudis-desktop.new, target_main_name)`. При ошибке 2-го `rename` — немедленный откат 1-го (восстановление из `.bak.<pid>` либо удаление нового `rudis-media-worker`, если старого не было) и возврат ошибки в UI.
      6. Удаление `.bak.<pid>` и staging-каталога, `fsync(install_dir)`.
    - В `finalize_and_restart` (после полного `drop` в `main()`):
-     - Простановка `FD_CLOEXEC` на все FDs `>= 3` (`close_range(3, !0, CLOSE_RANGE_CLOEXEC)` с fallback по `/proc/self/fd`) и `CommandExt::exec` на `canonical_exe`. При ошибке `exec` — запись причины в `last-update-error.txt` через `atomic_write`.
+     - Простановка `FD_CLOEXEC` на все FDs `>= 3` (`libc::syscall(libc::SYS_close_range, 3, !0u32, CLOSE_RANGE_CLOEXEC)` для совместимости с glibc < 2.34, с fallback по `/proc/self/fd`) и `CommandExt::exec` на `canonical_exe`. При ошибке `exec` — запись причины в `last-update-error.txt` через `atomic_write`.
 
 2. **Windows:**
    - **Portable / writable каталог:**
@@ -330,8 +335,12 @@ pub enum UpdateUiState {
         - При успехе: detached-запуск `<target_dir>/rudis-desktop.exe --cleanup-update <stage>` и выход.
      4. В новом `rudis-desktop.exe` при старте: `--cleanup-update <stage>` запускает фоновую задачу с коротким retry (до `5 s`, чтобы дождаться выхода helper и освобождения его `.exe`) для удаления `<stage>` (строго внутри `<cache>/updates/`) и старых `.rudis-*.bak.*` рядом с `current_exe`.
    - **Read-only каталог (`Program Files`) + Inno Setup:**
-     - Если в манифесте задан `installer_url` + `installer_sha256`: проверенный `<cache>/updates/Rudis-<ver>-setup.exe` запускается в `finalize_and_restart` через `ShellExecuteW` с глаголом **`"runas"`** и аргументами `/SILENT /ALLUSERS /DIR="<install_dir>" /CLOSEAPPLICATIONS /relaunch=1`.
-     - Если `ShellExecuteW` вернул ошибку (включая отмену UAC `ERROR_CANCELLED`): запись причины в `last-update-error.txt` через `atomic_write` и detached-перезапуск текущего `<install_dir>/rudis-desktop.exe`, чтобы пользователь увидел ошибку в UI.
+     - Если в манифесте задан `installer_url` + `installer_sha256`:
+       1. В `prepare_update(..., WindowsInstaller, ...)`: проверяется PE `MZ` + COFF `Machine` у скачанного `.exe`, создаётся каталог `<staging_root>/stage-<rand>/`, куда переносятся `setup.exe` и копия текущего `rudis-desktop.exe` (исходный `run-<rand>` удаляется).
+       2. В `finalize_and_restart` (после полного `drop`): `spawn_detached_with_stdin` запускает не-повышенный helper `<stage>/rudis-desktop.exe --apply-installer --wait-stdin --installer <stage>/<setup.exe> --target-dir <install_dir> --relaunch` с read-end pipe на `stdin`, затем родитель выходит.
+       3. Helper в `--apply-installer` ждёт EOF на `stdin` (до `15 s`), затем запускает `<setup.exe>` **не-повышенным** через `ShellExecuteExW` (`"open"`, `SEE_MASK_NOCLOSEPROCESS`) с аргументами `/SILENT /ALLUSERS /DIR="<install_dir без хвостового \>" /CLOSEAPPLICATIONS` (сам Inno Setup запрашивает UAC из-за `/ALLUSERS`) и ждёт завершения процесса установщика (`WaitForSingleObject` + `GetExitCodeProcess`):
+          - при коде возврата `0`: не-повышенный helper (он уже работает под исходным пользователем, что исключает запуск Rudis от Administrator даже при Over-The-Shoulder UAC и не требует хрупких `[Code]`/`[Run]` хуков в `.iss`) запускает `<install_dir>/rudis-desktop.exe --cleanup-update <stage>` (detached) и выходит;
+          - при ошибке `ShellExecuteExW` (включая отмену UAC) или коде возврата `!= 0`: записывает причину в `last-update-error.txt` через `atomic_write` и запускает обратно `<install_dir>/rudis-desktop.exe --cleanup-update <stage>` (detached), чтобы пользователь увидел ошибку в UI, а `<stage>` с `setup.exe` был очищен.
      - Если `installer_url` отсутствует: UI переходит в `ManualActionRequired` с путём к проверенному `.zip` и кнопкой «Открыть папку».
 
 3. **macOS:**
@@ -346,9 +355,11 @@ pub enum UpdateUiState {
 В `crates/rudis-desktop/src/main.rs` сначала обрабатывается `RUDIS_APP_ROOT` и `init_tracing`, а затем **до** `initialize_gui_application()` и `EventLoop::build()` разбираются флаги:
 - `--apply-update --wait-stdin --source-dir <path> --target-dir <path> [--relaunch]`:
   - отклоняет симлинки в `--source-dir` и `--target-dir`;
-  - на Windows требует, чтобы `--source-dir` совпадал с `current_exe.parent()` и строго лежал внутри `<app_paths.cache>/updates/`;
+  - на Windows требует, чтобы `--source-dir` совпадал с `current_exe.parent()` и строго лежал внутри `<app_paths.cache>/updates/`, а `--target-dir` уже содержал `rudis-desktop.exe`;
   - на macOS требует, чтобы `--target-dir` был существующим `*.app` с `Contents/Info.plist`, а `--source-dir` лежал в том же родительском каталоге с префиксом `.Rudis.app.new.`;
   - проверяет наличие и CPU-архитектуру бинарей в `--source-dir`, не выполняет произвольных команд.
+- `--apply-installer --wait-stdin --installer <path> --target-dir <path> [--relaunch]` (Windows):
+  - отклоняет симлинки; требует, чтобы `<path>` лежал внутри `current_exe.parent()` (внутри `<app_paths.cache>/updates/`), имел расширение `.exe` и проходил проверку PE `MZ` + CPU-архитектуры, а `--target-dir` содержал `rudis-desktop.exe`.
 - `--cleanup-update <path>`: удаляет только каталоги, канонический путь которых строго лежит внутри `<app_paths.cache>/updates/` (без следования по симлинкам).
 
 ## 7. UI-модалка (`rudis-ui`), `rudis-desktop` и визуальная верификация (`rudis-headless`)
@@ -363,7 +374,7 @@ pub enum UpdateUiState {
 - `UiApp::is_any_text_input_focused()` возвращает `false`, пока `update_modal` видима (исключает 500 ms пробуждения event loop ради скрытого курсора).
 - В `UiApp::render`: `update_modal` рисуется **последним** поверх и экрана входа (`auth_screen`/`restoring_session`), и основного окна, и `settings_modal`, с полным затемнением (`Color::hex(0x0B0C10).with_alpha(0.72)`). При видимой `update_modal` поле `self.desired_cursor` присваивается напрямую из `self.update_modal.desired_cursor(...)` (подложка не протекает).
 - В `rudis-desktop`:
-  - Во время `Verifying` и `Installing`: `CloseRequested` **игнорируется** (окно не сворачивается и не закрывается до перехода в `ReadyToRestart` или `Failed`).
+  - Во время `Verifying` и `Installing`: `CloseRequested` и `TrayCommand::Quit` **игнорируются** (окно не сворачивается и не закрывается до перехода в `ReadyToRestart` или `Failed`).
   - При `Mandatory` в `LoggedOut`: `CloseRequested` вызывает `event_loop.exit()` (без сворачивания в трей).
   - `DesktopUserEvent::RestartForUpdate(prepared)` всегда сохраняет `pending_update` и вызывает `event_loop.exit()` (в т.ч. если окно было скрыто в трей).
 
@@ -371,7 +382,7 @@ pub enum UpdateUiState {
 Карточка по центру viewport (ширина `min(480 * s, viewport.w - 32 * s)`, округлённые целочисленные координаты и baseline по `AGENTS.md`, перенос через `Paragraph::new(Wrap::Words)`):
 1. **Необязательное обновление (`Available { dismissed: false }` при `!mandatory`):**
    - Заголовок: «Доступно обновление Rudis»
-   - Строка версий и источника: `v0.1.0 → v0.2.0 · 18.4 МБ · rudis.wexy-dev.ru` (если `download_host != source_host`, указывается хост загрузки)
+   - Строка версий и источника: `v0.1.0 → v0.2.0 · 18.4 МБ · rudis.wexy-dev.ru` (если `download_host != source_host`, указывается хост загрузки; рендерится с переносом через `Paragraph::new(Wrap::Words)` или в две строки, чтобы длинный внешний хост не давал overflow на `1280x720`)
    - Блок `release_notes` (если задан): фиксированная максимальная высота с `push_clip` и прокруткой колесом мыши (либо усечение с `…`), чтобы текст до `4096` байт гарантированно не выходил за карточку на `1280x720` и `2560x1440`
    - Кнопки: «Обновить» (primary) и «Позже» (secondary); `Esc` и клик по фону вызывают `CoreCommand::DismissUpdate`.
 2. **Обязательное обновление (`Available` при `mandatory == true`):**
@@ -407,7 +418,7 @@ pub enum UpdateUiState {
 ## 8. Скрипты упаковки и публикации (`scripts/`)
 
 1. **`scripts/build_windows.py`** (доработка + `--self-test`):
-   - В генерируемом `.iss`-шаблоне: `PrivilegesRequiredOverridesAllowed=dialog commandline`, `Root: HKA` вместо `HKCU`, и дополнительная запись `[Run]` для тихого автообновления (по параметру `/relaunch=1`, например `Check: ExpandConstant('{param:relaunch|0}') = '1'`) с флагами `nowait postinstall runasoriginaluser` (без `skipifsilent`, строго от исходного пользователя, не от Administrator).
+   - В генерируемом `.iss`-шаблоне: заменить `DefaultDirName` на `{autopf}\Rudis` (в non-admin режиме равно `{localappdata}\Programs\Rudis`, в `/ALLUSERS` — `Program Files\Rudis`), добавить `PrivilegesRequiredOverridesAllowed=dialog commandline` и использовать `Root: HKA` вместо `HKCU`. (Перезапуск после тихого автообновления выполняет не-повышенный helper `--apply-installer`, без `[Code]`-хуков в `.iss`.)
    - Выставлять `os.chmod(..., 0o644)` на создаваемый portable `.zip` (на Unix-хостах).
 2. **`scripts/build_linux.py`** (новый, по образцу `build_windows.py`, с `--self-test`):
    - Упаковывает `rudis-desktop` и `rudis-media-worker` в `dist/linux/Rudis-{version}-linux-x86_64.zip` с корневой папкой `Rudis-{version}-linux-x86_64/`, правами `0o755` в zip `external_attr` и `os.chmod(..., 0o644)` на сам архив.
