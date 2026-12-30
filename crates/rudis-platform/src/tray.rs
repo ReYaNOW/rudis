@@ -339,7 +339,7 @@ fn decode_embedded_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
             let expected = pixel_count.checked_mul(3)?;
             let src = raw.get(..expected)?;
             let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
-            for chunk in src.chunks_exact(3) {
+            for chunk in src.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 0xFF]);
             }
             out
@@ -348,7 +348,7 @@ fn decode_embedded_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
             let expected = pixel_count.checked_mul(2)?;
             let src = raw.get(..expected)?;
             let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
-            for chunk in src.chunks_exact(2) {
+            for chunk in src.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
@@ -535,14 +535,16 @@ mod tests {
             (TRAY_ICON_SIZE as usize) * (TRAY_ICON_SIZE as usize) * 4
         );
 
-        let has_opaque = rgba.chunks_exact(4).any(|px| px[3] > 0);
+        let has_opaque = rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0);
         assert!(has_opaque, "decoded tray icon should have visible pixels");
 
         let placeholder_fill = [0x58, 0x65, 0xF2, 0xFF];
         let placeholder_border = [0x1E, 0x22, 0x2A, 0xFF];
         let is_placeholder_only = rgba
-            .chunks_exact(4)
-            .all(|px| px == placeholder_fill || px == placeholder_border);
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == placeholder_fill || *px == placeholder_border);
         assert!(
             !is_placeholder_only,
             "decoded tray icon must not be the blue square placeholder"

@@ -171,11 +171,13 @@ fn parse_gif_header_dims(bytes: &[u8]) -> Result<(u32, u32), MediaError> {
     Ok((w, h))
 }
 
+type OpenedGifDecoder<'a> = (GifDecoder<Cursor<&'a [u8]>>, u32, u32);
+
 fn open_gif_decoder(
     bytes: &[u8],
     max_dim: u32,
     max_pixels: u64,
-) -> Result<(GifDecoder<Cursor<&[u8]>>, u32, u32), MediaError> {
+) -> Result<OpenedGifDecoder<'_>, MediaError> {
     if max_dim == 0 || max_pixels == 0 {
         return Err(MediaError::TooLarge);
     }
