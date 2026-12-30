@@ -1149,6 +1149,10 @@ impl CoreWorker {
                 }
                 self.commit();
             }
+            CoreCommand::StartUpdateDownload
+            | CoreCommand::CancelUpdateDownload
+            | CoreCommand::RetryUpdate
+            | CoreCommand::DismissUpdate => {}
             authed => {
                 let Some(http) = self.require_http() else {
                     return;
