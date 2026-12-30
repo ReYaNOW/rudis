@@ -47,7 +47,7 @@ pub use raster::{
 pub use thumbhash::{decode_thumbhash_premul, encode_thumbhash};
 
 pub(crate) fn straight_to_premul_in_place(rgba: &mut [u8]) {
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         let a = p[3] as u16;
         p[0] = ((p[0] as u16 * a + 127) / 255) as u8;
         p[1] = ((p[1] as u16 * a + 127) / 255) as u8;
@@ -316,7 +316,7 @@ mod tests {
         assert!(decoded.w > 0 && decoded.h > 0);
         assert_eq!(decoded.rgba.len(), (decoded.w * decoded.h * 4) as usize);
         assert!(decoded.has_alpha);
-        for p in decoded.rgba.chunks_exact(4) {
+        for p in decoded.rgba.as_chunks::<4>().0 {
             assert!(
                 p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3],
                 "non-premul pixel: {p:?}"
@@ -414,7 +414,9 @@ mod tests {
         assert!(
             preview
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
             "preview must have non-zero pixels"
         );
@@ -523,8 +525,10 @@ mod tests {
         // Premul pixel must have r <= a, g <= a, b <= a and match (c * a + 127) / 255.
         for (sp, pp) in straight
             .rgba
-            .chunks_exact(4)
-            .zip(premul.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(premul.rgba.as_chunks::<4>().0.iter())
         {
             assert_eq!(sp[3], pp[3]);
             assert!(pp[0] <= pp[3] && pp[1] <= pp[3] && pp[2] <= pp[3]);

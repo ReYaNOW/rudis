@@ -48,9 +48,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ca-certificates curl gnupg lsb-release software-properties-common \
             pkg-config cmake ninja-build \
-            libv4l-dev libasound2-dev \
+            libv4l-dev libasound2-dev libglib2.0-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
             libssl-dev libdbus-1-dev
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh

@@ -395,14 +395,14 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
             let tag = ((i % 251) + 1) as u8;
             let pixel = [tag, tag ^ 0x55, tag ^ 0xAA, 0xFF];
             if i % 2 == 0 {
-                for chunk in buf_small.chunks_exact_mut(4) {
+                for chunk in buf_small.as_chunks_mut::<4>().0 {
                     chunk.copy_from_slice(&pixel);
                 }
                 writer
                     .write_frame(VideoSlot::LocalPreview, 16, 16, &buf_small)
                     .expect("write small frame");
             } else {
-                for chunk in buf_large.chunks_exact_mut(4) {
+                for chunk in buf_large.as_chunks_mut::<4>().0 {
                     chunk.copy_from_slice(&pixel);
                 }
                 writer
@@ -433,9 +433,9 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
                 assert_eq!(expected_pixel[1], expected_pixel[0] ^ 0x55);
                 assert_eq!(expected_pixel[2], expected_pixel[0] ^ 0xAA);
                 assert_eq!(expected_pixel[3], 0xFF);
-                for chunk in payload.chunks_exact(4) {
+                for chunk in payload.as_chunks::<4>().0 {
                     assert_eq!(
-                        chunk, expected_pixel,
+                        *chunk, expected_pixel,
                         "torn payload detected in frame seq={}",
                         meta.seq
                     );
@@ -450,9 +450,9 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
     reader
         .read_new_frames(|meta, payload| {
             let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
-            for chunk in payload.chunks_exact(4) {
+            for chunk in payload.as_chunks::<4>().0 {
                 assert_eq!(
-                    chunk, expected_pixel,
+                    *chunk, expected_pixel,
                     "torn payload on final drain seq={}",
                     meta.seq
                 );

@@ -228,7 +228,7 @@ fn decode_bundled_atlas() -> Option<BundledAtlas> {
 }
 
 fn premultiply_rgba_in_place(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
         if a == 255 {
             continue;

@@ -109,7 +109,7 @@ fn decode_raster_straight(
         return Err(MediaError::InvalidInput);
     }
     let rgba = rgba_img.into_raw();
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
 
     Ok(DecodedRgba {
         w: out_w,
@@ -158,7 +158,7 @@ pub fn transcode_to_webp(
             (decoded.w, decoded.h, decoded.rgba)
         };
 
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     let thumbhash = crate::encode_thumbhash(&rgba, width, height)?;
 
     let mut webp_bytes = Vec::new();
@@ -176,7 +176,7 @@ pub fn transcode_to_webp(
                 .saturating_mul(height as usize)
                 .saturating_mul(3),
         );
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             rgb.push(px[0]);
             rgb.push(px[1]);
             rgb.push(px[2]);
@@ -434,7 +434,7 @@ mod tests {
         let (big_w, big_h) = (200u32, 100u32);
         let rgba = vec![120u8; (big_w * big_h * 4) as usize];
         let mut opaque_rgba = rgba;
-        for px in opaque_rgba.chunks_exact_mut(4) {
+        for px in opaque_rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let png = encode_png_rgba(big_w, big_h, opaque_rgba);

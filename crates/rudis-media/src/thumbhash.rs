@@ -51,7 +51,7 @@ pub fn decode_thumbhash_premul(hash: &[u8]) -> Result<DecodedRgba, MediaError> {
         return Err(MediaError::DecodeFailed);
     }
 
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     crate::straight_to_premul_in_place(&mut rgba);
 
     Ok(DecodedRgba {

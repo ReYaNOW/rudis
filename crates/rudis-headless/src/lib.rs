@@ -841,7 +841,7 @@ mod tests {
         // Pixels must be non-black and non-uniform (bg, surface, accent, text, icons).
         let mut distinct = HashSet::new();
         let mut bright_pixels = 0usize;
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             if distinct.len() < 32 {
                 distinct.insert([px[0], px[1], px[2]]);
             }

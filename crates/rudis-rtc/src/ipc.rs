@@ -628,8 +628,8 @@ unsafe fn atomic_u32_store(base: *mut u8, offset: usize, val: u32, ordering: Ord
 #[inline]
 unsafe fn atomic_write_bytes_u32(base: *mut u8, offset: usize, src: &[u8]) {
     debug_assert!(src.len().is_multiple_of(4));
-    for (i, chunk) in src.chunks_exact(4).enumerate() {
-        let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in src.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_ne_bytes(*chunk);
         // SAFETY: Caller guarantees `base.add(offset + i * 4)` is in-bounds and 4-byte aligned.
         let ptr = unsafe { base.add(offset + i * 4).cast::<AtomicU32>() };
         // SAFETY: `AtomicU32` permits concurrent atomic stores without data-race UB.
@@ -645,7 +645,7 @@ unsafe fn atomic_write_bytes_u32(base: *mut u8, offset: usize, src: &[u8]) {
 #[inline]
 unsafe fn atomic_read_bytes_u32(base: *const u8, offset: usize, dst: &mut [u8]) {
     debug_assert!(dst.len().is_multiple_of(4));
-    for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
+    for (i, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         // SAFETY: Caller guarantees `base.add(offset + i * 4)` is in-bounds and 4-byte aligned.
         let ptr = unsafe { base.add(offset + i * 4).cast::<AtomicU32>() };
         // SAFETY: `AtomicU32` permits concurrent atomic loads without data-race UB.

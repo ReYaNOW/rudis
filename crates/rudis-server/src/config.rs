@@ -291,7 +291,7 @@ pub fn parse_master_secret(raw: &str) -> Result<[u8; 32], ConfigError> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
-        for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = hex_nibble(chunk[0]).ok_or(ConfigError::InvalidMasterSecret)?;
             let lo = hex_nibble(chunk[1]).ok_or(ConfigError::InvalidMasterSecret)?;
             out[i] = (hi << 4) | lo;
@@ -402,7 +402,7 @@ pub fn generate_invite_code() -> String {
 fn encode_base32_grouped(bytes: &[u8; 20]) -> String {
     let mut out = String::with_capacity(39);
     let mut char_idx = 0usize;
-    for chunk in bytes.chunks_exact(5) {
+    for chunk in bytes.as_chunks::<5>().0 {
         let v = (u64::from(chunk[0]) << 32)
             | (u64::from(chunk[1]) << 24)
             | (u64::from(chunk[2]) << 16)

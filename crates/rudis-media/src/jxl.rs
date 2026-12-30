@@ -158,7 +158,7 @@ fn decode_jxl_inner(
 
     let (w, h) = dims.ok_or(MediaError::DecodeFailed)?;
     let (w, h) = (w as u32, h as u32);
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
 
     let (w, h, mut rgba) = if max_px > 0 && (w > max_px || h > max_px) {
         crate::downscale_rgba_box(&rgba, w, h, max_px)
@@ -243,7 +243,7 @@ pub fn find_preview_prefix(jxl: &[u8]) -> Option<usize> {
 
     for cand in candidates {
         if let Ok(dec) = decode_jxl_premul(&jxl[..cand], 64)
-            && dec.rgba.chunks_exact(4).any(|p| p[3] > 0)
+            && dec.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0)
         {
             return Some(cand);
         }

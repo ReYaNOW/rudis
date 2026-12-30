@@ -117,7 +117,12 @@ fn bitmap_emoji_raster_renders_all_vendored_sprites() {
         assert_eq!((bmp32.w, bmp32.h), (32, 32));
         assert_eq!(bmp32.rgba_premul.len(), 32 * 32 * 4);
         assert!(
-            bmp32.rgba_premul.chunks_exact(4).any(|px| px[3] > 0),
+            bmp32
+                .rgba_premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
             "transparent 32px sprite for {cluster:?}"
         );
 
@@ -128,7 +133,12 @@ fn bitmap_emoji_raster_renders_all_vendored_sprites() {
         assert_eq!((bmp20.w, bmp20.h), (20, 20));
         assert_eq!(bmp20.rgba_premul.len(), 20 * 20 * 4);
         assert!(
-            bmp20.rgba_premul.chunks_exact(4).any(|px| px[3] > 0),
+            bmp20
+                .rgba_premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
             "transparent 20px sprite for {cluster:?}"
         );
 
@@ -160,7 +170,11 @@ fn bitmap_emoji_raster_renders_all_vendored_sprites() {
             (bmp.w as usize) * (bmp.h as usize) * 4
         );
         assert!(
-            bmp.rgba_premul.chunks_exact(4).any(|px| px[3] > 0),
+            bmp.rgba_premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
             "transparent system fallback bitmap for {non_bundled:?}"
         );
     }

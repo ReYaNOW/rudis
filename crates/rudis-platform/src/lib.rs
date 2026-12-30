@@ -730,8 +730,10 @@ fn utf16_bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
         return None;
     }
     let words = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
     #[cfg(windows)]
     {
@@ -784,7 +786,7 @@ fn hex_decode(encoded: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(encoded.len() / 2);
     let bytes = encoded.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?);
     }
     Some(out)
