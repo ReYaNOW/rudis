@@ -1995,7 +1995,7 @@ async fn dismiss_update_rules_and_last_update_error_surface() {
     assert_eq!(snap_err3.auth_error, None);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_last_update_error_does_not_poison_subsequent_server_checks() {
     let tmp = TempDirGuard::new("rudis-i1-last-err");
     let artifact = b"update-artifact-i1".to_vec();
@@ -2209,7 +2209,7 @@ async fn pending_last_update_error_does_not_poison_subsequent_server_checks() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_back_to_previously_checked_server_clears_other_server_mandatory_modal() {
     let tmp = TempDirGuard::new("rudis-i2-switch-back");
     let artifact = b"update-artifact-i2".to_vec();
