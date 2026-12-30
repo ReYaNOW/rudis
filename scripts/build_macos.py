@@ -40,6 +40,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Rudis"
 PACKAGE_NAME = "rudis-desktop"
 BIN_NAME = "rudis-desktop"
+MEDIA_WORKER_PACKAGE_NAME = "rudis-rtc"
+MEDIA_WORKER_BIN_NAME = "rudis-media-worker"
 BUNDLE_ID = "com.rudis.Rudis"
 ICON_PNG = ROOT / "assets" / "icon.png"
 DIST_DIR = ROOT / "dist" / "macos"
@@ -179,6 +181,23 @@ def cargo_build_command(target: str, *, release: bool) -> list[str]:
     return command
 
 
+def cargo_media_worker_build_command(target: str, *, release: bool) -> list[str]:
+    command = [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        MEDIA_WORKER_PACKAGE_NAME,
+        "--bin",
+        MEDIA_WORKER_BIN_NAME,
+        "--target",
+        target,
+    ]
+    if release:
+        command.append("--release")
+    return command
+
+
 def run_macos_tests(*, install_targets: bool, minimum_system: str) -> None:
     test_target = native_target()
     ensure_rust_target(test_target, install_targets)
@@ -201,6 +220,36 @@ def build_target(
     if not executable.is_file():
         raise BuildError(f"built executable not found: {executable}")
     return executable
+
+
+def build_media_worker_target(
+    target: str,
+    *,
+    release: bool,
+    install_target: bool,
+    minimum_system: str,
+) -> Path:
+    ensure_rust_target(target, install_target)
+    environment = cargo_environment(minimum_system)
+    command = cargo_media_worker_build_command(target, release=release)
+    profile = "release" if release else "debug"
+    run(command, env=environment)
+    worker = ROOT / "target" / target / profile / MEDIA_WORKER_BIN_NAME
+    if not worker.is_file():
+        raise BuildError(f"built media worker not found: {worker}")
+    return worker
+
+
+def _combine_universal_binary(binaries: Sequence[Path], output_name: str) -> Path:
+    require_commands(["lipo"])
+    output = BUILD_SUPPORT_DIR / "universal" / output_name
+    output.parent.mkdir(parents=True, exist_ok=True)
+    run(["lipo", "-create", binaries[0], binaries[1], "-output", output])
+    result = run(["lipo", "-archs", output], capture=True)
+    architectures = set(result.stdout.split())
+    if not {"arm64", "x86_64"}.issubset(architectures):
+        raise BuildError(f"Universal 2 verification failed: {result.stdout.strip()}")
+    return output
 
 
 def build_executable(
@@ -227,15 +276,29 @@ def build_executable(
     ]
     if len(binaries) == 1:
         return binaries[0], targets[0]
-    require_commands(["lipo"])
-    output = BUILD_SUPPORT_DIR / "universal" / BIN_NAME
-    output.parent.mkdir(parents=True, exist_ok=True)
-    run(["lipo", "-create", binaries[0], binaries[1], "-output", output])
-    result = run(["lipo", "-archs", output], capture=True)
-    architectures = set(result.stdout.split())
-    if not {"arm64", "x86_64"}.issubset(architectures):
-        raise BuildError(f"Universal 2 verification failed: {result.stdout.strip()}")
-    return output, "universal2"
+    return _combine_universal_binary(binaries, BIN_NAME), "universal2"
+
+
+def build_media_worker(
+    architecture: str,
+    *,
+    release: bool,
+    install_targets: bool,
+    minimum_system: str,
+) -> Path:
+    targets = targets_for_architecture(architecture)
+    binaries = [
+        build_media_worker_target(
+            target,
+            release=release,
+            install_target=install_targets,
+            minimum_system=minimum_system,
+        )
+        for target in targets
+    ]
+    if len(binaries) == 1:
+        return binaries[0]
+    return _combine_universal_binary(binaries, MEDIA_WORKER_BIN_NAME)
 
 
 def info_plist(version: str, minimum_system: str) -> dict[str, object]:
@@ -292,12 +355,31 @@ def bundle_layout(app: Path) -> tuple[Path, Path, Path]:
     return contents, macos, resources
 
 
+def install_bundle_binaries(
+    macos: Path,
+    executable: Path,
+    media_worker: Path | None = None,
+) -> tuple[Path, Path | None]:
+    destination = macos / APP_NAME
+    shutil.copy2(executable, destination)
+    destination.chmod(0o755)
+    worker_destination: Path | None = None
+    if media_worker is not None:
+        if not media_worker.is_file():
+            raise BuildError(f"media worker executable not found: {media_worker}")
+        worker_destination = macos / MEDIA_WORKER_BIN_NAME
+        shutil.copy2(media_worker, worker_destination)
+        worker_destination.chmod(0o755)
+    return destination, worker_destination
+
+
 def create_bundle(
     executable: Path,
     *,
     version: str,
     architecture_label: str,
     minimum_system: str,
+    media_worker: Path | None = None,
 ) -> Path:
     app = DIST_DIR / f"{APP_NAME}-{version}-{architecture_label}.app"
     if app.exists():
@@ -305,9 +387,7 @@ def create_bundle(
     contents, macos, resources = bundle_layout(app)
     macos.mkdir(parents=True)
     resources.mkdir(parents=True)
-    destination = macos / APP_NAME
-    shutil.copy2(executable, destination)
-    destination.chmod(0o755)
+    install_bundle_binaries(macos, executable, media_worker)
     write_info_plist(contents / "Info.plist", version, minimum_system)
     (contents / "PkgInfo").write_bytes(b"APPL????")
     generate_icns(resources / f"{APP_NAME}.icns")
@@ -315,14 +395,51 @@ def create_bundle(
 
 
 def entitlements_plist() -> dict[str, object]:
-    # Rudis is not sandboxed and uses only public APIs. Empty entitlements keep
-    # hardened runtime strict instead of granting JIT or library exceptions.
-    return {}
+    # Rudis is not sandboxed and uses only public APIs. Under hardened runtime,
+    # grant only microphone and camera entitlements required for voice/video calls.
+    return {
+        "com.apple.security.device.audio-input": True,
+        "com.apple.security.device.camera": True,
+    }
 
 
 def write_entitlements(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as output:
         plistlib.dump(entitlements_plist(), output, sort_keys=True)
+
+
+def codesign_commands(
+    app: Path,
+    *,
+    identity: str,
+    timestamp: bool,
+    hardened_runtime: bool,
+    entitlements: Path,
+) -> list[list[str | os.PathLike[str]]]:
+    macos = app / "Contents" / "MacOS"
+    executable = macos / APP_NAME
+    media_worker = macos / MEDIA_WORKER_BIN_NAME
+    common: list[str | os.PathLike[str]] = [
+        "codesign",
+        "--force",
+        "--sign",
+        identity,
+        "--entitlements",
+        entitlements,
+    ]
+    if hardened_runtime:
+        common.extend(["--options", "runtime"])
+    if timestamp and identity != "-":
+        common.append("--timestamp")
+
+    # Sign nested helper binaries first, main executable next, and bundle last (avoid --deep).
+    commands: list[list[str | os.PathLike[str]]] = []
+    if media_worker.is_file():
+        commands.append([*common, media_worker])
+    commands.append([*common, executable])
+    commands.append([*common, app])
+    return commands
 
 
 def sign_bundle(
@@ -331,23 +448,20 @@ def sign_bundle(
     identity: str,
     timestamp: bool,
     hardened_runtime: bool,
+    entitlements: Path | None = None,
 ) -> None:
     require_commands(["codesign"])
-    executable = app / "Contents" / "MacOS" / APP_NAME
-    common: list[str | os.PathLike[str]] = [
-        "codesign",
-        "--force",
-        "--sign",
-        identity,
-    ]
-    if hardened_runtime:
-        common.extend(["--options", "runtime"])
-    if timestamp and identity != "-":
-        common.append("--timestamp")
-
-    # Sign the executable first and the bundle last (avoid --deep).
-    run([*common, executable])
-    run([*common, app])
+    if entitlements is None:
+        entitlements = BUILD_SUPPORT_DIR / "entitlements.plist"
+        write_entitlements(entitlements)
+    for command in codesign_commands(
+        app,
+        identity=identity,
+        timestamp=timestamp,
+        hardened_runtime=hardened_runtime,
+        entitlements=entitlements,
+    ):
+        run(command)
     run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
     run(["codesign", "--display", "--verbose=4", app], check=False)
 
@@ -464,6 +578,10 @@ def self_test() -> None:
     for key, expected in required.items():
         if value.get(key) != expected:
             raise BuildError(f"Info.plist self-test failed for {key}")
+    for tcc_key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription"):
+        tcc_value = value.get(tcc_key)
+        if not isinstance(tcc_value, str) or not tcc_value.strip():
+            raise BuildError(f"Info.plist self-test missing TCC key {tcc_key}")
     if targets_for_architecture("native", machine="arm64") != [TARGET_ARM64]:
         raise BuildError("native arm64 target selection failed")
     if targets_for_architecture("native", machine="x86_64") != [TARGET_X86_64]:
@@ -490,6 +608,19 @@ def self_test() -> None:
         "--release",
     ]:
         raise BuildError("release cargo command self-test failed")
+    if cargo_media_worker_build_command(TARGET_ARM64, release=True) != [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        MEDIA_WORKER_PACKAGE_NAME,
+        "--bin",
+        MEDIA_WORKER_BIN_NAME,
+        "--target",
+        TARGET_ARM64,
+        "--release",
+    ]:
+        raise BuildError("release media worker cargo command self-test failed")
     if cargo_environment("12.0").get("MACOSX_DEPLOYMENT_TARGET") != "12.0":
         raise BuildError("deployment target was not applied to Cargo")
     try:
@@ -499,18 +630,68 @@ def self_test() -> None:
     else:
         raise BuildError("invalid deployment targets must be rejected")
     with tempfile.TemporaryDirectory(prefix="rudis-macos-selftest-") as directory:
-        plist = Path(directory) / "Info.plist"
+        root = Path(directory)
+        plist = root / "Info.plist"
         write_info_plist(plist, version, "12.0")
         with plist.open("rb") as source:
             decoded = plistlib.load(source)
         if decoded["CFBundleShortVersionString"] != version:
             raise BuildError("Info.plist version roundtrip failed")
-        entitlements = Path(directory) / "entitlements.plist"
+        for tcc_key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription"):
+            tcc_value = decoded.get(tcc_key)
+            if not isinstance(tcc_value, str) or not tcc_value.strip():
+                raise BuildError(f"Info.plist roundtrip missing TCC key {tcc_key}")
+        entitlements = root / "entitlements.plist"
         write_entitlements(entitlements)
         with entitlements.open("rb") as source:
             decoded_entitlements = plistlib.load(source)
-        if decoded_entitlements != {}:
-            raise BuildError("hardened runtime entitlements must remain empty")
+        expected_entitlements = {
+            "com.apple.security.device.audio-input": True,
+            "com.apple.security.device.camera": True,
+        }
+        if decoded_entitlements != expected_entitlements:
+            raise BuildError(
+                f"entitlements self-test failed: got {decoded_entitlements!r}"
+            )
+        fake_app = root / f"{APP_NAME}.app"
+        _, macos_dir, _ = bundle_layout(fake_app)
+        macos_dir.mkdir(parents=True)
+        fake_exe = root / BIN_NAME
+        fake_worker = root / MEDIA_WORKER_BIN_NAME
+        fake_exe.write_bytes(b"#!/bin/sh\n")
+        fake_worker.write_bytes(b"#!/bin/sh\n")
+        installed_exe, installed_worker = install_bundle_binaries(
+            macos_dir, fake_exe, fake_worker
+        )
+        if not installed_exe.is_file() or not os.access(installed_exe, os.X_OK):
+            raise BuildError("main executable installation self-test failed")
+        if (
+            installed_worker is None
+            or installed_worker.name != MEDIA_WORKER_BIN_NAME
+            or not installed_worker.is_file()
+            or not os.access(installed_worker, os.X_OK)
+        ):
+            raise BuildError("media worker bundle installation self-test failed")
+        commands = codesign_commands(
+            fake_app,
+            identity="Developer ID Application: Rudis Test",
+            timestamp=True,
+            hardened_runtime=True,
+            entitlements=entitlements,
+        )
+        if len(commands) != 3:
+            raise BuildError(
+                f"expected 3 codesign commands (worker, main, app), got {len(commands)}"
+            )
+        expected_targets = [installed_worker, installed_exe, fake_app]
+        for command, target in zip(commands, expected_targets):
+            if command[-1] != target:
+                raise BuildError(f"codesign target order self-test failed: {command!r}")
+            if "--entitlements" not in command:
+                raise BuildError(f"codesign missing --entitlements: {command!r}")
+            ent_idx = command.index("--entitlements")
+            if ent_idx + 1 >= len(command) or command[ent_idx + 1] != entitlements:
+                raise BuildError(f"codesign --entitlements path mismatch: {command!r}")
     build_plan_self_test()
     log("self-test passed")
 
@@ -639,11 +820,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         install_targets=args.install_targets,
         minimum_system=minimum_system,
     )
+    media_worker = build_media_worker(
+        args.arch,
+        release=plan.release,
+        install_targets=args.install_targets,
+        minimum_system=minimum_system,
+    )
     app = create_bundle(
         executable,
         version=version,
         architecture_label=architecture_label,
         minimum_system=minimum_system,
+        media_worker=media_worker,
     )
     hardened_runtime = not args.no_hardened_runtime
     if args.sign_identity == "-" and args.notary_profile:
