@@ -168,6 +168,7 @@ pub struct ServerConfig {
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
     pub storage_dir: PathBuf,
+    pub releases_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -184,8 +185,20 @@ impl std::fmt::Debug for ServerConfig {
             .field("livekit_api_key", &self.livekit_api_key)
             .field("livekit_api_secret", &"[REDACTED]")
             .field("storage_dir", &self.storage_dir)
+            .field("releases_dir", &self.releases_dir)
             .finish()
     }
+}
+
+/// Parses an optional `RUDIS_RELEASES_DIR` environment value.
+///
+/// Returns `None` when unset, empty, or whitespace-only; otherwise returns the
+/// trimmed path.
+#[must_use]
+pub fn parse_releases_dir_env(val: Option<&str>) -> Option<PathBuf> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 impl ServerConfig {
@@ -251,6 +264,9 @@ impl ServerConfig {
             .filter(|s| !s.trim().is_empty())
             .map_or_else(|| PathBuf::from("./data/attachments"), PathBuf::from);
 
+        let releases_dir =
+            parse_releases_dir_env(std::env::var("RUDIS_RELEASES_DIR").ok().as_deref());
+
         Ok(Self {
             bind_addr,
             webhook_bind_addr,
@@ -263,6 +279,7 @@ impl ServerConfig {
             livekit_api_key,
             livekit_api_secret,
             storage_dir,
+            releases_dir,
         })
     }
 
@@ -282,6 +299,7 @@ impl ServerConfig {
             livekit_api_key: "test-key".to_owned(),
             livekit_api_secret: "test-secret".to_owned(),
             storage_dir: PathBuf::from("/tmp/rudis-test-attachments"),
+            releases_dir: None,
         }
     }
 }
