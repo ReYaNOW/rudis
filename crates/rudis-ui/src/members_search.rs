@@ -835,7 +835,9 @@ impl MembersSearchState {
         match outcome {
             TextInputOutcome::Submitted => self.submit_modal(snapshot, actions),
             TextInputOutcome::CopyToClipboard(t) => actions.push(UiAction::CopyToClipboard(t)),
-            TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste),
+            TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste {
+                allow_attachments: false,
+            }),
             _ => {}
         }
     }

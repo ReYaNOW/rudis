@@ -36,6 +36,7 @@ pub enum DesktopUserEvent {
     UnreadBadge(u32),
     ClipboardText(String),
     FilePicked {
+        target_chat_id: Option<Uuid>,
         mode: FilePickMode,
         filename: String,
         mime_type: String,

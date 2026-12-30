@@ -6,7 +6,7 @@ mod platform_bridges;
 mod update_bridge;
 
 use clipboard_worker::{
-    ClipboardCommand, LazyClipboardWorker, file_pick_mode_for_path, open_pick_file_dialog,
+    ClipboardCommand, DropFileTask, LazyClipboardWorker, LazyDropWorker, open_pick_file_dialog,
     read_picked_file_event,
 };
 use gl_runtime::BootstrappedWindow;
@@ -52,7 +52,6 @@ const MIN_UI_ZOOM: f32 = 0.85;
 const MAX_UI_ZOOM: f32 = 1.50;
 const UI_ZOOM_STEP: f32 = 0.05;
 const SCROLL_LINE_STEP_DP: f32 = 104.0;
-const ANIM_POLL_THRESHOLD: Duration = Duration::from_millis(8);
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -408,6 +407,7 @@ struct RudisDesktopApp {
     proxy: EventLoopProxy<DesktopUserEvent>,
     requests_log: ExternalRequestLog,
     clipboard: LazyClipboardWorker,
+    drop_worker: LazyDropWorker,
     tray: Option<TrayHandle>,
     runtime: Option<BootstrappedWindow>,
     ui: UiApp,
@@ -475,6 +475,7 @@ impl RudisDesktopApp {
             saved_window_state,
             window_state,
             clipboard: LazyClipboardWorker::new(proxy.clone(), file_pick_error_tx.clone()),
+            drop_worker: LazyDropWorker::new(proxy.clone(), file_pick_error_tx.clone()),
             proxy,
             requests_log: ExternalRequestLog::new(false),
             tray: None,
@@ -603,9 +604,17 @@ impl RudisDesktopApp {
                 UiAction::CopyToClipboard(text) => {
                     self.clipboard.send(ClipboardCommand::Copy(text));
                 }
-                UiAction::RequestPaste => {
+                UiAction::RequestPaste { allow_attachments } => {
+                    let allow_attachments = allow_attachments && self.ui.can_accept_file_drop();
+                    let target_chat_id = if allow_attachments {
+                        self.ui.snapshot().selected_chat_id
+                    } else {
+                        None
+                    };
                     let max_attachment_bytes = self.max_attachment_bytes();
                     self.clipboard.send(ClipboardCommand::Paste {
+                        allow_attachments,
+                        target_chat_id,
                         max_attachment_bytes,
                     });
                 }
@@ -659,30 +668,19 @@ impl RudisDesktopApp {
         let _ = rudis_platform::save_window_state(&self.storage_root, &self.window_state);
     }
 
-    fn spawn_read_dropped_file(&self, path: PathBuf) {
-        let proxy = self.proxy.clone();
-        let error_tx = self.file_pick_error_tx.clone();
+    fn enqueue_dropped_file(&mut self, path: PathBuf, target_chat_id: Uuid) {
         let max_attachment_bytes = self.max_attachment_bytes();
-        let _ = thread::Builder::new()
-            .name("rudis-drop-file".to_string())
-            .spawn(move || {
-                if !path.is_file() {
-                    return;
-                }
-                let mode = file_pick_mode_for_path(&path);
-                match read_picked_file_event(mode, &path, max_attachment_bytes) {
-                    Ok(event) => {
-                        let _ = proxy.send_event(event);
-                    }
-                    Err(message) => {
-                        let _ = error_tx.send(message);
-                        let _ = proxy.send_event(DesktopUserEvent::CoreWake);
-                    }
-                }
-            });
+        self.drop_worker.enqueue(DropFileTask {
+            path,
+            target_chat_id,
+            max_attachment_bytes,
+        });
     }
 
     fn spawn_pick_file(&self, mode: FilePickMode) {
+        let Some(target_chat_id) = self.ui.snapshot().selected_chat_id else {
+            return;
+        };
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
         let error_tx = self.file_pick_error_tx.clone();
@@ -691,7 +689,12 @@ impl RudisDesktopApp {
             rudis_platform::native_dialog_requires_main_thread(),
             "rudis-pick-file",
             move || open_pick_file_dialog(&sink, mode),
-            move |path| match read_picked_file_event(mode, &path, max_attachment_bytes) {
+            move |path| match read_picked_file_event(
+                mode,
+                &path,
+                max_attachment_bytes,
+                Some(target_chat_id),
+            ) {
                 Ok(event) => {
                     let _ = proxy.send_event(event);
                 }
@@ -963,6 +966,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 self.dispatch_ui_event(event_loop, UiInputEvent::ClipboardText(text));
             }
             DesktopUserEvent::FilePicked {
+                target_chat_id,
                 mode,
                 filename,
                 mime_type,
@@ -971,6 +975,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 self.dispatch_ui_event(
                     event_loop,
                     UiInputEvent::FilePicked {
+                        target_chat_id,
                         mode,
                         filename,
                         mime_type,
@@ -1061,7 +1066,11 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.dispatch_ui_event(event_loop, UiInputEvent::FileDragCancel);
-                self.spawn_read_dropped_file(path);
+                if self.ui.can_accept_file_drop()
+                    && let Some(target_chat_id) = self.ui.snapshot().selected_chat_id
+                {
+                    self.enqueue_dropped_file(path, target_chat_id);
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let scale = self.current_scale();
@@ -1250,18 +1259,16 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         {
             let dt = self
                 .last_anim_tick
-                .map(|t| t.elapsed().as_secs_f32().min(0.016))
+                .map(|t| t.elapsed().as_secs_f32().clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             self.last_anim_tick = Some(now);
             if self.ui.tick_animations(dt) {
                 timer_fired = true;
             }
-            if let Some(wake) = self.ui.next_animation_wake() {
-                if wake <= ANIM_POLL_THRESHOLD {
-                    (true, None)
-                } else {
-                    (false, Some(now + wake))
-                }
+            if self.ui.has_smooth_animations() {
+                (true, None)
+            } else if let Some(wake) = self.ui.next_animation_wake() {
+                (false, Some(now + wake))
             } else {
                 self.last_anim_tick = None;
                 (false, None)

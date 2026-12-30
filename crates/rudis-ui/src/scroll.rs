@@ -71,6 +71,7 @@ impl ScrollState {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
+        let dt = dt.min(0.016);
         let diff = self.target - self.current;
         let abs_diff = diff.abs();
         if abs_diff > 0.0 {
@@ -467,6 +468,24 @@ mod tests {
         }
         assert!(s.is_settled());
         assert_eq!(s.current, 8.0);
+    }
+
+    #[test]
+    fn smooth_scroll_clamps_large_dt_to_16ms_step() {
+        let mut s_large = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
+        let mut s_16ms = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
+        s_large.scroll_by(400.0);
+        s_16ms.scroll_by(400.0);
+
+        assert!(s_large.update(0.1));
+        assert!(s_16ms.update(0.016));
+        assert!(
+            (s_large.current - s_16ms.current).abs() < 1e-6,
+            "update(0.1) must clamp dt to 0.016 (got {} vs {})",
+            s_large.current,
+            s_16ms.current
+        );
+        assert!((s_large.velocity - s_16ms.velocity).abs() < 1e-6);
     }
 
     #[test]

@@ -225,21 +225,34 @@ pub(crate) fn normalize_linux_arboard_file_list(paths: &mut [PathBuf]) {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn clipboard_retry<T>(
-    mut action: impl FnMut() -> Result<T, ClipboardError>,
+    action: impl FnMut() -> Result<T, ClipboardError>,
 ) -> Result<T, ClipboardError> {
     let attempts = if cfg!(windows) {
         CLIPBOARD_RETRY_COUNT
     } else {
         1
     };
+    clipboard_retry_with_attempts(attempts, CLIPBOARD_RETRY_DELAY, action)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn clipboard_retry_with_attempts<T>(
+    attempts: usize,
+    delay: Duration,
+    mut action: impl FnMut() -> Result<T, ClipboardError>,
+) -> Result<T, ClipboardError> {
+    let attempts = attempts.max(1);
     let mut last_error = None;
     for attempt in 0..attempts {
         match action() {
             Ok(value) => return Ok(value),
+            Err(error @ (ClipboardError::ContentNotAvailable | ClipboardError::NotSupported)) => {
+                return Err(error);
+            }
             Err(error) => last_error = Some(error),
         }
         if attempt + 1 < attempts {
-            std::thread::sleep(CLIPBOARD_RETRY_DELAY);
+            std::thread::sleep(delay);
         }
     }
     Err(last_error.unwrap_or(ClipboardError::NotSupported))
@@ -248,6 +261,10 @@ fn clipboard_retry<T>(
 #[cfg(test)]
 mod png_encode_tests {
     use super::encode_rgba_to_png;
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    use super::{ClipboardError, clipboard_retry_with_attempts};
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    use std::time::{Duration, Instant};
 
     #[test]
     fn encodes_valid_rgba_to_decodable_png() {
@@ -281,5 +298,40 @@ mod png_encode_tests {
         assert!(encode_rgba_to_png(2, 0, &[]).is_err());
         assert!(encode_rgba_to_png(2, 2, &[0u8; 12]).is_err());
         assert!(encode_rgba_to_png(2, 2, &[0u8; 20]).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn clipboard_retry_skips_retry_for_content_not_available_and_not_supported() {
+        for err_kind in [
+            ClipboardError::ContentNotAvailable,
+            ClipboardError::NotSupported,
+        ] {
+            let mut calls = 0usize;
+            let start = Instant::now();
+            let result: Result<(), ClipboardError> =
+                clipboard_retry_with_attempts(5, Duration::from_millis(50), || {
+                    calls += 1;
+                    Err(err_kind.clone())
+                });
+            assert_eq!(result, Err(err_kind));
+            assert_eq!(calls, 1, "non-transient error must not retry");
+            assert!(
+                start.elapsed() < Duration::from_millis(40),
+                "non-transient error must not sleep between attempts"
+            );
+        }
+
+        let mut backend_calls = 0usize;
+        let result = clipboard_retry_with_attempts(3, Duration::from_millis(1), || {
+            backend_calls += 1;
+            if backend_calls < 3 {
+                Err(ClipboardError::Backend("busy".to_string()))
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(result, Ok("ok"));
+        assert_eq!(backend_calls, 3);
     }
 }

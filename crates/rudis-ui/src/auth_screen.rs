@@ -1044,7 +1044,11 @@ impl AuthScreenState {
             }
             TextInputOutcome::Submitted => submitted = true,
             TextInputOutcome::CopyToClipboard(s) => actions.push(UiAction::CopyToClipboard(s)),
-            TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste),
+            TextInputOutcome::RequestPaste => {
+                actions.push(UiAction::RequestPaste {
+                    allow_attachments: false,
+                });
+            }
             TextInputOutcome::Consumed | TextInputOutcome::Ignored => {}
         }
 
@@ -1119,7 +1123,9 @@ fn handle_input_outcome(
             actions.push(UiAction::CopyToClipboard(s));
         }
         TextInputOutcome::RequestPaste => {
-            actions.push(UiAction::RequestPaste);
+            actions.push(UiAction::RequestPaste {
+                allow_attachments: false,
+            });
         }
         TextInputOutcome::Consumed | TextInputOutcome::Ignored => {}
     }

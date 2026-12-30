@@ -190,6 +190,7 @@ pub enum UiInputEvent {
     ImeCommit(String),
     ClipboardText(String),
     FilePicked {
+        target_chat_id: Option<Uuid>,
         mode: FilePickMode,
         filename: String,
         mime_type: String,
@@ -207,7 +208,9 @@ pub enum UiInputEvent {
 pub enum UiAction {
     Core(CoreCommand),
     CopyToClipboard(String),
-    RequestPaste,
+    RequestPaste {
+        allow_attachments: bool,
+    },
     PickFile {
         mode: FilePickMode,
     },
@@ -388,10 +391,16 @@ impl UiApp {
 
     /// Returns `true` when any UI animation is currently in progress.
     pub fn has_active_animations(&self) -> bool {
+        self.has_smooth_animations() || self.chat_feed.has_active_animations()
+    }
+
+    /// Returns `true` when smooth frame-by-frame animations (scrolls, settings modal)
+    /// are active, excluding discrete GIF frame timers.
+    pub fn has_smooth_animations(&self) -> bool {
         self.settings_modal.has_active_animation()
             || self.auth.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
-            || self.chat_feed.has_active_animations()
+            || self.chat_feed.has_smooth_animations()
             || self.sidebar.scroll.is_animating()
             || self.members_search.members_scroll.is_animating()
             || self.members_search.search_scroll.is_animating()
@@ -401,18 +410,21 @@ impl UiApp {
 
     /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
-        if self.settings_modal.has_active_animation()
-            || self.auth.is_animating()
-            || self.settings_modal.admin_users_scroll.is_animating()
-            || self.sidebar.scroll.is_animating()
-            || self.members_search.members_scroll.is_animating()
-            || self.members_search.search_scroll.is_animating()
-            || self.members_search.modal_list_scroll.is_animating()
-            || self.update_modal.has_active_animations()
-        {
+        if self.has_smooth_animations() {
             return Some(std::time::Duration::from_millis(4));
         }
         self.chat_feed.next_animation_wake()
+    }
+
+    /// Returns `true` when the authenticated main chat is active with a selected chat
+    /// and no blocking modal or overlay is open.
+    pub fn can_accept_file_drop(&self) -> bool {
+        !UpdateModalState::is_visible(&self.snapshot.update)
+            && self.snapshot.auth_phase == AuthPhase::Authenticated
+            && !self.settings_modal.is_open()
+            && !self.members_search.has_open_modal()
+            && !self.chat_feed.has_blocking_overlay()
+            && self.snapshot.selected_chat_id.is_some()
     }
 
     /// Immediately completes all running UI animations to their target state.
@@ -545,13 +557,11 @@ impl UiApp {
             self.chat_feed.clear_file_drag_hover();
             return actions;
         }
-        if matches!(event, UiInputEvent::FileDragHover { .. }) {
-            let main_chat_active = !UpdateModalState::is_visible(&self.snapshot.update)
-                && self.snapshot.auth_phase == AuthPhase::Authenticated
-                && !self.settings_modal.is_open()
-                && !self.members_search.has_open_modal()
-                && self.snapshot.selected_chat_id.is_some();
-            if main_chat_active {
+        if matches!(
+            event,
+            UiInputEvent::FileDragHover { .. } | UiInputEvent::FilePicked { .. }
+        ) {
+            if self.can_accept_file_drop() {
                 let (_, center_rect, _) = self.authenticated_columns(self.viewport);
                 let (_, feed_rect) = self.split_center_column(center_rect);
                 let (feed_actions, _) = self.chat_feed.handle_event(

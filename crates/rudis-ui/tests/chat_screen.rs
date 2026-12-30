@@ -1356,14 +1356,103 @@ fn gif_tick_animations_avoids_redundant_redraws_and_reports_wake_delay() {
 
     assert_eq!(app.next_animation_wake(), Some(Duration::from_millis(100)));
     assert!(
+        !app.has_smooth_animations(),
+        "GIF-only state must not report smooth animations"
+    );
+    assert!(
         !app.tick_animations(0.016),
         "16ms elapsed on 100ms GIF must not request a redraw"
     );
     assert!(app.has_active_animations());
+    assert!(!app.has_smooth_animations());
     assert_eq!(app.next_animation_wake(), Some(Duration::from_millis(84)));
     assert!(
         app.tick_animations(0.084),
         "reaching 100ms delay must advance GIF frame and return true"
+    );
+    // Full 100ms tick advances the next frame in one step (not clamped to 16ms).
+    assert!(
+        app.tick_animations(0.1),
+        "tick_animations(0.1) must deliver full 100ms dt to GIF timers"
+    );
+}
+
+#[test]
+fn ctrl_v_in_auth_and_sidebar_search_disallows_attachments_while_composer_allows() {
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let paste_key = UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: ctrl,
+    };
+
+    // 1. Auth screen: Ctrl+V in focused input must set allow_attachments = false.
+    let mut auth_app = UiApp::new();
+    let _ = render_once(&mut auth_app);
+    let auth_actions = auth_app.handle_event(paste_key.clone());
+    assert_eq!(
+        auth_actions,
+        vec![UiAction::RequestPaste {
+            allow_attachments: false
+        }],
+        "Ctrl+V on auth screen must disallow attachments"
+    );
+
+    // 2. Authenticated chat: Ctrl+V in sidebar search must set allow_attachments = false.
+    let mut chat_app = UiApp::new();
+    let (me, peer, chat_id) = (
+        make_user(Uuid::new_v4(), "Alice", false),
+        make_user(Uuid::new_v4(), "Bob", false),
+        Uuid::new_v4(),
+    );
+    chat_app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 0,
+            last_read_seq: 0,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        ..AppStateSnapshot::default()
+    });
+    let _ = render_once(&mut chat_app);
+    chat_app.sidebar_mut().search_input.set_focused(true);
+    chat_app.chat_feed_mut().composer.set_focused(false);
+    let sidebar_actions = chat_app.handle_event(paste_key.clone());
+    assert_eq!(
+        sidebar_actions,
+        vec![UiAction::RequestPaste {
+            allow_attachments: false
+        }],
+        "Ctrl+V in sidebar search must disallow attachments"
+    );
+
+    // 3. Chat composer focused: Ctrl+V sets allow_attachments = true.
+    chat_app.sidebar_mut().search_input.set_focused(false);
+    chat_app.chat_feed_mut().composer.set_focused(true);
+    let composer_actions = chat_app.handle_event(paste_key);
+    assert_eq!(
+        composer_actions,
+        vec![UiAction::RequestPaste {
+            allow_attachments: true
+        }],
+        "Ctrl+V in chat composer must allow attachments"
     );
 }
 

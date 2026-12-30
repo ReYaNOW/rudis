@@ -12,6 +12,7 @@ use rudis_core::ui_contract::{
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
+use rudis_proto::validation::MAX_ATTACHMENTS_PER_MSG;
 use rudis_proto::{
     AttachmentDto, AttachmentKind, AttachmentUploadMode, ChatMemberRole, MessageDto,
 };
@@ -153,6 +154,7 @@ pub struct ChatFeedState {
     visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
     requested_attachments: HashSet<Uuid>,
+    in_flight_uploads: HashMap<Uuid, usize>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -193,6 +195,7 @@ impl ChatFeedState {
             visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
             requested_attachments: HashSet::new(),
+            in_flight_uploads: HashMap::new(),
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
@@ -251,9 +254,12 @@ impl ChatFeedState {
 
     /// Returns `true` when smooth scroll, composer, or any visible animated GIF is active.
     pub fn has_active_animations(&self) -> bool {
-        self.scroll.is_animating()
-            || self.composer.is_animating()
-            || !self.visible_animated_gifs.is_empty()
+        self.has_smooth_animations() || !self.visible_animated_gifs.is_empty()
+    }
+
+    /// Returns `true` when smooth scroll or composer scroll animation is active (excludes GIFs).
+    pub fn has_smooth_animations(&self) -> bool {
+        self.scroll.is_animating() || self.composer.is_animating()
     }
 
     /// Returns the delay until the next animation wake-up is needed, or `None` when idle.
@@ -359,6 +365,7 @@ impl ChatFeedState {
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
+        self.in_flight_uploads.clear();
         if self.last_chat_id != snapshot.selected_chat_id {
             self.last_chat_id = snapshot.selected_chat_id;
             self.last_load_older_seq = None;
@@ -426,6 +433,7 @@ impl ChatFeedState {
         self.hovered_file_id = None;
         self.last_chat_id = None;
         self.last_load_older_seq = None;
+        self.in_flight_uploads.clear();
         self.cached_heights.clear();
         self.y_offsets.clear();
         self.gif_anims.clear();
@@ -528,6 +536,7 @@ impl ChatFeedState {
         }
 
         if let UiInputEvent::FilePicked {
+            target_chat_id,
             mode,
             filename,
             mime_type,
@@ -535,19 +544,36 @@ impl ChatFeedState {
         } = event
         {
             self.file_drag_hover = None;
-            self.local_error = None;
-            if let Some(chat_id) = snapshot.selected_chat_id {
-                actions.push(UiAction::Core(CoreCommand::UploadAttachment {
-                    chat_id,
-                    filename: filename.clone(),
-                    mime_type: mime_type.clone(),
-                    bytes: bytes.clone(),
-                    mode: match mode {
-                        FilePickMode::Image => AttachmentUploadMode::Image,
-                        FilePickMode::File => AttachmentUploadMode::File,
-                    },
-                }));
+            let Some(chat_id) = snapshot.selected_chat_id else {
+                return (actions, outcome);
+            };
+            if *target_chat_id != Some(chat_id) {
+                return (actions, outcome);
             }
+            let pending_count = snapshot
+                .pending_uploads
+                .iter()
+                .filter(|a| a.chat_id == chat_id)
+                .count();
+            let in_flight = self.in_flight_uploads.get(&chat_id).copied().unwrap_or(0);
+            if pending_count.saturating_add(in_flight) >= MAX_ATTACHMENTS_PER_MSG {
+                self.local_error = Some(format!(
+                    "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
+                ));
+                return (actions, outcome);
+            }
+            self.local_error = None;
+            *self.in_flight_uploads.entry(chat_id).or_insert(0) += 1;
+            actions.push(UiAction::Core(CoreCommand::UploadAttachment {
+                chat_id,
+                filename: filename.clone(),
+                mime_type: mime_type.clone(),
+                bytes: bytes.clone(),
+                mode: match mode {
+                    FilePickMode::Image => AttachmentUploadMode::Image,
+                    FilePickMode::File => AttachmentUploadMode::File,
+                },
+            }));
             return (actions, outcome);
         }
 
@@ -1005,7 +1031,9 @@ impl ChatFeedState {
                             actions.push(UiAction::CopyToClipboard(t));
                         }
                         TextInputOutcome::RequestPaste => {
-                            actions.push(UiAction::RequestPaste);
+                            actions.push(UiAction::RequestPaste {
+                                allow_attachments: self.editing_message_id.is_none(),
+                            });
                         }
                         _ => {}
                     }
@@ -1040,11 +1068,13 @@ impl ChatFeedState {
             .pending_uploads
             .iter()
             .filter(|a| a.chat_id == chat_id)
+            .take(MAX_ATTACHMENTS_PER_MSG)
             .map(|a| a.id)
             .collect();
         if body.is_empty() && att_ids.is_empty() {
             return;
         }
+        self.in_flight_uploads.remove(&chat_id);
         actions.push(UiAction::Core(CoreCommand::SendMessage {
             chat_id,
             body,
@@ -2002,6 +2032,7 @@ mod tests {
 
         let (actions, _) = feed.handle_event(
             &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_id),
                 mode: FilePickMode::File,
                 filename: "report.pdf".to_string(),
                 mime_type: "application/pdf".to_string(),
@@ -2021,5 +2052,99 @@ mod tests {
                 ..
             }) if *id == chat_id && filename == "report.pdf"
         )));
+    }
+
+    #[test]
+    fn file_picked_drops_mismatched_target_chat_id_and_enforces_attachment_limit() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_b),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+
+        // FilePicked targeted at chat_a while chat_b is selected must be dropped.
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_a),
+                mode: FilePickMode::File,
+                filename: "stale.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions.is_empty(),
+            "FilePicked for another chat must be dropped"
+        );
+
+        // FilePicked without target_chat_id must also be dropped.
+        let (actions_none, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: None,
+                mode: FilePickMode::File,
+                filename: "orphan.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_none.is_empty(),
+            "FilePicked with target_chat_id=None must be dropped"
+        );
+
+        // Fill pending_uploads to MAX_ATTACHMENTS_PER_MSG (10) for chat_b.
+        for i in 0..MAX_ATTACHMENTS_PER_MSG {
+            snapshot.pending_uploads.push(AttachmentDto {
+                id: Uuid::new_v4(),
+                chat_id: chat_b,
+                uploader_id,
+                kind: AttachmentKind::File,
+                original_filename: format!("f{i}.txt"),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 4,
+                width: None,
+                height: None,
+                thumbhash: None,
+                created_at: chrono::Utc::now(),
+            });
+        }
+        let (actions_over_limit, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_b),
+                mode: FilePickMode::File,
+                filename: "eleventh.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                bytes: vec![9],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_over_limit.is_empty(),
+            "11th attachment must be rejected"
+        );
+        assert!(
+            feed.local_error
+                .as_deref()
+                .is_some_and(|e| e.contains("10")),
+            "expected local error mentioning limit 10, got {:?}",
+            feed.local_error
+        );
     }
 }
