@@ -1,0 +1,456 @@
+use rudis_platform::spawn_detached_with_stdin;
+use rudis_platform::updater::{
+    ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, MACHO_CPU_TYPE_X86_64,
+    PE_MACHINE_AMD64, PE_MACHINE_ARM64, PE_MACHINE_I386, StagedArtifactKind, TargetPlatformOs,
+    UpdateError, UpdateTargetAccess, check_install_target_for_dir, cleanup_stale_staging_in,
+    extract_zip_safely, extract_zip_safely_with_limits, is_within_updates_cache,
+    take_last_update_error_in, unique_staging_token, validate_elf_header, validate_macho_header,
+    validate_pe_header, validate_staged_payload, write_last_update_error_in,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", unique_staging_token()));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_zip(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
+    let file = File::create(path).expect("create zip file");
+    let mut writer = ZipWriter::new(file);
+    for (name, data, mode) in entries {
+        let mut options = SimpleFileOptions::default();
+        if let Some(unix_mode) = mode {
+            options = options.unix_permissions(*unix_mode);
+        }
+        if name.ends_with('/') {
+            writer
+                .add_directory(*name, options)
+                .expect("add zip directory");
+        } else {
+            writer.start_file(*name, options).expect("start zip file");
+            writer.write_all(data).expect("write zip entry data");
+        }
+    }
+    writer.finish().expect("finish zip archive");
+}
+
+fn patch_first_cd_unix_mode(path: &Path, unix_mode: u16) {
+    let mut bytes = fs::read(path).expect("read zip for patching");
+    let cd_pos = bytes
+        .windows(4)
+        .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+        .expect("central directory header present");
+    // In ZIP Central Directory header: version_made_by high byte is at +5 (3 = Unix),
+    // external_file_attributes high 16 bits (Unix mode) are at +40..+42.
+    bytes[cd_pos + 5] = 3;
+    bytes[cd_pos + 40..cd_pos + 42].copy_from_slice(&unix_mode.to_le_bytes());
+    fs::write(path, bytes).expect("write patched zip");
+}
+
+fn make_elf64_le(machine: u16) -> Vec<u8> {
+    let mut bytes = vec![0u8; 64];
+    bytes[0..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = 2; // ELFCLASS64
+    bytes[5] = 1; // ELFDATA2LSB
+    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+    bytes
+}
+
+fn make_pe(machine: u16) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x90];
+    bytes[0..2].copy_from_slice(b"MZ");
+    let pe_offset: u32 = 0x80;
+    bytes[0x3C..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+    bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+    bytes
+}
+
+fn make_macho_thin64_le(cputype: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 32];
+    bytes[0..4].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
+    bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+    bytes
+}
+
+fn make_macho_fat32_be(cputypes: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + cputypes.len() * 20);
+    bytes.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    bytes.extend_from_slice(&(cputypes.len() as u32).to_be_bytes());
+    for &cputype in cputypes {
+        bytes.extend_from_slice(&cputype.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+    }
+    bytes
+}
+
+fn make_macho_fat64_be(cputypes: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + cputypes.len() * 32);
+    bytes.extend_from_slice(&0xCAFE_BABFu32.to_be_bytes());
+    bytes.extend_from_slice(&(cputypes.len() as u32).to_be_bytes());
+    for &cputype in cputypes {
+        bytes.extend_from_slice(&cputype.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 28]);
+    }
+    bytes
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_detached_with_stdin_receives_pipe_eof() {
+    let tmp = TempDirGuard::new("rudis-detached-eof");
+    let marker = tmp.path().join("eof-received");
+    let (read_end, write_end) = std::io::pipe().expect("create anonymous pipe");
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(r#"cat >/dev/null && printf done > "$1""#)
+        .arg("rudis-detached-test")
+        .arg(&marker);
+
+    let pid =
+        spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
+    assert_ne!(pid, 0);
+
+    // Closing the write end delivers EOF to the detached child's stdin.
+    drop(write_end);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        fs::read_to_string(&marker).expect("marker written after EOF"),
+        "done"
+    );
+}
+
+#[test]
+fn extract_zip_safely_valid_root_and_single_top_dir() {
+    let tmp = TempDirGuard::new("rudis-zip-valid");
+    let zip_root = tmp.path().join("root.zip");
+    write_zip(
+        &zip_root,
+        &[
+            ("rudis-desktop", b"desktop-bin", Some(0o100755)),
+            ("sub/", b"", Some(0o040755)),
+            ("sub/data.txt", b"hello-world", Some(0o100644)),
+        ],
+    );
+
+    let dest_root = tmp.path().join("out-root");
+    let extracted = extract_zip_safely(&zip_root, &dest_root).expect("extract root zip");
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(
+        fs::read(dest_root.join("rudis-desktop")).expect("read main"),
+        b"desktop-bin"
+    );
+    assert_eq!(
+        fs::read(dest_root.join("sub/data.txt")).expect("read sub"),
+        b"hello-world"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest_root.join("rudis-desktop"))
+            .expect("stat main")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    let zip_nested = tmp.path().join("nested.zip");
+    write_zip(
+        &zip_nested,
+        &[
+            ("release-v1/", b"", Some(0o040755)),
+            (
+                "release-v1/rudis-desktop",
+                &make_elf64_le(ELF_MACHINE_X86_64),
+                Some(0o100755),
+            ),
+            (
+                "release-v1/rudis-media-worker",
+                &make_elf64_le(ELF_MACHINE_X86_64),
+                Some(0o100755),
+            ),
+        ],
+    );
+
+    let dest_nested = tmp.path().join("out-nested");
+    extract_zip_safely(&zip_nested, &dest_nested).expect("extract nested zip");
+    let staged = validate_staged_payload(&dest_nested, TargetPlatformOs::LinuxX86_64)
+        .expect("validate nested linux payload");
+    assert_eq!(
+        staged.main_binary,
+        dest_nested.join("release-v1/rudis-desktop")
+    );
+    assert_eq!(
+        staged.media_worker,
+        dest_nested.join("release-v1/rudis-media-worker")
+    );
+    assert!(staged.app_bundle.is_none());
+}
+
+#[test]
+fn extract_zip_safely_rejects_traversal_backslash_and_colon() {
+    let tmp = TempDirGuard::new("rudis-zip-traversal");
+    let outside_marker = tmp.path().join("evil");
+
+    for (case_name, entry_name) in [
+        ("traversal", "../evil"),
+        ("backslash", r"a\b"),
+        ("colon", "C:foo"),
+    ] {
+        let zip_path = tmp.path().join(format!("{case_name}.zip"));
+        write_zip(&zip_path, &[(entry_name, b"bad", Some(0o100644))]);
+        let dest = tmp.path().join(format!("out-{case_name}"));
+        let error = extract_zip_safely(&zip_path, &dest).unwrap_err();
+        assert!(
+            matches!(error, UpdateError::InvalidArchive(_)),
+            "expected InvalidArchive for {case_name}, got {error:?}"
+        );
+        assert!(!outside_marker.exists());
+    }
+}
+
+#[test]
+fn extract_zip_safely_rejects_duplicate_paths() {
+    let tmp = TempDirGuard::new("rudis-zip-dup");
+
+    let normalized_dup = tmp.path().join("normalized-dup.zip");
+    write_zip(
+        &normalized_dup,
+        &[
+            ("rudis-desktop", b"good", Some(0o100755)),
+            ("./rudis-desktop", b"evil", Some(0o100755)),
+        ],
+    );
+    let err = extract_zip_safely(&normalized_dup, &tmp.path().join("out-normalized")).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+    let case_dup = tmp.path().join("case-dup.zip");
+    write_zip(
+        &case_dup,
+        &[
+            ("Sub/File.bin", b"one", Some(0o100644)),
+            ("sub/file.bin", b"two", Some(0o100644)),
+        ],
+    );
+    let err = extract_zip_safely(&case_dup, &tmp.path().join("out-case")).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+}
+
+#[test]
+fn extract_zip_safely_rejects_symlink_and_fifo_modes() {
+    let tmp = TempDirGuard::new("rudis-zip-special");
+
+    let symlink_zip = tmp.path().join("symlink.zip");
+    write_zip(&symlink_zip, &[("link", b"/etc/passwd", Some(0o777))]);
+    patch_first_cd_unix_mode(&symlink_zip, 0o120777);
+    let err = extract_zip_safely(&symlink_zip, &tmp.path().join("out-symlink")).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+    let fifo_zip = tmp.path().join("fifo.zip");
+    write_zip(&fifo_zip, &[("pipe", b"", Some(0o644))]);
+    patch_first_cd_unix_mode(&fifo_zip, 0o010644);
+    let err = extract_zip_safely(&fifo_zip, &tmp.path().join("out-fifo")).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+}
+
+#[test]
+fn extract_zip_safely_enforces_entry_and_size_limits() {
+    let tmp = TempDirGuard::new("rudis-zip-limits");
+
+    let many_zip = tmp.path().join("many.zip");
+    write_zip(
+        &many_zip,
+        &[
+            ("a.txt", b"1", Some(0o100644)),
+            ("b.txt", b"2", Some(0o100644)),
+            ("c.txt", b"3", Some(0o100644)),
+        ],
+    );
+    let err = extract_zip_safely_with_limits(&many_zip, &tmp.path().join("out-many"), 2, 1024)
+        .unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+    let large_zip = tmp.path().join("large.zip");
+    let payload = vec![b'A'; 512];
+    write_zip(&large_zip, &[("big.bin", &payload, Some(0o100644))]);
+    let dest_large = tmp.path().join("out-large");
+    let err = extract_zip_safely_with_limits(&large_zip, &dest_large, 10, 256).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+    assert!(!dest_large.join("big.bin").exists());
+}
+
+#[test]
+fn validate_binary_headers_elf_pe_macho_and_wow64() {
+    // ELF
+    let elf_x64 = make_elf64_le(ELF_MACHINE_X86_64);
+    let elf_arm64 = make_elf64_le(ELF_MACHINE_AARCH64);
+    assert!(validate_elf_header(&elf_x64, ELF_MACHINE_X86_64).is_ok());
+    assert!(validate_elf_header(&elf_arm64, ELF_MACHINE_AARCH64).is_ok());
+    assert!(matches!(
+        validate_elf_header(&elf_arm64, ELF_MACHINE_X86_64),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+    assert!(matches!(
+        validate_elf_header(b"not-an-elf", ELF_MACHINE_X86_64),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+
+    // PE including WOW64 rules
+    let pe_i386 = make_pe(PE_MACHINE_I386);
+    let pe_x64 = make_pe(PE_MACHINE_AMD64);
+    let pe_arm64 = make_pe(PE_MACHINE_ARM64);
+    let x64_installer_allowed =
+        TargetPlatformOs::WindowsX86_64.allowed_pe_machines(StagedArtifactKind::WindowsInstaller);
+    let x64_zip_allowed =
+        TargetPlatformOs::WindowsX86_64.allowed_pe_machines(StagedArtifactKind::ZipArchive);
+    assert!(validate_pe_header(&pe_i386, x64_installer_allowed).is_ok());
+    assert!(validate_pe_header(&pe_x64, x64_installer_allowed).is_ok());
+    assert!(matches!(
+        validate_pe_header(&pe_i386, x64_zip_allowed),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+    assert!(validate_pe_header(&pe_x64, x64_zip_allowed).is_ok());
+    assert!(
+        validate_pe_header(
+            &pe_arm64,
+            TargetPlatformOs::WindowsAarch64.allowed_pe_machines(StagedArtifactKind::ZipArchive),
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_pe_header(b"MZshort", x64_zip_allowed),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+
+    // Mach-O thin and Universal FAT (32-bit and 64-bit)
+    let macho_arm64 = make_macho_thin64_le(MACHO_CPU_TYPE_ARM64);
+    let macho_x64 = make_macho_thin64_le(MACHO_CPU_TYPE_X86_64);
+    let macho_fat32 = make_macho_fat32_be(&[MACHO_CPU_TYPE_X86_64, MACHO_CPU_TYPE_ARM64]);
+    let macho_fat64 = make_macho_fat64_be(&[MACHO_CPU_TYPE_ARM64]);
+    assert!(validate_macho_header(&macho_arm64, MACHO_CPU_TYPE_ARM64).is_ok());
+    assert!(matches!(
+        validate_macho_header(&macho_x64, MACHO_CPU_TYPE_ARM64),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+    assert!(validate_macho_header(&macho_fat32, MACHO_CPU_TYPE_ARM64).is_ok());
+    assert!(validate_macho_header(&macho_fat32, MACHO_CPU_TYPE_X86_64).is_ok());
+    assert!(validate_macho_header(&macho_fat64, MACHO_CPU_TYPE_ARM64).is_ok());
+    assert!(matches!(
+        validate_macho_header(&macho_fat64, MACHO_CPU_TYPE_X86_64),
+        Err(UpdateError::InvalidBinary(_))
+    ));
+
+    // Reject payload missing rudis-media-worker
+    let tmp = TempDirGuard::new("rudis-missing-worker");
+    fs::write(tmp.path().join("rudis-desktop"), &elf_x64).expect("write main only");
+    let err = validate_staged_payload(tmp.path(), TargetPlatformOs::LinuxX86_64).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidBinary(_)));
+
+    // Valid macOS .app bundle payload
+    let mac_tmp = TempDirGuard::new("rudis-macos-app");
+    let contents = mac_tmp.path().join("Rudis.app/Contents");
+    let macos_dir = contents.join("MacOS");
+    fs::create_dir_all(&macos_dir).expect("create app bundle");
+    fs::write(contents.join("Info.plist"), b"<plist/>").expect("write plist");
+    fs::write(macos_dir.join("Rudis"), &macho_fat32).expect("write main");
+    fs::write(macos_dir.join("rudis-media-worker"), &macho_arm64).expect("write worker");
+    let staged = validate_staged_payload(mac_tmp.path(), TargetPlatformOs::MacOsAarch64)
+        .expect("validate macos app");
+    assert_eq!(staged.app_bundle, Some(mac_tmp.path().join("Rudis.app")));
+}
+
+#[test]
+fn probe_file_access_last_error_and_stale_staging_cleanup() {
+    let tmp = TempDirGuard::new("rudis-updater-utils");
+
+    // 1. Probe-file access check
+    assert_eq!(
+        check_install_target_for_dir(tmp.path()),
+        UpdateTargetAccess::Writable
+    );
+    let missing_dir = tmp.path().join("does-not-exist");
+    assert!(matches!(
+        check_install_target_for_dir(&missing_dir),
+        UpdateTargetAccess::Unsupported { .. }
+    ));
+
+    // 2. Last update error write + one-shot take
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    assert_eq!(take_last_update_error_in(&state_dir), None);
+    write_last_update_error_in(&state_dir, "rollback failed: disk full")
+        .expect("write last update error");
+    assert_eq!(
+        take_last_update_error_in(&state_dir),
+        Some("rollback failed: disk full".to_string())
+    );
+    assert_eq!(take_last_update_error_in(&state_dir), None);
+
+    // 3. Stale staging cleanup
+    let cache_dir = tmp.path().join("cache");
+    let updates_dir = cache_dir.join("updates");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(updates_dir.join("run-123")).expect("create run dir");
+    fs::create_dir_all(updates_dir.join("stage-456")).expect("create stage dir");
+    fs::create_dir_all(updates_dir.join("keep-dir")).expect("create keep dir");
+    fs::create_dir_all(&install_dir).expect("create install dir");
+    fs::write(install_dir.join(".rudis-desktop.bak.99"), b"old").expect("write bak");
+    fs::write(install_dir.join("rudis-desktop"), b"cur").expect("write cur");
+
+    cleanup_stale_staging_in(&cache_dir, Some(&install_dir));
+    assert!(!updates_dir.join("run-123").exists());
+    assert!(!updates_dir.join("stage-456").exists());
+    assert!(updates_dir.join("keep-dir").exists());
+    assert!(!install_dir.join(".rudis-desktop.bak.99").exists());
+    assert!(install_dir.join("rudis-desktop").exists());
+
+    // 4. is_within_updates_cache traversal & symlink guards
+    let valid_stage = updates_dir.join("stage-valid");
+    fs::create_dir_all(&valid_stage).expect("create valid stage");
+    assert!(is_within_updates_cache(&cache_dir, &valid_stage));
+    assert!(!is_within_updates_cache(&cache_dir, &updates_dir));
+    assert!(!is_within_updates_cache(&cache_dir, &install_dir));
+    assert!(!is_within_updates_cache(
+        &cache_dir,
+        &updates_dir.join("stage-valid/../../install")
+    ));
+
+    #[cfg(unix)]
+    {
+        let symlink_path = updates_dir.join("stage-link");
+        std::os::unix::fs::symlink(&install_dir, &symlink_path).expect("create symlink");
+        assert!(!is_within_updates_cache(&cache_dir, &symlink_path));
+        assert!(!is_within_updates_cache(
+            &cache_dir,
+            &symlink_path.join("child")
+        ));
+    }
+}

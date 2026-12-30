@@ -320,6 +320,59 @@ pub fn configure_background_command(command: &mut Command) {
 #[cfg(not(windows))]
 pub fn configure_background_command(_command: &mut Command) {}
 
+/// Spawns a detached child process that survives the parent's exit.
+///
+/// Intentionally does NOT attach `ManagedChild`, `ProcessTree`, or Windows
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Stdout and stderr are redirected to
+/// `Stdio::null()`, while `stdin` is passed through (e.g. a pipe read-end so
+/// an updater helper can wait for parent EOF).
+pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Result<u32> {
+    command
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+        let child = command.spawn()?;
+        Ok(child.id())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        };
+
+        let base_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
+        command.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Ok(child) => Ok(child.id()),
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                command.creation_flags(base_flags);
+                let child = command.spawn()?;
+                Ok(child.id())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let child = command.spawn()?;
+        Ok(child.id())
+    }
+}
+
+/// Spawns a detached child process with null stdin, stdout, and stderr.
+pub fn spawn_detached(command: &mut Command) -> io::Result<u32> {
+    spawn_detached_with_stdin(command, Stdio::null())
+}
+
 fn configure_managed_command(command: &mut Command) {
     configure_background_command(command);
     #[cfg(unix)]
