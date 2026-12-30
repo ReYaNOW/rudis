@@ -228,16 +228,21 @@ impl MembersSearchState {
             || search_results_sig(&state.search_results) != self.last_server_results_sig;
         if server_results_ready
             && self.last_submitted_query.as_deref() == Some(trimmed)
-            && self.last_submitted_chat_id.is_some()
-            && self.last_submitted_chat_id == state.selected_chat_id
+            && let Some(chat_id) = state.selected_chat_id
+            && self.last_submitted_chat_id == Some(chat_id)
         {
+            let tokens = query_tokens(trimmed);
             let mut seen: HashSet<Uuid> = results.iter().map(|m| m.id).collect();
             for msg in &state.search_results {
-                if msg.deleted_at.is_none() && seen.insert(msg.id) {
+                if msg.chat_id == chat_id
+                    && msg.deleted_at.is_none()
+                    && message_matches_tokens(msg, &tokens)
+                    && seen.insert(msg.id)
+                {
                     results.push(msg);
                 }
             }
-            results.sort_by(|a, b| b.seq.cmp(&a.seq));
+            results.sort_by_key(|b| std::cmp::Reverse(b.seq));
         }
         results
     }
@@ -1747,6 +1752,15 @@ fn split_online_offline<'a>(
     (online, offline)
 }
 
+fn query_tokens(trimmed: &str) -> Vec<String> {
+    trimmed.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn message_matches_tokens(msg: &MessageDto, tokens: &[String]) -> bool {
+    let body_lower = msg.body.to_lowercase();
+    tokens.iter().all(|tok| body_lower.contains(tok.as_str()))
+}
+
 /// Instant case-insensitive multi-token search over loaded chat messages.
 pub fn local_search_messages<'a>(
     messages: &'a [MessageDto],
@@ -1757,18 +1771,12 @@ pub fn local_search_messages<'a>(
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+    let tokens = query_tokens(trimmed);
     let mut matches: Vec<&'a MessageDto> = messages
         .iter()
-        .filter(|msg| {
-            if msg.deleted_at.is_some() {
-                return false;
-            }
-            let body_lower = msg.body.to_lowercase();
-            tokens.iter().all(|tok| body_lower.contains(tok.as_str()))
-        })
+        .filter(|msg| msg.deleted_at.is_none() && message_matches_tokens(msg, &tokens))
         .collect();
-    matches.sort_by(|a, b| b.seq.cmp(&a.seq));
+    matches.sort_by_key(|b| std::cmp::Reverse(b.seq));
     matches.truncate(limit);
     matches
 }
@@ -1949,5 +1957,48 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(beta_merged, vec![local_msg.id, new_server_msg.id]);
+    }
+
+    #[test]
+    fn server_results_filtered_by_chat_and_current_query_even_after_pending_timeout() {
+        let chat_id = Uuid::new_v4();
+        let other_chat_id = Uuid::new_v4();
+        let stale_alpha = sample_message(chat_id, 10, "Старый ответ альфа", false);
+        let other_chat_beta = sample_message(other_chat_id, 11, "Чужой чат бета", false);
+        let deleted_beta = sample_message(chat_id, 12, "Удалённая бета", true);
+        let valid_beta = sample_message(chat_id, 13, "Актуальная БЕТА", false);
+        let mut state = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            search_results: vec![
+                stale_alpha.clone(),
+                other_chat_beta.clone(),
+                deleted_beta.clone(),
+                valid_beta.clone(),
+            ],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_search();
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        ui.compute_modal_layout(&state, vp);
+
+        ui.handle_modal_event(&UiInputEvent::Text("бета".to_string()), &state, &mut ts, vp);
+        assert!(ui.tick_search_debounce(0.20, &state).is_some());
+        // Expire pending timer so server_search_pending_secs becomes None.
+        assert_eq!(ui.tick_search_debounce(0.75, &state), None);
+        assert!(ui.server_search_pending_secs.is_none());
+
+        let ids: Vec<Uuid> = ui
+            .effective_search_results(&state, "бета")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![valid_beta.id]);
+
+        // Even if server_results only contains stale/foreign entries, none leak into "бета".
+        state.search_results = vec![stale_alpha, other_chat_beta];
+        assert!(ui.effective_search_results(&state, "бета").is_empty());
     }
 }

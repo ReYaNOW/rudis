@@ -668,7 +668,10 @@ impl UiApp {
                 actions.extend(side_actions);
                 return actions;
             }
-            if self.chat_feed.scroll.is_dragging() || self.chat_feed.composer_scrollbar_dragging() {
+            if self.chat_feed.scroll.is_dragging()
+                || self.chat_feed.composer_scrollbar_dragging()
+                || self.chat_feed.is_selecting_text()
+            {
                 let (feed_actions, _) = self.chat_feed.handle_event(
                     &event,
                     &self.snapshot,
@@ -754,6 +757,9 @@ impl UiApp {
             sidebar_rect,
             self.viewport.scale,
         );
+        let sidebar_copied = side_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::CopyToClipboard(_)));
         actions.extend(side_actions);
         match side_outcome {
             SidebarOutcome::OpenNewDm => {
@@ -776,26 +782,30 @@ impl UiApp {
             SidebarOutcome::None => {}
         }
 
-        let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
-            &event,
-            &self.snapshot,
-            &mut self.scratch_text,
-            feed_rect,
-            self.viewport,
-        );
-        actions.extend(feed_actions);
-        match feed_outcome {
-            ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
-            ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
-            ChatFeedOutcome::OpenNewDm => {
-                self.members_search.open_create_dm();
-                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+        let skip_feed_key_down = matches!(event, UiInputEvent::KeyDown { .. })
+            && (self.sidebar.search_input.is_focused() || sidebar_copied);
+        if !skip_feed_key_down {
+            let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
+                &event,
+                &self.snapshot,
+                &mut self.scratch_text,
+                feed_rect,
+                self.viewport,
+            );
+            actions.extend(feed_actions);
+            match feed_outcome {
+                ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
+                ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
+                ChatFeedOutcome::OpenNewDm => {
+                    self.members_search.open_create_dm();
+                    actions.push(UiAction::Core(CoreCommand::LoadUsers));
+                }
+                ChatFeedOutcome::OpenNewGroup => {
+                    self.members_search.open_create_group();
+                    actions.push(UiAction::Core(CoreCommand::LoadUsers));
+                }
+                ChatFeedOutcome::None => {}
             }
-            ChatFeedOutcome::OpenNewGroup => {
-                self.members_search.open_create_group();
-                actions.push(UiAction::Core(CoreCommand::LoadUsers));
-            }
-            ChatFeedOutcome::None => {}
         }
 
         let panel_actions = self.members_search.handle_panel_event(

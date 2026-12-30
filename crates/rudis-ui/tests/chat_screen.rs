@@ -1809,3 +1809,205 @@ fn scrollbar_drag_release_works_with_active_incoming_call() {
         "MouseUp over incoming call card must still release active scrollbar drag"
     );
 }
+
+#[test]
+fn ctrl_c_in_sidebar_search_does_not_overwrite_with_chat_selection() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: vec![MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq: 1,
+            sender_id: peer.id,
+            client_msg_id: Uuid::new_v4(),
+            body: "Текст сообщения в чате".to_string(),
+            reply_to_id: None,
+            edited_at: None,
+            deleted_at: None,
+            created_at: ts_now(),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        }],
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    let block = app
+        .chat_feed()
+        .layout()
+        .text_blocks
+        .first()
+        .expect("rendered message must expose a selectable text block")
+        .rect;
+    let y = block.y + block.h * 0.5;
+    let _ = app.handle_event(click(block.x + 2.0, y));
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: block.right() - 2.0,
+        y_dp: y,
+    });
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: block.right() - 2.0,
+        y_dp: y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        app.chat_feed().text_selection.is_some(),
+        "dragging across message text must create a chat selection"
+    );
+
+    // Focus sidebar search directly while chat text selection is still active, select all, Ctrl+C.
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.sidebar_mut().search_input.set_value("поиск сайдбара");
+    app.sidebar_mut().search_input.set_focused(true);
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::A,
+        modifiers: ctrl,
+    });
+    let copy_actions = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::C,
+        modifiers: ctrl,
+    });
+    let copied: Vec<&str> = copy_actions
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::CopyToClipboard(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copied,
+        vec!["поиск сайдбара"],
+        "Ctrl+C in sidebar search must emit only sidebar search text"
+    );
+
+    // Clicking outside feed_viewport_rect must clear chat text selection.
+    let _ = app.handle_event(click(10.0, 10.0));
+    assert!(
+        app.chat_feed().text_selection.is_none(),
+        "left-press outside feed_viewport_rect must clear text_selection"
+    );
+}
+
+#[test]
+fn text_selection_drag_release_over_call_panel_clears_dragging() {
+    let me = make_user(Uuid::new_v4(), "Alice", false);
+    let peer = make_user(Uuid::new_v4(), "Bob", false);
+    let chat_id = Uuid::new_v4();
+
+    let mut snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(me),
+        ws_state: WsConnectionState::Connected,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: peer.display_name.clone(),
+            raw_title: None,
+            peer_user_id: Some(peer.id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            active_call_id: None,
+            last_message_at: None,
+            last_message_preview: None,
+        }],
+        selected_chat_id: Some(chat_id),
+        messages: vec![MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq: 1,
+            sender_id: peer.id,
+            client_msg_id: Uuid::new_v4(),
+            body: "Выделяемый текст в ленте чата".to_string(),
+            reply_to_id: None,
+            edited_at: None,
+            deleted_at: None,
+            created_at: ts_now(),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        }],
+        ..AppStateSnapshot::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    let block = app
+        .chat_feed()
+        .layout()
+        .text_blocks
+        .first()
+        .expect("rendered message must expose a selectable text block")
+        .rect;
+    let y = block.y + block.h * 0.5;
+    let _ = app.handle_event(click(block.x + 2.0, y));
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: block.right() - 2.0,
+        y_dp: y,
+    });
+    assert!(
+        app.chat_feed().is_selecting_text(),
+        "dragging across message text must set is_selecting_text() == true"
+    );
+
+    snap.incoming_call = Some(IncomingCallState {
+        call_id: Uuid::new_v4(),
+        chat_id,
+        caller_id: peer.id,
+        caller_name: peer.display_name.clone(),
+        with_video: false,
+        received_at: ts_now(),
+    });
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    let card = app.call_panel().incoming_layout().card_rect;
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: card.x + card.w * 0.5,
+        y_dp: card.y + card.h * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !app.chat_feed().is_selecting_text(),
+        "MouseUp over incoming call card must clear text selection dragging"
+    );
+}

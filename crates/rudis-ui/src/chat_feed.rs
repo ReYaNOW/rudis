@@ -313,6 +313,11 @@ impl ChatFeedState {
         self.composer.is_scrollbar_dragging()
     }
 
+    /// Returns `true` while the user is actively dragging a text selection in the feed.
+    pub fn is_selecting_text(&self) -> bool {
+        self.text_selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
     pub fn set_hovered_message(&mut self, msg_id: Option<Uuid>) {
         self.hovered_message_id = msg_id;
     }
@@ -894,6 +899,9 @@ impl ChatFeedState {
                 y_dp,
                 modifiers,
             } => {
+                if !rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    self.text_selection = None;
+                }
                 let prev_offset = self.scroll.offset_dp(s);
                 if self
                     .scroll
@@ -1078,7 +1086,7 @@ impl ChatFeedState {
                         return (actions, outcome);
                     }
                     self.text_selection = None;
-                } else if rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
+                } else {
                     self.text_selection = None;
                 }
 
