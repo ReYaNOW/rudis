@@ -4,8 +4,11 @@ pub mod desktop_request;
 pub mod dirs;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod notify;
 pub mod process;
 pub mod secret_store;
+pub mod sound;
+pub mod tray;
 #[cfg(feature = "window")]
 pub mod window_host;
 #[cfg(windows)]

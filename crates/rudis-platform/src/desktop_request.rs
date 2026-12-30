@@ -384,20 +384,20 @@ fn reap_child(mut child: Child) -> io::Result<()> {
 }
 
 pub fn open_url(requests: &ExternalRequestSink, url: &str) -> io::Result<()> {
+    let parsed =
+        url::Url::parse(url).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http and https URLs may be opened",
+        ));
+    }
     if intercept_external(
         headless_policy(),
         requests,
         ExternalRequest::OpenUrl(url.to_string()),
     ) {
         return Ok(());
-    }
-    let parsed =
-        url::Url::parse(url).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "only http, https and mailto URLs may be opened",
-        ));
     }
 
     #[cfg(windows)]
@@ -435,13 +435,21 @@ mod tests {
 
     #[test]
     fn url_opener_rejects_non_http_schemes_before_spawning() {
-        for url in ["file:///tmp/secret", "javascript:alert(1)", "not a url"] {
+        let mut log = ExternalRequestLog::new(true);
+        for url in [
+            "file:///tmp/secret",
+            "smb://host/share",
+            "ms-msdt:foo",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "",
+            "not a url",
+        ] {
             assert_eq!(
-                open_url(ExternalRequestLog::default().sink(), url)
-                    .unwrap_err()
-                    .kind(),
+                open_url(log.sink(), url).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
+            assert_eq!(log.take(), None);
         }
     }
 
