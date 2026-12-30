@@ -1234,20 +1234,36 @@ async fn concurrent_admin_demote_and_delete_preserves_last_admin_without_deadloc
     let status_b = resp_b.status();
     let status_a = resp_a.status();
 
-    let ok_and_conflict = (status_b == StatusCode::OK && status_a == StatusCode::CONFLICT)
-        || (status_b == StatusCode::CONFLICT && status_a == StatusCode::NO_CONTENT);
-    assert!(
-        ok_and_conflict,
-        "expected one success and one 409 LAST_ADMIN without deadlock, got patch={status_b} delete={status_a}"
-    );
-
-    if status_b == StatusCode::CONFLICT {
-        let err: ApiError = resp_b.json().await.expect("err b");
-        assert_eq!(err.code, ErrorCode::LastAdmin);
-    }
-    if status_a == StatusCode::CONFLICT {
-        let err: ApiError = resp_a.json().await.expect("err a");
-        assert_eq!(err.code, ErrorCode::LastAdmin);
+    // Depending on scheduling, the losing request either reaches the DB lock
+    // and fails with 409 LAST_ADMIN, or reaches the `AdminUser` extractor after
+    // the winning commit and is rejected as demoted (403) / deleted (401).
+    match (status_b, status_a) {
+        (StatusCode::OK, StatusCode::CONFLICT) => {
+            let err: ApiError = resp_a.json().await.expect("err a");
+            assert_eq!(err.code, ErrorCode::LastAdmin);
+        }
+        (StatusCode::OK, StatusCode::FORBIDDEN) => {
+            let err: ApiError = resp_a.json().await.expect("err a");
+            assert_eq!(err.code, ErrorCode::Forbidden);
+        }
+        (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => {
+            let err: ApiError = resp_b.json().await.expect("err b");
+            assert_eq!(err.code, ErrorCode::LastAdmin);
+        }
+        (StatusCode::UNAUTHORIZED, StatusCode::NO_CONTENT) => {
+            let err: ApiError = resp_b.json().await.expect("err b");
+            assert!(
+                matches!(
+                    err.code,
+                    ErrorCode::SessionRevoked | ErrorCode::Unauthorized
+                ),
+                "unexpected 401 code after admin_a deletion: {:?}",
+                err.code
+            );
+        }
+        _ => panic!(
+            "expected one success and one 409 LAST_ADMIN (or post-commit auth rejection) without deadlock, got patch={status_b} delete={status_a}"
+        ),
     }
 
     let remaining_admins: i64 = sqlx::query_scalar(
