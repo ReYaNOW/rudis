@@ -83,16 +83,31 @@ if install_if_changed "$TURN_KEY_SRC" "${TURN_DEST_DIR}/turn.key" 0600; then
     turn_changed=1
 fi
 
+is_service_running() {
+    local svc="$1"
+    local cid
+    cid="$(docker compose -f "$COMPOSE_FILE" ps -q --status running "$svc")"
+    [[ -n "$cid" ]]
+}
+
 if (( chat_changed == 1 )); then
-    echo "sync-turn-cert: chat certificate updated, reloading openresty"
-    if ! docker compose -f "$COMPOSE_FILE" exec -T openresty openresty -s reload; then
-        docker compose -f "$COMPOSE_FILE" restart openresty
+    if is_service_running openresty; then
+        echo "sync-turn-cert: chat certificate updated, reloading openresty"
+        if ! docker compose -f "$COMPOSE_FILE" exec -T openresty openresty -s reload; then
+            docker compose -f "$COMPOSE_FILE" restart openresty
+        fi
+    else
+        echo "sync-turn-cert: chat certificate updated (openresty not running, skipping reload)"
     fi
 fi
 
 if (( turn_changed == 1 )); then
-    echo "sync-turn-cert: turn certificate updated, restarting livekit"
-    docker compose -f "$COMPOSE_FILE" restart livekit
+    if is_service_running livekit; then
+        echo "sync-turn-cert: turn certificate updated, restarting livekit"
+        docker compose -f "$COMPOSE_FILE" restart livekit
+    else
+        echo "sync-turn-cert: turn certificate updated (livekit not running, skipping restart)"
+    fi
 fi
 
 if (( chat_changed == 0 && turn_changed == 0 )); then
