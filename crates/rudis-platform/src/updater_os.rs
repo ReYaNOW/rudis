@@ -1170,7 +1170,7 @@ fn apply_windows_portable_update(
         },
         WINDOWS_SWAP_RETRY_WINDOW,
         WINDOWS_SWAP_RETRY_STEP,
-        fs::rename,
+        |src, dst| fs::rename(src, dst),
     );
     match swap_result {
         Ok(()) => {
