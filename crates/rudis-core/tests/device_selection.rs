@@ -15,6 +15,8 @@ use uuid::Uuid;
 struct AudioSwitchCalls {
     input_calls: Vec<Option<DeviceId>>,
     output_calls: Vec<Option<DeviceId>>,
+    fail_input: Option<MediaEngineError>,
+    fail_output: Option<MediaEngineError>,
 }
 
 struct RecordingMediaEngine {
@@ -28,6 +30,10 @@ impl RecordingMediaEngine {
             inner: MockMediaEngine::new(),
             calls,
         }
+    }
+
+    fn emit_event(&self, event: MediaEvent) {
+        self.inner.emit_event(event);
     }
 }
 
@@ -45,20 +51,22 @@ impl MediaEngine for RecordingMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .input_calls
-            .push(device_id.clone());
+        let mut guard = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        guard.input_calls.push(device_id.clone());
+        if let Some(err) = guard.fail_input.clone() {
+            return Err(err);
+        }
+        drop(guard);
         self.inner.set_audio_input(device_id)
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .output_calls
-            .push(device_id.clone());
+        let mut guard = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        guard.output_calls.push(device_id.clone());
+        if let Some(err) = guard.fail_output.clone() {
+            return Err(err);
+        }
+        drop(guard);
         self.inner.set_audio_output(device_id)
     }
 
@@ -198,4 +206,109 @@ async fn select_devices_switches_input_and_output_independently_and_keeps_system
         snap.settings.selected_audio_output.as_deref(),
         Some("pulse:sink:hdmi_monitor")
     );
+}
+
+#[tokio::test]
+async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
+    let calls = Arc::new(Mutex::new(AudioSwitchCalls::default()));
+    let media = Arc::new(RecordingMediaEngine::new(Arc::clone(&calls)));
+    let handle = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::clone(&media) as Arc<dyn MediaEngine>,
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    // Seed working devices first.
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("pulse:source:working_mic".to_string()),
+        audio_out: Some("pulse:sink:working_spk".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Synchronous error in SelectDevices preserves previous devices and sets status_banner.
+    {
+        let mut c = calls.lock().unwrap();
+        c.fail_input = Some(MediaEngineError::DeviceNotFound("dead_mic".to_string()));
+        c.fail_output = Some(MediaEngineError::DeviceNotFound("dead_spk".to_string()));
+    }
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("pulse:source:dead_mic".to_string()),
+        audio_out: Some("pulse:sink:dead_spk".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.settings.selected_audio_input.as_deref(),
+        Some("pulse:source:working_mic")
+    );
+    assert_eq!(
+        snap.settings.selected_audio_output.as_deref(),
+        Some("pulse:sink:working_spk")
+    );
+    assert!(
+        snap.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("Failed to switch audio")),
+        "expected status_banner on failed SelectDevices, got {:?}",
+        snap.status_banner
+    );
+
+    // 2. Synchronous error in UpdateClientSettings also preserves previous devices and sets banner.
+    let mut updated = snap.settings.clone();
+    updated.selected_audio_input = Some("pulse:source:dead_mic_2".to_string());
+    updated.selected_audio_output = Some("pulse:sink:dead_spk_2".to_string());
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(updated)));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.settings.selected_audio_input.as_deref(),
+        Some("pulse:source:working_mic")
+    );
+    assert_eq!(
+        snap.settings.selected_audio_output.as_deref(),
+        Some("pulse:sink:working_spk")
+    );
+
+    // 3. Async worker error rolls back selected_audio_input so retrying the same device is not suppressed.
+    {
+        let mut c = calls.lock().unwrap();
+        c.fail_input = None;
+        c.fail_output = None;
+        c.input_calls.clear();
+    }
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("pulse:source:flaky_mic".to_string()),
+        audio_out: Some("pulse:sink:working_spk".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    media.emit_event(MediaEvent::Error(
+        "failed to switch audio input: device busy".to_string(),
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.settings.selected_audio_input.as_deref(),
+        Some("pulse:source:working_mic")
+    );
+    assert_eq!(
+        snap.status_banner.as_deref(),
+        Some("failed to switch audio input: device busy")
+    );
+
+    // Retry selecting the same device now succeeds and invokes set_audio_input again.
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("pulse:source:flaky_mic".to_string()),
+        audio_out: Some("pulse:sink:working_spk".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let c = calls.lock().unwrap();
+    assert_eq!(c.input_calls.len(), 2);
 }

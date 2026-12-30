@@ -305,6 +305,8 @@ struct CoreWorker {
     audio_inputs: Vec<MediaDevice>,
     audio_outputs: Vec<MediaDevice>,
     cameras: Vec<MediaDevice>,
+    pending_audio_input_rollback: Option<Option<String>>,
+    pending_audio_output_rollback: Option<Option<String>>,
     devices_dirty: bool,
     window_focused: bool,
     last_published_revision: u64,
@@ -355,6 +357,8 @@ impl CoreWorker {
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
             cameras: Vec::new(),
+            pending_audio_input_rollback: None,
+            pending_audio_output_rollback: None,
             devices_dirty: false,
             window_focused: true,
             last_published_revision,
@@ -872,6 +876,26 @@ impl CoreWorker {
     }
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
+        match &event {
+            MediaEvent::Error(err) => {
+                if err.starts_with("failed to switch audio input:")
+                    && let Some(prev) = self.pending_audio_input_rollback.take()
+                {
+                    self.state.settings.selected_audio_input = prev;
+                    self.persist_settings();
+                } else if err.starts_with("failed to switch audio output:")
+                    && let Some(prev) = self.pending_audio_output_rollback.take()
+                {
+                    self.state.settings.selected_audio_output = prev;
+                    self.persist_settings();
+                }
+            }
+            MediaEvent::Disconnected { .. } => {
+                self.pending_audio_input_rollback = None;
+                self.pending_audio_output_rollback = None;
+            }
+            _ => {}
+        }
         let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
         let had_active_call = prev_call_id.is_some();
         if self.state.auth_phase == AuthPhase::Authenticated && self.http.is_some() {
@@ -1613,14 +1637,38 @@ impl CoreWorker {
                 sanitize_settings(&mut settings);
                 let _ = self.media.set_voice_mode(settings.voice_mode);
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {
-                    let _ = self
+                    match self
                         .media
-                        .set_audio_input(settings.selected_audio_input.clone());
+                        .set_audio_input(settings.selected_audio_input.clone())
+                    {
+                        Ok(()) => {
+                            self.pending_audio_input_rollback =
+                                Some(self.state.settings.selected_audio_input.clone());
+                        }
+                        Err(err) => {
+                            self.state.status_banner =
+                                Some(format!("Failed to switch audio input: {err}"));
+                            settings.selected_audio_input =
+                                self.state.settings.selected_audio_input.clone();
+                        }
+                    }
                 }
                 if settings.selected_audio_output != self.state.settings.selected_audio_output {
-                    let _ = self
+                    match self
                         .media
-                        .set_audio_output(settings.selected_audio_output.clone());
+                        .set_audio_output(settings.selected_audio_output.clone())
+                    {
+                        Ok(()) => {
+                            self.pending_audio_output_rollback =
+                                Some(self.state.settings.selected_audio_output.clone());
+                        }
+                        Err(err) => {
+                            self.state.status_banner =
+                                Some(format!("Failed to switch audio output: {err}"));
+                            settings.selected_audio_output =
+                                self.state.settings.selected_audio_output.clone();
+                        }
+                    }
                 }
                 for (&peer_id, &gain) in &settings.peer_volumes {
                     let _ = self.media.set_peer_volume(peer_id, gain);
@@ -1729,13 +1777,31 @@ impl CoreWorker {
                 camera,
             } => {
                 if audio_in != self.state.settings.selected_audio_input {
-                    let _ = self.media.set_audio_input(audio_in.clone());
+                    match self.media.set_audio_input(audio_in.clone()) {
+                        Ok(()) => {
+                            self.pending_audio_input_rollback =
+                                Some(self.state.settings.selected_audio_input.clone());
+                            self.state.settings.selected_audio_input = audio_in;
+                        }
+                        Err(err) => {
+                            self.state.status_banner =
+                                Some(format!("Failed to switch audio input: {err}"));
+                        }
+                    }
                 }
                 if audio_out != self.state.settings.selected_audio_output {
-                    let _ = self.media.set_audio_output(audio_out.clone());
+                    match self.media.set_audio_output(audio_out.clone()) {
+                        Ok(()) => {
+                            self.pending_audio_output_rollback =
+                                Some(self.state.settings.selected_audio_output.clone());
+                            self.state.settings.selected_audio_output = audio_out;
+                        }
+                        Err(err) => {
+                            self.state.status_banner =
+                                Some(format!("Failed to switch audio output: {err}"));
+                        }
+                    }
                 }
-                self.state.settings.selected_audio_input = audio_in;
-                self.state.settings.selected_audio_output = audio_out;
                 self.state.settings.selected_camera = camera;
                 self.persist_settings();
                 self.commit();

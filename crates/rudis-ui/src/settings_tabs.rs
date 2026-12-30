@@ -1443,6 +1443,7 @@ fn render_admin_user_row(
 }
 
 const SYSTEM_DEVICE_LABEL: &str = "Система";
+const UNAVAILABLE_DEVICE_LABEL: &str = "Устройство недоступно";
 
 fn resolve_audio_device_label(
     devices: &[MediaDevice],
@@ -1461,11 +1462,7 @@ fn resolve_audio_device_label(
     if let Some(dev) = devices.iter().find(|d| d.id == id) {
         return dev.name.clone();
     }
-    if devices.is_empty() {
-        empty_fallback.to_string()
-    } else {
-        SYSTEM_DEVICE_LABEL.to_string()
-    }
+    UNAVAILABLE_DEVICE_LABEL.to_string()
 }
 
 fn resolve_device_label(
@@ -1488,3 +1485,7 @@ fn resolve_device_label(
         .map(|d| d.name.clone())
         .unwrap_or_else(|| empty_fallback.to_string())
 }
+
+#[cfg(test)]
+#[path = "settings_tabs_tests.rs"]
+mod tests;

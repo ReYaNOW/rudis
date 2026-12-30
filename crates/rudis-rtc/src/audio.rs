@@ -51,6 +51,26 @@ where
     }
 }
 
+/// Choose between a primary backend's stream and a fallback backend.
+///
+/// Only `is_unavailable` errors trigger the fallback; device-not-found or daemon errors
+/// are returned directly without silently falling back to another backend.
+pub fn open_stream_with_fallback<S, E, F>(
+    primary: Result<S, E>,
+    is_unavailable: impl Fn(&E) -> bool,
+    map_err: impl Fn(E) -> MediaEngineError,
+    fallback: F,
+) -> Result<S, MediaEngineError>
+where
+    F: FnOnce() -> Result<S, MediaEngineError>,
+{
+    match primary {
+        Ok(stream) => Ok(stream),
+        Err(err) if is_unavailable(&err) => fallback(),
+        Err(err) => Err(map_err(err)),
+    }
+}
+
 /// Enumerate audio input devices without initializing WebRTC or spawning a worker.
 pub fn list_audio_inputs() -> Result<Vec<MediaDevice>, MediaEngineError> {
     #[cfg(target_os = "linux")]
@@ -488,36 +508,44 @@ impl MicTestSession {
         #[cfg(target_os = "linux")]
         {
             let tx_for_cb = event_tx.clone();
-            match crate::pulse_linux::PulseRecordStream::start(
+            let primary = crate::pulse_linux::PulseRecordStream::start(
                 device_id.as_deref(),
                 move |samples: &[i16]| {
                     let (rms, _) = compute_rms_and_db(samples);
                     let _ = tx_for_cb.send(MediaEvent::LocalMicLevel(rms));
                 },
-            ) {
-                Ok(stream) => {
-                    return Ok(Self {
-                        backend: MicTestBackend::Pulse {
-                            stream: Some(stream),
-                            event_tx,
-                        },
-                    });
-                }
-                Err(crate::pulse_linux::PulseError::Unavailable(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
+            );
+            open_stream_with_fallback(
+                primary.map(|stream| Self {
+                    backend: MicTestBackend::Pulse {
+                        stream: Some(stream),
+                        event_tx: event_tx.clone(),
+                    },
+                }),
+                |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
+                MediaEngineError::from,
+                || Self::start_cpal(device_id, event_tx),
+            )
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::start_cpal(device_id, event_tx)
+        }
+    }
 
-        // Validate device availability up front so errors are synchronous.
-        let _device = resolve_input_device(device_id.as_deref())?;
+    fn start_cpal(
+        device_id: Option<DeviceId>,
+        event_tx: broadcast::Sender<MediaEvent>,
+    ) -> Result<Self, MediaEngineError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop_flag);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), MediaEngineError>>(1);
 
         let handle = thread::Builder::new()
             .name("rudis-mic-test".to_string())
             .spawn(move || {
                 if let Err(err) =
-                    run_mic_test_loop(device_id.as_deref(), &stop_for_thread, event_tx)
+                    run_mic_test_loop(device_id.as_deref(), &stop_for_thread, event_tx, ready_tx)
                 {
                     tracing::debug!("mic test loop ended with error: {err}");
                 }
@@ -526,12 +554,25 @@ impl MicTestSession {
                 MediaEngineError::OperationFailed(format!("failed to spawn mic test thread: {err}"))
             })?;
 
-        Ok(Self {
-            backend: MicTestBackend::Cpal {
-                stop_flag,
-                join_handle: Some(handle),
-            },
-        })
+        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(Self {
+                backend: MicTestBackend::Cpal {
+                    stop_flag,
+                    join_handle: Some(handle),
+                },
+            }),
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                Err(MediaEngineError::OperationFailed(
+                    "timed out waiting for mic test stream READY".to_string(),
+                ))
+            }
+        }
     }
 
     /// Stop the mic test and wait for capture resources to exit cleanly.
@@ -566,65 +607,81 @@ fn run_mic_test_loop(
     device_id: Option<&str>,
     stop_flag: &AtomicBool,
     event_tx: broadcast::Sender<MediaEvent>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), MediaEngineError>>,
 ) -> Result<(), MediaEngineError> {
-    let device = resolve_input_device(device_id)?;
-    let supported = device.default_input_config().map_err(|err| {
-        MediaEngineError::Unavailable(format!("failed to query default input config: {err}"))
-    })?;
-    let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
-    let err_fn = |err| tracing::debug!("cpal mic-test stream error: {err}");
+    let init = (|| -> Result<cpal::Stream, MediaEngineError> {
+        let device = resolve_input_device(device_id)?;
+        let supported = device.default_input_config().map_err(|err| {
+            MediaEngineError::Unavailable(format!("failed to query default input config: {err}"))
+        })?;
+        let sample_format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let err_fn = |err| tracing::debug!("cpal mic-test stream error: {err}");
 
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            let tx = event_tx.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let rms = rms_f32(data);
-                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
-                },
-                err_fn,
-                None,
-            )
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                let tx = event_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let rms = rms_f32(data);
+                        let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let tx = event_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let (rms, _) = compute_rms_and_db(data);
+                        let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let tx = event_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u16], _| {
+                        let rms = rms_u16(data);
+                        let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => {
+                return Err(MediaEngineError::Unavailable(format!(
+                    "unsupported audio input sample format: {other:?}"
+                )));
+            }
         }
-        SampleFormat::I16 => {
-            let tx = event_tx.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let (rms, _) = compute_rms_and_db(data);
-                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let tx = event_tx.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let rms = rms_u16(data);
-                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
-                },
-                err_fn,
-                None,
-            )
-        }
-        other => {
-            return Err(MediaEngineError::Unavailable(format!(
-                "unsupported audio input sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|err| {
-        MediaEngineError::OperationFailed(format!("failed to build mic stream: {err}"))
-    })?;
+        .map_err(|err| {
+            MediaEngineError::OperationFailed(format!("failed to build mic stream: {err}"))
+        })?;
 
-    stream.play().map_err(|err| {
-        MediaEngineError::OperationFailed(format!("failed to start mic stream: {err}"))
-    })?;
+        stream.play().map_err(|err| {
+            MediaEngineError::OperationFailed(format!("failed to start mic stream: {err}"))
+        })?;
+
+        Ok(stream)
+    })();
+
+    let stream = match init {
+        Ok(stream) => {
+            let _ = ready_tx.send(Ok(()));
+            stream
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
 
     while !stop_flag.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(20));
@@ -695,24 +752,34 @@ impl AudioInputStream {
         #[cfg(target_os = "linux")]
         {
             let pending_cb = Arc::clone(&pending);
-            match crate::pulse_linux::PulseRecordStream::start(
+            let primary = crate::pulse_linux::PulseRecordStream::start(
                 device_id,
                 move |samples: &[i16]| {
                     if let Ok(mut q) = pending_cb.lock() {
                         push_bounded_drop_oldest(&mut q, samples, max_pending);
                     }
                 },
-            ) {
-                Ok(stream) => {
-                    return Ok(Self {
-                        _inner: CaptureStreamInner::Pulse { _stream: stream },
-                    });
-                }
-                Err(crate::pulse_linux::PulseError::Unavailable(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
+            );
+            open_stream_with_fallback(
+                primary.map(|stream| Self {
+                    _inner: CaptureStreamInner::Pulse { _stream: stream },
+                }),
+                |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
+                MediaEngineError::from,
+                || Self::open_cpal(device_id, pending, max_pending),
+            )
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::open_cpal(device_id, pending, max_pending)
+        }
+    }
 
+    fn open_cpal(
+        device_id: Option<&str>,
+        pending: Arc<Mutex<VecDeque<i16>>>,
+        max_pending: usize,
+    ) -> Result<Self, MediaEngineError> {
         let device = resolve_input_device(device_id)?;
         let supported = device.default_input_config().map_err(|err| {
             MediaEngineError::Unavailable(format!("failed to query default input config: {err}"))
@@ -808,7 +875,7 @@ impl AudioOutputStream {
             let max_samples = FRAME_SAMPLES_10MS * 6;
             let queue = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(max_samples)));
             let q_cb = Arc::clone(&queue);
-            match crate::pulse_linux::PulsePlaybackStream::start(
+            let primary = crate::pulse_linux::PulsePlaybackStream::start(
                 device_id,
                 move |buf: &mut [i16]| {
                     if let Ok(mut q) = q_cb.lock() {
@@ -819,22 +886,28 @@ impl AudioOutputStream {
                         buf.fill(0);
                     }
                 },
-            ) {
-                Ok(stream) => {
-                    return Ok(Self {
-                        inner: OutputStreamInner::Pulse {
-                            _stream: stream,
-                            queue,
-                            target_samples,
-                            max_samples,
-                        },
-                    });
-                }
-                Err(crate::pulse_linux::PulseError::Unavailable(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
+            );
+            open_stream_with_fallback(
+                primary.map(|stream| Self {
+                    inner: OutputStreamInner::Pulse {
+                        _stream: stream,
+                        queue,
+                        target_samples,
+                        max_samples,
+                    },
+                }),
+                |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
+                MediaEngineError::from,
+                || Self::open_cpal(device_id),
+            )
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::open_cpal(device_id)
+        }
+    }
 
+    fn open_cpal(device_id: Option<&str>) -> Result<Self, MediaEngineError> {
         let device = resolve_output_device(device_id)?;
         let supported = device.default_output_config().map_err(|err| {
             MediaEngineError::Unavailable(format!("failed to query default output config: {err}"))

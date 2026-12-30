@@ -1462,4 +1462,28 @@ fn pulse_device_filtering_dedup_legacy_migration_and_negative_cases() {
     assert!(fallback_called);
     assert_eq!(fallback_used.len(), 1);
     assert_eq!(fallback_used[0].id, "cpal_dev");
+
+    // 6. A1: when PulseAudio is unavailable, opening a non-`pulse:` ID (`hw:0,0`) must fall back to CPAL.
+    use rudis_rtc::audio::open_stream_with_fallback;
+    use rudis_rtc::pulse_linux::resolve_target_after_connect;
+
+    let mut cpal_opened_id: Option<String> = None;
+    let primary_unavailable = resolve_target_after_connect::<(), _>(
+        Err(PulseError::Unavailable("libpulse.so.0 missing".to_string())),
+        || resolve_input_target(Some("hw:0,0")),
+    );
+    let opened = open_stream_with_fallback(
+        primary_unavailable,
+        |e| matches!(e, PulseError::Unavailable(_)),
+        MediaEngineError::from,
+        || {
+            cpal_opened_id = Some("hw:0,0".to_string());
+            Ok(((), ResolvedPulseTarget::Named("hw:0,0".to_string())))
+        },
+    );
+    assert!(
+        opened.is_ok(),
+        "non-pulse ID must fall back to CPAL when PulseAudio is unavailable"
+    );
+    assert_eq!(cpal_opened_id.as_deref(), Some("hw:0,0"));
 }

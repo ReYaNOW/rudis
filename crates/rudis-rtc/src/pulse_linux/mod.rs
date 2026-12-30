@@ -5,17 +5,26 @@
 //! and capture/playback streams can bind independently to specific PulseAudio sources/sinks
 //! without compile-time `libpulse-dev` dependencies or external CLI tools.
 
+mod ffi;
+
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::fmt;
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use libloading::Library;
 use rudis_core::traits::{MediaDevice, MediaEngineError};
 
 use crate::audio::TARGET_SAMPLE_RATE;
+
+use self::ffi::{
+    PA_CONTEXT_FAILED, PA_CONTEXT_NOAUTOSPAWN, PA_CONTEXT_READY, PA_CONTEXT_TERMINATED,
+    PA_SAMPLE_S16LE, PA_SEEK_RELATIVE, PA_STREAM_ADJUST_LATENCY, PA_STREAM_FAILED, PA_STREAM_READY,
+    PA_STREAM_TERMINATED, PaBufferAttr, PaContext, PaSampleSpec, PaServerInfo, PaSinkInfo,
+    PaSourceInfo, PaStream, PaThreadedMainloop, PulseApi, cstr_to_string, load_api,
+    pulse_error_text_locked,
+};
 
 /// Stable device ID prefix for PulseAudio/PipeWire capture sources.
 pub const PULSE_SOURCE_PREFIX: &str = "pulse:source:";
@@ -31,21 +40,6 @@ const OP_TIMEOUT: Duration = Duration::from_millis(1800);
 const RECORD_FRAGSIZE_BYTES: u32 = 960;
 /// 20 ms mono S16LE at 48 kHz = 960 samples = 1920 bytes.
 const PLAYBACK_TLENGTH_BYTES: u32 = 1920;
-
-const PA_SAMPLE_S16LE: c_int = 3;
-const PA_CHANNELS_MAX: usize = 32;
-
-const PA_CONTEXT_READY: c_int = 4;
-const PA_CONTEXT_FAILED: c_int = 5;
-const PA_CONTEXT_TERMINATED: c_int = 6;
-const PA_CONTEXT_NOAUTOSPAWN: c_int = 0x0001;
-
-const PA_STREAM_READY: c_int = 2;
-const PA_STREAM_FAILED: c_int = 3;
-const PA_STREAM_TERMINATED: c_int = 4;
-const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
-
-const PA_SEEK_RELATIVE: c_int = 0;
 
 /// Errors returned by the Linux PulseAudio/PipeWire backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +132,25 @@ fn resolve_target_with_prefix(
     Err(MediaEngineError::DeviceNotFound(raw.to_string()))
 }
 
+/// Resolve a device ID only after confirming PulseAudio backend availability.
+///
+/// If PulseAudio is unavailable (`PulseError::Unavailable`), that error is returned first so
+/// callers fall back to `cpal` even when `device_id` is a non-`pulse:` ALSA identifier.
+pub fn resolve_target_after_connect<T, F>(
+    connect_res: Result<T, PulseError>,
+    resolve: F,
+) -> Result<(T, ResolvedPulseTarget), PulseError>
+where
+    F: FnOnce() -> Result<ResolvedPulseTarget, MediaEngineError>,
+{
+    let conn = connect_res?;
+    let target = resolve().map_err(|err| match err {
+        MediaEngineError::DeviceNotFound(id) => PulseError::DeviceNotFound(id),
+        other => PulseError::OperationFailed(other.to_string()),
+    })?;
+    Ok((conn, target))
+}
+
 /// Convert raw PulseAudio source entries into user-facing [`MediaDevice`] entries.
 ///
 /// Excludes monitor sources (`monitor_of_sink != PA_INVALID_INDEX` or `.monitor` suffix)
@@ -224,362 +237,6 @@ fn format_pulse_devices(
     result
 }
 
-// ============================================================================
-// C ABI definitions matching /usr/include/pulse/*.h
-// ============================================================================
-
-#[repr(C)]
-struct PaThreadedMainloop([u8; 0]);
-#[repr(C)]
-struct PaMainloopApi([u8; 0]);
-#[repr(C)]
-struct PaContext([u8; 0]);
-#[repr(C)]
-struct PaOperation([u8; 0]);
-#[repr(C)]
-struct PaStream([u8; 0]);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaSampleSpec {
-    format: c_int,
-    rate: u32,
-    channels: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaChannelMap {
-    channels: u8,
-    map: [c_int; PA_CHANNELS_MAX],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaCVolume {
-    channels: u8,
-    values: [u32; PA_CHANNELS_MAX],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
-}
-
-#[repr(C)]
-struct PaServerInfo {
-    user_name: *const c_char,
-    host_name: *const c_char,
-    server_version: *const c_char,
-    server_name: *const c_char,
-    sample_spec: PaSampleSpec,
-    default_sink_name: *const c_char,
-    default_source_name: *const c_char,
-    cookie: u32,
-    channel_map: PaChannelMap,
-}
-
-#[repr(C)]
-struct PaSourceInfo {
-    name: *const c_char,
-    index: u32,
-    description: *const c_char,
-    sample_spec: PaSampleSpec,
-    channel_map: PaChannelMap,
-    owner_module: u32,
-    volume: PaCVolume,
-    mute: c_int,
-    monitor_of_sink: u32,
-    monitor_of_sink_name: *const c_char,
-}
-
-#[repr(C)]
-struct PaSinkInfo {
-    name: *const c_char,
-    index: u32,
-    description: *const c_char,
-}
-
-type PaContextNotifyCb = Option<unsafe extern "C" fn(*mut PaContext, *mut c_void)>;
-type PaServerInfoCb =
-    Option<unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void)>;
-type PaSourceInfoCb =
-    Option<unsafe extern "C" fn(*mut PaContext, *const PaSourceInfo, c_int, *mut c_void)>;
-type PaSinkInfoCb =
-    Option<unsafe extern "C" fn(*mut PaContext, *const PaSinkInfo, c_int, *mut c_void)>;
-type PaStreamNotifyCb = Option<unsafe extern "C" fn(*mut PaStream, *mut c_void)>;
-type PaStreamRequestCb = Option<unsafe extern "C" fn(*mut PaStream, usize, *mut c_void)>;
-type PaFreeCb = Option<unsafe extern "C" fn(*mut c_void)>;
-
-struct PulseApi {
-    _lib: Library,
-    threaded_mainloop_new: unsafe extern "C" fn() -> *mut PaThreadedMainloop,
-    threaded_mainloop_free: unsafe extern "C" fn(*mut PaThreadedMainloop),
-    threaded_mainloop_start: unsafe extern "C" fn(*mut PaThreadedMainloop) -> c_int,
-    threaded_mainloop_stop: unsafe extern "C" fn(*mut PaThreadedMainloop),
-    threaded_mainloop_lock: unsafe extern "C" fn(*mut PaThreadedMainloop),
-    threaded_mainloop_unlock: unsafe extern "C" fn(*mut PaThreadedMainloop),
-    threaded_mainloop_get_api: unsafe extern "C" fn(*mut PaThreadedMainloop) -> *mut PaMainloopApi,
-    context_new: unsafe extern "C" fn(*mut PaMainloopApi, *const c_char) -> *mut PaContext,
-    context_unref: unsafe extern "C" fn(*mut PaContext),
-    context_set_state_callback:
-        unsafe extern "C" fn(*mut PaContext, PaContextNotifyCb, *mut c_void),
-    context_connect:
-        unsafe extern "C" fn(*mut PaContext, *const c_char, c_int, *const c_void) -> c_int,
-    context_disconnect: unsafe extern "C" fn(*mut PaContext),
-    context_get_state: unsafe extern "C" fn(*mut PaContext) -> c_int,
-    context_errno: unsafe extern "C" fn(*mut PaContext) -> c_int,
-    context_get_server_info:
-        unsafe extern "C" fn(*mut PaContext, PaServerInfoCb, *mut c_void) -> *mut PaOperation,
-    context_get_source_info_list:
-        unsafe extern "C" fn(*mut PaContext, PaSourceInfoCb, *mut c_void) -> *mut PaOperation,
-    context_get_sink_info_list:
-        unsafe extern "C" fn(*mut PaContext, PaSinkInfoCb, *mut c_void) -> *mut PaOperation,
-    operation_unref: unsafe extern "C" fn(*mut PaOperation),
-    stream_new: unsafe extern "C" fn(
-        *mut PaContext,
-        *const c_char,
-        *const PaSampleSpec,
-        *const PaChannelMap,
-    ) -> *mut PaStream,
-    stream_unref: unsafe extern "C" fn(*mut PaStream),
-    stream_set_state_callback: unsafe extern "C" fn(*mut PaStream, PaStreamNotifyCb, *mut c_void),
-    stream_set_read_callback: unsafe extern "C" fn(*mut PaStream, PaStreamRequestCb, *mut c_void),
-    stream_set_write_callback: unsafe extern "C" fn(*mut PaStream, PaStreamRequestCb, *mut c_void),
-    stream_connect_record:
-        unsafe extern "C" fn(*mut PaStream, *const c_char, *const PaBufferAttr, c_int) -> c_int,
-    stream_connect_playback: unsafe extern "C" fn(
-        *mut PaStream,
-        *const c_char,
-        *const PaBufferAttr,
-        c_int,
-        *const PaCVolume,
-        *mut PaStream,
-    ) -> c_int,
-    stream_disconnect: unsafe extern "C" fn(*mut PaStream) -> c_int,
-    stream_get_state: unsafe extern "C" fn(*mut PaStream) -> c_int,
-    stream_peek: unsafe extern "C" fn(*mut PaStream, *mut *const c_void, *mut usize) -> c_int,
-    stream_drop: unsafe extern "C" fn(*mut PaStream) -> c_int,
-    stream_write:
-        unsafe extern "C" fn(*mut PaStream, *const c_void, usize, PaFreeCb, i64, c_int) -> c_int,
-    strerror: unsafe extern "C" fn(c_int) -> *const c_char,
-}
-
-// SAFETY: `PulseApi` holds only the loaded `Library` handle and immutable C function pointers.
-unsafe impl Send for PulseApi {}
-unsafe impl Sync for PulseApi {}
-
-static PULSE_API: OnceLock<Result<PulseApi, String>> = OnceLock::new();
-
-fn load_api() -> Result<&'static PulseApi, PulseError> {
-    let cached = PULSE_API.get_or_init(|| {
-        // SAFETY: Loading standard system shared library `libpulse.so.0` and resolving documented C ABI symbols.
-        unsafe {
-            let lib = Library::new("libpulse.so.0")
-                .map_err(|err| format!("failed to load libpulse.so.0: {err}"))?;
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {{
-                    *lib.get::<$ty>($name)
-                        .map_err(|err| format!("missing symbol {:?}: {err}", $name))?
-                }};
-            }
-            Ok(PulseApi {
-                threaded_mainloop_new: sym!(
-                    b"pa_threaded_mainloop_new\0",
-                    unsafe extern "C" fn() -> *mut PaThreadedMainloop
-                ),
-                threaded_mainloop_free: sym!(
-                    b"pa_threaded_mainloop_free\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop)
-                ),
-                threaded_mainloop_start: sym!(
-                    b"pa_threaded_mainloop_start\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop) -> c_int
-                ),
-                threaded_mainloop_stop: sym!(
-                    b"pa_threaded_mainloop_stop\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop)
-                ),
-                threaded_mainloop_lock: sym!(
-                    b"pa_threaded_mainloop_lock\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop)
-                ),
-                threaded_mainloop_unlock: sym!(
-                    b"pa_threaded_mainloop_unlock\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop)
-                ),
-                threaded_mainloop_get_api: sym!(
-                    b"pa_threaded_mainloop_get_api\0",
-                    unsafe extern "C" fn(*mut PaThreadedMainloop) -> *mut PaMainloopApi
-                ),
-                context_new: sym!(
-                    b"pa_context_new\0",
-                    unsafe extern "C" fn(*mut PaMainloopApi, *const c_char) -> *mut PaContext
-                ),
-                context_unref: sym!(b"pa_context_unref\0", unsafe extern "C" fn(*mut PaContext)),
-                context_set_state_callback: sym!(
-                    b"pa_context_set_state_callback\0",
-                    unsafe extern "C" fn(*mut PaContext, PaContextNotifyCb, *mut c_void)
-                ),
-                context_connect: sym!(
-                    b"pa_context_connect\0",
-                    unsafe extern "C" fn(
-                        *mut PaContext,
-                        *const c_char,
-                        c_int,
-                        *const c_void,
-                    ) -> c_int
-                ),
-                context_disconnect: sym!(
-                    b"pa_context_disconnect\0",
-                    unsafe extern "C" fn(*mut PaContext)
-                ),
-                context_get_state: sym!(
-                    b"pa_context_get_state\0",
-                    unsafe extern "C" fn(*mut PaContext) -> c_int
-                ),
-                context_errno: sym!(
-                    b"pa_context_errno\0",
-                    unsafe extern "C" fn(*mut PaContext) -> c_int
-                ),
-                context_get_server_info: sym!(
-                    b"pa_context_get_server_info\0",
-                    unsafe extern "C" fn(
-                        *mut PaContext,
-                        PaServerInfoCb,
-                        *mut c_void,
-                    ) -> *mut PaOperation
-                ),
-                context_get_source_info_list: sym!(
-                    b"pa_context_get_source_info_list\0",
-                    unsafe extern "C" fn(
-                        *mut PaContext,
-                        PaSourceInfoCb,
-                        *mut c_void,
-                    ) -> *mut PaOperation
-                ),
-                context_get_sink_info_list: sym!(
-                    b"pa_context_get_sink_info_list\0",
-                    unsafe extern "C" fn(
-                        *mut PaContext,
-                        PaSinkInfoCb,
-                        *mut c_void,
-                    ) -> *mut PaOperation
-                ),
-                operation_unref: sym!(
-                    b"pa_operation_unref\0",
-                    unsafe extern "C" fn(*mut PaOperation)
-                ),
-                stream_new: sym!(
-                    b"pa_stream_new\0",
-                    unsafe extern "C" fn(
-                        *mut PaContext,
-                        *const c_char,
-                        *const PaSampleSpec,
-                        *const PaChannelMap,
-                    ) -> *mut PaStream
-                ),
-                stream_unref: sym!(b"pa_stream_unref\0", unsafe extern "C" fn(*mut PaStream)),
-                stream_set_state_callback: sym!(
-                    b"pa_stream_set_state_callback\0",
-                    unsafe extern "C" fn(*mut PaStream, PaStreamNotifyCb, *mut c_void)
-                ),
-                stream_set_read_callback: sym!(
-                    b"pa_stream_set_read_callback\0",
-                    unsafe extern "C" fn(*mut PaStream, PaStreamRequestCb, *mut c_void)
-                ),
-                stream_set_write_callback: sym!(
-                    b"pa_stream_set_write_callback\0",
-                    unsafe extern "C" fn(*mut PaStream, PaStreamRequestCb, *mut c_void)
-                ),
-                stream_connect_record: sym!(
-                    b"pa_stream_connect_record\0",
-                    unsafe extern "C" fn(
-                        *mut PaStream,
-                        *const c_char,
-                        *const PaBufferAttr,
-                        c_int,
-                    ) -> c_int
-                ),
-                stream_connect_playback: sym!(
-                    b"pa_stream_connect_playback\0",
-                    unsafe extern "C" fn(
-                        *mut PaStream,
-                        *const c_char,
-                        *const PaBufferAttr,
-                        c_int,
-                        *const PaCVolume,
-                        *mut PaStream,
-                    ) -> c_int
-                ),
-                stream_disconnect: sym!(
-                    b"pa_stream_disconnect\0",
-                    unsafe extern "C" fn(*mut PaStream) -> c_int
-                ),
-                stream_get_state: sym!(
-                    b"pa_stream_get_state\0",
-                    unsafe extern "C" fn(*mut PaStream) -> c_int
-                ),
-                stream_peek: sym!(
-                    b"pa_stream_peek\0",
-                    unsafe extern "C" fn(*mut PaStream, *mut *const c_void, *mut usize) -> c_int
-                ),
-                stream_drop: sym!(
-                    b"pa_stream_drop\0",
-                    unsafe extern "C" fn(*mut PaStream) -> c_int
-                ),
-                stream_write: sym!(
-                    b"pa_stream_write\0",
-                    unsafe extern "C" fn(
-                        *mut PaStream,
-                        *const c_void,
-                        usize,
-                        PaFreeCb,
-                        i64,
-                        c_int,
-                    ) -> c_int
-                ),
-                strerror: sym!(
-                    b"pa_strerror\0",
-                    unsafe extern "C" fn(c_int) -> *const c_char
-                ),
-                _lib: lib,
-            })
-        }
-    });
-
-    match cached {
-        Ok(api) => Ok(api),
-        Err(msg) => Err(PulseError::Unavailable(msg.clone())),
-    }
-}
-
-fn cstr_to_string(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated string from libpulse.
-    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-}
-
-fn pulse_error_text(api: &PulseApi, ctx: *mut PaContext) -> String {
-    // SAFETY: `ctx` is a valid `pa_context` owned by the caller.
-    unsafe {
-        let code = (api.context_errno)(ctx);
-        let msg = (api.strerror)(code);
-        if msg.is_null() {
-            format!("errno {code}")
-        } else {
-            cstr_to_string(msg)
-        }
-    }
-}
-
 struct StateSignal {
     api: &'static PulseApi,
     state: Mutex<c_int>,
@@ -614,6 +271,42 @@ unsafe extern "C" fn stream_state_cb(stream: *mut PaStream, userdata: *mut c_voi
     }
 }
 
+struct ListResult {
+    done: bool,
+    error: Option<String>,
+    items: Vec<RawPulseDevice>,
+}
+
+struct ListState {
+    api: &'static PulseApi,
+    inner: Mutex<ListResult>,
+    cond: Condvar,
+}
+
+/// Apply libpulse list-callback `eol` flag semantics:
+/// - `eol == 0`: normal entry continues;
+/// - `eol > 0`: normal end of list;
+/// - `eol < 0`: introspection error (records error text and finishes).
+fn apply_list_eol(eol: c_int, err_text: impl FnOnce() -> String, result: &mut ListResult) -> bool {
+    if eol < 0 {
+        result.error = Some(err_text());
+        result.done = true;
+        true
+    } else if eol > 0 {
+        result.done = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn finish_list_result(result: &mut ListResult) -> Result<Vec<RawPulseDevice>, PulseError> {
+    if let Some(err) = result.error.take() {
+        return Err(PulseError::OperationFailed(err));
+    }
+    Ok(std::mem::take(&mut result.items))
+}
+
 struct PulseConnection {
     api: &'static PulseApi,
     mainloop: *mut PaThreadedMainloop,
@@ -627,6 +320,17 @@ struct PulseConnection {
 unsafe impl Send for PulseConnection {}
 
 impl PulseConnection {
+    /// Query `pa_context_errno` safely under `pa_threaded_mainloop_lock`.
+    fn last_error_text(&self) -> String {
+        // SAFETY: Acquires mainloop lock before reading `pa_context_errno` and unlocks after.
+        unsafe {
+            (self.api.threaded_mainloop_lock)(self.mainloop);
+            let msg = pulse_error_text_locked(self.api, self.ctx);
+            (self.api.threaded_mainloop_unlock)(self.mainloop);
+            msg
+        }
+    }
+
     fn connect() -> Result<Self, PulseError> {
         let api = load_api()?;
         // SAFETY: Creating a fresh `pa_threaded_mainloop` and `pa_context`.
@@ -679,9 +383,14 @@ impl PulseConnection {
             conn.started = true;
             (api.threaded_mainloop_lock)(mainloop);
             let rc = (api.context_connect)(ctx, ptr::null(), PA_CONTEXT_NOAUTOSPAWN, ptr::null());
+            let connect_err = if rc < 0 {
+                Some(pulse_error_text_locked(api, ctx))
+            } else {
+                None
+            };
             (api.threaded_mainloop_unlock)(mainloop);
-            if rc < 0 {
-                return Err(PulseError::Unavailable(pulse_error_text(api, ctx)));
+            if let Some(err_msg) = connect_err {
+                return Err(PulseError::Unavailable(err_msg));
             }
         }
 
@@ -718,10 +427,12 @@ impl PulseConnection {
             }
         }
 
-        if *guard != PA_CONTEXT_READY {
-            return Err(PulseError::Unavailable(pulse_error_text(api, ctx)));
-        }
+        let final_state = *guard;
+        // Drop mutex guard before acquiring `pa_threaded_mainloop_lock` to avoid lock-order inversion.
         drop(guard);
+        if final_state != PA_CONTEXT_READY {
+            return Err(PulseError::Unavailable(conn.last_error_text()));
+        }
         Ok(conn)
     }
 
@@ -812,31 +523,24 @@ impl PulseConnection {
             Ok((guard.default_source.clone(), guard.default_sink.clone()))
         })();
 
-        // SAFETY: Unref operation under mainloop lock.
+        // SAFETY: Cancel (if timed out/errored) and unref operation under mainloop lock.
+        // Cancelling under the mainloop lock guarantees the callback is not running and will
+        // never be invoked again, so reclaiming `raw_ud` is always safe without leaking.
         unsafe {
             (self.api.threaded_mainloop_lock)(self.mainloop);
+            if result.is_err() {
+                (self.api.operation_cancel)(op);
+            }
             (self.api.operation_unref)(op);
             (self.api.threaded_mainloop_unlock)(self.mainloop);
-        }
-        // Only reclaim `raw_ud` when done; if timed out, disconnect on drop stops mainloop first.
-        if result.is_ok() {
-            // SAFETY: Callback already completed and will not run again.
-            unsafe { drop(Arc::from_raw(raw_ud as *const ServerState)) };
+            drop(Arc::from_raw(raw_ud as *const ServerState));
         }
         result
     }
 
     fn fetch_raw_sources(&self) -> Result<Vec<RawPulseDevice>, PulseError> {
-        struct ListResult {
-            done: bool,
-            items: Vec<RawPulseDevice>,
-        }
-        struct ListState {
-            inner: Mutex<ListResult>,
-            cond: Condvar,
-        }
         unsafe extern "C" fn cb(
-            _ctx: *mut PaContext,
+            ctx: *mut PaContext,
             info: *const PaSourceInfo,
             eol: c_int,
             userdata: *mut c_void,
@@ -847,8 +551,15 @@ impl PulseConnection {
             // SAFETY: `userdata` points to an `Arc<ListState>` owned by caller.
             let state = unsafe { &*(userdata as *const ListState) };
             if let Ok(mut guard) = state.inner.lock() {
-                if eol != 0 {
-                    guard.done = true;
+                if apply_list_eol(
+                    eol,
+                    || {
+                        // SAFETY: Libpulse invokes callbacks with the mainloop lock held.
+                        let detail = unsafe { pulse_error_text_locked(state.api, ctx) };
+                        format!("source list introspection failed: {detail}")
+                    },
+                    &mut guard,
+                ) {
                     state.cond.notify_all();
                     return;
                 }
@@ -865,8 +576,10 @@ impl PulseConnection {
         }
 
         let state = Arc::new(ListState {
+            api: self.api,
             inner: Mutex::new(ListResult {
                 done: false,
+                error: None,
                 items: Vec::new(),
             }),
             cond: Condvar::new(),
@@ -913,33 +626,26 @@ impl PulseConnection {
                     ));
                 }
             }
-            Ok(std::mem::take(&mut guard.items))
+            finish_list_result(&mut guard)
         })();
 
-        // SAFETY: Unref operation under mainloop lock.
+        // SAFETY: Cancel (if timed out/errored) and unref operation under mainloop lock,
+        // then unconditionally reclaim `raw_ud`.
         unsafe {
             (self.api.threaded_mainloop_lock)(self.mainloop);
+            if result.is_err() {
+                (self.api.operation_cancel)(op);
+            }
             (self.api.operation_unref)(op);
             (self.api.threaded_mainloop_unlock)(self.mainloop);
-        }
-        if result.is_ok() {
-            // SAFETY: `eol != 0` was observed so callback will not run again.
-            unsafe { drop(Arc::from_raw(raw_ud as *const ListState)) };
+            drop(Arc::from_raw(raw_ud as *const ListState));
         }
         result
     }
 
     fn fetch_raw_sinks(&self) -> Result<Vec<RawPulseDevice>, PulseError> {
-        struct ListResult {
-            done: bool,
-            items: Vec<RawPulseDevice>,
-        }
-        struct ListState {
-            inner: Mutex<ListResult>,
-            cond: Condvar,
-        }
         unsafe extern "C" fn cb(
-            _ctx: *mut PaContext,
+            ctx: *mut PaContext,
             info: *const PaSinkInfo,
             eol: c_int,
             userdata: *mut c_void,
@@ -950,8 +656,15 @@ impl PulseConnection {
             // SAFETY: `userdata` points to an `Arc<ListState>` owned by caller.
             let state = unsafe { &*(userdata as *const ListState) };
             if let Ok(mut guard) = state.inner.lock() {
-                if eol != 0 {
-                    guard.done = true;
+                if apply_list_eol(
+                    eol,
+                    || {
+                        // SAFETY: Libpulse invokes callbacks with the mainloop lock held.
+                        let detail = unsafe { pulse_error_text_locked(state.api, ctx) };
+                        format!("sink list introspection failed: {detail}")
+                    },
+                    &mut guard,
+                ) {
                     state.cond.notify_all();
                     return;
                 }
@@ -968,8 +681,10 @@ impl PulseConnection {
         }
 
         let state = Arc::new(ListState {
+            api: self.api,
             inner: Mutex::new(ListResult {
                 done: false,
+                error: None,
                 items: Vec::new(),
             }),
             cond: Condvar::new(),
@@ -1016,18 +731,19 @@ impl PulseConnection {
                     ));
                 }
             }
-            Ok(std::mem::take(&mut guard.items))
+            finish_list_result(&mut guard)
         })();
 
-        // SAFETY: Unref operation under mainloop lock.
+        // SAFETY: Cancel (if timed out/errored) and unref operation under mainloop lock,
+        // then unconditionally reclaim `raw_ud`.
         unsafe {
             (self.api.threaded_mainloop_lock)(self.mainloop);
+            if result.is_err() {
+                (self.api.operation_cancel)(op);
+            }
             (self.api.operation_unref)(op);
             (self.api.threaded_mainloop_unlock)(self.mainloop);
-        }
-        if result.is_ok() {
-            // SAFETY: `eol != 0` was observed so callback will not run again.
-            unsafe { drop(Arc::from_raw(raw_ud as *const ListState)) };
+            drop(Arc::from_raw(raw_ud as *const ListState));
         }
         result
     }
@@ -1140,11 +856,11 @@ impl PulseRecordStream {
     where
         F: FnMut(&[i16]) + Send + 'static,
     {
-        let target = resolve_input_target(device_id).map_err(|err| match err {
-            MediaEngineError::DeviceNotFound(id) => PulseError::DeviceNotFound(id),
-            other => PulseError::OperationFailed(other.to_string()),
+        // Connect to PulseAudio BEFORE validating the `pulse:` prefix so that when PulseAudio is
+        // unavailable, callers receive `PulseError::Unavailable` and fall back to CPAL for ALSA IDs.
+        let (conn, target) = resolve_target_after_connect(PulseConnection::connect(), || {
+            resolve_input_target(device_id)
         })?;
-        let conn = PulseConnection::connect()?;
         let dev_cstr = match target {
             ResolvedPulseTarget::Default => None,
             ResolvedPulseTarget::Named(pa_name) => {
@@ -1198,7 +914,7 @@ impl PulseRecordStream {
             (api.threaded_mainloop_lock)(conn.mainloop);
             let s = (api.stream_new)(conn.ctx, stream_name.as_ptr(), &spec, ptr::null());
             if s.is_null() {
-                let msg = pulse_error_text(api, conn.ctx);
+                let msg = pulse_error_text_locked(api, conn.ctx);
                 (api.threaded_mainloop_unlock)(conn.mainloop);
                 return Err(PulseError::OperationFailed(format!(
                     "pa_stream_new failed: {msg}"
@@ -1216,10 +932,8 @@ impl PulseRecordStream {
             );
             let dev_ptr = dev_cstr.as_ref().map_or(ptr::null(), |c| c.as_ptr());
             let rc = (api.stream_connect_record)(s, dev_ptr, &attr, PA_STREAM_ADJUST_LATENCY);
-            (api.threaded_mainloop_unlock)(conn.mainloop);
             if rc < 0 {
-                let msg = pulse_error_text(api, conn.ctx);
-                (api.threaded_mainloop_lock)(conn.mainloop);
+                let msg = pulse_error_text_locked(api, conn.ctx);
                 (api.stream_set_read_callback)(s, None, ptr::null_mut());
                 (api.stream_set_state_callback)(s, None, ptr::null_mut());
                 (api.stream_unref)(s);
@@ -1228,6 +942,7 @@ impl PulseRecordStream {
                     "pa_stream_connect_record failed: {msg}"
                 )));
             }
+            (api.threaded_mainloop_unlock)(conn.mainloop);
             s
         };
 
@@ -1327,11 +1042,11 @@ impl PulsePlaybackStream {
     where
         F: FnMut(&mut [i16]) + Send + 'static,
     {
-        let target = resolve_output_target(device_id).map_err(|err| match err {
-            MediaEngineError::DeviceNotFound(id) => PulseError::DeviceNotFound(id),
-            other => PulseError::OperationFailed(other.to_string()),
+        // Connect to PulseAudio BEFORE validating the `pulse:` prefix so that when PulseAudio is
+        // unavailable, callers receive `PulseError::Unavailable` and fall back to CPAL for ALSA IDs.
+        let (conn, target) = resolve_target_after_connect(PulseConnection::connect(), || {
+            resolve_output_target(device_id)
         })?;
-        let conn = PulseConnection::connect()?;
         let dev_cstr = match target {
             ResolvedPulseTarget::Default => None,
             ResolvedPulseTarget::Named(pa_name) => {
@@ -1382,7 +1097,7 @@ impl PulsePlaybackStream {
             (api.threaded_mainloop_lock)(conn.mainloop);
             let s = (api.stream_new)(conn.ctx, stream_name.as_ptr(), &spec, ptr::null());
             if s.is_null() {
-                let msg = pulse_error_text(api, conn.ctx);
+                let msg = pulse_error_text_locked(api, conn.ctx);
                 (api.threaded_mainloop_unlock)(conn.mainloop);
                 return Err(PulseError::OperationFailed(format!(
                     "pa_stream_new failed: {msg}"
@@ -1407,10 +1122,8 @@ impl PulsePlaybackStream {
                 ptr::null(),
                 ptr::null_mut(),
             );
-            (api.threaded_mainloop_unlock)(conn.mainloop);
             if rc < 0 {
-                let msg = pulse_error_text(api, conn.ctx);
-                (api.threaded_mainloop_lock)(conn.mainloop);
+                let msg = pulse_error_text_locked(api, conn.ctx);
                 (api.stream_set_write_callback)(s, None, ptr::null_mut());
                 (api.stream_set_state_callback)(s, None, ptr::null_mut());
                 (api.stream_unref)(s);
@@ -1419,6 +1132,7 @@ impl PulsePlaybackStream {
                     "pa_stream_connect_playback failed: {msg}"
                 )));
             }
+            (api.threaded_mainloop_unlock)(conn.mainloop);
             s
         };
 
@@ -1484,11 +1198,83 @@ fn wait_stream_ready(sig: &StateSignal, conn: Option<&PulseConnection>) -> Resul
             ));
         }
     }
-    if *guard != PA_STREAM_READY {
+    let final_state = *guard;
+    // Drop mutex guard before acquiring `pa_threaded_mainloop_lock` to avoid lock-order inversion.
+    drop(guard);
+    if final_state != PA_STREAM_READY {
         let detail = conn
-            .map(|c| pulse_error_text(c.api, c.ctx))
+            .map(PulseConnection::last_error_text)
             .unwrap_or_else(|| "stream failed".to_string());
         return Err(PulseError::OperationFailed(detail));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_eol_produces_error_instead_of_empty_list() {
+        let mut res = ListResult {
+            done: false,
+            error: None,
+            items: Vec::new(),
+        };
+        assert!(!apply_list_eol(
+            0,
+            || "should not run".to_string(),
+            &mut res
+        ));
+        assert!(!res.done);
+        assert!(res.error.is_none());
+
+        assert!(apply_list_eol(
+            -1,
+            || "connection terminated".to_string(),
+            &mut res
+        ));
+        assert!(res.done);
+        assert_eq!(res.error.as_deref(), Some("connection terminated"));
+
+        let err = finish_list_result(&mut res).expect_err("eol < 0 must return Err");
+        assert_eq!(
+            err,
+            PulseError::OperationFailed("connection terminated".to_string())
+        );
+    }
+
+    #[test]
+    fn positive_eol_completes_list_successfully() {
+        let mut res = ListResult {
+            done: false,
+            error: None,
+            items: vec![RawPulseDevice {
+                name: "mic0".to_string(),
+                description: "USB Mic".to_string(),
+                monitor_of_sink: PA_INVALID_INDEX,
+            }],
+        };
+        assert!(apply_list_eol(1, || "should not run".to_string(), &mut res));
+        assert!(res.done);
+        assert!(res.error.is_none());
+
+        let items = finish_list_result(&mut res).expect("eol > 0 must succeed");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "mic0");
+    }
+
+    #[test]
+    fn unavailable_pulse_takes_precedence_over_non_pulse_device_id() {
+        let err = resolve_target_after_connect::<(), _>(
+            Err(PulseError::Unavailable("daemon absent".to_string())),
+            || resolve_input_target(Some("hw:0,0")),
+        )
+        .expect_err("unavailable pulse must propagate Unavailable");
+        assert!(matches!(err, PulseError::Unavailable(_)));
+
+        let err = resolve_target_after_connect(Ok(()), || resolve_input_target(Some("hw:0,0")))
+            .expect_err("available pulse must reject non-pulse ID");
+        assert!(matches!(err, PulseError::DeviceNotFound(id) if id == "hw:0,0"));
+    }
 }

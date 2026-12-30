@@ -1,0 +1,424 @@
+//! Non-blocking audio capture/playout thread spawning and generation-tracked switching
+//! for `rudis-media-worker`.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use rudis_core::traits::DeviceId;
+use rudis_rtc::audio::{
+    AudioInputStream, AudioOutputStream, FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE,
+    fill_synthetic_tone_pcm, mix_streams_48k,
+};
+use rudis_rtc::ipc::{SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, WorkerEvent};
+
+use super::{
+    MAX_CAPTURE_PENDING_SAMPLES, MIC_LEVEL_EMIT_INTERVAL, STREAM_READY_TIMEOUT,
+    SYNTHETIC_TONE_AMPLITUDE, SYNTHETIC_TONE_FREQ_HZ, SharedAudioState, emit_event,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AudioSwitchKind {
+    Input,
+    Output,
+}
+
+#[derive(Default)]
+pub(super) struct AudioSwitchTracker {
+    generation: u64,
+    pending_stop: Option<Arc<AtomicBool>>,
+}
+
+impl AudioSwitchTracker {
+    pub(super) fn start(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.cancel_pending();
+        self.generation = self.generation.wrapping_add(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.pending_stop = Some(Arc::clone(&stop_flag));
+        (self.generation, stop_flag)
+    }
+
+    pub(super) fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(prev) = self.pending_stop.take() {
+            prev.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn accept(&mut self, generation: u64, stop_flag: &AtomicBool) -> bool {
+        if generation != self.generation {
+            stop_flag.store(true, Ordering::Release);
+            return false;
+        }
+        self.pending_stop = None;
+        true
+    }
+}
+
+pub(super) struct AudioSwitchOutcome {
+    pub kind: AudioSwitchKind,
+    pub generation: u64,
+    pub device_id: Option<DeviceId>,
+    pub stop_flag: Arc<AtomicBool>,
+    pub result: Result<JoinHandle<()>, String>,
+}
+
+pub(super) fn discard_audio_switch_outcome(outcome: AudioSwitchOutcome) {
+    outcome.stop_flag.store(true, Ordering::Release);
+    if let Ok(handle) = outcome.result {
+        tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        });
+    }
+}
+
+fn process_and_publish_capture_frame(
+    frame_10ms: &mut [i16],
+    audio_state: &Arc<Mutex<SharedAudioState>>,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+    last_level_emit: &mut Option<Instant>,
+    last_emitted_zero: &mut bool,
+    peak_rms: &mut f32,
+) {
+    let now = Instant::now();
+    let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
+        let _ = state
+            .apm
+            .process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
+        let gate = state.voice_gate.evaluate(frame_10ms, now);
+        let tx = !state.mic_muted && !state.deafened && gate.transmitting;
+        (tx, gate.rms)
+    } else {
+        (false, 0.0)
+    };
+
+    *peak_rms = peak_rms.max(rms);
+    let due = last_level_emit
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
+    if due {
+        let is_zero = *peak_rms <= 0.0;
+        if !is_zero || !*last_emitted_zero {
+            emit_event(&WorkerEvent::LocalMicLevel { level: *peak_rms });
+            *last_emitted_zero = is_zero;
+        }
+        *last_level_emit = Some(now);
+        *peak_rms = 0.0;
+    }
+    if !transmitting {
+        frame_10ms.fill(0);
+    }
+    let audio_frame = AudioFrame {
+        data: Cow::Borrowed(frame_10ms),
+        sample_rate: TARGET_SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES_10MS as u32,
+    };
+    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
+}
+
+pub(super) fn spawn_audio_capture_thread(
+    device_id: Option<DeviceId>,
+    audio_source: NativeAudioSource,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+    stop_flag: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
+) -> Result<JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let handle = thread::Builder::new()
+        .name("rudis-worker-audio-in".to_string())
+        .spawn(move || {
+            let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
+            let mut last_level_emit: Option<Instant> = None;
+            let mut last_emitted_zero = false;
+            let mut peak_rms = 0.0_f32;
+
+            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
+                let _ = ready_tx.send(Ok(()));
+                let mut phase = 0.0_f64;
+                let mut next_tick = Instant::now();
+                while !stop_for_thread.load(Ordering::Acquire) {
+                    fill_synthetic_tone_pcm(
+                        &mut phase,
+                        SYNTHETIC_TONE_FREQ_HZ,
+                        TARGET_SAMPLE_RATE,
+                        SYNTHETIC_TONE_AMPLITUDE,
+                        &mut frame_10ms,
+                    );
+                    process_and_publish_capture_frame(
+                        &mut frame_10ms,
+                        &audio_state,
+                        &audio_source,
+                        &rt_handle,
+                        &mut last_level_emit,
+                        &mut last_emitted_zero,
+                        &mut peak_rms,
+                    );
+                    next_tick += Duration::from_millis(10);
+                    let now = Instant::now();
+                    if let Some(rem) = next_tick.checked_duration_since(now) {
+                        thread::sleep(rem);
+                    } else if now.saturating_duration_since(next_tick) > Duration::from_millis(50) {
+                        next_tick = now;
+                    }
+                }
+                return;
+            }
+
+            let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
+                MAX_CAPTURE_PENDING_SAMPLES,
+            )));
+            let stream = match AudioInputStream::open(
+                device_id.as_deref(),
+                Arc::clone(&pending),
+                MAX_CAPTURE_PENDING_SAMPLES,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+
+            while !stop_for_thread.load(Ordering::Acquire) {
+                let ready = if let Ok(mut q) = pending.lock() {
+                    if q.len() >= FRAME_SAMPLES_10MS {
+                        for slot in &mut frame_10ms {
+                            *slot = q.pop_front().unwrap_or(0);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !ready {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                process_and_publish_capture_frame(
+                    &mut frame_10ms,
+                    &audio_state,
+                    &audio_source,
+                    &rt_handle,
+                    &mut last_level_emit,
+                    &mut last_emitted_zero,
+                    &mut peak_rms,
+                );
+            }
+            drop(stream);
+        })
+        .map_err(|err| format!("failed to spawn audio capture thread: {err}"))?;
+
+    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            stop_flag.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Release);
+            Err("timed out waiting for audio capture stream READY".to_string())
+        }
+    }
+}
+
+pub(super) fn spawn_audio_playout_thread(
+    device_id: Option<DeviceId>,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let handle = thread::Builder::new()
+        .name("rudis-worker-audio-out".to_string())
+        .spawn(move || {
+            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
+                let _ = ready_tx.send(Ok(()));
+                while !stop_for_thread.load(Ordering::Acquire) {
+                    if let Ok(mut state) = audio_state.lock() {
+                        for queue in state.peer_queues.values_mut() {
+                            let n = queue.len().min(FRAME_SAMPLES_10MS);
+                            queue.drain(..n);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+
+            let mut stream = match AudioOutputStream::open(device_id.as_deref()) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+
+            let mut peer_chunks: Vec<(Vec<i16>, f32)> = Vec::new();
+            let mut mixed_10ms = Vec::with_capacity(FRAME_SAMPLES_10MS);
+
+            while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_queue_full() {
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+
+                peer_chunks.clear();
+                let deafened = if let Ok(mut state) = audio_state.lock() {
+                    let deaf = state.deafened;
+                    let volumes = state.peer_volumes.clone();
+                    for (peer_id, queue) in state.peer_queues.iter_mut() {
+                        if queue.is_empty() {
+                            continue;
+                        }
+                        let mut chunk = Vec::with_capacity(FRAME_SAMPLES_10MS);
+                        for _ in 0..FRAME_SAMPLES_10MS {
+                            if let Some(s) = queue.pop_front() {
+                                chunk.push(s);
+                            } else {
+                                break;
+                            }
+                        }
+                        let gain = volumes.get(peer_id).copied().unwrap_or(1.0);
+                        peer_chunks.push((chunk, gain));
+                    }
+                    deaf
+                } else {
+                    true
+                };
+
+                if peer_chunks.is_empty() {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                let refs: Vec<(&[i16], f32)> = peer_chunks
+                    .iter()
+                    .map(|(buf, g)| (buf.as_slice(), *g))
+                    .collect();
+                mix_streams_48k(&refs, &mut mixed_10ms);
+                if mixed_10ms.len() < FRAME_SAMPLES_10MS {
+                    mixed_10ms.resize(FRAME_SAMPLES_10MS, 0);
+                }
+
+                if deafened {
+                    mixed_10ms.fill(0);
+                } else if let Ok(mut state) = audio_state.lock() {
+                    let _ = state.apm.process_reverse_stream(
+                        &mut mixed_10ms,
+                        TARGET_SAMPLE_RATE as i32,
+                        1,
+                    );
+                }
+
+                stream.push_48k_mono(&mixed_10ms);
+            }
+            drop(stream);
+        })
+        .map_err(|err| format!("failed to spawn audio playout thread: {err}"))?;
+
+    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            stop_flag.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Release);
+            Err("timed out waiting for audio playout stream READY".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn audio_switch_tracker_cancels_stale_generation_and_accepts_latest() {
+        let mut tracker = AudioSwitchTracker::default();
+        let (g1, stop1) = tracker.start();
+        let (g2, stop2) = tracker.start();
+        assert_ne!(g1, g2);
+        assert!(
+            stop1.load(Ordering::Acquire),
+            "superseded switch must be signalled to stop"
+        );
+        assert!(!stop2.load(Ordering::Acquire));
+
+        let late_stop = Arc::new(AtomicBool::new(false));
+        assert!(!tracker.accept(g1, &late_stop));
+        assert!(late_stop.load(Ordering::Acquire));
+
+        assert!(tracker.accept(g2, &stop2));
+        assert!(!stop2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn non_blocking_switch_does_not_delay_mute_or_leave_commands() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<&'static str>();
+            let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<u64>();
+            let mut tracker = AudioSwitchTracker::default();
+
+            // Simulate a slow blocking audio switch (300 ms) spawned onto tokio's blocking pool.
+            let (switch_gen, stop_flag) = tracker.start();
+            let sw_tx = switch_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                thread::sleep(Duration::from_millis(300));
+                let _ = sw_tx.send(switch_gen);
+            });
+
+            cmd_tx.send("SetMicMuted").expect("send mute");
+            cmd_tx.send("Leave").expect("send leave");
+
+            let started = Instant::now();
+            let mut handled = Vec::new();
+            loop {
+                tokio::select! {
+                    Some(cmd) = cmd_rx.recv() => {
+                        handled.push(cmd);
+                        if cmd == "Leave" {
+                            tracker.cancel_pending();
+                            break;
+                        }
+                    }
+                    Some(done_gen) = switch_rx.recv() => {
+                        let _ = tracker.accept(done_gen, &stop_flag);
+                    }
+                }
+            }
+            assert_eq!(handled, vec!["SetMicMuted", "Leave"]);
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "SetMicMuted/Leave must not be blocked by slow switch open (elapsed {:?})",
+                started.elapsed()
+            );
+            assert!(
+                stop_flag.load(Ordering::Acquire),
+                "Leave must cancel in-flight audio switch"
+            );
+        });
+    }
+}

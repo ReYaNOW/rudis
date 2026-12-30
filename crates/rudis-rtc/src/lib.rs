@@ -476,23 +476,29 @@ impl MediaEngine for LiveKitMediaEngine {
                 previous.stop();
             }
         }
+        self.forward_to_worker(&WorkerCommand::SetAudioInput {
+            device_id: device_id.clone(),
+        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_in = device_id.clone();
+                active.audio_in = device_id;
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetAudioInput { device_id })
+        Ok(())
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        self.forward_to_worker(&WorkerCommand::SetAudioOutput {
+            device_id: device_id.clone(),
+        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_out = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_out = device_id.clone();
+                active.audio_out = device_id;
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetAudioOutput { device_id })
+        Ok(())
     }
 
     fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
