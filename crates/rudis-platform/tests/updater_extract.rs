@@ -422,15 +422,48 @@ fn probe_file_access_last_error_and_stale_staging_cleanup() {
     fs::create_dir_all(updates_dir.join("stage-456")).expect("create stage dir");
     fs::create_dir_all(updates_dir.join("keep-dir")).expect("create keep dir");
     fs::create_dir_all(&install_dir).expect("create install dir");
-    fs::write(install_dir.join(".rudis-desktop.bak.99"), b"old").expect("write bak");
+    fs::write(install_dir.join(".rudis-desktop.bak.1234"), b"old").expect("write rudis bak");
+    fs::create_dir_all(install_dir.join(".Rudis.app.bak.5678")).expect("create app bak dir");
+    fs::write(
+        install_dir.join(".Rudis.app.bak.5678/marker"),
+        b"old-bundle",
+    )
+    .expect("write app bak marker");
     fs::write(install_dir.join("rudis-desktop"), b"cur").expect("write cur");
+    fs::write(install_dir.join("archive.bak.2025"), b"user-file").expect("write foreign bak file");
+    fs::create_dir_all(install_dir.join("App.bak.old")).expect("create foreign bak dir");
+    fs::write(install_dir.join("App.bak.old/keep.txt"), b"user-dir")
+        .expect("write foreign bak dir file");
+    fs::write(install_dir.join(".rudis-desktop.bak.old"), b"non-pid").expect("write non-pid bak");
+    fs::write(install_dir.join(".rudis-desktop.bak."), b"empty-pid").expect("write empty-pid bak");
+
+    #[cfg(unix)]
+    let external_target = {
+        let target = tmp.path().join("external-target");
+        fs::create_dir_all(&target).expect("create external target");
+        fs::write(target.join("precious.txt"), b"keep").expect("write precious file");
+        std::os::unix::fs::symlink(&target, updates_dir.join("stage-symlink"))
+            .expect("create stage symlink");
+        target
+    };
 
     cleanup_stale_staging_in(&cache_dir, Some(&install_dir));
     assert!(!updates_dir.join("run-123").exists());
     assert!(!updates_dir.join("stage-456").exists());
     assert!(updates_dir.join("keep-dir").exists());
-    assert!(!install_dir.join(".rudis-desktop.bak.99").exists());
+    assert!(!install_dir.join(".rudis-desktop.bak.1234").exists());
+    assert!(!install_dir.join(".Rudis.app.bak.5678").exists());
     assert!(install_dir.join("rudis-desktop").exists());
+    assert!(install_dir.join("archive.bak.2025").exists());
+    assert!(install_dir.join("App.bak.old/keep.txt").exists());
+    assert!(install_dir.join(".rudis-desktop.bak.old").exists());
+    assert!(install_dir.join(".rudis-desktop.bak.").exists());
+
+    #[cfg(unix)]
+    {
+        assert!(fs::symlink_metadata(updates_dir.join("stage-symlink")).is_err());
+        assert!(external_target.join("precious.txt").exists());
+    }
 
     // 4. is_within_updates_cache traversal & symlink guards
     let valid_stage = updates_dir.join("stage-valid");
@@ -453,4 +486,69 @@ fn probe_file_access_last_error_and_stale_staging_cleanup() {
             &symlink_path.join("child")
         ));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_staged_payload_rejects_symlinks() {
+    let tmp = TempDirGuard::new("rudis-payload-symlinks");
+    let elf_x64 = make_elf64_le(ELF_MACHINE_X86_64);
+    let macho_arm64 = make_macho_thin64_le(MACHO_CPU_TYPE_ARM64);
+
+    // 1. Symlinked top-level directory in flat payload
+    let real_flat = tmp.path().join("real-flat");
+    fs::create_dir_all(&real_flat).expect("create real flat dir");
+    fs::write(real_flat.join("rudis-desktop"), &elf_x64).expect("write main");
+    fs::write(real_flat.join("rudis-media-worker"), &elf_x64).expect("write worker");
+    let linked_flat_stage = tmp.path().join("stage-flat-dir-link");
+    fs::create_dir_all(&linked_flat_stage).expect("create flat link stage");
+    std::os::unix::fs::symlink(&real_flat, linked_flat_stage.join("release-v1"))
+        .expect("symlink top-level dir");
+    assert!(matches!(
+        validate_staged_payload(&linked_flat_stage, TargetPlatformOs::LinuxX86_64),
+        Err(UpdateError::InvalidArchive(_))
+    ));
+
+    // 2. Symlinked main binary
+    let linked_bin_stage = tmp.path().join("stage-bin-link");
+    fs::create_dir_all(&linked_bin_stage).expect("create bin link stage");
+    std::os::unix::fs::symlink(
+        real_flat.join("rudis-desktop"),
+        linked_bin_stage.join("rudis-desktop"),
+    )
+    .expect("symlink main binary");
+    fs::write(linked_bin_stage.join("rudis-media-worker"), &elf_x64).expect("write worker");
+    assert!(validate_staged_payload(&linked_bin_stage, TargetPlatformOs::LinuxX86_64).is_err());
+
+    // 3. Symlinked macOS .app bundle
+    let real_app = tmp.path().join("real-app/Rudis.app");
+    let real_macos = real_app.join("Contents/MacOS");
+    fs::create_dir_all(&real_macos).expect("create real app");
+    fs::write(real_app.join("Contents/Info.plist"), b"<plist/>").expect("write plist");
+    fs::write(real_macos.join("Rudis"), &macho_arm64).expect("write main");
+    fs::write(real_macos.join("rudis-media-worker"), &macho_arm64).expect("write worker");
+    let linked_app_stage = tmp.path().join("stage-app-link");
+    fs::create_dir_all(&linked_app_stage).expect("create app link stage");
+    std::os::unix::fs::symlink(&real_app, linked_app_stage.join("Rudis.app"))
+        .expect("symlink app bundle");
+    assert!(matches!(
+        validate_staged_payload(&linked_app_stage, TargetPlatformOs::MacOsAarch64),
+        Err(UpdateError::InvalidArchive(_))
+    ));
+
+    // 4. Symlinked Contents/Info.plist inside real .app bundle
+    let plist_link_stage = tmp.path().join("stage-plist-link");
+    let plist_macos = plist_link_stage.join("Rudis.app/Contents/MacOS");
+    fs::create_dir_all(&plist_macos).expect("create plist link stage");
+    std::os::unix::fs::symlink(
+        real_app.join("Contents/Info.plist"),
+        plist_link_stage.join("Rudis.app/Contents/Info.plist"),
+    )
+    .expect("symlink Info.plist");
+    fs::write(plist_macos.join("Rudis"), &macho_arm64).expect("write main");
+    fs::write(plist_macos.join("rudis-media-worker"), &macho_arm64).expect("write worker");
+    assert!(matches!(
+        validate_staged_payload(&plist_link_stage, TargetPlatformOs::MacOsAarch64),
+        Err(UpdateError::InvalidArchive(_))
+    ));
 }

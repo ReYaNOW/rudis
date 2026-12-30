@@ -561,7 +561,7 @@ fn read_binary_header(path: &Path) -> Result<Vec<u8>, UpdateError> {
     let meta = fs::symlink_metadata(path).map_err(|error| {
         UpdateError::InvalidBinary(format!("missing binary {}: {error}", path.display()))
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
         return Err(UpdateError::InvalidBinary(format!(
             "expected regular file at {}",
             path.display()
@@ -628,7 +628,7 @@ pub fn validate_staged_payload(
                         "missing Info.plist in app bundle: {error}"
                     ))
                 })?;
-                if info_meta.file_type().is_symlink() || !info_meta.file_type().is_file() {
+                if crate::metadata_is_link(&info_meta) || !info_meta.file_type().is_file() {
                     return Err(UpdateError::InvalidArchive(
                         "Contents/Info.plist must be a regular file".to_string(),
                     ));
@@ -667,7 +667,10 @@ fn resolve_flat_payload_root(
     extracted_dir: &Path,
     expected_main_name: &str,
 ) -> Result<PathBuf, UpdateError> {
-    if extracted_dir.join(expected_main_name).is_file() {
+    if let Ok(meta) = fs::symlink_metadata(extracted_dir.join(expected_main_name))
+        && !crate::metadata_is_link(&meta)
+        && meta.file_type().is_file()
+    {
         return Ok(extracted_dir.to_path_buf());
     }
 
@@ -678,10 +681,9 @@ fn resolve_flat_payload_root(
 
     if entries.len() == 1 {
         let candidate = entries[0].path();
-        let file_type = entries[0]
-            .file_type()
-            .map_err(|error| UpdateError::Io(error.to_string()))?;
-        if file_type.is_dir() && !file_type.is_symlink() {
+        let meta =
+            fs::symlink_metadata(&candidate).map_err(|error| UpdateError::Io(error.to_string()))?;
+        if meta.is_dir() && !crate::metadata_is_link(&meta) {
             return Ok(candidate);
         }
     }
@@ -698,15 +700,14 @@ fn find_single_macos_app_bundle(extracted_dir: &Path) -> Result<Option<PathBuf>,
     }
 
     if entries.len() == 1 {
-        let file_type = entries[0]
-            .file_type()
-            .map_err(|error| UpdateError::Io(error.to_string()))?;
         let path = entries[0].path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|error| UpdateError::Io(error.to_string()))?;
         let is_app = path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".app"));
-        if file_type.is_dir() && !file_type.is_symlink() && is_app {
+        if meta.is_dir() && !crate::metadata_is_link(&meta) && is_app {
             return Ok(Some(path));
         }
     }
@@ -732,7 +733,17 @@ pub fn take_last_update_error_in(state_dir: &Path) -> Option<String> {
     }
 }
 
-/// Best-effort cleanup of stale staging directories and leftover `.bak.*` files.
+fn is_rudis_backup_name(name: &str) -> bool {
+    if !name.starts_with(".rudis-") && !name.starts_with(".Rudis.") {
+        return false;
+    }
+    let Some((_prefix, pid_part)) = name.rsplit_once(".bak.") else {
+        return false;
+    };
+    !pid_part.is_empty() && pid_part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Best-effort cleanup of stale staging directories and leftover Rudis `.bak.<pid>` backups.
 pub fn cleanup_stale_staging_in(cache_dir: &Path, install_dir: Option<&Path>) {
     let updates_dir = cache_dir.join("updates");
     if let Ok(entries) = fs::read_dir(&updates_dir) {
@@ -744,15 +755,8 @@ pub fn cleanup_stale_staging_in(cache_dir: &Path, install_dir: Option<&Path>) {
             if !name_str.starts_with("run-") && !name_str.starts_with("stage-") {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
-            if file_type.is_dir() && !file_type.is_symlink() {
-                let _ = fs::remove_dir_all(path);
-            } else {
-                let _ = fs::remove_file(path);
-            }
+            let _ = crate::remove_path_entry(&path);
         }
     }
 
@@ -764,18 +768,11 @@ pub fn cleanup_stale_staging_in(cache_dir: &Path, install_dir: Option<&Path>) {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if !name_str.contains(".bak.") {
+            if !is_rudis_backup_name(name_str) {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
-            if file_type.is_dir() && !file_type.is_symlink() {
-                let _ = fs::remove_dir_all(path);
-            } else {
-                let _ = fs::remove_file(path);
-            }
+            let _ = crate::remove_path_entry(&path);
         }
     }
 }
@@ -792,7 +789,7 @@ pub fn is_within_updates_cache(cache_dir: &Path, candidate: &Path) -> bool {
 
     let updates_root = cache_dir.join("updates");
     if let Ok(meta) = fs::symlink_metadata(&updates_root)
-        && meta.file_type().is_symlink()
+        && crate::metadata_is_link(&meta)
     {
         return false;
     }
@@ -806,7 +803,7 @@ pub fn is_within_updates_cache(cache_dir: &Path, candidate: &Path) -> bool {
     };
 
     if let Ok(meta) = fs::symlink_metadata(candidate)
-        && meta.file_type().is_symlink()
+        && crate::metadata_is_link(&meta)
     {
         return false;
     }
@@ -826,7 +823,7 @@ pub fn is_within_updates_cache(cache_dir: &Path, candidate: &Path) -> bool {
                 depth += 1;
                 current.push(segment);
                 if let Ok(meta) = fs::symlink_metadata(&current)
-                    && meta.file_type().is_symlink()
+                    && crate::metadata_is_link(&meta)
                 {
                     return false;
                 }
