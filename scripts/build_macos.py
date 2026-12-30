@@ -25,6 +25,7 @@ from typing import Mapping, Sequence
 from build_common import (
     MenuChoice,
     PlanError,
+    cargo_target_dir,
     choose,
     confirm,
     default_build_plan,
@@ -45,9 +46,22 @@ MEDIA_WORKER_BIN_NAME = "rudis-media-worker"
 BUNDLE_ID = "com.rudis.Rudis"
 ICON_PNG = ROOT / "assets" / "icon.png"
 DIST_DIR = ROOT / "dist" / "macos"
-BUILD_SUPPORT_DIR = ROOT / "target" / "rudis-macos-resources"
 TARGET_ARM64 = "aarch64-apple-darwin"
 TARGET_X86_64 = "x86_64-apple-darwin"
+
+
+def build_support_dir(env: Mapping[str, str] | None = None) -> Path:
+    return cargo_target_dir(ROOT, env=env) / "rudis-macos-resources"
+
+
+def target_binary_path(
+    target: str,
+    profile: str,
+    binary_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    return cargo_target_dir(ROOT, env=env) / target / profile / binary_name
 
 
 class BuildError(RuntimeError):
@@ -216,7 +230,7 @@ def build_target(
     command = cargo_build_command(target, release=release)
     profile = "release" if release else "debug"
     run(command, env=environment)
-    executable = ROOT / "target" / target / profile / BIN_NAME
+    executable = target_binary_path(target, profile, BIN_NAME, env=environment)
     if not executable.is_file():
         raise BuildError(f"built executable not found: {executable}")
     return executable
@@ -234,7 +248,7 @@ def build_media_worker_target(
     command = cargo_media_worker_build_command(target, release=release)
     profile = "release" if release else "debug"
     run(command, env=environment)
-    worker = ROOT / "target" / target / profile / MEDIA_WORKER_BIN_NAME
+    worker = target_binary_path(target, profile, MEDIA_WORKER_BIN_NAME, env=environment)
     if not worker.is_file():
         raise BuildError(f"built media worker not found: {worker}")
     return worker
@@ -242,7 +256,7 @@ def build_media_worker_target(
 
 def _combine_universal_binary(binaries: Sequence[Path], output_name: str) -> Path:
     require_commands(["lipo"])
-    output = BUILD_SUPPORT_DIR / "universal" / output_name
+    output = build_support_dir() / "universal" / output_name
     output.parent.mkdir(parents=True, exist_ok=True)
     run(["lipo", "-create", binaries[0], binaries[1], "-output", output])
     result = run(["lipo", "-archs", output], capture=True)
@@ -332,7 +346,7 @@ def write_info_plist(path: Path, version: str, minimum_system: str) -> None:
 
 def generate_icns(output: Path) -> None:
     require_commands(["sips", "iconutil"])
-    iconset = BUILD_SUPPORT_DIR / f"{APP_NAME}.iconset"
+    iconset = build_support_dir() / f"{APP_NAME}.iconset"
     if iconset.exists():
         shutil.rmtree(iconset)
     iconset.mkdir(parents=True)
@@ -452,7 +466,7 @@ def sign_bundle(
 ) -> None:
     require_commands(["codesign"])
     if entitlements is None:
-        entitlements = BUILD_SUPPORT_DIR / "entitlements.plist"
+        entitlements = build_support_dir() / "entitlements.plist"
         write_entitlements(entitlements)
     for command in codesign_commands(
         app,
@@ -692,6 +706,32 @@ def self_test() -> None:
             ent_idx = command.index("--entitlements")
             if ent_idx + 1 >= len(command) or command[ent_idx + 1] != entitlements:
                 raise BuildError(f"codesign --entitlements path mismatch: {command!r}")
+
+        abs_target = (root / "custom-target").resolve()
+        target_dir_cases = (
+            ("unset", {}, ROOT / "target"),
+            ("empty", {"CARGO_TARGET_DIR": ""}, ROOT / "target"),
+            ("whitespace", {"CARGO_TARGET_DIR": "   \t "}, ROOT / "target"),
+            ("relative", {"CARGO_TARGET_DIR": "custom-target"}, ROOT / "custom-target"),
+            ("absolute", {"CARGO_TARGET_DIR": str(abs_target)}, abs_target),
+        )
+        for label, env_case, expected_base in target_dir_cases:
+            if build_support_dir(env=env_case) != expected_base / "rudis-macos-resources":
+                raise BuildError(f"build_support_dir self-test failed for {label}")
+            if (
+                target_binary_path(TARGET_ARM64, "release", BIN_NAME, env=env_case)
+                != expected_base / TARGET_ARM64 / "release" / BIN_NAME
+            ):
+                raise BuildError(f"target_binary_path (main) self-test failed for {label}")
+            if (
+                target_binary_path(
+                    TARGET_ARM64, "release", MEDIA_WORKER_BIN_NAME, env=env_case
+                )
+                != expected_base / TARGET_ARM64 / "release" / MEDIA_WORKER_BIN_NAME
+            ):
+                raise BuildError(
+                    f"target_binary_path (worker) self-test failed for {label}"
+                )
     build_plan_self_test()
     log("self-test passed")
 

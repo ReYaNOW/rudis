@@ -25,6 +25,7 @@ from typing import Mapping, Sequence
 
 from build_common import (
     PlanError,
+    cargo_target_dir,
     confirm,
     default_build_plan,
     interactive_build_plan,
@@ -46,7 +47,20 @@ APP_ID = "{{4F9C2B6E-7D1A-4E83-9B25-3C6E8A1D5F04}"
 PUBLISHER = "Rudis"
 ICON_PNG = ROOT / "assets" / "icon.png"
 DIST_DIR = ROOT / "dist" / "windows"
-BUILD_SUPPORT_DIR = ROOT / "target" / "rudis-windows-resources"
+
+
+def build_support_dir(env: Mapping[str, str] | None = None) -> Path:
+    return cargo_target_dir(ROOT, env=env) / "rudis-windows-resources"
+
+
+def target_binary_path(
+    target: str,
+    profile: str,
+    binary_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    return cargo_target_dir(ROOT, env=env) / target / profile / binary_name
 
 
 class BuildError(RuntimeError):
@@ -614,10 +628,11 @@ def windows_media_worker_build_command(target: str, *, release: bool) -> list[st
 
 
 def prepare_resources(environment: Mapping[str, str], version: str) -> Path:
-    BUILD_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
-    icon = BUILD_SUPPORT_DIR / "rudis.ico"
-    resource_script = BUILD_SUPPORT_DIR / "rudis.rc"
-    resource = BUILD_SUPPORT_DIR / "rudis.res"
+    support_dir = build_support_dir(env=environment)
+    support_dir.mkdir(parents=True, exist_ok=True)
+    icon = support_dir / "rudis.ico"
+    resource_script = support_dir / "rudis.rc"
+    resource = support_dir / "rudis.res"
     write_png_backed_ico(ICON_PNG, icon)
     resource_script.write_text(windows_resource_script(icon, version), encoding="utf-8")
     rc = shutil.which("rc.exe", path=environment.get("PATH"))
@@ -674,7 +689,7 @@ def build_rudis(
     build_env = with_windows_resources(target_env)
     profile = "release" if release else "debug"
     run(windows_build_command(target, release=release), env=build_env)
-    executable = ROOT / "target" / target / profile / f"{BIN_NAME}.exe"
+    executable = target_binary_path(target, profile, f"{BIN_NAME}.exe", env=build_env)
     if not executable.is_file():
         raise BuildError(f"built executable not found: {executable}")
     return executable
@@ -692,7 +707,9 @@ def build_media_worker(
     )
     profile = "release" if release else "debug"
     run(windows_media_worker_build_command(target, release=release), env=target_env)
-    worker = ROOT / "target" / target / profile / f"{MEDIA_WORKER_BIN_NAME}.exe"
+    worker = target_binary_path(
+        target, profile, f"{MEDIA_WORKER_BIN_NAME}.exe", env=target_env
+    )
     if not worker.is_file():
         raise BuildError(f"built media worker executable not found: {worker}")
     return worker
@@ -775,8 +792,9 @@ def build_installer(
     iscc = find_iscc()
     if iscc is None:
         raise BuildError("Inno Setup 6 not found. Install package JRSoftware.InnoSetup.")
-    icon = BUILD_SUPPORT_DIR / "rudis.ico"
-    script = BUILD_SUPPORT_DIR / "rudis.iss"
+    support_dir = build_support_dir(env=environment)
+    icon = support_dir / "rudis.ico"
+    script = support_dir / "rudis.iss"
     script.write_text(
         inno_setup_script(
             executable,
@@ -999,6 +1017,40 @@ def self_test() -> None:
             "--release",
         ]:
             raise BuildError("Windows media worker build command self-test failed")
+
+        abs_target = (root / "custom-target").resolve()
+        target_dir_cases = (
+            ("unset", {}, ROOT / "target"),
+            ("empty", {"CARGO_TARGET_DIR": ""}, ROOT / "target"),
+            ("whitespace", {"CARGO_TARGET_DIR": "   \t "}, ROOT / "target"),
+            ("relative", {"CARGO_TARGET_DIR": "custom-target"}, ROOT / "custom-target"),
+            ("absolute", {"CARGO_TARGET_DIR": str(abs_target)}, abs_target),
+        )
+        for label, env_case, expected_base in target_dir_cases:
+            if build_support_dir(env=env_case) != expected_base / "rudis-windows-resources":
+                raise BuildError(f"build_support_dir self-test failed for {label}")
+            if (
+                target_binary_path(
+                    DEFAULT_TARGET, "release", f"{BIN_NAME}.exe", env=env_case
+                )
+                != expected_base / DEFAULT_TARGET / "release" / f"{BIN_NAME}.exe"
+            ):
+                raise BuildError(f"target_binary_path (main) self-test failed for {label}")
+            if (
+                target_binary_path(
+                    DEFAULT_TARGET,
+                    "release",
+                    f"{MEDIA_WORKER_BIN_NAME}.exe",
+                    env=env_case,
+                )
+                != expected_base
+                / DEFAULT_TARGET
+                / "release"
+                / f"{MEDIA_WORKER_BIN_NAME}.exe"
+            ):
+                raise BuildError(
+                    f"target_binary_path (worker) self-test failed for {label}"
+                )
     build_plan_self_test()
     windows_msvc_capture_smoke_test()
     log("self-test passed")

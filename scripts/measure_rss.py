@@ -22,13 +22,24 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+try:
+    from build_common import cargo_target_dir
+except ModuleNotFoundError:  # pragma: no cover - package import fallback
+    from scripts.build_common import cargo_target_dir
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = REPO_ROOT / "target" / "release" / "rudis-desktop"
 IDLE_SECONDS = 3.0
 POLL_S = 0.1
 STOP_TIMEOUT_S = 5.0
 SMAPS_FIELDS = ("Rss", "Pss", "Private_Dirty")
 METRICS = ("VmRSS", *SMAPS_FIELDS)
+
+
+def default_binary(
+    root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    return cargo_target_dir(root, env=env) / "release" / "rudis-desktop"
 
 
 class RunFailure(Exception):
@@ -189,7 +200,39 @@ def _self_test_app_root_isolation() -> None:
             raise RunFailure("self-test (explicit) external RUDIS_APP_ROOT was unexpectedly removed")
 
 
+def _self_test_cargo_target_dir() -> None:
+    abs_target = (REPO_ROOT / "custom-abs-target").resolve()
+    cases = (
+        ("unset", {}, REPO_ROOT / "target"),
+        ("empty", {"CARGO_TARGET_DIR": ""}, REPO_ROOT / "target"),
+        ("whitespace", {"CARGO_TARGET_DIR": "  \t\n "}, REPO_ROOT / "target"),
+        ("relative", {"CARGO_TARGET_DIR": "custom/target"}, REPO_ROOT / "custom" / "target"),
+        ("absolute", {"CARGO_TARGET_DIR": str(abs_target)}, abs_target),
+    )
+    for label, env_case, expected_base in cases:
+        expected = expected_base / "release" / "rudis-desktop"
+        actual = default_binary(REPO_ROOT, env=env_case)
+        if actual != expected:
+            raise RunFailure(
+                f"self-test CARGO_TARGET_DIR ({label}) expected {expected}, got {actual}"
+            )
+    previous = os.environ.get("CARGO_TARGET_DIR")
+    try:
+        os.environ["CARGO_TARGET_DIR"] = str(abs_target)
+        if default_binary() != abs_target / "release" / "rudis-desktop":
+            raise RunFailure("self-test dynamic CARGO_TARGET_DIR lookup failed")
+        os.environ["CARGO_TARGET_DIR"] = "   "
+        if default_binary() != REPO_ROOT / "target" / "release" / "rudis-desktop":
+            raise RunFailure("self-test dynamic whitespace CARGO_TARGET_DIR fallback failed")
+    finally:
+        if previous is None:
+            os.environ.pop("CARGO_TARGET_DIR", None)
+        else:
+            os.environ["CARGO_TARGET_DIR"] = previous
+
+
 def self_test() -> None:
+    _self_test_cargo_target_dir()
     if sys.platform.startswith("linux"):
         current = sample(os.getpid())
         for metric in METRICS:
@@ -216,8 +259,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "binary",
         nargs="?",
-        default=str(DEFAULT_BIN),
-        help="rudis-desktop binary (default: release build)",
+        default=None,
+        help="rudis-desktop binary (default: release build in CARGO_TARGET_DIR or target/)",
     )
     parser.add_argument(
         "--runs",
@@ -256,7 +299,7 @@ def main(argv: list[str]) -> int:
         print("measure_rss: Linux /proc is required", file=sys.stderr)
         return 1
 
-    binary = Path(args.binary)
+    binary = Path(args.binary) if args.binary is not None else default_binary()
     if not binary.is_file():
         print(
             f"rudis-desktop binary not found at {binary}; build it first with `make build-desktop`",

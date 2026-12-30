@@ -9,7 +9,9 @@ import sys
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Callable, Iterable, Sequence, TextIO
+from typing import Callable, Iterable, Mapping, Sequence, TextIO
+
+ROOT = Path(__file__).resolve().parents[1]
 
 try:
     import tomllib
@@ -102,6 +104,21 @@ def parse_cargo_version(manifest_text: str) -> str | None:
     header = manifest_text.split("[dependencies]", 1)[0]
     match = re.search(r'^version\s*=\s*"([^"]+)"', header, re.MULTILINE)
     return match.group(1) if match else None
+
+
+def cargo_target_dir(
+    root: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve Cargo's target directory from CARGO_TARGET_DIR with fallback to root/target."""
+    source = os.environ if env is None else env
+    raw = source.get("CARGO_TARGET_DIR")
+    if raw is not None:
+        stripped = raw.strip()
+        if stripped:
+            path = Path(stripped)
+            return path if path.is_absolute() else root / path
+    return root / "target"
 
 
 def read_cargo_version(root: Path, package_manifest: Path | None = None) -> str:
@@ -381,11 +398,28 @@ def self_test() -> None:
     if menu_plan.package or menu_plan.run_after_build:
         raise PlanError("interactive plan confirmation self-test failed")
 
+    abs_target = (ROOT / "custom-abs-target").resolve()
+    if cargo_target_dir(ROOT, env={}) != ROOT / "target":
+        raise PlanError("unset CARGO_TARGET_DIR fallback self-test failed")
+    if cargo_target_dir(ROOT, env={"CARGO_TARGET_DIR": ""}) != ROOT / "target":
+        raise PlanError("empty CARGO_TARGET_DIR fallback self-test failed")
+    if cargo_target_dir(ROOT, env={"CARGO_TARGET_DIR": "  \t\n "}) != ROOT / "target":
+        raise PlanError("whitespace CARGO_TARGET_DIR fallback self-test failed")
+    if (
+        cargo_target_dir(ROOT, env={"CARGO_TARGET_DIR": "custom-target"})
+        != ROOT / "custom-target"
+    ):
+        raise PlanError("relative CARGO_TARGET_DIR resolution self-test failed")
+    if cargo_target_dir(ROOT, env={"CARGO_TARGET_DIR": str(abs_target)}) != abs_target:
+        raise PlanError("absolute CARGO_TARGET_DIR resolution self-test failed")
+
 
 __all__ = [
     "BuildPlan",
     "MenuChoice",
     "PlanError",
+    "ROOT",
+    "cargo_target_dir",
     "choose",
     "confirm",
     "default_build_plan",
