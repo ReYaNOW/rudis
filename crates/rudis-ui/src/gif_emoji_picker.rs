@@ -403,10 +403,14 @@ impl GifEmojiPickerState {
             || search_dispatched
     }
 
-    pub fn has_active_animations(&self) -> bool {
+    pub fn has_smooth_animations(&self) -> bool {
         self.gif_scroll.is_animating()
             || self.emoji_scroll.is_animating()
             || self.search_input.is_animating()
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.has_smooth_animations()
             || !self.visible_animated_keys.is_empty()
             || self.pending_gif_search_at.is_some()
     }

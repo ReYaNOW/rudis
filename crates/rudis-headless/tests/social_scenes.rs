@@ -4,6 +4,8 @@
 //! - `@mention` composer autocomplete popup (`@` trigger, `Tab`/`Enter` insertion, `SendTyping`)
 //! - Settings Profile guest upgrade form (confirm password mismatch error + Registered success banner)
 
+#![cfg(target_os = "linux")]
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 

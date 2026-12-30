@@ -313,14 +313,16 @@ impl ChatFeedState {
             || self.picker.has_active_animations()
     }
 
-    /// Returns `true` when smooth scroll or composer scroll animation is active (excludes GIFs).
+    /// Returns `true` when smooth scroll or composer/picker scroll animation is active (excludes GIFs).
     pub fn has_smooth_animations(&self) -> bool {
-        self.scroll.is_animating() || self.composer.is_animating()
+        self.scroll.is_animating()
+            || self.composer.is_animating()
+            || self.picker.has_smooth_animations()
     }
 
     /// Returns the delay until the next animation wake-up is needed, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
-        if self.scroll.is_animating() || self.composer.is_animating() {
+        if self.has_smooth_animations() {
             return Some(std::time::Duration::from_millis(4));
         }
         let mut min_wake = self.picker.next_animation_wake();
