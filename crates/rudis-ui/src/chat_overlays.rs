@@ -692,7 +692,7 @@ pub(crate) fn render_emoji_picker(
     let s = safe_scale(viewport.scale);
     let cols = 8usize;
     let rows = 8usize;
-    let cell = 34.0;
+    let cell = 40.0;
     let pad = 12.0;
     let header_h = 28.0;
     let pw = cols as f32 * cell + pad * 2.0;
@@ -739,7 +739,7 @@ pub(crate) fn render_emoji_picker(
             list.rounded_rect(cr, [6.0; 4], Color::hex(0x3E4152));
         }
         let mut ep = Paragraph::new(Wrap::Words);
-        ep.push(emoji, TextStyle::sans(18.0, palette::TEXT));
+        ep.push(emoji, TextStyle::sans(24.0, palette::TEXT));
         ep.layout(ts, cell, s);
         let ex = round_px(cr.x + (cr.w - ep.max_line_width_px() / s) * 0.5, s) / s;
         let ey = round_px(cr.y + (cr.h - ep.height_px() as f32 / s) * 0.5, s) / s;
@@ -1058,8 +1058,8 @@ pub(crate) fn render_composer_bar(
         );
     }
 
-    let row_h = 44.0;
-    let icon_btn_sz = 38.0;
+    let row_h = 46.0;
+    let icon_btn_sz = 42.0;
     let bar_y = if has_banner {
         let content_top = rect.y + 32.0;
         let rem_h = (rect.bottom() - content_top).max(row_h);
@@ -1107,7 +1107,7 @@ pub(crate) fn render_composer_bar(
         icons,
         attach_r,
         Icon::Clip,
-        (18.0, 8.0),
+        (22.0, 8.0),
         IconPillStyle {
             hovered: attach_hovered,
             pressed: false,
@@ -1126,7 +1126,7 @@ pub(crate) fn render_composer_bar(
         icons,
         emoji_r,
         Icon::Smile,
-        (18.0, 8.0),
+        (22.0, 8.0),
         IconPillStyle {
             hovered: emoji_hovered,
             pressed: false,

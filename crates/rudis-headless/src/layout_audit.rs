@@ -658,11 +658,12 @@ fn audit_settings_animation(vp: Viewport, ctx: &mut AuditCtx<'_>) {
 }
 
 /// Runs the centralized CPU layout, overflow, button-fit, lightbox-geometry, and
-/// animation audit across both QHD (`2560x1440 @ 1.333`) and compact (`1280x720 @ 1.0`)
-/// viewports for all Rudis UI screens.
+/// animation audit across QHD (`2560x1440 @ 1.333`), zoomed QHD (`2560x1440 @ 1.533`),
+/// and compact (`1280x720 @ 1.0`) viewports for all Rudis UI screens.
 pub fn run_all_screen_audits() -> Vec<AuditViolation> {
     let viewports = [
         Viewport::new(2560, 1440, 1.333),
+        Viewport::new(2560, 1440, 1.533),
         Viewport::new(1280, 720, 1.0),
     ];
     let mut violations = Vec::new();

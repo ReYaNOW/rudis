@@ -263,7 +263,7 @@ impl SidebarState {
             )
         });
 
-        let pbtn = 34.0;
+        let pbtn = 36.0;
         let pbtn_y = snap_dp(profile_y + (PROFILE_BAR_HEIGHT_DP - pbtn) * 0.5, s);
         let settings_rect = snap_rect(Rect::new(panel.right() - pad - pbtn, pbtn_y, pbtn, pbtn), s);
         let deafen_rect = snap_rect(
@@ -998,7 +998,7 @@ impl SidebarState {
             icons,
             layout.mute_rect,
             if muted { Icon::MicOff } else { Icon::Mic },
-            (19.0, 8.0),
+            (21.0, 8.0),
             IconPillStyle {
                 hovered: !muted && mute_hovered,
                 pressed: !muted && mute_pressed,
@@ -1031,7 +1031,7 @@ impl SidebarState {
             } else {
                 Icon::Headphones
             },
-            (19.0, 8.0),
+            (21.0, 8.0),
             IconPillStyle {
                 hovered: !deafened && deafen_hovered,
                 pressed: !deafened && deafen_pressed,
@@ -1050,7 +1050,7 @@ impl SidebarState {
             icons,
             layout.settings_rect,
             Icon::Settings,
-            (19.0, 8.0),
+            (21.0, 8.0),
             IconPillStyle {
                 hovered: settings_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::Settings),

@@ -36,6 +36,10 @@ use winit::window::{CursorIcon, UserAttentionType, WindowId};
 
 const DEFAULT_WIDTH: f64 = 1120.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
+const DEFAULT_UI_ZOOM: f32 = 1.15;
+const MIN_UI_ZOOM: f32 = 0.85;
+const MAX_UI_ZOOM: f32 = 1.50;
+const UI_ZOOM_STEP: f32 = 0.05;
 const SCROLL_LINE_STEP_DP: f32 = 40.0;
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -353,6 +357,51 @@ fn translate_key(event: &KeyEvent) -> Option<UiKeyCode> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiZoomAction {
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+fn detect_ui_zoom_shortcut(event: &KeyEvent, modifiers: Modifiers) -> Option<UiZoomAction> {
+    if !(modifiers.ctrl || modifiers.meta) || modifiers.alt {
+        return None;
+    }
+    if let PhysicalKey::Code(code) = event.physical_key {
+        match code {
+            WinitPhysicalKey::Equal | WinitPhysicalKey::NumpadAdd => {
+                return Some(UiZoomAction::ZoomIn);
+            }
+            WinitPhysicalKey::Minus | WinitPhysicalKey::NumpadSubtract => {
+                return Some(UiZoomAction::ZoomOut);
+            }
+            WinitPhysicalKey::Digit0 | WinitPhysicalKey::Numpad0 => {
+                return Some(UiZoomAction::Reset);
+            }
+            _ => {}
+        }
+    }
+    if let Key::Character(text) = &event.logical_key {
+        match text.as_str() {
+            "=" | "+" => return Some(UiZoomAction::ZoomIn),
+            "-" | "_" => return Some(UiZoomAction::ZoomOut),
+            "0" => return Some(UiZoomAction::Reset),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn apply_zoom_step(current: f32, action: UiZoomAction) -> f32 {
+    let raw = match action {
+        UiZoomAction::ZoomIn => current + UI_ZOOM_STEP,
+        UiZoomAction::ZoomOut => current - UI_ZOOM_STEP,
+        UiZoomAction::Reset => DEFAULT_UI_ZOOM,
+    };
+    ((raw * 20.0).round() / 20.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
+
 fn extract_printable_text(event: &KeyEvent, raw_modifiers: ModifiersState) -> Option<String> {
     if !rudis_platform::text_input_modifiers_allowed(raw_modifiers) {
         return None;
@@ -544,6 +593,8 @@ struct RudisDesktopApp {
     hidden_to_tray: bool,
     raw_modifiers: ModifiersState,
     modifiers: Modifiers,
+    ui_zoom: f32,
+    cursor_physical: Option<(f64, f64)>,
     cursor_dp: (f32, f32),
     last_cursor: UiCursor,
     redraw_needed: bool,
@@ -598,6 +649,8 @@ impl RudisDesktopApp {
             hidden_to_tray: false,
             raw_modifiers: ModifiersState::empty(),
             modifiers: Modifiers::default(),
+            ui_zoom: DEFAULT_UI_ZOOM,
+            cursor_physical: None,
             cursor_dp: (0.0, 0.0),
             last_cursor: UiCursor::Default,
             redraw_needed: true,
@@ -616,13 +669,34 @@ impl RudisDesktopApp {
     }
 
     fn current_scale(&self) -> f32 {
-        self.runtime
+        let os_scale = self
+            .runtime
             .as_ref()
             .map(|r| {
                 let s = r.window.scale_factor() as f32;
                 if s.is_finite() && s > 0.0 { s } else { 1.0 }
             })
-            .unwrap_or(1.0)
+            .unwrap_or(1.0);
+        os_scale * self.ui_zoom
+    }
+
+    fn apply_ui_zoom(&mut self, event_loop: &ActiveEventLoop, action: UiZoomAction) {
+        let next = apply_zoom_step(self.ui_zoom, action);
+        if (next - self.ui_zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.ui_zoom = next;
+        let scale = self.current_scale();
+        if let Some((px, py)) = self.cursor_physical {
+            let x_dp = px as f32 / scale;
+            let y_dp = py as f32 / scale;
+            self.cursor_dp = (x_dp, y_dp);
+            self.dispatch_ui_event(event_loop, UiInputEvent::MouseMove { x_dp, y_dp });
+        }
+        self.redraw_needed = true;
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.window.request_redraw();
+        }
     }
 
     fn sync_snapshot_from_core(&mut self) -> bool {
@@ -853,6 +927,7 @@ impl RudisDesktopApp {
         self.sync_snapshot_from_core();
         self.core.poll_video_frames(&mut self.ui);
 
+        let scale = self.current_scale();
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
@@ -860,7 +935,6 @@ impl RudisDesktopApp {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let scale = runtime.window.scale_factor() as f32;
         let viewport = Viewport::new(size.width, size.height, scale);
         self.ui.render(
             &mut self.draw_list,
@@ -1015,6 +1089,10 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.current_scale();
+                if let Some((px, py)) = self.cursor_physical {
+                    self.cursor_dp = (px as f32 / scale, py as f32 / scale);
+                }
                 if let Some(runtime) = self.runtime.as_ref() {
                     runtime.window.request_redraw();
                     self.redraw_needed = true;
@@ -1032,6 +1110,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 self.modifiers = translate_modifiers(mods.state());
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_physical = Some((position.x, position.y));
                 let scale = self.current_scale();
                 let x_dp = position.x as f32 / scale;
                 let y_dp = position.y as f32 / scale;
@@ -1087,6 +1166,10 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 }
                 match event.state {
                     WinitElementState::Pressed => {
+                        if let Some(zoom_action) = detect_ui_zoom_shortcut(&event, self.modifiers) {
+                            self.apply_ui_zoom(event_loop, zoom_action);
+                            return;
+                        }
                         if let Some(key) = translate_key(&event) {
                             self.dispatch_ui_event(
                                 event_loop,

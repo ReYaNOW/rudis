@@ -41,7 +41,7 @@ use crate::{
 };
 
 const HEADER_H: f32 = 52.0;
-const COMPOSER_MIN_H: f32 = 66.0;
+const COMPOSER_MIN_H: f32 = 68.0;
 const MESSAGE_GAP_GROUPED_DP: f32 = 3.0;
 const MESSAGE_GAP_NEW_GROUP_DP: f32 = 14.0;
 const OVERSCAN_DP: f32 = 220.0;
