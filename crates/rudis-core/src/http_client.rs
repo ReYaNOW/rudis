@@ -15,9 +15,8 @@ use rudis_proto::{
     MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
     StartCallRequest, StartCallResponse, TelemetryBatchRequest, TelemetryBatchResponse,
-    UpdateAdminSettingsRequest, UpdateAdminUserRequest,
-    UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
-    UserSummaryDto, WsTicketResponse,
+    UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
+    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;

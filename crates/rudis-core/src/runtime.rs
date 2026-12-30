@@ -16,8 +16,8 @@ use rudis_proto::{
     FavoriteGifDto, GifSearchResponse, GuestLoginRequest, ImportGifRequest, LinkPreviewDto,
     LoginRequest, MarkReadRequest, MessageDto, MessagesPageResponse, MessagesQuery,
     MuteChatRequest, RegisterRequest, SearchMessagesQuery, SendMessageRequest, ServerWsFrame,
-    TelemetryEventKind,
-    UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
+    TelemetryEventKind, UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest,
+    UpgradeGuestRequest,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
