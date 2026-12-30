@@ -1994,3 +1994,308 @@ async fn dismiss_update_rules_and_last_update_error_surface() {
     .await;
     assert_eq!(snap_err3.auth_error, None);
 }
+
+#[tokio::test]
+async fn pending_last_update_error_does_not_poison_subsequent_server_checks() {
+    let tmp = TempDirGuard::new("rudis-i1-last-err");
+    let artifact = b"update-artifact-i1".to_vec();
+
+    let server_404 = Arc::new(MockUpdateServer::new("No Updates"));
+    server_404.set_manifest(ManifestBehavior::NotFound);
+    let url_404 = spawn_server(Arc::clone(&server_404)).await;
+
+    let server_avail = Arc::new(MockUpdateServer::new("Other Avail"));
+    server_avail.set_manifest(ManifestBehavior::Json(make_manifest(
+        AppVersion::new(0, 2, 0),
+        None,
+        "linux-x86_64",
+        &artifact,
+    )));
+    let url_avail = spawn_server(Arc::clone(&server_avail)).await;
+
+    // Case A: default_server_url = None -> last_update_error surfaces once in auth_error,
+    // subsequent Login to another server with Available must show Available (not Failed).
+    let runtime_none = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: None,
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(
+                MockUpdateInstaller::new(
+                    tmp.path().to_path_buf(),
+                    CoreUpdateTargetAccess::Writable,
+                )
+                .with_last_error("Stale rollback error"),
+            ),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    wait_for(&runtime_none, Duration::from_secs(3), |s| {
+        s.auth_error.as_deref() == Some("Stale rollback error")
+    })
+    .await;
+
+    runtime_none.send_command(CoreCommand::Login {
+        server_url: url_avail.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    let snap_none = wait_for(&runtime_none, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.update != UpdateUiState::Idle
+    })
+    .await;
+    assert!(
+        matches!(&snap_none.update, UpdateUiState::Available { info, .. } if !info.mandatory),
+        "expected Available (not Failed), got {:?}",
+        snap_none.update
+    );
+    drop(runtime_none);
+
+    // Case B: stored session + 404 -> status_banner surfaces error once; after Logout + Login
+    // to another server with Available, update state must be Available (not Failed).
+    let secrets_stored = Arc::new(InMemorySecretStore::new());
+    save_stored_session(&secrets_stored, &url_404);
+    let runtime_stored = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        secrets_stored,
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(
+                MockUpdateInstaller::new(
+                    tmp.path().to_path_buf(),
+                    CoreUpdateTargetAccess::Writable,
+                )
+                .with_last_error("Stale rollback error"),
+            ),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    wait_for(&runtime_stored, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+            && s.status_banner.as_deref() == Some("Stale rollback error")
+    })
+    .await;
+
+    runtime_stored.send_command(CoreCommand::Logout);
+    wait_for(&runtime_stored, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+
+    runtime_stored.send_command(CoreCommand::Login {
+        server_url: url_avail.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    let snap_stored = wait_for(&runtime_stored, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.update != UpdateUiState::Idle
+    })
+    .await;
+    assert!(
+        matches!(&snap_stored.update, UpdateUiState::Available { info, .. } if !info.mandatory),
+        "expected Available (not Failed) after stored-session restore, got {:?}",
+        snap_stored.update
+    );
+    drop(runtime_stored);
+
+    // Case C: logged-out startup with hanging default server; user logs into a different server
+    // before startup check completes -> different server must see Available (not Failed).
+    let server_hang = Arc::new(MockUpdateServer::new("Hanging Default"));
+    server_hang.set_manifest(ManifestBehavior::Hang);
+    let url_hang = spawn_server(Arc::clone(&server_hang)).await;
+
+    let runtime_other = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: Some(url_hang),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(
+                MockUpdateInstaller::new(
+                    tmp.path().to_path_buf(),
+                    CoreUpdateTargetAccess::Writable,
+                )
+                .with_last_error("Stale rollback error"),
+            ),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    wait_for(&runtime_other, Duration::from_secs(3), |s| {
+        s.auth_error.as_deref() == Some("Stale rollback error")
+    })
+    .await;
+
+    runtime_other.send_command(CoreCommand::Login {
+        server_url: url_avail.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    let snap_other = wait_for(&runtime_other, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.update != UpdateUiState::Idle
+    })
+    .await;
+    assert!(
+        matches!(&snap_other.update, UpdateUiState::Available { info, .. } if !info.mandatory),
+        "expected Available (not Failed) on different server pre-login check, got {:?}",
+        snap_other.update
+    );
+    drop(runtime_other);
+
+    // Case D: logged-out startup with default server returning 404 completes ->
+    // subsequent Login to another server with Available must show Available (not Failed).
+    let runtime_bg_404 = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: Some(url_404),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(
+                MockUpdateInstaller::new(
+                    tmp.path().to_path_buf(),
+                    CoreUpdateTargetAccess::Writable,
+                )
+                .with_last_error("Stale rollback error"),
+            ),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    wait_for(&runtime_bg_404, Duration::from_secs(3), |s| {
+        s.auth_error.as_deref() == Some("Stale rollback error") && s.server_info.is_some()
+    })
+    .await;
+
+    runtime_bg_404.send_command(CoreCommand::Login {
+        server_url: url_avail,
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    let snap_bg_404 = wait_for(&runtime_bg_404, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.update != UpdateUiState::Idle
+    })
+    .await;
+    assert!(
+        matches!(&snap_bg_404.update, UpdateUiState::Available { info, .. } if !info.mandatory),
+        "expected Available (not Failed) after bg 404 startup check, got {:?}",
+        snap_bg_404.update
+    );
+}
+
+#[tokio::test]
+async fn switching_back_to_previously_checked_server_clears_other_server_mandatory_modal() {
+    let tmp = TempDirGuard::new("rudis-i2-switch-back");
+    let artifact = b"update-artifact-i2".to_vec();
+
+    let server_a = Arc::new(MockUpdateServer::new("Server A"));
+    server_a.set_manifest(ManifestBehavior::NotFound);
+    let url_a = spawn_server(Arc::clone(&server_a)).await;
+
+    let server_b = Arc::new(MockUpdateServer::new("Server B"));
+    server_b.set_manifest(ManifestBehavior::Json(make_manifest(
+        AppVersion::new(2, 0, 0),
+        Some(AppVersion::new(1, 0, 0)),
+        "linux-x86_64",
+        &artifact,
+    )));
+    let url_b = spawn_server(Arc::clone(&server_b)).await;
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: Some(url_a.clone()),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(MockUpdateInstaller::new(
+                tmp.path().to_path_buf(),
+                CoreUpdateTargetAccess::Writable,
+            )),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Step 1: Login to server A so checked_server_url is cached to server A, then Logout.
+    runtime.send_command(CoreCommand::Login {
+        server_url: url_a.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+    let hits_before = server_a.manifest_hits.load(Ordering::SeqCst);
+
+    runtime.send_command(CoreCommand::Logout);
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+
+    // Step 2: Login to server B -> blocked with Mandatory update modal.
+    runtime.send_command(CoreCommand::Login {
+        server_url: url_b,
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    wait_for(
+        &runtime,
+        Duration::from_secs(3),
+        |s| matches!(&s.update, UpdateUiState::Available { info, .. } if info.mandatory),
+    )
+    .await;
+
+    // Step 3: Without DismissUpdate, login back to server A -> must clear server B's modal
+    // and re-check server A instead of hitting a stale fast-path.
+    runtime.send_command(CoreCommand::Login {
+        server_url: url_a,
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    let snap = wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+    assert_eq!(
+        snap.update,
+        UpdateUiState::Idle,
+        "server B mandatory modal must be cleared when switching back to server A"
+    );
+    assert!(
+        server_a.manifest_hits.load(Ordering::SeqCst) > hits_before,
+        "server A must be re-checked after leaving fast-path for server B"
+    );
+}

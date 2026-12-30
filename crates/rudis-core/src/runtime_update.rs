@@ -289,6 +289,8 @@ impl CoreWorker {
                 self.commit();
             }
             self.spawn_background_startup_tasks(default_url);
+        } else {
+            self.update.pending_last_update_error = None;
         }
 
         true
@@ -336,6 +338,7 @@ impl CoreWorker {
                         self.state.auth_phase = AuthPhase::LoggedOut;
                         self.apply_mandatory_unsupported(server_url, &manifest, false);
                         self.surface_pending_last_error_for_logged_out();
+                        self.update.pending_last_update_error = None;
                         self.commit();
                     }
                     UpdateEvaluation::UpToDate => {
@@ -394,6 +397,8 @@ impl CoreWorker {
                     outcome,
                 });
             });
+        } else {
+            self.update.pending_last_update_error = None;
         }
 
         let (probe_cancel_tx, mut probe_cancel_rx) = watch::channel(false);
@@ -441,6 +446,15 @@ impl CoreWorker {
         }
 
         self.cancel_background_startup_checks();
+        self.update.checked_server_url = None;
+        let default_key = self
+            .config
+            .default_server_url
+            .as_deref()
+            .and_then(normalize_server_key);
+        if target_key != default_key {
+            self.update.pending_last_update_error = None;
+        }
         if self.state.update != UpdateUiState::Idle {
             self.cancel_active_download_internal();
             self.update.active_offer = None;
@@ -457,11 +471,6 @@ impl CoreWorker {
 
         let has_stored_session =
             AppState::load_stored_session(self.secret_store.as_ref()).is_some();
-        let default_key = self
-            .config
-            .default_server_url
-            .as_deref()
-            .and_then(normalize_server_key);
         let can_switch_server = !has_stored_session && target_key != default_key;
 
         match outcome {
@@ -504,12 +513,14 @@ impl CoreWorker {
                         self.state.restoring_session = false;
                         self.state.server_url = server_url.to_string();
                         self.state.auth_error = None;
+                        self.update.pending_last_update_error = None;
                         self.apply_mandatory_unsupported(server_url, &manifest, can_switch_server);
                         self.commit();
                         PreLoginCheckResult::Blocked
                     }
                     UpdateEvaluation::UpToDate => {
                         self.update.checked_server_url = target_key;
+                        self.update.pending_last_update_error = None;
                         self.update.active_offer = None;
                         self.set_update_state(UpdateUiState::Idle);
                         self.commit();
@@ -519,12 +530,14 @@ impl CoreWorker {
             }
             ManifestFetchOutcome::NotConfigured => {
                 self.update.checked_server_url = target_key;
+                self.update.pending_last_update_error = None;
                 self.update.active_offer = None;
                 self.set_update_state(UpdateUiState::Idle);
                 self.commit();
                 PreLoginCheckResult::Proceed
             }
             ManifestFetchOutcome::SkippedInsecureHttp => {
+                self.update.pending_last_update_error = None;
                 self.update.active_offer = None;
                 self.set_update_state(UpdateUiState::Idle);
                 self.commit();
@@ -536,6 +549,7 @@ impl CoreWorker {
                     reason = %reason,
                     "pre-login update manifest check failed open"
                 );
+                self.update.pending_last_update_error = None;
                 self.update.active_offer = None;
                 self.set_update_state(UpdateUiState::Idle);
                 self.commit();
@@ -592,19 +606,25 @@ impl CoreWorker {
                                 self.commit();
                             }
                             UpdateEvaluation::MandatoryUnsupportedPlatform => {
+                                self.update.pending_last_update_error = None;
                                 self.apply_mandatory_unsupported(&server_url, &manifest, false);
                                 self.commit();
                             }
                             UpdateEvaluation::UpToDate => {
+                                self.update.pending_last_update_error = None;
                                 self.update.checked_server_url = normalize_server_key(&server_url);
                             }
                         }
                     }
                     ManifestFetchOutcome::NotConfigured => {
+                        self.update.pending_last_update_error = None;
                         self.update.checked_server_url = normalize_server_key(&server_url);
                     }
-                    ManifestFetchOutcome::SkippedInsecureHttp => {}
+                    ManifestFetchOutcome::SkippedInsecureHttp => {
+                        self.update.pending_last_update_error = None;
+                    }
                     ManifestFetchOutcome::Failed(reason) => {
+                        self.update.pending_last_update_error = None;
                         tracing::warn!(
                             server_url = %server_url,
                             reason = %reason,
@@ -1278,7 +1298,7 @@ impl CoreWorker {
     }
 
     fn surface_pending_last_error_post_restore(&mut self) {
-        let Some(err) = self.update.pending_last_update_error.clone() else {
+        let Some(err) = self.update.pending_last_update_error.take() else {
             return;
         };
         if self.state.auth_phase == AuthPhase::Authenticated {
