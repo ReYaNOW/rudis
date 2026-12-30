@@ -5,6 +5,8 @@
 //! notifier / tray host, [`TrayHandle`] degrades cleanly to an inactive no-op
 //! handle without errors or panics.
 
+use std::sync::{Arc, Mutex, mpsc};
+
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -31,6 +33,17 @@ pub struct TrayHandle {
     show_id: MenuId,
     quit_id: MenuId,
     base_tooltip: String,
+    wake_rx: Option<mpsc::Receiver<TrayCommand>>,
+    has_custom_handlers: bool,
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        if self.has_custom_handlers {
+            MenuEvent::set_event_handler(None);
+            TrayIconEvent::set_event_handler(Option::<fn(TrayIconEvent)>::None);
+        }
+    }
 }
 
 impl TrayHandle {
@@ -41,6 +54,18 @@ impl TrayHandle {
     /// platform tray service is unavailable.
     pub fn new(tooltip: impl Into<String>) -> Self {
         Self::new_with_headless(crate::is_headless(), tooltip)
+    }
+
+    /// Creates a system tray icon that delivers [`TrayCommand`]s via an internal
+    /// channel and invokes `on_wake` whenever a command arrives.
+    ///
+    /// Degrades cleanly to an inactive handle in headless mode or when the
+    /// platform tray service is unavailable.
+    pub fn new_with_wake<F>(tooltip: impl Into<String>, on_wake: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        Self::new_with_headless_and_wake(crate::is_headless(), tooltip, on_wake)
     }
 
     /// Creates an explicitly headless (inactive) tray handle that never touches
@@ -62,6 +87,8 @@ impl TrayHandle {
                 show_id,
                 quit_id,
                 base_tooltip,
+                wake_rx: None,
+                has_custom_handlers: false,
             };
         }
 
@@ -71,6 +98,60 @@ impl TrayHandle {
             show_id,
             quit_id,
             base_tooltip,
+            wake_rx: None,
+            has_custom_handlers: false,
+        }
+    }
+
+    /// Creates a wake-enabled tray handle honoring an explicit headless override
+    /// in addition to the process-wide headless policy.
+    pub fn new_with_headless_and_wake<F>(
+        headless: bool,
+        tooltip: impl Into<String>,
+        on_wake: F,
+    ) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let base_tooltip = tooltip.into();
+        let show_id = MenuId::new(SHOW_ITEM_ID);
+        let quit_id = MenuId::new(QUIT_ITEM_ID);
+
+        if headless || crate::is_headless() {
+            return Self {
+                icon: None,
+                show_id,
+                quit_id,
+                base_tooltip,
+                wake_rx: None,
+                has_custom_handlers: false,
+            };
+        }
+
+        let icon = try_build_tray_icon(&base_tooltip, &show_id, &quit_id);
+        if icon.is_none() {
+            return Self {
+                icon: None,
+                show_id,
+                quit_id,
+                base_tooltip,
+                wake_rx: None,
+                has_custom_handlers: false,
+            };
+        }
+
+        let (rx, menu_handler, icon_handler) =
+            build_wake_handlers(show_id.clone(), quit_id.clone(), Arc::new(on_wake));
+        MenuEvent::set_event_handler(Some(Arc::new(menu_handler)));
+        TrayIconEvent::set_event_handler(Some(icon_handler));
+
+        Self {
+            icon,
+            show_id,
+            quit_id,
+            base_tooltip,
+            wake_rx: Some(rx),
+            has_custom_handlers: true,
         }
     }
 
@@ -81,18 +162,18 @@ impl TrayHandle {
 
     /// Polls for the next pending tray command, if any.
     pub fn poll_command(&self) -> Option<TrayCommand> {
+        if let Some(rx) = &self.wake_rx {
+            return rx.try_recv().ok();
+        }
         self.icon.as_ref()?;
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
-                return Some(TrayCommand::ShowWindow);
-            }
-            if event.id == self.quit_id {
-                return Some(TrayCommand::Quit);
+            if let Some(cmd) = map_menu_event(&event, &self.show_id, &self.quit_id) {
+                return Some(cmd);
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if is_activate_event(&event) {
-                return Some(TrayCommand::ShowWindow);
+            if let Some(cmd) = map_tray_icon_event(&event) {
+                return Some(cmd);
             }
         }
         None
@@ -117,6 +198,66 @@ impl TrayHandle {
             self.set_tooltip(&label);
         }
     }
+}
+
+fn map_menu_event(event: &MenuEvent, show_id: &MenuId, quit_id: &MenuId) -> Option<TrayCommand> {
+    if event.id == *show_id {
+        Some(TrayCommand::ShowWindow)
+    } else if event.id == *quit_id {
+        Some(TrayCommand::Quit)
+    } else {
+        None
+    }
+}
+
+fn map_tray_icon_event(event: &TrayIconEvent) -> Option<TrayCommand> {
+    if is_activate_event(event) {
+        Some(TrayCommand::ShowWindow)
+    } else {
+        None
+    }
+}
+
+fn dispatch_tray_command(
+    tx: &Mutex<mpsc::Sender<TrayCommand>>,
+    on_wake: &(dyn Fn() + Send + Sync),
+    cmd: TrayCommand,
+) {
+    let sent = tx
+        .lock()
+        .ok()
+        .is_some_and(|sender| sender.send(cmd).is_ok());
+    if sent {
+        on_wake();
+    }
+}
+
+fn build_wake_handlers(
+    show_id: MenuId,
+    quit_id: MenuId,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+) -> (
+    mpsc::Receiver<TrayCommand>,
+    impl Fn(MenuEvent) + Send + Sync + 'static,
+    impl Fn(TrayIconEvent) + Send + Sync + 'static,
+) {
+    let (tx, rx) = mpsc::channel::<TrayCommand>();
+    let menu_tx = Arc::new(Mutex::new(tx));
+    let icon_tx = Arc::clone(&menu_tx);
+    let menu_wake = Arc::clone(&on_wake);
+    let icon_wake = on_wake;
+
+    let menu_handler = move |event: MenuEvent| {
+        if let Some(cmd) = map_menu_event(&event, &show_id, &quit_id) {
+            dispatch_tray_command(&menu_tx, menu_wake.as_ref(), cmd);
+        }
+    };
+    let icon_handler = move |event: TrayIconEvent| {
+        if let Some(cmd) = map_tray_icon_event(&event) {
+            dispatch_tray_command(&icon_tx, icon_wake.as_ref(), cmd);
+        }
+    };
+    (rx, menu_handler, icon_handler)
 }
 
 fn is_activate_event(event: &TrayIconEvent) -> bool {
@@ -168,6 +309,7 @@ fn build_default_icon() -> Option<Icon> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn default_icon_builds_valid_rgba() {
@@ -182,5 +324,81 @@ mod tests {
         tray.set_tooltip("Rudis");
         tray.set_unread_badge(3);
         tray.set_unread_badge(0);
+    }
+
+    #[test]
+    fn headless_tray_with_wake_is_inactive_and_never_wakes() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let tray = TrayHandle::new_with_headless_and_wake(true, "Rudis", move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!tray.is_active());
+        assert_eq!(tray.poll_command(), None);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wake_handlers_deliver_commands_and_invoke_wake() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let show_id = MenuId::new(SHOW_ITEM_ID);
+        let quit_id = MenuId::new(QUIT_ITEM_ID);
+        let (rx, menu_handler, icon_handler) = build_wake_handlers(
+            show_id.clone(),
+            quit_id.clone(),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let tray = TrayHandle {
+            icon: None,
+            show_id: show_id.clone(),
+            quit_id: quit_id.clone(),
+            base_tooltip: "Rudis".to_string(),
+            wake_rx: Some(rx),
+            has_custom_handlers: false,
+        };
+
+        menu_handler(MenuEvent {
+            id: show_id.clone(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
+
+        menu_handler(MenuEvent {
+            id: quit_id.clone(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(tray.poll_command(), Some(TrayCommand::Quit));
+
+        menu_handler(MenuEvent {
+            id: MenuId::new("rudis.tray.unknown"),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(tray.poll_command(), None);
+
+        icon_handler(TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("rudis"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            activation_token: None,
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
+
+        icon_handler(TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("rudis"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            activation_token: None,
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(tray.poll_command(), None);
     }
 }

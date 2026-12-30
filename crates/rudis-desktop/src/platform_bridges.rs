@@ -3,17 +3,20 @@
 //! All disk I/O, secret sealing, notifications, and media engine operations happen on
 //! `rudis-core`'s background worker thread rather than the `winit` UI thread.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
 use std::time::UNIX_EPOCH;
 
 use rudis_core::traits::{
     MediaEngine, NotificationSink, SecretStore, SecretStoreError, StateStorage, StorageError,
     StoredFileEntry, UiWaker,
 };
+use rudis_core::ui_contract::AttachmentLoadState;
 use rudis_platform::notify::DesktopNotifier;
 use rudis_platform::sound::SoundPlayer;
 use rudis_ui::FilePickMode;
@@ -29,6 +32,7 @@ const SECRET_SERVICE_RECORD_PREFIX: &[u8] = b"rudis-secret-service-v1:";
 #[derive(Debug)]
 pub enum DesktopUserEvent {
     CoreWake,
+    TrayWake,
     UnreadBadge(u32),
     ClipboardText(String),
     FilePicked {
@@ -42,6 +46,115 @@ pub enum DesktopUserEvent {
         dest_path: PathBuf,
     },
     Shutdown,
+}
+
+/// Runs a native file dialog on the main thread when required by the platform (macOS),
+/// and always runs the post-selection work (such as disk I/O) on a background thread.
+pub fn dispatch_dialog_then_background<T, D, F>(
+    requires_main_thread: bool,
+    thread_name: &'static str,
+    run_dialog: D,
+    on_selected: F,
+) where
+    T: Send + 'static,
+    D: FnOnce() -> Option<T> + Send + 'static,
+    F: FnOnce(T) + Send + 'static,
+{
+    if requires_main_thread {
+        if let Some(selected) = run_dialog() {
+            let _ = thread::Builder::new()
+                .name(thread_name.to_string())
+                .spawn(move || on_selected(selected));
+        }
+    } else {
+        let _ = thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                if let Some(selected) = run_dialog() {
+                    on_selected(selected);
+                }
+            });
+    }
+}
+
+/// Pending user-initiated attachment save awaiting download completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAttachmentSave {
+    pub dest_path: PathBuf,
+    pub saw_loading: bool,
+}
+
+/// Outcome of registering a user-chosen save destination against current attachment state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveRegistrationOutcome {
+    /// Attachment is already cached locally; copy immediately without re-downloading.
+    CopyNow {
+        rel_path: String,
+        dest_path: PathBuf,
+    },
+    /// Attachment is not ready yet; request a download from core.
+    NeedDownload,
+}
+
+pub fn register_pending_save(
+    pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
+    attachment_id: Uuid,
+    dest_path: PathBuf,
+    current_state: Option<&AttachmentLoadState>,
+) -> SaveRegistrationOutcome {
+    if let Some(AttachmentLoadState::Ready {
+        local_path: Some(rel_path),
+    }) = current_state
+    {
+        pending_saves.remove(&attachment_id);
+        return SaveRegistrationOutcome::CopyNow {
+            rel_path: rel_path.clone(),
+            dest_path,
+        };
+    }
+
+    pending_saves.insert(
+        attachment_id,
+        PendingAttachmentSave {
+            dest_path,
+            saw_loading: false,
+        },
+    );
+    SaveRegistrationOutcome::NeedDownload
+}
+
+pub fn collect_completed_attachment_saves(
+    pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
+    attachment_states: &HashMap<Uuid, AttachmentLoadState>,
+) -> Vec<(Uuid, String, PathBuf)> {
+    if pending_saves.is_empty() {
+        return Vec::new();
+    }
+    let mut ready_to_copy = Vec::new();
+    let mut failed_ids = Vec::new();
+    for (&attachment_id, pending) in pending_saves.iter_mut() {
+        match attachment_states.get(&attachment_id) {
+            Some(AttachmentLoadState::Loading { .. }) => {
+                pending.saw_loading = true;
+            }
+            Some(AttachmentLoadState::Ready {
+                local_path: Some(rel_path),
+            }) => {
+                ready_to_copy.push((attachment_id, rel_path.clone(), pending.dest_path.clone()));
+            }
+            Some(AttachmentLoadState::Failed(_)) if pending.saw_loading => {
+                failed_ids.push(attachment_id);
+            }
+            _ => {}
+        }
+    }
+    for id in failed_ids {
+        pending_saves.remove(&id);
+    }
+    for (attachment_id, _, _) in &ready_to_copy {
+        pending_saves.remove(attachment_id);
+    }
+    ready_to_copy
 }
 
 /// File-backed [`StateStorage`] rooted in `rudis_platform::app_paths().state`.
@@ -686,5 +799,137 @@ mod tests {
         let mut sink = CountingSink(0);
         engine.poll_video_frames(&mut sink);
         assert_eq!(sink.0, 0);
+    }
+
+    #[test]
+    fn native_dialog_routing_respects_main_thread_policy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let main_thread_id = thread::current().id();
+
+        // Main-thread dialog policy (macOS): dialog runs on caller thread, follow-up on worker thread.
+        let (tx_main, rx_main) = mpsc::channel();
+        let (tx_bg, rx_bg) = mpsc::channel();
+        dispatch_dialog_then_background(
+            true,
+            "test-dialog-main",
+            move || {
+                let _ = tx_main.send(thread::current().id());
+                Some(PathBuf::from("/tmp/picked.png"))
+            },
+            move |path| {
+                let _ = tx_bg.send((thread::current().id(), path));
+            },
+        );
+        assert_eq!(
+            rx_main.recv_timeout(Duration::from_secs(2)).unwrap(),
+            main_thread_id
+        );
+        let (bg_tid, picked_path) = rx_bg.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(bg_tid, main_thread_id);
+        assert_eq!(picked_path, PathBuf::from("/tmp/picked.png"));
+
+        // Background dialog policy (Linux/Windows): both dialog and follow-up run off the main thread.
+        let (tx_both, rx_both) = mpsc::channel();
+        dispatch_dialog_then_background(
+            false,
+            "test-dialog-bg",
+            move || Some(thread::current().id()),
+            move |dialog_tid| {
+                let _ = tx_both.send((dialog_tid, thread::current().id()));
+            },
+        );
+        let (dialog_tid, work_tid) = rx_both.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(dialog_tid, main_thread_id);
+        assert_ne!(work_tid, main_thread_id);
+    }
+
+    #[test]
+    fn pending_save_survives_stale_failed_until_loading_and_handles_ready_immediately() {
+        let mut pending = HashMap::new();
+        let att_retry = Uuid::new_v4();
+        let dest_retry = PathBuf::from("/tmp/retry.bin");
+
+        // 1. Stale Failed -> SaveFileChosen -> intermediate stale Failed snapshot -> Loading -> Ready.
+        let stale_failed = AttachmentLoadState::Failed("old network error".to_string());
+        assert_eq!(
+            register_pending_save(
+                &mut pending,
+                att_retry,
+                dest_retry.clone(),
+                Some(&stale_failed)
+            ),
+            SaveRegistrationOutcome::NeedDownload
+        );
+        assert_eq!(pending.get(&att_retry).map(|p| p.saw_loading), Some(false));
+
+        let mut states = HashMap::new();
+        states.insert(att_retry, stale_failed);
+        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(
+            pending.contains_key(&att_retry),
+            "stale Failed before Loading must not discard pending save"
+        );
+
+        states.insert(
+            att_retry,
+            AttachmentLoadState::Loading {
+                progress_pct: Some(50),
+            },
+        );
+        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert_eq!(pending.get(&att_retry).map(|p| p.saw_loading), Some(true));
+
+        states.insert(
+            att_retry,
+            AttachmentLoadState::Ready {
+                local_path: Some("attachments/retry.bin".to_string()),
+            },
+        );
+        let ready = collect_completed_attachment_saves(&mut pending, &states);
+        assert_eq!(
+            ready,
+            vec![(att_retry, "attachments/retry.bin".to_string(), dest_retry)]
+        );
+        assert!(!pending.contains_key(&att_retry));
+
+        // 2. Fresh Failed after Loading clears the pending save.
+        let att_fail = Uuid::new_v4();
+        assert_eq!(
+            register_pending_save(&mut pending, att_fail, PathBuf::from("/tmp/fail.bin"), None),
+            SaveRegistrationOutcome::NeedDownload
+        );
+        states.insert(
+            att_fail,
+            AttachmentLoadState::Loading { progress_pct: None },
+        );
+        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        states.insert(
+            att_fail,
+            AttachmentLoadState::Failed("fresh download error".to_string()),
+        );
+        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(!pending.contains_key(&att_fail));
+
+        // 3. Already Ready at SaveFileChosen copies immediately without queueing a download.
+        let att_cached = Uuid::new_v4();
+        let dest_cached = PathBuf::from("/tmp/cached.bin");
+        let cached_state = AttachmentLoadState::Ready {
+            local_path: Some("attachments/cached.bin".to_string()),
+        };
+        assert_eq!(
+            register_pending_save(
+                &mut pending,
+                att_cached,
+                dest_cached.clone(),
+                Some(&cached_state)
+            ),
+            SaveRegistrationOutcome::CopyNow {
+                rel_path: "attachments/cached.bin".to_string(),
+                dest_path: dest_cached,
+            }
+        );
+        assert!(!pending.contains_key(&att_cached));
     }
 }

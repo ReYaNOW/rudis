@@ -4,10 +4,12 @@ mod platform_bridges;
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
 use platform_bridges::{
-    DesktopUserEvent, EventLoopUiWaker, PlatformNotificationSink, PlatformSecretStore,
-    PlatformStateStorage, create_media_engine,
+    DesktopUserEvent, EventLoopUiWaker, PendingAttachmentSave, PlatformNotificationSink,
+    PlatformSecretStore, PlatformStateStorage, SaveRegistrationOutcome,
+    collect_completed_attachment_saves, create_media_engine, dispatch_dialog_then_background,
+    register_pending_save,
 };
-use rudis_core::ui_contract::{AttachmentLoadState, CoreCommand};
+use rudis_core::ui_contract::CoreCommand;
 use rudis_core::{CoreRuntime, StateStorage};
 use rudis_draw::{DrawList, Executor};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
@@ -38,7 +40,6 @@ const SCROLL_LINE_STEP_DP: f32 = 40.0;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-const TRAY_HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq)]
 struct DesktopConfig {
@@ -149,6 +150,54 @@ fn compute_control_flow(now: Instant, inputs: ControlFlowInputs) -> ControlFlow 
         Some(deadline) => ControlFlow::WaitUntil(deadline),
         None => ControlFlow::Wait,
     }
+}
+
+/// Builds [`ControlFlowInputs`] for the current window and media state.
+///
+/// Even when hidden to the system tray, idle mode returns `next_timer: None`
+/// because tray events wake the `winit` event loop via [`DesktopUserEvent::TrayWake`].
+fn control_flow_inputs_for_state(
+    hidden_to_tray: bool,
+    active_video_streaming: bool,
+    active_call_or_audio: bool,
+    cursor_blink: bool,
+    smoke_deadline: Option<Instant>,
+) -> ControlFlowInputs {
+    ControlFlowInputs {
+        active_video: !hidden_to_tray && active_video_streaming,
+        active_call: !hidden_to_tray && active_call_or_audio,
+        cursor_blink_active: !hidden_to_tray && cursor_blink,
+        next_timer: None,
+        smoke_deadline,
+    }
+}
+
+fn open_pick_file_dialog(sink: &ExternalRequestSink, mode: FilePickMode) -> Option<PathBuf> {
+    match mode {
+        FilePickMode::Image => rudis_platform::pick_file_with_filter(
+            sink,
+            "Выберите изображение",
+            "Images",
+            &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+        ),
+        FilePickMode::File => rudis_platform::pick_file(sink, "Выберите файл"),
+    }
+}
+
+fn read_picked_file_event(mode: FilePickMode, path: &Path) -> Option<DesktopUserEvent> {
+    let bytes = std::fs::read(path).ok()?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime_type = guess_mime_type(path).to_string();
+    Some(DesktopUserEvent::FilePicked {
+        mode,
+        filename,
+        mime_type,
+        bytes,
+    })
 }
 
 /// Reclaims transient `DrawList` capacity and glibc heap pages when transitioning
@@ -413,7 +462,7 @@ struct RudisDesktopApp {
     draw_list: DrawList,
     text_system: TextSystem,
     icons: IconRasterizer,
-    pending_saves: HashMap<Uuid, PathBuf>,
+    pending_saves: HashMap<Uuid, PendingAttachmentSave>,
     last_snapshot_revision: u64,
     was_in_call: bool,
     window_focused: bool,
@@ -503,38 +552,24 @@ impl RudisDesktopApp {
     }
 
     fn flush_completed_attachment_saves(&mut self, snapshot: &rudis_core::AppStateSnapshot) {
-        if self.pending_saves.is_empty() {
-            return;
+        let ready_to_copy = collect_completed_attachment_saves(
+            &mut self.pending_saves,
+            &snapshot.attachment_states,
+        );
+        for (_, rel_path, dest_path) in ready_to_copy {
+            self.spawn_copy_attachment_to_dest(rel_path, dest_path);
         }
-        let mut ready_to_copy = Vec::new();
-        let mut failed_ids = Vec::new();
-        for (&attachment_id, dest_path) in &self.pending_saves {
-            match snapshot.attachment_states.get(&attachment_id) {
-                Some(AttachmentLoadState::Ready {
-                    local_path: Some(rel_path),
-                }) => {
-                    ready_to_copy.push((attachment_id, rel_path.clone(), dest_path.clone()));
+    }
+
+    fn spawn_copy_attachment_to_dest(&self, rel_path: String, dest_path: PathBuf) {
+        let storage = PlatformStateStorage::new(self.storage_root.clone());
+        let _ = thread::Builder::new()
+            .name("rudis-save-copy".to_string())
+            .spawn(move || {
+                if let Ok(Some(bytes)) = storage.read_file(&rel_path) {
+                    let _ = rudis_platform::atomic_write(&dest_path, &bytes);
                 }
-                Some(AttachmentLoadState::Failed(_)) => {
-                    failed_ids.push(attachment_id);
-                }
-                _ => {}
-            }
-        }
-        for id in failed_ids {
-            self.pending_saves.remove(&id);
-        }
-        for (attachment_id, rel_path, dest_path) in ready_to_copy {
-            self.pending_saves.remove(&attachment_id);
-            let storage = PlatformStateStorage::new(self.storage_root.clone());
-            let _ = thread::Builder::new()
-                .name("rudis-save-copy".to_string())
-                .spawn(move || {
-                    if let Ok(Some(bytes)) = storage.read_file(&rel_path) {
-                        let _ = rudis_platform::atomic_write(&dest_path, &bytes);
-                    }
-                });
-        }
+            });
     }
 
     fn dispatch_ui_event(&mut self, event_loop: &ActiveEventLoop, event: UiInputEvent) {
@@ -580,54 +615,44 @@ impl RudisDesktopApp {
     fn spawn_pick_file(&self, mode: FilePickMode) {
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
-        let _ = thread::Builder::new()
-            .name("rudis-pick-file".to_string())
-            .spawn(move || {
-                let picked = match mode {
-                    FilePickMode::Image => rudis_platform::pick_file_with_filter(
-                        &sink,
-                        "Выберите изображение",
-                        "Images",
-                        &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-                    ),
-                    FilePickMode::File => rudis_platform::pick_file(&sink, "Выберите файл"),
-                };
-                let Some(path) = picked else {
-                    return;
-                };
-                let Ok(bytes) = std::fs::read(&path) else {
-                    return;
-                };
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("attachment.bin")
-                    .to_string();
-                let mime_type = guess_mime_type(&path).to_string();
-                let _ = proxy.send_event(DesktopUserEvent::FilePicked {
-                    mode,
-                    filename,
-                    mime_type,
-                    bytes,
-                });
-            });
+        dispatch_dialog_then_background(
+            rudis_platform::native_dialog_requires_main_thread(),
+            "rudis-pick-file",
+            move || open_pick_file_dialog(&sink, mode),
+            move |path| {
+                if let Some(event) = read_picked_file_event(mode, &path) {
+                    let _ = proxy.send_event(event);
+                }
+            },
+        );
     }
 
     fn spawn_save_file(&self, suggested_name: String, attachment_id: Uuid) {
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
-        let _ = thread::Builder::new()
-            .name("rudis-save-file".to_string())
-            .spawn(move || {
-                if let Some(dest_path) =
-                    rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
-                {
-                    let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
-                        attachment_id,
-                        dest_path,
-                    });
-                }
-            });
+        if rudis_platform::native_dialog_requires_main_thread() {
+            if let Some(dest_path) =
+                rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
+            {
+                let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
+                    attachment_id,
+                    dest_path,
+                });
+            }
+        } else {
+            let _ = thread::Builder::new()
+                .name("rudis-save-file".to_string())
+                .spawn(move || {
+                    if let Some(dest_path) =
+                        rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
+                    {
+                        let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
+                            attachment_id,
+                            dest_path,
+                        });
+                    }
+                });
+        }
     }
 
     fn spawn_open_url(&self, url: String) {
@@ -656,6 +681,19 @@ impl RudisDesktopApp {
                 event_loop.exit();
             }
         }
+    }
+
+    fn drain_tray_commands(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        while let Some(cmd) = self.tray.as_ref().and_then(TrayHandle::poll_command) {
+            match cmd {
+                TrayCommand::ShowWindow => self.restore_from_tray(),
+                TrayCommand::Quit => {
+                    event_loop.exit();
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn restore_from_tray(&mut self) {
@@ -747,7 +785,10 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         self.runtime = Some(runtime);
 
         if self.tray.is_none() {
-            self.tray = Some(TrayHandle::new("Rudis"));
+            let tray_proxy = self.proxy.clone();
+            self.tray = Some(TrayHandle::new_with_wake("Rudis", move || {
+                let _ = tray_proxy.send_event(DesktopUserEvent::TrayWake);
+            }));
         }
 
         rudis_platform::trim_allocator();
@@ -770,6 +811,9 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 {
                     runtime.window.request_redraw();
                 }
+            }
+            DesktopUserEvent::TrayWake => {
+                let _ = self.drain_tray_commands(event_loop);
             }
             DesktopUserEvent::UnreadBadge(count) => {
                 if let Some(tray) = self.tray.as_ref() {
@@ -799,11 +843,26 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 attachment_id,
                 dest_path,
             } => {
-                self.pending_saves.insert(attachment_id, dest_path);
-                let _ = self.core.send_command(CoreCommand::DownloadAttachment {
+                let current_state = self.ui.snapshot().attachment_states.get(&attachment_id);
+                match register_pending_save(
+                    &mut self.pending_saves,
                     attachment_id,
-                    save_path: None,
-                });
+                    dest_path,
+                    current_state,
+                ) {
+                    SaveRegistrationOutcome::CopyNow {
+                        rel_path,
+                        dest_path,
+                    } => {
+                        self.spawn_copy_attachment_to_dest(rel_path, dest_path);
+                    }
+                    SaveRegistrationOutcome::NeedDownload => {
+                        let _ = self.core.send_command(CoreCommand::DownloadAttachment {
+                            attachment_id,
+                            save_path: None,
+                        });
+                    }
+                }
             }
         }
     }
@@ -950,14 +1009,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        while let Some(cmd) = self.tray.as_ref().and_then(TrayHandle::poll_command) {
-            match cmd {
-                TrayCommand::ShowWindow => self.restore_from_tray(),
-                TrayCommand::Quit => {
-                    event_loop.exit();
-                    return;
-                }
-            }
+        if self.drain_tray_commands(event_loop) {
+            return;
         }
 
         let now = Instant::now();
@@ -1022,22 +1075,14 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.redraw_needed = false;
         }
 
-        let hidden_tray_timer = if self.hidden_to_tray && self.tray_available() {
-            Some(now + TRAY_HIDDEN_POLL_INTERVAL)
-        } else {
-            None
-        };
-
-        let flow = compute_control_flow(
-            now,
-            ControlFlowInputs {
-                active_video,
-                active_call,
-                cursor_blink_active: cursor_blink,
-                next_timer: hidden_tray_timer,
-                smoke_deadline: self.smoke_deadline,
-            },
+        let inputs = control_flow_inputs_for_state(
+            self.hidden_to_tray,
+            active_video,
+            active_call,
+            cursor_blink,
+            self.smoke_deadline,
         );
+        let flow = compute_control_flow(now, inputs);
         event_loop.set_control_flow(flow);
     }
 }
@@ -1247,5 +1292,19 @@ mod tests {
             false,
             &mut list
         ));
+    }
+
+    #[test]
+    fn hidden_to_tray_idle_uses_control_flow_wait_without_polling() {
+        let now = Instant::now();
+        let idle_hidden = control_flow_inputs_for_state(true, false, false, false, None);
+        assert_eq!(compute_control_flow(now, idle_hidden), ControlFlow::Wait);
+
+        let hidden_with_inactive_render =
+            control_flow_inputs_for_state(true, true, true, true, None);
+        assert_eq!(
+            compute_control_flow(now, hidden_with_inactive_render),
+            ControlFlow::Wait
+        );
     }
 }
