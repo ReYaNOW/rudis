@@ -222,13 +222,20 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
     )
     .expect("spawn CoreRuntime");
 
-    // Seed working devices first.
+    // Seed working devices first and confirm they are active.
     assert!(handle.send_command(CoreCommand::SelectDevices {
         audio_in: Some("pulse:source:working_mic".to_string()),
         audio_out: Some("pulse:sink:working_spk".to_string()),
         camera: None,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
+    media.emit_event(MediaEvent::AudioInputSwitched(Some(
+        "pulse:source:working_mic".to_string(),
+    )));
+    media.emit_event(MediaEvent::AudioOutputSwitched(Some(
+        "pulse:sink:working_spk".to_string(),
+    )));
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
     // 1. Synchronous error in SelectDevices preserves previous devices and sets status_banner.
     {
@@ -311,4 +318,105 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let c = calls.lock().unwrap();
     assert_eq!(c.input_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
+    let calls = Arc::new(Mutex::new(AudioSwitchCalls::default()));
+    let media = Arc::new(RecordingMediaEngine::new(Arc::clone(&calls)));
+    let handle = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::clone(&media) as Arc<dyn MediaEngine>,
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    // Confirm initial devices A (input & output).
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("mic-A".to_string()),
+        audio_out: Some("spk-A".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    media.emit_event(MediaEvent::AudioInputSwitched(Some("mic-A".to_string())));
+    media.emit_event(MediaEvent::AudioOutputSwitched(Some("spk-A".to_string())));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 1. SelectDevices chain: A -> B -> C before B is ready, then C fails -> rollback to A (not B).
+    calls.lock().unwrap().input_calls.clear();
+    calls.lock().unwrap().output_calls.clear();
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("mic-B".to_string()),
+        audio_out: Some("spk-B".to_string()),
+        camera: None,
+    }));
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("mic-C".to_string()),
+        audio_out: Some("spk-C".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    media.emit_event(MediaEvent::Error(
+        "failed to switch audio input: busy".to_string(),
+    ));
+    media.emit_event(MediaEvent::Error(
+        "failed to switch audio output: busy".to_string(),
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.settings.selected_audio_input.as_deref(), Some("mic-A"));
+    assert_eq!(
+        snap.settings.selected_audio_output.as_deref(),
+        Some("spk-A")
+    );
+
+    // Selecting B again is NOT suppressed.
+    calls.lock().unwrap().input_calls.clear();
+    calls.lock().unwrap().output_calls.clear();
+    assert!(handle.send_command(CoreCommand::SelectDevices {
+        audio_in: Some("mic-B".to_string()),
+        audio_out: Some("spk-B".to_string()),
+        camera: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.input_calls, vec![Some("mic-B".to_string())]);
+        assert_eq!(c.output_calls, vec![Some("spk-B".to_string())]);
+    }
+
+    // Confirm B succeeded; subsequent UpdateClientSettings chain B -> C -> D failing rolls back to B.
+    media.emit_event(MediaEvent::AudioInputSwitched(Some("mic-B".to_string())));
+    media.emit_event(MediaEvent::AudioOutputSwitched(Some("spk-B".to_string())));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut s_c = handle.snapshot().settings;
+    s_c.selected_audio_input = Some("mic-C".to_string());
+    s_c.selected_audio_output = Some("spk-C".to_string());
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(s_c.clone())));
+
+    let mut s_d = s_c;
+    s_d.selected_audio_input = Some("mic-D".to_string());
+    s_d.selected_audio_output = Some("spk-D".to_string());
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(s_d)));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    media.emit_event(MediaEvent::Error(
+        "failed to switch audio input: missing".to_string(),
+    ));
+    media.emit_event(MediaEvent::Error(
+        "failed to switch audio output: missing".to_string(),
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.settings.selected_audio_input.as_deref(), Some("mic-B"));
+    assert_eq!(
+        snap.settings.selected_audio_output.as_deref(),
+        Some("spk-B")
+    );
 }

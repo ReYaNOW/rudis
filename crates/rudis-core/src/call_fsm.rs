@@ -697,6 +697,7 @@ impl CallFsm {
                 };
                 state.bump_revision();
             }
+            MediaEvent::AudioInputSwitched(_) | MediaEvent::AudioOutputSwitched(_) => {}
             MediaEvent::Error(err) => {
                 state.status_banner = Some(err);
                 state.bump_revision();

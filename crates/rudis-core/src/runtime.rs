@@ -890,6 +890,20 @@ impl CoreWorker {
                     self.persist_settings();
                 }
             }
+            MediaEvent::AudioInputSwitched(applied) => {
+                if self.state.settings.selected_audio_input == *applied {
+                    self.pending_audio_input_rollback = None;
+                } else if self.pending_audio_input_rollback.is_some() {
+                    self.pending_audio_input_rollback = Some(applied.clone());
+                }
+            }
+            MediaEvent::AudioOutputSwitched(applied) => {
+                if self.state.settings.selected_audio_output == *applied {
+                    self.pending_audio_output_rollback = None;
+                } else if self.pending_audio_output_rollback.is_some() {
+                    self.pending_audio_output_rollback = Some(applied.clone());
+                }
+            }
             MediaEvent::Disconnected { .. } => {
                 self.pending_audio_input_rollback = None;
                 self.pending_audio_output_rollback = None;
@@ -1608,6 +1622,8 @@ impl CoreWorker {
                     }
                     self.telemetry.clear();
                     self.telemetry_flush_deadline = None;
+                    self.pending_audio_input_rollback = None;
+                    self.pending_audio_output_rollback = None;
                     self.call_fsm
                         .force_reset(
                             self.media.as_ref(),
@@ -1619,6 +1635,8 @@ impl CoreWorker {
                 } else {
                     self.telemetry.clear();
                     self.telemetry_flush_deadline = None;
+                    self.pending_audio_input_rollback = None;
+                    self.pending_audio_output_rollback = None;
                     self.call_fsm
                         .force_reset(
                             self.media.as_ref(),
@@ -1642,8 +1660,11 @@ impl CoreWorker {
                         .set_audio_input(settings.selected_audio_input.clone())
                     {
                         Ok(()) => {
-                            self.pending_audio_input_rollback =
-                                Some(self.state.settings.selected_audio_input.clone());
+                            record_pending_rollback(
+                                &mut self.pending_audio_input_rollback,
+                                &self.state.settings.selected_audio_input,
+                                &settings.selected_audio_input,
+                            );
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1659,8 +1680,11 @@ impl CoreWorker {
                         .set_audio_output(settings.selected_audio_output.clone())
                     {
                         Ok(()) => {
-                            self.pending_audio_output_rollback =
-                                Some(self.state.settings.selected_audio_output.clone());
+                            record_pending_rollback(
+                                &mut self.pending_audio_output_rollback,
+                                &self.state.settings.selected_audio_output,
+                                &settings.selected_audio_output,
+                            );
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1742,6 +1766,10 @@ impl CoreWorker {
                 } else {
                     self.notifications.as_ref()
                 };
+                if matches!(cmd, CoreCommand::LeaveCall) {
+                    self.pending_audio_input_rollback = None;
+                    self.pending_audio_output_rollback = None;
+                }
                 let should_persist = self
                     .call_fsm
                     .dispatch_command(
@@ -1779,8 +1807,11 @@ impl CoreWorker {
                 if audio_in != self.state.settings.selected_audio_input {
                     match self.media.set_audio_input(audio_in.clone()) {
                         Ok(()) => {
-                            self.pending_audio_input_rollback =
-                                Some(self.state.settings.selected_audio_input.clone());
+                            record_pending_rollback(
+                                &mut self.pending_audio_input_rollback,
+                                &self.state.settings.selected_audio_input,
+                                &audio_in,
+                            );
                             self.state.settings.selected_audio_input = audio_in;
                         }
                         Err(err) => {
@@ -1792,8 +1823,11 @@ impl CoreWorker {
                 if audio_out != self.state.settings.selected_audio_output {
                     match self.media.set_audio_output(audio_out.clone()) {
                         Ok(()) => {
-                            self.pending_audio_output_rollback =
-                                Some(self.state.settings.selected_audio_output.clone());
+                            record_pending_rollback(
+                                &mut self.pending_audio_output_rollback,
+                                &self.state.settings.selected_audio_output,
+                                &audio_out,
+                            );
                             self.state.settings.selected_audio_output = audio_out;
                         }
                         Err(err) => {
@@ -2544,6 +2578,18 @@ impl CoreWorker {
             }
             _ => {}
         }
+    }
+}
+
+fn record_pending_rollback(
+    slot: &mut Option<Option<String>>,
+    previous: &Option<String>,
+    next: &Option<String>,
+) {
+    match slot {
+        None => *slot = Some(previous.clone()),
+        Some(origin) if origin == next => *slot = None,
+        Some(_) => {}
     }
 }
 

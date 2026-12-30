@@ -32,22 +32,29 @@ pub(super) enum AudioSwitchKind {
 pub(super) struct AudioSwitchTracker {
     generation: u64,
     pending_stop: Option<Arc<AtomicBool>>,
+    pending_device: Option<Option<DeviceId>>,
 }
 
 impl AudioSwitchTracker {
-    pub(super) fn start(&mut self) -> (u64, Arc<AtomicBool>) {
-        self.cancel_pending();
+    pub(super) fn start(
+        &mut self,
+        device_id: Option<DeviceId>,
+    ) -> (u64, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let _ = self.cancel_pending();
         self.generation = self.generation.wrapping_add(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let activate_flag = Arc::new(AtomicBool::new(false));
         self.pending_stop = Some(Arc::clone(&stop_flag));
-        (self.generation, stop_flag)
+        self.pending_device = Some(device_id);
+        (self.generation, stop_flag, activate_flag)
     }
 
-    pub(super) fn cancel_pending(&mut self) {
+    pub(super) fn cancel_pending(&mut self) -> Option<Option<DeviceId>> {
         self.generation = self.generation.wrapping_add(1);
         if let Some(prev) = self.pending_stop.take() {
             prev.store(true, Ordering::Release);
         }
+        self.pending_device.take()
     }
 
     pub(super) fn accept(&mut self, generation: u64, stop_flag: &AtomicBool) -> bool {
@@ -56,6 +63,7 @@ impl AudioSwitchTracker {
             return false;
         }
         self.pending_stop = None;
+        self.pending_device = None;
         true
     }
 }
@@ -65,6 +73,7 @@ pub(super) struct AudioSwitchOutcome {
     pub generation: u64,
     pub device_id: Option<DeviceId>,
     pub stop_flag: Arc<AtomicBool>,
+    pub activate_flag: Arc<AtomicBool>,
     pub result: Result<JoinHandle<()>, String>,
 }
 
@@ -75,6 +84,21 @@ pub(super) fn discard_audio_switch_outcome(outcome: AudioSwitchOutcome) {
             let _ = handle.join();
         });
     }
+}
+
+fn wait_for_activation(
+    activate_flag: &AtomicBool,
+    stop_flag: &AtomicBool,
+    mut on_wait: impl FnMut(),
+) -> bool {
+    while !activate_flag.load(Ordering::Acquire) {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        on_wait();
+        thread::sleep(Duration::from_millis(2));
+    }
+    !stop_flag.load(Ordering::Acquire)
 }
 
 fn process_and_publish_capture_frame(
@@ -88,6 +112,10 @@ fn process_and_publish_capture_frame(
 ) {
     let now = Instant::now();
     let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
+        #[cfg(test)]
+        {
+            state.capture_frames_published = state.capture_frames_published.saturating_add(1);
+        }
         let _ = state
             .apm
             .process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
@@ -127,6 +155,7 @@ pub(super) fn spawn_audio_capture_thread(
     audio_source: NativeAudioSource,
     audio_state: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
+    activate_flag: Arc<AtomicBool>,
     rt_handle: tokio::runtime::Handle,
 ) -> Result<JoinHandle<()>, String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -141,6 +170,9 @@ pub(super) fn spawn_audio_capture_thread(
 
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
                 let _ = ready_tx.send(Ok(()));
+                if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+                    return;
+                }
                 let mut phase = 0.0_f64;
                 let mut next_tick = Instant::now();
                 while !stop_for_thread.load(Ordering::Acquire) {
@@ -186,6 +218,18 @@ pub(super) fn spawn_audio_capture_thread(
                 }
             };
             let _ = ready_tx.send(Ok(()));
+
+            if !wait_for_activation(&activate_flag, &stop_for_thread, || {
+                if let Ok(mut q) = pending.lock() {
+                    q.clear();
+                }
+            }) {
+                drop(stream);
+                return;
+            }
+            if let Ok(mut q) = pending.lock() {
+                q.clear();
+            }
 
             while !stop_for_thread.load(Ordering::Acquire) {
                 let ready = if let Ok(mut q) = pending.lock() {
@@ -238,6 +282,7 @@ pub(super) fn spawn_audio_playout_thread(
     device_id: Option<DeviceId>,
     audio_state: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
+    activate_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
@@ -246,6 +291,9 @@ pub(super) fn spawn_audio_playout_thread(
         .spawn(move || {
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
                 let _ = ready_tx.send(Ok(()));
+                if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+                    return;
+                }
                 while !stop_for_thread.load(Ordering::Acquire) {
                     if let Ok(mut state) = audio_state.lock() {
                         for queue in state.peer_queues.values_mut() {
@@ -266,6 +314,11 @@ pub(super) fn spawn_audio_playout_thread(
                 }
             };
             let _ = ready_tx.send(Ok(()));
+
+            if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+                drop(stream);
+                return;
+            }
 
             let mut peer_chunks: Vec<(Vec<i16>, f32)> = Vec::new();
             let mut mixed_10ms = Vec::with_capacity(FRAME_SAMPLES_10MS);
@@ -347,19 +400,24 @@ pub(super) fn spawn_audio_playout_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use livekit::webrtc::audio_source::AudioSourceOptions;
+    use rudis_core::traits::VoiceMode;
     use tokio::sync::mpsc;
+    use uuid::Uuid;
 
     #[test]
     fn audio_switch_tracker_cancels_stale_generation_and_accepts_latest() {
         let mut tracker = AudioSwitchTracker::default();
-        let (g1, stop1) = tracker.start();
-        let (g2, stop2) = tracker.start();
+        let (g1, stop1, act1) = tracker.start(Some("dev-1".to_string()));
+        let (g2, stop2, act2) = tracker.start(Some("dev-2".to_string()));
         assert_ne!(g1, g2);
         assert!(
             stop1.load(Ordering::Acquire),
             "superseded switch must be signalled to stop"
         );
+        assert!(!act1.load(Ordering::Acquire));
         assert!(!stop2.load(Ordering::Acquire));
+        assert!(!act2.load(Ordering::Acquire));
 
         let late_stop = Arc::new(AtomicBool::new(false));
         assert!(!tracker.accept(g1, &late_stop));
@@ -367,6 +425,7 @@ mod tests {
 
         assert!(tracker.accept(g2, &stop2));
         assert!(!stop2.load(Ordering::Acquire));
+        assert_eq!(tracker.cancel_pending(), None);
     }
 
     #[test]
@@ -383,7 +442,8 @@ mod tests {
             let mut tracker = AudioSwitchTracker::default();
 
             // Simulate a slow blocking audio switch (300 ms) spawned onto tokio's blocking pool.
-            let (switch_gen, stop_flag) = tracker.start();
+            let (switch_gen, stop_flag, _activate_flag) =
+                tracker.start(Some("slow-dev".to_string()));
             let sw_tx = switch_tx.clone();
             tokio::task::spawn_blocking(move || {
                 thread::sleep(Duration::from_millis(300));
@@ -400,7 +460,8 @@ mod tests {
                     Some(cmd) = cmd_rx.recv() => {
                         handled.push(cmd);
                         if cmd == "Leave" {
-                            tracker.cancel_pending();
+                            let pending = tracker.cancel_pending();
+                            assert_eq!(pending, Some(Some("slow-dev".to_string())));
                             break;
                         }
                     }
@@ -420,5 +481,138 @@ mod tests {
                 "Leave must cancel in-flight audio switch"
             );
         });
+    }
+
+    #[test]
+    fn capture_thread_waits_for_activation_and_cancelled_generation_never_publishes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+            VoiceMode::default(),
+            false,
+            false,
+        )));
+        let audio_source =
+            NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 200);
+
+        // 1. Stale generation: thread reaches READY, waits unactivated, then is stopped without
+        //    activation — it must exit without publishing a single frame.
+        let stop_stale = Arc::new(AtomicBool::new(false));
+        let activate_stale = Arc::new(AtomicBool::new(false));
+        let stale_handle = spawn_audio_capture_thread(
+            Some(SYNTHETIC_AUDIO_INPUT_ID.to_string()),
+            audio_source.clone(),
+            Arc::clone(&audio_state),
+            Arc::clone(&stop_stale),
+            Arc::clone(&activate_stale),
+            rt.handle().clone(),
+        )
+        .expect("spawn stale synthetic capture");
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            audio_state.lock().unwrap().capture_frames_published,
+            0,
+            "unactivated capture thread must not publish frames"
+        );
+        stop_stale.store(true, Ordering::Release);
+        stale_handle.join().expect("join stale capture thread");
+        assert_eq!(
+            audio_state.lock().unwrap().capture_frames_published,
+            0,
+            "cancelled capture thread must exit without touching NativeAudioSource"
+        );
+
+        // 2. Accepted generation: remains silent until activate=true, then publishes frames.
+        let stop_active = Arc::new(AtomicBool::new(false));
+        let activate_active = Arc::new(AtomicBool::new(false));
+        let active_handle = spawn_audio_capture_thread(
+            Some(SYNTHETIC_AUDIO_INPUT_ID.to_string()),
+            audio_source,
+            Arc::clone(&audio_state),
+            Arc::clone(&stop_active),
+            Arc::clone(&activate_active),
+            rt.handle().clone(),
+        )
+        .expect("spawn active synthetic capture");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(audio_state.lock().unwrap().capture_frames_published, 0);
+
+        activate_active.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            audio_state.lock().unwrap().capture_frames_published > 0,
+            "activated capture thread must publish frames"
+        );
+        stop_active.store(true, Ordering::Release);
+        active_handle.join().expect("join active capture thread");
+    }
+
+    #[test]
+    fn playout_thread_waits_for_activation_and_cancelled_generation_never_drains_queues() {
+        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+            VoiceMode::default(),
+            false,
+            false,
+        )));
+        let peer_id = Uuid::new_v4();
+        let initial_samples = FRAME_SAMPLES_10MS * 4;
+        audio_state
+            .lock()
+            .unwrap()
+            .peer_queues
+            .insert(peer_id, VecDeque::from(vec![123_i16; initial_samples]));
+
+        // 1. Stale generation: must not consume peer_queues before activation or on cancel.
+        let stop_stale = Arc::new(AtomicBool::new(false));
+        let activate_stale = Arc::new(AtomicBool::new(false));
+        let stale_handle = spawn_audio_playout_thread(
+            Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
+            Arc::clone(&audio_state),
+            Arc::clone(&stop_stale),
+            Arc::clone(&activate_stale),
+        )
+        .expect("spawn stale synthetic playout");
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            audio_state.lock().unwrap().peer_queues[&peer_id].len(),
+            initial_samples,
+            "unactivated playout thread must not drain peer_queues"
+        );
+        stop_stale.store(true, Ordering::Release);
+        stale_handle.join().expect("join stale playout thread");
+        assert_eq!(
+            audio_state.lock().unwrap().peer_queues[&peer_id].len(),
+            initial_samples,
+            "cancelled playout thread must exit without draining peer_queues"
+        );
+
+        // 2. Accepted generation: waits until activate=true, then drains peer_queues.
+        let stop_active = Arc::new(AtomicBool::new(false));
+        let activate_active = Arc::new(AtomicBool::new(false));
+        let active_handle = spawn_audio_playout_thread(
+            Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
+            Arc::clone(&audio_state),
+            Arc::clone(&stop_active),
+            Arc::clone(&activate_active),
+        )
+        .expect("spawn active synthetic playout");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            audio_state.lock().unwrap().peer_queues[&peer_id].len(),
+            initial_samples
+        );
+
+        activate_active.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            audio_state.lock().unwrap().peer_queues[&peer_id].len() < initial_samples,
+            "activated playout thread must drain peer_queues"
+        );
+        stop_active.store(true, Ordering::Release);
+        active_handle.join().expect("join active playout thread");
     }
 }

@@ -136,6 +136,12 @@ pub enum WorkerEvent {
         loss_pct: f32,
         transport: String,
     },
+    AudioInputSwitched {
+        device_id: Option<DeviceId>,
+    },
+    AudioOutputSwitched {
+        device_id: Option<DeviceId>,
+    },
     Error {
         message: String,
     },
@@ -168,6 +174,12 @@ impl WorkerEvent {
                 loss_pct,
                 transport,
             }),
+            Self::AudioInputSwitched { device_id } => {
+                Some(MediaEvent::AudioInputSwitched(device_id))
+            }
+            Self::AudioOutputSwitched { device_id } => {
+                Some(MediaEvent::AudioOutputSwitched(device_id))
+            }
             Self::Error { message } => Some(MediaEvent::Error(message)),
         }
     }

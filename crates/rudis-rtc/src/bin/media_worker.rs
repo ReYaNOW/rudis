@@ -72,6 +72,8 @@ struct SharedAudioState {
     peer_volumes: HashMap<Uuid, f32>,
     peer_queues: HashMap<Uuid, VecDeque<i16>>,
     apm: AudioProcessingModule,
+    #[cfg(test)]
+    capture_frames_published: usize,
 }
 
 impl SharedAudioState {
@@ -85,6 +87,8 @@ impl SharedAudioState {
             peer_volumes: HashMap::new(),
             peer_queues: HashMap::new(),
             apm,
+            #[cfg(test)]
+            capture_frames_published: 0,
         }
     }
 }
@@ -138,8 +142,14 @@ struct ActiveCall {
 
 impl ActiveCall {
     async fn teardown_room_streams(&mut self) {
-        self.capture_switch.cancel_pending();
+        if let Some(pending_in) = self.capture_switch.cancel_pending() {
+            self.audio_in = pending_in;
+        }
+        if let Some(pending_out) = self.playout_switch.cancel_pending() {
+            self.audio_out = pending_out;
+        }
         self.capture_stop_flag.store(true, Ordering::Release);
+        self.playout_stop_flag.store(true, Ordering::Release);
         if let Some(mut cam) = self.camera_handle.take() {
             cam.stop();
         }
@@ -147,7 +157,16 @@ impl ActiveCall {
             task.abort();
         }
         if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        if let Some(handle) = self.playout_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
         }
         self.audio_source = None;
         self.active_speakers.clear();
@@ -168,17 +187,20 @@ impl ActiveCall {
         switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
     ) {
         if self.disconnected {
-            self.capture_switch.cancel_pending();
-            self.audio_in = device_id;
+            let _ = self.capture_switch.cancel_pending();
+            self.audio_in = device_id.clone();
+            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
             return;
         }
         let Some(audio_source) = self.audio_source.clone() else {
-            self.capture_switch.cancel_pending();
-            self.audio_in = device_id;
+            let _ = self.capture_switch.cancel_pending();
+            self.audio_in = device_id.clone();
+            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
             return;
         };
-        let (generation, stop_flag) = self.capture_switch.start();
+        let (generation, stop_flag, activate_flag) = self.capture_switch.start(device_id.clone());
         let stop_for_task = Arc::clone(&stop_flag);
+        let activate_for_task = Arc::clone(&activate_flag);
         let audio_state = Arc::clone(&self.audio_state);
         let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -190,6 +212,7 @@ impl ActiveCall {
                     audio_source,
                     audio_state,
                     Arc::clone(&stop_for_task),
+                    Arc::clone(&activate_for_task),
                     rt_handle,
                 )
             };
@@ -198,6 +221,7 @@ impl ActiveCall {
                 generation,
                 device_id,
                 stop_flag: stop_for_task,
+                activate_flag: activate_for_task,
                 result,
             });
         });
@@ -208,8 +232,15 @@ impl ActiveCall {
         device_id: Option<DeviceId>,
         switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
     ) {
-        let (generation, stop_flag) = self.playout_switch.start();
+        if self.disconnected {
+            let _ = self.playout_switch.cancel_pending();
+            self.audio_out = device_id.clone();
+            emit_event(&WorkerEvent::AudioOutputSwitched { device_id });
+            return;
+        }
+        let (generation, stop_flag, activate_flag) = self.playout_switch.start(device_id.clone());
         let stop_for_task = Arc::clone(&stop_flag);
+        let activate_for_task = Arc::clone(&activate_flag);
         let audio_state = Arc::clone(&self.audio_state);
         tokio::task::spawn_blocking(move || {
             let result = if stop_for_task.load(Ordering::Acquire) {
@@ -219,6 +250,7 @@ impl ActiveCall {
                     device_id.clone(),
                     audio_state,
                     Arc::clone(&stop_for_task),
+                    Arc::clone(&activate_for_task),
                 )
             };
             let _ = switch_tx.send(AudioSwitchOutcome {
@@ -226,12 +258,13 @@ impl ActiveCall {
                 generation,
                 device_id,
                 stop_flag: stop_for_task,
+                activate_flag: activate_for_task,
                 result,
             });
         });
     }
 
-    fn complete_audio_switch(&mut self, outcome: AudioSwitchOutcome) {
+    async fn complete_audio_switch(&mut self, outcome: AudioSwitchOutcome) {
         match outcome.kind {
             AudioSwitchKind::Input => {
                 if self.disconnected
@@ -247,13 +280,18 @@ impl ActiveCall {
                     Ok(new_thread) => {
                         self.capture_stop_flag.store(true, Ordering::Release);
                         if let Some(old_handle) = self.capture_thread.take() {
-                            tokio::task::spawn_blocking(move || {
+                            let _ = tokio::task::spawn_blocking(move || {
                                 let _ = old_handle.join();
-                            });
+                            })
+                            .await;
                         }
-                        self.audio_in = outcome.device_id;
+                        outcome.activate_flag.store(true, Ordering::Release);
+                        self.audio_in = outcome.device_id.clone();
                         self.capture_stop_flag = outcome.stop_flag;
                         self.capture_thread = Some(new_thread);
+                        emit_event(&WorkerEvent::AudioInputSwitched {
+                            device_id: outcome.device_id,
+                        });
                     }
                     Err(msg) => {
                         emit_event(&WorkerEvent::Error {
@@ -263,9 +301,10 @@ impl ActiveCall {
                 }
             }
             AudioSwitchKind::Output => {
-                if !self
-                    .playout_switch
-                    .accept(outcome.generation, &outcome.stop_flag)
+                if self.disconnected
+                    || !self
+                        .playout_switch
+                        .accept(outcome.generation, &outcome.stop_flag)
                 {
                     discard_audio_switch_outcome(outcome);
                     return;
@@ -274,13 +313,18 @@ impl ActiveCall {
                     Ok(new_thread) => {
                         self.playout_stop_flag.store(true, Ordering::Release);
                         if let Some(old_handle) = self.playout_thread.take() {
-                            tokio::task::spawn_blocking(move || {
+                            let _ = tokio::task::spawn_blocking(move || {
                                 let _ = old_handle.join();
-                            });
+                            })
+                            .await;
                         }
-                        self.audio_out = outcome.device_id;
+                        outcome.activate_flag.store(true, Ordering::Release);
+                        self.audio_out = outcome.device_id.clone();
                         self.playout_stop_flag = outcome.stop_flag;
                         self.playout_thread = Some(new_thread);
+                        emit_event(&WorkerEvent::AudioOutputSwitched {
+                            device_id: outcome.device_id,
+                        });
                     }
                     Err(msg) => {
                         emit_event(&WorkerEvent::Error {
@@ -304,22 +348,22 @@ impl ActiveCall {
             Arc::clone(&self.shm_writer),
         )
         .await?;
+        let (playout_stop_flag, playout_thread) =
+            open_initial_playout_thread(self.audio_out.clone(), Arc::clone(&self.audio_state))
+                .await;
         self.room = Some(connected.room);
         self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
         self.capture_thread = connected.capture_thread;
+        self.playout_stop_flag = playout_stop_flag;
+        self.playout_thread = playout_thread;
         self.camera_handle = connected.camera_handle;
         self.disconnected = false;
         Ok(connected.rx)
     }
 
     async fn shutdown(mut self) {
-        self.playout_switch.cancel_pending();
-        self.playout_stop_flag.store(true, Ordering::Release);
         self.teardown_room_streams().await;
-        if let Some(handle) = self.playout_thread.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -418,7 +462,7 @@ async fn run_worker() {
             }
             Some(outcome) = switch_rx.recv() => {
                 if let Some(call) = active_call.as_mut() {
-                    call.complete_audio_switch(outcome);
+                    call.complete_audio_switch(outcome).await;
                 } else {
                     discard_audio_switch_outcome(outcome);
                 }
@@ -628,6 +672,7 @@ async fn connect_and_publish(
             audio_source_for_open,
             audio_state,
             capture_stop_for_open,
+            Arc::new(AtomicBool::new(true)),
             rt_handle,
         )
     })
@@ -666,6 +711,35 @@ async fn connect_and_publish(
     })
 }
 
+async fn open_initial_playout_thread(
+    audio_out: Option<DeviceId>,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+    let playout_stop_flag = Arc::new(AtomicBool::new(false));
+    let playout_stop_for_open = Arc::clone(&playout_stop_flag);
+    let playout_thread = match tokio::task::spawn_blocking(move || {
+        spawn_audio_playout_thread(
+            audio_out,
+            audio_state,
+            playout_stop_for_open,
+            Arc::new(AtomicBool::new(true)),
+        )
+    })
+    .await
+    {
+        Ok(Ok(handle)) => Some(handle),
+        Ok(Err(err)) => {
+            tracing::warn!("initial audio playout stream unavailable: {err}");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("initial audio playout task panicked: {err}");
+            None
+        }
+    };
+    (playout_stop_flag, playout_thread)
+}
+
 async fn start_call(
     cfg: JoinConfig,
 ) -> Result<(ActiveCall, mpsc::UnboundedReceiver<RoomEvent>), String> {
@@ -699,25 +773,8 @@ async fn start_call(
     )
     .await?;
 
-    let playout_stop_flag = Arc::new(AtomicBool::new(false));
-    let playout_stop_for_open = Arc::clone(&playout_stop_flag);
-    let playout_audio_state = Arc::clone(&audio_state);
-    let playout_device = audio_out.clone();
-    let playout_thread = match tokio::task::spawn_blocking(move || {
-        spawn_audio_playout_thread(playout_device, playout_audio_state, playout_stop_for_open)
-    })
-    .await
-    {
-        Ok(Ok(handle)) => Some(handle),
-        Ok(Err(err)) => {
-            tracing::warn!("initial audio playout stream unavailable: {err}");
-            None
-        }
-        Err(err) => {
-            tracing::warn!("initial audio playout task panicked: {err}");
-            None
-        }
-    };
+    let (playout_stop_flag, playout_thread) =
+        open_initial_playout_thread(audio_out.clone(), Arc::clone(&audio_state)).await;
 
     Ok((
         ActiveCall {
@@ -1252,5 +1309,95 @@ mod tests {
             Some("cam-2".to_string())
         );
         assert_eq!(saved.as_deref(), Some("cam-2"));
+    }
+
+    #[test]
+    fn teardown_room_streams_preserves_pending_audio_devices_for_reconnect() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let shm_path =
+                std::env::temp_dir().join(format!("rudis-worker-f3-{}.shm", Uuid::new_v4()));
+            let shm_ring =
+                ShmVideoRing::create(shm_path.clone(), 1, 64).expect("create temp shm ring");
+            let mut call = ActiveCall {
+                url: "wss://example.invalid".to_string(),
+                latest_token: "tok".to_string(),
+                audio_in: Some("mic-A".to_string()),
+                audio_out: Some("spk-A".to_string()),
+                camera_device: None,
+                camera_enabled: false,
+                disconnected: false,
+                room: None,
+                audio_source: None,
+                active_speakers: HashSet::new(),
+                audio_state: Arc::new(Mutex::new(SharedAudioState::new(
+                    VoiceMode::default(),
+                    false,
+                    false,
+                ))),
+                shm_writer: Arc::new(Mutex::new(shm_ring)),
+                capture_stop_flag: Arc::new(AtomicBool::new(false)),
+                playout_stop_flag: Arc::new(AtomicBool::new(false)),
+                capture_thread: None,
+                playout_thread: None,
+                capture_switch: AudioSwitchTracker::default(),
+                playout_switch: AudioSwitchTracker::default(),
+                camera_handle: None,
+                remote_tasks: Vec::new(),
+                last_quality_transport: String::new(),
+                last_quality: None,
+                inbound_loss_tracker: InboundLossTracker::default(),
+            };
+
+            let (in_gen, in_stop, in_act) = call.capture_switch.start(Some("mic-B".to_string()));
+            let (out_gen, out_stop, out_act) = call.playout_switch.start(Some("spk-B".to_string()));
+
+            call.teardown_room_streams().await;
+            call.disconnected = true;
+
+            assert_eq!(
+                call.audio_in.as_deref(),
+                Some("mic-B"),
+                "pending audio_in must be preserved across disconnect/teardown"
+            );
+            assert_eq!(
+                call.audio_out.as_deref(),
+                Some("spk-B"),
+                "pending audio_out must be preserved across disconnect/teardown"
+            );
+            assert!(in_stop.load(Ordering::Acquire));
+            assert!(out_stop.load(Ordering::Acquire));
+            assert!(!in_act.load(Ordering::Acquire));
+            assert!(!out_act.load(Ordering::Acquire));
+
+            // Late outcomes from the cancelled switches must be rejected without activation.
+            call.complete_audio_switch(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Input,
+                generation: in_gen,
+                device_id: Some("mic-B".to_string()),
+                stop_flag: Arc::clone(&in_stop),
+                activate_flag: Arc::clone(&in_act),
+                result: Err("cancelled".to_string()),
+            })
+            .await;
+            call.complete_audio_switch(AudioSwitchOutcome {
+                kind: AudioSwitchKind::Output,
+                generation: out_gen,
+                device_id: Some("spk-B".to_string()),
+                stop_flag: Arc::clone(&out_stop),
+                activate_flag: Arc::clone(&out_act),
+                result: Err("cancelled".to_string()),
+            })
+            .await;
+            assert!(!in_act.load(Ordering::Acquire));
+            assert!(!out_act.load(Ordering::Acquire));
+
+            let _ = std::fs::remove_file(&shm_path);
+        });
     }
 }

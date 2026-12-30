@@ -391,6 +391,10 @@ impl LiveKitMediaEngine {
     }
 
     fn forward_to_worker(&self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
+        self.forward_to_worker_if_active(cmd).map(|_| ())
+    }
+
+    fn forward_to_worker_if_active(&self, cmd: &WorkerCommand) -> Result<bool, MediaEngineError> {
         let Ok(mut guard) = self.worker.lock() else {
             return Err(MediaEngineError::OperationFailed(
                 "worker mutex poisoned".to_string(),
@@ -398,8 +402,9 @@ impl LiveKitMediaEngine {
         };
         if let Some(session) = guard.as_mut() {
             session.send_command(cmd)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -476,27 +481,37 @@ impl MediaEngine for LiveKitMediaEngine {
                 previous.stop();
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetAudioInput {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioInput {
             device_id: device_id.clone(),
         })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_in = device_id;
+                active.audio_in = device_id.clone();
             }
+        }
+        if !forwarded {
+            let _ = self
+                .event_tx
+                .send(MediaEvent::AudioInputSwitched(device_id));
         }
         Ok(())
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        self.forward_to_worker(&WorkerCommand::SetAudioOutput {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioOutput {
             device_id: device_id.clone(),
         })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_out = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_out = device_id;
+                active.audio_out = device_id.clone();
             }
+        }
+        if !forwarded {
+            let _ = self
+                .event_tx
+                .send(MediaEvent::AudioOutputSwitched(device_id));
         }
         Ok(())
     }

@@ -112,6 +112,8 @@ pub enum MediaEvent {
         loss_pct: f32,
         transport: String,
     },
+    AudioInputSwitched(Option<DeviceId>),
+    AudioOutputSwitched(Option<DeviceId>),
     Error(String),
 }
 
