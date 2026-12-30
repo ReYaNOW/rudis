@@ -10,11 +10,12 @@ use rudis_proto::{
     AuthTokensDto, CallTokenResponse, ChatDto, CreateDmRequest, CreateGroupRequest,
     CreateInviteRequest, CreateInviteResponse, EditMessageRequest, ErrorCode, FavoriteGifDto,
     GifSearchResponse, GuestLoginRequest, HealthResponse, ImportGifRequest, InviteDto,
-    LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
-    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest,
-    RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse,
-    SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse, TelemetryBatchRequest,
-    TelemetryBatchResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
+    LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
+    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery,
+    MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
+    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
+    StartCallRequest, StartCallResponse, TelemetryBatchRequest, TelemetryBatchResponse,
+    UpdateAdminSettingsRequest, UpdateAdminUserRequest,
     UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
     UserSummaryDto, WsTicketResponse,
 };
@@ -651,6 +652,17 @@ impl HttpClient {
             })
             .await?;
         parse_bytes_response(resp).await
+    }
+
+    pub async fn fetch_link_previews(
+        &self,
+        urls: Vec<String>,
+    ) -> Result<Vec<LinkPreviewDto>, HttpError> {
+        let url = self.endpoint(&["api", "v1", "link-previews"])?;
+        let req = LinkPreviewBatchRequest { urls };
+        let resp: LinkPreviewBatchResponse =
+            self.send_authed_json(Method::POST, url, Some(&req)).await?;
+        Ok(resp.previews)
     }
 
     // -----------------------------------------------------------------------

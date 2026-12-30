@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::call_panel::{CallRenderCtx, draw_text};
 use crate::chat_overlays::format_bytes;
 use crate::settings_modal::{
-    AdminUserAction, DeviceDropdownKind, SettingsModalState, VAD_MAX_DB, VAD_MIN_DB, is_admin_user,
+    AdminUserAction, DeviceDropdownKind, PROFILE_CARD_H, PROFILE_SECOND_CARD_Y,
+    PROFILE_UPGRADE_CARD_H, PROFILE_UPGRADE_CARD_H_ERR, SettingsModalState, VAD_MAX_DB, VAD_MIN_DB,
+    is_admin_user,
 };
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
 use crate::widgets::{
@@ -33,7 +35,14 @@ impl SettingsModalState {
         let ts = &mut *ctx.ts;
         let icons = &mut *ctx.icons;
         let s = safe_scale(scale);
-        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 146.0), s);
+        let vp = self.layout.profile_viewport_rect.unwrap_or(rect);
+        let scroll_y = self.profile_scroll.offset_dp(s);
+        let top_y = rect.y - scroll_y;
+        let pointer = self.pointer_pos().filter(|&(x, y)| rect_contains(vp, x, y));
+
+        list.push_clip(vp);
+
+        let card = snap_rect(Rect::new(rect.x, top_y, rect.w, PROFILE_CARD_H), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
 
         let name = snapshot
@@ -42,7 +51,7 @@ impl SettingsModalState {
             .map(|u| u.display_name.as_str())
             .unwrap_or("Пользователь");
         let me_id = snapshot.me.as_ref().map(|u| u.id).unwrap_or(Uuid::nil());
-        let av = snap_rect(Rect::new(card.x + 16.0, card.y + 16.0, 44.0, 44.0), s);
+        let av = snap_rect(Rect::new(card.x + 16.0, card.y + 12.0, 40.0, 40.0), s);
         draw_avatar(list, ts, av, name, me_id, true, s);
 
         let mut info = Paragraph::new(Wrap::Words);
@@ -65,12 +74,19 @@ impl SettingsModalState {
             list,
             &info,
             snap_dp(av.right() + 12.0, s),
-            snap_dp(card.y + 24.0, s),
+            snap_dp(card.y + 20.0, s),
         );
 
-        let pointer = self.pointer_pos();
         if let Some(r) = self.layout.profile_logout_rect {
-            let st = self.button_state(r, false);
+            let st = if pointer.is_some() {
+                self.button_state(r, false)
+            } else {
+                ButtonState {
+                    hovered: false,
+                    pressed: false,
+                    disabled: false,
+                }
+            };
             apply_button_cursor(st, cursor);
             draw_button(
                 list,
@@ -84,7 +100,7 @@ impl SettingsModalState {
         draw_text(
             list,
             ts,
-            (snap_dp(card.x + 16.0, s), snap_dp(card.y + 72.0, s)),
+            (snap_dp(card.x + 16.0, s), snap_dp(card.y + 58.0, s)),
             200.0,
             "Отображаемое имя",
             TextStyle::sans(12.0, palette::TEXT_SECONDARY),
@@ -95,7 +111,15 @@ impl SettingsModalState {
             self.profile_display_name.render(list, ts, r, s);
         }
         if let Some(r) = self.layout.profile_save_rect {
-            let st = self.button_state(r, false);
+            let st = if pointer.is_some() {
+                self.button_state(r, false)
+            } else {
+                ButtonState {
+                    hovered: false,
+                    pressed: false,
+                    disabled: false,
+                }
+            };
             apply_button_cursor(st, cursor);
             draw_button(
                 list,
@@ -112,12 +136,20 @@ impl SettingsModalState {
             .as_ref()
             .is_some_and(|u| u.kind == UserKind::Guest)
         {
-            let up = snap_rect(Rect::new(rect.x, rect.y + 164.0, rect.w, 256.0), s);
+            let card_h = if self.upgrade_error.is_some() {
+                PROFILE_UPGRADE_CARD_H_ERR
+            } else {
+                PROFILE_UPGRADE_CARD_H
+            };
+            let up = snap_rect(
+                Rect::new(rect.x, top_y + PROFILE_SECOND_CARD_Y, rect.w, card_h),
+                s,
+            );
             draw_card_with_fill(list, up, 10.0, palette::BG, palette::BORDER, s);
             draw_text(
                 list,
                 ts,
-                (snap_dp(up.x + 16.0, s), snap_dp(up.y + 14.0, s)),
+                (snap_dp(up.x + 16.0, s), snap_dp(up.y + 10.0, s)),
                 up.w - 32.0,
                 "ПЕРЕЙТИ НА ПОСТОЯННЫЙ АККАУНТ",
                 TextStyle::sans_bold(11.5, palette::TEXT_MUTED),
@@ -126,7 +158,7 @@ impl SettingsModalState {
             draw_text(
                 list,
                 ts,
-                (snap_dp(up.x + 16.0, s), snap_dp(up.y + 34.0, s)),
+                (snap_dp(up.x + 16.0, s), snap_dp(up.y + 26.0, s)),
                 up.w - 32.0,
                 "Сохраните чаты и историю: задайте логин и пароль для гостевого профиля.",
                 TextStyle::sans(12.5, palette::TEXT_SECONDARY),
@@ -140,12 +172,24 @@ impl SettingsModalState {
                 apply_text_cursor(r, pointer, cursor);
                 self.upgrade_password.render(list, ts, r, s);
             }
+            if let Some(r) = self.layout.upgrade_confirm_password_rect {
+                apply_text_cursor(r, pointer, cursor);
+                self.upgrade_confirm_password.render(list, ts, r, s);
+            }
             if let Some(r) = self.layout.upgrade_display_name_rect {
                 apply_text_cursor(r, pointer, cursor);
                 self.upgrade_display_name.render(list, ts, r, s);
             }
             if let Some(r) = self.layout.upgrade_submit_rect {
-                let st = self.button_state(r, false);
+                let st = if pointer.is_some() {
+                    self.button_state(r, false)
+                } else {
+                    ButtonState {
+                        hovered: false,
+                        pressed: false,
+                        disabled: false,
+                    }
+                };
                 apply_button_cursor(st, cursor);
                 draw_button(
                     list,
@@ -162,22 +206,44 @@ impl SettingsModalState {
                 );
             }
             if let Some(err) = self.upgrade_error.as_deref() {
-                let err_x = self
-                    .layout
-                    .upgrade_submit_rect
-                    .map(|r| r.right() + 12.0)
-                    .unwrap_or(up.x + 252.0);
-                let err_w = (up.right() - 12.0 - err_x).max(60.0);
                 draw_text(
                     list,
                     ts,
-                    (snap_dp(err_x, s), snap_dp(up.y + 212.0, s)),
-                    err_w,
+                    (snap_dp(up.x + 16.0, s), snap_dp(up.y + 226.0, s)),
+                    (up.w - 32.0).max(80.0),
                     err,
                     TextStyle::sans(12.0, palette::ERROR),
                     s,
                 );
             }
+        } else if let Some(msg) = self.upgrade_success.as_deref() {
+            let banner = snap_rect(
+                Rect::new(rect.x, top_y + PROFILE_SECOND_CARD_Y, rect.w, 48.0),
+                s,
+            );
+            draw_card_with_fill(
+                list,
+                banner,
+                10.0,
+                palette::SUCCESS.with_alpha(0.14),
+                palette::SUCCESS,
+                s,
+            );
+            let mut sp = Paragraph::new(Wrap::Words);
+            sp.push(msg, TextStyle::sans_bold(13.0, palette::SUCCESS));
+            sp.layout(ts, (banner.w - 32.0).max(80.0), s);
+            let tx = snap_dp(banner.x + 16.0, s);
+            let ty = round_px(
+                banner.y + ((banner.h - sp.height_px() as f32 / s) * 0.5).max(0.0),
+                s,
+            ) / s;
+            ts.draw_paragraph(list, &sp, tx, ty);
+        }
+
+        list.pop_clip();
+        self.profile_scroll.draw_scrollbar(list, vp, s);
+        if self.profile_scroll.is_hovered() || self.profile_scroll.is_dragging() {
+            *cursor = UiCursor::Pointer;
         }
     }
 

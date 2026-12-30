@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use rudis_proto::{
     AuthResponse, AuthTokensDto, DependencyStatus, ErrorCode, GuestLoginRequest, HealthResponse,
     LoginRequest, PROTO_VERSION, ReadyResponse, RefreshRequest, RegisterRequest, ServerInfoDto,
-    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserKind, UserSummaryDto,
+    ServerWsFrame, UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserKind, UserSummaryDto,
     canonicalize_invite_code, canonicalize_username, validate_device_label, validate_display_name,
     validate_password,
 };
@@ -494,21 +494,50 @@ pub async fn patch_me(
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
 
-    Ok(Json(row_to_user_dto(&row)?))
+    let user = row_to_user_dto(&row)?;
+    broadcast_user_updated(&state, &user).await;
+    Ok(Json(user))
 }
 
 /// `POST /api/v1/me/upgrade` — upgrades an authenticated guest account to a registered user.
 pub async fn upgrade_me(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthUser,
     ApiJson(req): ApiJson<UpgradeGuestRequest>,
 ) -> Result<Json<UserDto>, AppError> {
+    state.rate_limiter.check_auth_ip(client_ip)?;
+
     let username = canonicalize_username(&req.username)?;
     validate_password(&req.password)?;
     let new_display_name = match req.display_name {
         Some(ref raw) => Some(validate_display_name(raw)?),
         None => None,
     };
+
+    // Fast pre-check BEFORE Argon2id to avoid CPU DoS from already-registered or disabled accounts.
+    let precheck =
+        sqlx::query("SELECT kind, disabled_at FROM users WHERE id = $1 AND deleted_at IS NULL")
+            .bind(auth.user_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+
+    let pre_disabled_at: Option<DateTime<Utc>> = precheck.try_get("disabled_at")?;
+    if pre_disabled_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::UserDisabled,
+            "account is disabled",
+        ));
+    }
+
+    let pre_kind: String = precheck.try_get("kind")?;
+    if pre_kind != "guest" {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "account is already registered",
+        ));
+    }
 
     // Argon2id MUST execute before opening DB transaction.
     let password_hash = hash_password(req.password).await?;
@@ -522,6 +551,22 @@ pub async fn upgrade_me(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+
+    let session_active: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM sessions \
+         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now() \
+         FOR UPDATE",
+    )
+    .bind(auth.session_id)
+    .bind(auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if session_active.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "session revoked or expired",
+        ));
+    }
 
     let disabled_at: Option<DateTime<Utc>> = existing.try_get("disabled_at")?;
     if disabled_at.is_some() {
@@ -561,7 +606,25 @@ pub async fn upgrade_me(
     let user = row_to_user_dto(&updated)?;
     tx.commit().await?;
 
+    broadcast_user_updated(&state, &user).await;
     Ok(Json(user))
+}
+
+async fn broadcast_user_updated(state: &AppState, user: &UserDto) {
+    let online = state.events.online_user_ids().await.contains(&user.id);
+    state
+        .events
+        .publish_global(ServerWsFrame::UserUpdated {
+            user: UserSummaryDto {
+                id: user.id,
+                username: user.username.clone(),
+                display_name: user.display_name.clone(),
+                kind: user.kind,
+                online,
+                last_seen_at: user.last_seen_at,
+            },
+        })
+        .await;
 }
 
 /// `GET /api/v1/users` — returns minimal active user summaries for directory/DM picking.

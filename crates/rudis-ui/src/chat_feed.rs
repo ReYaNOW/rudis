@@ -13,11 +13,14 @@ use rudis_core::ui_contract::{
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
 use rudis_proto::{
-    AttachmentDto, AttachmentKind, AttachmentUploadMode, ChatMemberRole, MessageDto,
+    AttachmentDto, AttachmentKind, AttachmentUploadMode, ChatMemberRole, LinkPreviewDto, MessageDto,
 };
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::chat_mentions::{
+    MentionKeyOutcome, MentionMouseOutcome, MentionPopupState, apply_mention_insertion, mentions_me,
+};
 use crate::chat_overlays::{
     ChatButton, ComposerRenderState, OverlayDrawCtx, ViewerImage, chat_feed_desired_cursor,
     chat_overlays_desired_cursor, estimate_message_height, find_attachment, format_bytes,
@@ -28,6 +31,10 @@ use crate::chat_overlays::{
 pub use crate::chat_overlays::{
     InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
     can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
+};
+use crate::chat_social::{
+    LINK_PREVIEW_GAP_DP, TYPING_BAR_H, first_preview_url, link_preview_card_height,
+    render_link_preview_card, render_typing_bar,
 };
 use crate::gif_emoji_picker::{
     GifEmojiPickerState, PickerEventCtx, PickerEventOutcome, PickerRenderCtx, PickerTab,
@@ -164,6 +171,7 @@ pub struct ChatFeedState {
     pub emoji_picker: Option<EmojiPickerTarget>,
     pub picker: GifEmojiPickerState,
     pub image_viewer_attachment: Option<Uuid>,
+    pub mention_popup: MentionPopupState,
     pub hovered_message_id: Option<Uuid>,
     hovered_image_id: Option<Uuid>,
     hovered_gif_star_id: Option<Uuid>,
@@ -180,6 +188,7 @@ pub struct ChatFeedState {
     visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
     requested_attachments: HashSet<Uuid>,
+    requested_preview_urls: HashSet<String>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -205,6 +214,7 @@ impl ChatFeedState {
             emoji_picker: None,
             picker: GifEmojiPickerState::new(),
             image_viewer_attachment: None,
+            mention_popup: MentionPopupState::default(),
             hovered_message_id: None,
             hovered_image_id: None,
             hovered_gif_star_id: None,
@@ -221,6 +231,7 @@ impl ChatFeedState {
             visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
             requested_attachments: HashSet::new(),
+            requested_preview_urls: HashSet::new(),
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
@@ -353,6 +364,10 @@ impl ChatFeedState {
             self.picker.on_close();
             return true;
         }
+        if self.mention_popup.is_open() {
+            self.mention_popup.clear();
+            return true;
+        }
         if self.attach_menu_open {
             self.attach_menu_open = false;
             return true;
@@ -367,7 +382,8 @@ impl ChatFeedState {
     }
 
     pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
-        if self.scroll.is_hovered()
+        if self.mention_popup.is_pointer_over_row(pointer)
+            || self.scroll.is_hovered()
             || self.scroll.is_dragging()
             || self.composer.is_scrollbar_active()
         {
@@ -394,7 +410,13 @@ impl ChatFeedState {
             }
             return cursor;
         }
-        chat_overlays_desired_cursor(&self.layout, false, false, self.attach_menu_open, pointer)
+        if self.attach_menu_open {
+            return chat_overlays_desired_cursor(&self.layout, false, false, true, pointer);
+        }
+        if self.mention_popup.is_pointer_over_row(pointer) {
+            return UiCursor::Pointer;
+        }
+        UiCursor::Default
     }
 
     pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
@@ -413,16 +435,21 @@ impl ChatFeedState {
             self.attach_menu_open = false;
             self.emoji_picker = None;
             self.picker.on_close();
+            self.mention_popup.clear();
             self.hovered_message_id = None;
             self.hovered_image_id = None;
             self.hovered_gif_star_id = None;
             self.cached_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
+            self.requested_preview_urls.clear();
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
         } else {
             self.prune_evicted_decoded_textures(snapshot);
+            if self.requested_preview_urls.len() > 512 {
+                self.requested_preview_urls.clear();
+            }
         }
         let Some(chat_id) = snapshot.selected_chat_id else {
             return;
@@ -454,6 +481,27 @@ impl ChatFeedState {
                     .push(CoreCommand::RequestImagePreview { attachment_id });
             }
         }
+        let mut preview_urls = Vec::new();
+        for msg in snapshot
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
+        {
+            if let Some(url) = first_preview_url(&msg.body)
+                && !snapshot.link_previews.contains_key(&url)
+                && self.requested_preview_urls.insert(url.clone())
+            {
+                preview_urls.push(url);
+                if preview_urls.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        if !preview_urls.is_empty() {
+            self.pending_commands
+                .push(CoreCommand::RequestLinkPreviews { urls: preview_urls });
+        }
     }
 
     /// Clears session-bound composer/overlay state and queues all cached
@@ -468,6 +516,7 @@ impl ChatFeedState {
         self.emoji_picker = None;
         self.picker.reset_session();
         self.image_viewer_attachment = None;
+        self.mention_popup.clear();
         self.hovered_message_id = None;
         self.hovered_image_id = None;
         self.hovered_gif_star_id = None;
@@ -480,6 +529,7 @@ impl ChatFeedState {
         self.gif_anims.clear();
         self.visible_animated_gifs.clear();
         self.requested_attachments.clear();
+        self.requested_preview_urls.clear();
         self.pending_commands.clear();
         self.scroll.set_offset_dp(0.0, 1.0);
         self.reclaim_all_attachment_textures();
@@ -790,6 +840,9 @@ impl ChatFeedState {
 
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if self.mention_popup.handle_mouse_move(*x_dp, *y_dp) {
+                    return (actions, outcome);
+                }
                 let prev_offset = self.scroll.offset_dp(s);
                 if self
                     .scroll
@@ -870,6 +923,22 @@ impl ChatFeedState {
                 y_dp,
                 ..
             } => {
+                match self.mention_popup.handle_mouse_down(*x_dp, *y_dp) {
+                    MentionMouseOutcome::Insert(trigger, cand) => {
+                        let (new_val, new_cursor) =
+                            apply_mention_insertion(self.composer.value(), &trigger, &cand);
+                        self.composer.set_value(new_val);
+                        self.composer.set_selection(new_cursor, new_cursor);
+                        self.composer.set_focused(true);
+                        actions.push(UiAction::Core(CoreCommand::SendTyping { chat_id }));
+                        return (actions, outcome);
+                    }
+                    MentionMouseOutcome::Consumed => return (actions, outcome),
+                    MentionMouseOutcome::Ignored => {}
+                }
+                if !rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
+                    self.mention_popup.clear();
+                }
                 let prev_offset = self.scroll.offset_dp(s);
                 if self
                     .scroll
@@ -963,63 +1032,65 @@ impl ChatFeedState {
                     }
                 }
 
-                // Safe HTTP/HTTPS links.
-                for (r, url) in &self.layout.link_hits {
-                    if rect_contains(*r, *x_dp, *y_dp) && is_safe_http_url(url) {
-                        actions.push(UiAction::OpenUrl(url.clone()));
-                        return (actions, outcome);
-                    }
-                }
-
-                // Reaction pills.
-                for (msg_id, emoji, r) in &self.layout.reaction_hits {
-                    if rect_contains(*r, *x_dp, *y_dp) {
-                        actions.push(UiAction::Core(CoreCommand::ToggleReaction {
-                            chat_id,
-                            message_id: *msg_id,
-                            emoji: emoji.clone(),
-                        }));
-                        return (actions, outcome);
-                    }
-                }
-
-                // GIF attachment ★ favorite buttons (must precede image lightbox hit).
-                for hit in &self.layout.gif_star_hits {
-                    if rect_contains(hit.rect, *x_dp, *y_dp) {
-                        actions.push(UiAction::Core(CoreCommand::ToggleFavoriteGif {
-                            gif_key: format!("att:{}", hit.attachment_id),
-                            title: hit.title.clone(),
-                            attachment_id: Some(hit.attachment_id),
-                            gif_url: String::new(),
-                            preview_url: String::new(),
-                            width: hit.width,
-                            height: hit.height,
-                        }));
-                        return (actions, outcome);
-                    }
-                }
-
-                // Image previews.
-                for (att_id, r) in &self.layout.image_hits {
-                    if rect_contains(*r, *x_dp, *y_dp) {
-                        self.image_viewer_attachment = Some(*att_id);
-                        if !snapshot.decoded_images.contains_key(att_id) {
-                            actions.push(UiAction::Core(CoreCommand::RequestImagePreview {
-                                attachment_id: *att_id,
-                            }));
+                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    // Safe HTTP/HTTPS links.
+                    for (r, url) in &self.layout.link_hits {
+                        if rect_contains(*r, *x_dp, *y_dp) && is_safe_http_url(url) {
+                            actions.push(UiAction::OpenUrl(url.clone()));
+                            return (actions, outcome);
                         }
-                        return (actions, outcome);
                     }
-                }
 
-                // File cards.
-                for (att_id, filename, r) in &self.layout.file_hits {
-                    if rect_contains(*r, *x_dp, *y_dp) {
-                        actions.push(UiAction::SaveFile {
-                            suggested_name: filename.clone(),
-                            attachment_id: *att_id,
-                        });
-                        return (actions, outcome);
+                    // Reaction pills.
+                    for (msg_id, emoji, r) in &self.layout.reaction_hits {
+                        if rect_contains(*r, *x_dp, *y_dp) {
+                            actions.push(UiAction::Core(CoreCommand::ToggleReaction {
+                                chat_id,
+                                message_id: *msg_id,
+                                emoji: emoji.clone(),
+                            }));
+                            return (actions, outcome);
+                        }
+                    }
+
+                    // GIF attachment ★ favorite buttons (must precede image lightbox hit).
+                    for hit in &self.layout.gif_star_hits {
+                        if rect_contains(hit.rect, *x_dp, *y_dp) {
+                            actions.push(UiAction::Core(CoreCommand::ToggleFavoriteGif {
+                                gif_key: format!("att:{}", hit.attachment_id),
+                                title: hit.title.clone(),
+                                attachment_id: Some(hit.attachment_id),
+                                gif_url: String::new(),
+                                preview_url: String::new(),
+                                width: hit.width,
+                                height: hit.height,
+                            }));
+                            return (actions, outcome);
+                        }
+                    }
+
+                    // Image previews.
+                    for (att_id, r) in &self.layout.image_hits {
+                        if rect_contains(*r, *x_dp, *y_dp) {
+                            self.image_viewer_attachment = Some(*att_id);
+                            if !snapshot.decoded_images.contains_key(att_id) {
+                                actions.push(UiAction::Core(CoreCommand::RequestImagePreview {
+                                    attachment_id: *att_id,
+                                }));
+                            }
+                            return (actions, outcome);
+                        }
+                    }
+
+                    // File cards.
+                    for (att_id, filename, r) in &self.layout.file_hits {
+                        if rect_contains(*r, *x_dp, *y_dp) {
+                            actions.push(UiAction::SaveFile {
+                                suggested_name: filename.clone(),
+                                attachment_id: *att_id,
+                            });
+                            return (actions, outcome);
+                        }
                     }
                 }
 
@@ -1040,21 +1111,25 @@ impl ChatFeedState {
 
                 // Composer buttons.
                 if rect_contains(self.layout.attach_btn_rect, *x_dp, *y_dp) {
+                    self.mention_popup.clear();
                     self.attach_menu_open = !self.attach_menu_open;
                     return (actions, outcome);
                 }
                 if rect_contains(self.layout.gif_btn_rect, *x_dp, *y_dp) {
+                    self.mention_popup.clear();
                     let cmds = self.open_gif_picker(snapshot);
                     actions.extend(cmds.into_iter().map(UiAction::Core));
                     return (actions, outcome);
                 }
                 if rect_contains(self.layout.emoji_btn_rect, *x_dp, *y_dp) {
+                    self.mention_popup.clear();
                     self.open_emoji_picker(EmojiPickerTarget::Composer);
                     return (actions, outcome);
                 }
 
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
+                self.sync_mention_popup(snapshot, chat_id);
             }
             UiInputEvent::MouseButton {
                 button: MouseButtonKind::Left,
@@ -1069,13 +1144,40 @@ impl ChatFeedState {
                 self.scroll.handle_mouse_up();
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
+                self.mention_popup.clear();
             }
             _ => {
                 if self.composer.is_focused() {
+                    if let UiInputEvent::KeyDown { key, modifiers, .. } = event
+                        && !modifiers.primary()
+                        && !modifiers.alt
+                    {
+                        match self.mention_popup.handle_key_down(*key) {
+                            MentionKeyOutcome::Insert(trigger, cand) => {
+                                let (new_val, new_cursor) =
+                                    apply_mention_insertion(self.composer.value(), &trigger, &cand);
+                                self.composer.set_value(new_val);
+                                self.composer.set_selection(new_cursor, new_cursor);
+                                actions.push(UiAction::Core(CoreCommand::SendTyping { chat_id }));
+                                return (actions, outcome);
+                            }
+                            MentionKeyOutcome::Consumed => return (actions, outcome),
+                            MentionKeyOutcome::Ignored => {}
+                        }
+                    }
                     match self
                         .composer
                         .handle_event(event, self.layout.composer_input_rect, ts, s)
                     {
+                        TextInputOutcome::Changed => {
+                            if !self.composer.value().trim().is_empty() {
+                                actions.push(UiAction::Core(CoreCommand::SendTyping { chat_id }));
+                            }
+                            self.sync_mention_popup(snapshot, chat_id);
+                        }
+                        TextInputOutcome::Consumed => {
+                            self.sync_mention_popup(snapshot, chat_id);
+                        }
                         TextInputOutcome::Submitted => {
                             self.submit_composer(chat_id, snapshot, &mut actions);
                         }
@@ -1085,7 +1187,7 @@ impl ChatFeedState {
                         TextInputOutcome::RequestPaste => {
                             actions.push(UiAction::RequestPaste);
                         }
-                        _ => {}
+                        TextInputOutcome::Ignored => {}
                     }
                 }
             }
@@ -1095,12 +1197,32 @@ impl ChatFeedState {
         (actions, outcome)
     }
 
+    fn sync_mention_popup(&mut self, snapshot: &AppStateSnapshot, chat_id: Uuid) {
+        if !self.composer.is_focused() {
+            self.mention_popup.clear();
+            return;
+        }
+        let members = snapshot
+            .chat_members
+            .get(&chat_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let me_id = snapshot.me.as_ref().map(|u| u.id);
+        self.mention_popup.sync_with_composer(
+            self.composer.value(),
+            self.composer.cursor(),
+            members,
+            me_id,
+        );
+    }
+
     fn submit_composer(
         &mut self,
         chat_id: Uuid,
         snapshot: &AppStateSnapshot,
         actions: &mut Vec<UiAction>,
     ) {
+        self.mention_popup.clear();
         let body = self.composer.value().trim().to_string();
         if let Some(edit_id) = self.editing_message_id {
             if !body.is_empty() {
@@ -1213,18 +1335,34 @@ impl ChatFeedState {
         let composer_body_h = self.measure_composer_body_height(ts, area.w, s);
         let composer_area_h = composer_body_h + banner_h;
         let composer_top_y = snap_dp(area.bottom() - composer_area_h, s);
+        let typing_users = snapshot
+            .typing_users
+            .get(&chat_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let typing_h = if typing_users.is_empty() {
+            0.0
+        } else {
+            TYPING_BAR_H
+        };
+        let typing_top_y = snap_dp(composer_top_y - typing_h, s);
         let feed_rect = snap_rect(
             Rect::new(
                 area.x,
                 area.y + HEADER_H,
                 area.w,
-                (composer_top_y - (area.y + HEADER_H)).max(40.0),
+                (typing_top_y - (area.y + HEADER_H)).max(40.0),
             ),
             s,
         );
         self.layout.feed_viewport_rect = feed_rect;
 
         self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
+
+        if typing_h > 0.0 {
+            let typing_rect = snap_rect(Rect::new(area.x, feed_rect.bottom(), area.w, typing_h), s);
+            render_typing_bar(list, ts, typing_users, typing_rect);
+        }
 
         let composer_rect = snap_rect(
             Rect::new(
@@ -1269,6 +1407,19 @@ impl ChatFeedState {
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
+        if self.mention_popup.is_open()
+            && let Some(chat_id) = snapshot.selected_chat_id
+        {
+            let mut anchor = self.layout.composer_input_rect;
+            if snapshot
+                .typing_users
+                .get(&chat_id)
+                .is_some_and(|u| !u.is_empty())
+            {
+                anchor.y -= TYPING_BAR_H;
+            }
+            self.mention_popup.render(list, ts, anchor);
+        }
         if self.attach_menu_open {
             render_attach_menu(&mut self.layout, self.hovered_btn, list, ts, icons);
         }
@@ -1365,6 +1516,12 @@ impl ChatFeedState {
         let width_bucket = (vp.w / 16.0).round().max(1.0) as u32;
         self.y_offsets.clear();
         self.y_offsets.reserve(snapshot.messages.len() + 1);
+        let mut previews: Vec<Option<(&str, &LinkPreviewDto)>> =
+            if snapshot.link_previews.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(snapshot.messages.len())
+            };
         let mut total_h = 16.0f32;
         for (idx, msg) in snapshot.messages.iter().enumerate() {
             let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
@@ -1377,16 +1534,27 @@ impl ChatFeedState {
                 };
             }
             self.y_offsets.push(total_h);
-            let sig = msg.body.len()
-                + msg.attachments.len() * 31
-                + msg.reactions.len() * 17
-                + usize::from(msg.deleted_at.is_some()) * 7
-                + usize::from(msg.reply_to_id.is_some()) * 13;
+            let preview = if snapshot.link_previews.is_empty() {
+                None
+            } else {
+                let p = message_link_preview(snapshot, msg);
+                previews.push(p);
+                p
+            };
+            let sig = message_height_sig(msg, preview.is_some());
             let h = self
                 .cached_heights
                 .get(&(msg.id, width_bucket, grouped, sig))
                 .copied()
-                .unwrap_or_else(|| estimate_message_height(msg, grouped));
+                .unwrap_or_else(|| {
+                    estimate_message_height_with_preview(
+                        msg,
+                        grouped,
+                        preview.map(|(_, p)| p),
+                        vp.w,
+                        s,
+                    )
+                });
             total_h += h;
         }
         self.y_offsets.push(total_h);
@@ -1421,6 +1589,7 @@ impl ChatFeedState {
             if cursor_y_content > vis_bot {
                 break;
             }
+            let preview = previews.get(idx).copied().flatten();
             let draw_y = snap_dp(vp.y + cursor_y_content - scroll_off, s);
             let measured_h = self.render_single_message(
                 list,
@@ -1432,17 +1601,22 @@ impl ChatFeedState {
                     my_role,
                     origin: Rect::new(vp.x + 16.0, draw_y, (vp.w - 32.0).max(120.0), 0.0),
                     is_grouped: grouped,
+                    link_preview: preview,
                 },
             );
-            let sig = msg.body.len()
-                + msg.attachments.len() * 31
-                + msg.reactions.len() * 17
-                + usize::from(msg.deleted_at.is_some()) * 7
-                + usize::from(msg.reply_to_id.is_some()) * 13;
+            let sig = message_height_sig(msg, preview.is_some());
             let prev_h = self
                 .cached_heights
                 .insert((msg.id, width_bucket, grouped, sig), measured_h)
-                .unwrap_or_else(|| estimate_message_height(msg, grouped));
+                .unwrap_or_else(|| {
+                    estimate_message_height_with_preview(
+                        msg,
+                        grouped,
+                        preview.map(|(_, p)| p),
+                        vp.w,
+                        s,
+                    )
+                });
             height_delta += measured_h - prev_h;
             cursor_y_content += measured_h;
             self.last_rendered_messages += 1;
@@ -1463,7 +1637,7 @@ impl ChatFeedState {
         icons: &mut IconRasterizer,
         snapshot: &AppStateSnapshot,
         msg: &MessageDto,
-        ctx: MessageRenderCtx,
+        ctx: MessageRenderCtx<'_>,
     ) -> f32 {
         let s = safe_scale(list.scale());
         let my_role = ctx.my_role;
@@ -1587,6 +1761,14 @@ impl ChatFeedState {
             }
         }
 
+        // Link preview card.
+        if let Some((url, preview)) = ctx.link_preview {
+            cy = snap_dp(cy + LINK_PREVIEW_GAP_DP, s);
+            let card_rect = render_link_preview_card(list, ts, preview, content_x, cy, content_w);
+            self.layout.link_hits.push((card_rect, url.to_string()));
+            cy = snap_dp(card_rect.bottom() + 6.0, s);
+        }
+
         // Attachments (images + files).
         if msg.deleted_at.is_none() && !msg.attachments.is_empty() {
             cy += 2.0;
@@ -1677,6 +1859,20 @@ impl ChatFeedState {
             Rect::new(origin.x - 6.0, origin.y, origin.w + 12.0, total_h),
             s,
         );
+        let is_mentioned = msg.deleted_at.is_none() && mentions_me(&msg.body, snapshot.me.as_ref());
+        if is_mentioned {
+            list.rounded_rect(row_rect, [8.0; 4], palette::ACCENT.with_alpha(0.10));
+            let bar = snap_rect(
+                Rect::new(
+                    row_rect.x,
+                    row_rect.y + 3.0,
+                    3.0,
+                    (row_rect.h - 6.0).max(0.0),
+                ),
+                s,
+            );
+            list.rounded_rect(bar, [1.5; 4], palette::ACCENT);
+        }
         if highlighted {
             list.rounded_rect_border(row_rect, [8.0; 4], 1.5, palette::ACCENT_FOCUS);
         } else if hovered {
@@ -1761,6 +1957,9 @@ impl ChatFeedState {
                 InlineToken::Link(url) => {
                     para.push(url, TextStyle::sans(15.0, Color::hex(0x7CC7FF)));
                     link_urls.push(url.clone());
+                }
+                InlineToken::Mention(mention) => {
+                    para.push(mention, TextStyle::sans_bold(15.0, palette::SYN_CONSTANT));
                 }
             }
         }
@@ -2000,8 +2199,52 @@ impl ChatFeedState {
     }
 }
 
-struct MessageRenderCtx {
+struct MessageRenderCtx<'a> {
     my_role: Option<ChatMemberRole>,
     origin: Rect,
     is_grouped: bool,
+    link_preview: Option<(&'a str, &'a LinkPreviewDto)>,
+}
+
+fn message_link_preview<'a>(
+    snapshot: &'a AppStateSnapshot,
+    msg: &MessageDto,
+) -> Option<(&'a str, &'a LinkPreviewDto)> {
+    if msg.deleted_at.is_some()
+        || snapshot.link_previews.is_empty()
+        || (!msg.body.contains("http://") && !msg.body.contains("https://"))
+    {
+        return None;
+    }
+    let url = first_preview_url(&msg.body)?;
+    snapshot
+        .link_previews
+        .get_key_value(&url)
+        .map(|(k, v)| (k.as_str(), v))
+}
+
+fn message_height_sig(msg: &MessageDto, has_preview: bool) -> usize {
+    msg.body.len()
+        + msg.attachments.len() * 31
+        + msg.reactions.len() * 17
+        + usize::from(msg.deleted_at.is_some()) * 7
+        + usize::from(msg.reply_to_id.is_some()) * 13
+        + usize::from(has_preview) * 53
+}
+
+fn estimate_message_height_with_preview(
+    msg: &MessageDto,
+    grouped: bool,
+    preview: Option<&LinkPreviewDto>,
+    viewport_w: f32,
+    s: f32,
+) -> f32 {
+    let base = estimate_message_height(msg, grouped);
+    match preview {
+        Some(dto) => {
+            let content_w = (viewport_w - 32.0 - 38.0 - 14.0).max(80.0);
+            base + LINK_PREVIEW_GAP_DP + link_preview_card_height(dto, content_w, s) + 6.0
+        }
+        None => base,
+    }
 }

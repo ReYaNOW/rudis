@@ -463,7 +463,15 @@ impl TestServer {
     ) -> (WsClient, ServerWsFrame) {
         let ticket = self.ws_ticket(token).await;
         let mut ws = self.ws_connect_raw().await;
-        ws_send(&mut ws, &ClientWsFrame::Hello { ticket, cursors }).await;
+        ws_send(
+            &mut ws,
+            &ClientWsFrame::Hello {
+                ticket,
+                cursors,
+                capabilities: Vec::new(),
+            },
+        )
+        .await;
         let ack = ws_recv_timeout(&mut ws, Duration::from_secs(3))
             .await
             .expect("HelloAck");
@@ -558,6 +566,7 @@ async fn ws_hello_subscribe_before_snapshot_and_resync_flags(pool: PgPool) {
         &ClientWsFrame::Hello {
             ticket: ticket.clone(),
             cursors: BTreeMap::new(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -581,6 +590,7 @@ async fn ws_hello_subscribe_before_snapshot_and_resync_flags(pool: PgPool) {
         &ClientWsFrame::Hello {
             ticket,
             cursors: BTreeMap::new(),
+            capabilities: Vec::new(),
         },
     )
     .await;

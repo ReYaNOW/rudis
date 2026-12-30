@@ -10,8 +10,8 @@ use rudis_media::DecodedRgba;
 use rudis_proto::{
     AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentUploadMode, CallKind,
     CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole,
-    CreateInviteRequest, FavoriteGifDto, GifItemDto, InviteDto, MessageDto, ServerInfoDto,
-    UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+    CreateInviteRequest, FavoriteGifDto, GifItemDto, InviteDto, LinkPreviewDto, MessageDto,
+    ServerInfoDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -284,6 +284,7 @@ pub struct AppStateSnapshot {
     pub around_seq: Option<i64>,
     pub decoded_images: HashMap<Uuid, Arc<DecodedRgba>>,
     pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
+    pub link_previews: HashMap<String, LinkPreviewDto>,
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
     pub active_call: Option<ActiveCallState>,
     pub incoming_call: Option<IncomingCallState>,
@@ -308,6 +309,7 @@ pub struct AppStateSnapshot {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+    pub typing_users: HashMap<Uuid, Vec<String>>,
     pub update: UpdateUiState,
     pub gif_configured: bool,
     pub gif_loading: bool,
@@ -368,6 +370,8 @@ impl Default for AppStateSnapshot {
             last_created_invite_plaintext: None,
             secret_store_warning: None,
             online_user_ids: HashSet::new(),
+            typing_users: HashMap::new(),
+            link_previews: HashMap::new(),
             update: UpdateUiState::default(),
             gif_configured: true,
             gif_loading: false,
@@ -476,6 +480,9 @@ pub enum CoreCommand {
         reply_to_id: Option<Uuid>,
         attachment_ids: Vec<Uuid>,
     },
+    SendTyping {
+        chat_id: Uuid,
+    },
     RetryOutbox {
         client_msg_id: Uuid,
     },
@@ -514,6 +521,9 @@ pub enum CoreCommand {
     },
     RequestImagePreview {
         attachment_id: Uuid,
+    },
+    RequestLinkPreviews {
+        urls: Vec<String>,
     },
 
     // GIF picker (Klipy proxy, favorites, previews & sending)

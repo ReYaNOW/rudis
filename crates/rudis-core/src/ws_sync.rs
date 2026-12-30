@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use rudis_proto::{
     CallSummaryDto, ChatDto, ChatSyncSummary, ClientWsFrame, MessagesPageResponse, MessagesQuery,
-    ServerWsFrame,
+    ServerWsFrame, WS_CAP_USER_UPDATED,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -318,6 +318,7 @@ impl WsSyncClient {
         let hello = ClientWsFrame::Hello {
             ticket,
             cursors: cursors.clone(),
+            capabilities: vec![WS_CAP_USER_UPDATED.to_owned()],
         };
         let hello_json = match serde_json::to_string(&hello) {
             Ok(json) => json,

@@ -9,6 +9,7 @@ use rudis_proto::ChatKind;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::sidebar_voice::{self, VoiceRowHit, VoiceSectionArgs};
 use crate::widgets::{
     ScrollArea, TextInput, TextInputOutcome, apply_pointer_cursor, apply_text_cursor,
     rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -44,6 +45,7 @@ pub struct SidebarLayout {
     pub search_rect: Rect,
     pub list_viewport_rect: Rect,
     pub chat_rows: Vec<(Uuid, Rect)>,
+    pub voice_rows: Vec<VoiceRowHit>,
     pub mini_call_leave_rect: Option<Rect>,
     pub mute_rect: Rect,
     pub deafen_rect: Rect,
@@ -66,6 +68,7 @@ pub struct SidebarState {
     pub search_input: TextInput,
     pub scroll: ScrollArea,
     hovered_chat: Option<Uuid>,
+    hovered_voice_chat: Option<Uuid>,
     hovered_button: Option<SidebarButton>,
     pressed_button: Option<SidebarButton>,
     layout: SidebarLayout,
@@ -83,6 +86,7 @@ impl SidebarState {
             search_input: TextInput::single_line("Поиск чатов...").with_font_size(13.0),
             scroll: ScrollArea::new(),
             hovered_chat: None,
+            hovered_voice_chat: None,
             hovered_button: None,
             pressed_button: None,
             layout: SidebarLayout::default(),
@@ -108,6 +112,9 @@ impl SidebarState {
             apply_pointer_cursor(leave_rect, pointer, false, &mut cursor);
         }
         if pointer.is_some_and(|(x, y)| rect_contains(self.layout.list_viewport_rect, x, y)) {
+            for hit in &self.layout.voice_rows {
+                apply_pointer_cursor(hit.rect, pointer, false, &mut cursor);
+            }
             for (_, row) in &self.layout.chat_rows {
                 apply_pointer_cursor(*row, pointer, false, &mut cursor);
             }
@@ -203,15 +210,30 @@ impl SidebarState {
 
         let mut content_h = 4.0;
         if !groups.is_empty() {
-            content_h += SECTION_HEADER_HEIGHT_DP + groups.len() as f32 * CHAT_ROW_HEIGHT_DP + 6.0;
+            content_h += SECTION_HEADER_HEIGHT_DP
+                + groups
+                    .iter()
+                    .map(|c| {
+                        CHAT_ROW_HEIGHT_DP + sidebar_voice::voice_section_height(snapshot, c.id)
+                    })
+                    .sum::<f32>()
+                + 6.0;
         }
         if !dms.is_empty() {
-            content_h += SECTION_HEADER_HEIGHT_DP + dms.len() as f32 * CHAT_ROW_HEIGHT_DP + 6.0;
+            content_h += SECTION_HEADER_HEIGHT_DP
+                + dms
+                    .iter()
+                    .map(|c| {
+                        CHAT_ROW_HEIGHT_DP + sidebar_voice::voice_section_height(snapshot, c.id)
+                    })
+                    .sum::<f32>()
+                + 6.0;
         }
         self.scroll.set_bounds(list_viewport_rect.h, content_h, s);
         let scroll_off = self.scroll.offset_dp(s);
 
         let mut chat_rows = Vec::with_capacity(groups.len() + dms.len());
+        let mut voice_rows = Vec::new();
         let mut cy = list_viewport_rect.y + 4.0 - scroll_off;
         if !groups.is_empty() {
             cy += SECTION_HEADER_HEIGHT_DP;
@@ -229,6 +251,18 @@ impl SidebarState {
                     chat_rows.push((chat.id, row));
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
+                cy += sidebar_voice::collect_voice_hits(
+                    snapshot,
+                    VoiceSectionArgs {
+                        chat_id: chat.id,
+                        container_x: panel.x,
+                        container_w: panel.w,
+                        start_y: cy,
+                        viewport: list_viewport_rect,
+                        scale: s,
+                    },
+                    &mut voice_rows,
+                );
             }
             cy += 6.0;
         }
@@ -248,6 +282,18 @@ impl SidebarState {
                     chat_rows.push((chat.id, row));
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
+                cy += sidebar_voice::collect_voice_hits(
+                    snapshot,
+                    VoiceSectionArgs {
+                        chat_id: chat.id,
+                        container_x: panel.x,
+                        container_w: panel.w,
+                        start_y: cy,
+                        viewport: list_viewport_rect,
+                        scale: s,
+                    },
+                    &mut voice_rows,
+                );
             }
         }
 
@@ -288,6 +334,7 @@ impl SidebarState {
             search_rect,
             list_viewport_rect,
             chat_rows,
+            voice_rows,
             mini_call_leave_rect,
             mute_rect,
             deafen_rect,
@@ -320,10 +367,18 @@ impl SidebarState {
                 {
                     self.hovered_button = None;
                     self.hovered_chat = None;
+                    self.hovered_voice_chat = None;
                     self.compute_layout(snapshot, panel_rect, s);
                     return (actions, outcome);
                 }
                 self.hovered_button = self.hit_button(*x_dp, *y_dp);
+                self.hovered_voice_chat =
+                    if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp) {
+                        sidebar_voice::hit_test_voice(&self.layout.voice_rows, *x_dp, *y_dp)
+                            .map(|hit| hit.chat_id)
+                    } else {
+                        None
+                    };
                 self.hovered_chat = if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp) {
                     self.layout
                         .chat_rows
@@ -372,16 +427,23 @@ impl SidebarState {
                     self.compute_layout(snapshot, panel_rect, s);
                     return (actions, outcome);
                 }
-                if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp)
-                    && let Some((chat_id, _)) = self
+                if rect_contains(self.layout.list_viewport_rect, *x_dp, *y_dp) {
+                    if let Some(hit) =
+                        sidebar_voice::hit_test_voice(&self.layout.voice_rows, *x_dp, *y_dp)
+                    {
+                        actions.extend(sidebar_voice::actions_for_hit(hit));
+                        return (actions, outcome);
+                    }
+                    if let Some((chat_id, _)) = self
                         .layout
                         .chat_rows
                         .iter()
                         .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
-                {
-                    actions.push(UiAction::Core(CoreCommand::SelectChat {
-                        chat_id: Some(*chat_id),
-                    }));
+                    {
+                        actions.push(UiAction::Core(CoreCommand::SelectChat {
+                            chat_id: Some(*chat_id),
+                        }));
+                    }
                 }
             }
             UiInputEvent::MouseButton {
@@ -628,6 +690,21 @@ impl SidebarState {
                     self.render_chat_row(list, ts, icons, snapshot, chat, row);
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
+                cy += sidebar_voice::render_voice_section(
+                    list,
+                    ts,
+                    icons,
+                    snapshot,
+                    VoiceSectionArgs {
+                        chat_id: chat.id,
+                        container_x: vp.x,
+                        container_w: vp.w,
+                        start_y: cy,
+                        viewport: vp,
+                        scale: s,
+                    },
+                    self.hovered_voice_chat == Some(chat.id),
+                );
             }
             cy += 6.0;
         }
@@ -657,6 +734,21 @@ impl SidebarState {
                     self.render_chat_row(list, ts, icons, snapshot, chat, row);
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
+                cy += sidebar_voice::render_voice_section(
+                    list,
+                    ts,
+                    icons,
+                    snapshot,
+                    VoiceSectionArgs {
+                        chat_id: chat.id,
+                        container_x: vp.x,
+                        container_w: vp.w,
+                        start_y: cy,
+                        viewport: vp,
+                        scale: s,
+                    },
+                    self.hovered_voice_chat == Some(chat.id),
+                );
             }
         }
 
@@ -766,7 +858,9 @@ impl SidebarState {
 
         let active_call = snapshot.active_calls_by_chat.get(&chat.id);
         if chat.active_call_id.is_some() || active_call.is_some() {
-            let count = active_call.map(|c| c.participants.len()).unwrap_or(0);
+            let count = active_call
+                .map(sidebar_voice::joined_participant_count)
+                .unwrap_or(0);
             let count_txt = if count > 0 {
                 count.to_string()
             } else {

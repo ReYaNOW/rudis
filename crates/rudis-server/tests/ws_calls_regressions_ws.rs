@@ -198,7 +198,15 @@ impl TestServer {
     ) -> (WsClient, ServerWsFrame) {
         let ticket = self.ws_ticket(token).await;
         let mut ws = self.ws_connect_raw().await;
-        ws_send(&mut ws, &ClientWsFrame::Hello { ticket, cursors }).await;
+        ws_send(
+            &mut ws,
+            &ClientWsFrame::Hello {
+                ticket,
+                cursors,
+                capabilities: Vec::new(),
+            },
+        )
+        .await;
         let ack = ws_recv_timeout(&mut ws, Duration::from_secs(3))
             .await
             .expect("HelloAck");
@@ -356,6 +364,7 @@ async fn ws_i4_revoked_session_rejected_before_hello_ack_and_unregistered(pool: 
         &ClientWsFrame::Hello {
             ticket: ticket_a,
             cursors: BTreeMap::new(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -389,6 +398,7 @@ async fn ws_i4_revoked_session_rejected_before_hello_ack_and_unregistered(pool: 
         &ClientWsFrame::Hello {
             ticket: ticket_b,
             cursors: BTreeMap::new(),
+            capabilities: Vec::new(),
         },
     )
     .await;

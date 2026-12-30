@@ -10,6 +10,7 @@ pub mod routes_auth;
 pub mod routes_calls;
 pub mod routes_chats;
 pub mod routes_gifs;
+pub mod routes_link_previews;
 pub mod routes_messages;
 pub mod routes_telemetry;
 pub mod updates;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
     pub manifest_cache: Arc<updates::ManifestCache>,
     pub gifs: Arc<routes_gifs::GifState>,
+    pub link_previews: Arc<routes_link_previews::LinkPreviewState>,
 }
 
 impl AppState {
@@ -86,6 +88,7 @@ impl AppState {
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
             gifs,
+            link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
         })
     }
 
@@ -115,6 +118,7 @@ impl AppState {
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
             gifs,
+            link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
         })
     }
 }
@@ -170,6 +174,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes_auth::get_me).patch(routes_auth::patch_me),
         )
         .route("/api/v1/me/upgrade", post(routes_auth::upgrade_me))
+        .route(
+            "/api/v1/link-previews",
+            post(routes_link_previews::fetch_link_previews),
+        )
         .route("/api/v1/users", get(routes_auth::list_users))
         .route("/api/v1/chats", get(routes_chats::list_chats))
         .route("/api/v1/chats/dm", post(routes_chats::create_dm))

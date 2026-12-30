@@ -724,8 +724,19 @@ pub async fn prune_old_chat_events_once(pool: &PgPool) -> Result<u64, AppError> 
     Ok(res.rows_affected())
 }
 
-/// Spawns the background maintenance worker that runs orphan attachment GC and
-/// 7-day `chat_events` pruning periodically.
+/// Prunes up to 500 expired `link_previews` cache entries in one batch.
+pub async fn prune_expired_link_previews_once(pool: &PgPool) -> Result<u64, AppError> {
+    let res = sqlx::query(
+        "DELETE FROM link_previews \
+         WHERE url_hash IN (SELECT url_hash FROM link_previews WHERE expires_at < now() LIMIT 500)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Spawns the background maintenance worker that runs orphan attachment GC,
+/// 7-day `chat_events` pruning, and expired `link_previews` GC periodically.
 pub fn spawn_background_maintenance(
     pool: PgPool,
     storage_dir: PathBuf,
@@ -760,6 +771,15 @@ pub fn spawn_background_maintenance(
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(error = ?err, "client_telemetry_events pruning failed");
+                }
+            }
+            match prune_expired_link_previews_once(&pool).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(pruned = n, "pruned expired link_previews");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "link_previews pruning failed");
                 }
             }
         }

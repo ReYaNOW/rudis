@@ -259,6 +259,7 @@ pub enum InlineToken {
     Bold(String),
     InlineCode(String),
     Link(String),
+    Mention(String),
 }
 
 /// Parses fenced code blocks, inline code, `**bold**`, and strict `http`/`https`
@@ -380,7 +381,10 @@ fn push_text_with_safe_links(segment: &str, out: &mut Vec<InlineToken>) {
             let trimmed = raw.trim_end_matches(['.', ',', ';', ')', '!', '?']);
             if is_safe_http_url(trimmed) {
                 if plain_start < cursor {
-                    out.push(InlineToken::Plain(segment[plain_start..cursor].to_string()));
+                    crate::chat_mentions::push_text_with_mentions(
+                        &segment[plain_start..cursor],
+                        out,
+                    );
                 }
                 out.push(InlineToken::Link(trimmed.to_string()));
                 cursor += trimmed.len();
@@ -396,7 +400,7 @@ fn push_text_with_safe_links(segment: &str, out: &mut Vec<InlineToken>) {
     }
 
     if plain_start < segment.len() {
-        out.push(InlineToken::Plain(segment[plain_start..].to_string()));
+        crate::chat_mentions::push_text_with_mentions(&segment[plain_start..], out);
     }
 }
 
