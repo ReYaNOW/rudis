@@ -10,7 +10,6 @@ use swash::FontRef;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::ShapeContext;
-use swash::zeno::Format;
 
 use super::emoji::{EmojiBitmap, EmojiRaster};
 
@@ -136,7 +135,6 @@ impl BitmapEmojiRaster {
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::ColorOutline(0),
         ])
-        .format(Format::Alpha)
         .render(&mut scaler, gid)?;
 
         if image.content != Content::Color {

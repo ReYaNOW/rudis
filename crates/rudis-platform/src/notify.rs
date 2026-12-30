@@ -88,15 +88,7 @@ impl DesktopNotifier {
 
 fn send_system_notification(app_name: &str, title: &str, body: &str) -> io::Result<()> {
     let mut notification = notify_rust::Notification::new();
-    notification.summary(title).body(body);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        notification.appname(app_name);
-    }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    {
-        let _ = app_name;
-    }
+    notification.appname(app_name).summary(title).body(body);
     notification
         .show()
         .map(|_| ())

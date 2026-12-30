@@ -146,6 +146,24 @@ fn bitmap_emoji_raster_renders_all_vendored_sprites() {
     let mut with_sys = BitmapEmojiRaster::new();
     assert!(with_sys.raster("", 32).is_none());
     assert!(with_sys.raster("😀", 32).is_some());
+
+    // Non-bundled emoji exercises the system swash fallback path; on hosts
+    // without a system color emoji font it degrades cleanly to None, and when
+    // present it must produce a valid non-empty premultiplied RGBA bitmap.
+    let non_bundled = "🦄";
+    assert!(!with_sys.has_bundled(non_bundled));
+    assert!(raster.raster(non_bundled, 32).is_none());
+    if let Some(bmp) = with_sys.raster(non_bundled, 32) {
+        assert!(bmp.w > 0 && bmp.h > 0);
+        assert_eq!(
+            bmp.rgba_premul.len(),
+            (bmp.w as usize) * (bmp.h as usize) * 4
+        );
+        assert!(
+            bmp.rgba_premul.chunks_exact(4).any(|px| px[3] > 0),
+            "transparent system fallback bitmap for {non_bundled:?}"
+        );
+    }
 }
 
 #[test]

@@ -252,7 +252,6 @@ impl GlExecutor {
                             Some((tex, prev_w, prev_h)) if prev_w == u.w && prev_h == u.h => {
                                 // Hot path: same dimensions — update in place without
                                 // reallocating storage or stalling on glGetError().
-                                gl.active_texture(glow::TEXTURE1);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                                 gl.tex_sub_image_2d(
                                     glow::TEXTURE_2D,
@@ -297,7 +296,6 @@ impl GlExecutor {
                                         Err(_) => continue,
                                     },
                                 };
-                                gl.active_texture(glow::TEXTURE1);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                                 gl.tex_image_2d(
                                     glow::TEXTURE_2D,

@@ -395,7 +395,7 @@ pub fn open_url(requests: &ExternalRequestSink, url: &str) -> io::Result<()> {
     if intercept_external(
         headless_policy(),
         requests,
-        ExternalRequest::OpenUrl(url.to_string()),
+        ExternalRequest::OpenUrl(parsed.as_str().to_string()),
     ) {
         return Ok(());
     }

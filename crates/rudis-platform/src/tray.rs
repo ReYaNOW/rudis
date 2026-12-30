@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, mpsc};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, TrayIconId,
+};
 
 const SHOW_ITEM_ID: &str = "rudis.tray.show";
 const QUIT_ITEM_ID: &str = "rudis.tray.quit";
@@ -21,6 +23,7 @@ type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct TrayDispatchSlot {
     tx: mpsc::Sender<TrayCommand>,
+    icon_id: TrayIconId,
     show_id: MenuId,
     quit_id: MenuId,
     on_wake: Option<WakeCallback>,
@@ -133,19 +136,25 @@ impl TrayHandle {
         build_icon: B,
     ) -> Self
     where
-        B: FnOnce(&str, &MenuId, &MenuId) -> Option<TrayIcon>,
+        B: FnOnce(&str, &TrayIconId, &MenuId, &MenuId) -> Option<TrayIcon>,
     {
         let show_id = MenuId::new(SHOW_ITEM_ID);
         let quit_id = MenuId::new(QUIT_ITEM_ID);
+        let token = TRAY_DISPATCH_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let icon_id = TrayIconId::new(format!("rudis.tray.icon.{token}"));
         let (tx, rx) = mpsc::channel::<TrayCommand>();
-        let token = install_dispatch_slot(TrayDispatchSlot {
-            tx,
-            show_id: show_id.clone(),
-            quit_id: quit_id.clone(),
-            on_wake,
-        });
+        install_dispatch_slot(
+            token,
+            TrayDispatchSlot {
+                tx,
+                icon_id: icon_id.clone(),
+                show_id: show_id.clone(),
+                quit_id: quit_id.clone(),
+                on_wake,
+            },
+        );
 
-        let icon = build_icon(&base_tooltip, &show_id, &quit_id);
+        let icon = build_icon(&base_tooltip, &icon_id, &show_id, &quit_id);
         if icon.is_none() {
             clear_dispatch_slot(token);
             return Self::inactive(base_tooltip);
@@ -197,13 +206,11 @@ fn ensure_tray_trampolines_installed() {
     });
 }
 
-fn install_dispatch_slot(slot: TrayDispatchSlot) -> u64 {
-    let token = TRAY_DISPATCH_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+fn install_dispatch_slot(token: u64, slot: TrayDispatchSlot) {
     let mut guard = TRAY_DISPATCH_SLOT
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     *guard = Some((token, slot));
-    token
 }
 
 fn clear_dispatch_slot(token: u64) {
@@ -240,7 +247,7 @@ fn dispatch_tray_icon_event(event: TrayIconEvent) {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         guard.as_ref().and_then(|(_, slot)| {
-            let cmd = map_tray_icon_event(&event)?;
+            let cmd = map_tray_icon_event(&event, &slot.icon_id)?;
             if slot.tx.send(cmd).is_ok() {
                 slot.on_wake.clone()
             } else {
@@ -263,8 +270,8 @@ fn map_menu_event(event: &MenuEvent, show_id: &MenuId, quit_id: &MenuId) -> Opti
     }
 }
 
-fn map_tray_icon_event(event: &TrayIconEvent) -> Option<TrayCommand> {
-    if is_activate_event(event) {
+fn map_tray_icon_event(event: &TrayIconEvent, icon_id: &TrayIconId) -> Option<TrayCommand> {
+    if event.id() == icon_id && is_activate_event(event) {
         Some(TrayCommand::ShowWindow)
     } else {
         None
@@ -285,7 +292,12 @@ fn is_activate_event(event: &TrayIconEvent) -> bool {
     )
 }
 
-fn try_build_tray_icon(tooltip: &str, show_id: &MenuId, quit_id: &MenuId) -> Option<TrayIcon> {
+fn try_build_tray_icon(
+    tooltip: &str,
+    icon_id: &TrayIconId,
+    show_id: &MenuId,
+    quit_id: &MenuId,
+) -> Option<TrayIcon> {
     let icon = build_default_icon()?;
     let menu = Menu::new();
     let show_item = MenuItem::with_id(show_id.clone(), SHOW_ITEM_LABEL, true, None);
@@ -294,6 +306,7 @@ fn try_build_tray_icon(tooltip: &str, show_id: &MenuId, quit_id: &MenuId) -> Opt
     menu.append(&quit_item).ok()?;
 
     TrayIconBuilder::new()
+        .with_id(icon_id.clone())
         .with_tooltip(tooltip)
         .with_icon(icon)
         .with_menu(Box::new(menu))
@@ -325,9 +338,9 @@ mod tests {
 
     static TEST_SLOT_LOCK: Mutex<()> = Mutex::new(());
 
-    fn left_click_event() -> TrayIconEvent {
+    fn left_click_event_with_id(id: &str) -> TrayIconEvent {
         TrayIconEvent::Click {
-            id: tray_icon::TrayIconId::new("rudis"),
+            id: TrayIconId::new(id),
             position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
             rect: tray_icon::Rect::default(),
             button: MouseButton::Left,
@@ -336,9 +349,13 @@ mod tests {
         }
     }
 
+    fn left_click_event() -> TrayIconEvent {
+        left_click_event_with_id("rudis")
+    }
+
     fn right_click_event() -> TrayIconEvent {
         TrayIconEvent::Click {
-            id: tray_icon::TrayIconId::new("rudis"),
+            id: TrayIconId::new("rudis"),
             position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
             rect: tray_icon::Rect::default(),
             button: MouseButton::Right,
@@ -350,13 +367,18 @@ mod tests {
     fn make_test_tray_with_slot(on_wake: Option<WakeCallback>) -> (TrayHandle, u64) {
         let show_id = MenuId::new(SHOW_ITEM_ID);
         let quit_id = MenuId::new(QUIT_ITEM_ID);
+        let token = TRAY_DISPATCH_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<TrayCommand>();
-        let token = install_dispatch_slot(TrayDispatchSlot {
-            tx,
-            show_id,
-            quit_id,
-            on_wake,
-        });
+        install_dispatch_slot(
+            token,
+            TrayDispatchSlot {
+                tx,
+                icon_id: TrayIconId::new("rudis"),
+                show_id,
+                quit_id,
+                on_wake,
+            },
+        );
         let tray = TrayHandle {
             icon: None,
             base_tooltip: "Rudis".to_string(),
@@ -425,6 +447,10 @@ mod tests {
         assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
 
         dispatch_tray_icon_event(right_click_event());
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(tray.poll_command(), None);
+
+        dispatch_tray_icon_event(left_click_event_with_id("rudis.stale"));
         assert_eq!(wakes.load(Ordering::SeqCst), 3);
         assert_eq!(tray.poll_command(), None);
     }
@@ -500,7 +526,7 @@ mod tests {
                 let _keep = &sentinel;
                 wakes_cb.fetch_add(1, Ordering::SeqCst);
             })),
-            |_, _, _| None,
+            |_, _, _, _| None,
         );
 
         assert!(!tray.is_active());

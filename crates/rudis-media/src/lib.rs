@@ -1,4 +1,4 @@
-//! Pure-Rust media codecs: ThumbHash and progressive JXL decoding.
+//! Pure-Rust media codecs: ThumbHash, progressive JXL, and PNG/JPEG/WebP.
 
 mod jxl;
 mod raster;
