@@ -1,11 +1,52 @@
-//! Renders the Stage 0 Rudis welcome card offscreen to a PNG file.
+//! Renders the Stage 0 Rudis welcome card or Stage 1 QHD UI scenes offscreen to PNG files.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use rudis_ui::UiApp;
 
 const DEFAULT_OUT_FILE: &str = "rudis-stage0-smoke.png";
 const DEFAULT_WIDTH: u32 = 960;
 const DEFAULT_HEIGHT: u32 = 540;
 const DEFAULT_SCALE: f32 = 2.0;
+
+const STAGE1_WIDTH: u32 = 2560;
+const STAGE1_HEIGHT: u32 = 1440;
+const STAGE1_SCALE: f32 = 1.333;
+
+type SceneFactory = fn() -> UiApp;
+
+const STAGE1_SCENES: [(&str, SceneFactory); 12] = [
+    ("01-auth-guest.png", rudis_headless::scene_auth_guest),
+    ("02-auth-login.png", rudis_headless::scene_auth_login),
+    ("03-auth-error.png", rudis_headless::scene_auth_error),
+    ("04-chat-empty.png", rudis_headless::scene_chat_empty),
+    ("05-chat-filled.png", rudis_headless::scene_chat_filled),
+    ("06-chat-search.png", rudis_headless::scene_chat_search),
+    (
+        "07-chat-emoji-picker.png",
+        rudis_headless::scene_chat_emoji_picker,
+    ),
+    (
+        "08-call-active-grid.png",
+        rudis_headless::scene_call_active_grid,
+    ),
+    (
+        "09-call-incoming-dm.png",
+        rudis_headless::scene_call_incoming_dm,
+    ),
+    (
+        "10-call-group-banner.png",
+        rudis_headless::scene_call_group_banner,
+    ),
+    (
+        "11-settings-audio-video.png",
+        rudis_headless::scene_settings_audio_video,
+    ),
+    (
+        "12-settings-admin.png",
+        rudis_headless::scene_settings_admin,
+    ),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 struct HeadlessConfig {
@@ -13,6 +54,7 @@ struct HeadlessConfig {
     width: u32,
     height: u32,
     scale: f32,
+    dump_stage1_scenes: Option<PathBuf>,
 }
 
 impl Default for HeadlessConfig {
@@ -22,6 +64,7 @@ impl Default for HeadlessConfig {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             scale: DEFAULT_SCALE,
+            dump_stage1_scenes: None,
         }
     }
 }
@@ -44,6 +87,13 @@ fn parse_positive_f32(flag: &str, value: &str) -> Result<f32, String> {
         return Err(format!("{flag} must be a positive finite number"));
     }
     Ok(parsed)
+}
+
+fn parse_non_empty_dir(flag: &str, value: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() {
+        return Err(format!("{flag} requires a non-empty directory path"));
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConfig, String> {
@@ -74,9 +124,18 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
             config.scale = parse_positive_f32("--scale", &value)?;
         } else if let Some(value) = arg.strip_prefix("--scale=") {
             config.scale = parse_positive_f32("--scale", value)?;
+        } else if arg == "--smoke" {
+            config.dump_stage1_scenes = None;
+        } else if arg == "--dump-stage1-scenes" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--dump-stage1-scenes requires a directory path".to_string())?;
+            config.dump_stage1_scenes = Some(parse_non_empty_dir("--dump-stage1-scenes", &value)?);
+        } else if let Some(value) = arg.strip_prefix("--dump-stage1-scenes=") {
+            config.dump_stage1_scenes = Some(parse_non_empty_dir("--dump-stage1-scenes", value)?);
         } else if arg == "--help" || arg == "-h" {
             return Err(
-                "Usage: rudis-headless [--width <px>] [--height <px>] [--scale <factor>] [output.png]"
+                "Usage: rudis-headless [--smoke] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>"
                     .to_string(),
             );
         } else if arg.starts_with('-') {
@@ -92,6 +151,28 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
     Ok(config)
 }
 
+fn dump_stage1_scenes(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
+
+    let mut written = Vec::with_capacity(STAGE1_SCENES.len());
+    for (filename, build_scene) in STAGE1_SCENES {
+        let path = out_dir.join(filename);
+        let mut app = build_scene();
+        rudis_headless::render_ui_scene_png(
+            &path,
+            STAGE1_WIDTH,
+            STAGE1_HEIGHT,
+            STAGE1_SCALE,
+            &mut app,
+        )
+        .map_err(|err| format!("failed to render {filename}: {err}"))?;
+        written.push(path);
+    }
+
+    Ok(written)
+}
+
 fn main() {
     let config = match parse_cli_args(std::env::args()) {
         Ok(config) => config,
@@ -100,6 +181,21 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Some(dir) = config.dump_stage1_scenes.as_deref() {
+        match dump_stage1_scenes(dir) {
+            Ok(paths) => {
+                for path in paths {
+                    println!("{}", path.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("rudis-headless failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     match rudis_headless::write_welcome_card_png(
         &config.out,
@@ -138,9 +234,46 @@ mod tests {
         assert_eq!(custom.width, 2560);
         assert_eq!(custom.height, 1440);
         assert!((custom.scale - 1.333).abs() < 1e-6);
+        assert_eq!(custom.dump_stage1_scenes, None);
 
+        let dump = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--dump-stage1-scenes".to_string(),
+            "/tmp/rudis-stage1-ui".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            dump.dump_stage1_scenes,
+            Some(PathBuf::from("/tmp/rudis-stage1-ui"))
+        );
+
+        let dump_eq = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--dump-stage1-scenes=/tmp/rudis-stage1-ui-eq".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            dump_eq.dump_stage1_scenes,
+            Some(PathBuf::from("/tmp/rudis-stage1-ui-eq"))
+        );
+
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--dump-stage1-scenes".to_string()
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--dump-stage1-scenes=".to_string()
+            ])
+            .is_err()
+        );
         assert!(parse_cli_args(["rudis-headless".to_string(), "--width=0".to_string()]).is_err());
         assert!(parse_cli_args(["rudis-headless".to_string(), "--scale=nan".to_string()]).is_err());
         assert!(parse_cli_args(["rudis-headless".to_string(), "--unknown".to_string()]).is_err());
+        assert_eq!(STAGE1_SCENES.len(), 12);
     }
 }

@@ -11,14 +11,16 @@ samples /proc/<pid>/status (`VmRSS`) and /proc/<pid>/smaps_rollup (`Rss`, `Pss`,
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = REPO_ROOT / "target" / "release" / "rudis-desktop"
@@ -42,16 +44,17 @@ def spawn(
     extra_args: Sequence[str],
     *,
     strip_display: bool,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
-    env = dict(os.environ)
+    child_env = dict(os.environ if env is None else env)
     if strip_display:
-        env.pop("WAYLAND_DISPLAY", None)
-        env.pop("DISPLAY", None)
+        child_env.pop("WAYLAND_DISPLAY", None)
+        child_env.pop("DISPLAY", None)
     return subprocess.Popen(
         [str(binary), *extra_args],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        env=env,
+        env=child_env,
     )
 
 
@@ -92,25 +95,32 @@ def run_once(
     *,
     idle_seconds: float,
     strip_display: bool,
+    base_env: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
     """Run one fresh process and return its idle /proc memory sample in kB."""
-    proc = spawn(binary, extra_args, strip_display=strip_display)
-    try:
-        deadline = time.monotonic() + idle_seconds
-        while True:
-            code = proc.poll()
-            if code is not None:
-                raise RunFailure(
-                    f"{binary.name} exited before idle sample (status {code})",
-                    status=3 if code == 3 else 1,
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(POLL_S, remaining))
-        return sample(proc.pid)
-    finally:
-        stop_process(proc)
+    env = dict(os.environ if base_env is None else base_env)
+    with contextlib.ExitStack() as stack:
+        if not env.get("RUDIS_APP_ROOT"):
+            env["RUDIS_APP_ROOT"] = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="rudis-rss-app-root-")
+            )
+        proc = spawn(binary, extra_args, strip_display=strip_display, env=env)
+        try:
+            deadline = time.monotonic() + idle_seconds
+            while True:
+                code = proc.poll()
+                if code is not None:
+                    raise RunFailure(
+                        f"{binary.name} exited before idle sample (status {code})",
+                        status=3 if code == 3 else 1,
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(POLL_S, remaining))
+            return sample(proc.pid)
+        finally:
+            stop_process(proc)
 
 
 def format_table(runs: int, idle_seconds: float, samples: dict[str, list[int]]) -> str:
@@ -123,12 +133,69 @@ def format_table(runs: int, idle_seconds: float, samples: dict[str, list[int]]) 
     return f"{header}\n{row}"
 
 
+def _self_test_app_root_isolation() -> None:
+    """Verify auto-created temp RUDIS_APP_ROOT cleanup and external preservation."""
+    probe_script = (
+        "import os, pathlib, sys, time; "
+        "root = os.environ.get('RUDIS_APP_ROOT', ''); "
+        "is_empty = os.path.isdir(root) and not os.listdir(root); "
+        "pathlib.Path(sys.argv[1]).write_text(f'{root}\\n{int(is_empty)}\\n', encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    python_bin = Path(sys.executable)
+    with tempfile.TemporaryDirectory(prefix="rudis-rss-selftest-") as work:
+        work_path = Path(work)
+
+        # Case 1: unset and empty RUDIS_APP_ROOT -> fresh empty temp dir, deleted after run.
+        for label, override in (("unset", None), ("empty", "")):
+            marker = work_path / f"marker-{label}.txt"
+            base_env = {k: v for k, v in os.environ.items() if k != "RUDIS_APP_ROOT"}
+            if override is not None:
+                base_env["RUDIS_APP_ROOT"] = override
+            run_once(
+                python_bin,
+                ["-c", probe_script, str(marker)],
+                idle_seconds=0.25,
+                strip_display=True,
+                base_env=base_env,
+            )
+            lines = marker.read_text(encoding="utf-8").splitlines()
+            if len(lines) != 2 or not lines[0] or lines[1] != "1":
+                raise RunFailure(f"self-test ({label}) expected empty temp RUDIS_APP_ROOT, got {lines!r}")
+            if Path(lines[0]).exists():
+                raise RunFailure(f"self-test ({label}) temp RUDIS_APP_ROOT was not cleaned up: {lines[0]}")
+
+        # Case 2: explicitly set RUDIS_APP_ROOT -> preserved and NOT deleted after run.
+        explicit_root = work_path / "explicit-root"
+        explicit_root.mkdir()
+        sentinel = explicit_root / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        marker = work_path / "marker-explicit.txt"
+        base_env = dict(os.environ)
+        base_env["RUDIS_APP_ROOT"] = str(explicit_root)
+        run_once(
+            python_bin,
+            ["-c", probe_script, str(marker)],
+            idle_seconds=0.25,
+            strip_display=True,
+            base_env=base_env,
+        )
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        if not lines or lines[0] != str(explicit_root):
+            raise RunFailure(
+                f"self-test (explicit) expected RUDIS_APP_ROOT={explicit_root}, got {lines!r}"
+            )
+        if not explicit_root.is_dir() or not sentinel.is_file():
+            raise RunFailure("self-test (explicit) external RUDIS_APP_ROOT was unexpectedly removed")
+
+
 def self_test() -> None:
     if sys.platform.startswith("linux"):
         current = sample(os.getpid())
         for metric in METRICS:
             if current[metric] <= 0:
                 raise RunFailure(f"self-test expected positive {metric}, got {current[metric]}")
+        _self_test_app_root_isolation()
     table = format_table(
         3,
         IDLE_SECONDS,
