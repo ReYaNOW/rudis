@@ -95,6 +95,85 @@ pub fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     pixels.checked_mul(4)
 }
 
+/// Generate a synthetic RGB24 test frame with 4 vertical color bars (red, green, blue, yellow)
+/// and a moving 24px-wide white marker across the bottom 16 rows.
+pub fn generate_synthetic_rgb24_frame(width: u32, height: u32, frame_idx: u64, out: &mut Vec<u8>) {
+    let Some(rgba_len) = checked_rgba_len(width, height) else {
+        out.clear();
+        return;
+    };
+    let w = width as usize;
+    let h = height as usize;
+    out.resize((rgba_len / 4).saturating_mul(3), 0);
+
+    let strip_start = h.saturating_sub(16);
+    let marker_w = 24_usize.min(w);
+    let marker_x = ((frame_idx.saturating_mul(8)) as usize) % w;
+
+    for row in 0..h {
+        let in_strip = row >= strip_start;
+        let row_offset = row * w;
+        for col in 0..w {
+            let in_marker = in_strip
+                && if marker_x + marker_w <= w {
+                    col >= marker_x && col < marker_x + marker_w
+                } else {
+                    col >= marker_x || col < (marker_x + marker_w) - w
+                };
+            let (r, g, b) = if in_marker {
+                (240_u8, 240_u8, 240_u8)
+            } else {
+                match (col.saturating_mul(4)) / w {
+                    0 => (220, 30, 30),
+                    1 => (30, 220, 30),
+                    2 => (30, 30, 220),
+                    _ => (220, 220, 30),
+                }
+            };
+            let p = (row_offset + col) * 3;
+            out[p] = r;
+            out[p + 1] = g;
+            out[p + 2] = b;
+        }
+    }
+}
+
+/// Check whether a premultiplied RGBA8 frame matches the 4-bar synthetic color pattern
+/// (sampled at `height / 3` with lossy I420/VP8/H264 tolerance).
+#[must_use]
+pub fn is_synthetic_color_bars_premul_rgba(width: u32, height: u32, premul_rgba: &[u8]) -> bool {
+    let Some(expected) = checked_rgba_len(width, height) else {
+        return false;
+    };
+    if width < 4 || premul_rgba.len() < expected {
+        return false;
+    }
+    let w = width as usize;
+    let y = (height as usize) / 3;
+
+    for bar in 0..4_usize {
+        let x = ((bar * 2 + 1) * w) / 8;
+        let off = (y * w + x) * 4;
+        let Some(px) = premul_rgba.get(off..off + 4) else {
+            return false;
+        };
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        if a <= 200 {
+            return false;
+        }
+        let ok = match bar {
+            0 => r > 140 && g < 110 && b < 110,
+            1 => g > 140 && r < 110 && b < 110,
+            2 => b > 140 && r < 110 && g < 110,
+            _ => r > 140 && g > 140 && b < 110,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// Convert packed RGB24 (`width * height * 3`) to planar I420 (BT.601 full-range approximation).
 ///
 /// Reuses `y_out`, `u_out`, `v_out` buffers. Returns `false` if input length or dimensions are invalid.

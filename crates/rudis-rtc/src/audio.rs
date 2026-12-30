@@ -170,6 +170,31 @@ pub fn mix_streams_48k(streams: &[(&[i16], f32)], out: &mut Vec<i16>) {
     }
 }
 
+/// Fill `out` with a continuous sine wave at `freq_hz` and `sample_rate`, updating `phase`
+/// without discontinuities between chunks and clamping into `i16`.
+pub fn fill_synthetic_tone_pcm(
+    phase: &mut f64,
+    freq_hz: f64,
+    sample_rate: u32,
+    amplitude: f32,
+    out: &mut [i16],
+) {
+    if sample_rate == 0 || !freq_hz.is_finite() || !amplitude.is_finite() || amplitude <= 0.0 {
+        out.fill(0);
+        return;
+    }
+    let amp = amplitude.clamp(0.0, 1.0);
+    let step = std::f64::consts::TAU * freq_hz / f64::from(sample_rate);
+    if !phase.is_finite() {
+        *phase = 0.0;
+    }
+    for slot in out.iter_mut() {
+        let sample = ((*phase).sin() as f32) * amp;
+        *slot = f32_to_i16(sample);
+        *phase = (*phase + step).rem_euclid(std::f64::consts::TAU);
+    }
+}
+
 /// Compute normalized RMS (`0.0..=1.0`) and dBFS (`-100.0..=0.0`) of an `i16` PCM buffer.
 #[must_use]
 pub fn compute_rms_and_db(samples: &[i16]) -> (f32, f32) {

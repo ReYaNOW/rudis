@@ -15,6 +15,12 @@ use crate::video::{MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH, checked_rgba_len};
 
 /// Maximum length of a single control IPC JSON line (64 KiB).
 pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+/// Synthetic audio input device ID for deterministic headless/E2E testing.
+pub const SYNTHETIC_AUDIO_INPUT_ID: &str = "rudis:synthetic:audio_in";
+/// Synthetic null audio output device ID for deterministic headless/E2E testing.
+pub const SYNTHETIC_AUDIO_OUTPUT_ID: &str = "rudis:synthetic:audio_out";
+/// Synthetic camera device ID for deterministic headless/E2E testing.
+pub const SYNTHETIC_CAMERA_ID: &str = "rudis:synthetic:camera";
 /// Magic header for Rudis shared-memory video ring files.
 pub const SHM_MAGIC: [u8; 4] = *b"RDSV";
 /// Shared-memory ring layout format version.
@@ -119,6 +125,10 @@ pub enum WorkerEvent {
     LocalMicLevel {
         level: f32,
     },
+    RemoteAudioLevel {
+        user_id: Uuid,
+        level: f32,
+    },
     ConnectionQualityChanged {
         rtt_ms: u32,
         loss_pct: f32,
@@ -142,6 +152,9 @@ impl WorkerEvent {
                 Some(MediaEvent::SpeakingChanged { user_id, speaking })
             }
             Self::LocalMicLevel { level } => Some(MediaEvent::LocalMicLevel(level)),
+            Self::RemoteAudioLevel { user_id, level } => {
+                Some(MediaEvent::RemoteAudioLevel { user_id, level })
+            }
             Self::ConnectionQualityChanged {
                 rtt_ms,
                 loss_pct,

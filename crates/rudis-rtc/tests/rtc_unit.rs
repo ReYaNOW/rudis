@@ -8,12 +8,17 @@ use rudis_core::traits::{
 };
 use rudis_rtc::LiveKitMediaEngine;
 use rudis_rtc::audio::{
-    PTT_HOLD_MS, VAD_HOLD_MS, VoiceGate, apply_peer_gain_i16, clamp_peer_gain, mix_streams_48k,
-    soft_clip,
+    FRAME_SAMPLES_10MS, PTT_HOLD_MS, TARGET_SAMPLE_RATE, VAD_HOLD_MS, VoiceGate,
+    apply_peer_gain_i16, clamp_peer_gain, compute_rms_and_db, fill_synthetic_tone_pcm,
+    mix_streams_48k, soft_clip,
 };
-use rudis_rtc::ipc::{IpcError, SHM_HEADER_SIZE, ShmVideoRing, WorkerCommand, decode_json_line};
+use rudis_rtc::ipc::{
+    IpcError, SHM_HEADER_SIZE, ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line,
+    encode_json_line,
+};
 use rudis_rtc::video::{
     DropOldestFrameQueue, I420Planes, MAX_FRAME_QUEUE_DEPTH, VideoFrameDoubleBuffer,
+    generate_synthetic_rgb24_frame, is_synthetic_color_bars_premul_rgba, rgb24_to_premul_rgba,
 };
 use uuid::Uuid;
 
@@ -1184,4 +1189,79 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&log_path);
     let _ = std::fs::remove_file(&marker_path);
+}
+
+#[test]
+fn synthetic_tone_pcm_rms_passes_vad_and_is_phase_continuous() {
+    let mut phase = 0.0_f64;
+    let mut chunk1 = vec![0_i16; FRAME_SAMPLES_10MS];
+    let mut chunk2 = vec![0_i16; FRAME_SAMPLES_10MS];
+
+    fill_synthetic_tone_pcm(&mut phase, 440.0, TARGET_SAMPLE_RATE, 0.25, &mut chunk1);
+    fill_synthetic_tone_pcm(&mut phase, 440.0, TARGET_SAMPLE_RATE, 0.25, &mut chunk2);
+
+    let (rms1, db1) = compute_rms_and_db(&chunk1);
+    let (rms2, db2) = compute_rms_and_db(&chunk2);
+    assert!(
+        (0.15..=0.20).contains(&rms1),
+        "expected RMS near 0.177, got {rms1}"
+    );
+    assert!(
+        (0.15..=0.20).contains(&rms2),
+        "expected RMS near 0.177, got {rms2}"
+    );
+    assert!(db1 > -42.0, "expected dB > -42.0, got {db1}");
+    assert!(db2 > -42.0, "expected dB > -42.0, got {db2}");
+
+    let mut vad = VoiceGate::new(VoiceMode::Vad {
+        threshold_db: -42.0,
+    });
+    assert!(vad.evaluate_at_ms(&chunk1, 0).transmitting);
+
+    // Continuity across chunk boundary: max per-sample delta for 440 Hz @ 48 kHz amp 0.25 is ~472.
+    let boundary_jump = (i32::from(chunk2[0]) - i32::from(chunk1[chunk1.len() - 1])).abs();
+    assert!(
+        boundary_jump < 600,
+        "unexpected phase discontinuity across chunks: {boundary_jump}"
+    );
+}
+
+#[test]
+fn synthetic_color_bars_frame_generation_and_detection() {
+    let (w, h) = (320_u32, 240_u32);
+    let mut rgb0 = Vec::new();
+    let mut rgb1 = Vec::new();
+    generate_synthetic_rgb24_frame(w, h, 0, &mut rgb0);
+    generate_synthetic_rgb24_frame(w, h, 1, &mut rgb1);
+    assert_eq!(rgb0.len(), (w * h * 3) as usize);
+    assert_ne!(rgb0, rgb1, "moving bottom marker must vary across frames");
+
+    let mut rgba = vec![0_u8; (w * h * 4) as usize];
+    assert!(rgb24_to_premul_rgba(&rgb0, w, h, &mut rgba));
+    assert!(is_synthetic_color_bars_premul_rgba(w, h, &rgba));
+
+    assert!(!is_synthetic_color_bars_premul_rgba(w, h, &[]));
+    let black = vec![0_u8; (w * h * 4) as usize];
+    assert!(!is_synthetic_color_bars_premul_rgba(w, h, &black));
+    let short = vec![255_u8; 16];
+    assert!(!is_synthetic_color_bars_premul_rgba(w, h, &short));
+}
+
+#[test]
+fn worker_event_remote_audio_level_serde_and_mapping() {
+    let user_id = Uuid::new_v4();
+    let event = WorkerEvent::RemoteAudioLevel {
+        user_id,
+        level: 0.42,
+    };
+    let encoded = encode_json_line(&event).expect("encode RemoteAudioLevel");
+    let decoded: WorkerEvent = decode_json_line(&encoded).expect("decode RemoteAudioLevel");
+    assert_eq!(decoded, event);
+    assert_eq!(
+        decoded.into_media_event(),
+        Some(MediaEvent::RemoteAudioLevel {
+            user_id,
+            level: 0.42,
+        })
+    );
 }
