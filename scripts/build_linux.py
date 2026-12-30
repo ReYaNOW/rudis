@@ -167,9 +167,12 @@ def build_binaries(
 
 def linux_arch_label(target: str | None = None) -> str:
     if target is not None:
-        if target.startswith("x86_64-"):
+        parts = target.split("-")
+        if len(parts) < 3 or parts[2] != "linux":
+            raise BuildError(f"unsupported non-Linux target triple: {target}")
+        if parts[0] == "x86_64":
             return "linux-x86_64"
-        if target.startswith("aarch64-"):
+        if parts[0] == "aarch64":
             return "linux-aarch64"
         raise BuildError(f"unsupported Linux target architecture: {target}")
     machine = platform.machine().lower()
@@ -329,19 +332,24 @@ def self_test() -> None:
                     f"expected {expected_aarch64_entries!r}"
                 )
 
-        # Unsupported target must fail explicitly.
-        try:
-            package_archive(
-                fake_exe,
-                fake_worker,
-                version,
-                target="riscv64gc-unknown-linux-gnu",
-                output_dir=dist_root,
-            )
-        except BuildError:
-            pass
-        else:
-            raise BuildError("expected BuildError for unsupported Linux target")
+        # Unsupported architectures and non-Linux OS targets must fail explicitly.
+        for bad_target in (
+            "riscv64gc-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-unknown-freebsd",
+        ):
+            try:
+                package_archive(
+                    fake_exe,
+                    fake_worker,
+                    version,
+                    target=bad_target,
+                    output_dir=dist_root,
+                )
+            except BuildError:
+                pass
+            else:
+                raise BuildError(f"expected BuildError for unsupported target: {bad_target}")
 
         # Negative cases: missing main executable or missing media worker must fail.
         for bad_exe, bad_worker in (

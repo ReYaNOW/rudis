@@ -257,6 +257,7 @@ struct MockUpdateServer {
     me_hang: Mutex<Option<Arc<Notify>>>,
     manifest: Mutex<ManifestBehavior>,
     artifact: Mutex<ArtifactBehavior>,
+    login_status: Mutex<Option<StatusCode>>,
     manifest_hits: AtomicUsize,
     artifact_hits: AtomicUsize,
     refresh_hits: AtomicUsize,
@@ -333,6 +334,7 @@ impl MockUpdateServer {
             me_hang: Mutex::new(None),
             manifest: Mutex::new(ManifestBehavior::NotFound),
             artifact: Mutex::new(ArtifactBehavior::Status(StatusCode::NOT_FOUND)),
+            login_status: Mutex::new(None),
             manifest_hits: AtomicUsize::new(0),
             artifact_hits: AtomicUsize::new(0),
             refresh_hits: AtomicUsize::new(0),
@@ -359,6 +361,10 @@ impl MockUpdateServer {
 
     fn set_artifact(&self, behavior: ArtifactBehavior) {
         *self.artifact.lock().unwrap() = behavior;
+    }
+
+    fn set_login_status(&self, status: Option<StatusCode>) {
+        *self.login_status.lock().unwrap() = status;
     }
 
     fn push_ws(&self, frame: ServerWsFrame) {
@@ -510,6 +516,9 @@ async fn handle_refresh(State(s): State<Arc<MockUpdateServer>>) -> Response {
 
 async fn handle_login(State(s): State<Arc<MockUpdateServer>>) -> Response {
     s.login_hits.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = *s.login_status.lock().unwrap() {
+        return status.into_response();
+    }
     axum::Json(AuthResponse {
         user: s.me.clone(),
         tokens: AuthTokensDto {
@@ -2721,5 +2730,150 @@ async fn double_submit_auth_during_slow_pre_login_check_sets_authenticating_and_
         server.guest_login_hits.load(Ordering::SeqCst),
         1,
         "duplicate GuestLogin must be ignored"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_auth_duplicates_drained_after_mandatory_block_and_auth_error_preserving_other_cmds()
+{
+    let tmp = TempDirGuard::new("rudis-i6-drain-dups");
+    let artifact = b"update-artifact-i6-drain".to_vec();
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: None,
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(MockUpdateInstaller::new(
+                tmp.path().to_path_buf(),
+                CoreUpdateTargetAccess::Writable,
+            )),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Part A: Slow Mandatory pre-login check with duplicate GuestLogin + trailing
+    // non-auth command (StartUpdateDownload). The duplicate GuestLogin must be dropped
+    // even though auth_phase returns to LoggedOut, while StartUpdateDownload is preserved.
+    let server_mandatory = Arc::new(MockUpdateServer::new("I6 Mandatory Drain"));
+    let mand_started = Arc::new(Notify::new());
+    let mand_gate = Arc::new(Notify::new());
+    server_mandatory.set_manifest(ManifestBehavior::GatedJson {
+        started: Arc::clone(&mand_started),
+        gate: Arc::clone(&mand_gate),
+        manifest: make_manifest(
+            AppVersion::new(2, 0, 0),
+            Some(AppVersion::new(1, 0, 0)),
+            "linux-x86_64",
+            &artifact,
+        ),
+    });
+    server_mandatory.set_artifact(ArtifactBehavior::Bytes(artifact.clone()));
+    let mand_url = spawn_server(Arc::clone(&server_mandatory)).await;
+
+    runtime.send_command(CoreCommand::GuestLogin {
+        server_url: mand_url.clone(),
+        display_name: "Guest".to_string(),
+        invite_code: None,
+    });
+    tokio::time::timeout(Duration::from_secs(3), mand_started.notified())
+        .await
+        .expect("mandatory pre-login manifest check should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticating
+    })
+    .await;
+
+    // Queue a duplicate GuestLogin and a non-auth command while the check is in flight.
+    runtime.send_command(CoreCommand::GuestLogin {
+        server_url: mand_url,
+        display_name: "Guest".to_string(),
+        invite_code: None,
+    });
+    runtime.send_command(CoreCommand::StartUpdateDownload);
+    mand_gate.notify_one();
+
+    let snap = wait_for(&runtime, Duration::from_secs(3), |s| {
+        matches!(s.update, UpdateUiState::ReadyToRestart { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
+    assert_eq!(
+        server_mandatory.manifest_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate GuestLogin must not trigger a second manifest check"
+    );
+    assert_eq!(
+        server_mandatory.guest_login_hits.load(Ordering::SeqCst),
+        0,
+        "guest login must not run when blocked by mandatory update"
+    );
+    assert_eq!(
+        server_mandatory.artifact_hits.load(Ordering::SeqCst),
+        1,
+        "trailing StartUpdateDownload must not be lost when draining auth duplicates"
+    );
+
+    // Part B: Slow pre-login check followed by failed Login (401) with duplicate Login +
+    // trailing ProbeServerInfo. Duplicate Login must be dropped, ProbeServerInfo preserved.
+    let server_err = Arc::new(MockUpdateServer::new("I6 Login Error Drain"));
+    let err_started = Arc::new(Notify::new());
+    let err_gate = Arc::new(Notify::new());
+    server_err.set_manifest(ManifestBehavior::GatedNotFound {
+        started: Arc::clone(&err_started),
+        gate: Arc::clone(&err_gate),
+    });
+    server_err.set_login_status(Some(StatusCode::UNAUTHORIZED));
+    let err_url = spawn_server(Arc::clone(&server_err)).await;
+
+    runtime.send_command(CoreCommand::Login {
+        server_url: err_url.clone(),
+        username: "alice".to_string(),
+        password: "wrong".to_string(),
+    });
+    tokio::time::timeout(Duration::from_secs(3), err_started.notified())
+        .await
+        .expect("pre-login manifest check for failing login should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticating
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::Login {
+        server_url: err_url.clone(),
+        username: "alice".to_string(),
+        password: "wrong".to_string(),
+    });
+    runtime.send_command(CoreCommand::ProbeServerInfo {
+        server_url: err_url,
+    });
+    err_gate.notify_one();
+
+    let snap_err = wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+            && s.server_info
+                .as_ref()
+                .is_some_and(|info| info.server_name == "I6 Login Error Drain")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(snap_err.auth_phase, AuthPhase::LoggedOut);
+    assert_eq!(
+        server_err.manifest_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate Login must not trigger a second manifest check after auth error"
+    );
+    assert_eq!(
+        server_err.login_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate Login must not trigger a second login request after auth error"
     );
 }

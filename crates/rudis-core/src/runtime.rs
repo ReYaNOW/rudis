@@ -4,6 +4,7 @@
 //! background ticks (`0%` idle CPU) and wakes the UI via [`UiWaker::wake`] strictly when
 //! state changes or a media event / video frame arrives.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
 
@@ -158,10 +159,11 @@ impl CoreRuntime {
                             notifications,
                             waker: worker_waker,
                             snapshot_tx,
+                            cmd_rx,
                         },
                         config,
                     );
-                    worker.run(cmd_rx, shutdown_rx).await;
+                    worker.run(shutdown_rx).await;
                 });
             })
             .map_err(|err| format!("failed to spawn rudis-core thread: {err}"))?;
@@ -226,6 +228,7 @@ struct WorkerDeps {
     notifications: Arc<dyn NotificationSink>,
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
+    cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
 }
 
 struct CoreWorker {
@@ -239,6 +242,8 @@ struct CoreWorker {
     muted_notifications: RingtoneMutedNotificationSink,
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
+    cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+    deferred_cmds: VecDeque<CoreCommand>,
     http: Option<HttpClient>,
     ws_handle: Option<WsSyncHandle>,
     ws_rx: Option<mpsc::UnboundedReceiver<WsSyncEvent>>,
@@ -270,6 +275,8 @@ impl CoreWorker {
             notifications: deps.notifications,
             waker: deps.waker,
             snapshot_tx: deps.snapshot_tx,
+            cmd_rx: deps.cmd_rx,
+            deferred_cmds: VecDeque::new(),
             http: None,
             ws_handle: None,
             ws_rx: None,
@@ -286,11 +293,7 @@ impl CoreWorker {
         }
     }
 
-    async fn run(
-        &mut self,
-        mut cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
+    async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
 
@@ -302,6 +305,11 @@ impl CoreWorker {
         loop {
             if *shutdown_rx.borrow() {
                 break;
+            }
+
+            if let Some(cmd) = self.deferred_cmds.pop_front() {
+                self.handle_command(cmd, &mut shutdown_rx).await;
+                continue;
             }
 
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
@@ -316,7 +324,7 @@ impl CoreWorker {
                         break;
                     }
                 }
-                maybe_cmd = cmd_rx.recv() => {
+                maybe_cmd = self.cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(cmd) => self.handle_command(cmd, &mut shutdown_rx).await,
                         None => break,
@@ -639,6 +647,17 @@ impl CoreWorker {
     // -----------------------------------------------------------------------
     // Shared helpers
     // -----------------------------------------------------------------------
+
+    fn drain_queued_auth_duplicates(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                CoreCommand::Login { .. }
+                | CoreCommand::Register { .. }
+                | CoreCommand::GuestLogin { .. } => {}
+                other => self.deferred_cmds.push_back(other),
+            }
+        }
+    }
 
     async fn begin_pre_login_auth(
         &mut self,
@@ -1036,50 +1055,50 @@ impl CoreWorker {
                 password,
                 invite_code,
             } => {
-                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
-                    return;
-                };
-                let req = RegisterRequest {
-                    username,
-                    display_name,
-                    password,
-                    device_label: self.config.device_label.clone(),
-                    invite_code,
-                };
-                let res = client.register(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = RegisterRequest {
+                        username,
+                        display_name,
+                        password,
+                        device_label: self.config.device_label.clone(),
+                        invite_code,
+                    };
+                    let res = client.register(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Login {
                 server_url,
                 username,
                 password,
             } => {
-                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
-                    return;
-                };
-                let req = LoginRequest {
-                    username,
-                    password,
-                    device_label: self.config.device_label.clone(),
-                };
-                let res = client.login(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = LoginRequest {
+                        username,
+                        password,
+                        device_label: self.config.device_label.clone(),
+                    };
+                    let res = client.login(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::GuestLogin {
                 server_url,
                 display_name,
                 invite_code,
             } => {
-                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
-                    return;
-                };
-                let req = GuestLoginRequest {
-                    display_name,
-                    device_label: self.config.device_label.clone(),
-                    invite_code,
-                };
-                let res = client.guest_login(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = GuestLoginRequest {
+                        display_name,
+                        device_label: self.config.device_label.clone(),
+                        invite_code,
+                    };
+                    let res = client.guest_login(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Logout => {
                 if let Some(handle) = self.ws_handle.take() {
