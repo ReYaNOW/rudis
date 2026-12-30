@@ -45,7 +45,8 @@ ALLOWED_TARGET_SET = frozenset(ALLOWED_TARGETS)
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _FILENAME_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _RFC3339_RE = re.compile(
-    r"\A\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+    r"\A\d{4}-\d{2}-\d{2}[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+    r"(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z"
 )
 
 
@@ -877,7 +878,19 @@ def self_test() -> None:
         assert validate_published_at("2026-12-30t17:00:00.25+05:00") == "2026-12-30T12:00:00.25Z"
         _expect_error(
             lambda: validate_published_at("2026-12-30T12:00:00+25:00"),
-            "invalid RFC 3339 offset",
+            "invalid RFC 3339 offset hour",
+        )
+        _expect_error(
+            lambda: validate_published_at("2026-12-30T12:00:00+05:60"),
+            "invalid RFC 3339 offset minute 60",
+        )
+        _expect_error(
+            lambda: validate_published_at("2026-12-30T12:00:00+05:99"),
+            "invalid RFC 3339 offset minute 99",
+        )
+        _expect_error(
+            lambda: validate_published_at("2026-12-30T24:00:00Z"),
+            "invalid RFC 3339 hour 24",
         )
         offset_manifest = build_manifest(
             version="0.2.0",
