@@ -47,7 +47,9 @@ pub use settings_modal::{
     AdminUserAction, DeviceDropdownKind, SettingsModalLayout, SettingsModalState, SettingsTab,
     is_admin_user, synced_settings_with_vad,
 };
-pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
+pub use sidebar::{
+    PROFILE_BAR_HEIGHT_DP, SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState,
+};
 pub use update_modal::{
     UpdateModalButtonKind, UpdateModalButtonLayout, UpdateModalLayout, UpdateModalState,
     truncate_path_middle,
@@ -59,6 +61,18 @@ pub use widgets::{
     snap_rect,
 };
 
+/// Minimum logical width of the left sidebar column during drag-resize.
+pub const SIDEBAR_MIN_W: f32 = 180.0;
+/// Maximum logical width of the left sidebar column during drag-resize.
+pub const SIDEBAR_MAX_W: f32 = 480.0;
+/// Minimum logical width of the right members panel during drag-resize.
+pub const MEMBERS_MIN_W: f32 = 180.0;
+/// Maximum logical width of the right members panel during drag-resize.
+pub const MEMBERS_MAX_W: f32 = 420.0;
+/// Minimum logical width preserved for the center chat column.
+pub const CENTER_MIN_W: f32 = 280.0;
+const RESIZE_HIT_HALF_W: f32 = 4.0;
+
 /// Desired OS mouse cursor shape for the current frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiCursor {
@@ -66,6 +80,7 @@ pub enum UiCursor {
     Default,
     Pointer,
     Text,
+    EwResize,
 }
 
 /// Render target viewport dimensions and HiDPI scale factor.
@@ -235,6 +250,13 @@ pub struct UiApp {
     mute_key_held: bool,
     desired_cursor: UiCursor,
     pointer_pos: Option<(f32, f32)>,
+    sidebar_width_dp: f32,
+    members_width_dp: f32,
+    resizing_left: bool,
+    resizing_right: bool,
+    hover_resize_left: bool,
+    hover_resize_right: bool,
+    resize_start_width_dp: f32,
     scratch_text: TextSystem,
 }
 
@@ -269,6 +291,13 @@ impl UiApp {
             mute_key_held: false,
             desired_cursor: UiCursor::Default,
             pointer_pos: None,
+            sidebar_width_dp: SIDEBAR_WIDTH_DP,
+            members_width_dp: MEMBERS_PANEL_WIDTH_DP,
+            resizing_left: false,
+            resizing_right: false,
+            hover_resize_left: false,
+            hover_resize_right: false,
+            resize_start_width_dp: 0.0,
             scratch_text: TextSystem::without_fallback(),
         }
     }
@@ -348,6 +377,16 @@ impl UiApp {
     /// Returns the desired OS cursor shape computed during the latest frame.
     pub fn desired_cursor(&self) -> UiCursor {
         self.desired_cursor
+    }
+
+    /// Returns the current logical width of the left sidebar panel.
+    pub fn sidebar_width_dp(&self) -> f32 {
+        self.sidebar_width_dp
+    }
+
+    /// Returns the current logical width of the right members panel.
+    pub fn members_width_dp(&self) -> f32 {
+        self.members_width_dp
     }
 
     /// Updates the desired cursor for the current frame (`Pointer`/`Text` override `Default`).
@@ -454,6 +493,31 @@ impl UiApp {
             self.members_search.close_modal();
             self.chat_feed.reset_session();
             self.settings_modal.reset_session_state();
+            self.resizing_left = false;
+            self.resizing_right = false;
+            self.hover_resize_left = false;
+            self.hover_resize_right = false;
+        }
+
+        if !self.resizing_left
+            && snapshot.settings.sidebar_width_dp != self.snapshot.settings.sidebar_width_dp
+        {
+            self.sidebar_width_dp = snapshot
+                .settings
+                .sidebar_width_dp
+                .filter(|w| w.is_finite())
+                .map(|w| w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W))
+                .unwrap_or(SIDEBAR_WIDTH_DP);
+        }
+        if !self.resizing_right
+            && snapshot.settings.members_width_dp != self.snapshot.settings.members_width_dp
+        {
+            self.members_width_dp = snapshot
+                .settings
+                .members_width_dp
+                .filter(|w| w.is_finite())
+                .map(|w| w.clamp(MEMBERS_MIN_W, MEMBERS_MAX_W))
+                .unwrap_or(MEMBERS_PANEL_WIDTH_DP);
         }
 
         self.auth.sync_from_snapshot(&snapshot);
@@ -523,6 +587,9 @@ impl UiApp {
                     actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
                 }
                 self.mute_key_held = false;
+                self.finish_panel_resize(&mut actions);
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
             }
         }
 
@@ -573,6 +640,50 @@ impl UiApp {
 
         let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
         let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
+
+        // Keep active panel divider drag captured regardless of pointer position.
+        if self.resizing_left || self.resizing_right {
+            match event {
+                UiInputEvent::MouseMove { x_dp, .. } if x_dp.is_finite() => {
+                    let vw = self.viewport.width_dp();
+                    if self.resizing_left {
+                        let max_sidebar = if members_rect.w > 0.0 {
+                            (vw - CENTER_MIN_W - members_rect.w)
+                                .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+                        } else {
+                            (vw - CENTER_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+                        };
+                        self.sidebar_width_dp = x_dp.clamp(SIDEBAR_MIN_W, max_sidebar);
+                        self.hover_resize_left = true;
+                        self.hover_resize_right = false;
+                    } else if self.resizing_right {
+                        let max_members = (vw - CENTER_MIN_W - sidebar_rect.w)
+                            .clamp(MEMBERS_MIN_W, MEMBERS_MAX_W);
+                        self.members_width_dp = (vw - x_dp).clamp(MEMBERS_MIN_W, max_members);
+                        self.hover_resize_right = true;
+                        self.hover_resize_left = false;
+                    }
+                    self.desired_cursor = UiCursor::EwResize;
+                    return actions;
+                }
+                UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Released,
+                    x_dp,
+                    ..
+                } => {
+                    self.finish_panel_resize(&mut actions);
+                    let (new_sidebar, _, new_members) = self.authenticated_columns(self.viewport);
+                    self.update_resize_hover(
+                        x_dp.is_finite().then_some(x_dp),
+                        new_sidebar,
+                        new_members,
+                    );
+                    return actions;
+                }
+                _ => {}
+            }
+        }
 
         // Keep active scrollbar drag captured even if the pointer moves across panels
         // or over floating overlays such as an incoming call card.
@@ -652,6 +763,37 @@ impl UiApp {
             );
             actions.extend(feed_actions);
             return actions;
+        }
+
+        // Panel divider hover & drag initiation (±4dp around sidebar/members borders).
+        match event {
+            UiInputEvent::MouseMove { x_dp, .. } if x_dp.is_finite() => {
+                self.update_resize_hover(Some(x_dp), sidebar_rect, members_rect);
+                if self.hover_resize_left || self.hover_resize_right {
+                    self.desired_cursor = UiCursor::EwResize;
+                }
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp,
+                ..
+            } if x_dp.is_finite() => {
+                self.update_resize_hover(Some(x_dp), sidebar_rect, members_rect);
+                if self.hover_resize_left {
+                    self.resizing_left = true;
+                    self.resize_start_width_dp = sidebar_rect.w;
+                    self.desired_cursor = UiCursor::EwResize;
+                    return actions;
+                }
+                if self.hover_resize_right {
+                    self.resizing_right = true;
+                    self.resize_start_width_dp = members_rect.w;
+                    self.desired_cursor = UiCursor::EwResize;
+                    return actions;
+                }
+            }
+            _ => {}
         }
 
         let (call_consumed, call_actions, call_outcome) = self.call_panel.handle_panel_event(
@@ -813,19 +955,69 @@ impl UiApp {
         (call_rect, feed_rect)
     }
 
+    fn finish_panel_resize(&mut self, actions: &mut Vec<UiAction>) {
+        if self.resizing_left {
+            self.resizing_left = false;
+            if (self.sidebar_width_dp - self.resize_start_width_dp).abs() > 0.01 {
+                let mut next = self.snapshot.settings.clone();
+                next.sidebar_width_dp = Some(self.sidebar_width_dp);
+                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+            }
+        }
+        if self.resizing_right {
+            self.resizing_right = false;
+            if (self.members_width_dp - self.resize_start_width_dp).abs() > 0.01 {
+                let mut next = self.snapshot.settings.clone();
+                next.members_width_dp = Some(self.members_width_dp);
+                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+            }
+        }
+    }
+
+    fn update_resize_hover(&mut self, x_dp: Option<f32>, sidebar_rect: Rect, members_rect: Rect) {
+        let Some(x) = x_dp.filter(|v| v.is_finite()) else {
+            self.hover_resize_left = self.resizing_left;
+            self.hover_resize_right = self.resizing_right;
+            return;
+        };
+        let on_left = (x - sidebar_rect.right()).abs() < RESIZE_HIT_HALF_W;
+        let on_right = !on_left
+            && members_rect.w > 0.0
+            && (x - members_rect.x).abs() < RESIZE_HIT_HALF_W;
+        self.hover_resize_left = self.resizing_left || on_left;
+        self.hover_resize_right = self.resizing_right || on_right;
+    }
+
     fn authenticated_columns(&self, vp: Viewport) -> (Rect, Rect, Rect) {
         let vw = vp.width_dp();
         let vh = vp.height_dp();
-        let sidebar_w = SIDEBAR_WIDTH_DP.min((vw * 0.35).max(180.0));
         let show_members = self.members_search.panel_open
             && vw >= 900.0
             && self.snapshot.selected_chat_id.is_some();
-        let members_w = if show_members {
-            MEMBERS_PANEL_WIDTH_DP
+        let raw_sidebar = self.sidebar_width_dp.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        let raw_members = if show_members {
+            self.members_width_dp.clamp(MEMBERS_MIN_W, MEMBERS_MAX_W)
         } else {
             0.0
         };
-        let center_w = (vw - sidebar_w - members_w).max(200.0);
+        let (sidebar_w, members_w) = if show_members {
+            let max_total = (vw - CENTER_MIN_W).max(SIDEBAR_MIN_W + MEMBERS_MIN_W);
+            if raw_sidebar + raw_members <= max_total {
+                (raw_sidebar, raw_members)
+            } else if self.resizing_right {
+                let sw = (max_total - raw_members).clamp(SIDEBAR_MIN_W, raw_sidebar);
+                let mw = (max_total - sw).clamp(MEMBERS_MIN_W, MEMBERS_MAX_W);
+                (sw, mw)
+            } else {
+                let mw = (max_total - raw_sidebar).clamp(MEMBERS_MIN_W, raw_members);
+                let sw = (max_total - mw).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+                (sw, mw)
+            }
+        } else {
+            let max_sidebar = (vw - CENTER_MIN_W).max(SIDEBAR_MIN_W).min(SIDEBAR_MAX_W);
+            (raw_sidebar.min(max_sidebar), 0.0)
+        };
+        let center_w = (vw - sidebar_w - members_w).max(CENTER_MIN_W.min(vw));
         (
             Rect::new(0.0, 0.0, sidebar_w, vh),
             Rect::new(sidebar_w, 0.0, center_w, vh),
@@ -899,6 +1091,41 @@ impl UiApp {
                 members_rect,
                 vp.scale,
             );
+
+            let dividers_interactive = !self.settings_modal.is_visible()
+                && !self.members_search.has_open_modal()
+                && !self.chat_feed.has_blocking_overlay();
+            if dividers_interactive {
+                self.update_resize_hover(
+                    self.pointer_pos.map(|(x, _)| x),
+                    sidebar_rect,
+                    members_rect,
+                );
+                if self.resizing_left || self.hover_resize_left {
+                    let alpha = if self.resizing_left { 0.85 } else { 0.55 };
+                    list.rect(
+                        snap_rect(
+                            Rect::new(sidebar_rect.right() - 1.0, 0.0, 2.0, vp.height_dp()),
+                            vp.scale,
+                        ),
+                        palette::ACCENT.with_alpha(alpha),
+                    );
+                }
+                if members_rect.w > 0.0 && (self.resizing_right || self.hover_resize_right) {
+                    let alpha = if self.resizing_right { 0.85 } else { 0.55 };
+                    list.rect(
+                        snap_rect(
+                            Rect::new(members_rect.x - 1.0, 0.0, 2.0, vp.height_dp()),
+                            vp.scale,
+                        ),
+                        palette::ACCENT.with_alpha(alpha),
+                    );
+                }
+            } else {
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
+            }
+
             self.chat_feed
                 .render_overlays(list, ts, icons, &self.snapshot, vp);
             self.call_panel
@@ -925,6 +1152,12 @@ impl UiApp {
                 self.set_cursor(call_overlay_cursor);
             } else if self.chat_feed.has_blocking_overlay() {
                 self.set_cursor(self.chat_feed.desired_overlay_cursor(self.pointer_pos));
+            } else if self.resizing_left
+                || self.resizing_right
+                || self.hover_resize_left
+                || self.hover_resize_right
+            {
+                self.set_cursor(UiCursor::EwResize);
             } else {
                 self.set_cursor(self.sidebar.desired_cursor(self.pointer_pos));
                 self.set_cursor(call_panel_top_cursor(

@@ -30,7 +30,9 @@ pub use crate::chat_overlays::{
     can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
 };
 use crate::members_search::resolve_sender_name;
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, format_short_time};
+use crate::sidebar::{
+    IconPillStyle, PROFILE_BAR_HEIGHT_DP, draw_avatar, draw_icon_pill, format_short_time,
+};
 use crate::widgets::{
     ScrollArea, TextInput, TextInputOutcome, draw_card_with_fill, rect_contains, round_px,
     safe_scale, snap_dp, snap_rect,
@@ -41,7 +43,15 @@ use crate::{
 };
 
 const HEADER_H: f32 = 52.0;
-const COMPOSER_MIN_H: f32 = 68.0;
+pub const COMPOSER_MIN_H: f32 = PROFILE_BAR_HEIGHT_DP;
+const COMPOSER_MAX_H: f32 = 140.0;
+const COMPOSER_PAD_X: f32 = 10.0;
+const COMPOSER_PAD_Y: f32 = 9.0;
+const COMPOSER_GAP: f32 = 6.0;
+const COMPOSER_BTN_SIZE: f32 = 34.0;
+const COMPOSER_FONT_SIZE: f32 = 14.0;
+const COMPOSER_TEXT_PAD_X: f32 = 12.0;
+const COMPOSER_TEXT_PAD_Y: f32 = 7.0;
 const MESSAGE_GAP_GROUPED_DP: f32 = 3.0;
 const MESSAGE_GAP_NEW_GROUP_DP: f32 = 14.0;
 const OVERSCAN_DP: f32 = 220.0;
@@ -96,12 +106,12 @@ pub struct ChatFeedLayout {
     pub image_hits: Vec<(Uuid, Rect)>,
     pub file_hits: Vec<(Uuid, String, Rect)>,
     pub hover_actions: Vec<HoverActionHit>,
+    pub composer_rect: Rect,
     pub attach_btn_rect: Rect,
     pub attach_photo_rect: Option<Rect>,
     pub attach_file_rect: Option<Rect>,
     pub composer_input_rect: Rect,
     pub emoji_btn_rect: Rect,
-    pub send_btn_rect: Rect,
     pub banner_close_rect: Option<Rect>,
     pub emoji_picker_rect: Option<Rect>,
     pub emoji_cells: Vec<(&'static str, Rect)>,
@@ -168,8 +178,8 @@ impl ChatFeedState {
         Self {
             scroll: ScrollArea::new(),
             composer: TextInput::multiline("Написать сообщение...")
-                .with_font_size(15.0)
-                .with_padding(14.0, 10.0),
+                .with_font_size(COMPOSER_FONT_SIZE)
+                .with_padding(COMPOSER_TEXT_PAD_X, COMPOSER_TEXT_PAD_Y),
             reply_to: None,
             editing_message_id: None,
             local_error: None,
@@ -945,10 +955,6 @@ impl ChatFeedState {
                     self.open_emoji_picker(EmojiPickerTarget::Composer);
                     return (actions, outcome);
                 }
-                if rect_contains(self.layout.send_btn_rect, *x_dp, *y_dp) {
-                    self.submit_composer(chat_id, snapshot, &mut actions);
-                    return (actions, outcome);
-                }
 
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
@@ -1030,6 +1036,38 @@ impl ChatFeedState {
         self.composer.set_value("");
     }
 
+    fn measure_composer_body_height(&self, ts: &mut TextSystem, area_w: f32, s: f32) -> f32 {
+        let val = self.composer.value();
+        let preedit = self.composer.preedit_text();
+        if val.is_empty() && preedit.is_none() {
+            return COMPOSER_MIN_H;
+        }
+        let input_w = (area_w
+            - COMPOSER_PAD_X * 2.0
+            - COMPOSER_BTN_SIZE * 2.0
+            - COMPOSER_GAP * 2.0)
+            .max(80.0);
+        let wrap_w = (input_w - COMPOSER_TEXT_PAD_X * 2.0).max(16.0);
+        let mut text = String::from(val);
+        if let Some(pe) = preedit {
+            text.push_str(pe);
+        }
+        let trailing_newline = text.ends_with('\n');
+        if trailing_newline {
+            text.push(' ');
+        }
+        let mut para = Paragraph::new(Wrap::Words);
+        para.push(&text, TextStyle::sans(COMPOSER_FONT_SIZE, palette::TEXT));
+        para.layout(ts, wrap_w, s);
+        if para.lines().len() <= 1 && !trailing_newline {
+            return COMPOSER_MIN_H;
+        }
+        let input_h = (para.height_dp() + COMPOSER_TEXT_PAD_Y * 2.0)
+            .ceil()
+            .clamp(COMPOSER_BTN_SIZE, COMPOSER_MAX_H - COMPOSER_PAD_Y * 2.0);
+        (input_h + COMPOSER_PAD_Y * 2.0).clamp(COMPOSER_MIN_H, COMPOSER_MAX_H)
+    }
+
     /// Renders the center column (header, virtualized feed, composer) and resets
     /// per-frame hit-boxes. Call [`Self::render_overlays`] after sibling panels.
     pub fn render(
@@ -1077,13 +1115,15 @@ impl ChatFeedState {
                 .iter()
                 .any(|a| a.chat_id == chat_id);
         let banner_h = if has_banner { 32.0 } else { 0.0 };
-        let composer_area_h = COMPOSER_MIN_H + banner_h;
+        let composer_body_h = self.measure_composer_body_height(ts, area.w, s);
+        let composer_area_h = composer_body_h + banner_h;
+        let composer_top_y = snap_dp(area.bottom() - composer_area_h, s);
         let feed_rect = snap_rect(
             Rect::new(
                 area.x,
                 area.y + HEADER_H,
                 area.w,
-                (area.h - HEADER_H - composer_area_h).max(40.0),
+                (composer_top_y - (area.y + HEADER_H)).max(40.0),
             ),
             s,
         );
@@ -1092,9 +1132,15 @@ impl ChatFeedState {
         self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
 
         let composer_rect = snap_rect(
-            Rect::new(area.x, feed_rect.bottom(), area.w, composer_area_h),
+            Rect::new(
+                area.x,
+                composer_top_y,
+                area.w,
+                (area.bottom() - composer_top_y).max(COMPOSER_MIN_H),
+            ),
             s,
         );
+        self.layout.composer_rect = composer_rect;
         render_composer_bar(
             ComposerRenderState {
                 layout: &mut self.layout,

@@ -1390,4 +1390,255 @@ mod tests {
             }
         }
     }
+
+    fn make_headless_text_and_icons() -> (TextSystem, IconRasterizer) {
+        let ts = TextSystem::new(
+            Box::new(SystemFallbackFonts::headless()),
+            Box::new(BitmapEmojiRaster::bundled_only()),
+            TextureIds::new(),
+        );
+        let icons = IconRasterizer::new(1.333);
+        (ts, icons)
+    }
+
+    #[test]
+    fn composer_top_border_matches_profile_bar_line() {
+        use rudis_ui::{PROFILE_BAR_HEIGHT_DP, Viewport, round_px, snap_dp};
+
+        assert_eq!(PROFILE_BAR_HEIGHT_DP, 52.0);
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+
+        let mut app = scene_chat_filled();
+        app.chat_feed_mut().composer.set_value("");
+        app.chat_feed_mut().reply_to = None;
+        app.chat_feed_mut().editing_message_id = None;
+        app.chat_feed_mut().local_error = None;
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let sidebar_panel = app.sidebar().layout().panel_rect;
+        let profile_bar_y = snap_dp(sidebar_panel.bottom() - PROFILE_BAR_HEIGHT_DP, vp.scale);
+        let composer_rect = app.chat_feed().layout().composer_rect;
+        assert_eq!(
+            round_px(composer_rect.y, vp.scale),
+            round_px(profile_bar_y, vp.scale),
+            "single-line composer top border must align pixel-for-pixel with left profile bar"
+        );
+        assert!(
+            (composer_rect.h - PROFILE_BAR_HEIGHT_DP).abs() <= 1.0,
+            "single-line composer height should match 52dp, got {}",
+            composer_rect.h
+        );
+
+        // Multiline content grows composer upward without clipping.
+        app.chat_feed_mut()
+            .composer
+            .set_value("Первая строка\nВторая строка\nТретья строка");
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        let multi_rect = app.chat_feed().layout().composer_rect;
+        assert!(
+            multi_rect.h > PROFILE_BAR_HEIGHT_DP + 20.0,
+            "multiline composer should grow upward, got h={}",
+            multi_rect.h
+        );
+        assert!(
+            multi_rect.y < composer_rect.y,
+            "multiline composer should expand upward"
+        );
+    }
+
+    #[test]
+    fn left_sidebar_drag_resize_clamps_and_persists_settings() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, SIDEBAR_MAX_W, SIDEBAR_MIN_W, UiAction,
+            UiCursor, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let initial_x = app.sidebar().layout().panel_rect.right();
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: initial_x,
+            y_dp: 300.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: initial_x,
+            y_dp: 300.0,
+            modifiers: Modifiers::default(),
+        });
+
+        // Clamp to min width.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: 80.0,
+            y_dp: 300.0,
+        });
+        assert_eq!(app.sidebar_width_dp(), SIDEBAR_MIN_W);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        // Clamp to max width.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: 700.0,
+            y_dp: 300.0,
+        });
+        assert_eq!(app.sidebar_width_dp(), SIDEBAR_MAX_W);
+
+        // Drag to 360dp and release -> emits UpdateClientSettings.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: 360.0,
+            y_dp: 300.0,
+        });
+        let actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: 360.0,
+            y_dp: 300.0,
+            modifiers: Modifiers::default(),
+        });
+        let updated = actions.iter().find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s),
+            _ => None,
+        });
+        let settings = updated.expect("expected UpdateClientSettings on left divider release");
+        assert_eq!(settings.sidebar_width_dp, Some(360.0));
+
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert!((app.sidebar().layout().panel_rect.w - 360.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn right_members_drag_resize_clamps_and_persists_settings() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, MEMBERS_MAX_W, MEMBERS_MIN_W, Modifiers, MouseButtonKind, UiAction,
+            UiCursor, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let vw = vp.width_dp();
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.members_search_mut().panel_open = true;
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let initial_x = app.members_search().panel_layout().panel_rect.x;
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: initial_x,
+            y_dp: 300.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: initial_x,
+            y_dp: 300.0,
+            modifiers: Modifiers::default(),
+        });
+
+        // Clamp to min width.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: vw - 80.0,
+            y_dp: 300.0,
+        });
+        assert_eq!(app.members_width_dp(), MEMBERS_MIN_W);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        // Clamp to max width.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: vw - 600.0,
+            y_dp: 300.0,
+        });
+        assert_eq!(app.members_width_dp(), MEMBERS_MAX_W);
+
+        // Drag to 310dp and release -> emits UpdateClientSettings.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: vw - 310.0,
+            y_dp: 300.0,
+        });
+        let actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: vw - 310.0,
+            y_dp: 300.0,
+            modifiers: Modifiers::default(),
+        });
+        let updated = actions.iter().find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s),
+            _ => None,
+        });
+        let settings = updated.expect("expected UpdateClientSettings on right divider release");
+        assert_eq!(settings.members_width_dp, Some(310.0));
+
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert!((app.members_search().panel_layout().panel_rect.w - 310.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn resize_divider_cursor_ew_resize_on_hover_and_drag() {
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, UiCursor, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.members_search_mut().panel_open = true;
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let left_border = app.sidebar().layout().panel_rect.right();
+        let right_border = app.members_search().panel_layout().panel_rect.x;
+
+        // Away from dividers -> not EwResize.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: left_border + 50.0,
+            y_dp: 200.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_ne!(app.desired_cursor(), UiCursor::EwResize);
+
+        // Within ±4dp of left divider -> EwResize.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: left_border - 3.0,
+            y_dp: 200.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        // Within ±4dp of right divider -> EwResize.
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: right_border + 3.0,
+            y_dp: 200.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+
+        // During drag -> stays EwResize even when moving quickly.
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: right_border,
+            y_dp: 200.0,
+            modifiers: Modifiers::default(),
+        });
+        let _ = app.handle_event(UiInputEvent::MouseMove {
+            x_dp: right_border - 40.0,
+            y_dp: 200.0,
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::EwResize);
+    }
 }

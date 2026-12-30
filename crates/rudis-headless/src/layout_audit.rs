@@ -984,12 +984,7 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
         chat_filled.render(ctx.list, ctx.ts, ctx.icons, vp);
         audit_draw_list("chat-filled-reply-muted", vp, ctx.list, ctx.violations);
         {
-            let mut btns = vec![ButtonCheck {
-                label: "Отправить",
-                rect: chat_filled.chat_feed().layout().send_btn_rect,
-                has_icon: true,
-                is_primary: true,
-            }];
+            let mut btns = Vec::new();
             collect_chat_header_buttons(
                 "chat-filled-reply-muted",
                 vp,
@@ -1029,12 +1024,7 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
             ctx.violations,
         );
         {
-            let mut btns = vec![ButtonCheck {
-                label: "Отправить",
-                rect: chat_long_title.chat_feed().layout().send_btn_rect,
-                has_icon: true,
-                is_primary: true,
-            }];
+            let mut btns = Vec::new();
             collect_chat_header_buttons(
                 "chat-long-title-empty-composer",
                 vp,

@@ -30,7 +30,6 @@ pub(crate) enum ChatButton {
     AttachPhoto,
     AttachFile,
     Emoji,
-    Send,
     BannerClose,
     ViewerSave,
     ViewerClose,
@@ -60,7 +59,6 @@ pub(crate) fn hit_chat_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option
     for (r, btn) in [
         (layout.attach_btn_rect, ChatButton::Attach),
         (layout.emoji_btn_rect, ChatButton::Emoji),
-        (layout.send_btn_rect, ChatButton::Send),
     ] {
         if rect_contains(r, x, y) {
             return Some(btn);
@@ -1076,47 +1074,35 @@ pub(crate) fn render_composer_bar(
         );
     }
 
-    let row_h = 46.0;
-    let icon_btn_sz = 42.0;
-    let bar_y = if has_banner {
-        let content_top = rect.y + 32.0;
-        let rem_h = (rect.bottom() - content_top).max(row_h);
-        snap_dp(content_top + (rem_h - row_h) * 0.5, s)
-    } else {
-        snap_dp(rect.y + (rect.h - row_h) * 0.5, s)
-    };
-    let icon_btn_y = snap_dp(bar_y + (row_h - icon_btn_sz) * 0.5, s);
-    let send_label = if state.editing_message_id.is_some() {
-        "Сохранить"
-    } else {
-        "Отправить"
-    };
+    let pad_x = 10.0;
+    let pad_y = 9.0;
+    let gap = 6.0;
+    let icon_btn_sz = 34.0;
+    let content_top = if has_banner { rect.y + 32.0 } else { rect.y };
+    let input_top = snap_dp(content_top + pad_y, s);
+    let input_h = (rect.bottom() - pad_y - input_top).max(icon_btn_sz);
+    let icon_btn_y = snap_dp(input_top + input_h - icon_btn_sz, s);
+
     let attach_r = snap_rect(
-        Rect::new(rect.x + 14.0, icon_btn_y, icon_btn_sz, icon_btn_sz),
-        s,
-    );
-    let send_w = measure_send_button_width(ts, send_label, 124.0, s);
-    let send_r = snap_rect(
-        Rect::new(rect.right() - 14.0 - send_w, bar_y, send_w, row_h),
+        Rect::new(rect.x + pad_x, icon_btn_y, icon_btn_sz, icon_btn_sz),
         s,
     );
     let emoji_r = snap_rect(
         Rect::new(
-            send_r.x - 8.0 - icon_btn_sz,
+            rect.right() - pad_x - icon_btn_sz,
             icon_btn_y,
             icon_btn_sz,
             icon_btn_sz,
         ),
         s,
     );
-    let input_x = attach_r.right() + 8.0;
-    let input_w = (emoji_r.x - 8.0 - input_x).max(80.0);
-    let input_r = snap_rect(Rect::new(input_x, bar_y, input_w, row_h), s);
+    let input_x = attach_r.right() + gap;
+    let input_w = (emoji_r.x - gap - input_x).max(80.0);
+    let input_r = snap_rect(Rect::new(input_x, input_top, input_w, input_h), s);
 
     state.layout.attach_btn_rect = attach_r;
     state.layout.composer_input_rect = input_r;
     state.layout.emoji_btn_rect = emoji_r;
-    state.layout.send_btn_rect = send_r;
 
     let attach_hovered = state.attach_menu_open || state.hovered_btn == Some(ChatButton::Attach);
     draw_icon_pill_sized(
@@ -1125,7 +1111,7 @@ pub(crate) fn render_composer_bar(
         icons,
         attach_r,
         Icon::Clip,
-        (22.0, 8.0),
+        (18.0, 8.0),
         IconPillStyle {
             hovered: attach_hovered,
             pressed: false,
@@ -1144,7 +1130,7 @@ pub(crate) fn render_composer_bar(
         icons,
         emoji_r,
         Icon::Smile,
-        (22.0, 8.0),
+        (18.0, 8.0),
         IconPillStyle {
             hovered: emoji_hovered,
             pressed: false,
@@ -1155,86 +1141,6 @@ pub(crate) fn render_composer_bar(
             },
         },
     );
-    draw_send_button(
-        list,
-        ts,
-        icons,
-        send_r,
-        send_label,
-        state.hovered_btn == Some(ChatButton::Send),
-        s,
-    );
-}
-
-fn measure_send_button_width(ts: &mut TextSystem, label: &str, min_w: f32, scale: f32) -> f32 {
-    let s = safe_scale(scale);
-    let icon_w = 17.0;
-    let gap = 8.0;
-    let mut p = Paragraph::new(Wrap::Words);
-    p.push(label, TextStyle::sans_bold(14.5, palette::TEXT));
-    p.layout(ts, 10_000.0, s);
-    let text_w = (p.max_line_width_px() / s).ceil();
-    (icon_w + gap + text_w + 30.0).ceil().max(min_w)
-}
-
-fn draw_send_button(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    rect: Rect,
-    label: &str,
-    hovered: bool,
-    scale: f32,
-) {
-    let s = safe_scale(scale);
-    let snapped = snap_rect(rect, s);
-    let fill = if hovered {
-        Color::hex(0x7F65BE)
-    } else {
-        palette::ACCENT
-    };
-    let fg = palette::TEXT;
-    list.rounded_rect(snapped, [8.0; 4], fill);
-    if hovered {
-        list.rounded_rect_border(snapped, [8.0; 4], 1.0, Color::hex(0x9A82D6));
-    }
-
-    let font_size = 14.5;
-    let icon_size = 17.0;
-    let icon_gap = 8.0;
-    let pad_x = 10.0;
-    let inner_w = (snapped.w - pad_x * 2.0).max(0.0);
-    let avail_text_w = (inner_w - icon_size - icon_gap).max(1.0);
-
-    let mut para = Paragraph::new(Wrap::Words);
-    para.push(label, TextStyle::sans_bold(font_size, fg).ellipsis());
-    para.layout(ts, avail_text_w, s);
-
-    let text_w_dp = para.max_line_width_px() / s;
-    let content_w = icon_size + icon_gap + text_w_dp;
-    let start_x_px = round_px(snapped.x + ((snapped.w - content_w) * 0.5).max(pad_x), s);
-
-    let clip = snap_rect(
-        Rect::new(
-            snapped.x + pad_x,
-            snapped.y + 1.0,
-            inner_w,
-            (snapped.h - 2.0).max(0.0),
-        ),
-        s,
-    );
-    list.push_clip(clip);
-
-    let icon_y_px = round_px(snapped.y + ((snapped.h - icon_size) * 0.5).max(0.0), s);
-    let icon_rect = Rect::new(start_x_px / s, icon_y_px / s, icon_size, icon_size);
-    ts.draw_icon(list, icons, Icon::Send, icon_rect, fg);
-
-    let text_x_px = start_x_px + round_px(icon_size + icon_gap, s);
-    let text_h_px = para.height_px() as f32;
-    let text_y_px = (snapped.y * s + ((snapped.h * s - text_h_px) * 0.5).max(0.0)).round();
-    ts.draw_paragraph(list, &para, text_x_px / s, text_y_px / s);
-
-    list.pop_clip();
 }
 
 pub(crate) fn chat_feed_desired_cursor(
@@ -1257,11 +1163,7 @@ pub(crate) fn chat_feed_desired_cursor(
         apply_pointer_cursor(rect, pointer, false, &mut cursor);
     }
     apply_text_cursor(layout.composer_input_rect, pointer, &mut cursor);
-    for rect in [
-        layout.attach_btn_rect,
-        layout.emoji_btn_rect,
-        layout.send_btn_rect,
-    ] {
+    for rect in [layout.attach_btn_rect, layout.emoji_btn_rect] {
         apply_pointer_cursor(rect, pointer, false, &mut cursor);
     }
     if pointer.is_some_and(|(x, y)| rect_contains(layout.feed_viewport_rect, x, y)) {

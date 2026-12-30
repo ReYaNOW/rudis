@@ -1743,4 +1743,16 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
     for gain in settings.peer_volumes.values_mut() {
         *gain = clamp_peer_volume(*gain);
     }
+    if settings
+        .sidebar_width_dp
+        .is_some_and(|w| !w.is_finite() || w <= 0.0)
+    {
+        settings.sidebar_width_dp = None;
+    }
+    if settings
+        .members_width_dp
+        .is_some_and(|w| !w.is_finite() || w <= 0.0)
+    {
+        settings.members_width_dp = None;
+    }
 }

@@ -23,7 +23,8 @@ const SEARCH_ROW_HEIGHT_DP: f32 = 46.0;
 const SECTION_HEADER_HEIGHT_DP: f32 = 26.0;
 const CHAT_ROW_HEIGHT_DP: f32 = 56.0;
 const MINI_CALL_BAR_HEIGHT_DP: f32 = 56.0;
-const PROFILE_BAR_HEIGHT_DP: f32 = 52.0;
+/// Logical height of the bottom profile bar in the left sidebar.
+pub const PROFILE_BAR_HEIGHT_DP: f32 = 52.0;
 
 /// Side-effect outcomes emitted by [`SidebarState`] for the parent [`crate::UiApp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

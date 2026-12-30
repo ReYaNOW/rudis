@@ -510,6 +510,7 @@ fn map_ui_cursor(cursor: UiCursor) -> CursorIcon {
         UiCursor::Default => CursorIcon::Default,
         UiCursor::Pointer => CursorIcon::Pointer,
         UiCursor::Text => CursorIcon::Text,
+        UiCursor::EwResize => CursorIcon::EwResize,
     }
 }
 

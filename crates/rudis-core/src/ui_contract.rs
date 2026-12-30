@@ -153,6 +153,10 @@ pub struct ClientSettingsView {
     pub selected_camera: Option<DeviceId>,
     #[serde(default)]
     pub peer_volumes: HashMap<Uuid, f32>,
+    #[serde(default)]
+    pub sidebar_width_dp: Option<f32>,
+    #[serde(default)]
+    pub members_width_dp: Option<f32>,
 }
 
 impl Default for ClientSettingsView {
@@ -168,6 +172,8 @@ impl Default for ClientSettingsView {
             selected_audio_output: None,
             selected_camera: None,
             peer_volumes: HashMap::new(),
+            sidebar_width_dp: None,
+            members_width_dp: None,
         }
     }
 }
