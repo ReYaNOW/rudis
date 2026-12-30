@@ -12,7 +12,7 @@ use serde::Deserialize;
 use sqlx::{PgPool, Row};
 
 use crate::AppState;
-use crate::auth::{AdminUser, ApiJson, AppError, AuthUser};
+use crate::auth::{AdminUser, ApiJson, AppError, AuthUser, UserRateScope};
 
 const DEFAULT_TELEMETRY_WINDOW_HOURS: u32 = 24;
 const MIN_TELEMETRY_WINDOW_HOURS: u32 = 1;
@@ -31,6 +31,10 @@ pub async fn ingest_telemetry(
     auth: AuthUser,
     ApiJson(req): ApiJson<TelemetryBatchRequest>,
 ) -> Result<Json<TelemetryBatchResponse>, AppError> {
+    state
+        .rate_limiter
+        .check_user(auth.user_id, UserRateScope::Telemetry)?;
+
     validate_telemetry_batch(&req).map_err(|msg| AppError::new(ErrorCode::ValidationError, msg))?;
 
     let now = Utc::now();
@@ -38,33 +42,49 @@ pub async fn ingest_telemetry(
     let max_occurred = now + Duration::minutes(5);
     let accepted = req.events.len();
 
-    let mut tx = state.pool.begin().await?;
-    for ev in &req.events {
-        let occurred_at = ev.occurred_at.clamp(min_occurred, max_occurred);
-        let rtt_ms = ev.rtt_ms.and_then(|v| i32::try_from(v).ok());
-        let jitter_ms = ev.jitter_ms.and_then(|v| i32::try_from(v).ok());
-        let message_e2e_ms = ev.message_e2e_ms.and_then(|v| i32::try_from(v).ok());
+    let mut kinds = Vec::with_capacity(accepted);
+    let mut occurred_ats = Vec::with_capacity(accepted);
+    let mut rtt_mss = Vec::with_capacity(accepted);
+    let mut jitter_mss = Vec::with_capacity(accepted);
+    let mut packet_loss_pcts = Vec::with_capacity(accepted);
+    let mut message_e2e_mss = Vec::with_capacity(accepted);
+    let mut error_codes = Vec::with_capacity(accepted);
+    let mut client_versions = Vec::with_capacity(accepted);
+    let mut platforms = Vec::with_capacity(accepted);
 
-        sqlx::query(
-            "INSERT INTO client_telemetry_events \
-             (user_id, kind, occurred_at, rtt_ms, jitter_ms, packet_loss_pct, \
-              message_e2e_ms, error_code, client_version, platform) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(auth.user_id)
-        .bind(ev.kind.as_str())
-        .bind(occurred_at)
-        .bind(rtt_ms)
-        .bind(jitter_ms)
-        .bind(ev.packet_loss_pct)
-        .bind(message_e2e_ms)
-        .bind(ev.error_code.as_deref())
-        .bind(ev.client_version.as_deref())
-        .bind(ev.platform.as_deref())
-        .execute(&mut *tx)
-        .await?;
+    for ev in req.events {
+        kinds.push(ev.kind.as_str().to_owned());
+        occurred_ats.push(ev.occurred_at.clamp(min_occurred, max_occurred));
+        rtt_mss.push(ev.rtt_ms.and_then(|v| i32::try_from(v).ok()));
+        jitter_mss.push(ev.jitter_ms.and_then(|v| i32::try_from(v).ok()));
+        packet_loss_pcts.push(ev.packet_loss_pct);
+        message_e2e_mss.push(ev.message_e2e_ms.and_then(|v| i32::try_from(v).ok()));
+        error_codes.push(ev.error_code);
+        client_versions.push(ev.client_version);
+        platforms.push(ev.platform);
     }
-    tx.commit().await?;
+
+    sqlx::query(
+        "INSERT INTO client_telemetry_events \
+         (user_id, kind, occurred_at, rtt_ms, jitter_ms, packet_loss_pct, \
+          message_e2e_ms, error_code, client_version, platform) \
+         SELECT $1, * FROM UNNEST(\
+             $2::text[], $3::timestamptz[], $4::int4[], $5::int4[], $6::real[], \
+             $7::int4[], $8::text[], $9::text[], $10::text[]\
+         )",
+    )
+    .bind(auth.user_id)
+    .bind(kinds)
+    .bind(occurred_ats)
+    .bind(rtt_mss)
+    .bind(jitter_mss)
+    .bind(packet_loss_pcts)
+    .bind(message_e2e_mss)
+    .bind(error_codes)
+    .bind(client_versions)
+    .bind(platforms)
+    .execute(&state.pool)
+    .await?;
 
     Ok(Json(TelemetryBatchResponse { accepted }))
 }

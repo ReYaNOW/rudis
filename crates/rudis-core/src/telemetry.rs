@@ -55,9 +55,14 @@ impl TelemetryCollector {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.events.clear();
-            self.last_call_sample_at = None;
+            self.clear();
         }
+    }
+
+    /// Clears all buffered events and resets call sample throttling state.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.last_call_sample_at = None;
     }
 
     /// Returns the number of currently buffered events.
@@ -216,6 +221,64 @@ fn sanitize_meta(raw: &str) -> Option<String> {
     }
 }
 
+/// Maps a raw WebSocket error message to a closed ASCII telemetry code without PII.
+#[must_use]
+pub fn normalize_ws_error_code(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("ws-ticket") || lower.contains("ws_ticket") {
+        "ws_ticket_failed"
+    } else if lower.contains("ws connect") || lower.contains("connect failed") {
+        "ws_connect_failed"
+    } else if lower.contains("hello send") {
+        "ws_hello_send_failed"
+    } else if lower.contains("hello_ack") {
+        "ws_hello_ack_error"
+    } else if lower.contains("malformed") || lower.contains("decode") || lower.contains("json") {
+        "ws_decode_error"
+    } else if lower.contains("binary") {
+        "ws_unexpected_binary"
+    } else if lower.contains("ws read") {
+        "ws_read_error"
+    } else if lower.contains("resync") || lower.contains("/messages") || lower.contains("/chats") {
+        "ws_resync_failed"
+    } else if lower.contains("reconnecting") {
+        "ws_reconnecting"
+    } else if lower.contains("closed") || lower.contains("eof") {
+        "ws_closed"
+    } else {
+        "ws_protocol_error"
+    }
+}
+
+/// Maps a raw RTC/media error message to a closed ASCII telemetry code without PII.
+#[must_use]
+pub fn normalize_rtc_error_code(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("worker_disconnected") {
+        "rtc_worker_disconnected"
+    } else if lower.contains("worker_exited") || lower.contains("worker exited") {
+        "rtc_worker_exited"
+    } else if lower.contains("reconnect") {
+        "rtc_reconnect_failed"
+    } else if lower.contains("connect") || lower.contains("livekit") || lower.contains("room") {
+        "rtc_connect_failed"
+    } else if lower.contains("ipc") || lower.contains("stdin") || lower.contains("oversized") {
+        "rtc_ipc_error"
+    } else if lower.contains("camera") || lower.contains("video") {
+        "rtc_video_error"
+    } else if lower.contains("audio")
+        || lower.contains("mic")
+        || lower.contains("device")
+        || lower.contains("cpal")
+    {
+        "rtc_audio_error"
+    } else if lower.contains("disconnect") {
+        "rtc_disconnected"
+    } else {
+        "rtc_media_error"
+    }
+}
+
 /// Sanitizes an error code to at most 64 ASCII-safe, non-control characters.
 #[must_use]
 pub fn sanitize_error_code(raw: &str) -> String {
@@ -321,5 +384,63 @@ mod tests {
             Some(std::env::consts::OS)
         );
         assert!(validate_telemetry_batch(&batch).is_ok());
+    }
+
+    #[test]
+    fn clear_empties_buffer_and_resets_call_sample_throttle() {
+        let mut collector = TelemetryCollector::new(true);
+        let t0 = Instant::now();
+        assert!(collector.record_call_sample_at(30, 4, 0.5, t0));
+        collector.record_message_e2e(25);
+        assert_eq!(collector.len(), 2);
+
+        collector.clear();
+        assert!(collector.is_empty());
+        assert!(collector.take_batch().is_none());
+        // Throttle timestamp is cleared, so immediate sample at the same Instant succeeds.
+        assert!(collector.record_call_sample_at(40, 5, 1.0, t0));
+        assert_eq!(collector.len(), 1);
+    }
+
+    #[test]
+    fn error_code_normalizers_return_closed_ascii_codes_without_pii() {
+        let ws_resync = normalize_ws_error_code(
+            "GET /chats/550e8400-e29b-41d4-a716-446655440000/messages failed during resync: timeout",
+        );
+        assert_eq!(ws_resync, "ws_resync_failed");
+        assert!(!ws_resync.contains("550e8400"));
+
+        assert_eq!(
+            normalize_ws_error_code("ws connect failed: tcp error to /home/alice"),
+            "ws_connect_failed"
+        );
+        assert_eq!(
+            normalize_ws_error_code("malformed ws frame: expected value at line 1"),
+            "ws_decode_error"
+        );
+        assert_eq!(
+            normalize_ws_error_code("unexpected server message for user bob"),
+            "ws_protocol_error"
+        );
+
+        let rtc_err = normalize_rtc_error_code(
+            "failed to open camera /dev/video0 for user alice (550e8400-e29b-41d4-a716-446655440000)",
+        );
+        assert_eq!(rtc_err, "rtc_video_error");
+        assert!(!rtc_err.contains("/dev/video0"));
+        assert!(!rtc_err.contains("alice"));
+
+        assert_eq!(
+            normalize_rtc_error_code("reconnect after token refresh failed: livekit timeout"),
+            "rtc_reconnect_failed"
+        );
+        assert_eq!(
+            normalize_rtc_error_code("worker_exited"),
+            "rtc_worker_exited"
+        );
+        assert_eq!(
+            normalize_rtc_error_code("unexpected internal failure"),
+            "rtc_media_error"
+        );
     }
 }

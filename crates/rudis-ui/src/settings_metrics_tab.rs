@@ -84,10 +84,11 @@ impl SettingsModalState {
             actions.push(UiAction::Core(CoreCommand::AdminLoadTelemetry {
                 hours: 168,
             }));
-        } else if self
-            .layout
-            .metrics_refresh_rect
-            .is_some_and(|r| rect_contains(r, x, y))
+        } else if !snapshot.admin_telemetry_loading
+            && self
+                .layout
+                .metrics_refresh_rect
+                .is_some_and(|r| rect_contains(r, x, y))
         {
             actions.push(UiAction::Core(CoreCommand::AdminLoadTelemetry {
                 hours: snapshot.admin_telemetry_hours.max(1),

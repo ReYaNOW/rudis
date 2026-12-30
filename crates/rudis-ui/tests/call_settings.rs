@@ -1389,6 +1389,17 @@ fn settings_metrics_tab_gating_and_period_refresh_commands() {
         }))
     );
 
+    // Refresh click must be ignored while a load is already in flight.
+    admin_snap.admin_telemetry_loading = true;
+    app.apply_snapshot(admin_snap.clone());
+    let _ = render_once(&mut app);
+    assert!(
+        !click_at(&mut app, x, y).contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 168
+        }))
+    );
+    admin_snap.admin_telemetry_loading = false;
+
     // 4. Losing is_admin while on Metrics immediately switches back to Profile.
     let mut demoted = admin_snap;
     if let Some(me) = demoted.me.as_mut() {

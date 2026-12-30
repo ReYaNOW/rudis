@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use reqwest::{Client, StatusCode};
 use rudis_proto::{
     AdminTelemetrySummaryDto, ApiError, AuthResponse, ErrorCode, LoginRequest,
@@ -13,7 +13,7 @@ use rudis_proto::{
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEventInput, TelemetryEventKind,
     validate_telemetry_batch,
 };
-use rudis_server::auth::hash_password;
+use rudis_server::auth::{TELEMETRY_INGEST_RPM, hash_password};
 use rudis_server::config::{NoopEventHub, NoopLiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::routes_telemetry::prune_old_telemetry_events;
 use rudis_server::{AppState, bootstrap_db, build_router};
@@ -357,4 +357,295 @@ async fn telemetry_prune_deletes_events_older_than_30_days(pool: PgPool) {
     .await
     .expect("fetch remaining");
     assert_eq!(remaining, vec!["fresh_err".to_owned()]);
+}
+
+async fn login_admin(srv: &TestServer, username: &str, password: &str) -> AuthResponse {
+    let resp = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&LoginRequest {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            device_label: "Admin Box".to_owned(),
+        })
+        .send()
+        .await
+        .expect("admin login");
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.json().await.expect("admin login json")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn telemetry_empty_summary_and_hours_clamping(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+    let _admin_id = seed_admin(&pool, "admin_empty_tel", "admin-secret-pass").await;
+    let admin_auth = login_admin(&srv, "admin_empty_tel", "admin-secret-pass").await;
+
+    // Empty table default summary.
+    let resp = srv
+        .client
+        .get(format!("{}/api/v1/admin/telemetry", srv.base_url))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("empty summary");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let summary: AdminTelemetrySummaryDto = resp.json().await.expect("empty summary json");
+    assert_eq!(summary.window_hours, 24);
+    assert_eq!(summary.total_events, 0);
+    assert_eq!(summary.active_reporters, 0);
+    assert_eq!(summary.call_samples, 0);
+    assert!(summary.avg_rtt_ms.is_none());
+    assert!(summary.p95_rtt_ms.is_none());
+    assert!(summary.avg_jitter_ms.is_none());
+    assert!(summary.p95_jitter_ms.is_none());
+    assert!(summary.avg_packet_loss_pct.is_none());
+    assert!(summary.p95_packet_loss_pct.is_none());
+    assert_eq!(summary.message_samples, 0);
+    assert!(summary.avg_message_e2e_ms.is_none());
+    assert!(summary.p95_message_e2e_ms.is_none());
+    assert_eq!(summary.ws_errors, 0);
+    assert_eq!(summary.rtc_errors, 0);
+    assert_eq!(summary.upload_errors, 0);
+    assert!(summary.recent_errors.is_empty());
+
+    // ?hours=0 clamps to 1.
+    let min_resp = srv
+        .client
+        .get(format!("{}/api/v1/admin/telemetry?hours=0", srv.base_url))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("hours=0");
+    assert_eq!(min_resp.status(), StatusCode::OK);
+    let min_summary: AdminTelemetrySummaryDto = min_resp.json().await.expect("hours=0 json");
+    assert_eq!(min_summary.window_hours, 1);
+
+    // ?hours=9999 clamps to 720.
+    let max_resp = srv
+        .client
+        .get(format!(
+            "{}/api/v1/admin/telemetry?hours=9999",
+            srv.base_url
+        ))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("hours=9999");
+    assert_eq!(max_resp.status(), StatusCode::OK);
+    let max_summary: AdminTelemetrySummaryDto = max_resp.json().await.expect("hours=9999 json");
+    assert_eq!(max_summary.window_hours, 720);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn telemetry_requires_authorization(pool: PgPool) {
+    let srv = spawn_server(pool).await;
+
+    let ingest_resp = srv
+        .client
+        .post(format!("{}/api/v1/telemetry", srv.base_url))
+        .json(&TelemetryBatchRequest {
+            events: vec![TelemetryEventInput {
+                kind: TelemetryEventKind::WsError,
+                occurred_at: Utc::now(),
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: None,
+                message_e2e_ms: None,
+                error_code: Some("no_auth".to_owned()),
+                client_version: None,
+                platform: None,
+            }],
+        })
+        .send()
+        .await
+        .expect("unauthenticated ingest");
+    assert_eq!(ingest_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let summary_resp = srv
+        .client
+        .get(format!("{}/api/v1/admin/telemetry", srv.base_url))
+        .send()
+        .await
+        .expect("unauthenticated summary");
+    assert_eq!(summary_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn telemetry_clamps_occurred_at_into_window(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+    let _admin_id = seed_admin(&pool, "admin_clamp_tel", "admin-secret-pass").await;
+    let admin_auth = login_admin(&srv, "admin_clamp_tel", "admin-secret-pass").await;
+    let user_auth = register_user(&srv, "clamp_tel").await;
+
+    let before = Utc::now();
+    let batch = TelemetryBatchRequest {
+        events: vec![
+            TelemetryEventInput {
+                kind: TelemetryEventKind::WsError,
+                occurred_at: before - Duration::days(10),
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: None,
+                message_e2e_ms: None,
+                error_code: Some("too_old".to_owned()),
+                client_version: Some("0.1.0".to_owned()),
+                platform: Some("linux".to_owned()),
+            },
+            TelemetryEventInput {
+                kind: TelemetryEventKind::WsError,
+                occurred_at: before + Duration::hours(2),
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: None,
+                message_e2e_ms: None,
+                error_code: Some("too_future".to_owned()),
+                client_version: Some("0.1.0".to_owned()),
+                platform: Some("linux".to_owned()),
+            },
+        ],
+    };
+
+    let ingest_resp = srv
+        .client
+        .post(format!("{}/api/v1/telemetry", srv.base_url))
+        .bearer_auth(&user_auth.tokens.access_token)
+        .json(&batch)
+        .send()
+        .await
+        .expect("ingest clamped");
+    assert_eq!(ingest_resp.status(), StatusCode::OK);
+    let body: TelemetryBatchResponse = ingest_resp.json().await.expect("ingest clamped json");
+    assert_eq!(body.accepted, 2);
+    let after = Utc::now();
+
+    let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT error_code, occurred_at FROM client_telemetry_events \
+         WHERE user_id = $1 ORDER BY id",
+    )
+    .bind(user_auth.user.id)
+    .fetch_all(&pool)
+    .await
+    .expect("fetch clamped rows");
+    assert_eq!(rows.len(), 2);
+
+    let min_allowed = before - Duration::hours(24) - Duration::seconds(5);
+    let max_allowed = after + Duration::minutes(5) + Duration::seconds(5);
+    for (_code, occurred_at) in &rows {
+        assert!(*occurred_at >= min_allowed);
+        assert!(*occurred_at <= max_allowed);
+    }
+
+    let summary_resp = srv
+        .client
+        .get(format!("{}/api/v1/admin/telemetry?hours=24", srv.base_url))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("summary after clamp");
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary: AdminTelemetrySummaryDto = summary_resp.json().await.expect("summary json");
+    assert_eq!(summary.total_events, 2);
+    assert_eq!(summary.ws_errors, 2);
+    assert_eq!(summary.recent_errors.len(), 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn telemetry_recent_errors_falls_back_to_guest_display_name(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+    let _admin_id = seed_admin(&pool, "admin_guest_tel", "admin-secret-pass").await;
+    let admin_auth = login_admin(&srv, "admin_guest_tel", "admin-secret-pass").await;
+
+    let guest_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, kind, is_admin) \
+         VALUES ($1, NULL, $2, NULL, 'guest', FALSE)",
+    )
+    .bind(guest_id)
+    .bind("Guest Caller")
+    .execute(&pool)
+    .await
+    .expect("insert guest user");
+
+    sqlx::query(
+        "INSERT INTO client_telemetry_events \
+         (user_id, kind, occurred_at, error_code, client_version, platform) \
+         VALUES ($1, 'rtc_error', now(), 'ice_failed', '0.1.0', 'linux')",
+    )
+    .bind(guest_id)
+    .execute(&pool)
+    .await
+    .expect("insert guest telemetry");
+
+    let summary_resp = srv
+        .client
+        .get(format!("{}/api/v1/admin/telemetry?hours=24", srv.base_url))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("guest summary");
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary: AdminTelemetrySummaryDto = summary_resp.json().await.expect("guest summary json");
+    assert_eq!(summary.rtc_errors, 1);
+    assert_eq!(summary.recent_errors.len(), 1);
+    assert_eq!(summary.recent_errors[0].kind, TelemetryEventKind::RtcError);
+    assert_eq!(
+        summary.recent_errors[0].error_code.as_deref(),
+        Some("ice_failed")
+    );
+    assert_eq!(summary.recent_errors[0].username, "Guest Caller");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn telemetry_ingest_enforces_rate_limit(pool: PgPool) {
+    let srv = spawn_server(pool).await;
+    let user_auth = register_user(&srv, "rl_tel").await;
+
+    let batch = TelemetryBatchRequest {
+        events: vec![TelemetryEventInput {
+            kind: TelemetryEventKind::MessageE2e,
+            occurred_at: Utc::now(),
+            rtt_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: None,
+            message_e2e_ms: Some(42),
+            error_code: None,
+            client_version: Some("0.1.0".to_owned()),
+            platform: Some("linux".to_owned()),
+        }],
+    };
+
+    for i in 0..TELEMETRY_INGEST_RPM {
+        let resp = srv
+            .client
+            .post(format!("{}/api/v1/telemetry", srv.base_url))
+            .bearer_auth(&user_auth.tokens.access_token)
+            .json(&batch)
+            .send()
+            .await
+            .expect("rate-limited ingest attempt");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "request {} should succeed",
+            i + 1
+        );
+    }
+
+    let limited = srv
+        .client
+        .post(format!("{}/api/v1/telemetry", srv.base_url))
+        .bearer_auth(&user_auth.tokens.access_token)
+        .json(&batch)
+        .send()
+        .await
+        .expect("exceeding rate limit");
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let err: ApiError = limited.json().await.expect("rate limit err json");
+    assert_eq!(err.code, ErrorCode::RateLimited);
 }

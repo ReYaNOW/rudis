@@ -17,11 +17,47 @@ pub fn seconds_to_clamped_ms(secs: f64) -> u32 {
     (secs * 1000.0).round().clamp(0.0, MAX_QUALITY_MS) as u32
 }
 
+/// Tracks previous cumulative `InboundRtp` packet counters to compute interval packet loss.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundLossTracker {
+    prev: Option<(u64, u64)>,
+}
+
+impl InboundLossTracker {
+    /// Resets stored counters (e.g. on call teardown or reconnect).
+    pub fn reset(&mut self) {
+        self.prev = None;
+    }
+
+    /// Records the current cumulative `(packets_received, packets_lost)` snapshot and
+    /// returns the interval loss percentage in `0.0..=100.0` when a positive delta exists.
+    ///
+    /// Returns `None` on the first snapshot, when counters reset/regressed, or when no
+    /// new packets were observed in the interval.
+    #[must_use]
+    pub fn update(&mut self, packets_received: u64, packets_lost: u64) -> Option<f32> {
+        let prev = self.prev.replace((packets_received, packets_lost))?;
+        if packets_received < prev.0 || packets_lost < prev.1 {
+            return None;
+        }
+        let delta_received = packets_received.saturating_sub(prev.0);
+        let delta_lost = packets_lost.saturating_sub(prev.1);
+        let delta_total = delta_received.saturating_add(delta_lost);
+        if delta_total == 0 {
+            return None;
+        }
+        Some(((delta_lost as f64 / delta_total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
 /// Extracts `(rtt_ms, jitter_ms, loss_pct)` from LiveKit WebRTC [`SessionStats`].
 ///
-/// Returns `None` when no finite quality metrics or packet counters are present yet.
+/// Returns `None` when no real finite RTT measurement is present yet.
 #[must_use]
-pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
+pub fn extract_webrtc_quality(
+    stats: &SessionStats,
+    inbound_tracker: &mut InboundLossTracker,
+) -> Option<(u32, u32, f32)> {
     let mut remote_rtt_sum = 0.0_f64;
     let mut remote_rtt_count = 0_u32;
     let mut nominated_pair_rtt_sum = 0.0_f64;
@@ -34,6 +70,7 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
 
     let mut remote_loss_sum = 0.0_f64;
     let mut remote_loss_count = 0_u32;
+    let mut has_inbound_rtp = false;
     let mut inbound_packets_received = 0_u64;
     let mut inbound_packets_lost = 0_u64;
 
@@ -50,7 +87,7 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
                     remote_rtt_count = remote_rtt_count.saturating_add(1);
                 }
                 let frac = s.remote_inbound.fraction_lost;
-                if frac.is_finite() && frac > 0.0 {
+                if frac.is_finite() && frac >= 0.0 {
                     remote_loss_sum += frac;
                     remote_loss_count = remote_loss_count.saturating_add(1);
                 }
@@ -69,6 +106,7 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
                 }
             }
             RtcStats::InboundRtp(s) => {
+                has_inbound_rtp = true;
                 let jitter = s.received.jitter;
                 if jitter.is_finite() && jitter > 0.0 {
                     max_jitter_sec = max_jitter_sec.max(jitter);
@@ -84,6 +122,12 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
         }
     }
 
+    let inbound_delta_loss_pct = if has_inbound_rtp {
+        inbound_tracker.update(inbound_packets_received, inbound_packets_lost)
+    } else {
+        None
+    };
+
     let rtt_sec = if remote_rtt_count > 0 {
         Some(remote_rtt_sum / f64::from(remote_rtt_count))
     } else if nominated_pair_rtt_count > 0 {
@@ -92,14 +136,9 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
         Some(succeeded_pair_rtt_sum / f64::from(succeeded_pair_rtt_count))
     } else {
         None
-    };
+    }?;
 
-    let inbound_total = inbound_packets_received.saturating_add(inbound_packets_lost);
-    if rtt_sec.is_none() && !has_jitter && remote_loss_count == 0 && inbound_total == 0 {
-        return None;
-    }
-
-    let rtt_ms = rtt_sec.map_or(0, seconds_to_clamped_ms);
+    let rtt_ms = seconds_to_clamped_ms(rtt_sec);
     let jitter_ms = if has_jitter {
         seconds_to_clamped_ms(max_jitter_sec)
     } else {
@@ -108,10 +147,8 @@ pub fn extract_webrtc_quality(stats: &SessionStats) -> Option<(u32, u32, f32)> {
     let loss_pct = if remote_loss_count > 0 {
         let avg_frac = remote_loss_sum / f64::from(remote_loss_count);
         (avg_frac * 100.0).clamp(0.0, 100.0) as f32
-    } else if inbound_total > 0 {
-        ((inbound_packets_lost as f64 / inbound_total as f64) * 100.0).clamp(0.0, 100.0) as f32
     } else {
-        0.0
+        inbound_delta_loss_pct.unwrap_or(0.0)
     };
 
     Some((rtt_ms, jitter_ms, loss_pct))
@@ -167,17 +204,38 @@ mod tests {
 
     #[test]
     fn extract_webrtc_quality_returns_none_for_empty_stats() {
+        let mut tracker = InboundLossTracker::default();
         let stats = SessionStats {
             publisher_stats: Vec::new(),
             subscriber_stats: Vec::new(),
         };
-        assert_eq!(extract_webrtc_quality(&stats), None);
+        assert_eq!(extract_webrtc_quality(&stats, &mut tracker), None);
+    }
+
+    #[test]
+    fn extract_webrtc_quality_returns_none_without_real_rtt() {
+        use livekit::webrtc::stats::{InboundRtpStats, dictionaries};
+
+        let mut tracker = InboundLossTracker::default();
+        let stats = SessionStats {
+            publisher_stats: Vec::new(),
+            subscriber_stats: vec![RtcStats::InboundRtp(InboundRtpStats {
+                received: dictionaries::ReceivedRtpStreamStats {
+                    packets_received: 500,
+                    packets_lost: 5,
+                    jitter: 0.012,
+                },
+                ..Default::default()
+            })],
+        };
+        assert_eq!(extract_webrtc_quality(&stats, &mut tracker), None);
     }
 
     #[test]
     fn extract_webrtc_quality_uses_remote_inbound_and_inbound_stats() {
         use livekit::webrtc::stats::{InboundRtpStats, RemoteInboundRtpStats, dictionaries};
 
+        let mut tracker = InboundLossTracker::default();
         let remote = RemoteInboundRtpStats {
             remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
                 round_trip_time: 0.042,
@@ -200,61 +258,144 @@ mod tests {
         };
 
         let (rtt_ms, jitter_ms, loss_pct) =
-            extract_webrtc_quality(&stats).expect("expected valid quality stats");
+            extract_webrtc_quality(&stats, &mut tracker).expect("expected valid quality stats");
         assert_eq!(rtt_ms, 42);
         assert_eq!(jitter_ms, 15);
         assert!((loss_pct - 2.5).abs() < 1e-4, "loss_pct={loss_pct}");
     }
 
     #[test]
-    fn extract_webrtc_quality_falls_back_to_candidate_pair_and_inbound_loss() {
-        use livekit::webrtc::stats::{CandidatePairStats, InboundRtpStats, dictionaries};
+    fn extract_webrtc_quality_keeps_zero_fraction_lost_with_nonzero_stream() {
+        use livekit::webrtc::stats::{InboundRtpStats, RemoteInboundRtpStats, dictionaries};
 
-        let failed_pair = CandidatePairStats {
-            candidate_pair: dictionaries::CandidatePairStats {
-                nominated: false,
-                state: Some(IceCandidatePairState::Failed),
-                current_round_trip_time: 0.500,
+        let mut tracker = InboundLossTracker::default();
+        let clean_stream = RemoteInboundRtpStats {
+            remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
+                round_trip_time: 0.040,
+                fraction_lost: 0.0,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let nominated_pair = CandidatePairStats {
-            candidate_pair: dictionaries::CandidatePairStats {
-                nominated: true,
-                state: Some(IceCandidatePairState::Succeeded),
-                current_round_trip_time: 0.035,
+        let lossy_stream = RemoteInboundRtpStats {
+            remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
+                round_trip_time: 0.060,
+                fraction_lost: 0.10,
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let inbound = InboundRtpStats {
-            received: dictionaries::ReceivedRtpStreamStats {
-                packets_received: 90,
-                packets_lost: 10,
-                jitter: 0.008,
             },
             ..Default::default()
         };
         let stats = SessionStats {
             publisher_stats: vec![
-                RtcStats::CandidatePair(failed_pair),
-                RtcStats::CandidatePair(nominated_pair),
+                RtcStats::RemoteInboundRtp(clean_stream.clone()),
+                RtcStats::RemoteInboundRtp(lossy_stream),
             ],
-            subscriber_stats: vec![RtcStats::InboundRtp(inbound)],
+            subscriber_stats: vec![RtcStats::InboundRtp(InboundRtpStats {
+                received: dictionaries::ReceivedRtpStreamStats {
+                    packets_received: 100,
+                    packets_lost: 50,
+                    jitter: 0.010,
+                },
+                ..Default::default()
+            })],
         };
 
         let (rtt_ms, jitter_ms, loss_pct) =
-            extract_webrtc_quality(&stats).expect("expected candidate pair fallback");
+            extract_webrtc_quality(&stats, &mut tracker).expect("expected averaged quality");
+        assert_eq!(rtt_ms, 50);
+        assert_eq!(jitter_ms, 10);
+        assert!((loss_pct - 5.0).abs() < 1e-4, "loss_pct={loss_pct}");
+
+        // Single clean RemoteInboundRtp (fraction_lost == 0.0) must report 0.0% rather than
+        // falling back to InboundRtp counters.
+        let clean_only = SessionStats {
+            publisher_stats: vec![RtcStats::RemoteInboundRtp(clean_stream)],
+            subscriber_stats: vec![RtcStats::InboundRtp(InboundRtpStats {
+                received: dictionaries::ReceivedRtpStreamStats {
+                    packets_received: 150,
+                    packets_lost: 100,
+                    jitter: 0.005,
+                },
+                ..Default::default()
+            })],
+        };
+        let (_, _, loss_pct) =
+            extract_webrtc_quality(&clean_only, &mut tracker).expect("expected 0% remote loss");
+        assert!((loss_pct - 0.0).abs() < 1e-4, "loss_pct={loss_pct}");
+    }
+
+    #[test]
+    fn extract_webrtc_quality_falls_back_to_candidate_pair_and_inbound_interval_delta() {
+        use livekit::webrtc::stats::{CandidatePairStats, InboundRtpStats, dictionaries};
+
+        let mut tracker = InboundLossTracker::default();
+        let make_stats = |packets_received: u64, packets_lost: i64| {
+            let failed_pair = CandidatePairStats {
+                candidate_pair: dictionaries::CandidatePairStats {
+                    nominated: false,
+                    state: Some(IceCandidatePairState::Failed),
+                    current_round_trip_time: 0.500,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let nominated_pair = CandidatePairStats {
+                candidate_pair: dictionaries::CandidatePairStats {
+                    nominated: true,
+                    state: Some(IceCandidatePairState::Succeeded),
+                    current_round_trip_time: 0.035,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let inbound = InboundRtpStats {
+                received: dictionaries::ReceivedRtpStreamStats {
+                    packets_received,
+                    packets_lost,
+                    jitter: 0.008,
+                },
+                ..Default::default()
+            };
+            SessionStats {
+                publisher_stats: vec![
+                    RtcStats::CandidatePair(failed_pair),
+                    RtcStats::CandidatePair(nominated_pair),
+                ],
+                subscriber_stats: vec![RtcStats::InboundRtp(inbound)],
+            }
+        };
+
+        // Tick 1: baseline snapshot after a long clean call — no interval delta yet.
+        let (rtt_ms, jitter_ms, loss_pct) =
+            extract_webrtc_quality(&make_stats(100_000, 0), &mut tracker)
+                .expect("expected candidate pair fallback");
         assert_eq!(rtt_ms, 35);
         assert_eq!(jitter_ms, 8);
+        assert!((loss_pct - 0.0).abs() < 1e-4, "loss_pct={loss_pct}");
+
+        // Tick 2: sudden loss spike (80 received, 20 lost => 20% interval loss, not ~0.02%).
+        let (_, _, loss_pct) = extract_webrtc_quality(&make_stats(100_080, 20), &mut tracker)
+            .expect("expected interval spike");
+        assert!((loss_pct - 20.0).abs() < 1e-4, "loss_pct={loss_pct}");
+
+        // Tick 3: counter reset (e.g. stream recreated) must not produce garbage.
+        let (_, _, loss_pct) =
+            extract_webrtc_quality(&make_stats(50, 0), &mut tracker).expect("expected clean reset");
+        assert!((loss_pct - 0.0).abs() < 1e-4, "loss_pct={loss_pct}");
+
+        // Tick 4: next interval after reset computes normally (90 received, 10 lost => 10%).
+        let (_, _, loss_pct) = extract_webrtc_quality(&make_stats(140, 10), &mut tracker)
+            .expect("expected post-reset delta");
         assert!((loss_pct - 10.0).abs() < 1e-4, "loss_pct={loss_pct}");
     }
 
     #[test]
     fn extract_webrtc_quality_ignores_non_finite_and_negative_packet_loss() {
-        use livekit::webrtc::stats::{InboundRtpStats, RemoteInboundRtpStats, dictionaries};
+        use livekit::webrtc::stats::{
+            CandidatePairStats, InboundRtpStats, RemoteInboundRtpStats, dictionaries,
+        };
 
+        let mut tracker = InboundLossTracker::default();
         let invalid_only = SessionStats {
             publisher_stats: vec![RtcStats::RemoteInboundRtp(RemoteInboundRtpStats {
                 remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
@@ -273,10 +414,18 @@ mod tests {
                 ..Default::default()
             })],
         };
-        assert_eq!(extract_webrtc_quality(&invalid_only), None);
+        assert_eq!(extract_webrtc_quality(&invalid_only, &mut tracker), None);
 
         let negative_loss_with_packets = SessionStats {
-            publisher_stats: Vec::new(),
+            publisher_stats: vec![RtcStats::CandidatePair(CandidatePairStats {
+                candidate_pair: dictionaries::CandidatePairStats {
+                    nominated: true,
+                    state: Some(IceCandidatePairState::Succeeded),
+                    current_round_trip_time: 0.025,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })],
             subscriber_stats: vec![RtcStats::InboundRtp(InboundRtpStats {
                 received: dictionaries::ReceivedRtpStreamStats {
                     packets_received: 100,
@@ -287,8 +436,9 @@ mod tests {
             })],
         };
         let (rtt_ms, jitter_ms, loss_pct) =
-            extract_webrtc_quality(&negative_loss_with_packets).expect("expected valid stats");
-        assert_eq!(rtt_ms, 0);
+            extract_webrtc_quality(&negative_loss_with_packets, &mut tracker)
+                .expect("expected valid stats");
+        assert_eq!(rtt_ms, 25);
         assert_eq!(jitter_ms, 5);
         assert!((loss_pct - 0.0).abs() < 1e-4, "loss_pct={loss_pct}");
 
@@ -311,7 +461,7 @@ mod tests {
             })],
         };
         let (rtt_ms, jitter_ms, loss_pct) =
-            extract_webrtc_quality(&clamped).expect("expected clamped stats");
+            extract_webrtc_quality(&clamped, &mut tracker).expect("expected clamped stats");
         assert_eq!(rtt_ms, 60_000);
         assert_eq!(jitter_ms, 60_000);
         assert!((loss_pct - 100.0).abs() < 1e-4, "loss_pct={loss_pct}");

@@ -50,6 +50,8 @@ pub const UPDATE_ARTIFACT_RPM: u32 = 20;
 pub const WS_TICKET_RPM: u32 = 30;
 /// Per-user rate limit for `POST /api/v1/chats/{id}/attachments` (requests per minute).
 pub const ATTACHMENT_UPLOAD_RPM: u32 = 20;
+/// Per-user rate limit for `POST /api/v1/telemetry` (requests per minute).
+pub const TELEMETRY_INGEST_RPM: u32 = 20;
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_ENTRY_TTL: Duration = Duration::from_secs(5 * 60);
@@ -514,6 +516,7 @@ pub enum IpRateScope {
 pub enum UserRateScope {
     WsTicket,
     AttachmentUpload,
+    Telemetry,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -686,6 +689,7 @@ impl RateLimiter {
         let rpm = match scope {
             UserRateScope::WsTicket => WS_TICKET_RPM,
             UserRateScope::AttachmentUpload => ATTACHMENT_UPLOAD_RPM,
+            UserRateScope::Telemetry => TELEMETRY_INGEST_RPM,
         };
         let allowed = match self.user_buckets.lock() {
             Ok(mut guard) => guard.allow((user_id, scope), rpm, RATE_LIMIT_WINDOW, Instant::now()),
