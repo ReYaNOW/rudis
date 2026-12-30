@@ -9,13 +9,18 @@ pub mod egl;
 
 pub use egl::HeadlessGl;
 
-use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase};
+use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ChatSummaryView, WsConnectionState};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
-use rudis_proto::ServerInfoDto;
+use rudis_proto::{
+    AttachmentDto, AttachmentKind, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
+    ReactionDto, ServerInfoDto, UserDto, UserKind,
+};
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
-use rudis_ui::{AuthTab, UiApp, Viewport};
+use rudis_ui::{AuthTab, EmojiPickerTarget, UiApp, Viewport};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use uuid::Uuid;
 
 struct ContextPair {
     // Field order: `exec` has no Drop; `gl` releases the EGL context cleanly.
@@ -228,6 +233,273 @@ pub fn scene_auth_error() -> UiApp {
             .to_string(),
     );
     app.apply_snapshot(snap);
+    app
+}
+
+fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
+    use chrono::{TimeZone, Utc};
+
+    let t = |h, m| {
+        Utc.with_ymd_and_hms(2026, 12, 30, h, m, 0)
+            .single()
+            .unwrap_or_else(Utc::now)
+    };
+    let me_id = Uuid::from_u128(0x01);
+    let oleg_id = Uuid::from_u128(0x02);
+    let alex_id = Uuid::from_u128(0x03);
+    let maks_id = Uuid::from_u128(0x04);
+    let group_id = Uuid::from_u128(0x10);
+    let group2_id = Uuid::from_u128(0x11);
+    let dm_oleg_id = Uuid::from_u128(0x20);
+    let dm_alex_id = Uuid::from_u128(0x21);
+
+    let mut chat_members = HashMap::new();
+    chat_members.insert(
+        group_id,
+        vec![
+            ChatMemberDto {
+                user_id: me_id,
+                username: Some("sergey".to_string()),
+                display_name: "Сергей".to_string(),
+                kind: UserKind::Registered,
+                role: ChatMemberRole::Owner,
+                online: true,
+                joined_at: t(9, 0),
+                last_seen_at: Some(t(23, 59)),
+            },
+            ChatMemberDto {
+                user_id: oleg_id,
+                username: Some("oleg".to_string()),
+                display_name: "Олег".to_string(),
+                kind: UserKind::Registered,
+                role: ChatMemberRole::Member,
+                online: true,
+                joined_at: t(9, 5),
+                last_seen_at: Some(t(23, 58)),
+            },
+            ChatMemberDto {
+                user_id: alex_id,
+                username: Some("alex".to_string()),
+                display_name: "Алексей".to_string(),
+                kind: UserKind::Registered,
+                role: ChatMemberRole::Member,
+                online: true,
+                joined_at: t(9, 10),
+                last_seen_at: Some(t(23, 50)),
+            },
+            ChatMemberDto {
+                user_id: maks_id,
+                username: None,
+                display_name: "Макс".to_string(),
+                kind: UserKind::Guest,
+                role: ChatMemberRole::Member,
+                online: false,
+                joined_at: t(10, 0),
+                last_seen_at: Some(t(21, 15)),
+            },
+        ],
+    );
+
+    let chats = vec![
+        ChatSummaryView {
+            id: group_id,
+            kind: ChatKind::Group,
+            title: "Игровая и код".to_string(),
+            raw_title: Some("Игровая и код".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 4,
+            my_role: Some(ChatMemberRole::Owner),
+            last_msg_seq: 12,
+            last_read_seq: 12,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: Some("Олег: кинул билд в чат".to_string()),
+            last_message_at: Some(t(23, 58)),
+            active_call_id: None,
+        },
+        ChatSummaryView {
+            id: group2_id,
+            kind: ChatKind::Group,
+            title: "Домашний сервер".to_string(),
+            raw_title: Some("Домашний сервер".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 3,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 8,
+            last_read_seq: 6,
+            unread_count: 2,
+            muted_until: None,
+            last_message_preview: Some("HAProxy SNI поднят".to_string()),
+            last_message_at: Some(t(23, 18)),
+            active_call_id: None,
+        },
+        ChatSummaryView {
+            id: dm_oleg_id,
+            kind: ChatKind::Dm,
+            title: "Олег".to_string(),
+            raw_title: None,
+            peer_user_id: Some(oleg_id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 5,
+            last_read_seq: 4,
+            unread_count: 1,
+            muted_until: None,
+            last_message_preview: Some("Го проверять macOS сборку?".to_string()),
+            last_message_at: Some(t(23, 55)),
+            active_call_id: None,
+        },
+        ChatSummaryView {
+            id: dm_alex_id,
+            kind: ChatKind::Dm,
+            title: "Алексей".to_string(),
+            raw_title: None,
+            peer_user_id: Some(alex_id),
+            peer_online: true,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Member),
+            last_msg_seq: 3,
+            last_read_seq: 3,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: Some("Ок, жду инвайт-код".to_string()),
+            last_message_at: Some(t(21, 40)),
+            active_call_id: None,
+        },
+    ];
+
+    let msg1_id = Uuid::from_u128(0x100);
+    let msg2_id = Uuid::from_u128(0x101);
+    let img_id = Uuid::from_u128(0x200);
+    let file_id = Uuid::from_u128(0x201);
+
+    let messages = if with_messages {
+        vec![
+            MessageDto {
+                id: msg1_id,
+                chat_id: group_id,
+                seq: 11,
+                sender_id: oleg_id,
+                client_msg_id: Uuid::from_u128(0x110),
+                reply_to_id: None,
+                body: "Проверил звук через `TURN/TLS :443` с мобильного интернета — держит стабильно, без обрывов. Скинул скрин и архив логов:".to_string(),
+                attachments: vec![
+                    AttachmentDto {
+                        id: img_id,
+                        chat_id: group_id,
+                        uploader_id: oleg_id,
+                        kind: AttachmentKind::Image,
+                        original_filename: "capture.webp".to_string(),
+                        mime_type: "image/webp".to_string(),
+                        size_bytes: 184 * 1024,
+                        width: Some(2560),
+                        height: Some(1440),
+                        thumbhash: None,
+                        created_at: t(23, 58),
+                    },
+                    AttachmentDto {
+                        id: file_id,
+                        chat_id: group_id,
+                        uploader_id: oleg_id,
+                        kind: AttachmentKind::File,
+                        original_filename: "macos-smoke-logs.zip".to_string(),
+                        mime_type: "application/zip".to_string(),
+                        size_bytes: 4_404_019,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                        created_at: t(23, 58),
+                    },
+                ],
+                reactions: vec![
+                    ReactionDto {
+                        emoji: "🔥".to_string(),
+                        user_ids: vec![me_id, alex_id],
+                    },
+                    ReactionDto {
+                        emoji: "👍".to_string(),
+                        user_ids: vec![oleg_id, alex_id, maks_id],
+                    },
+                ],
+                created_at: t(23, 58),
+                edited_at: None,
+                deleted_at: None,
+            },
+            MessageDto {
+                id: msg2_id,
+                chat_id: group_id,
+                seq: 12,
+                sender_id: me_id,
+                client_msg_id: Uuid::from_u128(0x111),
+                reply_to_id: Some(msg1_id),
+                body: "Отлично! Посмотри заодно конфиг на https://chat.example.com, там в **livekit.yaml** важно убрать диапазон портов:\n```yaml\nrtc:\n  udp_port: 7882\n  tcp_port: 7881\n```".to_string(),
+                attachments: vec![],
+                reactions: vec![],
+                created_at: t(23, 59),
+                edited_at: Some(t(23, 59)),
+                deleted_at: None,
+            },
+        ]
+    } else {
+        vec![]
+    };
+
+    AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ws_state: WsConnectionState::Connected,
+        me: Some(UserDto {
+            id: me_id,
+            username: Some("sergey".to_string()),
+            display_name: "Сергей".to_string(),
+            kind: UserKind::Registered,
+            is_admin: true,
+            disabled_at: None,
+            created_at: t(8, 0),
+            last_seen_at: Some(t(23, 59)),
+        }),
+        chats,
+        selected_chat_id: if with_messages { Some(group_id) } else { None },
+        chat_members,
+        messages,
+        online_user_ids: HashSet::from([me_id, oleg_id, alex_id]),
+        ..AppStateSnapshot::default()
+    }
+}
+
+/// Builds the authenticated empty-chat scene (no chat selected).
+pub fn scene_chat_empty() -> UiApp {
+    let mut app = UiApp::new();
+    app.apply_snapshot(chat_scene_base_snapshot(false));
+    app
+}
+
+/// Builds the populated chat scene with Cyrillic text, code block, reply quote,
+/// image preview, file card, and emoji reactions.
+pub fn scene_chat_filled() -> UiApp {
+    let mut app = UiApp::new();
+    app.apply_snapshot(chat_scene_base_snapshot(true));
+    app
+}
+
+/// Builds the chat scene with the in-chat search modal open and populated results.
+pub fn scene_chat_search() -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.search_results = snap.messages.clone();
+    app.apply_snapshot(snap);
+    app.members_search_mut().open_search();
+    app.members_search_mut().search_input.set_value("livekit");
+    app
+}
+
+/// Builds the chat scene with the 64-emoji vendored picker popover open.
+pub fn scene_chat_emoji_picker() -> UiApp {
+    let mut app = scene_chat_filled();
+    app.chat_feed_mut()
+        .open_emoji_picker(EmojiPickerTarget::Composer);
     app
 }
 
@@ -470,5 +742,53 @@ mod tests {
         assert_ne!(rendered_buffers[0], rendered_buffers[1]);
         assert_ne!(rendered_buffers[1], rendered_buffers[2]);
         assert_ne!(rendered_buffers[0], rendered_buffers[2]);
+    }
+
+    #[test]
+    fn headless_render_chat_scenes_qhd() {
+        let out_dir = std::env::temp_dir().join("rudis-task16-scenes");
+        let (w, h, scale) = (2560, 1440, 1.333f32);
+        let scenes: [(&str, UiApp); 4] = [
+            ("chat-empty.png", scene_chat_empty()),
+            ("chat-filled-cyrillic-code-media.png", scene_chat_filled()),
+            ("chat-search-modal.png", scene_chat_search()),
+            ("chat-emoji-picker.png", scene_chat_emoji_picker()),
+        ];
+
+        let mut rendered_buffers = Vec::with_capacity(scenes.len());
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+
+            let file = std::fs::File::open(&path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{filename} width");
+            assert_eq!(info.height, h, "{filename} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(info.bit_depth, png::BitDepth::Eight);
+
+            rendered_buffers.push(rgba);
+        }
+
+        // All 4 chat scenes must produce visibly distinct frames.
+        for i in 0..rendered_buffers.len() {
+            for j in (i + 1)..rendered_buffers.len() {
+                assert_ne!(
+                    rendered_buffers[i], rendered_buffers[j],
+                    "chat scenes {i} and {j} must be visually distinct"
+                );
+            }
+        }
     }
 }

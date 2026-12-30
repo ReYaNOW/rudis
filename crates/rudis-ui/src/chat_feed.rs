@@ -1,0 +1,1401 @@
+//! Virtualized center chat feed: header, message list with reply quotes,
+//! markdown (`**bold**`, `` `code` ``, fenced code blocks), strict `http`/`https`
+//! links, WebP image previews with ThumbHash & full-screen viewer, file cards,
+//! emoji reactions, RBAC hover actions (Spec §4.3), composer with attachment
+//! menu, and 64-emoji vendored picker.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rudis_core::ui_contract::{AppStateSnapshot, ChatSummaryView, CoreCommand};
+use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
+use rudis_media::{DecodedRgba, decode_thumbhash_premul};
+use rudis_proto::{
+    AttachmentDto, AttachmentKind, AttachmentUploadMode, ChatMemberRole, MessageDto,
+};
+use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use uuid::Uuid;
+
+pub use crate::chat_overlays::{
+    InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message, can_edit_message,
+    is_safe_http_url, parse_message_blocks,
+};
+use crate::chat_overlays::{
+    estimate_message_height, find_attachment, format_bytes, image_preview_size, render_attach_menu,
+    render_chat_header, render_emoji_picker, render_file_card, render_image_viewer_shell,
+    render_no_chat_selected,
+};
+use crate::members_search::resolve_sender_name;
+use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, format_short_time};
+use crate::widgets::{
+    Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome, draw_button,
+    draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
+};
+use crate::{
+    ElementState, FilePickMode, KeyCode, MouseButtonKind, UiAction, UiInputEvent, Viewport,
+};
+
+const HEADER_H: f32 = 52.0;
+const COMPOSER_MIN_H: f32 = 56.0;
+const OVERSCAN_DP: f32 = 220.0;
+const UI_TEX_BASE: u32 = 0x4000_0000;
+
+/// Side-effect outcomes emitted by [`ChatFeedState`] for [`crate::UiApp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatFeedOutcome {
+    None,
+    OpenSearch,
+    ToggleMembers,
+    OpenNewDm,
+    OpenNewGroup,
+}
+
+/// Target of the emoji picker popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmojiPickerTarget {
+    Composer,
+    Reaction { chat_id: Uuid, message_id: Uuid },
+}
+
+/// Hover action button on a message row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverActionKind {
+    React,
+    Reply,
+    Edit,
+    Delete,
+}
+
+/// Recorded hit-box for a message hover action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverActionHit {
+    pub message_id: Uuid,
+    pub kind: HoverActionKind,
+    pub rect: Rect,
+}
+
+/// Recorded hit-boxes for the chat feed and its popovers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatFeedLayout {
+    pub area_rect: Rect,
+    pub header_voice_rect: Option<Rect>,
+    pub header_video_rect: Option<Rect>,
+    pub header_search_rect: Option<Rect>,
+    pub header_members_rect: Option<Rect>,
+    pub feed_viewport_rect: Rect,
+    pub message_rows: Vec<(Uuid, Rect)>,
+    pub link_hits: Vec<(Rect, String)>,
+    pub reaction_hits: Vec<(Uuid, String, Rect)>,
+    pub image_hits: Vec<(Uuid, Rect)>,
+    pub file_hits: Vec<(Uuid, String, Rect)>,
+    pub hover_actions: Vec<HoverActionHit>,
+    pub attach_btn_rect: Rect,
+    pub attach_photo_rect: Option<Rect>,
+    pub attach_file_rect: Option<Rect>,
+    pub composer_input_rect: Rect,
+    pub emoji_btn_rect: Rect,
+    pub send_btn_rect: Rect,
+    pub banner_close_rect: Option<Rect>,
+    pub emoji_picker_rect: Option<Rect>,
+    pub emoji_cells: Vec<(&'static str, Rect)>,
+    pub viewer_close_rect: Option<Rect>,
+    pub viewer_save_rect: Option<Rect>,
+    pub empty_new_dm_rect: Option<Rect>,
+    pub empty_new_group_rect: Option<Rect>,
+}
+
+struct CachedTexture {
+    tex_id: TextureId,
+    w: u32,
+    h: u32,
+    rgba_premul: Arc<[u8]>,
+    uploaded: bool,
+}
+
+/// Local UI state for the center chat feed, composer, emoji picker, and viewer.
+pub struct ChatFeedState {
+    pub scroll: ScrollArea,
+    pub composer: TextInput,
+    pub reply_to: Option<Uuid>,
+    pub editing_message_id: Option<Uuid>,
+    pub attach_menu_open: bool,
+    pub emoji_picker: Option<EmojiPickerTarget>,
+    pub image_viewer_attachment: Option<Uuid>,
+    pub hovered_message_id: Option<Uuid>,
+    hovered_emoji: Option<usize>,
+    last_chat_id: Option<Uuid>,
+    cached_heights: HashMap<(Uuid, u32, usize), f32>,
+    next_tex_id: u32,
+    thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
+    decoded_textures: HashMap<Uuid, (TextureId, usize)>,
+    last_rendered_messages: usize,
+    layout: ChatFeedLayout,
+}
+
+impl Default for ChatFeedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatFeedState {
+    pub fn new() -> Self {
+        Self {
+            scroll: ScrollArea::new(),
+            composer: TextInput::multiline(
+                "Написать сообщение... (Enter — отправить, Shift+Enter — перенос)",
+            )
+            .with_font_size(14.0),
+            reply_to: None,
+            editing_message_id: None,
+            attach_menu_open: false,
+            emoji_picker: None,
+            image_viewer_attachment: None,
+            hovered_message_id: None,
+            hovered_emoji: None,
+            last_chat_id: None,
+            cached_heights: HashMap::new(),
+            next_tex_id: UI_TEX_BASE,
+            thumbhash_textures: HashMap::new(),
+            decoded_textures: HashMap::new(),
+            last_rendered_messages: 0,
+            layout: ChatFeedLayout::default(),
+        }
+    }
+
+    pub fn layout(&self) -> &ChatFeedLayout {
+        &self.layout
+    }
+
+    pub fn last_rendered_messages(&self) -> usize {
+        self.last_rendered_messages
+    }
+
+    pub fn set_hovered_message(&mut self, msg_id: Option<Uuid>) {
+        self.hovered_message_id = msg_id;
+    }
+
+    pub fn open_emoji_picker(&mut self, target: EmojiPickerTarget) {
+        self.emoji_picker = Some(target);
+        self.attach_menu_open = false;
+    }
+
+    pub fn close_overlays(&mut self) -> bool {
+        if self.image_viewer_attachment.is_some() {
+            self.image_viewer_attachment = None;
+            return true;
+        }
+        if self.emoji_picker.is_some() {
+            self.emoji_picker = None;
+            return true;
+        }
+        if self.attach_menu_open {
+            self.attach_menu_open = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.image_viewer_attachment.is_some()
+            || self.emoji_picker.is_some()
+            || self.attach_menu_open
+    }
+
+    pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
+        if self.last_chat_id != snapshot.selected_chat_id {
+            self.last_chat_id = snapshot.selected_chat_id;
+            self.reply_to = None;
+            self.editing_message_id = None;
+            self.attach_menu_open = false;
+            self.emoji_picker = None;
+            self.hovered_message_id = None;
+            self.cached_heights.clear();
+            self.scroll.set_offset_dp(0.0, 1.0);
+        }
+    }
+
+    fn alloc_tex_id(&mut self) -> TextureId {
+        let id = TextureId(self.next_tex_id);
+        self.next_tex_id = self.next_tex_id.saturating_add(1);
+        id
+    }
+
+    /// Handles pointer, scroll, keyboard, and file-picked events for the feed.
+    pub fn handle_event(
+        &mut self,
+        event: &UiInputEvent,
+        snapshot: &AppStateSnapshot,
+        ts: &mut TextSystem,
+        area_rect: Rect,
+        viewport: Viewport,
+    ) -> (Vec<UiAction>, ChatFeedOutcome) {
+        let mut actions = Vec::new();
+        let mut outcome = ChatFeedOutcome::None;
+        let s = safe_scale(viewport.scale);
+
+        if let UiInputEvent::FilePicked {
+            mode,
+            filename,
+            mime_type,
+            bytes,
+        } = event
+        {
+            if let Some(chat_id) = snapshot.selected_chat_id {
+                actions.push(UiAction::Core(CoreCommand::UploadAttachment {
+                    chat_id,
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    bytes: bytes.clone(),
+                    mode: match mode {
+                        FilePickMode::Image => AttachmentUploadMode::Image,
+                        FilePickMode::File => AttachmentUploadMode::File,
+                    },
+                }));
+            }
+            return (actions, outcome);
+        }
+
+        // Image viewer captures input while open.
+        if let Some(att_id) = self.image_viewer_attachment {
+            match event {
+                UiInputEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                } => {
+                    self.image_viewer_attachment = None;
+                    return (actions, outcome);
+                }
+                UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Pressed,
+                    x_dp,
+                    y_dp,
+                    ..
+                } => {
+                    if let Some(save_r) = self.layout.viewer_save_rect
+                        && rect_contains(save_r, *x_dp, *y_dp)
+                    {
+                        if let Some(att) = find_attachment(snapshot, att_id) {
+                            actions.push(UiAction::SaveFile {
+                                suggested_name: att.original_filename.clone(),
+                                attachment_id: att.id,
+                            });
+                        }
+                        return (actions, outcome);
+                    }
+                    self.image_viewer_attachment = None;
+                    return (actions, outcome);
+                }
+                _ => return (actions, outcome),
+            }
+        }
+
+        // Emoji picker popover captures clicks while open.
+        if let Some(target) = self.emoji_picker {
+            match event {
+                UiInputEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                } => {
+                    self.emoji_picker = None;
+                    return (actions, outcome);
+                }
+                UiInputEvent::MouseMove { x_dp, y_dp } => {
+                    self.hovered_emoji = self
+                        .layout
+                        .emoji_cells
+                        .iter()
+                        .position(|(_, r)| rect_contains(*r, *x_dp, *y_dp));
+                    return (actions, outcome);
+                }
+                UiInputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    state: ElementState::Pressed,
+                    x_dp,
+                    y_dp,
+                    ..
+                } => {
+                    for &(emoji, r) in &self.layout.emoji_cells {
+                        if rect_contains(r, *x_dp, *y_dp) {
+                            match target {
+                                EmojiPickerTarget::Composer => {
+                                    let mut val = self.composer.value().to_string();
+                                    val.push_str(emoji);
+                                    self.composer.set_value(val);
+                                    self.composer.set_focused(true);
+                                }
+                                EmojiPickerTarget::Reaction {
+                                    chat_id,
+                                    message_id,
+                                } => {
+                                    actions.push(UiAction::Core(CoreCommand::ToggleReaction {
+                                        chat_id,
+                                        message_id,
+                                        emoji: emoji.to_string(),
+                                    }));
+                                }
+                            }
+                            self.emoji_picker = None;
+                            return (actions, outcome);
+                        }
+                    }
+                    if self
+                        .layout
+                        .emoji_picker_rect
+                        .is_none_or(|r| !rect_contains(r, *x_dp, *y_dp))
+                    {
+                        self.emoji_picker = None;
+                    }
+                    return (actions, outcome);
+                }
+                _ => return (actions, outcome),
+            }
+        }
+
+        // Attach menu popover.
+        if self.attach_menu_open
+            && let UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp,
+                y_dp,
+                ..
+            } = event
+        {
+            if let Some(r) = self.layout.attach_photo_rect
+                && rect_contains(r, *x_dp, *y_dp)
+            {
+                self.attach_menu_open = false;
+                actions.push(UiAction::PickFile {
+                    mode: FilePickMode::Image,
+                });
+                return (actions, outcome);
+            }
+            if let Some(r) = self.layout.attach_file_rect
+                && rect_contains(r, *x_dp, *y_dp)
+            {
+                self.attach_menu_open = false;
+                actions.push(UiAction::PickFile {
+                    mode: FilePickMode::File,
+                });
+                return (actions, outcome);
+            }
+            self.attach_menu_open = false;
+        }
+
+        // Empty state buttons when no chat is selected.
+        if snapshot.selected_chat_id.is_none() {
+            if let UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp,
+                y_dp,
+                ..
+            } = event
+            {
+                if self
+                    .layout
+                    .empty_new_dm_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    outcome = ChatFeedOutcome::OpenNewDm;
+                } else if self
+                    .layout
+                    .empty_new_group_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    outcome = ChatFeedOutcome::OpenNewGroup;
+                }
+            }
+            return (actions, outcome);
+        }
+
+        let Some(chat_id) = snapshot.selected_chat_id else {
+            return (actions, outcome);
+        };
+        let chat = snapshot.chats.iter().find(|c| c.id == chat_id);
+        let my_role = chat.and_then(|c| c.my_role);
+
+        match event {
+            UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    self.hovered_message_id = self
+                        .layout
+                        .message_rows
+                        .iter()
+                        .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
+                        .map(|(id, _)| *id);
+                } else if !self
+                    .layout
+                    .hover_actions
+                    .iter()
+                    .any(|h| rect_contains(h.rect, *x_dp, *y_dp))
+                {
+                    self.hovered_message_id = None;
+                }
+                self.composer
+                    .handle_event(event, self.layout.composer_input_rect, ts, s);
+            }
+            UiInputEvent::Scroll {
+                delta_y_dp,
+                x_dp,
+                y_dp,
+                ..
+            } => {
+                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    self.scroll.scroll_by(*delta_y_dp, s);
+                    if self.scroll.offset_dp(s) <= 1.0 && snapshot.has_older_messages {
+                        actions.push(UiAction::Core(CoreCommand::LoadOlderMessages { chat_id }));
+                    }
+                } else if rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
+                    self.composer
+                        .handle_event(event, self.layout.composer_input_rect, ts, s);
+                }
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp,
+                y_dp,
+                ..
+            } => {
+                if self
+                    .layout
+                    .header_voice_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    actions.push(UiAction::Core(CoreCommand::StartCall {
+                        chat_id,
+                        with_video: false,
+                    }));
+                    return (actions, outcome);
+                }
+                if self
+                    .layout
+                    .header_video_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    actions.push(UiAction::Core(CoreCommand::StartCall {
+                        chat_id,
+                        with_video: true,
+                    }));
+                    return (actions, outcome);
+                }
+                if self
+                    .layout
+                    .header_search_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    outcome = ChatFeedOutcome::OpenSearch;
+                    return (actions, outcome);
+                }
+                if self
+                    .layout
+                    .header_members_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    outcome = ChatFeedOutcome::ToggleMembers;
+                    return (actions, outcome);
+                }
+
+                // Hover toolbar actions (re-check RBAC before executing).
+                for hit in &self.layout.hover_actions {
+                    if rect_contains(hit.rect, *x_dp, *y_dp) {
+                        if let Some(msg) = snapshot.messages.iter().find(|m| m.id == hit.message_id)
+                        {
+                            match hit.kind {
+                                HoverActionKind::React => {
+                                    if my_role.is_some() && msg.deleted_at.is_none() {
+                                        self.open_emoji_picker(EmojiPickerTarget::Reaction {
+                                            chat_id,
+                                            message_id: msg.id,
+                                        });
+                                    }
+                                }
+                                HoverActionKind::Reply => {
+                                    if my_role.is_some() && msg.deleted_at.is_none() {
+                                        self.editing_message_id = None;
+                                        self.reply_to = Some(msg.id);
+                                        self.composer.set_focused(true);
+                                    }
+                                }
+                                HoverActionKind::Edit => {
+                                    if can_edit_message(snapshot.me.as_ref(), my_role, msg) {
+                                        self.reply_to = None;
+                                        self.editing_message_id = Some(msg.id);
+                                        self.composer.set_value(&msg.body);
+                                        self.composer.set_focused(true);
+                                    }
+                                }
+                                HoverActionKind::Delete => {
+                                    if can_delete_message(snapshot.me.as_ref(), my_role, msg) {
+                                        actions.push(UiAction::Core(CoreCommand::DeleteMessage {
+                                            chat_id,
+                                            message_id: msg.id,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        return (actions, outcome);
+                    }
+                }
+
+                // Safe HTTP/HTTPS links.
+                for (r, url) in &self.layout.link_hits {
+                    if rect_contains(*r, *x_dp, *y_dp) && is_safe_http_url(url) {
+                        actions.push(UiAction::OpenUrl(url.clone()));
+                        return (actions, outcome);
+                    }
+                }
+
+                // Reaction pills.
+                for (msg_id, emoji, r) in &self.layout.reaction_hits {
+                    if rect_contains(*r, *x_dp, *y_dp) {
+                        actions.push(UiAction::Core(CoreCommand::ToggleReaction {
+                            chat_id,
+                            message_id: *msg_id,
+                            emoji: emoji.clone(),
+                        }));
+                        return (actions, outcome);
+                    }
+                }
+
+                // Image previews.
+                for (att_id, r) in &self.layout.image_hits {
+                    if rect_contains(*r, *x_dp, *y_dp) {
+                        self.image_viewer_attachment = Some(*att_id);
+                        if !snapshot.decoded_images.contains_key(att_id) {
+                            actions.push(UiAction::Core(CoreCommand::RequestImagePreview {
+                                attachment_id: *att_id,
+                            }));
+                        }
+                        return (actions, outcome);
+                    }
+                }
+
+                // File cards.
+                for (att_id, filename, r) in &self.layout.file_hits {
+                    if rect_contains(*r, *x_dp, *y_dp) {
+                        actions.push(UiAction::SaveFile {
+                            suggested_name: filename.clone(),
+                            attachment_id: *att_id,
+                        });
+                        return (actions, outcome);
+                    }
+                }
+
+                // Banner close (reply/edit).
+                if self
+                    .layout
+                    .banner_close_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    self.reply_to = None;
+                    self.editing_message_id = None;
+                    return (actions, outcome);
+                }
+
+                // Composer buttons.
+                if rect_contains(self.layout.attach_btn_rect, *x_dp, *y_dp) {
+                    self.attach_menu_open = !self.attach_menu_open;
+                    return (actions, outcome);
+                }
+                if rect_contains(self.layout.emoji_btn_rect, *x_dp, *y_dp) {
+                    self.open_emoji_picker(EmojiPickerTarget::Composer);
+                    return (actions, outcome);
+                }
+                if rect_contains(self.layout.send_btn_rect, *x_dp, *y_dp) {
+                    self.submit_composer(chat_id, snapshot, &mut actions);
+                    return (actions, outcome);
+                }
+
+                self.composer
+                    .handle_event(event, self.layout.composer_input_rect, ts, s);
+            }
+            _ => {
+                if self.composer.is_focused() {
+                    match self
+                        .composer
+                        .handle_event(event, self.layout.composer_input_rect, ts, s)
+                    {
+                        TextInputOutcome::Submitted => {
+                            self.submit_composer(chat_id, snapshot, &mut actions);
+                        }
+                        TextInputOutcome::CopyToClipboard(t) => {
+                            actions.push(UiAction::CopyToClipboard(t));
+                        }
+                        TextInputOutcome::RequestPaste => {
+                            actions.push(UiAction::RequestPaste);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let _ = area_rect;
+        (actions, outcome)
+    }
+
+    fn submit_composer(
+        &mut self,
+        chat_id: Uuid,
+        snapshot: &AppStateSnapshot,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let body = self.composer.value().trim().to_string();
+        if let Some(edit_id) = self.editing_message_id {
+            if !body.is_empty() {
+                actions.push(UiAction::Core(CoreCommand::EditMessage {
+                    chat_id,
+                    message_id: edit_id,
+                    body,
+                }));
+                self.editing_message_id = None;
+                self.composer.set_value("");
+            }
+            return;
+        }
+        let att_ids: Vec<Uuid> = snapshot
+            .pending_uploads
+            .iter()
+            .filter(|a| a.chat_id == chat_id)
+            .map(|a| a.id)
+            .collect();
+        if body.is_empty() && att_ids.is_empty() {
+            return;
+        }
+        actions.push(UiAction::Core(CoreCommand::SendMessage {
+            chat_id,
+            body,
+            reply_to_id: self.reply_to,
+            attachment_ids: att_ids,
+        }));
+        self.reply_to = None;
+        self.composer.set_value("");
+    }
+
+    /// Renders the center column (header, virtualized feed, composer) and resets
+    /// per-frame hit-boxes. Call [`Self::render_overlays`] after sibling panels.
+    pub fn render(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        area_rect: Rect,
+        viewport: Viewport,
+    ) {
+        let s = safe_scale(viewport.scale);
+        let area = snap_rect(area_rect, s);
+        self.layout = ChatFeedLayout {
+            area_rect: area,
+            ..ChatFeedLayout::default()
+        };
+        self.last_rendered_messages = 0;
+
+        list.rect(area, palette::BG);
+
+        let Some(chat_id) = snapshot.selected_chat_id else {
+            render_no_chat_selected(&mut self.layout, list, ts, icons, area);
+            return;
+        };
+        let chat = snapshot.chats.iter().find(|c| c.id == chat_id);
+
+        render_chat_header(&mut self.layout, list, ts, icons, snapshot, chat, area);
+
+        let has_banner = self.reply_to.is_some()
+            || self.editing_message_id.is_some()
+            || snapshot
+                .pending_uploads
+                .iter()
+                .any(|a| a.chat_id == chat_id);
+        let banner_h = if has_banner { 32.0 } else { 0.0 };
+        let composer_area_h = COMPOSER_MIN_H + banner_h;
+        let feed_rect = snap_rect(
+            Rect::new(
+                area.x,
+                area.y + HEADER_H,
+                area.w,
+                (area.h - HEADER_H - composer_area_h).max(40.0),
+            ),
+            s,
+        );
+        self.layout.feed_viewport_rect = feed_rect;
+
+        self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
+
+        let composer_rect = snap_rect(
+            Rect::new(area.x, feed_rect.bottom(), area.w, composer_area_h),
+            s,
+        );
+        self.render_composer(list, ts, icons, snapshot, chat_id, composer_rect);
+    }
+
+    /// Renders popovers (attach menu, emoji picker, full-screen image viewer)
+    /// above all panels.
+    pub fn render_overlays(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        viewport: Viewport,
+    ) {
+        if self.attach_menu_open {
+            render_attach_menu(&mut self.layout, list, ts, icons);
+        }
+        if let Some(target) = self.emoji_picker {
+            render_emoji_picker(
+                &mut self.layout,
+                self.hovered_emoji,
+                list,
+                ts,
+                target,
+                viewport,
+            );
+        }
+        if let Some(att_id) = self.image_viewer_attachment {
+            let name = find_attachment(snapshot, att_id)
+                .map(|a| a.original_filename.as_str())
+                .unwrap_or("Изображение");
+            let tex = if let Some(dec) = snapshot.decoded_images.get(&att_id) {
+                Some(self.ensure_decoded_texture(list, att_id, dec))
+            } else {
+                find_attachment(snapshot, att_id)
+                    .and_then(|att| self.ensure_thumbhash_texture(list, att))
+            };
+            render_image_viewer_shell(&mut self.layout, list, ts, icons, name, tex, viewport);
+        }
+    }
+
+    fn render_messages(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        chat: Option<&ChatSummaryView>,
+        vp: Rect,
+    ) {
+        let s = safe_scale(list.scale());
+        if snapshot.messages.is_empty() && snapshot.outbox.is_empty() {
+            let mut ep = Paragraph::new(Wrap::Words);
+            ep.push(
+                "В этом чате пока нет сообщений. Напишите первое сообщение ниже.",
+                TextStyle::sans(13.5, palette::TEXT_MUTED),
+            );
+            ep.layout(ts, (vp.w - 64.0).max(80.0), s);
+            let ex = round_px(vp.x + (vp.w - ep.max_line_width_px() / s) * 0.5, s) / s;
+            let ey = round_px(vp.y + (vp.h - ep.height_px() as f32 / s) * 0.5, s) / s;
+            ts.draw_paragraph(list, &ep, ex, ey);
+            return;
+        }
+
+        let width_bucket = (vp.w / 16.0).round().max(1.0) as u32;
+        let mut y_offsets = Vec::with_capacity(snapshot.messages.len() + 1);
+        let mut total_h = 16.0f32;
+        for msg in &snapshot.messages {
+            y_offsets.push(total_h);
+            let sig = msg.body.len()
+                + msg.attachments.len() * 31
+                + msg.reactions.len() * 17
+                + usize::from(msg.deleted_at.is_some()) * 7
+                + usize::from(msg.reply_to_id.is_some()) * 13;
+            let h = self
+                .cached_heights
+                .get(&(msg.id, width_bucket, sig))
+                .copied()
+                .unwrap_or_else(|| estimate_message_height(msg));
+            total_h += h + 10.0;
+        }
+        y_offsets.push(total_h);
+        total_h += 12.0;
+
+        self.scroll.set_bounds(vp.h, total_h, s);
+        let scroll_off = self.scroll.offset_dp(s);
+        let vis_top = (scroll_off - OVERSCAN_DP).max(0.0);
+        let vis_bot = scroll_off + vp.h + OVERSCAN_DP;
+
+        // Binary search first potentially visible message.
+        let first_idx = y_offsets
+            .partition_point(|&y| y < vis_top)
+            .saturating_sub(1);
+
+        list.push_clip(vp);
+        let my_role = chat.and_then(|c| c.my_role);
+
+        for (msg, &msg_y_content) in snapshot
+            .messages
+            .iter()
+            .zip(y_offsets.iter())
+            .skip(first_idx)
+        {
+            if msg_y_content > vis_bot {
+                break;
+            }
+            let draw_y = snap_dp(vp.y + msg_y_content - scroll_off, s);
+            let measured_h = self.render_single_message(
+                list,
+                ts,
+                icons,
+                snapshot,
+                msg,
+                MessageRenderCtx {
+                    my_role,
+                    origin: Rect::new(vp.x + 16.0, draw_y, (vp.w - 32.0).max(120.0), 0.0),
+                },
+            );
+            let sig = msg.body.len()
+                + msg.attachments.len() * 31
+                + msg.reactions.len() * 17
+                + usize::from(msg.deleted_at.is_some()) * 7
+                + usize::from(msg.reply_to_id.is_some()) * 13;
+            self.cached_heights
+                .insert((msg.id, width_bucket, sig), measured_h);
+            self.last_rendered_messages += 1;
+        }
+
+        self.scroll.draw_scrollbar(list, vp, s);
+        list.pop_clip();
+    }
+
+    fn render_single_message(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        msg: &MessageDto,
+        ctx: MessageRenderCtx,
+    ) -> f32 {
+        let s = safe_scale(list.scale());
+        let my_role = ctx.my_role;
+        let origin = ctx.origin;
+        let hovered = self.hovered_message_id == Some(msg.id);
+        let highlighted = snapshot.around_seq == Some(msg.seq);
+        let av_size = 34.0;
+        let content_x = snap_dp(origin.x + av_size + 12.0, s);
+        let content_w = (origin.w - av_size - 12.0).max(80.0);
+
+        let mut cy = origin.y + 4.0;
+
+        // Reply quote line.
+        if let Some(reply_id) = msg.reply_to_id {
+            let reply_text = snapshot
+                .messages
+                .iter()
+                .find(|m| m.id == reply_id)
+                .map(|m| {
+                    let who = resolve_sender_name(snapshot, msg.chat_id, m.sender_id);
+                    format!("{who}: {}", m.body)
+                })
+                .unwrap_or_else(|| "Ответ на сообщение".to_string());
+            let bar = snap_rect(Rect::new(content_x, cy + 2.0, 2.0, 16.0), s);
+            list.rect(bar, palette::ACCENT);
+            let mut rp = Paragraph::new(Wrap::Words);
+            rp.push(
+                &reply_text,
+                TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
+            );
+            rp.layout(ts, (content_w - 10.0).max(40.0), s);
+            ts.draw_paragraph(list, &rp, snap_dp(content_x + 8.0, s), snap_dp(cy, s));
+            cy += 22.0;
+        }
+
+        let sender_name = resolve_sender_name(snapshot, msg.chat_id, msg.sender_id);
+        let av_rect = snap_rect(Rect::new(origin.x, cy, av_size, av_size), s);
+        draw_avatar(list, ts, av_rect, &sender_name, msg.sender_id, false, s);
+
+        // Author + time + edited label.
+        let mut header_p = Paragraph::new(Wrap::Words);
+        header_p.push(&sender_name, TextStyle::sans_bold(13.5, palette::TEXT));
+        header_p.push("  ", TextStyle::sans(11.5, palette::TEXT_MUTED));
+        header_p.push(
+            &format_short_time(msg.created_at),
+            TextStyle::sans(11.5, palette::TEXT_MUTED).tnum(),
+        );
+        if msg.edited_at.is_some() && msg.deleted_at.is_none() {
+            header_p.push("  изм.", TextStyle::sans(11.0, palette::TEXT_MUTED));
+        }
+        header_p.layout(ts, content_w, s);
+        ts.draw_paragraph(list, &header_p, content_x, snap_dp(cy, s));
+        cy += (header_p.height_px() as f32 / s).max(18.0) + 4.0;
+
+        // Message body.
+        if msg.deleted_at.is_some() {
+            let mut dp = Paragraph::new(Wrap::Words);
+            dp.push(
+                "Сообщение удалено",
+                TextStyle::sans(13.0, palette::TEXT_MUTED).italic(),
+            );
+            dp.layout(ts, content_w, s);
+            ts.draw_paragraph(list, &dp, content_x, snap_dp(cy, s));
+            cy += (dp.height_px() as f32 / s).max(18.0) + 4.0;
+        } else {
+            let blocks = parse_message_blocks(&msg.body);
+            for block in blocks {
+                match block {
+                    MessageBlock::Text(tokens) => {
+                        cy = self.render_inline_tokens(
+                            list,
+                            ts,
+                            &tokens,
+                            Rect::new(content_x, cy, content_w, 0.0),
+                        );
+                    }
+                    MessageBlock::CodeBlock { lang, code } => {
+                        let pad = 10.0;
+                        let mut cp = Paragraph::new(Wrap::Words);
+                        if let Some(l) = lang {
+                            cp.push(
+                                &format!("{l}\n"),
+                                TextStyle::mono(11.0, palette::SYN_COMMENT),
+                            );
+                        }
+                        cp.push(&code, TextStyle::mono(12.5, palette::TEXT));
+                        cp.layout(ts, (content_w - pad * 2.0).max(60.0), s);
+                        let bh = (cp.height_px() as f32 / s).max(20.0) + pad * 2.0;
+                        let box_r =
+                            snap_rect(Rect::new(content_x, cy, content_w.min(580.0), bh), s);
+                        draw_card_with_fill(list, box_r, 8.0, palette::CODE_BG, palette::BORDER, s);
+                        ts.draw_paragraph(
+                            list,
+                            &cp,
+                            snap_dp(box_r.x + pad, s),
+                            snap_dp(box_r.y + pad, s),
+                        );
+                        cy += bh + 6.0;
+                    }
+                }
+            }
+        }
+
+        // Attachments (images + files).
+        if msg.deleted_at.is_none() && !msg.attachments.is_empty() {
+            cy += 2.0;
+            let mut ax = content_x;
+            let mut row_max_h = 0.0f32;
+            for att in &msg.attachments {
+                match att.kind {
+                    AttachmentKind::Image => {
+                        let (pw, ph) = image_preview_size(att);
+                        if ax > content_x && ax + pw > content_x + content_w {
+                            cy += row_max_h + 8.0;
+                            ax = content_x;
+                            row_max_h = 0.0;
+                        }
+                        let rect = snap_rect(Rect::new(ax, cy, pw, ph), s);
+                        self.render_image_attachment(list, ts, icons, snapshot, att, rect);
+                        self.layout.image_hits.push((att.id, rect));
+                        ax = rect.right() + 10.0;
+                        row_max_h = row_max_h.max(rect.h);
+                    }
+                    AttachmentKind::File => {
+                        let fw = 270.0f32.min(content_w);
+                        let fh = 56.0;
+                        if ax > content_x && ax + fw > content_x + content_w {
+                            cy += row_max_h + 8.0;
+                            ax = content_x;
+                            row_max_h = 0.0;
+                        }
+                        let rect = snap_rect(Rect::new(ax, cy, fw, fh), s);
+                        render_file_card(list, ts, icons, att, rect);
+                        self.layout
+                            .file_hits
+                            .push((att.id, att.original_filename.clone(), rect));
+                        ax = rect.right() + 10.0;
+                        row_max_h = row_max_h.max(rect.h);
+                    }
+                }
+            }
+            if row_max_h > 0.0 {
+                cy += row_max_h + 6.0;
+            }
+        }
+
+        // Reaction pills.
+        if msg.deleted_at.is_none() && !msg.reactions.is_empty() {
+            let me_id = snapshot.me.as_ref().map(|u| u.id);
+            let mut rx = content_x;
+            let pill_h = 24.0;
+            for r in &msg.reactions {
+                let label = format!("{} {}", r.emoji, r.user_ids.len());
+                let mut rp = Paragraph::new(Wrap::Words);
+                rp.push(&label, TextStyle::sans(12.0, palette::TEXT).tnum());
+                rp.layout(ts, 120.0, s);
+                let pw = (rp.max_line_width_px() / s + 16.0).max(40.0);
+                if rx > content_x && rx + pw > content_x + content_w {
+                    cy += pill_h + 5.0;
+                    rx = content_x;
+                }
+                let pill = snap_rect(Rect::new(rx, cy, pw, pill_h), s);
+                let mine = me_id.is_some_and(|id| r.user_ids.contains(&id));
+                let (fill, border) = if mine {
+                    (palette::ACCENT.with_alpha(0.28), palette::ACCENT)
+                } else {
+                    (palette::SURFACE, palette::BORDER)
+                };
+                draw_card_with_fill(list, pill, 12.0, fill, border, s);
+                let px = round_px(pill.x + (pill.w - rp.max_line_width_px() / s) * 0.5, s) / s;
+                let py = round_px(pill.y + (pill.h - rp.height_px() as f32 / s) * 0.5, s) / s;
+                ts.draw_paragraph(list, &rp, px, py);
+                self.layout
+                    .reaction_hits
+                    .push((msg.id, r.emoji.clone(), pill));
+                rx = pill.right() + 6.0;
+            }
+            cy += pill_h + 4.0;
+        }
+
+        let total_h = (cy - origin.y).max(av_size + 8.0);
+        let row_rect = snap_rect(
+            Rect::new(origin.x - 6.0, origin.y, origin.w + 12.0, total_h),
+            s,
+        );
+        if highlighted {
+            list.rounded_rect_border(row_rect, [8.0; 4], 1.5, palette::ACCENT_FOCUS);
+        } else if hovered {
+            list.rounded_rect_border(row_rect, [8.0; 4], 1.0, palette::BORDER.with_alpha(0.8));
+        }
+        self.layout.message_rows.push((msg.id, row_rect));
+
+        // Hover actions toolbar strictly obeying RBAC §4.3.
+        if hovered && my_role.is_some() && msg.deleted_at.is_none() {
+            let mut btns = vec![
+                (HoverActionKind::React, Icon::Smile, palette::TEXT_SECONDARY),
+                (HoverActionKind::Reply, Icon::Reply, palette::TEXT_SECONDARY),
+            ];
+            if can_edit_message(snapshot.me.as_ref(), my_role, msg) {
+                btns.push((HoverActionKind::Edit, Icon::Edit, palette::TEXT_SECONDARY));
+            }
+            if can_delete_message(snapshot.me.as_ref(), my_role, msg) {
+                btns.push((HoverActionKind::Delete, Icon::Trash, palette::ERROR));
+            }
+            let bsz = 24.0;
+            let bar_w = btns.len() as f32 * (bsz + 2.0) + 6.0;
+            let bar_r = snap_rect(
+                Rect::new(
+                    row_rect.right() - bar_w - 6.0,
+                    row_rect.y + 4.0,
+                    bar_w,
+                    28.0,
+                ),
+                s,
+            );
+            draw_card_with_fill(list, bar_r, 7.0, palette::SURFACE, palette::BORDER, s);
+            let mut bx = bar_r.x + 4.0;
+            for (kind, icon, color) in btns {
+                let r = snap_rect(Rect::new(bx, bar_r.y + 2.0, bsz, bsz), s);
+                draw_icon_pill(
+                    list,
+                    ts,
+                    icons,
+                    r,
+                    icon,
+                    IconPillStyle {
+                        hovered: false,
+                        pressed: false,
+                        color,
+                    },
+                );
+                self.layout.hover_actions.push(HoverActionHit {
+                    message_id: msg.id,
+                    kind,
+                    rect: r,
+                });
+                bx += bsz + 2.0;
+            }
+        }
+
+        total_h
+    }
+
+    fn render_inline_tokens(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        tokens: &[InlineToken],
+        bounds: Rect,
+    ) -> f32 {
+        let s = safe_scale(list.scale());
+        let (x, y, max_w) = (bounds.x, bounds.y, bounds.w);
+        let mut para = Paragraph::new(Wrap::Words);
+        let mut link_urls = Vec::new();
+        for tok in tokens {
+            match tok {
+                InlineToken::Plain(t) => para.push(t, TextStyle::sans(13.5, palette::TEXT)),
+                InlineToken::Bold(t) => para.push(t, TextStyle::sans_bold(13.5, palette::TEXT)),
+                InlineToken::InlineCode(t) => {
+                    para.push(t, TextStyle::mono(13.0, palette::SYN_KEYWORD));
+                }
+                InlineToken::Link(url) => {
+                    para.push(url, TextStyle::sans(13.5, Color::hex(0x7CC7FF)));
+                    link_urls.push(url.clone());
+                }
+            }
+        }
+        para.layout(ts, max_w, s);
+        let h = (para.height_px() as f32 / s).max(18.0);
+        ts.draw_paragraph(list, &para, snap_dp(x, s), snap_dp(y, s));
+
+        if !link_urls.is_empty() {
+            let link_rect = snap_rect(
+                Rect::new(x, y, (para.max_line_width_px() / s).min(max_w).max(20.0), h),
+                s,
+            );
+            for url in link_urls {
+                self.layout.link_hits.push((link_rect, url));
+            }
+        }
+        y + h + 4.0
+    }
+
+    fn render_image_attachment(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        att: &AttachmentDto,
+        rect: Rect,
+    ) {
+        let s = safe_scale(list.scale());
+        draw_card_with_fill(list, rect, 10.0, palette::CODE_BG, palette::BORDER, s);
+
+        let tex_id = if let Some(decoded) = snapshot.decoded_images.get(&att.id) {
+            Some(self.ensure_decoded_texture(list, att.id, decoded))
+        } else {
+            self.ensure_thumbhash_texture(list, att)
+        };
+
+        if let Some(tid) = tex_id {
+            list.image(rect, tid, [0.0, 0.0, 1.0, 1.0], 10.0, 1.0);
+        } else {
+            let ir = snap_rect(
+                Rect::new(
+                    rect.x + (rect.w - 28.0) * 0.5,
+                    rect.y + (rect.h - 28.0) * 0.5 - 8.0,
+                    28.0,
+                    28.0,
+                ),
+                s,
+            );
+            ts.draw_icon(list, icons, Icon::Image, ir, palette::TEXT_MUTED);
+        }
+
+        // Bottom caption strip.
+        let strip = snap_rect(Rect::new(rect.x, rect.bottom() - 24.0, rect.w, 24.0), s);
+        list.rounded_rect(
+            strip,
+            [0.0, 0.0, 10.0, 10.0],
+            Color::hex(0x16181F).with_alpha(0.78),
+        );
+        let dims = match (att.width, att.height) {
+            (Some(w), Some(h)) => format!("WebP · {w}×{h} · {}", format_bytes(att.size_bytes)),
+            _ => format!("WebP · {}", format_bytes(att.size_bytes)),
+        };
+        let mut cp = Paragraph::new(Wrap::Words);
+        cp.push(
+            &dims,
+            TextStyle::sans(11.0, palette::TEXT_SECONDARY).ellipsis(),
+        );
+        cp.layout(ts, (strip.w - 16.0).max(40.0), s);
+        ts.draw_paragraph(
+            list,
+            &cp,
+            snap_dp(strip.x + 8.0, s),
+            snap_dp(strip.y + 5.0, s),
+        );
+    }
+
+    fn ensure_decoded_texture(
+        &mut self,
+        list: &mut DrawList,
+        att_id: Uuid,
+        decoded: &Arc<DecodedRgba>,
+    ) -> TextureId {
+        let ptr_key = Arc::as_ptr(decoded) as usize;
+        if let Some(&(tid, seen_ptr)) = self.decoded_textures.get(&att_id) {
+            if seen_ptr == ptr_key {
+                return tid;
+            }
+            list.upload_texture(tid, decoded.w, decoded.h, &decoded.rgba);
+            self.decoded_textures.insert(att_id, (tid, ptr_key));
+            return tid;
+        }
+        let tid = self.alloc_tex_id();
+        list.upload_texture(tid, decoded.w, decoded.h, &decoded.rgba);
+        self.decoded_textures.insert(att_id, (tid, ptr_key));
+        tid
+    }
+
+    fn ensure_thumbhash_texture(
+        &mut self,
+        list: &mut DrawList,
+        att: &AttachmentDto,
+    ) -> Option<TextureId> {
+        if !self.thumbhash_textures.contains_key(&att.id) {
+            let cached = att
+                .thumbhash
+                .as_deref()
+                .and_then(|bytes| decode_thumbhash_premul(bytes).ok())
+                .map(|dec| {
+                    let tid = self.alloc_tex_id();
+                    CachedTexture {
+                        tex_id: tid,
+                        w: dec.w,
+                        h: dec.h,
+                        rgba_premul: Arc::from(dec.rgba),
+                        uploaded: false,
+                    }
+                });
+            self.thumbhash_textures.insert(att.id, cached);
+        }
+        let entry = self.thumbhash_textures.get_mut(&att.id)?.as_mut()?;
+        if !entry.uploaded {
+            list.upload_texture(entry.tex_id, entry.w, entry.h, &entry.rgba_premul);
+            entry.uploaded = true;
+        }
+        Some(entry.tex_id)
+    }
+
+    fn render_composer(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        snapshot: &AppStateSnapshot,
+        chat_id: Uuid,
+        rect: Rect,
+    ) {
+        let s = safe_scale(list.scale());
+        list.rect(rect, palette::BG);
+        list.rect(
+            snap_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), s),
+            palette::BORDER,
+        );
+
+        let mut bar_y = rect.y + 8.0;
+        let banner_text = if self.editing_message_id.is_some() {
+            Some("Редактирование сообщения".to_string())
+        } else if let Some(reply_id) = self.reply_to {
+            let snippet = snapshot
+                .messages
+                .iter()
+                .find(|m| m.id == reply_id)
+                .map(|m| m.body.as_str())
+                .unwrap_or("сообщение");
+            Some(format!("Ответ: {snippet}"))
+        } else {
+            let pending_count = snapshot
+                .pending_uploads
+                .iter()
+                .filter(|a| a.chat_id == chat_id)
+                .count();
+            if pending_count > 0 {
+                Some(format!("Прикреплено файлов: {pending_count}"))
+            } else {
+                None
+            }
+        };
+
+        if let Some(txt) = banner_text {
+            let br = snap_rect(
+                Rect::new(rect.x + 16.0, bar_y, (rect.w - 32.0).max(80.0), 24.0),
+                s,
+            );
+            draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
+            let mut bp = Paragraph::new(Wrap::Words);
+            bp.push(
+                &txt,
+                TextStyle::sans(12.0, palette::TEXT_SECONDARY).ellipsis(),
+            );
+            bp.layout(ts, (br.w - 36.0).max(40.0), s);
+            ts.draw_paragraph(list, &bp, snap_dp(br.x + 8.0, s), snap_dp(br.y + 4.0, s));
+
+            let close_r = snap_rect(Rect::new(br.right() - 22.0, br.y + 2.0, 20.0, 20.0), s);
+            self.layout.banner_close_rect = Some(close_r);
+            draw_icon_pill(
+                list,
+                ts,
+                icons,
+                close_r,
+                Icon::Close,
+                IconPillStyle {
+                    hovered: false,
+                    pressed: false,
+                    color: palette::TEXT_MUTED,
+                },
+            );
+            bar_y += 30.0;
+        }
+
+        let row_h = 38.0;
+        let attach_r = snap_rect(Rect::new(rect.x + 14.0, bar_y + 2.0, 34.0, 34.0), s);
+        let send_w = 108.0;
+        let send_r = snap_rect(
+            Rect::new(rect.right() - 14.0 - send_w, bar_y, send_w, row_h),
+            s,
+        );
+        let emoji_r = snap_rect(Rect::new(send_r.x - 8.0 - 34.0, bar_y + 2.0, 34.0, 34.0), s);
+        let input_x = attach_r.right() + 8.0;
+        let input_w = (emoji_r.x - 8.0 - input_x).max(80.0);
+        let input_r = snap_rect(Rect::new(input_x, bar_y, input_w, row_h), s);
+
+        self.layout.attach_btn_rect = attach_r;
+        self.layout.composer_input_rect = input_r;
+        self.layout.emoji_btn_rect = emoji_r;
+        self.layout.send_btn_rect = send_r;
+
+        draw_icon_pill(
+            list,
+            ts,
+            icons,
+            attach_r,
+            Icon::Clip,
+            IconPillStyle {
+                hovered: self.attach_menu_open,
+                pressed: false,
+                color: palette::TEXT_SECONDARY,
+            },
+        );
+        self.composer.render(list, ts, input_r, s);
+        draw_icon_pill(
+            list,
+            ts,
+            icons,
+            emoji_r,
+            Icon::Smile,
+            IconPillStyle {
+                hovered: self.emoji_picker.is_some(),
+                pressed: false,
+                color: palette::TEXT_SECONDARY,
+            },
+        );
+        draw_button(
+            list,
+            ts,
+            icons,
+            send_r,
+            Button {
+                label: if self.editing_message_id.is_some() {
+                    "Сохранить"
+                } else {
+                    "Отправить"
+                },
+                icon: Some(Icon::Send),
+                style: ButtonStyle::Primary,
+                state: ButtonState::default(),
+            },
+            s,
+        );
+    }
+}
+
+struct MessageRenderCtx {
+    my_role: Option<ChatMemberRole>,
+    origin: Rect,
+}

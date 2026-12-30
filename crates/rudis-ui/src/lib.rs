@@ -6,6 +6,10 @@
 //! windowing, OpenGL, LiveKit, disk I/O, or networking.
 
 pub mod auth_screen;
+pub mod chat_feed;
+pub mod chat_overlays;
+pub mod members_search;
+pub mod sidebar;
 pub mod widgets;
 
 use std::collections::HashMap;
@@ -17,6 +21,16 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
+pub use chat_feed::{
+    ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, HoverActionHit,
+    HoverActionKind, InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message,
+    can_edit_message, is_safe_http_url, parse_message_blocks,
+};
+pub use members_search::{
+    ActiveModal, MEMBERS_PANEL_WIDTH_DP, MemberRowAction, MembersPanelLayout, MembersSearchState,
+    ModalLayout, can_kick_member, can_leave_group, can_manage_group,
+};
+pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
 pub use widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputGeometry, TextInputOutcome,
     draw_button, draw_card, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp,
@@ -182,6 +196,9 @@ pub enum UiAction {
 pub struct UiApp {
     snapshot: AppStateSnapshot,
     auth: AuthScreenState,
+    sidebar: SidebarState,
+    chat_feed: ChatFeedState,
+    members_search: MembersSearchState,
     video_frames: HashMap<Uuid, UiVideoFrame>,
     viewport: Viewport,
     window_focused: bool,
@@ -199,6 +216,9 @@ impl UiApp {
         Self {
             snapshot: AppStateSnapshot::default(),
             auth: AuthScreenState::new(),
+            sidebar: SidebarState::new(),
+            chat_feed: ChatFeedState::new(),
+            members_search: MembersSearchState::new(),
             video_frames: HashMap::new(),
             viewport: Viewport::new(1280, 720, 1.0),
             window_focused: true,
@@ -218,6 +238,30 @@ impl UiApp {
         &mut self.auth
     }
 
+    pub fn sidebar(&self) -> &SidebarState {
+        &self.sidebar
+    }
+
+    pub fn sidebar_mut(&mut self) -> &mut SidebarState {
+        &mut self.sidebar
+    }
+
+    pub fn chat_feed(&self) -> &ChatFeedState {
+        &self.chat_feed
+    }
+
+    pub fn chat_feed_mut(&mut self) -> &mut ChatFeedState {
+        &mut self.chat_feed
+    }
+
+    pub fn members_search(&self) -> &MembersSearchState {
+        &self.members_search
+    }
+
+    pub fn members_search_mut(&mut self) -> &mut MembersSearchState {
+        &mut self.members_search
+    }
+
     pub fn video_frame(&self, user_id: &Uuid) -> Option<&UiVideoFrame> {
         self.video_frames.get(user_id)
     }
@@ -229,6 +273,7 @@ impl UiApp {
     /// Replaces the current core state snapshot and updates screen sub-states.
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
         self.auth.sync_from_snapshot(&snapshot);
+        self.chat_feed.sync_from_snapshot(&snapshot);
         self.snapshot = snapshot;
     }
 
@@ -263,9 +308,108 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(auth_actions);
+            return actions;
         }
 
+        // Authenticated main chat screen routing.
+        if self.members_search.has_open_modal() {
+            let (consumed, modal_actions) = self.members_search.handle_modal_event(
+                &event,
+                &self.snapshot,
+                &mut self.scratch_text,
+                self.viewport,
+            );
+            actions.extend(modal_actions);
+            if consumed {
+                return actions;
+            }
+        }
+
+        let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
+
+        if self.chat_feed.has_blocking_overlay() {
+            let (feed_actions, _) = self.chat_feed.handle_event(
+                &event,
+                &self.snapshot,
+                &mut self.scratch_text,
+                center_rect,
+                self.viewport,
+            );
+            actions.extend(feed_actions);
+            return actions;
+        }
+
+        let (side_actions, side_outcome) = self.sidebar.handle_event(
+            &event,
+            &self.snapshot,
+            &mut self.scratch_text,
+            sidebar_rect,
+            self.viewport.scale,
+        );
+        actions.extend(side_actions);
+        match side_outcome {
+            SidebarOutcome::OpenNewDm => {
+                self.members_search.open_create_dm();
+                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+            }
+            SidebarOutcome::OpenNewGroup => {
+                self.members_search.open_create_group();
+                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+            }
+            SidebarOutcome::OpenSettings | SidebarOutcome::None => {}
+        }
+
+        let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
+            &event,
+            &self.snapshot,
+            &mut self.scratch_text,
+            center_rect,
+            self.viewport,
+        );
+        actions.extend(feed_actions);
+        match feed_outcome {
+            ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
+            ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
+            ChatFeedOutcome::OpenNewDm => {
+                self.members_search.open_create_dm();
+                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+            }
+            ChatFeedOutcome::OpenNewGroup => {
+                self.members_search.open_create_group();
+                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+            }
+            ChatFeedOutcome::None => {}
+        }
+
+        let panel_actions = self.members_search.handle_panel_event(
+            &event,
+            &self.snapshot,
+            members_rect,
+            self.viewport.scale,
+        );
+        actions.extend(panel_actions);
+
         actions
+    }
+
+    fn authenticated_columns(&self, vp: Viewport) -> (Rect, Rect, Rect) {
+        let vw = vp.width_dp();
+        let vh = vp.height_dp();
+        let sidebar_w = SIDEBAR_WIDTH_DP.min((vw * 0.35).max(180.0));
+        let show_members = self.members_search.panel_open
+            && vw >= 900.0
+            && self.snapshot.selected_chat_id.is_some();
+        let members_w = if show_members {
+            MEMBERS_PANEL_WIDTH_DP
+        } else {
+            0.0
+        };
+        let center_w = (vw - sidebar_w - members_w).max(200.0);
+        (
+            Rect::new(0.0, 0.0, sidebar_w, vh),
+            Rect::new(sidebar_w, 0.0, center_w, vh),
+            Rect::new(sidebar_w + center_w, 0.0, members_w, vh),
+        )
     }
 
     /// Records the current frame into `list` for the given `viewport`.
@@ -285,66 +429,25 @@ impl UiApp {
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
             self.auth.render(list, ts, icons, &self.snapshot, vp);
         } else {
-            render_authenticated_placeholder(list, ts, icons, &self.snapshot, vp);
+            let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
+            self.sidebar
+                .render(list, ts, icons, &self.snapshot, sidebar_rect, vp.scale);
+            self.chat_feed
+                .render(list, ts, icons, &self.snapshot, center_rect, vp);
+            self.members_search.render_panel(
+                list,
+                ts,
+                icons,
+                &self.snapshot,
+                members_rect,
+                vp.scale,
+            );
+            self.chat_feed
+                .render_overlays(list, ts, icons, &self.snapshot, vp);
+            self.members_search
+                .render_modal(list, ts, icons, &self.snapshot, vp);
         }
     }
-}
-
-fn render_authenticated_placeholder(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    snapshot: &AppStateSnapshot,
-    viewport: Viewport,
-) {
-    let s = safe_scale(viewport.scale);
-    let vw = viewport.width_dp();
-    let vh = viewport.height_dp();
-    let card_w = 420.0f32.min((vw - 32.0).max(200.0));
-    let card_h = 160.0f32.min((vh - 32.0).max(120.0));
-    let cx = round_px((vw - card_w) * 0.5, s) / s;
-    let cy = round_px((vh - card_h) * 0.5, s) / s;
-    let card = snap_rect(Rect::new(cx, cy, card_w, card_h), s);
-    draw_card(list, card, 16.0, s);
-
-    let badge = snap_rect(Rect::new(card.x + 24.0, card.y + 24.0, 36.0, 36.0), s);
-    list.rounded_rect(badge, [10.0; 4], palette::ACCENT);
-    ts.draw_icon(
-        list,
-        icons,
-        Icon::Check,
-        snap_rect(Rect::new(badge.x + 8.0, badge.y + 8.0, 20.0, 20.0), s),
-        palette::TEXT,
-    );
-
-    let title_x = badge.right() + 14.0;
-    let text_w = (card.right() - 24.0 - title_x).max(80.0);
-    let display_name = snapshot
-        .me
-        .as_ref()
-        .map_or("Rudis", |u| u.display_name.as_str());
-    let mut title = Paragraph::new(Wrap::Words);
-    title.push(display_name, TextStyle::sans_bold(18.0, palette::TEXT));
-    title.layout(ts, text_w, s);
-    ts.draw_paragraph(
-        list,
-        &title,
-        round_px(title_x, s) / s,
-        round_px(card.y + 28.0, s) / s,
-    );
-
-    let mut body = Paragraph::new(Wrap::Words);
-    body.push(
-        "Сессия активна. Интерфейс чатов подключается в следующем этапе.",
-        TextStyle::sans(13.0, palette::TEXT_SECONDARY),
-    );
-    body.layout(ts, (card.w - 48.0).max(80.0), s);
-    ts.draw_paragraph(
-        list,
-        &body,
-        round_px(card.x + 24.0, s) / s,
-        round_px(card.y + 84.0, s) / s,
-    );
 }
 
 /// Records the Stage 0 Rudis welcome card into `list` using `rudis-ui` widgets
