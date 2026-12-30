@@ -43,7 +43,7 @@
 | `CoreRuntimeConfig::for_desktop` | Task 6 (`rudis-core`) | Task 8 | `pub fn for_desktop(installer: Arc<dyn UpdateInstaller>) -> Self` |
 | `UiAction::RevealPath(String)`, `UpdateModalState`, `AuthScreenState::user_edited_server_url` | Task 7 (`rudis-ui`) | Tasks 8, 9 | `UiAction::RevealPath(String)`, `rudis_ui::update_modal::UpdateModalState` |
 | `DesktopUserEvent::RestartForUpdate(PreparedUpdate)`, `run_desktop_session` | Task 8 (`rudis-desktop`) | `rudis-desktop` | `run_desktop_session(...) -> Result<Option<PreparedUpdate>, ExitCode>` |
-| `UPDATE_SCENES` | Task 9 (`rudis-headless`) | `rudis-headless` | `pub const UPDATE_SCENES: &[(&str, SceneFactory)]` (5 сцен, `STAGE1_SCENES.len() == 12` без изменений) |
+| `UPDATE_SCENES` | Task 9 (`rudis-headless`) | `rudis-headless` | `pub type SceneFactory = fn() -> UiApp; pub const UPDATE_SCENES: &[(&str, SceneFactory)]` в `rudis_headless::update_scenes` (реэкспорт из `lib.rs`; 5 сцен, `STAGE1_SCENES.len() == 12` без изменений) |
 
 ## Execution Waves
 
@@ -148,14 +148,14 @@
     3. `manifest_hot_reloads_and_clears_cache_on_delete` — замена `manifest.json` меняет `ETag` и версию без рестарта; удаление файла сразу даёт `404` (кэш сброшен).
     4. `manifest_returns_503_and_clears_cache_on_corrupt_oversize_or_symlink` — битый JSON, файл `> 256 KiB` и (на `#[cfg(unix)]`) симлинк → `503` с `code == "UPDATE_MANIFEST_INVALID"` (с проверкой, что ранее прогретый кэш сброшен).
     5. `artifact_downloads_whitelisted_file_and_rejects_unlisted` — `200`, `Content-Type: application/octet-stream`, `Content-Length`, `ETag: "<sha256>"`, `Content-Disposition: attachment; filename="..."`, `Cache-Control: public, max-age=3600`, `X-Content-Type-Options: nosniff`, тело совпадает; посторонний файл в каталоге → `404`.
-    6. `artifact_rejects_invalid_filename_symlink_and_size_mismatch` — `../etc`, `manifest.json`, `.dot` → `400`; (на `#[cfg(unix)]`) симлинк → `503`; изменение размера файла на диске != `size_bytes` в манифесте → `503` (`UPDATE_MANIFEST_INVALID`).
+    6. `artifact_rejects_invalid_filename_symlink_and_size_mismatch` — `%2e%2e%2fetc`, `..`, `a..b`, `manifest.json`, `.dot` → `400` (не незакодированный `../etc`, который роутер Axum нормализует до `404`); (на `#[cfg(unix)]`) симлинк → `503`; изменение размера файла на диске != `size_bytes` в манифесте → `503` (`UPDATE_MANIFEST_INVALID`).
     7. `update_rate_limits_return_429_and_stay_isolated_from_auth` — 61-й запрос на manifest и 21-й на artifact с одного IP дают `429` (`RATE_LIMITED`), при этом `check_auth_ip` для того же IP остаётся доступным.
     8. `server_config_reads_optional_releases_dir` — проверка чистой функции `parse_releases_dir_env(val: Option<&str>) -> Option<PathBuf>` (без `std::env::set_var` вне `rudis-platform`!): `None`/пустая/пробельная строка → `None`, путь → `Some(PathBuf)`.
 
 - [ ] **Step 2: Расширить `ServerConfig`, `RateLimiter` и `AppState`**
   - `crates/rudis-server/src/config.rs`: добавить `pub releases_dir: Option<PathBuf>`, чтение `RUDIS_RELEASES_DIR` в `from_env()`, `releases_dir: None` в `for_test(...)` (и `Debug` формат).
   - `crates/rudis-server/src/auth.rs`: добавить `pub enum IpRateScope { Auth, UpdateManifest, UpdateArtifact }`, константы `UPDATE_MANIFEST_RPM = 60`, `UPDATE_ARTIFACT_RPM = 20`, отдельные бакеты в `RateLimiter` (сохранив `check_auth_ip`/`check_auth_ip_at` обратно совместимыми) и метод `check_ip_scope`.
-  - `crates/rudis-server/src/lib.rs`: подключить `pub mod updates;`, добавить `manifest_cache: Arc<updates::ManifestCache>` в `AppState`, логировать при старте (`info!`/`warn!`) если `releases_dir` отсутствует, смонтировать `GET /api/v1/updates/manifest` и `GET /api/v1/updates/artifacts/{filename}` в `build_router`.
+  - `crates/rudis-server/src/lib.rs`: подключить `pub mod updates;`, добавить `manifest_cache: Arc<updates::ManifestCache>` в `AppState` (инициализировать в **обоих** конструкторах `AppState::new` `:58` и `AppState::with_ws_hub` `:83`), логировать при старте (`info!`/`warn!`) если `releases_dir` отсутствует, смонтировать `GET /api/v1/updates/manifest` и `GET /api/v1/updates/artifacts/{filename}` в `build_router`.
 
 - [ ] **Step 3: Реализовать `crates/rudis-server/src/updates.rs`**
   - `ManifestCache` с проверкой метаданных `(modified, len, unix (dev, ino))`, чтением вне write-lock, `O_NOFOLLOW` + `fstat` regular file + `<= MAX_MANIFEST_BYTES`, парсингом `UpdateManifestDto::validate()`, построением `allowed_artifacts`, сбросом кэша на ошибках/NotFound.
@@ -187,7 +187,7 @@
     - `pub enum StagedArtifactKind { ZipArchive, WindowsInstaller }`.
     - `pub enum UpdateTargetAccess { Writable, ReadOnlyRequiresElevation { install_dir: PathBuf }, Unsupported { reason: String } }`.
     - `pub enum TargetPlatformOs { LinuxX86_64, LinuxAarch64, WindowsX86_64, WindowsAarch64, MacOsAarch64, MacOsX86_64 }`.
-    - `pub struct PreparedUpdate` (platform payload: Linux `canonical_exe`, Windows `helper_exe`/`args`/`stage_dir`/`kind`, macOS `helper_exe`/`new_app`/`app_bundle`).
+    - `#[derive(Clone, Debug)] pub struct PreparedUpdate` (platform payload: Linux `canonical_exe`, Windows `helper_exe`/`args`/`stage_dir`/`kind`, macOS `helper_exe`/`new_app`/`app_bundle`; `Clone` обязателен для безопасного `downcast_ref::<PreparedUpdate>().cloned()` в Task 8).
     - `pub fn check_install_target_for_dir(dir: &Path) -> UpdateTargetAccess`.
     - `pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, UpdateError>` и `pub fn extract_zip_safely_with_limits(archive_path: &Path, dest_dir: &Path, max_entries: usize, max_unpacked_bytes: u64) -> Result<Vec<PathBuf>, UpdateError>` (лимиты по умолчанию: `MAX_ZIP_ENTRIES = 2048`, `MAX_UNPACKED_BYTES = 512 * 1024 * 1024`).
     - `pub fn validate_elf_header(bytes: &[u8], expected_machine: u16) -> Result<(), UpdateError>`.
@@ -222,7 +222,7 @@
   - Реализовать Unix (`process_group(0)`, stdout/stderr null, `stdin`) и Windows (`CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` + попытка `CREATE_BREAKAWAY_FROM_JOB` с fallback при `ERROR_ACCESS_DENIED`), реэкспортировать в `crates/rudis-platform/src/lib.rs`.
 
 - [ ] **Step 3: Реализовать `crates/rudis-platform/src/updater.rs` и подключить `pub mod updater;` в `lib.rs`**
-  - Реализовать все типы, `check_install_target_for_dir`, `extract_zip_safely`, ELF/PE/Mach-O валидаторы, `validate_staged_payload`, `take_last_update_error_in`/`write_last_update_error_in`, `cleanup_stale_staging_in`, `is_within_updates_cache`.
+  - Реализовать все типы, `check_install_target_for_dir`, `extract_zip_safely`/`extract_zip_safely_with_limits`, ELF/PE/Mach-O валидаторы, `validate_staged_payload`, `take_last_update_error_in`/`write_last_update_error_in`, `cleanup_stale_staging_in`, `is_within_updates_cache`. Для уникальных имён `stage-<id>` и probe-файлов использовать существующий `crate::next_operation_id()` (`lib.rs:61-64`) + timestamp (без добавления `rand` в `Cargo.toml`). В `crates/rudis-platform/src/lib.rs` (уже 1489 строк) вносить только минимальные строки `pub mod updater;` и реэкспорт `spawn_detached*`, не превышая 1500 строк.
 
 - [ ] **Step 4: Прогнать тесты `rudis-platform` и закоммитить**
   - Run: `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo test -p rudis-platform --test updater_extract -- --test-threads=4`
@@ -246,15 +246,20 @@
   - `pub fn finalize_and_restart(prepared: PreparedUpdate) -> Result<(), UpdateError>`.
   - `pub fn run_apply_update_cli(source_dir: &Path, target_dir: &Path, wait_stdin: bool, relaunch: bool) -> Result<(), UpdateError>`.
   - `pub fn run_apply_installer_cli(installer: &Path, target_dir: &Path, wait_stdin: bool, relaunch: bool) -> Result<(), UpdateError>`.
-  - `pub fn run_cleanup_update_cli(stage_dir: &Path) -> Result<(), UpdateError>` (с retry до 5 s для освобождения helper `.exe` на Windows).
-  - Тестируемые внутренние/публичные примитивы: `pub fn wait_for_stdin_eof(reader: impl Read + Send + 'static, timeout: Duration) -> Result<(), UpdateError>`, `pub fn swap_linux_binaries_in_dir(install_dir: &Path, main_name: &OsStr, new_main: &Path, new_worker: &Path) -> Result<(), UpdateError>`.
+  - `pub fn run_cleanup_update_cli(stage_dir: &Path) -> Result<(), UpdateError>` (с retry до 5 s для освобождения helper `.exe` на Windows; удаляет строго `<stage_dir>` и `.rudis-*.bak.*` с терпимостью к `NotFound`, не трогая чужие активные `run-*`).
+  - Кроссплатформенные тестируемые функции (вызываются из `run_*_cli` до OS-специфичного кода, чтобы тесты на Linux не зависели от `OnceLock` `APP_ROOT_OVERRIDE` и не мутировали `XDG_CACHE_HOME`):
+    - `pub fn run_cleanup_update_in(cache_dir: &Path, install_dir: Option<&Path>, stage_dir: &Path) -> Result<(), UpdateError>`
+    - `pub fn validate_apply_update_paths(target_os: TargetPlatformOs, current_exe: &Path, cache_dir: &Path, source_dir: &Path, target_dir: &Path) -> Result<(), UpdateError>`
+    - `pub fn validate_apply_installer_paths(current_exe: &Path, cache_dir: &Path, installer: &Path, target_dir: &Path) -> Result<(), UpdateError>`
+    - `pub fn wait_for_stdin_eof(reader: impl Read + Send + 'static, timeout: Duration) -> Result<(), UpdateError>`
+    - `pub fn swap_linux_binaries_in_dir(install_dir: &Path, main_name: &OsStr, new_main: &Path, new_worker: &Path) -> Result<(), UpdateError>`
 
 Объём: результатов 2 · тестов 7 · вход ~26k · дифф ~700 строк
 Агенты: implementer ds-low-agentic · reviewer ds-high — high: task review OS swap atomicity, rollback & CLI security guards
 
 **Review Focus:**
 - На Linux `canonical_exe` фиксируется ДО `rename`; бэкап делается через `hard_link` (fallback `fs::copy`), никогда не `rename` до подмены; при сбое 2-го `rename` 1-й откатывается (восстановление из `.bak.<pid>` или удаление нового `rudis-media-worker`, если старого не было); перед `exec` ставится `FD_CLOEXEC` на FDs `>= 3` через `libc::syscall(libc::SYS_close_range, 3, !0u32, 4)` с fallback по `/proc/self/fd`.
-- На Windows/macOS родитель передаёт `read_end` из `std::io::pipe()` в `spawn_detached_with_stdin` и **только после успешного спавна** делает `std::mem::forget(write_end)`. Helper при таймауте 15 s на `stdin` EOF прерывает замену и пишет `last-update-error.txt`.
+- На Windows/macOS родитель передаёт `read_end` из `std::io::pipe()` в `spawn_detached_with_stdin` и **только после успешного спавна** делает `std::mem::forget(write_end)`. При ошибке `spawn_detached_with_stdin` в `finalize_and_restart` (как и при ошибке `exec` на Linux) причина записывается в `last-update-error.txt` через `atomic_write`. Helper при таймауте 15 s на `stdin` EOF прерывает замену и пишет `last-update-error.txt`.
 - На Windows `--apply-installer` зовёт `CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)` + `ShellExecuteExW("runas", ...)` с `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`, `/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="<без хвостового \>" /CLOSEAPPLICATIONS`, проверяет `hProcess != null`, ждёт `WaitForSingleObject` + `GetExitCodeProcess` + `CloseHandle`, и сам перезапускает `<target_dir>/rudis-desktop.exe --cleanup-update <stage>` (при ошибке/отмене UAC также пишет `last-update-error.txt`).
 - На macOS ошибка удаления `.Rudis.app.bak.<pid>` после успешного второго `rename` не откатывает обновление; запуск через `/usr/bin/open <app_bundle>` (без `-n`, до 3 попыток с шагом 200 ms, fallback на прямой detached-запуск).
 - CLI-флаги `--apply-update`, `--apply-installer`, `--cleanup-update` жёстко проверяют пути и отклоняют симлинки по §6.3 спеки.
@@ -265,9 +270,9 @@
     2. `linux_swap_succeeds_when_old_media_worker_absent` — если старого `rudis-media-worker` не было, оба новых файла появляются без ошибки.
     3. `linux_swap_rolls_back_media_worker_when_main_rename_fails` — при сбое 2-го `rename` (например, целевой `rudis-desktop` — непустой каталог) старый `rudis-media-worker` восстанавливается (а если его не было — новый удаляется).
     4. `wait_for_stdin_eof_returns_ok_on_close_and_errors_on_timeout` — через `std::io::pipe()`: закрытие `write_end` → `Ok(())`; открытый `write_end` с коротким timeout `80ms` → `Err(UpdateError::HelperFailed(_))`.
-    5. `cleanup_update_cli_removes_valid_stage_and_rejects_escape_or_symlink` — удаляет `<cache>/updates/stage-123` и `.rudis-*.bak.*`, отклоняет пути вне `<cache>/updates/` и симлинки.
-    6. `apply_update_cli_rejects_symlinks_and_untrusted_paths` — отклоняет симлинк в `source_dir`/`target_dir` и невалидный `target_dir`.
-    7. `apply_installer_cli_rejects_non_exe_symlink_and_outside_cache` — отклоняет не-`.exe`, симлинк и путь вне `<cache>/updates/`.
+    5. `cleanup_update_cli_removes_valid_stage_and_rejects_escape_or_symlink` — через `run_cleanup_update_in` на временных каталогах: удаляет `<cache>/updates/stage-123` и `.rudis-*.bak.*`, не трогает соседний `run-active`, отклоняет пути вне `<cache>/updates/` и симлинки.
+    6. `apply_update_cli_rejects_symlinks_and_untrusted_paths` — через `validate_apply_update_paths` (Windows и macOS ветки): отклоняет симлинк в `source_dir`/`target_dir`, `source_dir` вне `<cache>/updates/` или не равный `current_exe.parent()`, и невалидный `target_dir`.
+    7. `apply_installer_cli_rejects_non_exe_symlink_and_outside_cache` — через `validate_apply_installer_paths`: отклоняет не-`.exe`, симлинк, путь вне `<cache>/updates/` и невалидный PE-файл.
 
 - [ ] **Step 2: Реализовать `crates/rudis-platform/src/updater_os.rs` и подключить экспорты в `updater.rs` / `lib.rs`**
   - Реализовать Linux (`prepare_update`, `swap_linux_binaries_in_dir`, `set_cloexec_from_3`, `finalize_and_restart` с `CommandExt::exec`), Windows (`prepare_update` для `ZipArchive` и `WindowsInstaller`, `finalize_and_restart` с `std::io::pipe()`, `run_apply_update_cli` с retry-циклом 5 s / 100 ms, `run_apply_installer_cli` с `ShellExecuteExW("runas")`), macOS (`AppTranslocation`, `.app` swap, `removexattr`, `/usr/bin/open` retry 3x200ms), `run_cleanup_update_cli`, `wait_for_stdin_eof`.
@@ -295,13 +300,13 @@
     - `pub trait UpdateInstaller: Send + Sync + std::fmt::Debug + 'static` с методами `check_install_target`, `staging_root`, `prepare_update`, `take_last_update_error`, `cleanup_stale_staging`, `notify_restart_ready`.
     - `pub struct NoopUpdateInstaller` (реализация для тестов и `CoreRuntimeConfig::default()`).
   - В `crates/rudis-core/src/ui_contract.rs`: `UpdateOfferView`, `UpdateUiState`, поле `pub update: UpdateUiState` в `AppStateSnapshot`, варианты `CoreCommand::{StartUpdateDownload, CancelUpdateDownload, RetryUpdate, DismissUpdate}`.
-  - В `crates/rudis-core/src/updater.rs`: `UpdateHttpClient`, `ManifestFetchOutcome`, `DownloadProgress`, `is_loopback_http_allowed`, `validate_redirect_hop`, `fetch_manifest`, `download_artifact`.
+  - В `crates/rudis-core/src/updater.rs`: `UpdateHttpClient` (держит отдельный `loopback_client` с `.no_proxy()` и `remote_client` со стандартным системным прокси), `ManifestFetchOutcome`, `DownloadProgress`, `is_loopback_http_allowed`, `validate_redirect_hop`, `pub(crate) fn normalize_update_server_url(raw: &str) -> Result<Url, CoreUpdateError>`, `fetch_manifest`, `download_artifact`.
 
 Объём: результатов 3 · тестов 8 · вход ~26k · дифф ~700 строк
 Агенты: implementer ds-low · reviewer ds-high — high: task review security redirect policy, streaming SHA-256 & core contracts
 
 **Review Focus:**
-- `UpdateHttpClient` использует `redirect::Policy::custom` (максимум 5 хопов; запрещён любой downgrade `https:// -> http://`; `http://` разрешён строго когда и исходный `server_url`, и hop — loopback без userinfo), без cookies и без `Authorization`, с `.no_proxy()` для loopback.
+- `UpdateHttpClient` использует `redirect::Policy::custom` (максимум 5 хопов; запрещён любой downgrade `https:// -> http://`; `http://` разрешён строго когда и исходный `server_url`, и целевой URL/hop — loopback без userinfo), без cookies и без `Authorization`; ту же проверку `validate_redirect_hop` применяет к **исходному разрешённому `download_url`** из манифеста до отправки запроса (чтобы `https://`-сервер не мог указать `http://127.0.0.1/...` без редиректа). Для loopback используется отдельный клиент с `.no_proxy()`, для удалённых хостов — клиент с системным прокси.
 - Не-loopback `http://` `server_url` возвращает `ManifestFetchOutcome::SkippedInsecureHttp` (fail-open).
 - Тело манифеста читается чанками с жёстким лимитом `256 KiB` ДО `serde_json::from_slice`.
 - Скачивание артефакта шлёт `Accept-Encoding: identity`, таймаут 600 s, проверяет `Content-Length` до скачивания тела (если присутствует и `!= expected_size_bytes` → немедленная ошибка), потоково считает `Sha256`, обрывает при превышении `expected_size_bytes` или `256 MiB`, чистит `run-*` при ошибке или отмене.
@@ -316,7 +321,7 @@
     1. `fetch_manifest_success_and_404_not_configured` — `200` парсит и валидирует `UpdateManifestDto`; `404` → `NotConfigured`.
     2. `fetch_manifest_skips_non_loopback_http_fail_open` — `http://example.com` не делает сетевой запрос и возвращает `SkippedInsecureHttp`.
     3. `fetch_manifest_rejects_oversize_body_over_256kib` — ответ > 256 KiB обрывается до парсинга.
-    4. `redirect_policy_rejects_https_to_http_downgrade_userinfo_and_over_5_hops` — проверка `validate_redirect_hop` на downgrade, userinfo, чужую схему и лимит 5 хопов (плюс реальный >5 redirect loop на axum).
+    4. `redirect_policy_rejects_https_to_http_downgrade_userinfo_and_over_5_hops` — проверка `validate_redirect_hop` на downgrade `https -> http`, userinfo, чужую схему, запрет исходного `download_url = "http://127.0.0.1/..."` при не-loopback `https://` `server_url` и лимит 5 хопов (плюс реальный >5 redirect loop на axum).
     5. `download_artifact_streams_verifies_sha256_and_reports_progress` — скачивание в `run-<rand>/<file>`, проверка прогресса (включая 100%) и совпадения SHA-256.
     6. `download_artifact_rejects_content_length_mismatch_early` — неверный `Content-Length` отклоняется сразу.
     7. `download_artifact_rejects_bad_sha256_and_size_overflow_and_cleans_staging` — неверный хеш и превышение `expected_size_bytes` возвращают ошибку и удаляют временный `run-*` каталог.
@@ -335,8 +340,8 @@
 ### Task 6: `rudis-core` `CoreWorker` lifecycle integration
 
 **Files:**
-- Modify: `crates/rudis-core/src/runtime.rs` (карта: `.superpowers/auto-update/facts/runtime-map.md`, диапазоны `34-55`, `192-372`, `576-691`, `901-1010`), `crates/rudis-core/src/store.rs`, `crates/rudis-server/tests/e2e_core_server.rs` (строка `241`: добавить `..CoreRuntimeConfig::default()`), `crates/rudis-server/tests/e2e_rtc_call.rs` (строка `419`: добавить `..CoreRuntimeConfig::default()`)
-- Create: `crates/rudis-core/tests/updater_runtime.rs`
+- Create: `crates/rudis-core/src/runtime_update.rs` (вынесенная оркестрация обновлений `impl CoreWorker`, чтобы `runtime.rs` не рос сверх лимита 1500 строк), `crates/rudis-core/tests/updater_runtime.rs`
+- Modify: `crates/rudis-core/src/runtime.rs` (карта: `.superpowers/auto-update/facts/runtime-map.md`, диапазоны `34-55`, `84-105`, `192-372`, `435-480`, `576-691`, `901-1010`), `crates/rudis-core/src/store.rs`, `crates/rudis-server/tests/e2e_core_server.rs` (строка `241`: добавить `..CoreRuntimeConfig::default()`), `crates/rudis-server/tests/e2e_rtc_call.rs` (строка `419`: добавить `..CoreRuntimeConfig::default()`)
 
 **Interfaces:**
 - Consumes: Task 5 (`UpdateHttpClient`, `UpdateInstaller`, `NoopUpdateInstaller`, `UpdateUiState`, `UpdateOfferView`, `CoreCommand::*`, `DEFAULT_SERVER_URL`, `current_app_version`, `current_target_platform`).
@@ -351,31 +356,34 @@
 **Review Focus:**
 - Все блокирующие методы `UpdateInstaller` вызываются строго через `tokio::task::spawn_blocking`.
 - Стартовая проверка при `StoredSession` (8 s) + `restore_stored_session`, а также pre-login проверка (5 s) обёрнуты в `tokio::select!` с `shutdown_rx`.
-- При `Mandatory` с сохранённой сессией refresh-токен в `SecretStore` НЕ удаляется; `checked_server_url` НЕ кэшируется при `Mandatory`, `MandatoryUnsupportedPlatform`, сетевой ошибке, таймауте или `5xx`.
-- Single-flight на скачивании (повторный `StartUpdateDownload`/`RetryUpdate` во время `Downloading`/`Verifying`/`Installing` игнорируется); `leave_call` + `force_reset` вызываются ПОСЛЕ успешного `prepare_update` и ДО `notify_restart_ready`; рингтон подавляется при `Mandatory`/`Downloading`/`Verifying`/`Installing`.
+- При `Mandatory` с сохранённой сессией refresh-токен в `SecretStore` НЕ удаляется, а `state.server_url` выставляется в `stored.server_url` (для `RetryUpdate`); `checked_server_url` НЕ кэшируется при `Mandatory`, `MandatoryUnsupportedPlatform`, сетевой ошибке, таймауте или `5xx`.
+- Без сохранённой сессии: `CoreRuntime::with_config` инициализирует `initial_state.server_url = default_server_url` (если задан), а `CoreWorker::run` запускает фоновые стартовую проверку манифеста **и** стартовый `ProbeServerInfo` для `default_server_url` (с отменой по `watch` + `check_generation` при ручном `ProbeServerInfo`/`Login`/`Register`/`GuestLogin` и `shutdown_rx`, чтобы устаревший ответ не перезаписал `server_info`/`auth_error`).
+- Single-flight на скачивании (повторный `StartUpdateDownload`/`RetryUpdate` во время `Downloading`/`Verifying`/`Installing` игнорируется); `leave_call` + `force_reset` вызываются ПОСЛЕ успешного `prepare_update` и ДО `notify_restart_ready`; подавление рингтона при `Mandatory`/`Downloading`/`Verifying`/`Installing` реализовано через `RingtoneMutedNotificationSink<'a>(&'a dyn NotificationSink)` (передаваемый в `call_fsm` из `runtime.rs`) + `notifications.stop_ringtone()` при входе в эти состояния.
+- Обработка `take_last_update_error()` (перевод в `Failed` с очисткой дублирующего `auth_error`/`status_banner` при найденном обновлении) работает одинаково для ветки с `StoredSession` и для фоновой проверки без сессии.
 - Все существующие тесты `rudis-core` продолжают проходить без сетевых обращений благодаря `CoreRuntimeConfig::default()`.
 
 - [ ] **Step 1: Написать падающие интеграционные тесты в `crates/rudis-core/tests/updater_runtime.rs`**
   - Собрать `MockUpdateInstaller` (реализует `UpdateInstaller`, фиксирует вызовы `check_install_target`, `prepare_update`, `notify_restart_ready`, `take_last_update_error`, `cleanup_stale_staging`) и свой локальный axum mock-сервер (внутри `updater_runtime.rs`, т.к. `spawn_runtime_mock` приватен в `sync_store_regressions.rs`).
   - 8 тестов:
     1. `stored_session_mandatory_blocks_auth_and_keeps_secret_optional_allows_login` — при `Mandatory` `auth_phase == LoggedOut`, `restoring_session == false`, секрет в `InMemorySecretStore` сохранён, `can_switch_server == false`; при `Optional` автологин проходит и `update` в `Available { mandatory: false }`.
-    2. `startup_check_fail_open_and_shutdown_cancels_promptly` — 404/503/таймаут не блокируют вход; при висящем манифесте `drop(CoreRuntime)` завершается быстро без зависания.
+    2. `startup_check_fail_open_probes_default_server_and_shutdown_cancels_promptly` — без сессии `initial_state.server_url` равен `default_server_url` и стартовый фоновый `ProbeServerInfo` подтягивает `server_info` (отменяясь при ручном `ProbeServerInfo`/`Login`); 404/503/таймаут не блокируют вход; при висящем манифесте `drop(CoreRuntime)` завершается быстро без зависания.
     3. `manual_login_cancels_startup_check_and_sets_can_switch_server_on_custom_server` — гонка: медленная стартовая проверка на сервере A vs ручной `Login` на сервер B (`check_generation` отбрасывает старый результат, `Mandatory` от B ставит `can_switch_server = true`, не кэшируется в `checked_server_url`).
-    4. `download_verify_prepare_stops_call_and_notifies_restart_ready` — полный цикл `StartUpdateDownload` → прогресс → `prepare_update` → `call_fsm` останавливает звонок/медиа → `ReadyToRestart` + `notify_restart_ready`.
+    4. `download_verify_prepare_mutes_ringtone_stops_call_and_notifies_restart_ready` — полный цикл `StartUpdateDownload` → прогресс (приходящий `CallRinging` не запускает `start_ringtone` через `RingtoneMutedNotificationSink`) → `prepare_update` → `call_fsm` останавливает звонок/медиа → `ReadyToRestart` + `notify_restart_ready`.
     5. `readonly_install_target_selects_windows_installer_or_manual_action` — при `ReadOnlyRequiresElevation` с `installer_url` выбирает `CoreStagedArtifactKind::WindowsInstaller` и обновляет `size_bytes`/`download_host` в `UpdateOfferView`; без `installer_url` скачивает `.zip` и переходит в `ManualActionRequired { archive_path: Some(...) }`; при `Unsupported` сразу `ManualActionRequired { archive_path: None }` без скачивания.
     6. `cancel_download_returns_to_available_and_single_flight_ignores_duplicate_start` — отмена во время `Downloading` возвращает `Available { dismissed: false }`; повторный `StartUpdateDownload` во время загрузки игнорируется.
     7. `retry_update_handles_recovery_rollback_to_idle_and_mandatory_unsupported` — `RetryUpdate` после ошибки перепроверяет манифест: `404`/`UpToDate` → `Idle`, пропавший таргет при mandatory → `MandatoryUnsupported`, валидный манифест → перезапускает загрузку.
     8. `dismiss_update_rules_and_last_update_error_surface` — `DismissUpdate` скрывает optional из `Available`/`Failed`/`ManualActionRequired`, игнорируется на `mandatory && !can_switch_server`, сбрасывает в `Idle` + очищает `checked_server_url` при `mandatory && can_switch_server` (включая `MandatoryUnsupported`); `take_last_update_error` попадает в `auth_error` (или `status_banner`) и дедуплицируется.
 
-- [ ] **Step 2: Интегрировать автообновление в `crates/rudis-core/src/store.rs` и `crates/rudis-core/src/runtime.rs`**
+- [ ] **Step 2: Интегрировать автообновление в `store.rs`, `runtime_update.rs`, `runtime.rs` и обновить `e2e_*` литералы**
   - Добавить `update: UpdateUiState` в `AppState` (`store.rs`) и маппинг в `snapshot()`.
-  - Расширить `CoreRuntimeConfig` (`default()` и `for_desktop()`).
-  - Реализовать в `CoreWorker::run` весь жизненный цикл из §5.4–5.5 спеки (startup `spawn_blocking`, `select!` с `shutdown_rx`, `check_generation`, `checked_server_url`, pre-login check для `Login`/`Register`/`GuestLogin`, single-flight download task с `watch` отменой и троттлингом прогресса `80 ms`, подавление рингтона, `leave_call`/`force_reset` после `prepare_update`).
+  - Расширить `CoreRuntimeConfig` (`default()` и `for_desktop()`), инициализировать `initial_state.server_url = default_server_url` в `CoreRuntime::with_config` при отсутствии сессии.
+  - Вынести оркестрацию обновлений (`impl CoreWorker` методы проверки, фонового стартового `ProbeServerInfo`, скачивания, `RetryUpdate`, `DismissUpdate`, `UpdateTaskEvent`, `RingtoneMutedNotificationSink`) в новый `crates/rudis-core/src/runtime_update.rs`, оставив в `runtime.rs` тонкую маршрутизацию.
+  - Добавить `..CoreRuntimeConfig::default()` в явные литералы `CoreRuntimeConfig` в `crates/rudis-server/tests/e2e_core_server.rs:241` и `crates/rudis-server/tests/e2e_rtc_call.rs:419`.
 
-- [ ] **Step 3: Прогнать все тесты `rudis-core` и закоммитить**
-  - Run: `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo test -p rudis-core -- --test-threads=4`
-  - Expected: все тесты `rudis-core` (включая 8 новых в `updater_runtime` и все старые `sync_store`/`call_fsm`) PASS.
-  - Commit: `git add crates/rudis-core/ && git commit -m "feat(core): integrate auto-update lifecycle into CoreWorker"`
+- [ ] **Step 3: Прогнать все тесты `rudis-core`, проверить компиляцию тестов `rudis-server` и закоммитить**
+  - Run: `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo test -p rudis-core -- --test-threads=4 && flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo check -p rudis-server --tests --features e2e-rtc`
+  - Expected: все тесты `rudis-core` PASS и `rudis-server --tests --features e2e-rtc` компилируется без ошибок.
+  - Commit: `git add crates/rudis-core/ crates/rudis-server/tests/e2e_core_server.rs crates/rudis-server/tests/e2e_rtc_call.rs && git commit -m "feat(core): integrate auto-update lifecycle into CoreWorker"`
 
 ---
 
@@ -389,7 +397,7 @@
 - Consumes: Task 5 (`UpdateUiState`, `UpdateOfferView`, `CoreCommand::{StartUpdateDownload, CancelUpdateDownload, RetryUpdate, DismissUpdate}`, `DEFAULT_SERVER_URL`, `AppStateSnapshot.update`).
 - Produces:
   - `UiAction::RevealPath(String)` в `crates/rudis-ui/src/lib.rs`.
-  - `pub mod update_modal;` с `UpdateModalState` (`new()`, `is_visible(&UpdateUiState) -> bool`, `handle_event(&mut self, event: &UiInputEvent, state: &UpdateUiState, viewport: Viewport) -> Vec<UiAction>`, `render(&mut self, list: &mut DrawList, ts: &mut TextSystem, icons: &mut IconRasterizer, state: &UpdateUiState, viewport: Viewport)`, `desired_cursor(&self, state: &UpdateUiState, pointer: Option<Point>) -> UiCursor`).
+  - `pub mod update_modal;` с `UpdateModalState` (`new()`, `is_visible(&UpdateUiState) -> bool`, `handle_event(&mut self, event: &UiInputEvent, state: &UpdateUiState, viewport: Viewport) -> Vec<UiAction>`, `render(&mut self, list: &mut DrawList, ts: &mut TextSystem, icons: &mut IconRasterizer, state: &UpdateUiState, viewport: Viewport)`, `desired_cursor(&self, state: &UpdateUiState, pointer: Option<(f32, f32)>) -> UiCursor`).
   - `AuthScreenState::user_edited_server_url: bool` + предзаполненный `DEFAULT_SERVER_URL`.
 
 Объём: результатов 2 · тестов 7 · вход ~34k · дифф ~850 строк
@@ -416,14 +424,15 @@
 - [ ] **Step 2: Реализовать `crates/rudis-ui/src/update_modal.rs`**
   - По образцу `confirm_modal.rs` (`Paragraph::new(Wrap::Words)`, `list.push_clip(...)`) и `settings_modal.rs` (`draw_card_with_fill`, `ButtonStyle::{Primary,Secondary,Danger}`, `snap_dp`/`snap_rect`) реализовать все 6 состояний из §7.2 спеки.
 
-- [ ] **Step 3: Интегрировать в `crates/rudis-ui/src/lib.rs` и `crates/rudis-ui/src/auth_screen.rs`**
+- [ ] **Step 3: Интегрировать в `crates/rudis-ui/src/lib.rs`, `crates/rudis-ui/src/auth_screen.rs` и добавить заглушку в `rudis-desktop/src/main.rs`**
   - Добавить `pub mod update_modal;`, `UiAction::RevealPath(String)`, поле `update_modal: UpdateModalState` в `UiApp`, порядок событий в `handle_event`, проверку в `is_any_text_input_focused`, отрисовку и `desired_cursor` в `render`.
-  - Обновить `AuthScreenState` (`user_edited_server_url`, `DEFAULT_SERVER_URL`, `sync_from_snapshot`).
+  - В `AuthScreenState::sync_from_snapshot` (`auth_screen.rs:157-170`): вычислять `returned_from_authenticated` и сбрасывать `self.user_edited_server_url = false` **ДО** проверки `if !self.user_edited_server_url && !snapshot.server_url.trim().is_empty()`, чтобы в кадре разлогина `server_url` сразу обновился из снапшота.
+  - В `crates/rudis-desktop/src/main.rs:676` добавить 1-строчную заглушку `UiAction::RevealPath(_) => {}` до Task 8.
 
-- [ ] **Step 4: Прогнать тесты `rudis-ui` и закоммитить**
-  - Run: `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo test -p rudis-ui -- --test-threads=4`
-  - Expected: все тесты `rudis-ui` (включая `update_modal` и `widgets_auth`) PASS.
-  - Commit: `git add crates/rudis-ui/ && git commit -m "feat(ui): add UpdateModal and prefilled default server URL"`
+- [ ] **Step 4: Прогнать тесты `rudis-ui`, проверить `rudis-desktop` и закоммитить**
+  - Run: `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo test -p rudis-ui -- --test-threads=4 && flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3 env CARGO_TARGET_DIR=/home/reyan/projects/rudis/target CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo check -p rudis-desktop --no-default-features`
+  - Expected: все тесты `rudis-ui` PASS и `rudis-desktop --no-default-features` компилируется.
+  - Commit: `git add crates/rudis-ui/ crates/rudis-desktop/src/main.rs && git commit -m "feat(ui): add UpdateModal and prefilled default server URL"`
 
 ---
 
@@ -449,20 +458,22 @@
 - В `main()` порядок строго: `configure_allocator` → rustls provider → `RUDIS_APP_ROOT` → `init_tracing` → разбор CLI-флагов (`--apply-update` / `--apply-installer` выполняются и выходят ДО `initialize_gui_application()` и `EventLoop::build()`; `--cleanup-update <path>` запускает фоновый поток уборки и продолжает обычный запуск GUI).
 - Все GUI/Core/Tray/Signal ресурсы (`event_loop`, `_signal_guard`, `core`, `tray`, `app`) создаются и дропаются внутри `run_desktop_session(...)` ДО вызова `rudis_platform::updater::finalize_and_restart(prepared)` в `main()`.
 - Во время `UpdateUiState::Verifying | Installing` `WindowEvent::CloseRequested` и `TrayCommand::Quit` игнорируются; при `Mandatory` в `AuthPhase::LoggedOut` `CloseRequested` вызывает `event_loop.exit()` без сворачивания в трей; `DesktopUserEvent::RestartForUpdate(prepared)` сохраняет `pending_update` и вызывает `event_loop.exit()`.
-- `UiAction::RevealPath(path)` открывает родительский каталог (или сам путь, если это каталог) через `rudis_platform` без паник и без прямого `Command::spawn` в `rudis-desktop`.
+- `UiAction::RevealPath(path)` обрабатывается через `self.spawn_reveal_path(path)` на фоновом потоке (по образцу `spawn_open_url` в `main.rs:774-781`), передавая `self.requests_log.sink().clone()` в `rudis_platform::reveal_path(&sink, Path::new(&path))` — без блокирующих syscalls на UI-треде и без `Command::spawn` в `rudis-desktop`.
+- `DesktopLaunchMode`, `parse_cli_args`, `decide_close_action` и `should_ignore_tray_quit` вынесены в `crates/rudis-desktop/src/update_bridge.rs`, чтобы `main.rs` оставался `< 1500` строк.
 
-- [ ] **Step 1: Написать падающие юнит-тесты в `crates/rudis-desktop/src/update_bridge.rs` и `main.rs`**
+- [ ] **Step 1: Написать падающие юнит-тесты в `crates/rudis-desktop/src/main_tests.rs` и `update_bridge.rs`**
   - 5 тестов:
     1. `parse_cli_args_apply_update_and_apply_installer_modes` — парсинг `--apply-update --wait-stdin --source-dir ... --target-dir ... --relaunch` и `--apply-installer --wait-stdin --installer ... --target-dir ... --relaunch`.
     2. `parse_cli_args_cleanup_update_and_smoke_exit_ms` — парсинг `--cleanup-update <path>` (в т.ч. совместно с `--smoke-exit-ms`) и отклонение неполных/неизвестных флагов.
-    3. `close_policy_blocks_during_verifying_and_installing` — чистая функция `decide_close_action(auth_phase, &update_state, tray_available)` возвращает `Ignore` при `Verifying` и `Installing` (как для `CloseRequested`, так и для `TrayCommand::Quit`).
-    4. `close_policy_exits_without_tray_on_mandatory_logged_out` — при `LoggedOut` + `Mandatory` возвращает `Exit`, а при `Authenticated` + `Optional` и доступном трее — `MinimizeToTray`.
-    5. `platform_update_installer_converts_types_and_forwards_restart_event` — проверка конвертации `CoreStagedArtifactKind` / `CoreUpdateTargetAccess` / `CorePreparedUpdate`.
+    3. `close_policy_blocks_during_verifying_and_installing` — `decide_close_action(minimize_to_tray, tray_available, auth_phase, &update_state)` возвращает `CloseAction::Ignore`, а `should_ignore_tray_quit(&update_state)` возвращает `true` для `Verifying` и `Installing` (и `false` для всех остальных состояний, чтобы `TrayCommand::Quit` всегда выходил вне установки).
+    4. `close_policy_exits_without_tray_on_mandatory_logged_out_and_respects_minimize_to_tray` — при `LoggedOut` + `Mandatory` возвращает `CloseAction::Exit` даже при `minimize_to_tray = true && tray_available = true`; при `Authenticated` + `Optional` уважает `minimize_to_tray && tray_available` (сохраняя смысл существующего теста `main_tests.rs:111`).
+    5. `platform_update_installer_converts_types_and_forwards_restart_event` — проверка конвертации `CoreStagedArtifactKind` / `CoreUpdateTargetAccess` / `CorePreparedUpdate` (через `downcast_ref::<PreparedUpdate>().cloned()`).
 
 - [ ] **Step 2: Реализовать `crates/rudis-desktop/src/update_bridge.rs` и расширить `platform_bridges.rs`**
   - Добавить `DesktopUserEvent::RestartForUpdate(rudis_platform::updater::PreparedUpdate)`.
   - Реализовать `PlatformUpdateInstaller` (реализует `rudis_core::UpdateInstaller`, оборачивает `PreparedUpdate` в `CorePreparedUpdate` и отправляет `DesktopUserEvent::RestartForUpdate` через `EventLoopProxy`).
-  - В `process_ui_actions` для `UiAction::RevealPath(path)` вызывать существующий `rudis_platform::reveal_path(Path::new(&path))` (`crates/rudis-platform/src/desktop_request.rs:235`, строго без `Command::spawn` в `rudis-desktop`).
+  - Вынести `DesktopLaunchMode`, `parse_cli_args`, `decide_close_action(minimize_to_tray, tray_available, auth_phase, update_state)` и `should_ignore_tray_quit(update_state)` в `update_bridge.rs`.
+  - В `RudisDesktopApp` (`main.rs`) добавить `spawn_reveal_path(&self, path: String)` по образцу `spawn_open_url` (`main.rs:774-781`), вызывающий `rudis_platform::reveal_path(&sink, Path::new(&path))` на фоновом потоке, и вызвать его из `process_ui_actions` на `UiAction::RevealPath(path)`.
 
 - [ ] **Step 3: Рефакторить `crates/rudis-desktop/src/main.rs` в `run_desktop_session` и подключить CLI/close guards**
   - Вынести создание и запуск `event_loop`, `_signal_guard`, `core` (`CoreRuntime::with_config(..., CoreRuntimeConfig::for_desktop(...))`), `app` в `run_desktop_session(...) -> Result<Option<PreparedUpdate>, ExitCode>`.
@@ -479,28 +490,31 @@
 ### Task 9: `rudis-headless` `UPDATE_SCENES`, layout audit on both viewports, and PNG export
 
 **Files:**
+- Create: `crates/rudis-headless/src/update_scenes.rs` (5 фабрик сцен + `SceneFactory` + `UPDATE_SCENES`, чтобы `lib.rs` оставался `< 1500` строк)
 - Modify: `crates/rudis-headless/src/lib.rs` (карта: `.superpowers/auto-update/facts/headless-lib-map.md`, диапазоны `184-270`, `963-1011`), `crates/rudis-headless/src/main.rs`, `crates/rudis-headless/src/layout_audit.rs` (карта: `.superpowers/auto-update/facts/layout-audit-map.md`, диапазоны `607-720`, `1020-1070`)
 
 **Interfaces:**
 - Consumes: Task 7 (`UpdateUiState`, `UpdateOfferView`, `UiApp`, `AuthScreenState` с `DEFAULT_SERVER_URL`).
 - Produces:
-  - 5 фабрик сцен в `rudis-headless/src/lib.rs`: `scene_update_optional`, `scene_update_mandatory`, `scene_update_downloading`, `scene_update_error`, `scene_update_manual_action`.
-  - `pub const UPDATE_SCENES: &[(&str, fn() -> UiApp)]` (5 записей), не изменяя `STAGE1_SCENES.len() == 12`.
+  - В `crates/rudis-headless/src/update_scenes.rs` (с `pub use` из `lib.rs`): `pub type SceneFactory = fn() -> UiApp;`, 5 фабрик (`scene_update_optional`, `scene_update_mandatory`, `scene_update_downloading`, `scene_update_error`, `scene_update_manual_action`) и `pub const UPDATE_SCENES: &[(&str, SceneFactory)]` (5 записей), не изменяя `STAGE1_SCENES.len() == 12`.
+  - Обновлённая `scene_auth_login()` (`lib.rs:212,224`) с `rudis_core::DEFAULT_SERVER_URL` (`https://rudis.wexy-dev.ru`).
   - Регистрация всех 5 сцен в `NAMED_SCENES`, `build_named_scene` и `run_all_screen_audits()` (на `1280x720@1.0` и `2560x1440@1.333`).
-  - CLI-флаг `--dump-update-scenes <dir>` в `rudis-headless/src/main.rs` для выгрузки 5 сцен + `02-auth-login` на `2560x1440 @ 1.333`.
+  - CLI-флаг `--dump-update-scenes <dir>` в `rudis-headless/src/main.rs` для выгрузки 6 PNG (`5 UPDATE_SCENES + 02-auth-login`) на `2560x1440 @ 1.333` (взаимоисключающий с `--scene` и `--dump-stage1-scenes`, сбрасывается в `--smoke`).
 
 Объём: результатов 2 · тестов 3 · вход ~26k · дифф ~350 строк
 Агенты: implementer ds-low-agentic · reviewer ds-low
 Снимки: update-optional, update-mandatory, update-downloading, update-error, update-manual-action, 02-auth-login (2560x1440 @ 1.333)
 
 **Review Focus:**
-- `STAGE1_SCENES.len() == 12` остаётся нетронутым; тест `cli_args_parse_defaults_and_flags` проходит.
+- `STAGE1_SCENES.len() == 12` остаётся нетронутым; тест `cli_args_parse_defaults_and_flags` проходит (и покрывает `--dump-update-scenes`).
+- `scene_auth_login()` показывает `https://rudis.wexy-dev.ru`, а не старый `chat.wexy-dev.ru`.
 - Все 5 сцен + `02-auth-login` проходят `layout_audit_all_screens_no_text_overflow` с `0` нарушениями на обоих вьюпортах (`1280x720 @ 1.0` и `2560x1440 @ 1.333`), включая длинный `release_notes` и длинный `archive_path` без пробелов.
 - Рендер `rudis-headless` всегда запускается с `LIBGL_ALWAYS_SOFTWARE=1`.
 
-- [ ] **Step 1: Добавить 5 сцен в `crates/rudis-headless/src/lib.rs` и `UPDATE_SCENES` в `main.rs`**
-  - Реализовать `scene_update_optional` (поверх `scene_chat_filled`, длинный многострочный `release_notes`), `scene_update_mandatory` (поверх `scene_auth_login`), `scene_update_downloading` (45%, кнопка «Отмена»), `scene_update_error` (ошибка SHA-256 + «Повторить» / «Выйти»), `scene_update_manual_action` (длинный путь `/home/user/.cache/Rudis/updates/run-9f8e7d6c5b4a/Rudis-0.2.0-linux-x86_64.zip` без пробелов + «Открыть папку»). Состояние модалки в сценах задаётся через `snapshot.update` (`app.apply_snapshot(...)`).
-  - Подключить в `NAMED_SCENES`, `build_named_scene`, `UPDATE_SCENES` и `--dump-update-scenes <dir>`.
+- [ ] **Step 1: Создать `crates/rudis-headless/src/update_scenes.rs`, обновить `lib.rs` и `main.rs`**
+  - В `update_scenes.rs` реализовать `scene_update_optional` (поверх `scene_chat_filled`, длинный многострочный `release_notes`), `scene_update_mandatory` (поверх `scene_auth_login`), `scene_update_downloading` (45%, кнопка «Отмена»), `scene_update_error` (ошибка SHA-256 + «Повторить» / «Выйти»), `scene_update_manual_action` (длинный путь `/home/user/.cache/Rudis/updates/run-9f8e7d6c5b4a/Rudis-0.2.0-linux-x86_64.zip` без пробелов + «Открыть папку») и `pub const UPDATE_SCENES: &[(&str, SceneFactory)]`. Состояние модалки в сценах задаётся через `snapshot.update` (`app.apply_snapshot(...)`).
+  - В `crates/rudis-headless/src/lib.rs`: подключить `pub mod update_scenes;` + `pub use`, обновить `scene_auth_login()` (`:212,224`) на `rudis_core::DEFAULT_SERVER_URL`, зарегистрировать 5 сцен в `NAMED_SCENES` и `build_named_scene`.
+  - В `crates/rudis-headless/src/main.rs`: подключить `--dump-update-scenes <dir>` (выгружает `5 UPDATE_SCENES + 02-auth-login` при `2560x1440 @ 1.333`, взаимоисключающий с `--scene` и `--dump-stage1-scenes`, сбрасывается в `--smoke`) и расширить `cli_args_parse_defaults_and_flags`.
 
 - [ ] **Step 2: Добавить все 5 сцен в `run_all_screen_audits()` (`crates/rudis-headless/src/layout_audit.rs`)**
   - Убедиться, что аудит прогоняет все 5 сцен на `2560x1440 @ 1.333` и `1280x720 @ 1.0` без единого `AuditViolation`.
