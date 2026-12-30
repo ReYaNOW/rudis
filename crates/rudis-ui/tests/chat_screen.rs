@@ -587,13 +587,23 @@ fn emoji_picker_inserts_reaction_and_uses_vendored_set() {
         .expect("🔥 must be present in emoji picker grid");
 
     let actions = app.handle_event(click(fire_rect.x + 10.0, fire_rect.y + 10.0));
+    assert_eq!(actions.len(), 2);
     assert_eq!(
-        actions,
-        vec![UiAction::Core(CoreCommand::ToggleReaction {
+        actions[0],
+        UiAction::Core(CoreCommand::ToggleReaction {
             chat_id,
             message_id: msg_id,
             emoji: fire_emoji.to_string(),
-        })]
+        })
+    );
+    assert!(
+        matches!(
+            &actions[1],
+            UiAction::Core(CoreCommand::UpdateClientSettings(s))
+                if s.recent_emojis.first().map(String::as_str) == Some(fire_emoji)
+        ),
+        "expected UpdateClientSettings with recent emoji, got {:?}",
+        actions[1]
     );
     assert!(app.chat_feed().emoji_picker.is_none());
 }

@@ -721,6 +721,7 @@ impl HttpClient {
     }
 
     pub async fn gif_remove_favorite(&self, gif_key: &str) -> Result<(), HttpError> {
+        validate_gif_key(gif_key)?;
         let url = self.endpoint(&["api", "v1", "gifs", "favorites", gif_key])?;
         self.send_authed_empty(Method::DELETE, url, Option::<&()>::None)
             .await
@@ -1115,6 +1116,21 @@ async fn parse_bytes_response(resp: Response) -> Result<Vec<u8>, HttpError> {
     Ok(bytes.to_vec())
 }
 
+fn validate_gif_key(gif_key: &str) -> Result<(), HttpError> {
+    if gif_key.is_empty()
+        || gif_key.len() > 128
+        || gif_key == "."
+        || gif_key == ".."
+        || gif_key.contains('/')
+        || gif_key.contains('\\')
+    {
+        return Err(HttpError::Validation(format!(
+            "invalid gif_key: {gif_key:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_error_body(status: StatusCode, bytes: &[u8]) -> HttpError {
     if let Ok(api_error) = serde_json::from_slice::<ApiError>(bytes) {
         return HttpError::Api {
@@ -1126,5 +1142,25 @@ fn decode_error_body(status: StatusCode, bytes: &[u8]) -> HttpError {
     HttpError::HttpStatus {
         status: status.as_u16(),
         body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gif_remove_favorite_rejects_invalid_keys() {
+        let client = HttpClient::new("http://127.0.0.1:1").expect("valid client");
+        for bad in ["", ".", "..", "a/b", "a\\b", &"x".repeat(129)] {
+            let err = client
+                .gif_remove_favorite(bad)
+                .await
+                .expect_err("must reject invalid gif_key");
+            assert!(
+                matches!(err, HttpError::Validation(_)),
+                "expected Validation for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

@@ -644,6 +644,12 @@ impl RudisDesktopApp {
         }
     }
 
+    fn flush_pending_ui_commands(&mut self) {
+        for cmd in self.ui.drain_pending_commands() {
+            let _ = self.core.send_command(cmd);
+        }
+    }
+
     fn sync_snapshot_from_core(&mut self) -> bool {
         let snapshot = self.core.snapshot();
         if snapshot.revision == self.last_snapshot_revision {
@@ -655,9 +661,7 @@ impl RudisDesktopApp {
         handle_call_exit_reclamation(&mut self.was_in_call, is_in_call, &mut self.draw_list);
         self.flush_completed_attachment_saves(&snapshot);
         self.ui.apply_snapshot(snapshot);
-        for cmd in self.ui.drain_pending_commands() {
-            let _ = self.core.send_command(cmd);
-        }
+        self.flush_pending_ui_commands();
         self.redraw_needed = true;
         true
     }
@@ -687,6 +691,7 @@ impl RudisDesktopApp {
         let actions = self.ui.handle_event(event);
         self.redraw_needed = true;
         self.process_ui_actions(event_loop, actions);
+        self.flush_pending_ui_commands();
     }
 
     fn process_ui_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<UiAction>) {
@@ -899,10 +904,9 @@ impl RudisDesktopApp {
         self.core.poll_video_frames(&mut self.ui);
 
         let scale = self.current_scale();
-        let Some(runtime) = self.runtime.as_mut() else {
+        let Some(size) = self.runtime.as_ref().map(|r| r.window.inner_size()) else {
             return;
         };
-        let size = runtime.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
         }
@@ -913,7 +917,11 @@ impl RudisDesktopApp {
             &mut self.icons,
             viewport,
         );
+        self.flush_pending_ui_commands();
         let desired_cursor = self.ui.desired_cursor();
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
         if desired_cursor != self.last_cursor {
             runtime.window.set_cursor(map_ui_cursor(desired_cursor));
             self.last_cursor = desired_cursor;
@@ -1255,6 +1263,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             if self.ui.tick_animations(dt) {
                 timer_fired = true;
             }
+            self.flush_pending_ui_commands();
             if let Some(wake) = self.ui.next_animation_wake() {
                 Some(now + wake)
             } else {

@@ -25,8 +25,9 @@ use crate::widgets::{
 };
 use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent, Viewport};
 
-/// Base texture ID for GIF picker preview textures (disjoint from chat feed `0x4000_0000`).
-const GIF_TEX_BASE: u32 = 0x5000_0000;
+/// Base texture ID for GIF picker preview textures
+/// (disjoint from chat feed `0x4000_0000` and call panel `0x5000_0000`).
+const GIF_TEX_BASE: u32 = 0x6000_0000;
 /// Debounce delay before dispatching `CoreCommand::SearchGifs`.
 const GIF_SEARCH_DEBOUNCE_MS: u64 = 300;
 
@@ -55,13 +56,30 @@ pub enum GifSubTab {
     Favorites,
 }
 
-/// Canonical `gif_key` for a Klipy catalog item (URL-safe path segment).
+/// Canonical `gif_key` for a Klipy catalog item (URL-safe path segment, ≤ 64 chars).
 pub fn klipy_gif_key(item: &GifItemDto) -> String {
     let trimmed = item.id.trim();
-    if !trimmed.is_empty() {
+    let valid_id = !trimmed.is_empty()
+        && trimmed.len() <= 58
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+    if valid_id {
         format!("klipy:{trimmed}")
     } else {
-        format!("klipy:{}", item.gif_url.trim())
+        let source = if !trimmed.is_empty() {
+            trimmed
+        } else {
+            item.gif_url.trim()
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in source.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("klipy:url_{hash:016x}")
     }
 }
 
@@ -170,7 +188,7 @@ pub struct GifEmojiPickerState {
     gif_textures: HashMap<String, (TextureId, usize)>,
     gif_anims: HashMap<String, PickerGifAnim>,
     visible_animated_keys: HashSet<String>,
-    requested_preview_keys: HashSet<String>,
+    requested_preview_keys: HashMap<String, bool>,
     pending_free_textures: Vec<TextureId>,
     pending_commands: Vec<CoreCommand>,
     pub layout: GifEmojiPickerLayout,
@@ -202,7 +220,7 @@ impl GifEmojiPickerState {
             gif_textures: HashMap::new(),
             gif_anims: HashMap::new(),
             visible_animated_keys: HashSet::new(),
-            requested_preview_keys: HashSet::new(),
+            requested_preview_keys: HashMap::new(),
             pending_free_textures: Vec::new(),
             pending_commands: Vec::new(),
             layout: GifEmojiPickerLayout::default(),
@@ -246,7 +264,10 @@ impl GifEmojiPickerState {
     }
 
     fn push_initial_gif_loads(snapshot: &AppStateSnapshot, cmds: &mut Vec<CoreCommand>) {
-        if snapshot.gif_items.is_empty() && !snapshot.gif_loading && snapshot.gif_configured {
+        if (!snapshot.gif_query.is_empty()
+            || (snapshot.gif_items.is_empty() && !snapshot.gif_loading))
+            && snapshot.gif_configured
+        {
             cmds.push(CoreCommand::LoadGifTrending);
         }
         if !snapshot.gif_favorites_loaded {
@@ -308,11 +329,13 @@ impl GifEmojiPickerState {
                 Some(GifPreviewState::Ready(_))
             )
         });
-        self.requested_preview_keys.retain(|key| {
-            matches!(
-                snapshot.gif_previews.get(key),
-                Some(GifPreviewState::Loading | GifPreviewState::Ready(_))
-            )
+        self.requested_preview_keys.retain(|key, seen| {
+            if snapshot.gif_previews.contains_key(key) {
+                *seen = true;
+                true
+            } else {
+                !*seen
+            }
         });
     }
 
@@ -328,14 +351,16 @@ impl GifEmojiPickerState {
         let emoji_scroll_active = self.emoji_scroll.tick(dt_secs);
         let search_active = self.search_input.tick_animations(dt_secs);
         let mut search_dispatched = false;
-        if let Some(at) = self.pending_gif_search_at
-            && at.elapsed() >= Duration::from_millis(GIF_SEARCH_DEBOUNCE_MS)
-        {
-            self.pending_gif_search_at = None;
-            let query = self.search_input.value().trim().to_string();
-            self.pending_commands
-                .push(CoreCommand::SearchGifs { query });
-            search_dispatched = true;
+        if let Some(at) = self.pending_gif_search_at {
+            if self.gif_sub_tab == GifSubTab::Favorites {
+                self.pending_gif_search_at = None;
+            } else if at.elapsed() >= Duration::from_millis(GIF_SEARCH_DEBOUNCE_MS) {
+                self.pending_gif_search_at = None;
+                let query = self.search_input.value().trim().to_string();
+                self.pending_commands
+                    .push(CoreCommand::SearchGifs { query });
+                search_dispatched = true;
+            }
         }
         let mut gif_frame_changed = false;
         if dt_secs.is_finite() && dt_secs > 0.0 && !self.visible_animated_keys.is_empty() {
@@ -663,6 +688,7 @@ impl GifEmojiPickerState {
                         && rect_contains(r, *x_dp, *y_dp)
                     {
                         self.gif_sub_tab = GifSubTab::Favorites;
+                        self.pending_gif_search_at = None;
                         self.gif_scroll.set_offset_dp(0.0, s);
                         if !snapshot.gif_favorites_loaded {
                             actions.push(UiAction::Core(CoreCommand::LoadGifFavorites));
@@ -734,7 +760,9 @@ impl GifEmojiPickerState {
                 {
                     let prev = self.search_input.value().to_string();
                     match self.search_input.handle_event(event, sr, ts, s) {
-                        TextInputOutcome::Submitted if is_gifs_tab => {
+                        TextInputOutcome::Submitted
+                            if is_gifs_tab && self.gif_sub_tab != GifSubTab::Favorites =>
+                        {
                             self.pending_gif_search_at = None;
                             self.gif_scroll.set_offset_dp(0.0, s);
                             let query = self.search_input.value().trim().to_string();
@@ -751,7 +779,11 @@ impl GifEmojiPickerState {
                     if self.search_input.value() != prev {
                         if is_gifs_tab {
                             self.gif_scroll.set_offset_dp(0.0, s);
-                            self.pending_gif_search_at = Some(Instant::now());
+                            if self.gif_sub_tab != GifSubTab::Favorites {
+                                self.pending_gif_search_at = Some(Instant::now());
+                            } else {
+                                self.pending_gif_search_at = None;
+                            }
                         } else {
                             self.emoji_scroll.set_offset_dp(0.0, s);
                         }
@@ -1123,8 +1155,10 @@ impl GifEmojiPickerState {
                 None | Some(GifPreviewState::Idle) => {
                     if !item.preview_key.is_empty()
                         && (item.preview_url_req.is_some() || item.attachment_id.is_some())
-                        && self.requested_preview_keys.insert(item.preview_key.clone())
+                        && !self.requested_preview_keys.contains_key(&item.preview_key)
                     {
+                        self.requested_preview_keys
+                            .insert(item.preview_key.clone(), false);
                         self.pending_commands.push(CoreCommand::RequestGifPreview {
                             key: item.preview_key.clone(),
                             url: item.preview_url_req,

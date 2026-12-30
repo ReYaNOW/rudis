@@ -2196,4 +2196,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn gif_favorites_search_stays_local_without_network_command() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, GifSubTab, KeyCode, Modifiers, MouseButtonKind, UiAction, UiInputEvent,
+            Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        populate_test_gif_catalog(&mut app);
+        let snap = app.snapshot().clone();
+        let _ = app.chat_feed_mut().open_gif_picker(&snap);
+        app.chat_feed_mut().picker.gif_sub_tab = GifSubTab::Favorites;
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let sr = app
+            .chat_feed()
+            .picker
+            .layout
+            .search_input_rect
+            .expect("picker search rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: sr.x + 10.0,
+            y_dp: sr.y + 10.0,
+            modifiers: Modifiers::default(),
+        });
+        let text_actions = app.handle_event(UiInputEvent::Text("cat".to_string()));
+        assert!(
+            app.chat_feed().picker.pending_gif_search_at.is_none(),
+            "typing on Favorites must not arm debounced network SearchGifs"
+        );
+        let enter_actions = app.handle_event(UiInputEvent::KeyDown {
+            key: KeyCode::Enter,
+            modifiers: Modifiers::default(),
+        });
+        let _ = app.tick_animations(0.5);
+        let drained = app.drain_pending_commands();
+        assert!(
+            !text_actions
+                .iter()
+                .chain(enter_actions.iter())
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::SearchGifs { .. }))),
+            "Favorites search must not emit SearchGifs via actions"
+        );
+        assert!(
+            !drained
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SearchGifs { .. })),
+            "Favorites search must not emit SearchGifs via pending_commands"
+        );
+    }
+
+    #[test]
+    fn narrow_viewport_center_column_stays_within_window_bounds() {
+        use rudis_ui::Viewport;
+
+        let vp = Viewport::new(400, 720, 1.0);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.members_search_mut().panel_open = true;
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let sidebar_rect = app.sidebar().layout().panel_rect;
+        let composer_rect = app.chat_feed().layout().composer_rect;
+        assert!(
+            sidebar_rect.right() <= 400.0 + 0.5,
+            "sidebar right {} exceeds 400dp viewport",
+            sidebar_rect.right()
+        );
+        assert!(
+            composer_rect.right() <= 400.0 + 0.5,
+            "composer right {} exceeds 400dp viewport",
+            composer_rect.right()
+        );
+    }
 }

@@ -1,8 +1,8 @@
 CREATE TABLE IF NOT EXISTS user_favorite_gifs (
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     gif_key TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
-    attachment_id UUID REFERENCES attachments(id) ON DELETE SET NULL,
+    attachment_id UUID REFERENCES attachments(id) ON DELETE CASCADE,
     gif_url TEXT NOT NULL DEFAULT '',
     preview_url TEXT NOT NULL DEFAULT '',
     width INT NOT NULL DEFAULT 0,

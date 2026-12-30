@@ -697,8 +697,9 @@ impl ChatFeedState {
                                 message_id,
                                 emoji: emoji.to_string(),
                             }));
-                            self.pending_commands
-                                .push(CoreCommand::UpdateClientSettings(next_settings));
+                            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
+                                next_settings,
+                            )));
                         }
                     }
                     self.emoji_picker = None;

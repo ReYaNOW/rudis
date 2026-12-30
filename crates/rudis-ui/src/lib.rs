@@ -608,6 +608,11 @@ impl UiApp {
 
         // Global update modal captures all remaining input while visible.
         if UpdateModalState::is_visible(&self.snapshot.update) {
+            if self.resizing_left || self.resizing_right {
+                self.finish_panel_resize(&mut actions);
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
+            }
             let modal_actions =
                 self.update_modal
                     .handle_event(&event, &self.snapshot.update, self.viewport);
@@ -631,6 +636,11 @@ impl UiApp {
 
         // Settings modal captures all input while open.
         if self.settings_modal.is_open() {
+            if self.resizing_left || self.resizing_right {
+                self.finish_panel_resize(&mut actions);
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
+            }
             let modal_actions = self.settings_modal.handle_event(
                 &event,
                 &self.snapshot,
@@ -647,6 +657,10 @@ impl UiApp {
         }
 
         let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
+        if members_rect.w <= 0.0 && self.resizing_right {
+            self.resizing_right = false;
+            self.hover_resize_right = false;
+        }
         let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
 
         // Keep active panel divider drag captured regardless of pointer position.
@@ -963,21 +977,26 @@ impl UiApp {
     }
 
     fn finish_panel_resize(&mut self, actions: &mut Vec<UiAction>) {
+        let mut changed = false;
         if self.resizing_left {
             self.resizing_left = false;
             if (self.sidebar_width_dp - self.resize_start_width_dp).abs() > 0.01 {
-                let mut next = self.snapshot.settings.clone();
-                next.sidebar_width_dp = Some(self.sidebar_width_dp);
-                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+                changed = true;
             }
         }
         if self.resizing_right {
             self.resizing_right = false;
             if (self.members_width_dp - self.resize_start_width_dp).abs() > 0.01 {
-                let mut next = self.snapshot.settings.clone();
-                next.members_width_dp = Some(self.members_width_dp);
-                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+                changed = true;
             }
+        }
+        if changed {
+            let mut next = self.snapshot.settings.clone();
+            next.sidebar_width_dp = Some(self.sidebar_width_dp);
+            next.members_width_dp = Some(self.members_width_dp);
+            self.snapshot.settings.sidebar_width_dp = next.sidebar_width_dp;
+            self.snapshot.settings.members_width_dp = next.members_width_dp;
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
         }
     }
 
@@ -1020,10 +1039,10 @@ impl UiApp {
                 (sw, mw)
             }
         } else {
-            let max_sidebar = (vw - CENTER_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+            let max_sidebar = (vw - CENTER_MIN_W).clamp(SIDEBAR_MIN_W.min(vw), SIDEBAR_MAX_W);
             (raw_sidebar.min(max_sidebar), 0.0)
         };
-        let center_w = (vw - sidebar_w - members_w).max(CENTER_MIN_W.min(vw));
+        let center_w = (vw - sidebar_w - members_w).max(0.0);
         (
             Rect::new(0.0, 0.0, sidebar_w, vh),
             Rect::new(sidebar_w, 0.0, center_w, vh),

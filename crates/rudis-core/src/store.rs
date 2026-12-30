@@ -33,6 +33,8 @@ pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
 /// Maximum number of simultaneously cached GIF picker preview states.
 pub const MAX_GIF_PREVIEW_COUNT: usize = 120;
+/// In-memory budget for decoded GIF picker previews (96 MiB).
+pub const MAX_GIF_PREVIEW_BYTES: usize = 96 * 1024 * 1024;
 /// Key under which the serialized session refresh token is stored in [`SecretStore`].
 pub const SESSION_SECRET_KEY: &str = "rudis_session_v1";
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
@@ -353,30 +355,57 @@ impl DecodedImageLru {
     }
 }
 
-/// Bounded in-memory LRU cache for GIF picker preview states (≤ 120 entries).
+/// Bounded in-memory LRU cache for GIF picker preview states
+/// (≤ [`MAX_GIF_PREVIEW_COUNT`] entries and ≤ [`MAX_GIF_PREVIEW_BYTES`] bytes).
 #[derive(Clone, Debug)]
 struct GifPreviewCache {
     entries: HashMap<String, (GifPreviewState, u64)>,
+    total_bytes: usize,
     clock: u64,
     max_count: usize,
+    max_bytes: usize,
 }
 
 impl Default for GifPreviewCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            total_bytes: 0,
             clock: 0,
             max_count: MAX_GIF_PREVIEW_COUNT,
+            max_bytes: MAX_GIF_PREVIEW_BYTES,
         }
+    }
+}
+
+fn gif_preview_bytes(state: &GifPreviewState) -> usize {
+    match state {
+        GifPreviewState::Ready(decoded) => decoded.approx_bytes(),
+        GifPreviewState::Idle | GifPreviewState::Loading | GifPreviewState::Failed(_) => 0,
     }
 }
 
 impl GifPreviewCache {
     fn insert(&mut self, key: String, state: GifPreviewState) {
+        let (state, new_bytes) = {
+            let bytes = gif_preview_bytes(&state);
+            if bytes > self.max_bytes {
+                (
+                    GifPreviewState::Failed("GIF preview exceeds memory budget".to_string()),
+                    0,
+                )
+            } else {
+                (state, bytes)
+            }
+        };
+        if let Some((prev, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(gif_preview_bytes(&prev));
+        }
         self.clock = self.clock.saturating_add(1);
         self.entries.insert(key.clone(), (state, self.clock));
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
 
-        while self.entries.len() > self.max_count {
+        while self.entries.len() > self.max_count || self.total_bytes > self.max_bytes {
             let oldest = self
                 .entries
                 .iter()
@@ -386,7 +415,9 @@ impl GifPreviewCache {
             let Some(evict_key) = oldest else {
                 break;
             };
-            self.entries.remove(&evict_key);
+            if let Some((removed, _)) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(gif_preview_bytes(&removed));
+            }
         }
     }
 
@@ -396,6 +427,7 @@ impl GifPreviewCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.total_bytes = 0;
     }
 
     fn as_map(&self) -> HashMap<String, GifPreviewState> {
@@ -1475,5 +1507,45 @@ mod tests {
         assert!(state.gif_query.is_empty());
         assert!(!state.gif_favorites_loaded);
         assert_eq!(state.gif_preview_count(), 0);
+    }
+
+    #[test]
+    fn gif_preview_cache_evicts_oldest_above_byte_limit() {
+        let mut cache = GifPreviewCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_count: 100,
+            max_bytes: 1000,
+        };
+        let make_ready = |size: usize| {
+            GifPreviewState::Ready(Arc::new(DecodedRgba {
+                w: 1,
+                h: 1,
+                has_alpha: true,
+                rgba: vec![0u8; size],
+                frames: Vec::new(),
+            }))
+        };
+
+        cache.insert("a".to_string(), make_ready(400));
+        cache.insert("b".to_string(), make_ready(400));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes, 800);
+
+        // Inserting 400 more bytes exceeds 1000 -> evicts oldest ("a").
+        cache.insert("c".to_string(), make_ready(400));
+        assert!(cache.get("a").is_none());
+        assert!(cache.get("b").is_some());
+        assert!(cache.get("c").is_some());
+        assert_eq!(cache.total_bytes, 800);
+
+        // Single entry exceeding max_bytes is stored as Failed with 0 bytes.
+        cache.insert("huge".to_string(), make_ready(2000));
+        assert!(matches!(
+            cache.get("huge"),
+            Some(GifPreviewState::Failed(_))
+        ));
+        assert_eq!(cache.total_bytes, 800);
     }
 }

@@ -240,6 +240,16 @@ async fn spawn_mock_klipy() -> MockKlipyState {
             }),
         )
         .route(
+            "/media/evil.svg",
+            get(|| async move {
+                (
+                    [(CONTENT_TYPE, "image/svg+xml")],
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
             "/media/{name}",
             get(|State(st): State<MockKlipyState>| async move {
                 st.media_hits.fetch_add(1, Ordering::SeqCst);
@@ -417,7 +427,7 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
 async fn gifs_favorites_crud_and_security(pool: PgPool) {
     let mock = spawn_mock_klipy().await;
     let srv = spawn_server(
-        pool,
+        pool.clone(),
         Some("test-key".to_owned()),
         Some(mock.base_url.clone()),
         vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
@@ -547,4 +557,61 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
         )
         .await;
     assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+    // 7. Negative: proxy rejects image/svg+xml even from an allowlisted host.
+    let svg_url = format!("{}/media/evil.svg", mock.base_url);
+    let encoded_svg = url::form_urlencoded::byte_serialize(svg_url.as_bytes()).collect::<String>();
+    let svg_resp = srv
+        .get(
+            &alice.tokens.access_token,
+            &format!("/api/v1/gifs/proxy?url={encoded_svg}"),
+        )
+        .await;
+    assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 8. Negative: non-GIF attachment_id is rejected in both import_gif and add_favorite_gif.
+    let png_att_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO attachments \
+            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+             size_bytes, storage_rel_path, sha256, orphan_since) \
+         VALUES ($1, $2, $3, NULL, 'image', 'photo.png', 'image/png', 16, 'dummy/photo.png', $4, now())",
+    )
+    .bind(png_att_id)
+    .bind(dm.id)
+    .bind(alice.user.id)
+    .bind([0u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .expect("insert non-gif attachment");
+
+    let imp_non_gif = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: None,
+                attachment_id: Some(png_att_id),
+                title: None,
+            },
+        )
+        .await;
+    assert_eq!(imp_non_gif.status(), StatusCode::BAD_REQUEST);
+
+    let fav_non_gif = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: format!("att:{png_att_id}"),
+                title: "Not a GIF".to_owned(),
+                attachment_id: Some(png_att_id),
+                gif_url: String::new(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(fav_non_gif.status(), StatusCode::BAD_REQUEST);
 }
