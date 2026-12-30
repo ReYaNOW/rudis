@@ -205,17 +205,18 @@ pub fn check_install_target_for_dir(dir: &Path) -> UpdateTargetAccess {
 }
 
 fn is_permission_or_readonly_error(error: &io::Error) -> bool {
-    if matches!(
+    let basic = matches!(
         error.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::EROFS) {
-        return true;
+    {
+        basic || error.raw_os_error() == Some(libc::EROFS)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        basic
+    }
 }
 
 /// Extracts a `.zip` archive into `dest_dir` with default entry and byte limits.
