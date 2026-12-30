@@ -56,6 +56,7 @@ struct HeadlessConfig {
     scale: f32,
     scene: Option<String>,
     dump_stage1_scenes: Option<PathBuf>,
+    dump_update_scenes: Option<PathBuf>,
 }
 
 impl Default for HeadlessConfig {
@@ -67,6 +68,7 @@ impl Default for HeadlessConfig {
             scale: DEFAULT_SCALE,
             scene: None,
             dump_stage1_scenes: None,
+            dump_update_scenes: None,
         }
     }
 }
@@ -143,6 +145,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         } else if arg == "--smoke" {
             config.scene = None;
             config.dump_stage1_scenes = None;
+            config.dump_update_scenes = None;
         } else if arg == "--scene" {
             let value = iter
                 .next()
@@ -157,9 +160,16 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
             config.dump_stage1_scenes = Some(parse_non_empty_dir("--dump-stage1-scenes", &value)?);
         } else if let Some(value) = arg.strip_prefix("--dump-stage1-scenes=") {
             config.dump_stage1_scenes = Some(parse_non_empty_dir("--dump-stage1-scenes", value)?);
+        } else if arg == "--dump-update-scenes" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--dump-update-scenes requires a directory path".to_string())?;
+            config.dump_update_scenes = Some(parse_non_empty_dir("--dump-update-scenes", &value)?);
+        } else if let Some(value) = arg.strip_prefix("--dump-update-scenes=") {
+            config.dump_update_scenes = Some(parse_non_empty_dir("--dump-update-scenes", value)?);
         } else if arg == "--help" || arg == "-h" {
             return Err(format!(
-                "Usage: rudis-headless [--smoke] [--scene <name>] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>\nScenes: {}",
+                "Usage: rudis-headless [--smoke] [--scene <name>] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>\n       rudis-headless --dump-update-scenes <dir>\nScenes: {}",
                 rudis_headless::NAMED_SCENES.join(", ")
             ));
         } else if arg.starts_with('-') {
@@ -172,8 +182,14 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         }
     }
 
-    if config.scene.is_some() && config.dump_stage1_scenes.is_some() {
-        return Err("--scene and --dump-stage1-scenes cannot be combined".to_string());
+    let mode_count = usize::from(config.scene.is_some())
+        + usize::from(config.dump_stage1_scenes.is_some())
+        + usize::from(config.dump_update_scenes.is_some());
+    if mode_count > 1 {
+        return Err(
+            "--scene, --dump-stage1-scenes, and --dump-update-scenes cannot be combined"
+                .to_string(),
+        );
     }
 
     Ok(config)
@@ -201,6 +217,41 @@ fn dump_stage1_scenes(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(written)
 }
 
+fn dump_update_scenes(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
+
+    let mut written = Vec::with_capacity(rudis_headless::UPDATE_SCENES.len() + 1);
+    let auth_path = out_dir.join("02-auth-login.png");
+    let mut auth_app = rudis_headless::scene_auth_login();
+    rudis_headless::render_ui_scene_png(
+        &auth_path,
+        STAGE1_WIDTH,
+        STAGE1_HEIGHT,
+        STAGE1_SCALE,
+        &mut auth_app,
+    )
+    .map_err(|err| format!("failed to render 02-auth-login.png: {err}"))?;
+    written.push(auth_path);
+
+    for &(name, build_scene) in rudis_headless::UPDATE_SCENES {
+        let filename = format!("{name}.png");
+        let path = out_dir.join(&filename);
+        let mut app = build_scene();
+        rudis_headless::render_ui_scene_png(
+            &path,
+            STAGE1_WIDTH,
+            STAGE1_HEIGHT,
+            STAGE1_SCALE,
+            &mut app,
+        )
+        .map_err(|err| format!("failed to render {filename}: {err}"))?;
+        written.push(path);
+    }
+
+    Ok(written)
+}
+
 fn main() {
     let config = match parse_cli_args(std::env::args()) {
         Ok(config) => config,
@@ -212,6 +263,21 @@ fn main() {
 
     if let Some(dir) = config.dump_stage1_scenes.as_deref() {
         match dump_stage1_scenes(dir) {
+            Ok(paths) => {
+                for path in paths {
+                    println!("{}", path.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("rudis-headless failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(dir) = config.dump_update_scenes.as_deref() {
+        match dump_update_scenes(dir) {
             Ok(paths) => {
                 for path in paths {
                     println!("{}", path.display());
@@ -359,6 +425,68 @@ mod tests {
         assert!(parse_cli_args(["rudis-headless".to_string(), "--width=0".to_string()]).is_err());
         assert!(parse_cli_args(["rudis-headless".to_string(), "--scale=nan".to_string()]).is_err());
         assert!(parse_cli_args(["rudis-headless".to_string(), "--unknown".to_string()]).is_err());
+
+        let dump_upd = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--dump-update-scenes".to_string(),
+            "/tmp/rudis-update-ui".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            dump_upd.dump_update_scenes,
+            Some(PathBuf::from("/tmp/rudis-update-ui"))
+        );
+
+        let dump_upd_eq = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--dump-update-scenes=/tmp/rudis-update-ui-eq".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            dump_upd_eq.dump_update_scenes,
+            Some(PathBuf::from("/tmp/rudis-update-ui-eq"))
+        );
+
+        let smoke_reset = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--dump-update-scenes=/tmp/rudis-update-ui".to_string(),
+            "--smoke".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(smoke_reset.dump_update_scenes, None);
+
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--dump-update-scenes".to_string()
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--dump-update-scenes=".to_string()
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--scene=update-optional".to_string(),
+                "--dump-update-scenes=/tmp/out".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--dump-stage1-scenes=/tmp/s1".to_string(),
+                "--dump-update-scenes=/tmp/upd".to_string(),
+            ])
+            .is_err()
+        );
+
         assert_eq!(STAGE1_SCENES.len(), 12);
+        assert_eq!(rudis_headless::UPDATE_SCENES.len(), 5);
     }
 }
