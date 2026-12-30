@@ -20,7 +20,7 @@ use rudis_proto::{
     ChatSyncSummary, ClientWsFrame, ErrorCode, ServerWsFrame, WsTicketResponse,
 };
 use sqlx::{PgConnection, PgPool, Row};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -57,10 +57,49 @@ impl Default for WsHubConfig {
     }
 }
 
-#[derive(Clone, Debug)]
-enum WsOutbound {
-    Frame(ServerWsFrame),
-    Revoke(Uuid),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseReason {
+    SessionRevoked(Uuid),
+    SlowConsumer,
+}
+
+fn signal_close(close_tx: &watch::Sender<Option<CloseReason>>, reason: CloseReason) {
+    close_tx.send_if_modified(|current| match (*current, reason) {
+        (Some(CloseReason::SessionRevoked(_)), _) => false,
+        (Some(CloseReason::SlowConsumer), CloseReason::SlowConsumer) => false,
+        _ => {
+            *current = Some(reason);
+            true
+        }
+    });
+}
+
+type ConnTarget = (
+    mpsc::Sender<ServerWsFrame>,
+    watch::Sender<Option<CloseReason>>,
+);
+
+fn send_targets(targets: Vec<ConnTarget>, frame: ServerWsFrame) {
+    for (tx, close_tx) in targets {
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
+            signal_close(&close_tx, CloseReason::SlowConsumer);
+        }
+    }
+}
+
+fn poll_close_reason(close_rx: &mut watch::Receiver<Option<CloseReason>>) -> Option<CloseReason> {
+    *close_rx.borrow_and_update()
+}
+
+fn pending_handshake_close(
+    state: &AppState,
+    session_id: Uuid,
+    close_rx: &mut watch::Receiver<Option<CloseReason>>,
+) -> Option<CloseReason> {
+    if state.sessions.is_revoked(session_id) {
+        return Some(CloseReason::SessionRevoked(session_id));
+    }
+    poll_close_reason(close_rx)
 }
 
 #[derive(Debug)]
@@ -74,7 +113,8 @@ struct TicketEntry {
 struct ConnEntry {
     user_id: Uuid,
     session_id: Uuid,
-    tx: mpsc::Sender<WsOutbound>,
+    tx: mpsc::Sender<ServerWsFrame>,
+    close_tx: watch::Sender<Option<CloseReason>>,
     chats: HashSet<Uuid>,
     removed_during_handshake: HashSet<Uuid>,
 }
@@ -103,6 +143,13 @@ pub struct WsHub {
     tickets: Mutex<HashMap<[u8; 32], TicketEntry>>,
     inner: Mutex<HubInner>,
 }
+
+type RegisteredConn = (
+    u64,
+    mpsc::Receiver<ServerWsFrame>,
+    watch::Receiver<Option<CloseReason>>,
+    bool,
+);
 
 impl WsHub {
     /// Creates a [`WsHub`] with default spec timings (5s hello, 20s ping, 45s pong, 5s grace).
@@ -175,14 +222,11 @@ impl WsHub {
 
     /// Registers a new connection in `user_conns` and updates presence refcount.
     ///
-    /// Returns `(conn_id, rx, became_online)`.
-    fn register_connection(
-        &self,
-        user_id: Uuid,
-        session_id: Uuid,
-    ) -> Option<(u64, mpsc::Receiver<WsOutbound>, bool)> {
+    /// Returns `(conn_id, rx, close_rx, became_online)`.
+    fn register_connection(&self, user_id: Uuid, session_id: Uuid) -> Option<RegisteredConn> {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
+        let (close_tx, close_rx) = watch::channel(None);
 
         let became_online = {
             let mut guard = self.inner.lock().ok()?;
@@ -192,6 +236,7 @@ impl WsHub {
                     user_id,
                     session_id,
                     tx,
+                    close_tx,
                     chats: HashSet::new(),
                     removed_during_handshake: HashSet::new(),
                 },
@@ -209,7 +254,7 @@ impl WsHub {
             }
         };
 
-        Some((conn_id, rx, became_online))
+        Some((conn_id, rx, close_rx, became_online))
     }
 
     /// Subscribes `conn_id` to `chat_ids` unless concurrently removed during handshake.
@@ -256,15 +301,17 @@ impl WsHub {
 
     /// Broadcasts an ephemeral frame to every connected client.
     fn broadcast_all(&self, frame: ServerWsFrame) {
-        let senders: Vec<mpsc::Sender<WsOutbound>> = {
+        let targets: Vec<ConnTarget> = {
             let Ok(guard) = self.inner.lock() else {
                 return;
             };
-            guard.connections.values().map(|c| c.tx.clone()).collect()
+            guard
+                .connections
+                .values()
+                .map(|c| (c.tx.clone(), c.close_tx.clone()))
+                .collect()
         };
-        for tx in senders {
-            let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
-        }
+        send_targets(targets, frame);
     }
 
     /// Publishes a chat frame to all subscribers of `chat_id`, optionally skipping one user.
@@ -274,7 +321,7 @@ impl WsHub {
         frame: ServerWsFrame,
         exclude_user_id: Option<Uuid>,
     ) {
-        let senders: Vec<mpsc::Sender<WsOutbound>> = {
+        let targets: Vec<ConnTarget> = {
             let Ok(guard) = self.inner.lock() else {
                 return;
             };
@@ -285,12 +332,10 @@ impl WsHub {
                 .iter()
                 .filter_map(|cid| guard.connections.get(cid))
                 .filter(|conn| exclude_user_id != Some(conn.user_id))
-                .map(|conn| conn.tx.clone())
+                .map(|conn| (conn.tx.clone(), conn.close_tx.clone()))
                 .collect()
         };
-        for tx in senders {
-            let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
-        }
+        send_targets(targets, frame);
     }
 
     /// Unregisters a disconnected WS connection and schedules the 5s offline grace if refcount hits 0.
@@ -361,11 +406,34 @@ impl WsHub {
                     .flatten()
                     .or_else(|| Some(Utc::now()));
 
-                    hub.broadcast_all(ServerWsFrame::PresenceChanged {
-                        user_id,
-                        online: false,
-                        last_seen_at,
-                    });
+                    // Re-check under the hub lock in case the user reconnected while SQL ran.
+                    let offline_targets: Option<Vec<ConnTarget>> = {
+                        let Ok(guard) = hub.inner.lock() else {
+                            return;
+                        };
+                        let reconnected = guard
+                            .presence
+                            .get(&user_id)
+                            .is_some_and(|pres| pres.online || pres.active_conns > 0);
+                        (!reconnected).then(|| {
+                            guard
+                                .connections
+                                .values()
+                                .map(|c| (c.tx.clone(), c.close_tx.clone()))
+                                .collect()
+                        })
+                    };
+
+                    if let Some(targets) = offline_targets {
+                        send_targets(
+                            targets,
+                            ServerWsFrame::PresenceChanged {
+                                user_id,
+                                online: false,
+                                last_seen_at,
+                            },
+                        );
+                    }
                 }
             });
         }
@@ -394,7 +462,7 @@ impl EventHub for WsHub {
 
     fn publish_user_event(&self, user_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let senders: Vec<mpsc::Sender<WsOutbound>> = {
+            let targets: Vec<ConnTarget> = {
                 let Ok(guard) = self.inner.lock() else {
                     return;
                 };
@@ -404,12 +472,10 @@ impl EventHub for WsHub {
                 conn_ids
                     .iter()
                     .filter_map(|cid| guard.connections.get(cid))
-                    .map(|conn| conn.tx.clone())
+                    .map(|conn| (conn.tx.clone(), conn.close_tx.clone()))
                     .collect()
             };
-            for tx in senders {
-                let _ = tx.try_send(WsOutbound::Frame(frame.clone()));
-            }
+            send_targets(targets, frame);
         })
     }
 
@@ -460,7 +526,7 @@ impl EventHub for WsHub {
                 return;
             }
             let revoked_set: HashSet<Uuid> = session_ids.into_iter().collect();
-            let targets: Vec<(mpsc::Sender<WsOutbound>, Uuid)> = {
+            let targets: Vec<(watch::Sender<Option<CloseReason>>, Uuid)> = {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
@@ -472,9 +538,9 @@ impl EventHub for WsHub {
                     let matching = guard.connections.get(&conn_id).and_then(|c| {
                         revoked_set
                             .contains(&c.session_id)
-                            .then(|| (c.tx.clone(), c.session_id, c.chats.clone()))
+                            .then(|| (c.close_tx.clone(), c.session_id, c.chats.clone()))
                     });
-                    if let Some((tx, sid, chats)) = matching {
+                    if let Some((close_tx, sid, chats)) = matching {
                         // Detach from all chat fan-out immediately so no more chat events reach it.
                         for chat_id in chats {
                             if let Some(set) = guard.chat_conns.get_mut(&chat_id) {
@@ -487,14 +553,14 @@ impl EventHub for WsHub {
                         if let Some(conn) = guard.connections.get_mut(&conn_id) {
                             conn.chats.clear();
                         }
-                        out.push((tx, sid));
+                        out.push((close_tx, sid));
                     }
                 }
                 out
             };
 
-            for (tx, sid) in targets {
-                let _ = tx.try_send(WsOutbound::Revoke(sid));
+            for (close_tx, sid) in targets {
+                signal_close(&close_tx, CloseReason::SessionRevoked(sid));
             }
         })
     }
@@ -631,6 +697,23 @@ async fn send_ws_error_and_close(socket: &mut WebSocket, code: ErrorCode, messag
     let _ = socket.send(Message::Close(None)).await;
 }
 
+async fn handle_close_reason(socket: &mut WebSocket, reason: CloseReason) {
+    match reason {
+        CloseReason::SessionRevoked(sid) => {
+            let _ = send_ws_frame(socket, &ServerWsFrame::SessionRevoked { session_id: sid }).await;
+            let _ = socket.send(Message::Close(None)).await;
+        }
+        CloseReason::SlowConsumer => {
+            send_ws_error_and_close(
+                socket,
+                ErrorCode::ServiceUnavailable,
+                "slow consumer: reconnect to resync",
+            )
+            .await;
+        }
+    }
+}
+
 async fn recv_hello_frame(
     socket: &mut WebSocket,
     timeout: Duration,
@@ -725,12 +808,45 @@ struct SnapshotSyncResult {
 async fn load_sync_snapshot(
     pool: &PgPool,
     user_id: Uuid,
+    session_id: Uuid,
     client_cursors: &BTreeMap<Uuid, i64>,
 ) -> Result<SnapshotSyncResult, AppError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
+
+    let session_row = sqlx::query(
+        "SELECT s.revoked_at, s.expires_at, u.disabled_at, u.deleted_at \
+         FROM sessions s \
+         JOIN users u ON u.id = s.user_id \
+         WHERE s.id = $1 AND s.user_id = $2",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "session not found"))?;
+
+    let revoked_at: Option<DateTime<Utc>> = session_row.try_get("revoked_at")?;
+    if revoked_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::SessionRevoked,
+            "session has been revoked",
+        ));
+    }
+    let expires_at: DateTime<Utc> = session_row.try_get("expires_at")?;
+    if expires_at <= Utc::now() {
+        return Err(AppError::new(ErrorCode::Unauthorized, "session expired"));
+    }
+    let disabled_at: Option<DateTime<Utc>> = session_row.try_get("disabled_at")?;
+    let deleted_at: Option<DateTime<Utc>> = session_row.try_get("deleted_at")?;
+    if disabled_at.is_some() || deleted_at.is_some() {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "account is inactive",
+        ));
+    }
 
     let chat_rows = sqlx::query(
         "SELECT cm.chat_id, cm.joined_event_seq, cm.last_read_seq, \
@@ -932,11 +1048,19 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     }
 
     // 3. STRICT ORDERING: subscribe(buffer) BEFORE DB snapshot!
-    let Some((conn_id, mut rx, became_online)) = hub.register_connection(user_id, session_id)
+    let Some((conn_id, mut rx, mut close_rx, became_online)) =
+        hub.register_connection(user_id, session_id)
     else {
         send_ws_error_and_close(&mut socket, ErrorCode::InternalError, "ws hub unavailable").await;
         return;
     };
+
+    // Close the TOCTOU window between verify_ws_session_active and register_connection.
+    if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
+        handle_close_reason(&mut socket, reason).await;
+        hub.unregister_connection(conn_id);
+        return;
+    }
 
     // Pre-subscribe to currently active chats so any live event committed during
     // the snapshot is buffered in `rx` and never lost in the gap.
@@ -964,6 +1088,12 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     };
     hub.subscribe_conn_chats(conn_id, &pre_chats);
 
+    if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
+        handle_close_reason(&mut socket, reason).await;
+        hub.unregister_connection(conn_id);
+        return;
+    }
+
     if became_online {
         hub.broadcast_all(ServerWsFrame::PresenceChanged {
             user_id,
@@ -972,17 +1102,28 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         });
     }
 
-    // 4. Consistent DB snapshot + catch-up replay.
-    let snapshot = match load_sync_snapshot(&state.pool, user_id, &cursors).await {
+    // 4. Consistent DB snapshot + catch-up replay (also re-verifies session active in DB).
+    let snapshot = match load_sync_snapshot(&state.pool, user_id, session_id, &cursors).await {
         Ok(s) => s,
         Err(err) => {
+            if err.0.code == ErrorCode::SessionRevoked {
+                state.sessions.mark_revoked(&[session_id]);
+                handle_close_reason(&mut socket, CloseReason::SessionRevoked(session_id)).await;
+            } else {
+                send_ws_error_and_close(&mut socket, err.0.code, &err.0.message).await;
+            }
             hub.unregister_connection(conn_id);
-            send_ws_error_and_close(&mut socket, err.0.code, &err.0.message).await;
             return;
         }
     };
     hub.subscribe_conn_chats(conn_id, &snapshot.chat_ids);
     hub.finish_handshake(conn_id);
+
+    if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
+        handle_close_reason(&mut socket, reason).await;
+        hub.unregister_connection(conn_id);
+        return;
+    }
 
     // 5. Send HelloAck + replay frames.
     let hello_ack = ServerWsFrame::HelloAck {
@@ -996,6 +1137,11 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     }
 
     for frame in &snapshot.replay_frames {
+        if let Some(reason) = poll_close_reason(&mut close_rx) {
+            handle_close_reason(&mut socket, reason).await;
+            hub.unregister_connection(conn_id);
+            return;
+        }
         if !send_ws_frame(&mut socket, frame).await {
             hub.unregister_connection(conn_id);
             return;
@@ -1003,26 +1149,20 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     }
 
     // 6. Flush buffered live events, deduplicating persistent events <= snapshot_last_event_seq.
-    while let Ok(outbound) = rx.try_recv() {
-        match outbound {
-            WsOutbound::Revoke(sid) => {
-                let _ = send_ws_frame(
-                    &mut socket,
-                    &ServerWsFrame::SessionRevoked { session_id: sid },
-                )
-                .await;
-                let _ = socket.send(Message::Close(None)).await;
-                hub.unregister_connection(conn_id);
-                return;
-            }
-            WsOutbound::Frame(frame) => {
-                if should_deliver_buffered_frame(&frame, &snapshot.snapshot_cursors)
-                    && !send_ws_frame(&mut socket, &frame).await
-                {
-                    hub.unregister_connection(conn_id);
-                    return;
-                }
-            }
+    loop {
+        if let Some(reason) = poll_close_reason(&mut close_rx) {
+            handle_close_reason(&mut socket, reason).await;
+            hub.unregister_connection(conn_id);
+            return;
+        }
+        let Ok(frame) = rx.try_recv() else {
+            break;
+        };
+        if should_deliver_buffered_frame(&frame, &snapshot.snapshot_cursors)
+            && !send_ws_frame(&mut socket, &frame).await
+        {
+            hub.unregister_connection(conn_id);
+            return;
         }
     }
 
@@ -1034,7 +1174,20 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     let mut last_pong = Instant::now();
 
     loop {
+        if let Some(reason) = poll_close_reason(&mut close_rx) {
+            handle_close_reason(&mut socket, reason).await;
+            break;
+        }
         tokio::select! {
+            changed = close_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                if let Some(reason) = poll_close_reason(&mut close_rx) {
+                    handle_close_reason(&mut socket, reason).await;
+                    break;
+                }
+            }
             _ = ping_interval.tick() => {
                 if last_pong.elapsed() >= hub.config.pong_timeout {
                     let _ = socket.send(Message::Close(None)).await;
@@ -1045,19 +1198,15 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                 }
             }
             outbound = rx.recv() => {
+                if let Some(reason) = poll_close_reason(&mut close_rx) {
+                    handle_close_reason(&mut socket, reason).await;
+                    break;
+                }
                 match outbound {
-                    Some(WsOutbound::Frame(frame)) => {
+                    Some(frame) => {
                         if !send_ws_frame(&mut socket, &frame).await {
                             break;
                         }
-                    }
-                    Some(WsOutbound::Revoke(sid)) => {
-                        let _ = send_ws_frame(
-                            &mut socket,
-                            &ServerWsFrame::SessionRevoked { session_id: sid },
-                        ).await;
-                        let _ = socket.send(Message::Close(None)).await;
-                        break;
                     }
                     None => break,
                 }
@@ -1240,5 +1389,95 @@ mod tests {
         assert!(!should_deliver_buffered_frame(&old_ev, &cursors));
         assert!(should_deliver_buffered_frame(&new_ev, &cursors));
         assert!(should_deliver_buffered_frame(&ephemeral, &cursors));
+    }
+
+    #[tokio::test]
+    async fn full_channel_triggers_slow_consumer_and_revoke_never_drops() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = Arc::new(WsHub::new(pool));
+        let (user_id, session_id, chat_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (conn_id, _rx, mut close_rx, _) = hub.register_connection(user_id, session_id).unwrap();
+        hub.subscribe_conn_chats(conn_id, &[chat_id]);
+
+        for seq in 1..=CONN_CHANNEL_CAPACITY {
+            let frame = ServerWsFrame::ChatUpdated {
+                chat_id,
+                event_seq: seq as i64,
+                title: None,
+            };
+            hub.publish_chat_event(chat_id, frame).await;
+        }
+        assert_eq!(poll_close_reason(&mut close_rx), None);
+
+        let overflow = ServerWsFrame::ChatUpdated {
+            chat_id,
+            event_seq: (CONN_CHANNEL_CAPACITY + 1) as i64,
+            title: None,
+        };
+        hub.publish_chat_event(chat_id, overflow).await;
+        assert_eq!(
+            poll_close_reason(&mut close_rx),
+            Some(CloseReason::SlowConsumer)
+        );
+
+        hub.revoke_sessions(user_id, vec![session_id]).await;
+        assert_eq!(
+            poll_close_reason(&mut close_rx),
+            Some(CloseReason::SessionRevoked(session_id))
+        );
+        hub.publish_user_event(user_id, ServerWsFrame::Typing { chat_id, user_id })
+            .await;
+        assert_eq!(
+            poll_close_reason(&mut close_rx),
+            Some(CloseReason::SessionRevoked(session_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_grace_skips_offline_broadcast_if_reconnected_during_sql() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sql_started = Arc::new(tokio::sync::Notify::new());
+        let release_sql = Arc::new(tokio::sync::Notify::new());
+        let (started_tx, release_rx) = (Arc::clone(&sql_started), Arc::clone(&release_sql));
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                started_tx.notify_one();
+                release_rx.notified().await;
+                drop(stream);
+            }
+            drop(listener);
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy(&format!("postgres://u:p@{addr}/db"))
+            .unwrap();
+        let cfg = WsHubConfig {
+            presence_grace: Duration::from_millis(20),
+            ..WsHubConfig::default()
+        };
+        let hub = Arc::new(WsHub::with_config(pool, cfg));
+        let (user_a, user_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_, mut obs_rx, _, _) = hub.register_connection(user_b, Uuid::new_v4()).unwrap();
+        let (conn_a1, _, _, _) = hub.register_connection(user_a, Uuid::new_v4()).unwrap();
+
+        hub.unregister_connection(conn_a1);
+        tokio::time::timeout(Duration::from_secs(2), sql_started.notified())
+            .await
+            .unwrap();
+        let (_, _, _, became_online) = hub.register_connection(user_a, Uuid::new_v4()).unwrap();
+        assert!(became_online);
+        release_sql.notify_one();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(matches!(
+            obs_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(hub.online_user_ids_sync().contains(&user_a));
     }
 }

@@ -1440,11 +1440,11 @@ async fn reconciler_activated_at_grace_twirp_404_and_readyz_degraded(pool: PgPoo
 
     // Past 30s grace: Twirp 500 (LiveKit error) must NOT end active call,
     // whereas Twirp 404 (not_found) is treated as 0 participants and ends the call!
-    sqlx::query("UPDATE calls SET activated_at = now() - interval '35 seconds' WHERE id = $1")
+    sqlx::query("WITH c AS (UPDATE calls SET activated_at = now() - interval '35 seconds' WHERE id = $1) UPDATE call_participants SET joined_at = now() - interval '35 seconds' WHERE call_id = $1")
         .bind(started.call.id)
         .execute(&pool)
         .await
-        .expect("backdate activated_at");
+        .expect("backdate call timestamps");
     srv.livekit
         .set_room_server_error(&started.call.livekit_room);
     assert_eq!(

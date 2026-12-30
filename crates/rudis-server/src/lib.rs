@@ -1,6 +1,7 @@
 //! Pure-Rust backend server library for Rudis.
 
 pub mod auth;
+pub mod calls_reconciler;
 pub mod config;
 pub mod livekit;
 pub mod routes_admin;

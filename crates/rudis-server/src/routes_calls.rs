@@ -1,14 +1,10 @@
-//! Call lifecycle REST endpoints, internal LiveKit webhook handler, and 30s call reconciler.
-
-use std::collections::HashSet;
-use std::time::Duration;
+//! Call lifecycle REST endpoints and internal LiveKit webhook handler.
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use chrono::{DateTime, Utc};
 use rudis_proto::{
     ApiError, CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus,
     CallSummaryDto, CallTokenResponse, ChatKind, ErrorCode, ServerWsFrame, StartCallRequest,
@@ -20,18 +16,15 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{ApiJson, AppError, AuthUser};
+pub use crate::calls_reconciler::{
+    CALL_ACTIVE_GRACE_SECS, CALL_RECONCILE_INTERVAL, CALL_RINGING_TIMEOUT_SECS, ReconcileReport,
+    reconcile_calls_once, should_evict_missing_participant, spawn_call_reconciler,
+};
 use crate::livekit::{
     CALL_TOKEN_TTL_SECS, LiveKitWebhookEvent, generate_room_token, parse_call_id_from_room,
     room_name_for_call, verify_webhook_signature,
 };
 use crate::routes_chats::require_active_member;
-
-/// Ringing timeout before the reconciler ends an unanswered DM call (45 seconds).
-pub const CALL_RINGING_TIMEOUT_SECS: i64 = 45;
-/// Grace window from `COALESCE(activated_at, started_at)` before reconciler checks LiveKit (30s).
-pub const CALL_ACTIVE_GRACE_SECS: i64 = 30;
-/// Background reconciler cadence (30 seconds).
-pub const CALL_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Optional JSON extractor: accepts an empty body as `T::default()`, while rejecting
 /// malformed non-empty JSON with `400 BadRequest`.
@@ -65,14 +58,6 @@ where
     }
 }
 
-/// Summary returned by [`reconcile_calls_once`] for logging and tests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReconcileReport {
-    pub timed_out_ringing: u64,
-    pub ended_active: u64,
-    pub updated_active: u64,
-}
-
 async fn ensure_livekit_healthy(state: &AppState) -> Result<(), AppError> {
     if state.livekit.is_healthy().await {
         Ok(())
@@ -84,7 +69,7 @@ async fn ensure_livekit_healthy(state: &AppState) -> Result<(), AppError> {
     }
 }
 
-fn parse_call_kind(raw: &str) -> CallKind {
+pub(crate) fn parse_call_kind(raw: &str) -> CallKind {
     if raw == "dm" {
         CallKind::Dm
     } else {
@@ -92,7 +77,7 @@ fn parse_call_kind(raw: &str) -> CallKind {
     }
 }
 
-fn parse_call_status(raw: &str) -> CallStatus {
+pub(crate) fn parse_call_status(raw: &str) -> CallStatus {
     match raw {
         "ringing" => CallStatus::Ringing,
         "active" => CallStatus::Active,
@@ -118,7 +103,7 @@ pub const fn should_end_call(kind: CallKind, status: CallStatus, remaining_joine
     }
 }
 
-async fn load_call_participants(
+pub(crate) async fn load_call_participants(
     conn: &mut PgConnection,
     call_id: Uuid,
 ) -> Result<Vec<CallParticipantDto>, AppError> {
@@ -147,7 +132,10 @@ async fn load_call_participants(
     Ok(out)
 }
 
-async fn load_call_dto(conn: &mut PgConnection, call_id: Uuid) -> Result<CallDto, AppError> {
+pub(crate) async fn load_call_dto(
+    conn: &mut PgConnection,
+    call_id: Uuid,
+) -> Result<CallDto, AppError> {
     let row = sqlx::query(
         "SELECT id, chat_id, kind, status, livekit_room, started_by, \
                 started_at, activated_at, ended_at, end_reason \
@@ -178,7 +166,7 @@ async fn load_call_dto(conn: &mut PgConnection, call_id: Uuid) -> Result<CallDto
     })
 }
 
-fn call_summary_from_dto(call: &CallDto) -> CallSummaryDto {
+pub(crate) fn call_summary_from_dto(call: &CallDto) -> CallSummaryDto {
     CallSummaryDto {
         id: call.id,
         chat_id: call.chat_id,
@@ -501,16 +489,20 @@ async fn upsert_group_participant(
     session_id: Uuid,
     with_video: bool,
 ) -> Result<(), AppError> {
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO call_participants \
          (call_id, user_id, session_id, state, muted, deafened, camera_on, joined_at, left_at) \
          VALUES ($1, $2, $3, 'joined', FALSE, FALSE, $4, now(), NULL) \
          ON CONFLICT (call_id, user_id) DO UPDATE \
          SET session_id = EXCLUDED.session_id, \
              state = 'joined', \
+             muted = CASE WHEN call_participants.state = 'joined' THEN call_participants.muted ELSE FALSE END, \
+             deafened = CASE WHEN call_participants.state = 'joined' THEN call_participants.deafened ELSE FALSE END, \
              camera_on = EXCLUDED.camera_on, \
-             joined_at = COALESCE(call_participants.joined_at, now()), \
-             left_at = NULL",
+             joined_at = CASE WHEN call_participants.state = 'joined' THEN COALESCE(call_participants.joined_at, now()) ELSE now() END, \
+             left_at = NULL \
+         WHERE call_participants.state != 'joined' \
+            OR call_participants.session_id = EXCLUDED.session_id",
     )
     .bind(call_id)
     .bind(user_id)
@@ -518,6 +510,13 @@ async fn upsert_group_participant(
     .bind(with_video)
     .execute(&mut *conn)
     .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "call belongs to a different session",
+        ));
+    }
     Ok(())
 }
 
@@ -1240,225 +1239,6 @@ async fn apply_room_finished(state: &AppState, call_id: Uuid) -> Result<(), AppE
         .await;
 
     Ok(())
-}
-
-/// Executes one full pass of call reconciliation:
-/// 1. Ends `ringing` calls older than 45 seconds (`end_reason = 'timeout'`).
-/// 2. Reconciles `active` calls older than 30 seconds from `COALESCE(activated_at, started_at)`
-///    against LiveKit `ListParticipants` (Twirp `404` -> 0 participants; transport/5xx -> skip).
-pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, AppError> {
-    let mut report = ReconcileReport::default();
-
-    // 1. 45s ringing timeout.
-    let stale_ringing: Vec<(Uuid, Uuid, String)> = sqlx::query(
-        "SELECT id, chat_id, livekit_room \
-         FROM calls \
-         WHERE status = 'ringing' \
-           AND started_at < now() - make_interval(secs => $1)",
-    )
-    .bind(CALL_RINGING_TIMEOUT_SECS as f64)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .filter_map(|row| {
-        Some((
-            row.try_get("id").ok()?,
-            row.try_get("chat_id").ok()?,
-            row.try_get("livekit_room").ok()?,
-        ))
-    })
-    .collect();
-
-    for (call_id, chat_id, livekit_room) in stale_ringing {
-        let mut tx = state.pool.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE calls \
-             SET status = 'ended', ended_at = now(), end_reason = 'timeout' \
-             WHERE id = $1 AND status = 'ringing' \
-             RETURNING id",
-        )
-        .bind(call_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if updated.is_some() {
-            sqlx::query(
-                "UPDATE call_participants \
-                 SET state = 'left', left_at = now() \
-                 WHERE call_id = $1 AND state IN ('ringing', 'joined')",
-            )
-            .bind(call_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-
-            if let Err(err) = state.livekit.delete_room(&livekit_room).await {
-                tracing::warn!(room = %livekit_room, error = %err, "livekit delete_room failed on ringing timeout");
-            }
-            state
-                .events
-                .publish_chat_event(
-                    chat_id,
-                    ServerWsFrame::CallEnded {
-                        call_id,
-                        chat_id,
-                        end_reason: Some("timeout".to_owned()),
-                    },
-                )
-                .await;
-            report.timed_out_ringing = report.timed_out_ringing.saturating_add(1);
-        }
-    }
-
-    // 2. Active calls past 30s grace from COALESCE(activated_at, started_at).
-    let active_candidates: Vec<(Uuid, Uuid, String)> = sqlx::query(
-        "SELECT id, chat_id, livekit_room \
-         FROM calls \
-         WHERE status = 'active' \
-           AND COALESCE(activated_at, started_at) < now() - make_interval(secs => $1)",
-    )
-    .bind(CALL_ACTIVE_GRACE_SECS as f64)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .filter_map(|row| {
-        Some((
-            row.try_get("id").ok()?,
-            row.try_get("chat_id").ok()?,
-            row.try_get("livekit_room").ok()?,
-        ))
-    })
-    .collect();
-
-    for (call_id, chat_id, livekit_room) in active_candidates {
-        let live_identities = match state.livekit.list_participants(&livekit_room).await {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!(
-                    call_id = %call_id,
-                    room = %livekit_room,
-                    error = %err,
-                    "reconciler skipping active call because LiveKit is unavailable"
-                );
-                continue;
-            }
-        };
-        let live_set: HashSet<String> = live_identities.into_iter().collect();
-
-        let mut tx = state.pool.begin().await?;
-        let Some(row) = sqlx::query(
-            "SELECT kind, status, COALESCE(activated_at, started_at) AS ref_time \
-             FROM calls \
-             WHERE id = $1 \
-             FOR UPDATE",
-        )
-        .bind(call_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            continue;
-        };
-
-        let kind = parse_call_kind(&row.try_get::<String, _>("kind")?);
-        let status = parse_call_status(&row.try_get::<String, _>("status")?);
-        let ref_time: DateTime<Utc> = row.try_get("ref_time")?;
-        if status != CallStatus::Active
-            || Utc::now().signed_duration_since(ref_time).num_seconds() < CALL_ACTIVE_GRACE_SECS
-        {
-            continue;
-        }
-
-        let participants = load_call_participants(&mut tx, call_id).await?;
-        let mut changed = false;
-        for p in &participants {
-            if p.state == CallParticipantState::Joined && !live_set.contains(&p.user_id.to_string())
-            {
-                sqlx::query(
-                    "UPDATE call_participants \
-                     SET state = 'left', left_at = now() \
-                     WHERE call_id = $1 AND user_id = $2 AND state = 'joined'",
-                )
-                .bind(call_id)
-                .bind(p.user_id)
-                .execute(&mut *tx)
-                .await?;
-                changed = true;
-            }
-        }
-
-        let updated_participants = load_call_participants(&mut tx, call_id).await?;
-        let remaining_joined = updated_participants
-            .iter()
-            .filter(|p| p.state == CallParticipantState::Joined)
-            .count();
-
-        if should_end_call(kind, CallStatus::Active, remaining_joined) {
-            sqlx::query(
-                "UPDATE calls \
-                 SET status = 'ended', ended_at = now(), end_reason = 'reconciler_empty' \
-                 WHERE id = $1 AND status = 'active'",
-            )
-            .bind(call_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-
-            if let Err(err) = state.livekit.delete_room(&livekit_room).await {
-                tracing::warn!(room = %livekit_room, error = %err, "livekit delete_room failed on reconciler end");
-            }
-            state
-                .events
-                .publish_chat_event(
-                    chat_id,
-                    ServerWsFrame::CallEnded {
-                        call_id,
-                        chat_id,
-                        end_reason: Some("reconciler_empty".to_owned()),
-                    },
-                )
-                .await;
-            report.ended_active = report.ended_active.saturating_add(1);
-        } else if changed {
-            let call = load_call_dto(&mut tx, call_id).await?;
-            tx.commit().await?;
-
-            let summary = call_summary_from_dto(&call);
-            state
-                .events
-                .publish_chat_event(
-                    chat_id,
-                    ServerWsFrame::CallUpdated {
-                        call: Box::new(summary),
-                        accepted_session_id: None,
-                    },
-                )
-                .await;
-            report.updated_active = report.updated_active.saturating_add(1);
-        }
-    }
-
-    Ok(report)
-}
-
-/// Spawns the background call reconciler (runs immediately on startup + every 30 seconds).
-pub fn spawn_call_reconciler(state: AppState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(CALL_RECONCILE_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            match reconcile_calls_once(&state).await {
-                Ok(rep) => {
-                    if rep.timed_out_ringing > 0 || rep.ended_active > 0 || rep.updated_active > 0 {
-                        tracing::info!(?rep, "call reconciler pass completed");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = ?err, "call reconciler pass failed");
-                }
-            }
-        }
-    })
 }
 
 #[cfg(test)]
