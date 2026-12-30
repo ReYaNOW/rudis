@@ -1,0 +1,731 @@
+//! Unit & interaction tests for Task 17: call panel (adaptive grid, speaking
+//! border, 0–200% local volume popover, video frame texture reuse), incoming DM
+//! overlay, group call banner, in-focus PTT/Mute hotkeys, and Settings modal
+//! (Profile + guest upgrade, Audio & Video, Notifications & Tray, Admin RBAC).
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use rudis_core::traits::{MediaDevice, VoiceMode};
+use rudis_core::ui_contract::{
+    ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
+    ConnectionQuality, CoreCommand, IncomingCallState, WsConnectionState,
+};
+use rudis_draw::{DrawCmd, DrawList, QuadKind, Rect, palette};
+use rudis_proto::{
+    AdminOverviewDto, AdminSettingsDto, CallKind, CallParticipantDto, CallParticipantState,
+    CallStatus, CallSummaryDto, ChatKind, ChatMemberRole, UserDto, UserKind,
+};
+use rudis_text::{IconRasterizer, TextSystem};
+use rudis_ui::{
+    ElementState, KeyCode, Modifiers, MouseButtonKind, SettingsTab, UiAction, UiApp, UiInputEvent,
+    UiVideoFrame, VideoSlot, Viewport,
+};
+use uuid::Uuid;
+
+fn test_viewport() -> Viewport {
+    Viewport::new(1600, 960, 1.0)
+}
+
+fn render_once(app: &mut UiApp) -> DrawList {
+    let mut ts = TextSystem::without_fallback();
+    let mut icons = IconRasterizer::new(1.0);
+    let mut list = DrawList::new();
+    app.render(&mut list, &mut ts, &mut icons, test_viewport());
+    list
+}
+
+fn click_at(app: &mut UiApp, x: f32, y: f32) -> Vec<UiAction> {
+    let mut actions = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Pressed,
+        x_dp: x,
+        y_dp: y,
+        modifiers: Modifiers::default(),
+    });
+    actions.extend(app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: x,
+        y_dp: y,
+        modifiers: Modifiers::default(),
+    }));
+    actions
+}
+
+fn rect_center(r: Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+fn base_snapshot(is_admin: bool, kind: UserKind) -> AppStateSnapshot {
+    let now = Utc::now();
+    let me_id = Uuid::from_u128(1);
+    let group_id = Uuid::from_u128(10);
+    AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ws_state: WsConnectionState::Connected,
+        me: Some(UserDto {
+            id: me_id,
+            username: if kind == UserKind::Registered {
+                Some("sergey".to_string())
+            } else {
+                None
+            },
+            display_name: "Сергей".to_string(),
+            kind,
+            is_admin,
+            disabled_at: None,
+            created_at: now,
+            last_seen_at: Some(now),
+        }),
+        chats: vec![ChatSummaryView {
+            id: group_id,
+            kind: ChatKind::Group,
+            title: "Игровая и код".to_string(),
+            raw_title: Some("Игровая и код".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 3,
+            my_role: Some(ChatMemberRole::Owner),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: Some(now),
+            active_call_id: None,
+        }],
+        selected_chat_id: Some(group_id),
+        audio_inputs: vec![MediaDevice {
+            id: "mic-1".to_string(),
+            name: "USB Mic".to_string(),
+            is_default: true,
+        }],
+        audio_outputs: vec![MediaDevice {
+            id: "out-1".to_string(),
+            name: "Headphones".to_string(),
+            is_default: true,
+        }],
+        cameras: vec![MediaDevice {
+            id: "cam-1".to_string(),
+            name: "C920 Webcam".to_string(),
+            is_default: true,
+        }],
+        ..AppStateSnapshot::default()
+    }
+}
+
+#[test]
+fn call_grid_layout_speaking_border_and_volume_popover() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    let me_id = Uuid::from_u128(1);
+    let oleg_id = Uuid::from_u128(2);
+    let alex_id = Uuid::from_u128(3);
+    let group_id = Uuid::from_u128(10);
+
+    snap.connection_quality = ConnectionQuality {
+        rtt_ms: Some(14),
+        loss_pct: 0.0,
+        transport: "UDP mux".to_string(),
+    };
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(99),
+        chat_id: group_id,
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: oleg_id,
+                display_name: "Олег".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                speaking: true,
+                local_volume: 1.0,
+            },
+            CallParticipantView {
+                user_id: alex_id,
+                display_name: "Алексей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: true,
+                deafened: false,
+                camera_on: false,
+                speaking: true, // muted -> must NOT show speaking border
+                local_volume: 0.8,
+            },
+            CallParticipantView {
+                user_id: me_id,
+                display_name: "Сергей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+            },
+        ],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(oleg_id),
+        version: 1,
+        width: 8,
+        height: 4,
+        premul_rgba: Arc::from(vec![128u8; 8 * 4 * 4]),
+    });
+
+    let list = render_once(&mut app);
+    let layout = app.call_panel().call_layout().clone();
+    assert_eq!(layout.tile_rects.len(), 3);
+    // Speaking border for Олег uses palette::SUCCESS.
+    let success_arr = [
+        palette::SUCCESS.r,
+        palette::SUCCESS.g,
+        palette::SUCCESS.b,
+        palette::SUCCESS.a,
+    ];
+    assert!(
+        list.quads().iter().any(|q| {
+            q.kind() == QuadKind::Rounded && q.params[5] > 0.0 && q.color == success_arr
+        })
+    );
+    // Video frame drawn via DrawList::image with a TextureId.
+    let img_quads: Vec<_> = list
+        .quads()
+        .iter()
+        .filter(|q| q.kind() == QuadKind::Image)
+        .collect();
+    assert!(!img_quads.is_empty(), "expected video frame image quad");
+
+    // Click Олег's volume pill -> opens popover.
+    let (_, vol_rect) = layout
+        .volume_btn_rects
+        .iter()
+        .find(|(uid, _)| *uid == oleg_id)
+        .copied()
+        .expect("oleg volume button");
+    let (vx, vy) = rect_center(vol_rect);
+    let _ = click_at(&mut app, vx, vy);
+    assert!(app.call_panel().volume_popover.is_some());
+
+    // Re-render to compute popover slider rect, then click 75% across slider -> ~1.5 (150%).
+    let _ = render_once(&mut app);
+    let slider = app
+        .call_panel()
+        .call_layout()
+        .popover_slider_rect
+        .expect("volume slider rect");
+    let target_x = slider.x + slider.w * 0.75;
+    let target_y = slider.y + slider.h * 0.5;
+    let actions = click_at(&mut app, target_x, target_y);
+    let vol_cmd = actions.iter().find_map(|a| match a {
+        UiAction::Core(CoreCommand::SetPeerVolume { user_id, gain }) => Some((*user_id, *gain)),
+        _ => None,
+    });
+    let (uid, gain) = vol_cmd.expect("SetPeerVolume command");
+    assert_eq!(uid, oleg_id);
+    assert!((gain - 1.5).abs() <= 0.02, "expected ~1.5 gain, got {gain}");
+
+    // Collapse button collapses the call panel and closes the popover.
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    assert!(app.call_panel().volume_popover.is_none());
+    let collapse = app.call_panel().call_layout().collapse_btn_rect;
+    let (cx, cy) = rect_center(collapse);
+    let _ = click_at(&mut app, cx, cy);
+    assert!(app.call_panel().collapsed);
+}
+
+#[test]
+fn incoming_dm_overlay_and_group_banner_actions() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    let group_id = Uuid::from_u128(10);
+    let group_call_id = Uuid::from_u128(500);
+    let dm_call_id = Uuid::from_u128(600);
+
+    snap.active_calls_by_chat.insert(
+        group_id,
+        CallSummaryDto {
+            id: group_call_id,
+            chat_id: group_id,
+            kind: CallKind::Group,
+            status: CallStatus::Active,
+            started_by: Uuid::from_u128(2),
+            started_at: Utc::now(),
+            participants: vec![CallParticipantDto {
+                user_id: Uuid::from_u128(2),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                joined_at: Some(Utc::now()),
+            }],
+        },
+    );
+    snap.incoming_call = Some(IncomingCallState {
+        call_id: dm_call_id,
+        chat_id: Uuid::from_u128(22),
+        caller_id: Uuid::from_u128(4),
+        caller_name: "Макс".to_string(),
+        with_video: true,
+        received_at: Utc::now(),
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // 1. Incoming DM overlay actions: Accept audio, Accept video, Decline.
+    let inc = app.call_panel().incoming_layout().clone();
+    let (ax, ay) = rect_center(inc.accept_audio_rect);
+    let acts = click_at(&mut app, ax, ay);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::AcceptCall {
+        call_id: dm_call_id,
+        with_video: false,
+    })));
+
+    let (vx, vy) = rect_center(inc.accept_video_rect);
+    let acts = click_at(&mut app, vx, vy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::AcceptCall {
+        call_id: dm_call_id,
+        with_video: true,
+    })));
+
+    let (dx, dy) = rect_center(inc.decline_rect);
+    let acts = click_at(&mut app, dx, dy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::DeclineCall {
+        call_id: dm_call_id,
+    })));
+
+    // 2. Group banner join actions (with and without video).
+    let ban = app.call_panel().banner_layout().clone();
+    let (jx, jy) = rect_center(ban.join_audio_rect);
+    let acts = click_at(&mut app, jx, jy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::JoinCall {
+        call_id: group_call_id,
+        with_video: false,
+    })));
+
+    let (jvx, jvy) = rect_center(ban.join_video_rect);
+    let acts = click_at(&mut app, jvx, jvy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::JoinCall {
+        call_id: group_call_id,
+        with_video: true,
+    })));
+
+    // Negative case: when livekit_degraded == true, Join and Accept are blocked,
+    // while Decline remains allowed.
+    let mut degraded = snap;
+    degraded.livekit_degraded = true;
+    app.apply_snapshot(degraded);
+    let _ = render_once(&mut app);
+    let acts = click_at(&mut app, ax, ay);
+    assert!(
+        acts.is_empty(),
+        "Accept must be disabled when livekit_degraded"
+    );
+    let acts = click_at(&mut app, jx, jy);
+    assert!(
+        acts.is_empty(),
+        "Join must be disabled when livekit_degraded"
+    );
+    let acts = click_at(&mut app, dx, dy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::DeclineCall {
+        call_id: dm_call_id,
+    })));
+}
+
+#[test]
+fn in_focus_ptt_and_mute_hotkey_commands() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    snap.settings.ptt_key = "KeyV".to_string();
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(99),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    // 1. KeyDown V -> SetPttActive(true); repeated KeyDown V -> suppressed.
+    let a1 = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(a1, vec![UiAction::Core(CoreCommand::SetPttActive(true))]);
+    let a_repeat = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert!(a_repeat.is_empty(), "repeated KeyDown must not re-emit PTT");
+    let a2 = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(a2, vec![UiAction::Core(CoreCommand::SetPttActive(false))]);
+
+    // 2. Mute hotkey M toggles mute; repeat suppressed until KeyUp.
+    let m1 = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(m1, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
+    let m_rep = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert!(m_rep.is_empty(), "repeated KeyDown M must be suppressed");
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+
+    // 3. Negative case: when composer TextInput has focus, V and M do NOT fire hotkeys.
+    app.chat_feed_mut().composer.set_focused(true);
+    let blocked_v = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !blocked_v
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::SetPttActive(_)))),
+        "PTT must not fire while typing in composer"
+    );
+    let blocked_m = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !blocked_m
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::SetMuted(_)))),
+        "Mute hotkey must not fire while typing in composer"
+    );
+
+    // 4. Negative case: losing window focus releases held PTT and blocks hotkeys.
+    app.chat_feed_mut().composer.set_focused(false);
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    let blur = app.handle_event(UiInputEvent::FocusChanged(false));
+    assert!(blur.contains(&UiAction::Core(CoreCommand::SetWindowFocused(false))));
+    assert!(blur.contains(&UiAction::Core(CoreCommand::SetPttActive(false))));
+    let unfocused_m = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        unfocused_m.is_empty(),
+        "hotkeys must not fire when unfocused"
+    );
+}
+
+#[test]
+fn settings_profile_guest_upgrade_form() {
+    let snap = base_snapshot(false, UserKind::Guest);
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Profile, &snap);
+    let _ = render_once(&mut app);
+
+    let layout = app.settings_modal().layout().clone();
+    let submit = layout
+        .upgrade_submit_rect
+        .expect("guest upgrade submit button");
+
+    // Negative case: empty username / short password must not emit UpgradeGuest.
+    let (sx, sy) = rect_center(submit);
+    let acts = click_at(&mut app, sx, sy);
+    assert!(acts.is_empty());
+    assert!(app.settings_modal().upgrade_error.is_some());
+
+    // Valid guest upgrade emits CoreCommand::UpgradeGuest.
+    app.settings_modal_mut()
+        .upgrade_username
+        .set_value("maks_new");
+    app.settings_modal_mut()
+        .upgrade_password
+        .set_value("strongpass123");
+    app.settings_modal_mut()
+        .upgrade_display_name
+        .set_value("Максим");
+    let acts = click_at(&mut app, sx, sy);
+    assert_eq!(
+        acts,
+        vec![UiAction::Core(CoreCommand::UpgradeGuest {
+            username: "maks_new".to_string(),
+            password: "strongpass123".to_string(),
+            display_name: Some("Максим".to_string()),
+        })]
+    );
+
+    // Negative case: registered user does NOT see the guest upgrade form.
+    let reg_snap = base_snapshot(false, UserKind::Registered);
+    app.apply_snapshot(reg_snap);
+    let _ = render_once(&mut app);
+    assert!(app.settings_modal().layout().upgrade_submit_rect.is_none());
+}
+
+#[test]
+fn settings_audio_video_vad_ptt_controls() {
+    let snap = base_snapshot(false, UserKind::Registered);
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let init = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    assert!(init.contains(&UiAction::Core(CoreCommand::RefreshDevices)));
+    let _ = render_once(&mut app);
+
+    let layout = app.settings_modal().layout().clone();
+    // 1. Clicking VAD slider emits SetVadThreshold AND synced UpdateClientSettings.
+    let slider = layout.vad_slider_rect.expect("vad slider");
+    let (vx, vy) = rect_center(slider);
+    let acts = click_at(&mut app, vx, vy);
+    let vad_val = acts.iter().find_map(|a| match a {
+        UiAction::Core(CoreCommand::SetVadThreshold(db)) => Some(*db),
+        _ => None,
+    });
+    let db = vad_val.expect("SetVadThreshold");
+    assert!(
+        (-40.0..=-30.0).contains(&db),
+        "mid slider should be ~-35 dB, got {db}"
+    );
+    let synced = acts.iter().find_map(|a| match a {
+        UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s.clone()),
+        _ => None,
+    });
+    let s_view = synced.expect("UpdateClientSettings");
+    assert_eq!(s_view.vad_threshold, db);
+    assert_eq!(s_view.voice_mode, VoiceMode::Vad { threshold_db: db });
+
+    // 2. Switching to PTT mode emits SetVoiceMode(PushToTalk).
+    let (px, py) = rect_center(layout.ptt_mode_rect.expect("ptt mode btn"));
+    let acts = click_at(&mut app, px, py);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::SetVoiceMode(
+        VoiceMode::PushToTalk { active: false }
+    ))));
+
+    // 3. Mic test & camera preview toggle commands.
+    let (mx, my) = rect_center(layout.mic_test_rect.expect("mic test btn"));
+    let acts = click_at(&mut app, mx, my);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::SetMicTest(true))));
+
+    let (cx, cy) = rect_center(layout.camera_preview_rect.expect("camera preview btn"));
+    let acts = click_at(&mut app, cx, cy);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::SetCameraPreview(true))));
+
+    // 4. Negative case: when device lists are empty, mic test / camera preview cannot start.
+    let mut empty_snap = snap;
+    empty_snap.audio_inputs.clear();
+    empty_snap.audio_outputs.clear();
+    empty_snap.cameras.clear();
+    app.apply_snapshot(empty_snap);
+    let _ = render_once(&mut app);
+    let empty_layout = app.settings_modal().layout().clone();
+    let (mx, my) = rect_center(empty_layout.mic_test_rect.expect("mic test btn"));
+    assert!(click_at(&mut app, mx, my).is_empty());
+    let (cx, cy) = rect_center(empty_layout.camera_preview_rect.expect("cam btn"));
+    assert!(click_at(&mut app, cx, cy).is_empty());
+}
+
+#[test]
+fn settings_admin_tab_hidden_for_non_admin_and_visible_for_admin() {
+    // 1. Non-admin: Admin tab must NOT appear in nav_tabs and select_tab(Admin) must be refused.
+    let non_admin = base_snapshot(false, UserKind::Registered);
+    let mut app = UiApp::new();
+    app.apply_snapshot(non_admin.clone());
+    let init = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Admin, &non_admin);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
+    assert!(
+        !init
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminLoadOverview)))
+    );
+    let _ = render_once(&mut app);
+    assert!(
+        !app.settings_modal()
+            .layout()
+            .nav_tabs
+            .iter()
+            .any(|(t, _)| *t == SettingsTab::Admin),
+        "Admin tab must be completely hidden for non-admin"
+    );
+
+    // 2. Admin: Admin tab IS visible, clickable, and emits admin commands.
+    let mut admin_snap = base_snapshot(true, UserKind::Registered);
+    let now = Utc::now();
+    admin_snap.admin_overview = Some(AdminOverviewDto {
+        settings: AdminSettingsDto {
+            require_invite_code: true,
+            allow_guest_join: true,
+            max_attachment_bytes: 100 * 1024 * 1024,
+            updated_at: now,
+        },
+        static_invite_code: "RUDIS-SECRET".to_string(),
+        total_users: 4,
+        active_users: 4,
+        online_users: 2,
+        active_calls: 1,
+        storage_bytes: 1024 * 1024,
+    });
+    app.apply_snapshot(admin_snap.clone());
+    let _ = render_once(&mut app);
+    let admin_tab_rect = app
+        .settings_modal()
+        .layout()
+        .nav_tabs
+        .iter()
+        .find(|(t, _)| *t == SettingsTab::Admin)
+        .map(|(_, r)| *r)
+        .expect("Admin tab must be visible for admin");
+    let (tx, ty) = rect_center(admin_tab_rect);
+    let acts = click_at(&mut app, tx, ty);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Admin);
+    assert!(acts.contains(&UiAction::Core(CoreCommand::AdminLoadOverview)));
+
+    let _ = render_once(&mut app);
+    let copy_r = app
+        .settings_modal()
+        .layout()
+        .admin_copy_static_rect
+        .expect("copy static invite button");
+    let (cx, cy) = rect_center(copy_r);
+    let acts = click_at(&mut app, cx, cy);
+    assert!(acts.contains(&UiAction::CopyToClipboard("RUDIS-SECRET".to_string())));
+
+    // 3. Losing is_admin while modal is open immediately kicks user off Admin tab.
+    let mut demoted = admin_snap;
+    if let Some(me) = demoted.me.as_mut() {
+        me.is_admin = false;
+    }
+    app.apply_snapshot(demoted);
+    assert_eq!(
+        app.settings_modal().active_tab(),
+        SettingsTab::Profile,
+        "losing is_admin must immediately leave Admin tab"
+    );
+}
+
+#[test]
+fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.cameras.clear();
+    snap.livekit_degraded = true;
+    let oleg_id = Uuid::from_u128(2);
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(77),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![CallParticipantView {
+            user_id: oleg_id,
+            display_name: "Олег".to_string(),
+            state: CallParticipantState::Joined,
+            muted: false,
+            deafened: false,
+            camera_on: true,
+            speaking: false,
+            local_volume: 1.0,
+        }],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+
+    // Frame v1 uploads once and allocates one TextureId.
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(oleg_id),
+        version: 1,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![200u8; 4 * 4 * 4]),
+    });
+    let list1 = render_once(&mut app);
+    let tid1 = app
+        .video_textures()
+        .texture_id(VideoSlot::Remote(oleg_id))
+        .expect("allocated TextureId");
+    let uploads1 = list1
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture(u) if u.tex == tid1))
+        .count();
+    assert_eq!(uploads1, 1);
+
+    // Re-rendering same version emits ZERO redundant texture uploads.
+    let list2 = render_once(&mut app);
+    let uploads2 = list2
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture(u) if u.tex == tid1))
+        .count();
+    assert_eq!(uploads2, 0);
+
+    // Frame v2 reuses the exact same TextureId and uploads once.
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(oleg_id),
+        version: 2,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![50u8; 4 * 4 * 4]),
+    });
+    let list3 = render_once(&mut app);
+    assert_eq!(
+        app.video_textures().texture_id(VideoSlot::Remote(oleg_id)),
+        Some(tid1)
+    );
+    let uploads3 = list3
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture(u) if u.tex == tid1))
+        .count();
+    assert_eq!(uploads3, 1);
+
+    // Camera toggle button in active call is disabled when no cameras are present.
+    let cam_btn = app
+        .call_panel()
+        .call_layout()
+        .camera_btn_rect
+        .expect("camera button rect");
+    let (cx, cy) = rect_center(cam_btn);
+    let acts = click_at(&mut app, cx, cy);
+    assert!(
+        acts.is_empty(),
+        "camera toggle must be disabled when cameras list is empty"
+    );
+}
