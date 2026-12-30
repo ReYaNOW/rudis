@@ -5,7 +5,8 @@
 //! notifier / tray host, [`TrayHandle`] degrades cleanly to an inactive no-op
 //! handle without errors or panics.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, mpsc};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -15,6 +16,19 @@ const QUIT_ITEM_ID: &str = "rudis.tray.quit";
 const SHOW_ITEM_LABEL: &str = "Открыть Rudis";
 const QUIT_ITEM_LABEL: &str = "Выйти";
 const DEFAULT_ICON_SIZE: u32 = 16;
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct TrayDispatchSlot {
+    tx: mpsc::Sender<TrayCommand>,
+    show_id: MenuId,
+    quit_id: MenuId,
+    on_wake: Option<WakeCallback>,
+}
+
+static TRAY_DISPATCH_SLOT: Mutex<Option<(u64, TrayDispatchSlot)>> = Mutex::new(None);
+static TRAY_DISPATCH_INIT: Once = Once::new();
+static TRAY_DISPATCH_NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Commands triggered from the system tray icon or its context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,18 +44,15 @@ pub enum TrayCommand {
 /// stays inactive (`is_active() == false`) and all methods are safe no-ops.
 pub struct TrayHandle {
     icon: Option<TrayIcon>,
-    show_id: MenuId,
-    quit_id: MenuId,
     base_tooltip: String,
-    wake_rx: Option<mpsc::Receiver<TrayCommand>>,
-    has_custom_handlers: bool,
+    rx: Option<mpsc::Receiver<TrayCommand>>,
+    dispatch_token: Option<u64>,
 }
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
-        if self.has_custom_handlers {
-            MenuEvent::set_event_handler(None);
-            TrayIconEvent::set_event_handler(Option::<fn(TrayIconEvent)>::None);
+        if let Some(token) = self.dispatch_token.take() {
+            clear_dispatch_slot(token);
         }
     }
 }
@@ -77,30 +88,7 @@ impl TrayHandle {
     /// Creates a tray handle honoring an explicit headless override in addition
     /// to the process-wide headless policy.
     pub fn new_with_headless(headless: bool, tooltip: impl Into<String>) -> Self {
-        let base_tooltip = tooltip.into();
-        let show_id = MenuId::new(SHOW_ITEM_ID);
-        let quit_id = MenuId::new(QUIT_ITEM_ID);
-
-        if headless || crate::is_headless() {
-            return Self {
-                icon: None,
-                show_id,
-                quit_id,
-                base_tooltip,
-                wake_rx: None,
-                has_custom_handlers: false,
-            };
-        }
-
-        let icon = try_build_tray_icon(&base_tooltip, &show_id, &quit_id);
-        Self {
-            icon,
-            show_id,
-            quit_id,
-            base_tooltip,
-            wake_rx: None,
-            has_custom_handlers: false,
-        }
+        Self::new_internal(headless, tooltip, None)
     }
 
     /// Creates a wake-enabled tray handle honoring an explicit headless override
@@ -113,45 +101,61 @@ impl TrayHandle {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        Self::new_internal(headless, tooltip, Some(Arc::new(on_wake)))
+    }
+
+    fn inactive(base_tooltip: String) -> Self {
+        Self {
+            icon: None,
+            base_tooltip,
+            rx: None,
+            dispatch_token: None,
+        }
+    }
+
+    fn new_internal(
+        headless: bool,
+        tooltip: impl Into<String>,
+        on_wake: Option<WakeCallback>,
+    ) -> Self {
         let base_tooltip = tooltip.into();
+        if headless || crate::is_headless() {
+            return Self::inactive(base_tooltip);
+        }
+
+        ensure_tray_trampolines_installed();
+        Self::new_active_with_builder(base_tooltip, on_wake, try_build_tray_icon)
+    }
+
+    fn new_active_with_builder<B>(
+        base_tooltip: String,
+        on_wake: Option<WakeCallback>,
+        build_icon: B,
+    ) -> Self
+    where
+        B: FnOnce(&str, &MenuId, &MenuId) -> Option<TrayIcon>,
+    {
         let show_id = MenuId::new(SHOW_ITEM_ID);
         let quit_id = MenuId::new(QUIT_ITEM_ID);
+        let (tx, rx) = mpsc::channel::<TrayCommand>();
+        let token = install_dispatch_slot(TrayDispatchSlot {
+            tx,
+            show_id: show_id.clone(),
+            quit_id: quit_id.clone(),
+            on_wake,
+        });
 
-        if headless || crate::is_headless() {
-            return Self {
-                icon: None,
-                show_id,
-                quit_id,
-                base_tooltip,
-                wake_rx: None,
-                has_custom_handlers: false,
-            };
-        }
-
-        let icon = try_build_tray_icon(&base_tooltip, &show_id, &quit_id);
+        let icon = build_icon(&base_tooltip, &show_id, &quit_id);
         if icon.is_none() {
-            return Self {
-                icon: None,
-                show_id,
-                quit_id,
-                base_tooltip,
-                wake_rx: None,
-                has_custom_handlers: false,
-            };
+            clear_dispatch_slot(token);
+            return Self::inactive(base_tooltip);
         }
-
-        let (rx, menu_handler, icon_handler) =
-            build_wake_handlers(show_id.clone(), quit_id.clone(), Arc::new(on_wake));
-        MenuEvent::set_event_handler(Some(Arc::new(menu_handler)));
-        TrayIconEvent::set_event_handler(Some(icon_handler));
 
         Self {
             icon,
-            show_id,
-            quit_id,
             base_tooltip,
-            wake_rx: Some(rx),
-            has_custom_handlers: true,
+            rx: Some(rx),
+            dispatch_token: Some(token),
         }
     }
 
@@ -162,21 +166,7 @@ impl TrayHandle {
 
     /// Polls for the next pending tray command, if any.
     pub fn poll_command(&self) -> Option<TrayCommand> {
-        if let Some(rx) = &self.wake_rx {
-            return rx.try_recv().ok();
-        }
-        self.icon.as_ref()?;
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if let Some(cmd) = map_menu_event(&event, &self.show_id, &self.quit_id) {
-                return Some(cmd);
-            }
-        }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let Some(cmd) = map_tray_icon_event(&event) {
-                return Some(cmd);
-            }
-        }
-        None
+        self.rx.as_ref()?.try_recv().ok()
     }
 
     /// Updates the tray tooltip text when active.
@@ -200,6 +190,69 @@ impl TrayHandle {
     }
 }
 
+fn ensure_tray_trampolines_installed() {
+    TRAY_DISPATCH_INIT.call_once(|| {
+        MenuEvent::set_event_handler(Some(Arc::new(dispatch_menu_event)));
+        TrayIconEvent::set_event_handler(Some(dispatch_tray_icon_event));
+    });
+}
+
+fn install_dispatch_slot(slot: TrayDispatchSlot) -> u64 {
+    let token = TRAY_DISPATCH_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut guard = TRAY_DISPATCH_SLOT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *guard = Some((token, slot));
+    token
+}
+
+fn clear_dispatch_slot(token: u64) {
+    let mut guard = TRAY_DISPATCH_SLOT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if guard.as_ref().is_some_and(|(stored, _)| *stored == token) {
+        *guard = None;
+    }
+}
+
+fn dispatch_menu_event(event: MenuEvent) {
+    let on_wake = {
+        let guard = TRAY_DISPATCH_SLOT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.as_ref().and_then(|(_, slot)| {
+            let cmd = map_menu_event(&event, &slot.show_id, &slot.quit_id)?;
+            if slot.tx.send(cmd).is_ok() {
+                slot.on_wake.clone()
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(wake) = on_wake {
+        wake();
+    }
+}
+
+fn dispatch_tray_icon_event(event: TrayIconEvent) {
+    let on_wake = {
+        let guard = TRAY_DISPATCH_SLOT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.as_ref().and_then(|(_, slot)| {
+            let cmd = map_tray_icon_event(&event)?;
+            if slot.tx.send(cmd).is_ok() {
+                slot.on_wake.clone()
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(wake) = on_wake {
+        wake();
+    }
+}
+
 fn map_menu_event(event: &MenuEvent, show_id: &MenuId, quit_id: &MenuId) -> Option<TrayCommand> {
     if event.id == *show_id {
         Some(TrayCommand::ShowWindow)
@@ -216,48 +269,6 @@ fn map_tray_icon_event(event: &TrayIconEvent) -> Option<TrayCommand> {
     } else {
         None
     }
-}
-
-fn dispatch_tray_command(
-    tx: &Mutex<mpsc::Sender<TrayCommand>>,
-    on_wake: &(dyn Fn() + Send + Sync),
-    cmd: TrayCommand,
-) {
-    let sent = tx
-        .lock()
-        .ok()
-        .is_some_and(|sender| sender.send(cmd).is_ok());
-    if sent {
-        on_wake();
-    }
-}
-
-fn build_wake_handlers(
-    show_id: MenuId,
-    quit_id: MenuId,
-    on_wake: Arc<dyn Fn() + Send + Sync>,
-) -> (
-    mpsc::Receiver<TrayCommand>,
-    impl Fn(MenuEvent) + Send + Sync + 'static,
-    impl Fn(TrayIconEvent) + Send + Sync + 'static,
-) {
-    let (tx, rx) = mpsc::channel::<TrayCommand>();
-    let menu_tx = Arc::new(Mutex::new(tx));
-    let icon_tx = Arc::clone(&menu_tx);
-    let menu_wake = Arc::clone(&on_wake);
-    let icon_wake = on_wake;
-
-    let menu_handler = move |event: MenuEvent| {
-        if let Some(cmd) = map_menu_event(&event, &show_id, &quit_id) {
-            dispatch_tray_command(&menu_tx, menu_wake.as_ref(), cmd);
-        }
-    };
-    let icon_handler = move |event: TrayIconEvent| {
-        if let Some(cmd) = map_tray_icon_event(&event) {
-            dispatch_tray_command(&icon_tx, icon_wake.as_ref(), cmd);
-        }
-    };
-    (rx, menu_handler, icon_handler)
 }
 
 fn is_activate_event(event: &TrayIconEvent) -> bool {
@@ -309,7 +320,51 @@ fn build_default_icon() -> Option<Icon> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_SLOT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn left_click_event() -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("rudis"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            activation_token: None,
+        }
+    }
+
+    fn right_click_event() -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("rudis"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            activation_token: None,
+        }
+    }
+
+    fn make_test_tray_with_slot(on_wake: Option<WakeCallback>) -> (TrayHandle, u64) {
+        let show_id = MenuId::new(SHOW_ITEM_ID);
+        let quit_id = MenuId::new(QUIT_ITEM_ID);
+        let (tx, rx) = mpsc::channel::<TrayCommand>();
+        let token = install_dispatch_slot(TrayDispatchSlot {
+            tx,
+            show_id,
+            quit_id,
+            on_wake,
+        });
+        let tray = TrayHandle {
+            icon: None,
+            base_tooltip: "Rudis".to_string(),
+            rx: Some(rx),
+            dispatch_token: Some(token),
+        };
+        (tray, token)
+    }
 
     #[test]
     fn default_icon_builds_valid_rgba() {
@@ -339,66 +394,152 @@ mod tests {
     }
 
     #[test]
-    fn wake_handlers_deliver_commands_and_invoke_wake() {
+    fn dispatch_trampolines_deliver_commands_and_invoke_wake() {
+        let _guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let show_id = MenuId::new(SHOW_ITEM_ID);
-        let quit_id = MenuId::new(QUIT_ITEM_ID);
-        let (rx, menu_handler, icon_handler) = build_wake_handlers(
-            show_id.clone(),
-            quit_id.clone(),
-            Arc::new(move || {
-                wakes_cb.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
+        let (tray, _token) = make_test_tray_with_slot(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })));
 
-        let tray = TrayHandle {
-            icon: None,
-            show_id: show_id.clone(),
-            quit_id: quit_id.clone(),
-            base_tooltip: "Rudis".to_string(),
-            wake_rx: Some(rx),
-            has_custom_handlers: false,
-        };
-
-        menu_handler(MenuEvent {
-            id: show_id.clone(),
+        dispatch_menu_event(MenuEvent {
+            id: MenuId::new(SHOW_ITEM_ID),
         });
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
 
-        menu_handler(MenuEvent {
-            id: quit_id.clone(),
+        dispatch_menu_event(MenuEvent {
+            id: MenuId::new(QUIT_ITEM_ID),
         });
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
         assert_eq!(tray.poll_command(), Some(TrayCommand::Quit));
 
-        menu_handler(MenuEvent {
+        dispatch_menu_event(MenuEvent {
             id: MenuId::new("rudis.tray.unknown"),
         });
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
         assert_eq!(tray.poll_command(), None);
 
-        icon_handler(TrayIconEvent::Click {
-            id: tray_icon::TrayIconId::new("rudis"),
-            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-            rect: tray_icon::Rect::default(),
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            activation_token: None,
-        });
+        dispatch_tray_icon_event(left_click_event());
         assert_eq!(wakes.load(Ordering::SeqCst), 3);
         assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
 
-        icon_handler(TrayIconEvent::Click {
-            id: tray_icon::TrayIconId::new("rudis"),
-            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-            rect: tray_icon::Rect::default(),
-            button: MouseButton::Right,
-            button_state: MouseButtonState::Up,
-            activation_token: None,
-        });
+        dispatch_tray_icon_event(right_click_event());
         assert_eq!(wakes.load(Ordering::SeqCst), 3);
         assert_eq!(tray.poll_command(), None);
+    }
+
+    #[test]
+    fn recreating_tray_replaces_slot_drops_old_wake_and_preserves_new_slot_on_old_clear() {
+        let _guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let wakes1 = Arc::new(AtomicUsize::new(0));
+        let wakes1_cb = Arc::clone(&wakes1);
+        let sentinel1 = Arc::new(());
+        let weak_sentinel1: Weak<()> = Arc::downgrade(&sentinel1);
+        let (tray1, token1) = make_test_tray_with_slot(Some(Arc::new(move || {
+            let _keep = &sentinel1;
+            wakes1_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        dispatch_tray_icon_event(left_click_event());
+        assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+        assert_eq!(tray1.poll_command(), Some(TrayCommand::ShowWindow));
+        assert!(weak_sentinel1.upgrade().is_some());
+
+        // Replace slot 1 with slot 2 before dropping tray1.
+        let wakes2 = Arc::new(AtomicUsize::new(0));
+        let wakes2_cb = Arc::clone(&wakes2);
+        let sentinel2 = Arc::new(());
+        let weak_sentinel2: Weak<()> = Arc::downgrade(&sentinel2);
+        let (tray2, _token2) = make_test_tray_with_slot(Some(Arc::new(move || {
+            let _keep = &sentinel2;
+            wakes2_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // Slot 1 and its wake closure must be released immediately on replacement.
+        assert!(weak_sentinel1.upgrade().is_none());
+        assert!(weak_sentinel2.upgrade().is_some());
+
+        // Dropping tray1 and clearing token1 must NOT clobber slot 2.
+        drop(tray1);
+        clear_dispatch_slot(token1);
+
+        dispatch_menu_event(MenuEvent {
+            id: MenuId::new(QUIT_ITEM_ID),
+        });
+        dispatch_tray_icon_event(left_click_event());
+        assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes2.load(Ordering::SeqCst), 2);
+        assert_eq!(tray2.poll_command(), Some(TrayCommand::Quit));
+        assert_eq!(tray2.poll_command(), Some(TrayCommand::ShowWindow));
+
+        // Dropping tray2 clears slot 2 and releases its wake closure.
+        drop(tray2);
+        assert!(weak_sentinel2.upgrade().is_none());
+        assert!(
+            TRAY_DISPATCH_SLOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_icon_build_clears_dispatch_slot_and_drops_wake() {
+        let _guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let sentinel = Arc::new(());
+        let weak_sentinel: Weak<()> = Arc::downgrade(&sentinel);
+
+        let tray = TrayHandle::new_active_with_builder(
+            "Rudis".to_string(),
+            Some(Arc::new(move || {
+                let _keep = &sentinel;
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+            |_, _, _| None,
+        );
+
+        assert!(!tray.is_active());
+        assert_eq!(tray.poll_command(), None);
+        assert!(weak_sentinel.upgrade().is_none());
+        assert!(
+            TRAY_DISPATCH_SLOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+
+        dispatch_menu_event(MenuEvent {
+            id: MenuId::new(SHOW_ITEM_ID),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wake_callback_can_clear_slot_without_deadlock() {
+        let _guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let token_holder = Arc::new(AtomicU64::new(0));
+        let token_holder_cb = Arc::clone(&token_holder);
+        let (tray, token) = make_test_tray_with_slot(Some(Arc::new(move || {
+            let t = token_holder_cb.load(Ordering::SeqCst);
+            clear_dispatch_slot(t);
+        })));
+        token_holder.store(token, Ordering::SeqCst);
+
+        dispatch_menu_event(MenuEvent {
+            id: MenuId::new(SHOW_ITEM_ID),
+        });
+        assert_eq!(tray.poll_command(), Some(TrayCommand::ShowWindow));
+        assert!(
+            TRAY_DISPATCH_SLOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
     }
 }
