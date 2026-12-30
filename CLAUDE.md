@@ -24,7 +24,7 @@ Parallel tracks and narrow builds:
 Build and test resource hygiene:
 
 - Run every `cargo`/`make` command under `flock /tmp/rudis-cargo-build.lock nice -n 19 ionice -c 3` so at most one build or test run executes at a time (parallel workers only edit code and wait for the lock).
-- Always set `CARGO_TARGET_DIR=/home/reyan/projects/rudis/target`, `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4` (or `--test-threads=4` for direct `cargo test` binaries); never create per-worktree `target/` directories (raise `CARGO_BUILD_JOBS` only on explicit user request).
+- Always export `CARGO_TARGET_DIR=/media/Storage/cargo-target` (even though `~/.local/share/cargo/config.toml` sets `target-dir`, `Makefile` and `scripts/run_e2e_rtc_degraded.sh` read only the env var and otherwise fall back to `./target`), `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4` (or `--test-threads=4` for direct `cargo test` binaries); never create per-worktree or in-repo `target/` directories (raise `CARGO_BUILD_JOBS` only on explicit user request).
 - Keep consistent fast-link debug flags across waves: `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only`, and `RUSTFLAGS="-C link-arg=-fuse-ld=mold"`.
 - Force software Mesa rendering (`LIBGL_ALWAYS_SOFTWARE=1`) for `rudis-headless` and all EGL tests so host GPU workloads are not disturbed.
 
@@ -32,6 +32,6 @@ UI, build, and runtime checks:
 
 - `make headless-smoke` — render a smoke PNG via `rudis-headless` to `/tmp/rudis-stage0-smoke.png` (visual UI verification requires opening PNGs at `2560x1440` scale `1.333` by eye)
 - `make build-desktop` — release build of `rudis-desktop`
-- `make rss` — measure idle RSS of release `rudis-desktop` via `scripts/measure_rss.py`
+- `make rss` — measure idle RSS of release `rudis-desktop` via `scripts/measure_rss.py` (with `CARGO_TARGET_DIR=/media/Storage/cargo-target` exported; direct `python3 scripts/measure_rss.py` defaults to `./target`, so pass the explicit binary path if called directly)
 - `python3 scripts/build_windows.py --self-test` — verify Windows packaging script
 - `python3 scripts/build_macos.py --self-test` — verify macOS packaging script
