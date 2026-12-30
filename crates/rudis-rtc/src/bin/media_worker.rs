@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,8 @@ use rudis_rtc::audio::{
     resolve_input_device, resolve_output_device,
 };
 use rudis_rtc::ipc::{
-    ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
+    MAX_IPC_LINE_BYTES, ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line,
+    encode_json_line,
 };
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
@@ -54,6 +55,7 @@ const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 15;
 const PLAYOUT_TARGET_MS: usize = 40;
 const PLAYOUT_MAX_MS: usize = 150;
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
+const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 
 struct SpeakerDelta {
     started: Vec<Uuid>,
@@ -381,24 +383,74 @@ async fn recv_room_event(rx: &mut Option<mpsc::UnboundedReceiver<RoomEvent>>) ->
     }
 }
 
+enum IpcLineRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn read_bounded_ipc_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<IpcLineRead> {
+    buf.clear();
+    let limit = (MAX_IPC_LINE_BYTES + 1) as u64;
+    let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(IpcLineRead::Eof);
+    }
+    if buf.len() > MAX_IPC_LINE_BYTES {
+        if !buf.ends_with(b"\n") {
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(IpcLineRead::Oversized);
+    }
+    Ok(IpcLineRead::Line)
+}
+
 fn spawn_stdin_reader(cmd_tx: mpsc::UnboundedSender<WorkerCommand>) {
     let _ = thread::Builder::new()
         .name("rudis-worker-stdin".to_string())
         .spawn(move || {
             let stdin = io::stdin();
             let mut reader = stdin.lock();
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => match decode_json_line::<WorkerCommand>(&line) {
-                        Ok(cmd) => {
-                            let is_leave = matches!(cmd, WorkerCommand::Leave);
-                            if cmd_tx.send(cmd).is_err() || is_leave {
-                                break;
+                match read_bounded_ipc_line(&mut reader, &mut buf) {
+                    Ok(IpcLineRead::Eof) => break,
+                    Ok(IpcLineRead::Oversized) => {
+                        emit_event(&WorkerEvent::Error {
+                            message: format!(
+                                "invalid IPC command: line exceeds {MAX_IPC_LINE_BYTES} bytes"
+                            ),
+                        });
+                    }
+                    Ok(IpcLineRead::Line) => match std::str::from_utf8(&buf) {
+                        Ok(line) => match decode_json_line::<WorkerCommand>(line) {
+                            Ok(cmd) => {
+                                let is_leave = matches!(cmd, WorkerCommand::Leave);
+                                if cmd_tx.send(cmd).is_err() || is_leave {
+                                    break;
+                                }
                             }
-                        }
+                            Err(err) => {
+                                emit_event(&WorkerEvent::Error {
+                                    message: format!("invalid IPC command: {err}"),
+                                });
+                            }
+                        },
                         Err(err) => {
                             emit_event(&WorkerEvent::Error {
                                 message: format!("invalid IPC command: {err}"),
@@ -996,6 +1048,9 @@ fn spawn_audio_capture_thread(
             }
 
             let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
+            let mut last_level_emit: Option<Instant> = None;
+            let mut last_emitted_zero = false;
+            let mut peak_rms = 0.0_f32;
             while !stop_flag.load(Ordering::Acquire) {
                 let ready = if let Ok(mut q) = pending.lock() {
                     if q.len() >= FRAME_SAMPLES_10MS {
@@ -1015,18 +1070,31 @@ fn spawn_audio_capture_thread(
                     continue;
                 }
 
+                let now = Instant::now();
                 let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
                     let _ = state
                         .apm
                         .process_stream(&mut frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
-                    let gate = state.voice_gate.evaluate(&frame_10ms, Instant::now());
+                    let gate = state.voice_gate.evaluate(&frame_10ms, now);
                     let tx = !state.mic_muted && !state.deafened && gate.transmitting;
                     (tx, gate.rms)
                 } else {
                     (false, 0.0)
                 };
 
-                emit_event(&WorkerEvent::LocalMicLevel { level: rms });
+                peak_rms = peak_rms.max(rms);
+                let due = last_level_emit.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL
+                });
+                if due {
+                    let is_zero = peak_rms <= 0.0;
+                    if !is_zero || !last_emitted_zero {
+                        emit_event(&WorkerEvent::LocalMicLevel { level: peak_rms });
+                        last_emitted_zero = is_zero;
+                    }
+                    last_level_emit = Some(now);
+                    peak_rms = 0.0;
+                }
                 if !transmitting {
                     frame_10ms.fill(0);
                 }

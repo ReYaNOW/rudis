@@ -519,15 +519,15 @@ struct InMemoryBlob {
 }
 
 fn normalize_rel_path(path: &str, allow_empty: bool) -> Result<String, StorageError> {
+    if path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return Err(StorageError::InvalidPath(path.to_string()));
+    }
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
         if allow_empty {
             return Ok(String::new());
         }
         return Err(StorageError::InvalidPath("empty path".to_string()));
-    }
-    if path.starts_with('/') || path.contains('\\') || path.contains('\0') {
-        return Err(StorageError::InvalidPath(path.to_string()));
     }
     let mut parts = Vec::new();
     for segment in trimmed.split('/') {

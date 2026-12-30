@@ -223,6 +223,11 @@ impl VoiceGate {
     }
 
     pub fn set_mode(&mut self, mode: VoiceMode) {
+        if matches!(self.mode, VoiceMode::Vad { .. })
+            && matches!(mode, VoiceMode::PushToTalk { .. })
+        {
+            self.last_active_ms = None;
+        }
         self.mode = mode;
     }
 

@@ -10,7 +10,7 @@ pub mod ipc;
 pub mod video;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::audio::{MicTestSession, clamp_peer_gain};
 use crate::ipc::{
-    DEFAULT_SHM_SLOT_CAPACITY, DEFAULT_SHM_SLOT_COUNT, ShmVideoRing, WorkerCommand, WorkerEvent,
-    decode_json_line, encode_json_line,
+    DEFAULT_SHM_SLOT_CAPACITY, DEFAULT_SHM_SLOT_COUNT, MAX_IPC_LINE_BYTES, ShmVideoRing,
+    WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
 };
 use crate::video::{CameraPreviewSession, VideoFrameDoubleBuffer};
 
@@ -591,6 +591,46 @@ fn next_shm_path() -> PathBuf {
     std::env::temp_dir().join(format!("rudis-rtc-{}.shm", Uuid::new_v4()))
 }
 
+enum IpcLineRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn read_bounded_ipc_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<IpcLineRead> {
+    buf.clear();
+    let limit = (MAX_IPC_LINE_BYTES + 1) as u64;
+    let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(IpcLineRead::Eof);
+    }
+    if buf.len() > MAX_IPC_LINE_BYTES {
+        if !buf.ends_with(b"\n") {
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(IpcLineRead::Oversized);
+    }
+    Ok(IpcLineRead::Line)
+}
+
 fn spawn_stdout_reader(
     stdout: std::process::ChildStdout,
     event_tx: broadcast::Sender<MediaEvent>,
@@ -601,11 +641,10 @@ fn spawn_stdout_reader(
         .name("rudis-rtc-ipc-reader".to_string())
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             while !stop_flag.load(Ordering::Acquire) {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
+                match read_bounded_ipc_line(&mut reader, &mut buf) {
+                    Ok(IpcLineRead::Eof) => {
                         if !stop_flag.swap(true, Ordering::AcqRel) {
                             let _ = event_tx.send(MediaEvent::Disconnected {
                                 reason: "worker_exited".to_string(),
@@ -613,19 +652,29 @@ fn spawn_stdout_reader(
                         }
                         break;
                     }
-                    Ok(_) => match decode_json_line::<WorkerEvent>(&line) {
-                        Ok(WorkerEvent::TokenRefreshed { token }) => {
-                            if let Ok(mut cfg) = config.lock() {
-                                cfg.latest_token = Some(token);
+                    Ok(IpcLineRead::Oversized) => {
+                        tracing::debug!(
+                            "ignoring oversized worker IPC line (>{MAX_IPC_LINE_BYTES} bytes)"
+                        );
+                    }
+                    Ok(IpcLineRead::Line) => match std::str::from_utf8(&buf) {
+                        Ok(line) => match decode_json_line::<WorkerEvent>(line) {
+                            Ok(WorkerEvent::TokenRefreshed { token }) => {
+                                if let Ok(mut cfg) = config.lock() {
+                                    cfg.latest_token = Some(token);
+                                }
                             }
-                        }
-                        Ok(ev) => {
-                            if let Some(media_event) = ev.into_media_event() {
-                                let _ = event_tx.send(media_event);
+                            Ok(ev) => {
+                                if let Some(media_event) = ev.into_media_event() {
+                                    let _ = event_tx.send(media_event);
+                                }
                             }
-                        }
+                            Err(err) => {
+                                tracing::debug!("ignoring malformed worker IPC line: {err}");
+                            }
+                        },
                         Err(err) => {
-                            tracing::debug!("ignoring malformed worker IPC line: {err}");
+                            tracing::debug!("ignoring non-utf8 worker IPC line: {err}");
                         }
                     },
                     Err(_) => {

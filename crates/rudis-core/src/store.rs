@@ -897,9 +897,7 @@ impl AppState {
                             .chat_members
                             .get(&chat_id)
                             .is_some_and(|members| members.iter().any(|m| m.user_id == user_id));
-                        if !already_present
-                            && let Some(chat) = self.chats.get_mut(&chat_id)
-                        {
+                        if !already_present && let Some(chat) = self.chats.get_mut(&chat_id) {
                             chat.member_count = chat.member_count.saturating_add(1);
                         }
                     }
