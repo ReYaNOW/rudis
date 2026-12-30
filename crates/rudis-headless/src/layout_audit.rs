@@ -4,11 +4,12 @@
 //! Runs without EGL or OpenGL so it executes quickly and deterministically on
 //! every platform and CI runner.
 
+use rudis_core::ui_contract::UpdateUiState;
 use rudis_draw::{DrawCmd, DrawList, IRect, QuadKind, Rect, TextureIds, palette};
 use rudis_text::{
     BitmapEmojiRaster, IconRasterizer, Paragraph, SystemFallbackFonts, TextStyle, TextSystem, Wrap,
 };
-use rudis_ui::{SettingsTab, UiApp, Viewport, safe_scale, snap_rect};
+use rudis_ui::{SettingsTab, UiApp, UpdateModalButtonKind, Viewport, safe_scale, snap_rect};
 
 /// Single layout, overflow, or geometry violation discovered by the auditor.
 #[derive(Clone, Debug, PartialEq)]
@@ -1042,9 +1043,60 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
 
         // 7. Settings slide-up animation convergence (< 2.0s)
         audit_settings_animation(vp, &mut ctx);
+
+        // 8. Auto-update modal scenes (optional, mandatory, downloading, error, manual action)
+        for &(name, build_scene) in crate::UPDATE_SCENES {
+            let mut app = build_scene();
+            render_and_audit(name, vp, &mut app, &mut ctx, update_modal_button_checks);
+        }
     }
 
     violations
+}
+
+fn update_modal_button_checks(app: &UiApp) -> Vec<ButtonCheck<'static>> {
+    let mandatory = match &app.snapshot().update {
+        UpdateUiState::Available { info, .. }
+        | UpdateUiState::Downloading { info, .. }
+        | UpdateUiState::Verifying { info }
+        | UpdateUiState::Installing { info }
+        | UpdateUiState::ReadyToRestart { info }
+        | UpdateUiState::ManualActionRequired { info, .. }
+        | UpdateUiState::Failed { info, .. } => info.mandatory,
+        UpdateUiState::MandatoryUnsupported { .. } => true,
+        UpdateUiState::Idle => false,
+    };
+
+    app.update_modal()
+        .layout()
+        .buttons
+        .iter()
+        .filter_map(|btn| {
+            let (label, is_primary) = match btn.kind {
+                UpdateModalButtonKind::Update => (
+                    if mandatory {
+                        "Обновить сейчас"
+                    } else {
+                        "Обновить"
+                    },
+                    true,
+                ),
+                UpdateModalButtonKind::Later => ("Позже", false),
+                UpdateModalButtonKind::SwitchServer => ("Сменить сервер", false),
+                UpdateModalButtonKind::Quit => ("Выйти", false),
+                UpdateModalButtonKind::CancelDownload => ("Отмена", false),
+                UpdateModalButtonKind::Retry => ("Повторить", true),
+                UpdateModalButtonKind::RevealPath => ("Открыть папку", true),
+                UpdateModalButtonKind::Busy => return None,
+            };
+            Some(ButtonCheck {
+                label,
+                rect: btn.rect,
+                has_icon: false,
+                is_primary,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
