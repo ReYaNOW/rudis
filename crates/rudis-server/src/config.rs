@@ -175,7 +175,7 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("bind_addr", &self.bind_addr)
             .field("webhook_bind_addr", &self.webhook_bind_addr)
-            .field("database_url", &self.database_url)
+            .field("database_url", &"[REDACTED]")
             .field("server_name", &self.server_name)
             .field("master_secret", &"[REDACTED]")
             .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
