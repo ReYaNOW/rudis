@@ -19,7 +19,7 @@ use rudis_core::{
     InMemoryStorage, MediaEngine, MediaEvent, NoopNotificationSink, StateStorage, UiVideoFrame,
     VideoSlot, WsConnectionState,
 };
-use rudis_platform::process::ManagedChild;
+use rudis_platform::process::{ManagedChild, run_command_output};
 use rudis_proto::{AttachmentUploadMode, CallStatus, ChatKind};
 use rudis_rtc::video::is_synthetic_color_bars_premul_rgba;
 use rudis_rtc::{
@@ -37,8 +37,88 @@ use uuid::Uuid;
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(20);
 const LIVEKIT_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const NETEM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_E2E_LK_KEY: &str = "e2e-lk-key";
 const DEFAULT_E2E_LK_SECRET: &str = "e2e-lk-secret-32-bytes-minimum00";
+
+// ---------------------------------------------------------------------------
+// Loopback tc netem controller (for degraded-network E2E inside `unshare -Urn`)
+// ---------------------------------------------------------------------------
+
+struct NetemController;
+
+impl NetemController {
+    fn new_probed() -> Self {
+        Self::probe_or_panic();
+        Self
+    }
+
+    fn probe_or_panic() {
+        let mut add_cmd = Command::new("tc");
+        add_cmd.args([
+            "qdisc", "replace", "dev", "lo", "root", "netem", "delay", "1ms",
+        ]);
+        let add_out = run_command_output(&mut add_cmd, NETEM_CMD_TIMEOUT).unwrap_or_else(|err| {
+            panic!(
+                "failed to execute `tc` for netem probe ({err}); \
+                 run via `make test-e2e-rtc-degraded` inside `unshare -Urn`"
+            )
+        });
+        assert!(
+            add_out.status.success(),
+            "`tc qdisc replace dev lo root netem delay 1ms` failed (status={}): stdout='{}' stderr='{}'; \
+             run via `make test-e2e-rtc-degraded` inside `unshare -Urn`",
+            add_out.status,
+            String::from_utf8_lossy(&add_out.stdout).trim(),
+            String::from_utf8_lossy(&add_out.stderr).trim(),
+        );
+
+        let mut del_cmd = Command::new("tc");
+        del_cmd.args(["qdisc", "del", "dev", "lo", "root"]);
+        let del_out = run_command_output(&mut del_cmd, NETEM_CMD_TIMEOUT).unwrap_or_else(|err| {
+            panic!(
+                "failed to execute `tc` to clear netem probe ({err}); \
+                 run via `make test-e2e-rtc-degraded` inside `unshare -Urn`"
+            )
+        });
+        assert!(
+            del_out.status.success(),
+            "`tc qdisc del dev lo root` failed during probe (status={}): stdout='{}' stderr='{}'; \
+             run via `make test-e2e-rtc-degraded` inside `unshare -Urn`",
+            del_out.status,
+            String::from_utf8_lossy(&del_out.stdout).trim(),
+            String::from_utf8_lossy(&del_out.stderr).trim(),
+        );
+    }
+
+    fn apply(&mut self, args: &[&str]) {
+        let mut cmd = Command::new("tc");
+        cmd.args(["qdisc", "replace", "dev", "lo", "root", "netem"])
+            .args(args);
+        let out = run_command_output(&mut cmd, NETEM_CMD_TIMEOUT)
+            .unwrap_or_else(|err| panic!("failed to execute `tc` netem apply {args:?}: {err}"));
+        assert!(
+            out.status.success(),
+            "`tc qdisc replace dev lo root netem {}` failed (status={}): stdout='{}' stderr='{}'",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim(),
+        );
+    }
+
+    fn clear(&mut self) {
+        let mut cmd = Command::new("tc");
+        cmd.args(["qdisc", "del", "dev", "lo", "root"]);
+        let _ = run_command_output(&mut cmd, NETEM_CMD_TIMEOUT);
+    }
+}
+
+impl Drop for NetemController {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // LiveKit server harness (external LIVEKIT_URL or local `livekit-server --dev`)
@@ -431,21 +511,25 @@ impl RtcTestClient {
 
 struct RemoteVideoTracker {
     expected_peer: Uuid,
+    after_version: u64,
     valid_versions: HashSet<u64>,
+    max_version: u64,
     last_dims: Option<(u32, u32)>,
 }
 
 impl RemoteVideoTracker {
-    fn new(expected_peer: Uuid) -> Self {
+    fn after(expected_peer: Uuid, after_version: u64) -> Self {
         Self {
             expected_peer,
+            after_version,
             valid_versions: HashSet::new(),
+            max_version: after_version,
             last_dims: None,
         }
     }
 
-    fn is_satisfied(&self) -> bool {
-        self.valid_versions.len() >= 2
+    fn has_at_least(&self, min_frames: usize) -> bool {
+        self.valid_versions.len() >= min_frames
     }
 }
 
@@ -456,10 +540,118 @@ impl FrameSink for RemoteVideoTracker {
             && frame.height > 0
             && is_synthetic_color_bars_premul_rgba(frame.width, frame.height, &frame.premul_rgba)
         {
-            self.valid_versions.insert(frame.version);
+            if frame.version > self.after_version {
+                self.valid_versions.insert(frame.version);
+            }
+            self.max_version = self.max_version.max(frame.version);
             self.last_dims = Some((frame.width, frame.height));
         }
     }
+}
+
+fn latest_remote_video_version(client: &RtcTestClient, expected_peer: Uuid) -> u64 {
+    let mut tracker = RemoteVideoTracker::after(expected_peer, 0);
+    client.runtime.poll_video_frames(&mut tracker);
+    tracker.max_version
+}
+
+async fn wait_for_bidirectional_video(
+    alice: (&RtcTestClient, Uuid, u64),
+    bob: (&RtcTestClient, Uuid, u64),
+    min_frames: usize,
+    timeout: Duration,
+    label: &str,
+) -> (u64, u64) {
+    let (alice_client, alice_id, alice_after_version) = alice;
+    let (bob_client, bob_id, bob_after_version) = bob;
+    let mut alice_video = RemoteVideoTracker::after(bob_id, alice_after_version);
+    let mut bob_video = RemoteVideoTracker::after(alice_id, bob_after_version);
+    let video_deadline = Instant::now() + timeout;
+    while !(alice_video.has_at_least(min_frames) && bob_video.has_at_least(min_frames)) {
+        assert!(
+            Instant::now() < video_deadline,
+            "timed out waiting for bidirectional synthetic video frames ({label}): \
+             alice_versions={} (after={alice_after_version}, max={}, dims={:?}), \
+             bob_versions={} (after={bob_after_version}, max={}, dims={:?})",
+            alice_video.valid_versions.len(),
+            alice_video.max_version,
+            alice_video.last_dims,
+            bob_video.valid_versions.len(),
+            bob_video.max_version,
+            bob_video.last_dims
+        );
+        alice_client.runtime.poll_video_frames(&mut alice_video);
+        bob_client.runtime.poll_video_frames(&mut bob_video);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    (alice_video.max_version, bob_video.max_version)
+}
+
+fn latency_stats(samples_ms: &[u128]) -> (u128, u128, u128) {
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_unstable();
+    let min_ms = sorted[0];
+    let max_ms = sorted[sorted.len() - 1];
+    let median_ms = if sorted.len().is_multiple_of(2) {
+        let mid = sorted.len() / 2;
+        (sorted[mid - 1] + sorted[mid]) / 2
+    } else {
+        sorted[sorted.len() / 2]
+    };
+    (min_ms, median_ms, max_ms)
+}
+
+async fn measure_audio_latency_ms(
+    alice: &mut RtcTestClient,
+    bob: &RtcTestClient,
+    bob_events: &mut broadcast::Receiver<MediaEvent>,
+    alice_id: Uuid,
+    probes: usize,
+    audio_threshold: f32,
+    already_muted: bool,
+) -> Vec<u128> {
+    let mut samples_ms = Vec::with_capacity(probes);
+    for probe in 0..probes {
+        if probe > 0 || !already_muted {
+            alice.send(CoreCommand::SetMuted(true));
+            alice
+                .wait_for("alice mic muted for latency probe", |s| {
+                    s.active_call.as_ref().is_some_and(|c| c.muted)
+                })
+                .await;
+            drain_media_events(bob_events);
+            wait_for_media_event(
+                bob,
+                bob_events,
+                "bob receives Alice silence before latency probe",
+                MEDIA_TIMEOUT,
+                |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level < 0.01),
+            )
+            .await;
+        }
+        drain_media_events(bob_events);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drain_media_events(bob_events);
+
+        let t0 = Instant::now();
+        alice.send(CoreCommand::SetMuted(false));
+        wait_for_media_event(
+            bob,
+            bob_events,
+            &format!("bob receives Alice RemoteAudioLevel > {audio_threshold} for latency probe"),
+            MEDIA_TIMEOUT,
+            |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level > audio_threshold),
+        )
+        .await;
+        samples_ms.push(t0.elapsed().as_millis());
+
+        alice
+            .wait_for("alice mic unmuted after latency probe", |s| {
+                s.active_call.as_ref().is_some_and(|c| !c.muted)
+            })
+            .await;
+    }
+    samples_ms
 }
 
 async fn wait_for_media_event<F>(
@@ -475,13 +667,22 @@ async fn wait_for_media_event<F>(
     let mut seen_events: Vec<String> = Vec::new();
     let mut mic_level_count = 0_u64;
     let mut remote_audio_count = 0_u64;
+    let mut max_remote_level = 0.0_f32;
+    let mut last_remote_level = 0.0_f32;
     let mut lagged_count = 0_u64;
 
-    let format_diag = |seen: &[String], mic_n: u64, remote_n: u64, lagged: u64| -> String {
+    let format_diag = |seen: &[String],
+                       mic_n: u64,
+                       remote_n: u64,
+                       max_lvl: f32,
+                       last_lvl: f32,
+                       lagged: u64|
+     -> String {
         let latest = client.snapshots.borrow().clone();
         format!(
             "worker_running={} lagged={lagged} mic_levels={mic_n} remote_audio_levels={remote_n} \
-             seen_events={seen:?} call={:?} incoming={:?} banner={:?} livekit_degraded={}",
+                 max_remote_level={max_lvl:.4} last_remote_level={last_lvl:.4} \
+                 seen_events={seen:?} call={:?} incoming={:?} banner={:?} livekit_degraded={}",
             client.media.is_worker_running(),
             latest.active_call,
             latest.incoming_call,
@@ -499,6 +700,8 @@ async fn wait_for_media_event<F>(
                     &seen_events,
                     mic_level_count,
                     remote_audio_count,
+                    max_remote_level,
+                    last_remote_level,
                     lagged_count
                 )
             );
@@ -512,8 +715,10 @@ async fn wait_for_media_event<F>(
                     MediaEvent::LocalMicLevel(_) => {
                         mic_level_count = mic_level_count.saturating_add(1);
                     }
-                    MediaEvent::RemoteAudioLevel { .. } => {
+                    MediaEvent::RemoteAudioLevel { level, .. } => {
                         remote_audio_count = remote_audio_count.saturating_add(1);
+                        max_remote_level = max_remote_level.max(*level);
+                        last_remote_level = *level;
                     }
                     other => {
                         if seen_events.len() < 50 {
@@ -532,6 +737,8 @@ async fn wait_for_media_event<F>(
                         &seen_events,
                         mic_level_count,
                         remote_audio_count,
+                        max_remote_level,
+                        last_remote_level,
                         lagged_count
                     )
                 );
@@ -543,6 +750,8 @@ async fn wait_for_media_event<F>(
                         &seen_events,
                         mic_level_count,
                         remote_audio_count,
+                        max_remote_level,
+                        last_remote_level,
                         lagged_count
                     )
                 );
@@ -629,7 +838,7 @@ fn make_minimal_png(width: u32, height: u32, pixel: [u8; 3]) -> Vec<u8> {
 // Test phases
 // ---------------------------------------------------------------------------
 
-async fn phase_auth_dm_and_attachment(
+async fn phase_auth_and_dm(
     server: &E2eRtcServer,
     alice: &mut RtcTestClient,
     bob: &mut RtcTestClient,
@@ -698,6 +907,16 @@ async fn phase_auth_dm_and_attachment(
     bob.wait_for("bob selected DM", |s| s.selected_chat_id == Some(dm_id))
         .await;
 
+    (alice_id, bob_id, dm_id)
+}
+
+async fn phase_auth_dm_and_attachment(
+    server: &E2eRtcServer,
+    alice: &mut RtcTestClient,
+    bob: &mut RtcTestClient,
+) -> (Uuid, Uuid, Uuid) {
+    let (alice_id, bob_id, dm_id) = phase_auth_and_dm(server, alice, bob).await;
+
     alice.send(CoreCommand::SendMessage {
         chat_id: dm_id,
         body: "hello-rtc-e2e".to_owned(),
@@ -760,16 +979,14 @@ async fn phase_auth_dm_and_attachment(
     (alice_id, bob_id, dm_id)
 }
 
-async fn phase_video_call_audio_and_mute(
+async fn start_and_connect_video_call(
     alice: &mut RtcTestClient,
     bob: &mut RtcTestClient,
+    alice_events: &mut broadcast::Receiver<MediaEvent>,
+    bob_events: &mut broadcast::Receiver<MediaEvent>,
     alice_id: Uuid,
-    bob_id: Uuid,
     dm_id: Uuid,
 ) -> Uuid {
-    let mut alice_events = alice.media.subscribe_events();
-    let mut bob_events = bob.media.subscribe_events();
-
     alice.send(CoreCommand::StartCall {
         chat_id: dm_id,
         with_video: true,
@@ -799,7 +1016,7 @@ async fn phase_video_call_audio_and_mute(
 
     wait_for_media_event(
         alice,
-        &mut alice_events,
+        alice_events,
         "alice MediaEvent::Connected",
         MEDIA_TIMEOUT,
         |ev| matches!(ev, MediaEvent::Connected),
@@ -807,7 +1024,7 @@ async fn phase_video_call_audio_and_mute(
     .await;
     wait_for_media_event(
         bob,
-        &mut bob_events,
+        bob_events,
         "bob MediaEvent::Connected",
         MEDIA_TIMEOUT,
         |ev| matches!(ev, MediaEvent::Connected),
@@ -821,24 +1038,38 @@ async fn phase_video_call_audio_and_mute(
     })
     .await;
 
+    call_id
+}
+
+async fn phase_video_call_audio_and_mute(
+    alice: &mut RtcTestClient,
+    bob: &mut RtcTestClient,
+    alice_id: Uuid,
+    bob_id: Uuid,
+    dm_id: Uuid,
+) -> Uuid {
+    let mut alice_events = alice.media.subscribe_events();
+    let mut bob_events = bob.media.subscribe_events();
+
+    let call_id = start_and_connect_video_call(
+        alice,
+        bob,
+        &mut alice_events,
+        &mut bob_events,
+        alice_id,
+        dm_id,
+    )
+    .await;
+
     // Verify bidirectional synthetic video frames (color bars, >= 2 distinct versions each).
-    let mut alice_video = RemoteVideoTracker::new(bob_id);
-    let mut bob_video = RemoteVideoTracker::new(alice_id);
-    let video_deadline = Instant::now() + MEDIA_TIMEOUT;
-    while !(alice_video.is_satisfied() && bob_video.is_satisfied()) {
-        assert!(
-            Instant::now() < video_deadline,
-            "timed out waiting for bidirectional synthetic video frames: \
-             alice_versions={} (dims={:?}), bob_versions={} (dims={:?})",
-            alice_video.valid_versions.len(),
-            alice_video.last_dims,
-            bob_video.valid_versions.len(),
-            bob_video.last_dims
-        );
-        alice.runtime.poll_video_frames(&mut alice_video);
-        bob.runtime.poll_video_frames(&mut bob_video);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _ = wait_for_bidirectional_video(
+        (alice, alice_id, 0),
+        (bob, bob_id, 0),
+        2,
+        MEDIA_TIMEOUT,
+        "clean",
+    )
+    .await;
 
     // Verify bidirectional synthetic audio levels (> 0.05 on both peers).
     wait_for_media_event(
@@ -876,53 +1107,10 @@ async fn phase_video_call_audio_and_mute(
     .await;
 
     // Measure end-to-end audio latency (Alice -> LiveKit -> Bob) across 3 silence->audio probes.
-    let mut samples_ms = Vec::with_capacity(3);
-    for probe in 0..3 {
-        if probe > 0 {
-            alice.send(CoreCommand::SetMuted(true));
-            alice
-                .wait_for("alice mic muted for latency probe", |s| {
-                    s.active_call.as_ref().is_some_and(|c| c.muted)
-                })
-                .await;
-            drain_media_events(&mut bob_events);
-            wait_for_media_event(
-                bob,
-                &mut bob_events,
-                "bob receives Alice silence before latency probe",
-                MEDIA_TIMEOUT,
-                |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level < 0.01),
-            )
-            .await;
-        }
-        drain_media_events(&mut bob_events);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        drain_media_events(&mut bob_events);
+    let samples_ms =
+        measure_audio_latency_ms(alice, bob, &mut bob_events, alice_id, 3, 0.05, true).await;
 
-        let t0 = Instant::now();
-        alice.send(CoreCommand::SetMuted(false));
-        wait_for_media_event(
-            bob,
-            &mut bob_events,
-            "bob receives Alice RemoteAudioLevel > 0.05 for latency probe",
-            MEDIA_TIMEOUT,
-            |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level > 0.05),
-        )
-        .await;
-        samples_ms.push(t0.elapsed().as_millis());
-
-        alice
-            .wait_for("alice mic unmuted after latency probe", |s| {
-                s.active_call.as_ref().is_some_and(|c| !c.muted)
-            })
-            .await;
-    }
-
-    let mut sorted = samples_ms.clone();
-    sorted.sort_unstable();
-    let min_ms = sorted[0];
-    let median_ms = sorted[sorted.len() / 2];
-    let max_ms = sorted[sorted.len() - 1];
+    let (min_ms, median_ms, max_ms) = latency_stats(&samples_ms);
     println!(
         "e2e_rtc audio latency (Alice -> LiveKit -> Bob, n=3): min={min_ms}ms median={median_ms}ms max={max_ms}ms (samples={samples_ms:?})"
     );
@@ -1004,5 +1192,169 @@ async fn e2e_rtc_video_call_and_cleanup(pool: PgPool) {
         phase_auth_dm_and_attachment(&server, &mut alice, &mut bob).await;
     let call_id =
         phase_video_call_audio_and_mute(&mut alice, &mut bob, alice_id, bob_id, dm_id).await;
+    phase_leave_and_verify_cleanup(&server, &mut alice, &mut bob, call_id).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires tc netem in unshare -Urn, DATABASE_URL (unix socket), and livekit-server (run via make test-e2e-rtc-degraded)"]
+async fn e2e_rtc_degraded_network_and_recovery(pool: PgPool) {
+    let mut netem = NetemController::new_probed();
+
+    let worker_bin = resolve_media_worker_binary();
+    let livekit_harness = LiveKitHarness::start().await;
+    let server = E2eRtcServer::start(pool, &livekit_harness).await;
+
+    let mut alice = RtcTestClient::spawn("alice-rtc-degraded", worker_bin.clone());
+    let mut bob = RtcTestClient::spawn("bob-rtc-degraded", worker_bin);
+
+    // Stage 1 (clean network — baseline).
+    let (alice_id, bob_id, dm_id) = phase_auth_and_dm(&server, &mut alice, &mut bob).await;
+    let mut alice_events = alice.media.subscribe_events();
+    let mut bob_events = bob.media.subscribe_events();
+    let call_id = start_and_connect_video_call(
+        &mut alice,
+        &mut bob,
+        &mut alice_events,
+        &mut bob_events,
+        alice_id,
+        dm_id,
+    )
+    .await;
+
+    let _ = wait_for_bidirectional_video(
+        (&alice, alice_id, 0),
+        (&bob, bob_id, 0),
+        2,
+        MEDIA_TIMEOUT,
+        "baseline",
+    )
+    .await;
+
+    wait_for_media_event(
+        &alice,
+        &mut alice_events,
+        "baseline: alice receives Bob RemoteAudioLevel > 0.05",
+        MEDIA_TIMEOUT,
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == bob_id && *level > 0.05),
+    )
+    .await;
+    wait_for_media_event(
+        &bob,
+        &mut bob_events,
+        "baseline: bob receives Alice RemoteAudioLevel > 0.05",
+        MEDIA_TIMEOUT,
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level > 0.05),
+    )
+    .await;
+
+    let baseline_samples =
+        measure_audio_latency_ms(&mut alice, &bob, &mut bob_events, alice_id, 2, 0.05, false).await;
+    let (base_min, base_median, base_max) = latency_stats(&baseline_samples);
+    println!(
+        "e2e_rtc baseline audio latency (clean network, n=2): min={base_min}ms median={base_median}ms max={base_max}ms (samples={baseline_samples:?})"
+    );
+
+    // Stage 2 (degraded network + bandwidth throttle).
+    netem.apply(&["delay", "60ms", "25ms", "loss", "8%", "rate", "768kbit"]);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drain_media_events(&mut alice_events);
+    drain_media_events(&mut bob_events);
+
+    let alice_ver_degraded_start = latest_remote_video_version(&alice, bob_id);
+    let bob_ver_degraded_start = latest_remote_video_version(&bob, alice_id);
+
+    wait_for_media_event(
+        &alice,
+        &mut alice_events,
+        "degraded: alice receives Bob RemoteAudioLevel > 0.03",
+        MEDIA_TIMEOUT,
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == bob_id && *level > 0.03),
+    )
+    .await;
+    wait_for_media_event(
+        &bob,
+        &mut bob_events,
+        "degraded: bob receives Alice RemoteAudioLevel > 0.03",
+        MEDIA_TIMEOUT,
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level > 0.03),
+    )
+    .await;
+
+    let (alice_ver_degraded, bob_ver_degraded) = wait_for_bidirectional_video(
+        (&alice, alice_id, alice_ver_degraded_start),
+        (&bob, bob_id, bob_ver_degraded_start),
+        2,
+        MEDIA_TIMEOUT,
+        "degraded",
+    )
+    .await;
+
+    let degraded_samples =
+        measure_audio_latency_ms(&mut alice, &bob, &mut bob_events, alice_id, 2, 0.03, false).await;
+    let (deg_min, deg_median, deg_max) = latency_stats(&degraded_samples);
+    println!(
+        "e2e_rtc degraded audio latency (delay=60ms±25ms loss=8% rate=768kbit): min={deg_min}ms median={deg_median}ms max={deg_max}ms (samples={degraded_samples:?})"
+    );
+    assert!(
+        deg_median < 2500,
+        "e2e_rtc degraded audio latency median too high: {deg_median}ms (samples={degraded_samples:?})"
+    );
+
+    // Stage 3 (100% packet loss blackout -> recovery).
+    let alice_ver_pre_blackout =
+        alice_ver_degraded.max(latest_remote_video_version(&alice, bob_id));
+    let bob_ver_pre_blackout = bob_ver_degraded.max(latest_remote_video_version(&bob, alice_id));
+
+    netem.apply(&["loss", "100%"]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drain_media_events(&mut bob_events);
+    wait_for_media_event(
+        &bob,
+        &mut bob_events,
+        "blackout: bob receives Alice silence (RemoteAudioLevel < 0.01) under 100% loss",
+        MEDIA_TIMEOUT,
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level < 0.01),
+    )
+    .await;
+
+    netem.clear();
+    let recovery_t0 = Instant::now();
+    let recovery_deadline = recovery_t0 + MEDIA_TIMEOUT;
+    drain_media_events(&mut alice_events);
+    drain_media_events(&mut bob_events);
+
+    // After >10s of continuous pure 440 Hz tone, WebRTC APM noise suppression attenuates the
+    // stationary sine wave to ~0.04 RMS (still well above silence < 0.01).
+    wait_for_media_event(
+        &alice,
+        &mut alice_events,
+        "recovery: alice receives Bob RemoteAudioLevel > 0.025",
+        recovery_deadline.saturating_duration_since(Instant::now()),
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == bob_id && *level > 0.025),
+    )
+    .await;
+    wait_for_media_event(
+        &bob,
+        &mut bob_events,
+        "recovery: bob receives Alice RemoteAudioLevel > 0.025",
+        recovery_deadline.saturating_duration_since(Instant::now()),
+        |ev| matches!(ev, MediaEvent::RemoteAudioLevel { user_id, level } if *user_id == alice_id && *level > 0.025),
+    )
+    .await;
+
+    let _ = wait_for_bidirectional_video(
+        (&alice, alice_id, alice_ver_pre_blackout),
+        (&bob, bob_id, bob_ver_pre_blackout),
+        1,
+        recovery_deadline.saturating_duration_since(Instant::now()),
+        "blackout recovery",
+    )
+    .await;
+    println!(
+        "e2e_rtc blackout recovery: {}ms",
+        recovery_t0.elapsed().as_millis()
+    );
+
+    // Stage 4 (clean shutdown).
     phase_leave_and_verify_cleanup(&server, &mut alice, &mut bob, call_id).await;
 }
