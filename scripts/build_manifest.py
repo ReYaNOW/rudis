@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -42,10 +42,10 @@ ALLOWED_TARGETS: tuple[str, ...] = (
 )
 ALLOWED_TARGET_SET = frozenset(ALLOWED_TARGETS)
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_RFC3339_UTC_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]00:00)$"
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_FILENAME_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_RFC3339_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
 )
 
 
@@ -75,7 +75,12 @@ class AppVersion:
                 raise ManifestError(f"invalid version string: {raw!r}")
             if len(part) > 1 and part.startswith("0"):
                 raise ManifestError(f"invalid version string: {raw!r}")
-            num = int(part)
+            if len(part) > 20:
+                raise ManifestError(f"invalid version string: {raw!r}")
+            try:
+                num = int(part)
+            except ValueError as exc:
+                raise ManifestError(f"invalid version string: {raw!r}") from exc
             if num > MAX_U64:
                 raise ManifestError(f"invalid version string: {raw!r}")
             values.append(num)
@@ -83,9 +88,9 @@ class AppVersion:
 
 
 def validate_published_at(raw: str) -> str:
-    """Validate an RFC 3339 UTC timestamp string."""
-    if not _RFC3339_UTC_RE.match(raw):
-        raise ManifestError(f"invalid RFC 3339 UTC timestamp: {raw!r}")
+    """Validate an RFC 3339 timestamp string and normalize it to UTC."""
+    if not _RFC3339_RE.fullmatch(raw):
+        raise ManifestError(f"invalid RFC 3339 timestamp: {raw!r}")
     normalized = raw[:-1] + "+00:00" if raw[-1] in ("Z", "z") else raw
     # Python 3.11+ fromisoformat supports arbitrary fractional digits; truncate >6 if needed.
     dot_idx = normalized.find(".")
@@ -97,10 +102,13 @@ def validate_published_at(raw: str) -> str:
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError as exc:
-        raise ManifestError(f"invalid RFC 3339 UTC timestamp: {raw!r}") from exc
-    if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
-        raise ManifestError(f"published_at must be UTC: {raw!r}")
-    return raw
+        raise ManifestError(f"invalid RFC 3339 timestamp: {raw!r}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ManifestError(f"published_at must include a timezone offset: {raw!r}")
+    dt_utc = dt.astimezone(timezone.utc)
+    if dt_utc.microsecond:
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0") + "Z"
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def current_utc_rfc3339() -> str:
@@ -130,7 +138,7 @@ def validate_artifact_filename(name: str) -> None:
         raise ManifestError(
             f"invalid artifact filename {name!r}: length must be 1..={MAX_FILENAME_BYTES} bytes"
         )
-    if not _FILENAME_RE.match(name):
+    if not _FILENAME_RE.fullmatch(name):
         raise ManifestError(
             f"invalid artifact filename {name!r}: only ASCII [A-Za-z0-9._-] characters are allowed"
         )
@@ -148,7 +156,7 @@ def has_exe_extension(path: str) -> bool:
 
 
 def is_valid_sha256(digest: str) -> bool:
-    return bool(_SHA256_RE.match(digest))
+    return bool(_SHA256_RE.fullmatch(digest))
 
 
 def validate_target_url(
@@ -177,7 +185,12 @@ def validate_target_url(
             raise ManifestError(f"installer_url for target '{target}' must end with .exe")
         return filename
 
-    parsed = urlsplit(raw_url)
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ManifestError(
+            f"invalid URL for target '{target}' field '{field}': {exc}"
+        ) from exc
     scheme = parsed.scheme.lower()
     if not scheme or not parsed.netloc:
         raise ManifestError(
@@ -828,7 +841,52 @@ def self_test() -> None:
             == ok_shared["targets"]["macos-x86_64"]["sha256"]
         )
 
-    print("[build_manifest] self-test passed (6/6 checks)")
+        # 7. Reject trailing newlines in sha256, filename, and published_at
+        assert not is_valid_sha256("a" * 64 + "\n")
+        _expect_error(
+            lambda: validate_artifact_filename("a.zip\n"),
+            "trailing newline in artifact filename",
+        )
+        _expect_error(
+            lambda: validate_published_at("2026-12-30T12:00:00Z\n"),
+            "trailing newline in published_at",
+        )
+
+        # 8. Wrap urlsplit and oversized int ValueError into ManifestError
+        for bad_url in (
+            "https://[bad/a.zip",
+            "https://example.com\uff0fa.zip",
+            "https://example.com:99999/a.zip",
+        ):
+            _expect_error(
+                lambda u=bad_url: validate_target_url(u, "linux-x86_64", "url"),
+                f"malformed URL {bad_url!r}",
+            )
+        _expect_error(
+            lambda: AppVersion.parse("9" * 5000 + ".0.0"),
+            "oversized version digits (>4300)",
+        )
+        _expect_error(
+            lambda: AppVersion.parse("1" * 21 + ".0.0"),
+            "version part >20 digits",
+        )
+
+        # 9. Accept RFC 3339 timestamps with non-UTC offsets and normalize to UTC
+        assert validate_published_at("2026-12-30T17:00:00+05:00") == "2026-12-30T12:00:00Z"
+        assert validate_published_at("2026-12-30T07:00:00-05:00") == "2026-12-30T12:00:00Z"
+        assert validate_published_at("2026-12-30t17:00:00.25+05:00") == "2026-12-30T12:00:00.25Z"
+        _expect_error(
+            lambda: validate_published_at("2026-12-30T12:00:00+25:00"),
+            "invalid RFC 3339 offset",
+        )
+        offset_manifest = build_manifest(
+            version="0.2.0",
+            published_at="2026-12-30T17:00:00+05:00",
+            targets=[("linux-x86_64", linux_zip)],
+        )
+        assert offset_manifest["published_at"] == "2026-12-30T12:00:00Z"
+
+    print("[build_manifest] self-test passed (9/9 checks)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
