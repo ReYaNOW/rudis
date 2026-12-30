@@ -8,7 +8,7 @@ use crate::updater::{
     validate_macho_header, validate_pe_header, validate_staged_payload, write_last_update_error_in,
 };
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -700,15 +700,21 @@ pub fn swap_linux_binaries_in_dir(
 }
 
 fn copy_executable_and_sync(source: &Path, destination: &Path) -> Result<(), UpdateError> {
-    fs::copy(source, destination).map_err(|error| UpdateError::Io(error.to_string()))?;
+    let mut src = File::open(source).map_err(|error| UpdateError::Io(error.to_string()))?;
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)
+        .map_err(|error| UpdateError::Io(error.to_string()))?;
+    io::copy(&mut src, &mut dst).map_err(|error| UpdateError::Io(error.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(destination, fs::Permissions::from_mode(0o755))
+        dst.set_permissions(fs::Permissions::from_mode(0o755))
             .map_err(|error| UpdateError::Io(error.to_string()))?;
     }
-    let file = File::open(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
-    file.sync_all()
+    dst.sync_all()
         .map_err(|error| UpdateError::Io(error.to_string()))?;
     Ok(())
 }
