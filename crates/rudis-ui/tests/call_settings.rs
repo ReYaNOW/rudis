@@ -879,6 +879,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
 fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
     let oleg_id = Uuid::from_u128(201);
     let anna_id = Uuid::from_u128(202);
+    let ivan_id = Uuid::from_u128(203);
     let mut snap = base_snapshot(false, UserKind::Registered);
     snap.active_call = Some(ActiveCallState {
         call_id: Uuid::from_u128(300),
@@ -912,6 +913,16 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 speaking: false,
                 local_volume: 1.0,
             },
+            CallParticipantView {
+                user_id: ivan_id,
+                display_name: "Иван".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                speaking: false,
+                local_volume: 1.0,
+            },
         ],
     });
 
@@ -931,6 +942,13 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         height: 4,
         premul_rgba: Arc::from(vec![120u8; 4 * 4 * 4]),
     });
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(ivan_id),
+        version: 1,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![90u8; 4 * 4 * 4]),
+    });
     let _ = render_once(&mut app);
     let tid_oleg = app
         .video_textures()
@@ -940,15 +958,23 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         .video_textures()
         .texture_id(VideoSlot::Remote(anna_id))
         .expect("Anna texture allocated");
+    let tid_ivan = app
+        .video_textures()
+        .texture_id(VideoSlot::Remote(ivan_id))
+        .expect("Ivan texture allocated");
 
-    // 1. Oleg leaves the active call -> Oleg's frame and GPU texture are freed, Anna's stays.
+    // 1. Oleg transitions to CallParticipantState::Left (remains in participants)
+    //    -> Oleg's frame and GPU texture are freed, Anna's and Ivan's stay.
     let mut snap_after_leave = snap.clone();
-    if let Some(call) = snap_after_leave.active_call.as_mut() {
-        call.participants.retain(|p| p.user_id != oleg_id);
+    if let Some(call) = snap_after_leave.active_call.as_mut()
+        && let Some(oleg) = call.participants.iter_mut().find(|p| p.user_id == oleg_id)
+    {
+        oleg.state = CallParticipantState::Left;
     }
-    app.apply_snapshot(snap_after_leave);
+    app.apply_snapshot(snap_after_leave.clone());
     assert!(app.video_frame(VideoSlot::Remote(oleg_id)).is_none());
     assert!(app.video_frame(VideoSlot::Remote(anna_id)).is_some());
+    assert!(app.video_frame(VideoSlot::Remote(ivan_id)).is_some());
 
     let list_after_leave = render_once(&mut app);
     assert!(
@@ -963,6 +989,11 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
             .contains(&DrawCmd::FreeTexture(tid_anna))
     );
     assert!(
+        !list_after_leave
+            .cmds()
+            .contains(&DrawCmd::FreeTexture(tid_ivan))
+    );
+    assert!(
         app.video_textures()
             .texture_id(VideoSlot::Remote(oleg_id))
             .is_none()
@@ -971,22 +1002,59 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         app.video_textures().texture_id(VideoSlot::Remote(anna_id)),
         Some(tid_anna)
     );
+    assert_eq!(
+        app.video_textures().texture_id(VideoSlot::Remote(ivan_id)),
+        Some(tid_ivan)
+    );
 
-    // 2. Call ends -> remaining video frames and GPU textures are freed.
-    let mut snap_ended = snap;
-    snap_ended.active_call = None;
-    snap_ended.camera_preview_active = false;
-    app.apply_snapshot(snap_ended);
+    // 2. Anna turns camera off while remaining Joined -> Anna's frame and GPU texture are freed.
+    let mut snap_after_cam_off = snap_after_leave;
+    if let Some(call) = snap_after_cam_off.active_call.as_mut()
+        && let Some(anna) = call.participants.iter_mut().find(|p| p.user_id == anna_id)
+    {
+        anna.camera_on = false;
+    }
+    app.apply_snapshot(snap_after_cam_off);
     assert!(app.video_frame(VideoSlot::Remote(anna_id)).is_none());
+    assert!(app.video_frame(VideoSlot::Remote(ivan_id)).is_some());
 
-    let list_ended = render_once(&mut app);
+    let list_after_cam_off = render_once(&mut app);
     assert!(
-        list_ended.cmds().contains(&DrawCmd::FreeTexture(tid_anna)),
-        "ending call must emit DrawCmd::FreeTexture for remaining video textures"
+        list_after_cam_off
+            .cmds()
+            .contains(&DrawCmd::FreeTexture(tid_anna)),
+        "camera-off participant texture must be freed via DrawCmd::FreeTexture"
+    );
+    assert!(
+        !list_after_cam_off
+            .cmds()
+            .contains(&DrawCmd::FreeTexture(tid_ivan))
     );
     assert!(
         app.video_textures()
             .texture_id(VideoSlot::Remote(anna_id))
+            .is_none()
+    );
+    assert_eq!(
+        app.video_textures().texture_id(VideoSlot::Remote(ivan_id)),
+        Some(tid_ivan)
+    );
+
+    // 3. Call ends -> remaining video frames and GPU textures are freed.
+    let mut snap_ended = snap;
+    snap_ended.active_call = None;
+    snap_ended.camera_preview_active = false;
+    app.apply_snapshot(snap_ended);
+    assert!(app.video_frame(VideoSlot::Remote(ivan_id)).is_none());
+
+    let list_ended = render_once(&mut app);
+    assert!(
+        list_ended.cmds().contains(&DrawCmd::FreeTexture(tid_ivan)),
+        "ending call must emit DrawCmd::FreeTexture for remaining video textures"
+    );
+    assert!(
+        app.video_textures()
+            .texture_id(VideoSlot::Remote(ivan_id))
             .is_none()
     );
 }

@@ -535,12 +535,22 @@ enum RefreshOutcome {
     TransientError,
 }
 
+#[derive(Clone, Copy)]
+enum MessagesOutcome {
+    Ok,
+    ServerError,
+    UnauthorizedOnceThenOk,
+}
+
 #[derive(Clone)]
 struct RuntimeMockState {
     user: UserDto,
     chats: Vec<ChatDto>,
     history_messages: Vec<MessageDto>,
     refresh_outcome: RefreshOutcome,
+    messages_outcome: MessagesOutcome,
+    refresh_calls: Arc<AtomicUsize>,
+    first_refresh_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     get_messages_calls: Arc<AtomicUsize>,
     mark_read_seq: Arc<AtomicI64>,
     next_sent_seq: Arc<AtomicI64>,
@@ -573,9 +583,21 @@ async fn spawn_runtime_mock(state: RuntimeMockState) -> String {
             post(|State(st): State<RuntimeMockState>| async move {
                 match st.refresh_outcome {
                     RefreshOutcome::Ok => {
+                        let call_no = st.refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call_no == 1
+                            && let Some((entered, release)) = &st.first_refresh_gate
+                        {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let refresh_token = if call_no == 1 {
+                            "refresh-rotated".to_string()
+                        } else {
+                            format!("refresh-rotated-{call_no}")
+                        };
                         let tokens = AuthTokensDto {
-                            access_token: "access-restored".to_string(),
-                            refresh_token: "refresh-rotated".to_string(),
+                            access_token: format!("access-restored-{call_no}"),
+                            refresh_token,
                             expires_in_secs: 900,
                             session_id: Uuid::new_v4(),
                         };
@@ -614,12 +636,42 @@ async fn spawn_runtime_mock(state: RuntimeMockState) -> String {
             "/api/v1/chats/{chat_id}/messages",
             get(
                 |State(st): State<RuntimeMockState>, Path(_chat_id): Path<Uuid>| async move {
-                    st.get_messages_calls.fetch_add(1, Ordering::SeqCst);
-                    Json(MessagesPageResponse {
-                        messages: st.history_messages,
-                        has_more_before: true,
-                        has_more_after: false,
-                    })
+                    let call_no = st.get_messages_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    match st.messages_outcome {
+                        MessagesOutcome::Ok => {
+                            let page = MessagesPageResponse {
+                                messages: st.history_messages,
+                                has_more_before: true,
+                                has_more_after: false,
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::to_value(page).expect("serialize messages")),
+                            )
+                        }
+                        MessagesOutcome::ServerError => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "messages unavailable" })),
+                        ),
+                        MessagesOutcome::UnauthorizedOnceThenOk if call_no == 1 => {
+                            let err = ApiError::new(ErrorCode::Unauthorized, "access expired");
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::to_value(err).expect("serialize ApiError")),
+                            )
+                        }
+                        MessagesOutcome::UnauthorizedOnceThenOk => {
+                            let page = MessagesPageResponse {
+                                messages: st.history_messages,
+                                has_more_before: true,
+                                has_more_after: false,
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::to_value(page).expect("serialize messages")),
+                            )
+                        }
+                    }
                 },
             )
             .post(
@@ -727,6 +779,9 @@ async fn cold_start_restores_session_selects_chat_marks_read_and_preserves_other
             make_message(chat_a, bob_id, 5, "latest unread"),
         ],
         refresh_outcome: RefreshOutcome::Ok,
+        messages_outcome: MessagesOutcome::Ok,
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        first_refresh_gate: None,
         get_messages_calls: Arc::new(AtomicUsize::new(0)),
         mark_read_seq: Arc::new(AtomicI64::new(0)),
         next_sent_seq: Arc::new(AtomicI64::new(10)),
@@ -833,6 +888,9 @@ async fn cold_start_clears_secret_on_401_and_keeps_secret_on_transient_error() {
         chats: Vec::new(),
         history_messages: Vec::new(),
         refresh_outcome: RefreshOutcome::Unauthorized,
+        messages_outcome: MessagesOutcome::Ok,
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        first_refresh_gate: None,
         get_messages_calls: Arc::new(AtomicUsize::new(0)),
         mark_read_seq: Arc::new(AtomicI64::new(0)),
         next_sent_seq: Arc::new(AtomicI64::new(1)),
@@ -867,6 +925,9 @@ async fn cold_start_clears_secret_on_401_and_keeps_secret_on_transient_error() {
         chats: Vec::new(),
         history_messages: Vec::new(),
         refresh_outcome: RefreshOutcome::TransientError,
+        messages_outcome: MessagesOutcome::Ok,
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        first_refresh_gate: None,
         get_messages_calls: Arc::new(AtomicUsize::new(0)),
         mark_read_seq: Arc::new(AtomicI64::new(0)),
         next_sent_seq: Arc::new(AtomicI64::new(1)),
@@ -894,4 +955,168 @@ async fn cold_start_clears_secret_on_401_and_keeps_secret_on_transient_error() {
         AppState::load_stored_session(transient_store.as_ref()).is_some(),
         "stored secret must NOT be deleted on transient network/5xx error"
     );
+}
+
+#[tokio::test]
+async fn probe_server_info_ignored_when_authenticated_and_refresh_keeps_authed_url() {
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let chat_a = Uuid::new_v4();
+    let user = make_user(alice_id, "alice", "Alice");
+
+    let refresh_entered = Arc::new(Notify::new());
+    let release_refresh = Arc::new(Notify::new());
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let get_messages_calls = Arc::new(AtomicUsize::new(0));
+
+    let server_a_url = spawn_runtime_mock(RuntimeMockState {
+        user,
+        chats: vec![make_chat_dto(chat_a, "Chat A", 5, 5, 0, alice_id)],
+        history_messages: vec![make_message(chat_a, bob_id, 5, "hello")],
+        refresh_outcome: RefreshOutcome::Ok,
+        messages_outcome: MessagesOutcome::UnauthorizedOnceThenOk,
+        refresh_calls: refresh_calls.clone(),
+        first_refresh_gate: Some((refresh_entered.clone(), release_refresh.clone())),
+        get_messages_calls: get_messages_calls.clone(),
+        mark_read_seq: Arc::new(AtomicI64::new(0)),
+        next_sent_seq: Arc::new(AtomicI64::new(10)),
+    })
+    .await;
+
+    let probe_b_calls = Arc::new(AtomicUsize::new(0));
+    let probe_b_counter = probe_b_calls.clone();
+    let server_b_app = Router::new().route(
+        "/api/v1/server-info",
+        get(move || {
+            let counter = probe_b_counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    let server_b_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_b_addr = server_b_listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(server_b_listener, server_b_app).await;
+    });
+    let server_b_url = format!("http://{server_b_addr}");
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    seed_stored_session(&secret_store, &server_a_url, alice_id);
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        secret_store.clone(),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn runtime");
+    let mut rx = runtime.subscribe_snapshots();
+
+    // Queue ProbeServerInfo for server B while cold-start restore of server A is still in flight.
+    refresh_entered.notified().await;
+    assert!(runtime.send_command(CoreCommand::ProbeServerInfo {
+        server_url: server_b_url.clone(),
+    }));
+    release_refresh.notify_one();
+
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.chats.len() == 1
+    })
+    .await;
+    assert_eq!(snap.server_url, server_a_url);
+
+    // Also verify a subsequent ProbeServerInfo while Authenticated is ignored.
+    assert!(runtime.send_command(CoreCommand::ProbeServerInfo {
+        server_url: server_b_url,
+    }));
+
+    // Trigger a 401 -> token refresh rotation via SelectChat and verify stored session keeps server A.
+    assert!(runtime.send_command(CoreCommand::SelectChat {
+        chat_id: Some(chat_a),
+    }));
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.selected_chat_id == Some(chat_a)
+            && s.messages.len() == 1
+            && AppState::load_stored_session(secret_store.as_ref())
+                .is_some_and(|st| st.refresh_token == "refresh-rotated-2")
+    })
+    .await;
+
+    assert_eq!(snap.server_url, server_a_url);
+    assert_eq!(probe_b_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get_messages_calls.load(Ordering::SeqCst), 2);
+    let stored = AppState::load_stored_session(secret_store.as_ref())
+        .expect("rotated session should remain stored");
+    assert_eq!(stored.server_url, server_a_url);
+    assert_eq!(stored.refresh_token, "refresh-rotated-2");
+}
+
+#[tokio::test]
+async fn select_chat_does_not_mark_read_when_history_fetch_fails() {
+    let alice_id = Uuid::new_v4();
+    let chat_a = Uuid::new_v4();
+    let user = make_user(alice_id, "alice", "Alice");
+
+    let get_messages_calls = Arc::new(AtomicUsize::new(0));
+    let mark_read_seq = Arc::new(AtomicI64::new(0));
+    let server_url = spawn_runtime_mock(RuntimeMockState {
+        user,
+        chats: vec![make_chat_dto(chat_a, "Chat A", 5, 3, 2, alice_id)],
+        history_messages: Vec::new(),
+        refresh_outcome: RefreshOutcome::Ok,
+        messages_outcome: MessagesOutcome::ServerError,
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        first_refresh_gate: None,
+        get_messages_calls: get_messages_calls.clone(),
+        mark_read_seq: mark_read_seq.clone(),
+        next_sent_seq: Arc::new(AtomicI64::new(10)),
+    })
+    .await;
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    seed_stored_session(&secret_store, &server_url, alice_id);
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        secret_store,
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn runtime");
+    let mut rx = runtime.subscribe_snapshots();
+
+    let _ = wait_for_snapshot(&mut rx, |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.chats.len() == 1
+    })
+    .await;
+
+    assert!(runtime.send_command(CoreCommand::SelectChat {
+        chat_id: Some(chat_a),
+    }));
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.selected_chat_id == Some(chat_a)
+            && s.status_banner
+                .as_deref()
+                .is_some_and(|banner| banner.contains("Failed to load messages"))
+    })
+    .await;
+
+    assert_eq!(get_messages_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mark_read_seq.load(Ordering::SeqCst), 0);
+    let chat = snap
+        .chats
+        .iter()
+        .find(|c| c.id == chat_a)
+        .expect("chat should remain present");
+    assert_eq!(chat.unread_count, 2);
+    assert_eq!(chat.last_read_seq, 3);
 }

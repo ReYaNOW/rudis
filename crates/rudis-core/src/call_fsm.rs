@@ -286,6 +286,17 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) -> Result<(), String> {
+        self.refresh_active_token_inner(http, media, state, false)
+            .await
+    }
+
+    async fn refresh_active_token_inner(
+        &mut self,
+        http: &HttpClient,
+        media: &dyn MediaEngine,
+        state: &mut AppState,
+        worker_exit_already_counted: bool,
+    ) -> Result<(), String> {
         let Some(call_id) = state.active_call.as_ref().map(|c| c.call_id) else {
             self.token_refresh_deadline = None;
             return Ok(());
@@ -296,6 +307,19 @@ impl CallFsm {
                 state.livekit_degraded = false;
                 if let Err(err) = media.refresh_token(resp.token).await {
                     let msg = format!("Failed to apply refreshed LiveKit token: {err}");
+                    if self.worker_exit_recoveries > 0 {
+                        if !worker_exit_already_counted {
+                            self.worker_exit_recoveries =
+                                self.worker_exit_recoveries.saturating_add(1);
+                        }
+                        if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
+                            self.leave_call(http, media, state).await;
+                            state.status_banner =
+                                Some("Media worker crashed repeatedly; call ended".to_string());
+                            state.bump_revision();
+                            return Err(msg);
+                        }
+                    }
                     state.status_banner = Some(msg.clone());
                     self.token_refresh_deadline = Some(Instant::now() + self.retry_refresh_delay());
                     state.bump_revision();
@@ -502,7 +526,8 @@ impl CallFsm {
                         state.bump_revision();
                         return;
                     }
-                    if reason == "worker_exited" {
+                    let is_worker_exited = reason == "worker_exited";
+                    if is_worker_exited {
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
                             if let Some(http_client) = http {
                                 self.leave_call(http_client, media, state).await;
@@ -523,7 +548,9 @@ impl CallFsm {
                     }
                     state.bump_revision();
                     if let Some(http_client) = http {
-                        let _ = self.refresh_active_token(http_client, media, state).await;
+                        let _ = self
+                            .refresh_active_token_inner(http_client, media, state, is_worker_exited)
+                            .await;
                     }
                     return;
                 }

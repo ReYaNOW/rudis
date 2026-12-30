@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use rudis_core::traits::VoiceMode;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
+use rudis_proto::CallParticipantState;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -729,6 +730,9 @@ fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
             slots.insert(VideoSlot::LocalPreview);
         }
         for p in &call.participants {
+            if p.state != CallParticipantState::Joined || !p.camera_on {
+                continue;
+            }
             if me_id == Some(p.user_id) {
                 slots.insert(VideoSlot::LocalPreview);
             } else {

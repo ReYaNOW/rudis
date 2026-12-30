@@ -247,10 +247,10 @@ impl LiveKitMediaEngine {
     }
 
     fn teardown_worker_and_buffers(&self) {
-        self.teardown_worker_and_buffers_inner(true);
+        self.teardown_worker_and_buffers_inner(true, true);
     }
 
-    fn teardown_worker_and_buffers_inner(&self, reset_call_state: bool) {
+    fn teardown_worker_and_buffers_inner(&self, reset_call_state: bool, clear_active_join: bool) {
         self.stop_local_previews();
         let existing = self.worker.lock().ok().and_then(|mut guard| guard.take());
         if let Some(mut session) = existing {
@@ -258,8 +258,10 @@ impl LiveKitMediaEngine {
             if reset_call_state && let Ok(mut cfg) = self.config.lock() {
                 cfg.mic_muted = false;
                 cfg.deafened = false;
-                cfg.active_join = None;
             }
+        }
+        if clear_active_join && let Ok(mut cfg) = self.config.lock() {
+            cfg.active_join = None;
         }
         self.video_buffer.clear();
     }
@@ -269,7 +271,7 @@ impl LiveKitMediaEngine {
         params: JoinParams,
         reset_call_state: bool,
     ) -> Result<(), MediaEngineError> {
-        self.teardown_worker_and_buffers_inner(reset_call_state);
+        self.teardown_worker_and_buffers_inner(reset_call_state, reset_call_state);
 
         let worker_bin = self.resolve_worker_binary()?;
         let shm_path = next_shm_path();
@@ -462,6 +464,9 @@ impl MediaEngine for LiveKitMediaEngine {
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.audio_in = device_id.clone();
+            }
         }
         self.forward_to_worker(&WorkerCommand::SetAudioInput { device_id })
     }
@@ -469,6 +474,9 @@ impl MediaEngine for LiveKitMediaEngine {
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_out = device_id.clone();
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.audio_out = device_id.clone();
+            }
         }
         self.forward_to_worker(&WorkerCommand::SetAudioOutput { device_id })
     }
@@ -538,19 +546,18 @@ impl MediaEngine for LiveKitMediaEngine {
                 let mut guard = self.worker.lock().map_err(|_| {
                     MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
                 })?;
-                match guard.as_mut() {
-                    Some(session) => {
-                        if session.is_alive() {
-                            session
-                                .send_command(&WorkerCommand::RefreshToken {
-                                    token: token.clone(),
-                                })
-                                .is_err()
-                        } else {
-                            true
-                        }
+                if let Some(session) = guard.as_mut() {
+                    if session.is_alive() {
+                        session
+                            .send_command(&WorkerCommand::RefreshToken {
+                                token: token.clone(),
+                            })
+                            .is_err()
+                    } else {
+                        true
                     }
-                    None => return Err(MediaEngineError::NotInRoom),
+                } else {
+                    true
                 }
             };
 
@@ -641,10 +648,16 @@ impl MediaEngine for LiveKitMediaEngine {
         enabled: bool,
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
-        if let Ok(mut cfg) = self.config.lock()
-            && device_id.is_some()
-        {
-            cfg.camera = device_id.clone();
+        if let Ok(mut cfg) = self.config.lock() {
+            if device_id.is_some() {
+                cfg.camera = device_id.clone();
+            }
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.with_video = enabled;
+                if device_id.is_some() {
+                    active.camera = device_id.clone();
+                }
+            }
         }
         self.forward_to_worker(&WorkerCommand::SetCameraEnabled { enabled, device_id })
     }

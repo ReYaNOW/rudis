@@ -964,3 +964,144 @@ async fn calls_s2_webhook_participant_left_does_not_evict_concurrent_rejoin(pool
     .expect("bob state after fresh webhook");
     assert_eq!(bob_state2, "left");
 }
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL"]
+async fn calls_s2_webhook_participant_left_does_not_evict_same_session_rejoin_without_leave(
+    pool: PgPool,
+) {
+    let srv = TestServer::start(pool.clone()).await;
+
+    let internal_app = build_internal_router(srv.state.clone());
+    let internal_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind internal");
+    let internal_addr = internal_listener.local_addr().expect("internal addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(internal_listener, internal_app).await;
+    });
+    let webhook_url = format!("http://{internal_addr}/internal/livekit/webhook");
+
+    let alice = srv.register("alice_s2_noleave", "Alice").await;
+    let bob = srv.register("bob_s2_noleave", "Bob").await;
+    let group = srv
+        .create_group(
+            &alice.tokens.access_token,
+            "S2 NoLeave Group",
+            vec![bob.user.id],
+        )
+        .await;
+
+    let started = srv
+        .start_call_empty(&alice.tokens.access_token, group.id)
+        .await;
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "join")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let initial_joined_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT joined_at FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob initial joined_at");
+
+    // LiveKit reports only Alice (Bob briefly dropped from LiveKit without calling /leave).
+    srv.livekit
+        .set_room_participants(&started.call.livekit_room, vec![alice.user.id.to_string()]);
+
+    let webhook_body = serde_json::to_vec(&json!({
+        "event": "participant_left",
+        "room": { "name": started.call.livekit_room },
+        "participant": { "identity": bob.user.id.to_string() }
+    }))
+    .expect("webhook body");
+    let jwt = sign_webhook_jwt(
+        &srv.state.config.livekit_api_key,
+        &srv.state.config.livekit_api_secret,
+        &webhook_body,
+    )
+    .expect("sign webhook");
+
+    // Arm ListParticipants barrier so Bob's same-session /join runs after polled_at is captured.
+    let (entered, release) = srv.livekit.arm_list_barrier();
+    let client = srv.client.clone();
+    let wh_url = webhook_url.clone();
+    let wh_body = webhook_body.clone();
+    let wh_jwt = jwt.clone();
+    let wh_task = tokio::spawn(async move {
+        client
+            .post(wh_url)
+            .bearer_auth(wh_jwt)
+            .header("content-type", "application/webhook+json")
+            .body(wh_body)
+            .send()
+            .await
+            .expect("webhook post")
+    });
+
+    entered.notified().await;
+
+    // Sleep briefly so DB now() on repeat /join is strictly greater than polled_at.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Repeat POST /calls/{id}/join from the same session WITHOUT prior /leave.
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "join")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let rejoined_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT joined_at FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob joined_at after same-session join");
+    assert!(rejoined_at > initial_joined_at);
+
+    release.notify_one();
+    let wh_resp = wh_task.await.expect("webhook task");
+    assert_eq!(wh_resp.status(), StatusCode::OK);
+
+    // Stale participant_left webhook MUST NOT evict Bob's same-session rejoin.
+    let bob_state: String = sqlx::query_scalar(
+        "SELECT state FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob state after stale webhook");
+    assert_eq!(bob_state, "joined");
+
+    // A subsequent webhook polled AFTER Bob's repeat /join DOES mark Bob left.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let wh_resp2 = srv
+        .client
+        .post(&webhook_url)
+        .bearer_auth(&jwt)
+        .header("content-type", "application/webhook+json")
+        .body(webhook_body)
+        .send()
+        .await
+        .expect("webhook post 2");
+    assert_eq!(wh_resp2.status(), StatusCode::OK);
+
+    let bob_state2: String = sqlx::query_scalar(
+        "SELECT state FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob state after fresh webhook");
+    assert_eq!(bob_state2, "left");
+}

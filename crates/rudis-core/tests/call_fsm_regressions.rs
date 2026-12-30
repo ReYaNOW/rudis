@@ -11,8 +11,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use rudis_core::{
     AttachmentLoadState, AuthPhase, BackoffPolicy, CallFsmConfig, CoreCommand, CoreRuntime,
-    CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore, InMemoryStorage, MediaEvent,
-    MockMediaEngine, NoopNotificationSink, StateStorage, WsConnectionState,
+    CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore, InMemoryStorage, MediaEngine,
+    MediaEvent, MockMediaEngine, NoopNotificationSink, StateStorage, WsConnectionState,
 };
 use rudis_proto::{
     ApiError, AuthResponse, AuthTokensDto, CallDto, CallKind, CallParticipantDto,
@@ -748,6 +748,64 @@ async fn c4_worker_exited_recovery_stops_after_limit_and_ends_call() {
     assert!(
         h.runtime.snapshot().status_banner.is_some(),
         "must report repeated media worker crash in status_banner"
+    );
+}
+
+#[tokio::test]
+async fn c4_failed_media_refresh_after_worker_exit_stops_at_limit_and_ends_call() {
+    let h = start_harness(CallFsmConfig {
+        token_refresh_override: Some(Duration::from_millis(80)),
+        ..CallFsmConfig::default()
+    })
+    .await;
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_some() && h.media.snapshot().active_room.is_some()
+    })
+    .await;
+
+    h.media.emit_event(MediaEvent::Connected);
+    wait_until(Duration::from_secs(2), || {
+        h.runtime
+            .snapshot()
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.connected)
+    })
+    .await;
+
+    // Drop the mock active room so every subsequent media.refresh_token() returns Err(NotInRoom),
+    // simulating repeated worker restart failures after a single worker_exited event.
+    h.media.leave_room().await.unwrap();
+    h.media.emit_event(MediaEvent::Disconnected {
+        reason: "worker_exited".to_string(),
+    });
+
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_none()
+            && h.server.leave_requests.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    let attempts_at_end = h.server.token_requests.load(Ordering::SeqCst);
+    assert_eq!(
+        attempts_at_end, 3,
+        "must end call after MAX_WORKER_EXIT_RECOVERIES failed media refresh attempts"
+    );
+    assert!(
+        h.runtime.snapshot().status_banner.is_some(),
+        "must report repeated media worker crash in status_banner"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        h.server.token_requests.load(Ordering::SeqCst),
+        attempts_at_end,
+        "must not keep retrying token refresh after ending call"
     );
 }
 

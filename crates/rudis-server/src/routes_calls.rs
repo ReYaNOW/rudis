@@ -503,7 +503,7 @@ async fn upsert_group_participant(
              muted = CASE WHEN call_participants.state = 'joined' THEN call_participants.muted ELSE FALSE END, \
              deafened = CASE WHEN call_participants.state = 'joined' THEN call_participants.deafened ELSE FALSE END, \
              camera_on = EXCLUDED.camera_on, \
-             joined_at = CASE WHEN call_participants.state = 'joined' THEN COALESCE(call_participants.joined_at, now()) ELSE now() END, \
+             joined_at = now(), \
              left_at = NULL \
          WHERE call_participants.state != 'joined' \
             OR call_participants.session_id = EXCLUDED.session_id",

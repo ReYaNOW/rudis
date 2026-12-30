@@ -278,7 +278,10 @@ impl CoreWorker {
                     }
                 }
                 maybe_tokens = self.token_refresh_rx.recv() => {
-                    if let Some(tokens) = maybe_tokens {
+                    if let Some(tokens) = maybe_tokens
+                        && let Some(http) = self.http.as_ref()
+                    {
+                        self.state.server_url = authed_server_url(http);
                         self.state.on_tokens_refreshed(&tokens, self.secret_store.as_ref());
                         self.publish_snapshot();
                     }
@@ -589,7 +592,7 @@ impl CoreWorker {
                     let _ = self.secret_store.delete_secret(SESSION_SECRET_KEY);
                 } else {
                     let updated = StoredSession {
-                        server_url: stored.server_url.clone(),
+                        server_url: authed_server_url(&client),
                         user_id: stored.user_id,
                         session_id: tokens.session_id,
                         refresh_token: tokens.refresh_token.clone(),
@@ -612,10 +615,10 @@ impl CoreWorker {
                 session_id: latest.session_id,
             },
         };
-        self.complete_auth(stored.server_url, client, auth).await;
+        self.complete_auth(client, auth).await;
     }
 
-    async fn complete_auth(&mut self, server_url: String, http: HttpClient, auth: AuthResponse) {
+    async fn complete_auth(&mut self, http: HttpClient, auth: AuthResponse) {
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
         }
@@ -628,7 +631,7 @@ impl CoreWorker {
         .await;
 
         self.state.on_authenticated(
-            server_url,
+            authed_server_url(&http),
             auth,
             self.secret_store.as_ref(),
             Arc::clone(&self.storage),
@@ -723,14 +726,9 @@ impl CoreWorker {
         Ok((bytes, stored))
     }
 
-    async fn finish_auth(
-        &mut self,
-        server_url: String,
-        client: HttpClient,
-        res: Result<AuthResponse, HttpError>,
-    ) {
+    async fn finish_auth(&mut self, client: HttpClient, res: Result<AuthResponse, HttpError>) {
         match res {
-            Ok(auth) => self.complete_auth(server_url, client, auth).await,
+            Ok(auth) => self.complete_auth(client, auth).await,
             Err(err) => self.fail_auth(err),
         }
     }
@@ -869,6 +867,9 @@ impl CoreWorker {
     async fn handle_command(&mut self, command: CoreCommand) {
         match command {
             CoreCommand::ProbeServerInfo { server_url } => {
+                if self.state.auth_phase == AuthPhase::Authenticated {
+                    return;
+                }
                 self.state.server_url = server_url.clone();
                 self.state.auth_error = None;
                 match HttpClient::new(&server_url) {
@@ -903,7 +904,7 @@ impl CoreWorker {
                     invite_code,
                 };
                 let res = client.register(&req).await;
-                self.finish_auth(server_url, client, res).await;
+                self.finish_auth(client, res).await;
             }
             CoreCommand::Login {
                 server_url,
@@ -919,7 +920,7 @@ impl CoreWorker {
                     device_label: self.config.device_label.clone(),
                 };
                 let res = client.login(&req).await;
-                self.finish_auth(server_url, client, res).await;
+                self.finish_auth(client, res).await;
             }
             CoreCommand::GuestLogin {
                 server_url,
@@ -935,7 +936,7 @@ impl CoreWorker {
                     invite_code,
                 };
                 let res = client.guest_login(&req).await;
-                self.finish_auth(server_url, client, res).await;
+                self.finish_auth(client, res).await;
             }
             CoreCommand::Logout => {
                 if let Some(handle) = self.ws_handle.take() {
@@ -1008,6 +1009,7 @@ impl CoreWorker {
                             Err(err) => {
                                 self.handle_http_failure("Failed to load messages", err)
                                     .await;
+                                return;
                             }
                         }
                     }
@@ -1548,6 +1550,10 @@ impl CoreWorker {
             _ => {}
         }
     }
+}
+
+fn authed_server_url(http: &HttpClient) -> String {
+    http.base_url().as_str().trim_end_matches('/').to_string()
 }
 
 fn sanitize_settings(settings: &mut ClientSettingsView) {
