@@ -736,6 +736,7 @@ impl RudisDesktopApp {
     }
 
     fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_snapshot_from_core();
         let snapshot = self.ui.snapshot();
         let minimize_enabled = snapshot.settings.minimize_to_tray;
         match decide_close_action(
@@ -770,6 +771,7 @@ impl RudisDesktopApp {
             match cmd {
                 TrayCommand::ShowWindow => self.restore_from_tray(),
                 TrayCommand::Quit => {
+                    self.sync_snapshot_from_core();
                     if should_ignore_tray_quit(&self.ui.snapshot().update) {
                         continue;
                     }
