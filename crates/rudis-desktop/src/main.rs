@@ -695,6 +695,7 @@ impl RudisDesktopApp {
                 UiAction::OpenUrl(url) => {
                     self.spawn_open_url(url);
                 }
+                UiAction::RevealPath(_) => {}
                 UiAction::MinimizeToTray => {
                     self.minimize_to_tray_or_exit(event_loop);
                 }

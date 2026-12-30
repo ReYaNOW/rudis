@@ -10,6 +10,7 @@ pub mod secret_store;
 pub mod sound;
 pub mod tray;
 pub mod updater;
+mod updater_os;
 #[cfg(feature = "window")]
 pub mod window_host;
 #[cfg(windows)]
