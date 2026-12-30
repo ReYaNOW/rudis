@@ -9,13 +9,14 @@ use rudis_draw::DrawList;
 use rudis_media::{DecodedRgba, encode_thumbhash};
 use rudis_proto::{
     AttachmentDto, AttachmentKind, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
-    ReactionDto, UserDto, UserKind,
+    ReactionDto, UserDto, UserKind, UserSummaryDto,
 };
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, TextSystem};
 use rudis_ui::{
-    ElementState, EmojiPickerTarget, HoverActionKind, InlineToken, MemberRowAction, MessageBlock,
-    Modifiers, MouseButtonKind, UiAction, UiApp, UiInputEvent, VENDORED_EMOJIS, Viewport,
-    can_delete_message, can_edit_message, can_kick_member, is_safe_http_url, parse_message_blocks,
+    ElementState, EmojiPickerTarget, HoverActionKind, InlineToken, KeyCode, MemberRowAction,
+    MessageBlock, Modifiers, MouseButtonKind, UiAction, UiApp, UiInputEvent, VENDORED_EMOJIS,
+    Viewport, can_delete_message, can_edit_message, can_kick_member, is_safe_http_url,
+    parse_message_blocks,
 };
 use uuid::Uuid;
 
@@ -611,6 +612,147 @@ fn search_modal_jumps_to_around_seq() {
             chat_id,
             seq: 42,
         })]
+    );
+    assert!(!app.members_search().has_open_modal());
+}
+
+#[test]
+fn group_modals_recheck_owner_rbac_on_submit_and_selection() {
+    let me_id = Uuid::from_u128(1);
+    let candidate_id = Uuid::from_u128(2);
+    let group_id = Uuid::from_u128(10);
+
+    let make_group = |role: Option<ChatMemberRole>| ChatSummaryView {
+        id: group_id,
+        kind: ChatKind::Group,
+        title: "Команда".to_string(),
+        raw_title: Some("Команда".to_string()),
+        peer_user_id: None,
+        peer_online: false,
+        member_count: 2,
+        my_role: role,
+        last_msg_seq: 1,
+        last_read_seq: 1,
+        unread_count: 0,
+        muted_until: None,
+        last_message_preview: None,
+        last_message_at: None,
+        active_call_id: None,
+    };
+
+    let candidate = UserSummaryDto {
+        id: candidate_id,
+        username: Some("olga".to_string()),
+        display_name: "Ольга".to_string(),
+        kind: UserKind::Registered,
+        online: true,
+        last_seen_at: Some(ts_now()),
+    };
+
+    let owner_snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(make_user(me_id, "Сергей", false)),
+        selected_chat_id: Some(group_id),
+        chats: vec![make_group(Some(ChatMemberRole::Owner))],
+        directory_users: vec![candidate.clone()],
+        ..AppStateSnapshot::default()
+    };
+    let demoted_snap = AppStateSnapshot {
+        chats: vec![make_group(Some(ChatMemberRole::Member))],
+        ..owner_snap.clone()
+    };
+    let removed_snap = AppStateSnapshot {
+        chats: Vec::new(),
+        selected_chat_id: None,
+        ..owner_snap.clone()
+    };
+
+    let mut app = UiApp::new();
+
+    // 1. RenameGroup opened as Owner, then demoted to Member before clicking submit.
+    app.apply_snapshot(owner_snap.clone());
+    app.members_search_mut()
+        .open_rename_group(group_id, "Команда");
+    app.members_search_mut()
+        .title_input
+        .set_value("Новое название");
+    render_once(&mut app);
+    let submit_rect = app
+        .members_search()
+        .modal_layout()
+        .submit_rect
+        .expect("rename modal must have submit button");
+
+    app.apply_snapshot(demoted_snap.clone());
+    let actions = app.handle_event(click(submit_rect.x + 10.0, submit_rect.y + 10.0));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::RenameGroup { .. }))),
+        "RenameGroup must not be emitted after losing Owner role, got {actions:?}"
+    );
+    assert!(!app.members_search().has_open_modal());
+
+    // 2. RenameGroup opened as Owner, then removed from group before Enter submit.
+    app.apply_snapshot(owner_snap.clone());
+    app.members_search_mut()
+        .open_rename_group(group_id, "Команда");
+    app.members_search_mut()
+        .title_input
+        .set_value("Другое название");
+    render_once(&mut app);
+
+    app.apply_snapshot(removed_snap.clone());
+    let actions = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::RenameGroup { .. }))),
+        "RenameGroup must not be emitted after removal from group, got {actions:?}"
+    );
+    assert!(!app.members_search().has_open_modal());
+
+    // 3. AddMember opened as Owner, then demoted to Member before clicking a candidate row.
+    app.apply_snapshot(owner_snap.clone());
+    app.members_search_mut().open_add_member(group_id);
+    render_once(&mut app);
+    let candidate_rect = app
+        .members_search()
+        .modal_layout()
+        .user_rows
+        .iter()
+        .find(|(uid, _)| *uid == candidate_id)
+        .map(|(_, r)| *r)
+        .expect("candidate row must be laid out in AddMember modal");
+
+    app.apply_snapshot(demoted_snap);
+    let actions = app.handle_event(click(candidate_rect.x + 10.0, candidate_rect.y + 10.0));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AddMember { .. }))),
+        "AddMember must not be emitted after losing Owner role, got {actions:?}"
+    );
+    assert!(!app.members_search().has_open_modal());
+
+    // 4. AddMember opened as Owner, then removed from group before Enter submit.
+    app.apply_snapshot(owner_snap);
+    app.members_search_mut().open_add_member(group_id);
+    render_once(&mut app);
+
+    app.apply_snapshot(removed_snap);
+    let actions = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AddMember { .. }))),
+        "AddMember must not be emitted after removal from group, got {actions:?}"
     );
     assert!(!app.members_search().has_open_modal());
 }

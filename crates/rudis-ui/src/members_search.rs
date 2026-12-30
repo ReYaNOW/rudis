@@ -619,10 +619,12 @@ impl MembersSearchState {
                                     self.close_modal();
                                 }
                                 ActiveModal::AddMember { chat_id } => {
-                                    actions.push(UiAction::Core(CoreCommand::AddMember {
-                                        chat_id,
-                                        user_id: *uid,
-                                    }));
+                                    if can_manage_group_by_id(snapshot, chat_id) {
+                                        actions.push(UiAction::Core(CoreCommand::AddMember {
+                                            chat_id,
+                                            user_id: *uid,
+                                        }));
+                                    }
                                     self.close_modal();
                                 }
                                 ActiveModal::CreateGroup
@@ -701,6 +703,10 @@ impl MembersSearchState {
                 }
             }
             ActiveModal::RenameGroup { chat_id } => {
+                if !can_manage_group_by_id(snapshot, chat_id) {
+                    self.close_modal();
+                    return;
+                }
                 let title = self.title_input.value().trim();
                 if !title.is_empty() {
                     actions.push(UiAction::Core(CoreCommand::RenameGroup {
@@ -710,7 +716,12 @@ impl MembersSearchState {
                     self.close_modal();
                 }
             }
-            ActiveModal::CreateDm | ActiveModal::AddMember { .. } | ActiveModal::None => {}
+            ActiveModal::AddMember { chat_id } => {
+                if !can_manage_group_by_id(snapshot, chat_id) {
+                    self.close_modal();
+                }
+            }
+            ActiveModal::CreateDm | ActiveModal::None => {}
         }
     }
 
@@ -1295,6 +1306,14 @@ fn render_member_row(
 fn selected_chat(snapshot: &AppStateSnapshot) -> Option<&ChatSummaryView> {
     let id = snapshot.selected_chat_id?;
     snapshot.chats.iter().find(|c| c.id == id)
+}
+
+fn can_manage_group_by_id(snapshot: &AppStateSnapshot, chat_id: Uuid) -> bool {
+    snapshot
+        .chats
+        .iter()
+        .find(|c| c.id == chat_id)
+        .is_some_and(can_manage_group)
 }
 
 fn active_members(snapshot: &AppStateSnapshot) -> &[ChatMemberDto] {
