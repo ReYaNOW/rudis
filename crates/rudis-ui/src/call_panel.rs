@@ -132,6 +132,8 @@ pub struct IncomingCallLayout {
     pub decline_rect: Rect,
 }
 
+type CallBtnSpec<'a> = (Rect, CallButton, &'a str, Option<Icon>, ButtonStyle, bool);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallButton {
     Collapse,
@@ -145,6 +147,15 @@ enum CallButton {
     IncomingAcceptAudio,
     IncomingAcceptVideo,
     IncomingDecline,
+}
+
+impl CallButton {
+    fn is_incoming(self) -> bool {
+        matches!(
+            self,
+            Self::IncomingAcceptAudio | Self::IncomingAcceptVideo | Self::IncomingDecline
+        )
+    }
 }
 
 /// Local UI state for the call panel, group call banner, and incoming DM overlay.
@@ -240,26 +251,73 @@ impl CallPanelState {
             return (false, Vec::new());
         };
         self.compute_incoming_layout(viewport);
+        let bounds = self.incoming_layout.card_rect;
+        let (consumed, clicked) = self.track_buttons(
+            event,
+            bounds,
+            |s, x, y| {
+                hit_rects(
+                    &[
+                        (
+                            s.incoming_layout.accept_audio_rect,
+                            CallButton::IncomingAcceptAudio,
+                        ),
+                        (
+                            s.incoming_layout.accept_video_rect,
+                            CallButton::IncomingAcceptVideo,
+                        ),
+                        (s.incoming_layout.decline_rect, CallButton::IncomingDecline),
+                    ],
+                    x,
+                    y,
+                )
+            },
+            CallButton::is_incoming,
+        );
         let mut actions = Vec::new();
         let no_camera = snapshot.cameras.is_empty();
+        if let Some(btn) = clicked {
+            match btn {
+                CallButton::IncomingAcceptAudio if !snapshot.livekit_degraded => {
+                    actions.push(UiAction::Core(CoreCommand::AcceptCall {
+                        call_id: incoming.call_id,
+                        with_video: false,
+                    }));
+                }
+                CallButton::IncomingAcceptVideo if !snapshot.livekit_degraded && !no_camera => {
+                    actions.push(UiAction::Core(CoreCommand::AcceptCall {
+                        call_id: incoming.call_id,
+                        with_video: true,
+                    }));
+                }
+                CallButton::IncomingDecline => {
+                    actions.push(UiAction::Core(CoreCommand::DeclineCall {
+                        call_id: incoming.call_id,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        (consumed, actions)
+    }
 
+    fn track_buttons(
+        &mut self,
+        event: &UiInputEvent,
+        bounds: Rect,
+        hit_fn: impl Fn(&Self, f32, f32) -> Option<CallButton>,
+        owns: impl Fn(CallButton) -> bool,
+    ) -> (bool, Option<CallButton>) {
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
-                if rect_contains(self.incoming_layout.card_rect, *x_dp, *y_dp) {
-                    self.hovered_button = self.hit_incoming_button(*x_dp, *y_dp);
-                    return (true, actions);
+                if rect_contains(bounds, *x_dp, *y_dp) {
+                    self.hovered_button = hit_fn(self, *x_dp, *y_dp);
+                    return (true, None);
                 }
-                if matches!(
-                    self.hovered_button,
-                    Some(
-                        CallButton::IncomingAcceptAudio
-                            | CallButton::IncomingAcceptVideo
-                            | CallButton::IncomingDecline
-                    )
-                ) {
+                if self.hovered_button.is_some_and(&owns) {
                     self.hovered_button = None;
                 }
-                (false, actions)
+                (false, None)
             }
             UiInputEvent::MouseButton {
                 button: MouseButtonKind::Left,
@@ -268,11 +326,11 @@ impl CallPanelState {
                 y_dp,
                 ..
             } => {
-                if !rect_contains(self.incoming_layout.card_rect, *x_dp, *y_dp) {
-                    return (false, actions);
+                if !rect_contains(bounds, *x_dp, *y_dp) {
+                    return (false, None);
                 }
-                self.pressed_button = self.hit_incoming_button(*x_dp, *y_dp);
-                (true, actions)
+                self.pressed_button = hit_fn(self, *x_dp, *y_dp);
+                (true, None)
             }
             UiInputEvent::MouseButton {
                 button: MouseButtonKind::Left,
@@ -282,49 +340,14 @@ impl CallPanelState {
                 ..
             } => {
                 let was = self.pressed_button;
-                if matches!(
-                    was,
-                    Some(
-                        CallButton::IncomingAcceptAudio
-                            | CallButton::IncomingAcceptVideo
-                            | CallButton::IncomingDecline
-                    )
-                ) {
+                if was.is_some_and(&owns) {
                     self.pressed_button = None;
-                    if let Some(hit) = self.hit_incoming_button(*x_dp, *y_dp)
-                        && Some(hit) == was
-                    {
-                        match hit {
-                            CallButton::IncomingAcceptAudio if !snapshot.livekit_degraded => {
-                                actions.push(UiAction::Core(CoreCommand::AcceptCall {
-                                    call_id: incoming.call_id,
-                                    with_video: false,
-                                }));
-                            }
-                            CallButton::IncomingAcceptVideo
-                                if !snapshot.livekit_degraded && !no_camera =>
-                            {
-                                actions.push(UiAction::Core(CoreCommand::AcceptCall {
-                                    call_id: incoming.call_id,
-                                    with_video: true,
-                                }));
-                            }
-                            CallButton::IncomingDecline => {
-                                actions.push(UiAction::Core(CoreCommand::DeclineCall {
-                                    call_id: incoming.call_id,
-                                }));
-                            }
-                            _ => {}
-                        }
-                    }
-                    return (true, actions);
+                    let clicked = hit_fn(self, *x_dp, *y_dp).filter(|h| Some(*h) == was);
+                    return (true, clicked);
                 }
-                (
-                    rect_contains(self.incoming_layout.card_rect, *x_dp, *y_dp),
-                    actions,
-                )
+                (rect_contains(bounds, *x_dp, *y_dp), None)
             }
-            _ => (false, actions),
+            _ => (false, None),
         }
     }
 
@@ -460,87 +483,62 @@ impl CallPanelState {
         actions: &mut Vec<UiAction>,
         outcome: &mut CallPanelOutcome,
     ) -> bool {
-        let no_camera = snapshot.cameras.is_empty();
-        match event {
-            UiInputEvent::MouseMove { x_dp, y_dp } => {
-                if rect_contains(top_rect, *x_dp, *y_dp) {
-                    self.hovered_button = self.hit_call_button(*x_dp, *y_dp);
-                    true
-                } else {
-                    self.hovered_button = None;
-                    false
-                }
-            }
-            UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Pressed,
-                x_dp,
-                y_dp,
-                ..
-            } => {
-                if !rect_contains(top_rect, *x_dp, *y_dp) {
-                    return false;
-                }
-                for (uid, rect) in &self.call_layout.volume_btn_rects {
-                    if rect_contains(*rect, *x_dp, *y_dp) {
-                        let name = call
-                            .participants
-                            .iter()
-                            .find(|p| p.user_id == *uid)
-                            .map(|p| p.display_name.clone())
-                            .unwrap_or_else(|| "Участник".to_string());
-                        if self
-                            .volume_popover
-                            .as_ref()
-                            .is_some_and(|p| p.user_id == *uid)
-                        {
-                            self.volume_popover = None;
-                        } else {
-                            self.open_volume_popover(*uid, name, *rect);
-                        }
-                        return true;
-                    }
-                }
-                self.pressed_button = self.hit_call_button(*x_dp, *y_dp);
-                true
-            }
-            UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Released,
-                x_dp,
-                y_dp,
-                ..
-            } => {
-                let was = self.pressed_button.take();
-                if let Some(btn) = was
-                    && self.hit_call_button(*x_dp, *y_dp) == Some(btn)
-                {
-                    match btn {
-                        CallButton::Collapse => self.set_collapsed(!self.collapsed),
-                        CallButton::Mute => {
-                            actions.push(UiAction::Core(CoreCommand::SetMuted(!call.muted)));
-                        }
-                        CallButton::Deafen => {
-                            actions.push(UiAction::Core(CoreCommand::SetDeafened(!call.deafened)));
-                        }
-                        CallButton::Camera if !no_camera || call.camera_on => {
-                            actions.push(UiAction::Core(CoreCommand::SetCameraEnabled(
-                                !call.camera_on,
-                            )));
-                        }
-                        CallButton::Settings => *outcome = CallPanelOutcome::OpenAudioSettings,
-                        CallButton::Leave => {
-                            self.volume_popover = None;
-                            actions.push(UiAction::Core(CoreCommand::LeaveCall));
-                        }
-                        _ => {}
+        if let UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp,
+            y_dp,
+            ..
+        } = event
+            && rect_contains(top_rect, *x_dp, *y_dp)
+        {
+            for (uid, rect) in &self.call_layout.volume_btn_rects {
+                if rect_contains(*rect, *x_dp, *y_dp) {
+                    let name = call
+                        .participants
+                        .iter()
+                        .find(|p| p.user_id == *uid)
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_else(|| "Участник".to_string());
+                    if self
+                        .volume_popover
+                        .as_ref()
+                        .is_some_and(|p| p.user_id == *uid)
+                    {
+                        self.volume_popover = None;
+                    } else {
+                        self.open_volume_popover(*uid, name, *rect);
                     }
                     return true;
                 }
-                rect_contains(top_rect, *x_dp, *y_dp)
             }
-            _ => false,
         }
+        let (consumed, clicked) =
+            self.track_buttons(event, top_rect, |s, x, y| s.hit_call_button(x, y), |_| true);
+        let no_camera = snapshot.cameras.is_empty();
+        if let Some(btn) = clicked {
+            match btn {
+                CallButton::Collapse => self.set_collapsed(!self.collapsed),
+                CallButton::Mute => {
+                    actions.push(UiAction::Core(CoreCommand::SetMuted(!call.muted)));
+                }
+                CallButton::Deafen => {
+                    actions.push(UiAction::Core(CoreCommand::SetDeafened(!call.deafened)));
+                }
+                CallButton::Camera if !no_camera || call.camera_on => {
+                    actions.push(UiAction::Core(CoreCommand::SetCameraEnabled(
+                        !call.camera_on,
+                    )));
+                }
+                CallButton::Settings => *outcome = CallPanelOutcome::OpenAudioSettings,
+                CallButton::Leave => {
+                    self.volume_popover = None;
+                    actions.push(UiAction::Core(CoreCommand::LeaveCall));
+                }
+                _ => {}
+            }
+        }
+        consumed
     }
 
     fn handle_banner_event(
@@ -551,62 +549,40 @@ impl CallPanelState {
         top_rect: Rect,
         actions: &mut Vec<UiAction>,
     ) -> bool {
+        let (consumed, clicked) = self.track_buttons(
+            event,
+            top_rect,
+            |s, x, y| {
+                hit_rects(
+                    &[
+                        (s.banner_layout.join_audio_rect, CallButton::BannerJoinAudio),
+                        (s.banner_layout.join_video_rect, CallButton::BannerJoinVideo),
+                    ],
+                    x,
+                    y,
+                )
+            },
+            |_| true,
+        );
         let no_camera = snapshot.cameras.is_empty();
-        match event {
-            UiInputEvent::MouseMove { x_dp, y_dp } => {
-                if rect_contains(top_rect, *x_dp, *y_dp) {
-                    self.hovered_button = self.hit_banner_button(*x_dp, *y_dp);
-                    true
-                } else {
-                    self.hovered_button = None;
-                    false
+        if let Some(btn) = clicked {
+            match btn {
+                CallButton::BannerJoinAudio if !snapshot.livekit_degraded => {
+                    actions.push(UiAction::Core(CoreCommand::JoinCall {
+                        call_id: summary.id,
+                        with_video: false,
+                    }));
                 }
-            }
-            UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Pressed,
-                x_dp,
-                y_dp,
-                ..
-            } => {
-                if !rect_contains(top_rect, *x_dp, *y_dp) {
-                    return false;
+                CallButton::BannerJoinVideo if !snapshot.livekit_degraded && !no_camera => {
+                    actions.push(UiAction::Core(CoreCommand::JoinCall {
+                        call_id: summary.id,
+                        with_video: true,
+                    }));
                 }
-                self.pressed_button = self.hit_banner_button(*x_dp, *y_dp);
-                true
+                _ => {}
             }
-            UiInputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                state: ElementState::Released,
-                x_dp,
-                y_dp,
-                ..
-            } => {
-                let was = self.pressed_button.take();
-                if let Some(btn) = was
-                    && self.hit_banner_button(*x_dp, *y_dp) == Some(btn)
-                {
-                    match btn {
-                        CallButton::BannerJoinAudio if !snapshot.livekit_degraded => {
-                            actions.push(UiAction::Core(CoreCommand::JoinCall {
-                                call_id: summary.id,
-                                with_video: false,
-                            }));
-                        }
-                        CallButton::BannerJoinVideo if !snapshot.livekit_degraded && !no_camera => {
-                            actions.push(UiAction::Core(CoreCommand::JoinCall {
-                                call_id: summary.id,
-                                with_video: true,
-                            }));
-                        }
-                        _ => {}
-                    }
-                    return true;
-                }
-                rect_contains(top_rect, *x_dp, *y_dp)
-            }
-            _ => false,
         }
+        consumed
     }
 
     /// Renders the active call zone or group call banner in `top_rect`.
@@ -668,23 +644,18 @@ impl CallPanelState {
         let snapped = snap_rect(rect, s);
         let mut layout = CallPanelLayout {
             panel_rect: snapped,
-            collapse_btn_rect: snap_rect(
-                Rect::new(snapped.right() - 110.0, snapped.y + 6.0, 96.0, 26.0),
-                s,
-            ),
+            collapse_btn_rect: srect(snapped.right() - 110.0, snapped.y + 6.0, 96.0, 26.0, s),
             ..CallPanelLayout::default()
         };
 
         if !self.collapsed {
             let grid_y = snapped.y + CALL_HEADER_H + 4.0;
             let grid_h = (snapped.h - CALL_HEADER_H - CALL_CONTROLS_H - 8.0).max(80.0);
-            let grid_rect = snap_rect(
-                Rect::new(
-                    snapped.x + 14.0,
-                    grid_y,
-                    (snapped.w - 28.0).max(120.0),
-                    grid_h,
-                ),
+            let grid_rect = srect(
+                snapped.x + 14.0,
+                grid_y,
+                (snapped.w - 28.0).max(120.0),
+                grid_h,
                 s,
             );
             layout.grid_rect = grid_rect;
@@ -701,20 +672,11 @@ impl CallPanelState {
                 if row >= rows {
                     break;
                 }
-                let tile = snap_rect(
-                    Rect::new(
-                        grid_rect.x + col as f32 * (tile_w + gap),
-                        grid_rect.y + row as f32 * (tile_h + gap),
-                        tile_w,
-                        tile_h,
-                    ),
-                    s,
-                );
+                let tx = grid_rect.x + col as f32 * (tile_w + gap);
+                let ty = grid_rect.y + row as f32 * (tile_h + gap);
+                let tile = srect(tx, ty, tile_w, tile_h, s);
                 layout.tile_rects.push((p.user_id, tile));
-                let vol_r = snap_rect(
-                    Rect::new(tile.right() - 76.0, tile.bottom() - 32.0, 68.0, 24.0),
-                    s,
-                );
+                let vol_r = srect(tile.right() - 76.0, tile.bottom() - 32.0, 68.0, 24.0, s);
                 layout.volume_btn_rects.push((p.user_id, vol_r));
             }
 
@@ -731,7 +693,7 @@ impl CallPanelState {
                 &mut layout.leave_btn_rect,
             ];
             for (slot, w) in slots.into_iter().zip(widths) {
-                *slot = Some(snap_rect(Rect::new(x, ctrl_y, w, btn_h), s));
+                *slot = Some(srect(x, ctrl_y, w, btn_h, s));
                 x += w + gap_b;
             }
 
@@ -741,10 +703,13 @@ impl CallPanelState {
                     .clamp(12.0, (vw - POPOVER_W - 12.0).max(12.0));
                 let py = (pop.anchor_rect.y - POPOVER_H - 8.0)
                     .clamp(12.0, (vh - POPOVER_H - 12.0).max(12.0));
-                let pop_rect = snap_rect(Rect::new(px, py, POPOVER_W, POPOVER_H), s);
+                let pop_rect = srect(px, py, POPOVER_W, POPOVER_H, s);
                 layout.popover_rect = Some(pop_rect);
-                layout.popover_slider_rect = Some(snap_rect(
-                    Rect::new(pop_rect.x + 14.0, pop_rect.y + 42.0, pop_rect.w - 28.0, 8.0),
+                layout.popover_slider_rect = Some(srect(
+                    pop_rect.x + 14.0,
+                    pop_rect.y + 42.0,
+                    pop_rect.w - 28.0,
+                    8.0,
                     s,
                 ));
             }
@@ -756,8 +721,8 @@ impl CallPanelState {
         let s = safe_scale(scale);
         let snapped = snap_rect(rect, s);
         let btn_y = snapped.y + (snapped.h - 30.0) * 0.5;
-        let join_cam = snap_rect(Rect::new(snapped.right() - 124.0, btn_y, 110.0, 30.0), s);
-        let join_audio = snap_rect(Rect::new(join_cam.x - 146.0, btn_y, 138.0, 30.0), s);
+        let join_cam = srect(snapped.right() - 134.0, btn_y, 120.0, 30.0, s);
+        let join_audio = srect(join_cam.x - 182.0, btn_y, 172.0, 30.0, s);
         self.banner_layout = GroupCallBannerLayout {
             banner_rect: snapped,
             join_audio_rect: join_audio,
@@ -769,20 +734,18 @@ impl CallPanelState {
         let s = safe_scale(viewport.scale);
         let (vw, vh) = (viewport.width_dp(), viewport.height_dp());
         let card_w = INCOMING_CARD_W.min((vw - 24.0).max(240.0));
-        let card = snap_rect(
-            Rect::new(
-                (vw - card_w - 20.0).max(12.0),
-                (vh - INCOMING_CARD_H - 20.0).max(12.0),
-                card_w,
-                INCOMING_CARD_H,
-            ),
+        let card = srect(
+            (vw - card_w - 20.0).max(12.0),
+            (vh - INCOMING_CARD_H - 82.0).max(12.0),
+            card_w,
+            INCOMING_CARD_H,
             s,
         );
         let btn_y = card.bottom() - 48.0;
         let accept_w = (card.w - 28.0 - 40.0 - 118.0 - 16.0).max(86.0);
-        let accept_audio = snap_rect(Rect::new(card.x + 14.0, btn_y, accept_w, 34.0), s);
-        let accept_video = snap_rect(Rect::new(accept_audio.right() + 8.0, btn_y, 118.0, 34.0), s);
-        let decline = snap_rect(Rect::new(accept_video.right() + 8.0, btn_y, 40.0, 34.0), s);
+        let accept_audio = srect(card.x + 14.0, btn_y, accept_w, 34.0, s);
+        let accept_video = srect(accept_audio.right() + 8.0, btn_y, 118.0, 34.0, s);
+        let decline = srect(accept_video.right() + 8.0, btn_y, 40.0, 34.0, s);
         self.incoming_layout = IncomingCallLayout {
             card_rect: card,
             accept_audio_rect: accept_audio,
@@ -791,11 +754,26 @@ impl CallPanelState {
         };
     }
 
-    fn btn_state(&self, btn: CallButton, disabled: bool) -> ButtonState {
-        ButtonState {
-            hovered: self.hovered_button == Some(btn),
-            pressed: self.pressed_button == Some(btn),
-            disabled,
+    fn draw_buttons(
+        &self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        icons: &mut IconRasterizer,
+        specs: &[CallBtnSpec<'_>],
+        scale: f32,
+    ) {
+        for &(rect, id, label, icon, style, disabled) in specs {
+            let btn = Button {
+                label,
+                icon,
+                style,
+                state: ButtonState {
+                    hovered: self.hovered_button == Some(id),
+                    pressed: self.pressed_button == Some(id),
+                    disabled,
+                },
+            };
+            draw_button(list, ts, icons, rect, btn, scale);
         }
     }
 
@@ -814,28 +792,6 @@ impl CallPanelState {
         checks
             .into_iter()
             .find_map(|(r, btn)| r.filter(|rect| rect_contains(*rect, x, y)).map(|_| btn))
-    }
-
-    fn hit_banner_button(&self, x: f32, y: f32) -> Option<CallButton> {
-        if rect_contains(self.banner_layout.join_audio_rect, x, y) {
-            Some(CallButton::BannerJoinAudio)
-        } else if rect_contains(self.banner_layout.join_video_rect, x, y) {
-            Some(CallButton::BannerJoinVideo)
-        } else {
-            None
-        }
-    }
-
-    fn hit_incoming_button(&self, x: f32, y: f32) -> Option<CallButton> {
-        if rect_contains(self.incoming_layout.accept_audio_rect, x, y) {
-            Some(CallButton::IncomingAcceptAudio)
-        } else if rect_contains(self.incoming_layout.accept_video_rect, x, y) {
-            Some(CallButton::IncomingAcceptVideo)
-        } else if rect_contains(self.incoming_layout.decline_rect, x, y) {
-            Some(CallButton::IncomingDecline)
-        } else {
-            None
-        }
     }
 
     fn render_active_call(
@@ -903,21 +859,23 @@ impl CallPanelState {
         );
         ts.draw_paragraph(list, &header_p, snap_dp(rect.x + 14.0, s), hy);
 
-        draw_button(
+        let collapse_lbl = if self.collapsed {
+            "Развернуть"
+        } else {
+            "Свернуть"
+        };
+        self.draw_buttons(
             list,
             ts,
             icons,
-            self.call_layout.collapse_btn_rect,
-            Button {
-                label: if self.collapsed {
-                    "Развернуть"
-                } else {
-                    "Свернуть"
-                },
-                icon: None,
-                style: ButtonStyle::Secondary,
-                state: self.btn_state(CallButton::Collapse, false),
-            },
+            &[(
+                self.call_layout.collapse_btn_rect,
+                CallButton::Collapse,
+                collapse_lbl,
+                None,
+                ButtonStyle::Secondary,
+                false,
+            )],
             s,
         );
 
@@ -954,79 +912,77 @@ impl CallPanelState {
         }
 
         let no_camera = snapshot.cameras.is_empty();
-        if let Some(r) = self.call_layout.mute_btn_rect {
-            let btn = Button {
-                label: "Микрофон",
-                icon: Some(if call.muted { Icon::MicOff } else { Icon::Mic }),
-                style: if call.muted {
-                    ButtonStyle::Danger
-                } else {
-                    ButtonStyle::Secondary
-                },
-                state: self.btn_state(CallButton::Mute, false),
-            };
-            draw_button(list, ts, icons, r, btn, s);
-        }
-        if let Some(r) = self.call_layout.deafen_btn_rect {
-            let btn = Button {
-                label: "Звук",
-                icon: Some(if call.deafened {
+        let toggle_style = |active, on_style| {
+            if active {
+                on_style
+            } else {
+                ButtonStyle::Secondary
+            }
+        };
+        let controls = [
+            (
+                self.call_layout.mute_btn_rect,
+                CallButton::Mute,
+                "Микрофон",
+                if call.muted { Icon::MicOff } else { Icon::Mic },
+                toggle_style(call.muted, ButtonStyle::Danger),
+                false,
+            ),
+            (
+                self.call_layout.deafen_btn_rect,
+                CallButton::Deafen,
+                "Звук",
+                if call.deafened {
                     Icon::HeadphonesOff
                 } else {
                     Icon::Headphones
-                }),
-                style: if call.deafened {
-                    ButtonStyle::Danger
-                } else {
-                    ButtonStyle::Secondary
                 },
-                state: self.btn_state(CallButton::Deafen, false),
-            };
-            draw_button(list, ts, icons, r, btn, s);
-        }
-        if let Some(r) = self.call_layout.camera_btn_rect {
-            let btn = Button {
-                label: if no_camera && !call.camera_on {
+                toggle_style(call.deafened, ButtonStyle::Danger),
+                false,
+            ),
+            (
+                self.call_layout.camera_btn_rect,
+                CallButton::Camera,
+                if no_camera && !call.camera_on {
                     "Нет камеры"
                 } else {
                     "Камера"
                 },
-                icon: Some(if call.camera_on {
+                if call.camera_on {
                     Icon::Video
                 } else {
                     Icon::VideoOff
-                }),
-                style: if call.camera_on {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
                 },
-                state: self.btn_state(CallButton::Camera, no_camera && !call.camera_on),
-            };
-            draw_button(list, ts, icons, r, btn, s);
+                toggle_style(call.camera_on, ButtonStyle::Primary),
+                no_camera && !call.camera_on,
+            ),
+            (
+                self.call_layout.leave_btn_rect,
+                CallButton::Leave,
+                "Выйти",
+                Icon::PhoneOff,
+                ButtonStyle::Danger,
+                false,
+            ),
+        ];
+        for (rect_opt, id, label, icon, style, disabled) in controls {
+            if let Some(r) = rect_opt {
+                self.draw_buttons(
+                    list,
+                    ts,
+                    icons,
+                    &[(r, id, label, Some(icon), style, disabled)],
+                    s,
+                );
+            }
         }
         if let Some(r) = self.call_layout.settings_btn_rect {
-            draw_icon_pill(
-                list,
-                ts,
-                icons,
-                r,
-                Icon::Settings,
-                IconPillStyle {
-                    hovered: self.hovered_button == Some(CallButton::Settings),
-                    pressed: self.pressed_button == Some(CallButton::Settings),
-                    color: palette::TEXT_SECONDARY,
-                },
-            );
-        }
-        if let Some(r) = self.call_layout.leave_btn_rect {
-            let btn = Button {
-                label: "Выйти",
-                icon: Some(Icon::PhoneOff),
-                style: ButtonStyle::Danger,
-                state: self.btn_state(CallButton::Leave, false),
+            let style = IconPillStyle {
+                hovered: self.hovered_button == Some(CallButton::Settings),
+                pressed: self.pressed_button == Some(CallButton::Settings),
+                color: palette::TEXT_SECONDARY,
             };
-            draw_button(list, ts, icons, r, btn, s);
+            draw_icon_pill(list, ts, icons, r, Icon::Settings, style);
         }
     }
 
@@ -1081,33 +1037,28 @@ impl CallPanelState {
             snap_dp(rect.y + ((rect.h - p.height_dp()) * 0.5).max(4.0), s),
         );
 
-        draw_button(
+        self.draw_buttons(
             list,
             ts,
             icons,
-            self.banner_layout.join_audio_rect,
-            Button {
-                label: "Присоединиться",
-                icon: Some(Icon::Phone),
-                style: ButtonStyle::Success,
-                state: self.btn_state(CallButton::BannerJoinAudio, snapshot.livekit_degraded),
-            },
-            s,
-        );
-        draw_button(
-            list,
-            ts,
-            icons,
-            self.banner_layout.join_video_rect,
-            Button {
-                label: "С камерой",
-                icon: Some(Icon::Video),
-                style: ButtonStyle::Secondary,
-                state: self.btn_state(
+            &[
+                (
+                    self.banner_layout.join_audio_rect,
+                    CallButton::BannerJoinAudio,
+                    "Присоединиться",
+                    Some(Icon::Phone),
+                    ButtonStyle::Success,
+                    snapshot.livekit_degraded,
+                ),
+                (
+                    self.banner_layout.join_video_rect,
                     CallButton::BannerJoinVideo,
+                    "С камерой",
+                    Some(Icon::Video),
+                    ButtonStyle::Secondary,
                     snapshot.livekit_degraded || snapshot.cameras.is_empty(),
                 ),
-            },
+            ],
             s,
         );
     }
@@ -1125,7 +1076,7 @@ impl CallPanelState {
         let card = self.incoming_layout.card_rect;
         draw_card(list, card, 12.0, s);
 
-        let av = snap_rect(Rect::new(card.x + 14.0, card.y + 14.0, 38.0, 38.0), s);
+        let av = srect(card.x + 14.0, card.y + 14.0, 38.0, 38.0, s);
         draw_avatar(
             list,
             ts,
@@ -1136,14 +1087,15 @@ impl CallPanelState {
             s,
         );
 
-        let tx = snap_dp(av.right() + 12.0, s);
+        let tx = av.right() + 12.0;
         let tw = (card.right() - 14.0 - tx).max(80.0);
+        let title = format!("Входящий звонок · {}", incoming.caller_name);
         draw_text(
             list,
             ts,
-            (tx, snap_dp(card.y + 14.0, s)),
+            (tx, card.y + 14.0),
             tw,
-            &format!("Входящий звонок · {}", incoming.caller_name),
+            &title,
             TextStyle::sans_bold(13.5, palette::TEXT).ellipsis(),
             s,
         );
@@ -1157,53 +1109,44 @@ impl CallPanelState {
         draw_text(
             list,
             ts,
-            (tx, snap_dp(card.y + 34.0, s)),
+            (tx, card.y + 34.0),
             tw,
             sub_text,
             TextStyle::sans(12.0, sub_col),
             s,
         );
 
-        draw_button(
+        let il = &self.incoming_layout;
+        self.draw_buttons(
             list,
             ts,
             icons,
-            self.incoming_layout.accept_audio_rect,
-            Button {
-                label: "Принять",
-                icon: Some(Icon::Phone),
-                style: ButtonStyle::Success,
-                state: self.btn_state(CallButton::IncomingAcceptAudio, snapshot.livekit_degraded),
-            },
-            s,
-        );
-        draw_button(
-            list,
-            ts,
-            icons,
-            self.incoming_layout.accept_video_rect,
-            Button {
-                label: "С камерой",
-                icon: Some(Icon::Video),
-                style: ButtonStyle::Secondary,
-                state: self.btn_state(
+            &[
+                (
+                    il.accept_audio_rect,
+                    CallButton::IncomingAcceptAudio,
+                    "Принять",
+                    Some(Icon::Phone),
+                    ButtonStyle::Success,
+                    snapshot.livekit_degraded,
+                ),
+                (
+                    il.accept_video_rect,
                     CallButton::IncomingAcceptVideo,
+                    "С камерой",
+                    Some(Icon::Video),
+                    ButtonStyle::Secondary,
                     snapshot.livekit_degraded || snapshot.cameras.is_empty(),
                 ),
-            },
-            s,
-        );
-        draw_button(
-            list,
-            ts,
-            icons,
-            self.incoming_layout.decline_rect,
-            Button {
-                label: "",
-                icon: Some(Icon::Close),
-                style: ButtonStyle::Danger,
-                state: self.btn_state(CallButton::IncomingDecline, false),
-            },
+                (
+                    il.decline_rect,
+                    CallButton::IncomingDecline,
+                    "",
+                    Some(Icon::Close),
+                    ButtonStyle::Danger,
+                    false,
+                ),
+            ],
             s,
         );
     }
@@ -1226,113 +1169,86 @@ fn render_participant_tile(
     video_textures: &mut VideoTexturePool,
     info: TileRenderInfo<'_>,
 ) {
-    let TileRenderInfo {
-        tile,
-        participant,
-        is_self,
-        voice_tag,
-        frame,
-        vol_rect,
-        scale,
-    } = info;
-    let s = safe_scale(scale);
-    let speaking = participant.speaking && !participant.muted;
+    let (tile, p, s) = (info.tile, info.participant, safe_scale(info.scale));
+    let speaking = p.speaking && !p.muted;
+    let badge_bg = Color::hex(0x161820).with_alpha(0.78);
 
     list.rounded_rect(tile, [10.0; 4], palette::CODE_BG);
-    if participant.camera_on
-        && let Some(frame) = frame
+    if p.camera_on
+        && let Some(frame) = info.frame
         && frame.width > 0
         && frame.height > 0
     {
         let tex_id = video_textures.bind_frame(list, frame);
         let uv = cover_uv(tile.w, tile.h, frame.width as f32, frame.height as f32);
         list.image(tile, tex_id, uv, 10.0, 1.0);
-        let tag_r = snap_rect(Rect::new(tile.x + 8.0, tile.y + 8.0, 96.0, 20.0), s);
+        let tag_r = srect(tile.x + 8.0, tile.y + 8.0, 96.0, 20.0, s);
         list.rounded_rect(tag_r, [6.0; 4], Color::hex(0x161820).with_alpha(0.75));
+        let res = format!("{}x{}", frame.width, frame.height);
+        let st = TextStyle::mono(10.5, palette::TEXT_SECONDARY);
         draw_text(
             list,
             ts,
-            (snap_dp(tag_r.x + 6.0, s), snap_dp(tag_r.y + 3.0, s)),
+            (tag_r.x + 6.0, tag_r.y + 3.0),
             tag_r.w - 8.0,
-            &format!("{}x{}", frame.width, frame.height),
-            TextStyle::mono(10.5, palette::TEXT_SECONDARY),
+            &res,
+            st,
             s,
         );
     } else {
         let av_sz = (tile.h * 0.36).clamp(40.0, 64.0);
-        let av = snap_rect(
-            Rect::new(
-                tile.x + (tile.w - av_sz) * 0.5,
-                tile.y + (tile.h - av_sz) * 0.46,
-                av_sz,
-                av_sz,
-            ),
-            s,
-        );
+        let ax = tile.x + (tile.w - av_sz) * 0.5;
+        let ay = tile.y + (tile.h - av_sz) * 0.46;
         draw_avatar(
             list,
             ts,
-            av,
-            &participant.display_name,
-            participant.user_id,
+            srect(ax, ay, av_sz, av_sz, s),
+            &p.display_name,
+            p.user_id,
             true,
             s,
         );
-        if is_self {
+        if info.is_self {
+            let st = TextStyle::sans(11.0, palette::TEXT_MUTED);
             draw_text(
                 list,
                 ts,
-                (snap_dp(tile.x + 10.0, s), snap_dp(tile.y + 8.0, s)),
+                (tile.x + 10.0, tile.y + 8.0),
                 tile.w - 16.0,
                 "Вы · превью",
-                TextStyle::sans(11.0, palette::TEXT_MUTED),
+                st,
                 s,
             );
         }
     }
 
-    let label = if is_self {
-        format!("{} (Вы)", participant.display_name)
+    let label = if info.is_self {
+        format!("{} (Вы)", p.display_name)
     } else {
-        participant.display_name.clone()
+        p.display_name.clone()
     };
-    let mut name_p = Paragraph::new(Wrap::Words);
-    name_p.push(&label, TextStyle::sans(12.0, palette::TEXT).ellipsis());
-    name_p.layout(ts, (tile.w - 104.0).max(52.0), s);
-    let extra_w = if speaking { 12.0 } else { 0.0 }
-        + if participant.muted || participant.deafened {
-            18.0
-        } else {
-            0.0
-        };
+    let name_st = TextStyle::sans(12.0, palette::TEXT).ellipsis();
+    let name_p = layout_para(ts, &label, name_st, (tile.w - 104.0).max(52.0), s);
+    let extra_w =
+        if speaking { 12.0 } else { 0.0 } + if p.muted || p.deafened { 18.0 } else { 0.0 };
     let pill_w =
         (name_p.max_line_width_px() / s + 16.0 + extra_w).clamp(44.0, (tile.w - 92.0).max(44.0));
-    let name_pill = snap_rect(
-        Rect::new(tile.x + 8.0, tile.bottom() - 32.0, pill_w, 24.0),
-        s,
-    );
-    list.rounded_rect(name_pill, [6.0; 4], Color::hex(0x161820).with_alpha(0.78));
+    let pill = srect(tile.x + 8.0, tile.bottom() - 32.0, pill_w, 24.0, s);
+    list.rounded_rect(pill, [6.0; 4], badge_bg);
 
-    let mut cx = name_pill.x + 8.0;
+    let mut cx = pill.x + 8.0;
     if speaking {
         list.rounded_rect(
-            snap_rect(Rect::new(cx, name_pill.y + 9.0, 6.0, 6.0), s),
+            srect(cx, pill.y + 9.0, 6.0, 6.0, s),
             [3.0; 4],
             palette::SUCCESS,
         );
         cx += 10.0;
     }
-    ts.draw_paragraph(
-        list,
-        &name_p,
-        snap_dp(cx, s),
-        snap_dp(
-            name_pill.y + ((name_pill.h - name_p.height_dp()) * 0.5).max(2.0),
-            s,
-        ),
-    );
-    if participant.muted || participant.deafened {
-        let ic = if participant.deafened {
+    let ny = snap_dp(pill.y + ((pill.h - name_p.height_dp()) * 0.5).max(2.0), s);
+    ts.draw_paragraph(list, &name_p, snap_dp(cx, s), ny);
+    if p.muted || p.deafened {
+        let ic = if p.deafened {
             Icon::HeadphonesOff
         } else {
             Icon::MicOff
@@ -1341,45 +1257,42 @@ fn render_participant_tile(
             list,
             icons,
             ic,
-            snap_rect(
-                Rect::new(name_pill.right() - 18.0, name_pill.y + 5.0, 14.0, 14.0),
-                s,
-            ),
+            srect(pill.right() - 18.0, pill.y + 5.0, 14.0, 14.0, s),
             palette::ERROR,
         );
     }
 
-    if let Some(vr) = vol_rect {
-        list.rounded_rect(vr, [6.0; 4], Color::hex(0x161820).with_alpha(0.78));
-        if is_self {
-            let mut vp = Paragraph::new(Wrap::Words);
-            vp.push(voice_tag, TextStyle::sans(11.0, palette::TEXT_SECONDARY));
-            vp.layout(ts, vr.w - 8.0, s);
-            ts.draw_paragraph(
-                list,
-                &vp,
-                snap_dp(
-                    vr.x + ((vr.w - vp.max_line_width_px() / s) * 0.5).max(4.0),
-                    s,
-                ),
-                snap_dp(vr.y + ((vr.h - vp.height_dp()) * 0.5).max(2.0), s),
+    if let Some(vr) = info.vol_rect {
+        list.rounded_rect(vr, [6.0; 4], badge_bg);
+        if info.is_self {
+            let vp = layout_para(
+                ts,
+                info.voice_tag,
+                TextStyle::sans(11.0, palette::TEXT_SECONDARY),
+                vr.w - 8.0,
+                s,
             );
+            let vx = snap_dp(
+                vr.x + ((vr.w - vp.max_line_width_px() / s) * 0.5).max(4.0),
+                s,
+            );
+            let vy = snap_dp(vr.y + ((vr.h - vp.height_dp()) * 0.5).max(2.0), s);
+            ts.draw_paragraph(list, &vp, vx, vy);
         } else {
-            ts.draw_icon(
-                list,
-                icons,
-                Icon::Volume,
-                snap_rect(Rect::new(vr.x + 6.0, vr.y + 5.0, 14.0, 14.0), s),
-                palette::TEXT_SECONDARY,
+            let ir = srect(vr.x + 6.0, vr.y + 5.0, 14.0, 14.0, s);
+            ts.draw_icon(list, icons, Icon::Volume, ir, palette::TEXT_SECONDARY);
+            let pct = format!(
+                "{}%",
+                (p.local_volume.clamp(0.0, 2.0) * 100.0).round() as u32
             );
-            let pct = (participant.local_volume.clamp(0.0, 2.0) * 100.0).round() as u32;
+            let st = TextStyle::sans(11.5, palette::TEXT_SECONDARY);
             draw_text(
                 list,
                 ts,
-                (snap_dp(vr.x + 24.0, s), snap_dp(vr.y + 5.0, s)),
+                (vr.x + 24.0, vr.y + 5.0),
                 vr.w - 24.0,
-                &format!("{pct}%"),
-                TextStyle::sans(11.5, palette::TEXT_SECONDARY),
+                &pct,
+                st,
                 s,
             );
         }
@@ -1406,59 +1319,71 @@ fn render_volume_popover(
     draw_card_with_fill(list, pop_rect, 10.0, palette::SURFACE, palette::BORDER, s);
 
     let pct = (gain.clamp(0.0, 2.0) * 100.0).round() as u32;
+    let title = format!("Громкость: {display_name}");
     draw_text(
         list,
         ts,
-        (snap_dp(pop_rect.x + 14.0, s), snap_dp(pop_rect.y + 12.0, s)),
+        (pop_rect.x + 14.0, pop_rect.y + 12.0),
         (pop_rect.w - 72.0).max(60.0),
-        &format!("Громкость: {display_name}"),
+        &title,
         TextStyle::sans_bold(12.5, palette::TEXT).ellipsis(),
         s,
     );
-    let mut pct_p = Paragraph::new(Wrap::Words);
-    pct_p.push(
+    let pct_p = layout_para(
+        ts,
         &format!("{pct}%"),
         TextStyle::sans_bold(12.5, palette::TEXT),
+        52.0,
+        s,
     );
-    pct_p.layout(ts, 52.0, s);
-    ts.draw_paragraph(
-        list,
-        &pct_p,
-        snap_dp(pop_rect.right() - 14.0 - pct_p.max_line_width_px() / s, s),
-        snap_dp(pop_rect.y + 12.0, s),
-    );
+    let pct_x = snap_dp(pop_rect.right() - 14.0 - pct_p.max_line_width_px() / s, s);
+    ts.draw_paragraph(list, &pct_p, pct_x, snap_dp(pop_rect.y + 12.0, s));
 
     list.rounded_rect(slider_rect, [4.0; 4], palette::CODE_BG);
     let fill_w = (slider_rect.w * (gain / 2.0).clamp(0.0, 1.0)).max(0.0);
     if fill_w > 0.0 {
         list.rounded_rect(
-            snap_rect(
-                Rect::new(slider_rect.x, slider_rect.y, fill_w, slider_rect.h),
-                s,
-            ),
+            srect(slider_rect.x, slider_rect.y, fill_w, slider_rect.h, s),
             [4.0; 4],
             palette::ACCENT,
         );
     }
     let kx = round_px(slider_rect.x + fill_w - 7.0, s) / s;
     let ky = round_px(slider_rect.y + (slider_rect.h - 14.0) * 0.5, s) / s;
-    list.rounded_rect(
-        snap_rect(Rect::new(kx, ky, 14.0, 14.0), s),
-        [7.0; 4],
-        palette::TEXT,
-    );
+    list.rounded_rect(srect(kx, ky, 14.0, 14.0, s), [7.0; 4], palette::TEXT);
 
     let ly = snap_dp(slider_rect.bottom() + 10.0, s);
     for (text, frac_x) in [("0%", 0.0f32), ("100%", 0.5f32), ("200%", 1.0f32)] {
-        let mut lp = Paragraph::new(Wrap::Words);
-        lp.push(text, TextStyle::sans(10.5, palette::TEXT_MUTED));
-        lp.layout(ts, 40.0, s);
+        let lp = layout_para(
+            ts,
+            text,
+            TextStyle::sans(10.5, palette::TEXT_MUTED),
+            40.0,
+            s,
+        );
         let lx = snap_dp(
             slider_rect.x + slider_rect.w * frac_x - (lp.max_line_width_px() / s) * frac_x,
             s,
         );
         ts.draw_paragraph(list, &lp, lx, ly);
     }
+}
+
+fn srect(x: f32, y: f32, w: f32, h: f32, s: f32) -> Rect {
+    snap_rect(Rect::new(x, y, w, h), s)
+}
+
+fn layout_para(
+    ts: &mut TextSystem,
+    text: &str,
+    style: TextStyle,
+    max_w: f32,
+    scale: f32,
+) -> Paragraph {
+    let mut p = Paragraph::new(Wrap::Words);
+    p.push(text, style);
+    p.layout(ts, max_w.max(16.0), scale);
+    p
 }
 
 pub(crate) fn draw_text(
@@ -1470,10 +1395,14 @@ pub(crate) fn draw_text(
     style: TextStyle,
     scale: f32,
 ) {
-    let mut p = Paragraph::new(Wrap::Words);
-    p.push(text, style);
-    p.layout(ts, max_w.max(16.0), scale);
-    ts.draw_paragraph(list, &p, pos.0, pos.1);
+    let p = layout_para(ts, text, style, max_w, scale);
+    ts.draw_paragraph(list, &p, snap_dp(pos.0, scale), snap_dp(pos.1, scale));
+}
+
+fn hit_rects(checks: &[(Rect, CallButton)], x: f32, y: f32) -> Option<CallButton> {
+    checks
+        .iter()
+        .find_map(|&(r, btn)| rect_contains(r, x, y).then_some(btn))
 }
 
 /// Returns the active group call summary for the currently selected chat, if any.
