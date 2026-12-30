@@ -9,8 +9,8 @@ use rudis_draw::Rect;
 
 use crate::widgets::{rect_contains, safe_scale};
 
-/// Default animation speed for smooth wheel scrolling.
-pub const DEFAULT_SCROLL_ANIM_SPEED: f32 = 15.0;
+/// Default animation speed for smooth wheel scrolling (matches `rriter`).
+pub const DEFAULT_SCROLL_ANIM_SPEED: f32 = 7.0;
 
 /// Interactive hit-test width (in dp) for vertical scrollbars.
 pub const SCROLLBAR_LANE_WIDTH_DP: f32 = 12.0;
@@ -71,6 +71,7 @@ impl ScrollState {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
+        let dt = dt.min(0.016);
         let diff = self.target - self.current;
         let abs_diff = diff.abs();
         if abs_diff > 0.0 {
@@ -437,7 +438,8 @@ mod tests {
 
     #[test]
     fn smooth_scroll_converges_and_settles() {
-        let mut s = ScrollState::new(15.0);
+        assert_eq!(DEFAULT_SCROLL_ANIM_SPEED, 7.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         assert!(s.is_settled());
         s.scroll_by(120.0);
         assert!(!s.is_settled());
@@ -456,7 +458,7 @@ mod tests {
 
     #[test]
     fn smooth_scroll_sub_15_landing_curve_settles() {
-        let mut s = ScrollState::new(15.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         s.scroll_by(8.0);
         for _ in 0..120 {
             s.update(1.0 / 120.0);
@@ -469,8 +471,26 @@ mod tests {
     }
 
     #[test]
+    fn smooth_scroll_clamps_large_dt_to_16ms_step() {
+        let mut s_large = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
+        let mut s_16ms = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
+        s_large.scroll_by(400.0);
+        s_16ms.scroll_by(400.0);
+
+        assert!(s_large.update(0.1));
+        assert!(s_16ms.update(0.016));
+        assert!(
+            (s_large.current - s_16ms.current).abs() < 1e-6,
+            "update(0.1) must clamp dt to 0.016 (got {} vs {})",
+            s_large.current,
+            s_16ms.current
+        );
+        assert!((s_large.velocity - s_16ms.velocity).abs() < 1e-6);
+    }
+
+    #[test]
     fn non_finite_inputs_are_sanitized() {
-        let mut s = ScrollState::new(15.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         s.scroll_by(f32::NAN);
         s.scroll_by(f32::INFINITY);
         assert_eq!(s.target, 0.0);

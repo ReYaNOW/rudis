@@ -10,6 +10,7 @@ pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_mentions;
 pub mod chat_overlays;
+pub(crate) mod chat_selection;
 pub mod chat_social;
 pub mod emoji_catalog;
 pub mod gif_emoji_picker;
@@ -43,6 +44,7 @@ pub use chat_feed::{
     VENDORED_EMOJIS, can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
     parse_message_blocks,
 };
+pub use chat_selection::{ChatTextSelection, RenderedTextBlock, TextAnchor};
 pub use gif_emoji_picker::{
     EMOJI_CATALOG, EmojiCategory, EmojiMeta, GifCardHit, GifEmojiPickerLayout, GifEmojiPickerState,
     GifSubTab, PickerTab, RECENT_EMOJIS_MAX, update_recent_emojis,
@@ -216,11 +218,16 @@ pub enum UiInputEvent {
     ImeCommit(String),
     ClipboardText(String),
     FilePicked {
+        target_chat_id: Option<Uuid>,
         mode: FilePickMode,
         filename: String,
         mime_type: String,
         bytes: Vec<u8>,
     },
+    FileDragHover {
+        filename: Option<String>,
+    },
+    FileDragCancel,
     FocusChanged(bool),
 }
 
@@ -229,7 +236,9 @@ pub enum UiInputEvent {
 pub enum UiAction {
     Core(CoreCommand),
     CopyToClipboard(String),
-    RequestPaste,
+    RequestPaste {
+        allow_attachments: bool,
+    },
     PickFile {
         mode: FilePickMode,
     },
@@ -413,6 +422,7 @@ impl UiApp {
         let settings_was_active = self.settings_modal.has_active_animation();
         let _ = self.settings_modal.tick_animation(dt_secs, self.viewport);
         let settings_changed = settings_was_active && dt_secs.is_finite() && dt_secs > 0.0;
+        let auth_changed = self.auth.tick_animations(dt_secs);
         let profile_scroll_changed = self.settings_modal.profile_scroll.tick(dt_secs);
         let admin_scroll_changed = self.settings_modal.admin_users_scroll.tick(dt_secs);
         let feed_changed = self.chat_feed.tick_animations(dt_secs);
@@ -422,6 +432,7 @@ impl UiApp {
         let modal_list_changed = self.members_search.modal_list_scroll.tick(dt_secs);
         let update_notes_changed = self.update_modal.tick_animations(dt_secs);
         settings_changed
+            || auth_changed
             || profile_scroll_changed
             || admin_scroll_changed
             || feed_changed
@@ -434,10 +445,17 @@ impl UiApp {
 
     /// Returns `true` when any UI animation is currently in progress.
     pub fn has_active_animations(&self) -> bool {
+        self.has_smooth_animations() || self.chat_feed.has_active_animations()
+    }
+
+    /// Returns `true` when smooth frame-by-frame animations (scrolls, settings modal)
+    /// are active, excluding discrete GIF frame timers.
+    pub fn has_smooth_animations(&self) -> bool {
         self.settings_modal.has_active_animation()
+            || self.auth.is_animating()
             || self.settings_modal.profile_scroll.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
-            || self.chat_feed.has_active_animations()
+            || self.chat_feed.has_smooth_animations()
             || self.sidebar.scroll.is_animating()
             || self.members_search.members_scroll.is_animating()
             || self.members_search.search_scroll.is_animating()
@@ -445,25 +463,49 @@ impl UiApp {
             || self.update_modal.has_active_animations()
     }
 
+    /// Advances the live search debounce/pending timers and emits a server
+    /// search action once the debounce window elapses.
+    pub fn tick_search_debounce(
+        &mut self,
+        dt_secs: f32,
+        state: &AppStateSnapshot,
+    ) -> Option<UiAction> {
+        self.members_search.tick_search_debounce(dt_secs, state)
+    }
+
     /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
-        if self.settings_modal.has_active_animation()
-            || self.settings_modal.profile_scroll.is_animating()
-            || self.settings_modal.admin_users_scroll.is_animating()
-            || self.sidebar.scroll.is_animating()
-            || self.members_search.members_scroll.is_animating()
-            || self.members_search.search_scroll.is_animating()
-            || self.members_search.modal_list_scroll.is_animating()
-            || self.update_modal.has_active_animations()
-        {
+        if self.has_smooth_animations() {
             return Some(std::time::Duration::from_millis(4));
         }
-        self.chat_feed.next_animation_wake()
+        let feed_wake = self.chat_feed.next_animation_wake();
+        let search_wake = self
+            .members_search
+            .next_search_wake_ms()
+            .map(std::time::Duration::from_millis);
+        match (feed_wake, search_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns `true` when the authenticated main chat is active with a selected chat
+    /// and no blocking modal or overlay is open.
+    pub fn can_accept_file_drop(&self) -> bool {
+        !UpdateModalState::is_visible(&self.snapshot.update)
+            && self.snapshot.auth_phase == AuthPhase::Authenticated
+            && !self.settings_modal.is_open()
+            && !self.members_search.has_open_modal()
+            && !self.chat_feed.has_blocking_overlay()
+            && self.snapshot.selected_chat_id.is_some()
     }
 
     /// Immediately completes all running UI animations to their target state.
     pub fn settle_animations(&mut self) {
         self.settings_modal.settle_animation();
+        self.auth.settle_animations();
         self.settings_modal.profile_scroll.settle();
         self.settings_modal.admin_users_scroll.settle();
         self.chat_feed.scroll.settle();
@@ -503,6 +545,7 @@ impl UiApp {
     /// Replaces the current core state snapshot and updates screen sub-states.
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
         let prev_user_id = self.snapshot.me.as_ref().map(|u| u.id);
+        let prev_chat_id = self.snapshot.selected_chat_id;
         let next_user_id = snapshot.me.as_ref().map(|u| u.id);
         let account_changed =
             prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
@@ -515,6 +558,8 @@ impl UiApp {
             self.resizing_right = false;
             self.hover_resize_left = false;
             self.hover_resize_right = false;
+        } else if prev_chat_id != snapshot.selected_chat_id {
+            self.members_search.on_chat_changed();
         }
 
         if !self.resizing_left
@@ -613,6 +658,32 @@ impl UiApp {
 
         // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
         if self.handle_hotkey_key_up(&event, &mut actions) {
+            return actions;
+        }
+
+        // Always clear drag-hover overlay on cancel regardless of active modal/screen.
+        if matches!(event, UiInputEvent::FileDragCancel) {
+            self.chat_feed.clear_file_drag_hover();
+            return actions;
+        }
+        if matches!(
+            event,
+            UiInputEvent::FileDragHover { .. } | UiInputEvent::FilePicked { .. }
+        ) {
+            if self.can_accept_file_drop() {
+                let (_, center_rect, _) = self.authenticated_columns(self.viewport);
+                let (_, feed_rect) = self.split_center_column(center_rect);
+                let (feed_actions, _) = self.chat_feed.handle_event(
+                    &event,
+                    &self.snapshot,
+                    &mut self.scratch_text,
+                    feed_rect,
+                    self.viewport,
+                );
+                actions.extend(feed_actions);
+            } else {
+                self.chat_feed.clear_file_drag_hover();
+            }
             return actions;
         }
 
@@ -738,7 +809,10 @@ impl UiApp {
                 actions.extend(side_actions);
                 return actions;
             }
-            if self.chat_feed.scroll.is_dragging() || self.chat_feed.composer_scrollbar_dragging() {
+            if self.chat_feed.scroll.is_dragging()
+                || self.chat_feed.composer_scrollbar_dragging()
+                || self.chat_feed.is_selecting_text()
+            {
                 let (feed_actions, _) = self.chat_feed.handle_event(
                     &event,
                     &self.snapshot,
@@ -855,6 +929,9 @@ impl UiApp {
             sidebar_rect,
             self.viewport.scale,
         );
+        let sidebar_copied = side_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::CopyToClipboard(_)));
         actions.extend(side_actions);
         match side_outcome {
             SidebarOutcome::OpenNewDm => {
@@ -877,26 +954,30 @@ impl UiApp {
             SidebarOutcome::None => {}
         }
 
-        let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
-            &event,
-            &self.snapshot,
-            &mut self.scratch_text,
-            feed_rect,
-            self.viewport,
-        );
-        actions.extend(feed_actions);
-        match feed_outcome {
-            ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
-            ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
-            ChatFeedOutcome::OpenNewDm => {
-                self.members_search.open_create_dm();
-                actions.push(UiAction::Core(CoreCommand::LoadUsers));
+        let skip_feed_key_down = matches!(event, UiInputEvent::KeyDown { .. })
+            && (self.sidebar.search_input.is_focused() || sidebar_copied);
+        if !skip_feed_key_down {
+            let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
+                &event,
+                &self.snapshot,
+                &mut self.scratch_text,
+                feed_rect,
+                self.viewport,
+            );
+            actions.extend(feed_actions);
+            match feed_outcome {
+                ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
+                ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
+                ChatFeedOutcome::OpenNewDm => {
+                    self.members_search.open_create_dm();
+                    actions.push(UiAction::Core(CoreCommand::LoadUsers));
+                }
+                ChatFeedOutcome::OpenNewGroup => {
+                    self.members_search.open_create_group();
+                    actions.push(UiAction::Core(CoreCommand::LoadUsers));
+                }
+                ChatFeedOutcome::None => {}
             }
-            ChatFeedOutcome::OpenNewGroup => {
-                self.members_search.open_create_group();
-                actions.push(UiAction::Core(CoreCommand::LoadUsers));
-            }
-            ChatFeedOutcome::None => {}
         }
 
         let panel_actions = self.members_search.handle_panel_event(

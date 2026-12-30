@@ -8,8 +8,9 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use url::Url;
 
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, TextInput, TextInputOutcome, apply_pointer_cursor,
-    apply_text_cursor, draw_button, draw_card, rect_contains, round_px, safe_scale, snap_rect,
+    Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome,
+    apply_pointer_cursor, apply_text_cursor, draw_button, draw_card, rect_contains, round_px,
+    safe_scale, snap_rect,
 };
 use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent, Viewport};
 
@@ -100,11 +101,14 @@ pub struct AuthScreenState {
     pub local_error: Option<String>,
     pub probe_in_flight: bool,
     pub user_edited_server_url: bool,
+    pub scroll: ScrollArea,
     last_probed_url: Option<String>,
     hovered_tab: Option<AuthTab>,
     submit_hovered: bool,
     submit_pressed: bool,
     last_auth_phase: AuthPhase,
+    last_layout_scroll_px: Option<f32>,
+    last_layout_viewport: Option<Viewport>,
     layout: AuthScreenLayout,
 }
 
@@ -129,17 +133,35 @@ impl AuthScreenState {
             local_error: None,
             probe_in_flight: false,
             user_edited_server_url: false,
+            scroll: ScrollArea::new(),
             last_probed_url: None,
             hovered_tab: None,
             submit_hovered: false,
             submit_pressed: false,
             last_auth_phase: AuthPhase::LoggedOut,
+            last_layout_scroll_px: None,
+            last_layout_viewport: None,
             layout: AuthScreenLayout::default(),
         }
     }
 
     pub fn layout(&self) -> &AuthScreenLayout {
         &self.layout
+    }
+
+    /// Advances smooth scroll animation on the authentication screen.
+    pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
+        self.scroll.tick(dt_secs)
+    }
+
+    /// Returns `true` while the authentication screen scroll animation is active.
+    pub fn is_animating(&self) -> bool {
+        self.scroll.is_animating()
+    }
+
+    /// Immediately completes any running scroll animation on the authentication screen.
+    pub fn settle_animations(&mut self) {
+        self.scroll.settle();
     }
 
     /// Switches the active authentication tab and moves focus to its primary field.
@@ -149,6 +171,7 @@ impl AuthScreenState {
         }
         self.active_tab = tab;
         self.local_error = None;
+        self.scroll.jump_to(0.0);
         self.clear_all_focus();
         match tab {
             AuthTab::Guest => self.display_name.set_focused(true),
@@ -191,6 +214,9 @@ impl AuthScreenState {
         snapshot: &AppStateSnapshot,
         pointer: Option<(f32, f32)>,
     ) -> UiCursor {
+        if self.scroll.is_hovered() || self.scroll.is_dragging() {
+            return UiCursor::Pointer;
+        }
         let mut cursor = UiCursor::Default;
         for (_, rect) in &self.layout.tab_rects {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
@@ -264,14 +290,22 @@ impl AuthScreenState {
     ) -> Vec<UiAction> {
         let mut actions = Vec::new();
         let s = safe_scale(viewport.scale);
+        let vp_rect = Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp());
 
-        // Ensure layout rects are populated even if events arrive before the first render.
-        if self.layout.card_rect.w <= 0.0 {
+        // Ensure layout rects are populated and match the current scroll offset & viewport.
+        if self.layout.card_rect.w <= 0.0
+            || self.last_layout_viewport != Some(viewport)
+            || self.last_layout_scroll_px != Some(self.scroll.offset_px(s))
+        {
             self.compute_layout(snapshot, ts, viewport);
         }
 
         match event {
             UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if self.scroll.handle_mouse_move(*x_dp, *y_dp, vp_rect, s) {
+                    self.compute_layout(snapshot, ts, viewport);
+                    return actions;
+                }
                 self.hovered_tab = self
                     .layout
                     .tab_rects
@@ -282,6 +316,10 @@ impl AuthScreenState {
                 self.route_event_to_inputs(event, snapshot, ts, s, &mut actions);
                 return actions;
             }
+            UiInputEvent::Scroll { delta_y_dp, .. } => {
+                self.scroll.scroll_by(*delta_y_dp, s);
+                return actions;
+            }
             UiInputEvent::MouseButton {
                 button: MouseButtonKind::Left,
                 state: ElementState::Pressed,
@@ -289,6 +327,10 @@ impl AuthScreenState {
                 y_dp,
                 ..
             } => {
+                if self.scroll.handle_mouse_down(*x_dp, *y_dp, vp_rect, s) {
+                    self.compute_layout(snapshot, ts, viewport);
+                    return actions;
+                }
                 for (tab, rect) in self.layout.tab_rects {
                     if rect_contains(rect, *x_dp, *y_dp) {
                         self.set_tab(tab);
@@ -310,6 +352,10 @@ impl AuthScreenState {
                 y_dp,
                 ..
             } => {
+                if self.scroll.handle_mouse_up() {
+                    self.submit_pressed = false;
+                    return actions;
+                }
                 let was_pressed = self.submit_pressed;
                 self.submit_pressed = false;
                 if was_pressed && rect_contains(self.layout.submit_button_rect, *x_dp, *y_dp) {
@@ -320,6 +366,10 @@ impl AuthScreenState {
                 }
                 self.route_event_to_inputs(event, snapshot, ts, s, &mut actions);
                 return actions;
+            }
+            UiInputEvent::FocusChanged(false) => {
+                self.scroll.handle_mouse_up();
+                self.submit_pressed = false;
             }
             UiInputEvent::KeyDown {
                 key: KeyCode::Tab,
@@ -719,6 +769,9 @@ impl AuthScreenState {
             },
             s,
         );
+
+        let vp_rect = Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp());
+        self.scroll.draw_scrollbar(list, vp_rect, s);
     }
 
     fn server_status_badge(&self, snapshot: &AppStateSnapshot) -> Option<(&'static str, Color)> {
@@ -796,8 +849,18 @@ impl AuthScreenState {
         total_h += 42.0 + pad; // submit button + bottom padding
 
         let card_x = round_px(((vw - card_w) * 0.5).max(16.0), s) / s;
-        let card_y = round_px(((vh - total_h) * 0.5).max(16.0), s) / s;
+        let card_y = if total_h <= vh {
+            self.scroll.set_bounds(vh, total_h, s);
+            round_px(((vh - total_h) * 0.5).max(0.0), s) / s
+        } else {
+            let top_pad_dp = round_px(24.0, s) / s;
+            let content_h = total_h + top_pad_dp * 2.0;
+            self.scroll.set_bounds(vh, content_h, s);
+            top_pad_dp - self.scroll.offset_dp(s)
+        };
         let card_rect = snap_rect(Rect::new(card_x, card_y, card_w, total_h), s);
+        self.last_layout_scroll_px = Some(self.scroll.offset_px(s));
+        self.last_layout_viewport = Some(viewport);
 
         let content_x = card_rect.x + pad;
         let tab_bar_y = card_rect.y + pad + header_h + 16.0;
@@ -981,7 +1044,11 @@ impl AuthScreenState {
             }
             TextInputOutcome::Submitted => submitted = true,
             TextInputOutcome::CopyToClipboard(s) => actions.push(UiAction::CopyToClipboard(s)),
-            TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste),
+            TextInputOutcome::RequestPaste => {
+                actions.push(UiAction::RequestPaste {
+                    allow_attachments: false,
+                });
+            }
             TextInputOutcome::Consumed | TextInputOutcome::Ignored => {}
         }
 
@@ -1056,7 +1123,9 @@ fn handle_input_outcome(
             actions.push(UiAction::CopyToClipboard(s));
         }
         TextInputOutcome::RequestPaste => {
-            actions.push(UiAction::RequestPaste);
+            actions.push(UiAction::RequestPaste {
+                allow_attachments: false,
+            });
         }
         TextInputOutcome::Consumed | TextInputOutcome::Ignored => {}
     }
@@ -1153,4 +1222,103 @@ pub fn normalize_server_url(raw: &str) -> Option<String> {
     }
     parsed.host_str()?;
     Some(trimmed.trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Modifiers;
+
+    #[test]
+    fn small_viewport_scrolls_submit_button_into_view_and_clicks() {
+        let mut screen = AuthScreenState::new();
+        screen.set_tab(AuthTab::Register);
+        screen.invite_code.set_value("RUDIS-TEST");
+        screen.username.set_value("tester");
+        screen.display_name.set_value("Tester");
+        screen.password.set_value("secret-pass");
+
+        let snapshot = AppStateSnapshot::default();
+        let viewport = Viewport::new(1000, 520, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut list = DrawList::new();
+
+        list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut list);
+        screen.render(&mut list, &mut ts, &mut icons, &snapshot, viewport);
+
+        assert!(
+            screen.scroll.max_scroll_dp() > 0.0,
+            "register card must overflow 1000x520 viewport"
+        );
+        assert!(
+            screen.layout().submit_button_rect.bottom() > viewport.height_dp(),
+            "submit button should start below the bottom edge before scrolling"
+        );
+
+        let _ = screen.handle_event(
+            &UiInputEvent::Scroll {
+                delta_x_dp: 0.0,
+                delta_y_dp: screen.scroll.max_scroll_dp() + 100.0,
+                x_dp: 500.0,
+                y_dp: 260.0,
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        assert!(screen.is_animating());
+
+        for _ in 0..300 {
+            screen.tick_animations(1.0 / 120.0);
+            if !screen.is_animating() {
+                break;
+            }
+        }
+        assert!(!screen.is_animating());
+
+        list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut list);
+        screen.render(&mut list, &mut ts, &mut icons, &snapshot, viewport);
+
+        let submit = screen.layout().submit_button_rect;
+        assert!(
+            submit.y >= 0.0 && submit.bottom() <= viewport.height_dp(),
+            "submit button must be visible after scrolling down: {submit:?}"
+        );
+
+        let cx = submit.x + submit.w * 0.5;
+        let cy = submit.y + submit.h * 0.5;
+        let _ = screen.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: cx,
+                y_dp: cy,
+                modifiers: Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        let actions = screen.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                x_dp: cx,
+                y_dp: cy,
+                modifiers: Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::Register { .. }))),
+            "clicking scrolled submit button must emit CoreCommand::Register, got {actions:?}"
+        );
+    }
 }

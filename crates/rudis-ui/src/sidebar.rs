@@ -497,7 +497,9 @@ impl SidebarState {
                             actions.push(UiAction::CopyToClipboard(text));
                         }
                         TextInputOutcome::RequestPaste => {
-                            actions.push(UiAction::RequestPaste);
+                            actions.push(UiAction::RequestPaste {
+                                allow_attachments: false,
+                            });
                         }
                         TextInputOutcome::Changed => {
                             self.scroll.set_offset_dp(0.0, s);

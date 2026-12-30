@@ -9,6 +9,8 @@ pub mod egl;
 pub mod layout_audit;
 pub mod telemetry_scenes;
 pub mod update_scenes;
+#[cfg(all(test, target_os = "linux"))]
+mod win_polish_scenes;
 
 pub use egl::HeadlessGl;
 pub use telemetry_scenes::{

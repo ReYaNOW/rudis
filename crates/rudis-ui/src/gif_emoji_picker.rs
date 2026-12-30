@@ -772,7 +772,9 @@ impl GifEmojiPickerState {
                             actions.push(UiAction::CopyToClipboard(t));
                         }
                         TextInputOutcome::RequestPaste => {
-                            actions.push(UiAction::RequestPaste);
+                            actions.push(UiAction::RequestPaste {
+                                allow_attachments: false,
+                            });
                         }
                         _ => {}
                     }

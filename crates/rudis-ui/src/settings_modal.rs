@@ -796,7 +796,9 @@ impl SettingsModalState {
                     }
                 }
                 TextInputOutcome::CopyToClipboard(t) => actions.push(UiAction::CopyToClipboard(t)),
-                TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste),
+                TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste {
+                    allow_attachments: false,
+                }),
                 _ => {}
             }
             return;
@@ -828,7 +830,9 @@ impl SettingsModalState {
             match input.handle_event(event, r, ts, scale) {
                 TextInputOutcome::Submitted => self.submit_guest_upgrade(actions),
                 TextInputOutcome::CopyToClipboard(t) => actions.push(UiAction::CopyToClipboard(t)),
-                TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste),
+                TextInputOutcome::RequestPaste => actions.push(UiAction::RequestPaste {
+                    allow_attachments: false,
+                }),
                 _ => {}
             }
             return;

@@ -12,6 +12,7 @@ use rudis_core::ui_contract::{
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
+use rudis_proto::validation::MAX_ATTACHMENTS_PER_MSG;
 use rudis_proto::{
     AttachmentDto, AttachmentKind, AttachmentUploadMode, ChatMemberRole, LinkPreviewDto, MessageDto,
 };
@@ -31,6 +32,9 @@ use crate::chat_overlays::{
 pub use crate::chat_overlays::{
     InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
     can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
+};
+use crate::chat_selection::{
+    ChatTextSelection, RenderedTextBlock, hit_test_blocks, hit_test_blocks_clamped,
 };
 use crate::chat_social::{
     LINK_PREVIEW_GAP_DP, TYPING_BAR_H, first_preview_url, link_preview_card_height,
@@ -122,6 +126,7 @@ pub struct ChatFeedLayout {
     pub header_members_rect: Option<Rect>,
     pub feed_viewport_rect: Rect,
     pub message_rows: Vec<(Uuid, Rect)>,
+    pub text_blocks: Vec<RenderedTextBlock>,
     pub link_hits: Vec<(Rect, String)>,
     pub reaction_hits: Vec<(Uuid, String, Rect)>,
     pub image_hits: Vec<(Uuid, Rect)>,
@@ -168,6 +173,7 @@ pub struct ChatFeedState {
     pub editing_message_id: Option<Uuid>,
     pub local_error: Option<String>,
     pub attach_menu_open: bool,
+    pub file_drag_hover: Option<Option<String>>,
     pub emoji_picker: Option<EmojiPickerTarget>,
     pub picker: GifEmojiPickerState,
     pub image_viewer_attachment: Option<Uuid>,
@@ -175,6 +181,8 @@ pub struct ChatFeedState {
     pub hovered_message_id: Option<Uuid>,
     hovered_image_id: Option<Uuid>,
     hovered_gif_star_id: Option<Uuid>,
+    pub text_selection: Option<ChatTextSelection>,
+    prev_text_blocks: Vec<RenderedTextBlock>,
     hovered_btn: Option<ChatButton>,
     hovered_file_id: Option<Uuid>,
     last_chat_id: Option<Uuid>,
@@ -189,6 +197,9 @@ pub struct ChatFeedState {
     pending_free_textures: Vec<TextureId>,
     requested_attachments: HashSet<Uuid>,
     requested_preview_urls: HashSet<String>,
+    in_flight_uploads: usize,
+    last_seen_pending_uploads: usize,
+    last_status_banner: Option<String>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -211,6 +222,7 @@ impl ChatFeedState {
             editing_message_id: None,
             local_error: None,
             attach_menu_open: false,
+            file_drag_hover: None,
             emoji_picker: None,
             picker: GifEmojiPickerState::new(),
             image_viewer_attachment: None,
@@ -218,6 +230,8 @@ impl ChatFeedState {
             hovered_message_id: None,
             hovered_image_id: None,
             hovered_gif_star_id: None,
+            text_selection: None,
+            prev_text_blocks: Vec::new(),
             hovered_btn: None,
             hovered_file_id: None,
             last_chat_id: None,
@@ -232,6 +246,9 @@ impl ChatFeedState {
             pending_free_textures: Vec::new(),
             requested_attachments: HashSet::new(),
             requested_preview_urls: HashSet::new(),
+            in_flight_uploads: 0,
+            last_seen_pending_uploads: 0,
+            last_status_banner: None,
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
@@ -253,7 +270,7 @@ impl ChatFeedState {
         let composer_active = self.composer.tick_animations(dt_secs);
         let mut gif_frame_changed = false;
         if dt_secs.is_finite() && dt_secs > 0.0 && !self.visible_animated_gifs.is_empty() {
-            let dt_ms = (dt_secs * 1000.0).min(500.0);
+            let dt_ms = (dt_secs * 1000.0).min(1000.0);
             const MAX_STEPS_PER_TICK: usize = 8;
             for att_id in &self.visible_animated_gifs {
                 let Some(anim) = self.gif_anims.get_mut(att_id) else {
@@ -291,10 +308,14 @@ impl ChatFeedState {
 
     /// Returns `true` when smooth scroll, composer, picker, or any visible animated GIF is active.
     pub fn has_active_animations(&self) -> bool {
-        self.scroll.is_animating()
-            || self.composer.is_animating()
+        self.has_smooth_animations()
             || !self.visible_animated_gifs.is_empty()
             || self.picker.has_active_animations()
+    }
+
+    /// Returns `true` when smooth scroll or composer scroll animation is active (excludes GIFs).
+    pub fn has_smooth_animations(&self) -> bool {
+        self.scroll.is_animating() || self.composer.is_animating()
     }
 
     /// Returns the delay until the next animation wake-up is needed, or `None` when idle.
@@ -331,6 +352,11 @@ impl ChatFeedState {
         self.composer.is_scrollbar_dragging()
     }
 
+    /// Returns `true` while the user is actively dragging a text selection in the feed.
+    pub fn is_selecting_text(&self) -> bool {
+        self.text_selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
     pub fn set_hovered_message(&mut self, msg_id: Option<Uuid>) {
         self.hovered_message_id = msg_id;
     }
@@ -352,6 +378,14 @@ impl ChatFeedState {
     /// Returns `true` when the picker popover is open and its search input is focused.
     pub fn is_picker_search_focused(&self) -> bool {
         self.emoji_picker.is_some() && self.picker.is_search_focused()
+    }
+
+    pub fn is_file_drag_hovering(&self) -> bool {
+        self.file_drag_hover.is_some()
+    }
+
+    pub fn clear_file_drag_hover(&mut self) {
+        self.file_drag_hover = None;
     }
 
     pub fn close_overlays(&mut self) -> bool {
@@ -389,7 +423,22 @@ impl ChatFeedState {
         {
             return UiCursor::Pointer;
         }
-        chat_feed_desired_cursor(&self.layout, pointer)
+        if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
+            return UiCursor::Text;
+        }
+        let cursor = chat_feed_desired_cursor(&self.layout, pointer);
+        if cursor == UiCursor::Default
+            && let Some((x_dp, y_dp)) = pointer
+            && rect_contains(self.layout.feed_viewport_rect, x_dp, y_dp)
+            && self
+                .layout
+                .text_blocks
+                .iter()
+                .any(|b| rect_contains(b.rect, x_dp, y_dp))
+        {
+            return UiCursor::Text;
+        }
+        cursor
     }
 
     pub fn desired_overlay_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
@@ -426,19 +475,31 @@ impl ChatFeedState {
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
-        if self.last_chat_id != snapshot.selected_chat_id {
+        let pending_len = snapshot.selected_chat_id.map_or(0, |chat_id| {
+            snapshot
+                .pending_uploads
+                .iter()
+                .filter(|a| a.chat_id == chat_id)
+                .count()
+        });
+        let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
+        if chat_changed {
+            self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
             self.last_load_older_seq = None;
             self.reply_to = None;
             self.editing_message_id = None;
             self.local_error = None;
             self.attach_menu_open = false;
+            self.file_drag_hover = None;
             self.emoji_picker = None;
             self.picker.on_close();
             self.mention_popup.clear();
             self.hovered_message_id = None;
             self.hovered_image_id = None;
             self.hovered_gif_star_id = None;
+            self.text_selection = None;
+            self.prev_text_blocks.clear();
             self.cached_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
@@ -446,11 +507,21 @@ impl ChatFeedState {
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
         } else {
+            let error_arrived = snapshot.status_banner.is_some()
+                && snapshot.status_banner != self.last_status_banner;
+            if error_arrived || (pending_len == 0 && self.last_seen_pending_uploads > 0) {
+                self.in_flight_uploads = 0;
+            } else if pending_len > self.last_seen_pending_uploads {
+                let delta = pending_len - self.last_seen_pending_uploads;
+                self.in_flight_uploads = self.in_flight_uploads.saturating_sub(delta);
+            }
             self.prune_evicted_decoded_textures(snapshot);
             if self.requested_preview_urls.len() > 512 {
                 self.requested_preview_urls.clear();
             }
         }
+        self.last_seen_pending_uploads = pending_len;
+        self.last_status_banner = snapshot.status_banner.clone();
         let Some(chat_id) = snapshot.selected_chat_id else {
             return;
         };
@@ -520,10 +591,15 @@ impl ChatFeedState {
         self.hovered_message_id = None;
         self.hovered_image_id = None;
         self.hovered_gif_star_id = None;
+        self.text_selection = None;
+        self.prev_text_blocks.clear();
         self.hovered_btn = None;
         self.hovered_file_id = None;
         self.last_chat_id = None;
         self.last_load_older_seq = None;
+        self.in_flight_uploads = 0;
+        self.last_seen_pending_uploads = 0;
+        self.last_status_banner = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
         self.gif_anims.clear();
@@ -614,26 +690,57 @@ impl ChatFeedState {
         let mut outcome = ChatFeedOutcome::None;
         let s = safe_scale(viewport.scale);
 
+        if let UiInputEvent::FileDragHover { filename } = event {
+            if snapshot.selected_chat_id.is_some() {
+                self.file_drag_hover = Some(filename.clone());
+            } else {
+                self.file_drag_hover = None;
+            }
+            return (actions, outcome);
+        }
+        if matches!(event, UiInputEvent::FileDragCancel) {
+            self.file_drag_hover = None;
+            return (actions, outcome);
+        }
+
         if let UiInputEvent::FilePicked {
+            target_chat_id,
             mode,
             filename,
             mime_type,
             bytes,
         } = event
         {
-            self.local_error = None;
-            if let Some(chat_id) = snapshot.selected_chat_id {
-                actions.push(UiAction::Core(CoreCommand::UploadAttachment {
-                    chat_id,
-                    filename: filename.clone(),
-                    mime_type: mime_type.clone(),
-                    bytes: bytes.clone(),
-                    mode: match mode {
-                        FilePickMode::Image => AttachmentUploadMode::Image,
-                        FilePickMode::File => AttachmentUploadMode::File,
-                    },
-                }));
+            self.file_drag_hover = None;
+            let Some(chat_id) = snapshot.selected_chat_id else {
+                return (actions, outcome);
+            };
+            if *target_chat_id != Some(chat_id) {
+                return (actions, outcome);
             }
+            let pending_count = snapshot
+                .pending_uploads
+                .iter()
+                .filter(|a| a.chat_id == chat_id)
+                .count();
+            if pending_count.saturating_add(self.in_flight_uploads) >= MAX_ATTACHMENTS_PER_MSG {
+                self.local_error = Some(format!(
+                    "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
+                ));
+                return (actions, outcome);
+            }
+            self.local_error = None;
+            self.in_flight_uploads = self.in_flight_uploads.saturating_add(1);
+            actions.push(UiAction::Core(CoreCommand::UploadAttachment {
+                chat_id,
+                filename: filename.clone(),
+                mime_type: mime_type.clone(),
+                bytes: bytes.clone(),
+                mode: match mode {
+                    FilePickMode::Image => AttachmentUploadMode::Image,
+                    FilePickMode::File => AttachmentUploadMode::File,
+                },
+            }));
             return (actions, outcome);
         }
 
@@ -857,6 +964,15 @@ impl ChatFeedState {
                     }
                     return (actions, outcome);
                 }
+                if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
+                    if let Some(hit) =
+                        hit_test_blocks_clamped(&self.layout.text_blocks, *x_dp, *y_dp)
+                        && let Some(sel) = &mut self.text_selection
+                    {
+                        sel.focus = hit;
+                    }
+                    return (actions, outcome);
+                }
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.hovered_message_id = self
                         .layout
@@ -921,7 +1037,7 @@ impl ChatFeedState {
                 state: ElementState::Pressed,
                 x_dp,
                 y_dp,
-                ..
+                modifiers,
             } => {
                 match self.mention_popup.handle_mouse_down(*x_dp, *y_dp) {
                     MentionMouseOutcome::Insert(trigger, cand) => {
@@ -930,6 +1046,7 @@ impl ChatFeedState {
                         self.composer.set_value(new_val);
                         self.composer.set_selection(new_cursor, new_cursor);
                         self.composer.set_focused(true);
+                        self.text_selection = None;
                         actions.push(UiAction::Core(CoreCommand::SendTyping { chat_id }));
                         return (actions, outcome);
                     }
@@ -938,6 +1055,9 @@ impl ChatFeedState {
                 }
                 if !rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
                     self.mention_popup.clear();
+                }
+                if !rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    self.text_selection = None;
                 }
                 let prev_offset = self.scroll.offset_dp(s);
                 if self
@@ -1127,6 +1247,28 @@ impl ChatFeedState {
                     return (actions, outcome);
                 }
 
+                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    if let Some(hit) = hit_test_blocks(&self.layout.text_blocks, *x_dp, *y_dp) {
+                        self.composer.set_focused(false);
+                        if modifiers.shift
+                            && let Some(sel) = &mut self.text_selection
+                        {
+                            sel.focus = hit;
+                            sel.dragging = true;
+                        } else {
+                            self.text_selection = Some(ChatTextSelection {
+                                anchor: hit,
+                                focus: hit,
+                                dragging: true,
+                            });
+                        }
+                        return (actions, outcome);
+                    }
+                    self.text_selection = None;
+                } else {
+                    self.text_selection = None;
+                }
+
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
                 self.sync_mention_popup(snapshot, chat_id);
@@ -1137,14 +1279,47 @@ impl ChatFeedState {
                 ..
             } => {
                 self.scroll.handle_mouse_up();
+                if let Some(sel) = &mut self.text_selection
+                    && sel.dragging
+                {
+                    sel.dragging = false;
+                    if sel.is_empty() {
+                        self.text_selection = None;
+                    }
+                }
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
             }
             UiInputEvent::FocusChanged(false) => {
                 self.scroll.handle_mouse_up();
+                if let Some(sel) = &mut self.text_selection {
+                    sel.dragging = false;
+                }
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
                 self.mention_popup.clear();
+            }
+            UiInputEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } if self.text_selection.is_some() => {
+                self.text_selection = None;
+            }
+            UiInputEvent::KeyDown {
+                key: KeyCode::C,
+                modifiers,
+            } if modifiers.primary()
+                && (!self.composer.is_focused() || self.composer.selection_range().is_none()) =>
+            {
+                if let Some(sel) = &self.text_selection
+                    && let Some(text) = sel.extract_text(&self.layout.text_blocks)
+                {
+                    actions.push(UiAction::CopyToClipboard(text));
+                } else if self.composer.is_focused() {
+                    let _ =
+                        self.composer
+                            .handle_event(event, self.layout.composer_input_rect, ts, s);
+                }
             }
             _ => {
                 if self.composer.is_focused() {
@@ -1185,7 +1360,9 @@ impl ChatFeedState {
                             actions.push(UiAction::CopyToClipboard(t));
                         }
                         TextInputOutcome::RequestPaste => {
-                            actions.push(UiAction::RequestPaste);
+                            actions.push(UiAction::RequestPaste {
+                                allow_attachments: self.editing_message_id.is_none(),
+                            });
                         }
                         TextInputOutcome::Ignored => {}
                     }
@@ -1240,11 +1417,13 @@ impl ChatFeedState {
             .pending_uploads
             .iter()
             .filter(|a| a.chat_id == chat_id)
+            .take(MAX_ATTACHMENTS_PER_MSG)
             .map(|a| a.id)
             .collect();
         if body.is_empty() && att_ids.is_empty() {
             return;
         }
+        self.in_flight_uploads = 0;
         actions.push(UiAction::Core(CoreCommand::SendMessage {
             chat_id,
             body,
@@ -1298,6 +1477,7 @@ impl ChatFeedState {
     ) {
         let s = safe_scale(viewport.scale);
         let area = snap_rect(area_rect, s);
+        self.prev_text_blocks = std::mem::take(&mut self.layout.text_blocks);
         self.layout = ChatFeedLayout {
             area_rect: area,
             ..ChatFeedLayout::default()
@@ -1310,6 +1490,7 @@ impl ChatFeedState {
         list.rect(area, palette::BG);
 
         let Some(chat_id) = snapshot.selected_chat_id else {
+            self.prev_text_blocks.clear();
             render_no_chat_selected(&mut self.layout, self.hovered_btn, list, ts, icons, area);
             return;
         };
@@ -1358,6 +1539,7 @@ impl ChatFeedState {
         self.layout.feed_viewport_rect = feed_rect;
 
         self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
+        self.prev_text_blocks.clear();
 
         if typing_h > 0.0 {
             let typing_rect = snap_rect(Rect::new(area.x, feed_rect.bottom(), area.w, typing_h), s);
@@ -1486,6 +1668,23 @@ impl ChatFeedState {
                 name,
                 img,
                 viewport,
+            );
+        }
+        if let Some(filename) = self.file_drag_hover.as_ref()
+            && snapshot.selected_chat_id.is_some()
+        {
+            let area = if self.layout.area_rect.w > 0.0 && self.layout.area_rect.h > 0.0 {
+                self.layout.area_rect
+            } else {
+                Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp())
+            };
+            render_file_drag_overlay(
+                list,
+                ts,
+                icons,
+                area,
+                filename.as_deref(),
+                safe_scale(viewport.scale),
             );
         }
     }
@@ -1724,12 +1923,14 @@ impl ChatFeedState {
             cy = snap_dp(cy + (dp.height_px() as f32 / s).max(21.0) + 4.0, s);
         } else {
             let blocks = parse_message_blocks(&msg.body);
-            for block in blocks {
+            for (block_idx, block) in blocks.into_iter().enumerate() {
                 match block {
                     MessageBlock::Text(tokens) => {
                         cy = self.render_inline_tokens(
                             list,
                             ts,
+                            msg.id,
+                            block_idx,
                             &tokens,
                             Rect::new(content_x, cy, content_w, 0.0),
                         );
@@ -1745,16 +1946,33 @@ impl ChatFeedState {
                         }
                         cp.push(&code, TextStyle::mono(13.5, palette::TEXT));
                         cp.layout(ts, (content_w - pad * 2.0).max(60.0), s);
-                        let bh = (cp.height_px() as f32 / s).max(21.0) + pad * 2.0;
+                        let text_h = (cp.height_px() as f32 / s).max(21.0);
+                        let bh = text_h + pad * 2.0;
                         let box_r =
                             snap_rect(Rect::new(content_x, cy, content_w.min(580.0), bh), s);
                         draw_card_with_fill(list, box_r, 8.0, palette::CODE_BG, palette::BORDER, s);
-                        ts.draw_paragraph(
-                            list,
-                            &cp,
-                            snap_dp(box_r.x + pad, s),
-                            snap_dp(box_r.y + pad, s),
-                        );
+                        let origin_x = snap_dp(box_r.x + pad, s);
+                        let origin_y = snap_dp(box_r.y + pad, s);
+                        let inner_w = (box_r.w - pad * 2.0)
+                            .max(cp.max_line_width_px() / s)
+                            .max(20.0);
+                        let block_rect =
+                            snap_rect(Rect::new(origin_x, origin_y, inner_w, text_h), s);
+                        let order = self.layout.text_blocks.len();
+                        let rendered = RenderedTextBlock {
+                            msg_id: msg.id,
+                            block_idx,
+                            order,
+                            text: cp.text().to_string(),
+                            rect: block_rect,
+                            origin_x,
+                            origin_y,
+                            scale: s,
+                            paragraph: cp,
+                        };
+                        self.draw_text_selection_highlight(list, &rendered, s);
+                        ts.draw_paragraph(list, &rendered.paragraph, origin_x, origin_y);
+                        self.layout.text_blocks.push(rendered);
                         cy = snap_dp(cy + bh + 6.0, s);
                     }
                 }
@@ -1940,6 +2158,8 @@ impl ChatFeedState {
         &mut self,
         list: &mut DrawList,
         ts: &mut TextSystem,
+        msg_id: Uuid,
+        block_idx: usize,
         tokens: &[InlineToken],
         bounds: Rect,
     ) -> f32 {
@@ -1965,18 +2185,59 @@ impl ChatFeedState {
         }
         para.layout(ts, max_w, s);
         let h = (para.height_px() as f32 / s).max(21.0);
-        ts.draw_paragraph(list, &para, snap_dp(x, s), snap_dp(y, s));
+        let origin_x = snap_dp(x, s);
+        let origin_y = snap_dp(y, s);
+        let text_w = (para.max_line_width_px() / s).min(max_w).max(20.0);
+        let block_rect = snap_rect(Rect::new(origin_x, origin_y, text_w, h), s);
+        let order = self.layout.text_blocks.len();
+        let rendered = RenderedTextBlock {
+            msg_id,
+            block_idx,
+            order,
+            text: para.text().to_string(),
+            rect: block_rect,
+            origin_x,
+            origin_y,
+            scale: s,
+            paragraph: para,
+        };
+        self.draw_text_selection_highlight(list, &rendered, s);
+        ts.draw_paragraph(list, &rendered.paragraph, origin_x, origin_y);
+        self.layout.text_blocks.push(rendered);
 
         if !link_urls.is_empty() {
-            let link_rect = snap_rect(
-                Rect::new(x, y, (para.max_line_width_px() / s).min(max_w).max(20.0), h),
-                s,
-            );
             for url in link_urls {
-                self.layout.link_hits.push((link_rect, url));
+                self.layout.link_hits.push((block_rect, url));
             }
         }
         snap_dp(y + h + 4.0, s)
+    }
+
+    fn draw_text_selection_highlight(
+        &self,
+        list: &mut DrawList,
+        block: &RenderedTextBlock,
+        s: f32,
+    ) {
+        let Some(sel) = self.text_selection else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let Some(range) = sel.selection_range_for_block(block, &self.prev_text_blocks) else {
+            return;
+        };
+        let mut rects = Vec::new();
+        block.paragraph.range_rects(range, &mut rects);
+        let sel_color = palette::ACCENT.with_alpha(0.35);
+        for r in rects {
+            let sr = snap_rect(
+                Rect::new(block.origin_x + r.x, block.origin_y + r.y, r.w, r.h),
+                s,
+            );
+            list.rounded_rect(sr, [2.0; 4], sel_color);
+        }
     }
 
     fn render_image_attachment(
@@ -2246,5 +2507,353 @@ fn estimate_message_height_with_preview(
             base + LINK_PREVIEW_GAP_DP + link_preview_card_height(dto, content_w, s) + 6.0
         }
         None => base,
+    }
+}
+
+fn render_file_drag_overlay(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    area: Rect,
+    filename: Option<&str>,
+    scale: f32,
+) {
+    let s = safe_scale(scale);
+    let area = snap_rect(area, s);
+    list.rect(area, Color::hex(0x0B0C10).with_alpha(0.68));
+
+    let pad = 24.0;
+    let card_w = 380.0_f32.min((area.w - 32.0).max(200.0));
+    let inner_w = (card_w - pad * 2.0).max(120.0);
+
+    let mut title = Paragraph::new(Wrap::Words);
+    title.push(
+        "Отпустите файл, чтобы прикрепить",
+        TextStyle::sans_bold(15.0, palette::TEXT),
+    );
+    title.layout(ts, inner_w, s);
+    let title_h = title.height_dp().ceil();
+
+    let name_para = filename.map(str::trim).filter(|n| !n.is_empty()).map(|n| {
+        let mut p = Paragraph::new(Wrap::Words);
+        p.push(n, TextStyle::sans(13.0, palette::TEXT_SECONDARY).ellipsis());
+        p.layout(ts, inner_w, s);
+        p
+    });
+    let name_block_h = name_para
+        .as_ref()
+        .map(|p| 6.0 + p.height_dp().ceil())
+        .unwrap_or(0.0);
+
+    let badge_size = 44.0;
+    let card_h = pad + badge_size + 14.0 + title_h + name_block_h + pad;
+    let card_x = round_px(area.x + (area.w - card_w) * 0.5, s) / s;
+    let card_y = round_px(area.y + (area.h - card_h) * 0.5, s) / s;
+    let card = snap_rect(Rect::new(card_x, card_y, card_w, card_h), s);
+
+    list.rounded_rect(card, [14.0; 4], palette::SURFACE);
+    list.rounded_rect_border(card, [14.0; 4], 2.0, palette::ACCENT_FOCUS);
+
+    let badge_x = round_px(card.x + (card.w - badge_size) * 0.5, s) / s;
+    let badge_y = round_px(card.y + pad, s) / s;
+    let badge = snap_rect(Rect::new(badge_x, badge_y, badge_size, badge_size), s);
+    list.rounded_rect(badge, [12.0; 4], palette::ACCENT.with_alpha(0.22));
+    let icon_size = 22.0;
+    let icon_rect = snap_rect(
+        Rect::new(
+            badge.x + (badge.w - icon_size) * 0.5,
+            badge.y + (badge.h - icon_size) * 0.5,
+            icon_size,
+            icon_size,
+        ),
+        s,
+    );
+    ts.draw_icon(list, icons, Icon::File, icon_rect, palette::ACCENT_FOCUS);
+
+    let title_y = round_px(badge.bottom() + 14.0, s) / s;
+    let title_x = round_px(
+        card.x + ((card.w - title.max_line_width_px() / s) * 0.5).max(pad),
+        s,
+    ) / s;
+    ts.draw_paragraph(list, &title, title_x, title_y);
+
+    if let Some(p) = name_para {
+        let name_y = round_px(title_y + title_h + 6.0, s) / s;
+        let name_x = round_px(
+            card.x + ((card.w - p.max_line_width_px() / s) * 0.5).max(pad),
+            s,
+        ) / s;
+        ts.draw_paragraph(list, &p, name_x, name_y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_drag_hover_toggles_and_resets_on_cancel_or_pick() {
+        let mut feed = ChatFeedState::new();
+        let mut snapshot = AppStateSnapshot::default();
+        let chat_id = Uuid::new_v4();
+        snapshot.selected_chat_id = Some(chat_id);
+
+        let area = Rect::new(260.0, 0.0, 740.0, 720.0);
+        let viewport = Viewport::new(1000, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+
+        assert!(!feed.is_file_drag_hovering());
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragHover {
+                filename: Some("report.pdf".to_string()),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(feed.is_file_drag_hovering());
+        assert_eq!(feed.file_drag_hover, Some(Some("report.pdf".to_string())));
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragCancel,
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(!feed.is_file_drag_hovering());
+        assert_eq!(feed.file_drag_hover, None);
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragHover { filename: None },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(feed.is_file_drag_hovering());
+
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_id),
+                mode: FilePickMode::File,
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(!feed.is_file_drag_hovering());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::UploadAttachment {
+                chat_id: id,
+                filename,
+                ..
+            }) if *id == chat_id && filename == "report.pdf"
+        )));
+    }
+
+    #[test]
+    fn file_picked_drops_mismatched_target_chat_id_and_enforces_attachment_limit() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_b),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+
+        // FilePicked targeted at chat_a while chat_b is selected must be dropped.
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_a),
+                mode: FilePickMode::File,
+                filename: "stale.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions.is_empty(),
+            "FilePicked for another chat must be dropped"
+        );
+
+        // FilePicked without target_chat_id must also be dropped.
+        let (actions_none, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: None,
+                mode: FilePickMode::File,
+                filename: "orphan.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_none.is_empty(),
+            "FilePicked with target_chat_id=None must be dropped"
+        );
+
+        // Fill pending_uploads to MAX_ATTACHMENTS_PER_MSG (10) for chat_b.
+        for i in 0..MAX_ATTACHMENTS_PER_MSG {
+            snapshot.pending_uploads.push(AttachmentDto {
+                id: Uuid::new_v4(),
+                chat_id: chat_b,
+                uploader_id,
+                kind: AttachmentKind::File,
+                original_filename: format!("f{i}.txt"),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 4,
+                width: None,
+                height: None,
+                thumbhash: None,
+                created_at: chrono::Utc::now(),
+            });
+        }
+        let (actions_over_limit, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_b),
+                mode: FilePickMode::File,
+                filename: "eleventh.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                bytes: vec![9],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_over_limit.is_empty(),
+            "11th attachment must be rejected"
+        );
+        assert!(
+            feed.local_error
+                .as_deref()
+                .is_some_and(|e| e.contains("10")),
+            "expected local error mentioning limit 10, got {:?}",
+            feed.local_error
+        );
+    }
+
+    #[test]
+    fn in_flight_uploads_decrements_by_delta_and_still_blocks_eleventh() {
+        let chat_id = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+
+        feed.sync_from_snapshot(&snapshot);
+
+        // Queue MAX_ATTACHMENTS_PER_MSG (10) uploads before any complete.
+        for i in 0..MAX_ATTACHMENTS_PER_MSG {
+            let (actions, _) = feed.handle_event(
+                &UiInputEvent::FilePicked {
+                    target_chat_id: Some(chat_id),
+                    mode: FilePickMode::File,
+                    filename: format!("f{i}.txt"),
+                    mime_type: "text/plain".to_string(),
+                    bytes: vec![1],
+                },
+                &snapshot,
+                &mut ts,
+                area,
+                viewport,
+            );
+            assert_eq!(actions.len(), 1, "upload {i} should be accepted");
+        }
+        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG);
+
+        // 1st upload finishes: pending_uploads becomes 1, so in_flight must drop from 10 to 9.
+        snapshot.pending_uploads.push(AttachmentDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            uploader_id,
+            kind: AttachmentKind::File,
+            original_filename: "f0.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 1,
+            width: None,
+            height: None,
+            thumbhash: None,
+            created_at: chrono::Utc::now(),
+        });
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG - 1);
+        assert_eq!(feed.last_seen_pending_uploads, 1);
+
+        // 11th attachment must still be rejected (1 pending + 9 in-flight == 10).
+        let (actions_over, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_id),
+                mode: FilePickMode::File,
+                filename: "eleventh.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                bytes: vec![2],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_over.is_empty(),
+            "11th attachment must still be rejected while 9 remain in flight"
+        );
+
+        // An upload error banner resets in_flight_uploads so the user isn't stuck.
+        snapshot.status_banner = Some("Failed to upload attachment".to_string());
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads, 0);
+    }
+
+    #[test]
+    fn tick_animations_advances_1000ms_gif_in_single_tick() {
+        let mut feed = ChatFeedState::new();
+        let att_id = Uuid::new_v4();
+        feed.gif_anims.insert(
+            att_id,
+            GifAnimState {
+                frame_idx: 0,
+                elapsed_ms: 0.0,
+                uploaded_frame_idx: Some(0),
+                frame_delays: vec![1000, 1000],
+            },
+        );
+        feed.visible_animated_gifs.insert(att_id);
+
+        assert_eq!(
+            feed.next_animation_wake(),
+            Some(std::time::Duration::from_millis(1000))
+        );
+        assert!(
+            feed.tick_animations(1.0),
+            "1.0s tick must advance a 1000ms GIF frame in a single step"
+        );
+        let anim = feed.gif_anims.get(&att_id).expect("gif anim must exist");
+        assert_eq!(anim.frame_idx, 1);
     }
 }

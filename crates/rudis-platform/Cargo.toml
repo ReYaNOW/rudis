@@ -13,6 +13,8 @@ notify-rust = { workspace = true }
 png = { workspace = true }
 rodio = { workspace = true }
 rustc-hash = "2.1.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
 url = { workspace = true }
 zip = { workspace = true }
 
@@ -30,7 +32,7 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies.arboard]
 version = "3.3"
 default-features = false
-features = ["wayland-data-control"]
+features = ["wayland-data-control", "image-data"]
 
 [target.'cfg(target_os = "linux")'.dependencies.rfd]
 version = "0.17"
@@ -38,7 +40,7 @@ default-features = false
 features = ["xdg-portal", "pollster"]
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-arboard = { version = "3.3", default-features = false }
+arboard = { version = "3.3", default-features = false, features = ["image-data"] }
 rfd = { version = "0.17", default-features = false }
 
 [target.'cfg(windows)'.dependencies.windows-sys]

@@ -260,6 +260,19 @@ fn control_flow_policy_waits_when_idle_and_wait_until_when_active() {
         ControlFlow::WaitUntil(saved_tick)
     );
 
+    // Active smooth animation uses ControlFlow::Poll to avoid Windows 15.6ms timer jitter.
+    assert_eq!(
+        compute_control_flow(
+            now,
+            ControlFlowInputs {
+                poll_animation: true,
+                next_timer: Some(now + Duration::from_millis(50)),
+                ..ControlFlowInputs::default()
+            }
+        ),
+        ControlFlow::Poll
+    );
+
     // Explicit timer / smoke deadline chooses the earliest deadline.
     let soon = now + Duration::from_millis(5);
     assert_eq!(
@@ -429,6 +442,7 @@ fn hidden_to_tray_idle_uses_control_flow_wait_without_polling() {
 #[test]
 fn mouse_wheel_scroll_delta_inverts_y_to_positive_down() {
     // Wheel down in winit is negative Y -> positive delta_y_dp in rudis-ui.
+    assert_eq!(SCROLL_LINE_STEP_DP, 104.0);
     let (dx, dy) = translate_scroll_delta(MouseScrollDelta::LineDelta(1.0, -2.0), 1.0);
     assert_eq!(dx, SCROLL_LINE_STEP_DP);
     assert_eq!(dy, 2.0 * SCROLL_LINE_STEP_DP);
@@ -446,18 +460,21 @@ fn mouse_wheel_scroll_delta_inverts_y_to_positive_down() {
 fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
     let dir = std::env::temp_dir().join(format!("rudis-pick-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    let chat_id = Uuid::new_v4();
 
     let small_path = dir.join("small.txt");
     std::fs::write(&small_path, b"hello").unwrap();
-    let ok = read_picked_file_event(FilePickMode::File, &small_path, 16)
+    let ok = read_picked_file_event(FilePickMode::File, &small_path, 16, Some(chat_id))
         .expect("file within limit should succeed");
     match ok {
         DesktopUserEvent::FilePicked {
+            target_chat_id,
             mode,
             filename,
             bytes,
             ..
         } => {
+            assert_eq!(target_chat_id, Some(chat_id));
             assert_eq!(mode, FilePickMode::File);
             assert_eq!(filename, "small.txt");
             assert_eq!(bytes, b"hello");
@@ -465,14 +482,21 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
         other => panic!("unexpected event: {other:?}"),
     }
 
+    let dir_err = read_picked_file_event(FilePickMode::File, &dir, 16, Some(chat_id))
+        .expect_err("directory must be rejected");
+    assert!(
+        !dir_err.is_empty(),
+        "directory rejection must return a non-empty error message"
+    );
+
     let big_path = dir.join("big.bin");
     std::fs::write(&big_path, vec![0u8; 32]).unwrap();
-    let err = read_picked_file_event(FilePickMode::File, &big_path, 16)
+    let err = read_picked_file_event(FilePickMode::File, &big_path, 16, Some(chat_id))
         .expect_err("oversized file must be rejected before reading");
     assert!(err.contains("слишком большой"), "unexpected error: {err}");
 
     let missing_path = dir.join("does-not-exist.bin");
-    let missing_err = read_picked_file_event(FilePickMode::File, &missing_path, 16)
+    let missing_err = read_picked_file_event(FilePickMode::File, &missing_path, 16, Some(chat_id))
         .expect_err("missing file must return an error");
     assert!(
         missing_err.contains("Не удалось прочитать файл"),
@@ -480,6 +504,25 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encode_clipboard_image_event_rejects_oversized_pixel_count_before_png_encoding() {
+    let chat_id = Uuid::new_v4();
+    // 10_000 x 6_000 = 60_000_000 > MAX_UPLOAD_IMAGE_PIXELS (50_000_000).
+    // Empty RGBA buffer proves rejection happens before PNG encoding.
+    let err = crate::clipboard_worker::encode_clipboard_image_event(
+        10_000,
+        6_000,
+        &[],
+        DEFAULT_MAX_ATTACHMENT_BYTES,
+        Some(chat_id),
+    )
+    .expect_err("image above MAX_UPLOAD_IMAGE_PIXELS must fail before PNG encoding");
+    assert!(
+        err.contains("слишком большое"),
+        "unexpected error for oversized clipboard image: {err}"
+    );
 }
 
 #[test]
@@ -494,4 +537,63 @@ fn ui_zoom_steps_and_reset_to_default() {
     assert!((zoomed_out - 1.02).abs() < 1e-6);
     assert!((apply_zoom_step(MAX_UI_ZOOM, UiZoomAction::ZoomIn) - MAX_UI_ZOOM).abs() < 1e-6);
     assert!((apply_zoom_step(MIN_UI_ZOOM, UiZoomAction::ZoomOut) - MIN_UI_ZOOM).abs() < 1e-6);
+}
+
+#[test]
+fn file_pick_mode_for_path_classifies_images_case_insensitively() {
+    for name in ["a.png", "B.JPG", "c.jpeg", "d.WeBp", "e.gif"] {
+        assert_eq!(
+            crate::clipboard_worker::file_pick_mode_for_path(Path::new(name)),
+            FilePickMode::Image,
+            "{name} should be Image"
+        );
+    }
+    for name in [
+        "f.BMP",
+        "photo.bmp",
+        "doc.pdf",
+        "archive.zip",
+        "README",
+        "notes.txt",
+    ] {
+        assert_eq!(
+            crate::clipboard_worker::file_pick_mode_for_path(Path::new(name)),
+            FilePickMode::File,
+            "{name} should be File"
+        );
+    }
+}
+
+#[test]
+fn read_picked_file_event_caps_image_uploads_at_max_image_upload_bytes() {
+    use rudis_proto::validation::MAX_IMAGE_UPLOAD_BYTES;
+
+    let hundred_mib = 100 * 1024 * 1024;
+    assert_eq!(
+        crate::clipboard_worker::effective_upload_limit(FilePickMode::Image, hundred_mib),
+        MAX_IMAGE_UPLOAD_BYTES
+    );
+    assert_eq!(
+        crate::clipboard_worker::effective_upload_limit(FilePickMode::File, hundred_mib),
+        hundred_mib
+    );
+
+    let dir = std::env::temp_dir().join(format!("rudis-img-limit-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big_img = dir.join("huge.png");
+    let file = std::fs::File::create(&big_img).unwrap();
+    file.set_len(MAX_IMAGE_UPLOAD_BYTES + 1).unwrap();
+    drop(file);
+
+    let chat_id = Uuid::new_v4();
+    let err = read_picked_file_event(FilePickMode::Image, &big_img, hundred_mib, Some(chat_id))
+        .expect_err(
+            "image above MAX_IMAGE_UPLOAD_BYTES must be rejected even when server limit is 100 MiB",
+        );
+    assert!(
+        err.contains("слишком большой"),
+        "unexpected error for oversized image: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

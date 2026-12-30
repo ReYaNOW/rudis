@@ -7,15 +7,21 @@ use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::DisplayBuilder;
 use rudis_gl::GlExecutor;
-use rudis_platform::{CURRENT_PLATFORM, PlatformKind, WindowHost, apply_window_attributes};
+use rudis_platform::{
+    CURRENT_PLATFORM, PlatformKind, WindowHost, WindowState, apply_window_attributes,
+};
 use std::cmp::Reverse;
 use std::ffi::CString;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::RawWindowHandle;
-use winit::window::{Window, WindowAttributes};
+use winit::window::{Icon, Theme, Window, WindowAttributes};
+
+const MIN_VISIBLE_OVERLAP_W: i64 = 80;
+const MIN_VISIBLE_OVERLAP_H: i64 = 40;
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlContextPlan {
@@ -149,11 +155,110 @@ pub(crate) struct BootstrappedWindow {
     pub requested_context: String,
 }
 
-fn build_window_attributes(title: &str, width: f64, height: f64) -> WindowAttributes {
-    let attributes = Window::default_attributes()
+fn decode_icon_png(bytes: &[u8]) -> Option<Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let pixel_count = (info.width as usize).checked_mul(info.height as usize)?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for chunk in raw.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for &v in raw {
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+            for chunk in raw.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+fn load_window_icon() -> Option<Icon> {
+    decode_icon_png(APP_ICON_PNG)
+}
+
+pub(crate) fn is_window_rect_visible_on_monitors(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    let wx1 = i64::from(x);
+    let wy1 = i64::from(y);
+    let wx2 = wx1.saturating_add(i64::from(width));
+    let wy2 = wy1.saturating_add(i64::from(height));
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let mx1 = i64::from(mx);
+        let my1 = i64::from(my);
+        let mx2 = mx1.saturating_add(i64::from(mw));
+        let my2 = my1.saturating_add(i64::from(mh));
+        let overlap_w = wx2.min(mx2) - wx1.max(mx1);
+        let overlap_h = wy2.min(my2) - wy1.max(my1);
+        overlap_w >= MIN_VISIBLE_OVERLAP_W && overlap_h >= MIN_VISIBLE_OVERLAP_H
+    })
+}
+
+pub(crate) fn should_defer_initial_reveal(platform: PlatformKind) -> bool {
+    matches!(platform, PlatformKind::Windows)
+}
+
+fn build_window_attributes(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    width: f64,
+    height: f64,
+    saved_state: Option<&WindowState>,
+) -> WindowAttributes {
+    let defer_reveal = should_defer_initial_reveal(CURRENT_PLATFORM);
+    let mut attributes = Window::default_attributes()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height))
-        .with_transparent(false);
+        .with_transparent(false)
+        .with_theme(Some(Theme::Dark))
+        .with_window_icon(load_window_icon());
+    if defer_reveal {
+        attributes = attributes.with_visible(false);
+    }
+    if let Some(state) = saved_state {
+        attributes = attributes.with_inner_size(PhysicalSize::new(state.width, state.height));
+        if !defer_reveal {
+            attributes = attributes.with_maximized(state.maximized);
+        }
+        if let (Some(x), Some(y)) = (state.x, state.y) {
+            let monitors: Vec<(i32, i32, u32, u32)> = event_loop
+                .available_monitors()
+                .map(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    (pos.x, pos.y, size.width, size.height)
+                })
+                .collect();
+            if is_window_rect_visible_on_monitors(x, y, state.width, state.height, &monitors) {
+                attributes = attributes.with_position(PhysicalPosition::new(x, y));
+            }
+        }
+    } else {
+        attributes = attributes.with_inner_size(LogicalSize::new(width, height));
+    }
     apply_window_attributes(attributes)
 }
 
@@ -216,13 +321,15 @@ pub(crate) fn bootstrap(
     title: &str,
     width: f64,
     height: f64,
+    saved_state: Option<&WindowState>,
 ) -> Result<BootstrappedWindow, String> {
     let template = ConfigTemplateBuilder::new()
         .with_transparency(false)
         .with_depth_size(0)
         .with_stencil_size(0);
-    let display_builder = DisplayBuilder::new()
-        .with_window_attributes(Some(build_window_attributes(title, width, height)));
+    let display_builder = DisplayBuilder::new().with_window_attributes(Some(
+        build_window_attributes(event_loop, title, width, height, saved_state),
+    ));
 
     let (window, gl_config) = display_builder
         .build(event_loop, template, |configs| {
@@ -276,8 +383,9 @@ pub(crate) fn bootstrap(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlContextPlan, GlContextPriorityRequest, blocking_swap_interval, framebuffer_config_rank,
-        gl_context_attempts, gl_context_plans, gpu_priority_label,
+        APP_ICON_PNG, GlContextPlan, GlContextPriorityRequest, blocking_swap_interval,
+        decode_icon_png, framebuffer_config_rank, gl_context_attempts, gl_context_plans,
+        gpu_priority_label, is_window_rect_visible_on_monitors, should_defer_initial_reveal,
     };
     use glutin::context::Priority;
     use glutin::surface::SwapInterval;
@@ -385,5 +493,44 @@ mod tests {
             .map(GlContextPlan::label)
             .collect::<Vec<_>>();
         assert_eq!(labels, ["OpenGL 4.1 Core", "OpenGL 3.3 Core"]);
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_to_winit_icon() {
+        assert!(
+            decode_icon_png(APP_ICON_PNG).is_some(),
+            "assets/icon.png must decode into a valid winit::window::Icon"
+        );
+    }
+
+    #[test]
+    fn window_rect_monitor_visibility_checks_overlap_threshold() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        assert!(is_window_rect_visible_on_monitors(
+            100, 100, 1280, 720, &monitors
+        ));
+        assert!(is_window_rect_visible_on_monitors(
+            4400, 100, 1000, 700, &monitors
+        ));
+        assert!(!is_window_rect_visible_on_monitors(
+            4450, 100, 1000, 700, &monitors
+        ));
+        assert!(!is_window_rect_visible_on_monitors(
+            -2000, 100, 1000, 700, &monitors
+        ));
+        assert!(!is_window_rect_visible_on_monitors(
+            100,
+            100,
+            1280,
+            720,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn initial_reveal_is_deferred_only_on_windows() {
+        assert!(should_defer_initial_reveal(PlatformKind::Windows));
+        assert!(!should_defer_initial_reveal(PlatformKind::Linux));
+        assert!(!should_defer_initial_reveal(PlatformKind::Macos));
     }
 }
