@@ -67,7 +67,7 @@ impl SharedAudioState {
         let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
         Self {
             voice_gate: VoiceGate::new(voice_mode),
-            mic_muted,
+            mic_muted: mic_muted || deafened,
             deafened,
             peer_volumes: HashMap::new(),
             peer_queues: HashMap::new(),
@@ -100,10 +100,15 @@ impl Drop for CameraPublisherHandle {
 struct ActiveCall {
     url: String,
     latest_token: String,
-    room: Room,
+    audio_in: Option<DeviceId>,
+    camera_device: Option<DeviceId>,
+    camera_enabled: bool,
+    disconnected: bool,
+    room: Option<Room>,
     audio_state: Arc<Mutex<SharedAudioState>>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
-    stop_flag: Arc<AtomicBool>,
+    capture_stop_flag: Arc<AtomicBool>,
+    playout_stop_flag: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
     playout_thread: Option<JoinHandle<()>>,
     camera_handle: Option<CameraPublisherHandle>,
@@ -111,8 +116,8 @@ struct ActiveCall {
 }
 
 impl ActiveCall {
-    async fn shutdown(mut self) {
-        self.stop_flag.store(true, Ordering::Release);
+    async fn teardown_room_streams(&mut self) {
+        self.capture_stop_flag.store(true, Ordering::Release);
         if let Some(mut cam) = self.camera_handle.take() {
             cam.stop();
         }
@@ -122,10 +127,40 @@ impl ActiveCall {
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
+        if let Ok(mut state) = self.audio_state.lock() {
+            state.peer_queues.clear();
+        }
+        if let Some(room) = self.room.take() {
+            let _ = room.close().await;
+        }
+    }
+
+    async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
+        self.teardown_room_streams().await;
+        let connected = connect_and_publish(
+            &self.url,
+            &self.latest_token,
+            self.audio_in.clone(),
+            self.camera_enabled,
+            self.camera_device.clone(),
+            Arc::clone(&self.audio_state),
+            Arc::clone(&self.shm_writer),
+        )
+        .await?;
+        self.room = Some(connected.room);
+        self.capture_stop_flag = connected.capture_stop_flag;
+        self.capture_thread = connected.capture_thread;
+        self.camera_handle = connected.camera_handle;
+        self.disconnected = false;
+        Ok(connected.rx)
+    }
+
+    async fn shutdown(mut self) {
+        self.playout_stop_flag.store(true, Ordering::Release);
+        self.teardown_room_streams().await;
         if let Some(handle) = self.playout_thread.take() {
             let _ = handle.join();
         }
-        let _ = self.room.close().await;
     }
 }
 
@@ -185,6 +220,7 @@ async fn run_worker() {
                         mic_muted,
                         deafened,
                     }) => {
+                        room_events = None;
                         if let Some(prev) = active_call.take() {
                             prev.shutdown().await;
                         }
@@ -213,33 +249,32 @@ async fn run_worker() {
                     }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
-                            handle_runtime_command(call, other).await;
+                            handle_runtime_command(call, &mut room_events, other).await;
                         }
                     }
                 }
             }
             ev = recv_room_event(&mut room_events) => {
                 let Some(event) = ev else {
+                    room_events = None;
+                    if let Some(call) = active_call.as_mut()
+                        && !call.disconnected
+                    {
+                        call.teardown_room_streams().await;
+                        call.disconnected = true;
+                        emit_event(&WorkerEvent::Disconnected {
+                            reason: "room_event_channel_closed".to_string(),
+                        });
+                    }
                     continue;
                 };
                 if let Some(call) = active_call.as_mut() {
-                    let should_reconnect = handle_room_event(call, event);
-                    if should_reconnect {
-                        let url = call.url.clone();
-                        let token = call.latest_token.clone();
-                        match Room::connect(&url, &token, RoomOptions::default()).await {
-                            Ok((new_room, new_rx)) => {
-                                let old_room = std::mem::replace(&mut call.room, new_room);
-                                let _ = old_room.close().await;
-                                room_events = Some(new_rx);
-                                emit_event(&WorkerEvent::Connected);
-                            }
-                            Err(err) => {
-                                emit_event(&WorkerEvent::Disconnected {
-                                    reason: format!("reconnect failed: {err}"),
-                                });
-                            }
-                        }
+                    let disconnected_reason = handle_room_event(call, event);
+                    if let Some(reason) = disconnected_reason {
+                        room_events = None;
+                        call.teardown_room_streams().await;
+                        call.disconnected = true;
+                        emit_event(&WorkerEvent::Disconnected { reason });
                     }
                 }
             }
@@ -297,6 +332,77 @@ struct JoinConfig {
     deafened: bool,
 }
 
+struct ConnectedStreams {
+    room: Room,
+    rx: mpsc::UnboundedReceiver<RoomEvent>,
+    capture_stop_flag: Arc<AtomicBool>,
+    capture_thread: Option<JoinHandle<()>>,
+    camera_handle: Option<CameraPublisherHandle>,
+}
+
+async fn connect_and_publish(
+    url: &str,
+    token: &str,
+    audio_in: Option<DeviceId>,
+    camera_enabled: bool,
+    camera_device: Option<DeviceId>,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+    shm_writer: Arc<Mutex<ShmVideoRing>>,
+) -> Result<ConnectedStreams, String> {
+    let (room, rx) = Room::connect(url, token, RoomOptions::default())
+        .await
+        .map_err(|err| format!("LiveKit connect failed: {err}"))?;
+
+    let audio_source =
+        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 200);
+    let local_audio = LocalAudioTrack::create_audio_track(
+        "microphone",
+        RtcAudioSource::Native(audio_source.clone()),
+    );
+    let publish_opts = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    if let Err(err) = room
+        .local_participant()
+        .publish_track(LocalTrack::Audio(local_audio), publish_opts)
+        .await
+    {
+        let _ = room.close().await;
+        return Err(format!("failed to publish local audio track: {err}"));
+    }
+
+    let capture_stop_flag = Arc::new(AtomicBool::new(false));
+    let rt_handle = tokio::runtime::Handle::current();
+    let capture_thread = spawn_audio_capture_thread(
+        audio_in,
+        audio_source,
+        audio_state,
+        Arc::clone(&capture_stop_flag),
+        rt_handle,
+    );
+
+    let camera_handle = if camera_enabled {
+        match start_camera_publisher(&room, camera_device, shm_writer).await {
+            Ok(handle) => Some(handle),
+            Err(msg) => {
+                emit_event(&WorkerEvent::Error { message: msg });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(ConnectedStreams {
+        room,
+        rx,
+        capture_stop_flag,
+        capture_thread,
+        camera_handle,
+    })
+}
+
 async fn start_call(
     cfg: JoinConfig,
 ) -> Result<(ActiveCall, mpsc::UnboundedReceiver<RoomEvent>), String> {
@@ -316,70 +422,72 @@ async fn start_call(
         .map_err(|err| format!("failed to open shm video ring '{shm_path}': {err}"))?;
     let shm_writer = Arc::new(Mutex::new(shm_ring));
 
-    let (room, rx) = Room::connect(&url, &token, RoomOptions::default())
-        .await
-        .map_err(|err| format!("LiveKit connect failed: {err}"))?;
-
-    let audio_source =
-        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 200);
-    let local_audio = LocalAudioTrack::create_audio_track(
-        "microphone",
-        RtcAudioSource::Native(audio_source.clone()),
-    );
-    let publish_opts = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        ..Default::default()
-    };
-    room.local_participant()
-        .publish_track(LocalTrack::Audio(local_audio), publish_opts)
-        .await
-        .map_err(|err| format!("failed to publish local audio track: {err}"))?;
-
     let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
         voice_mode, mic_muted, deafened,
     )));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let rt_handle = tokio::runtime::Handle::current();
-
-    let capture_thread = spawn_audio_capture_thread(
-        audio_in,
-        audio_source,
+    let connected = connect_and_publish(
+        &url,
+        &token,
+        audio_in.clone(),
+        with_video,
+        camera.clone(),
         Arc::clone(&audio_state),
-        Arc::clone(&stop_flag),
-        rt_handle,
-    );
-    let playout_thread =
-        spawn_audio_playout_thread(audio_out, Arc::clone(&audio_state), Arc::clone(&stop_flag));
+        Arc::clone(&shm_writer),
+    )
+    .await?;
 
-    let camera_handle = if with_video {
-        start_camera_publisher(&room, camera, Arc::clone(&shm_writer))
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let playout_stop_flag = Arc::new(AtomicBool::new(false));
+    let playout_thread = spawn_audio_playout_thread(
+        audio_out,
+        Arc::clone(&audio_state),
+        Arc::clone(&playout_stop_flag),
+    );
 
     Ok((
         ActiveCall {
             url,
             latest_token: token,
-            room,
+            audio_in,
+            camera_device: camera,
+            camera_enabled: with_video,
+            disconnected: false,
+            room: Some(connected.room),
             audio_state,
             shm_writer,
-            stop_flag,
-            capture_thread,
+            capture_stop_flag: connected.capture_stop_flag,
+            playout_stop_flag,
+            capture_thread: connected.capture_thread,
             playout_thread,
-            camera_handle,
+            camera_handle: connected.camera_handle,
             remote_tasks: Vec::new(),
         },
-        rx,
+        connected.rx,
     ))
 }
 
-async fn handle_runtime_command(call: &mut ActiveCall, cmd: WorkerCommand) {
+async fn handle_runtime_command(
+    call: &mut ActiveCall,
+    room_events: &mut Option<mpsc::UnboundedReceiver<RoomEvent>>,
+    cmd: WorkerCommand,
+) {
     match cmd {
         WorkerCommand::RefreshToken { token } => {
             call.latest_token = token;
+            if call.disconnected {
+                match call.reconnect().await {
+                    Ok(new_rx) => {
+                        *room_events = Some(new_rx);
+                        emit_event(&WorkerEvent::Connected);
+                    }
+                    Err(msg) => {
+                        *room_events = None;
+                        call.disconnected = true;
+                        emit_event(&WorkerEvent::Error {
+                            message: format!("reconnect after token refresh failed: {msg}"),
+                        });
+                    }
+                }
+            }
         }
         WorkerCommand::SetMicMuted { muted } => {
             if let Ok(mut state) = call.audio_state.lock() {
@@ -389,6 +497,9 @@ async fn handle_runtime_command(call: &mut ActiveCall, cmd: WorkerCommand) {
         WorkerCommand::SetDeafened { deafened } => {
             if let Ok(mut state) = call.audio_state.lock() {
                 state.deafened = deafened;
+                if deafened {
+                    state.mic_muted = true;
+                }
             }
         }
         WorkerCommand::SetVoiceMode { mode } => {
@@ -402,23 +513,22 @@ async fn handle_runtime_command(call: &mut ActiveCall, cmd: WorkerCommand) {
             }
         }
         WorkerCommand::SetCameraEnabled { enabled, device_id } => {
-            if enabled {
-                if let Some(mut existing) = call.camera_handle.take() {
-                    existing.stop();
-                    if let Some(sid) = &existing.track_sid {
-                        let _ = call.room.local_participant().unpublish_track(sid).await;
-                    }
-                }
-                match start_camera_publisher(&call.room, device_id, Arc::clone(&call.shm_writer))
-                    .await
+            call.camera_enabled = enabled;
+            if enabled || device_id.is_some() {
+                call.camera_device = device_id.clone();
+            }
+            if let Some(mut existing) = call.camera_handle.take() {
+                existing.stop();
+                if let Some(sid) = &existing.track_sid
+                    && let Some(room) = call.room.as_ref()
                 {
+                    let _ = room.local_participant().unpublish_track(sid).await;
+                }
+            }
+            if enabled && let Some(room) = call.room.as_ref() {
+                match start_camera_publisher(room, device_id, Arc::clone(&call.shm_writer)).await {
                     Ok(handle) => call.camera_handle = Some(handle),
                     Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
-                }
-            } else if let Some(mut existing) = call.camera_handle.take() {
-                existing.stop();
-                if let Some(sid) = &existing.track_sid {
-                    let _ = call.room.local_participant().unpublish_track(sid).await;
                 }
             }
         }
@@ -429,7 +539,7 @@ async fn handle_runtime_command(call: &mut ActiveCall, cmd: WorkerCommand) {
     }
 }
 
-fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> bool {
+fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
     match event {
         RoomEvent::Connected { .. } | RoomEvent::Reconnected => {
             emit_event(&WorkerEvent::Connected);
@@ -442,9 +552,7 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> bool {
             emit_event(&WorkerEvent::TokenRefreshed { token });
         }
         RoomEvent::Disconnected { reason } => {
-            let reason_str = format!("{reason:?}");
-            emit_event(&WorkerEvent::Disconnected { reason: reason_str });
-            return !call.latest_token.is_empty();
+            return Some(format!("{reason:?}"));
         }
         RoomEvent::ActiveSpeakersChanged { speakers } => {
             for participant in speakers {
@@ -499,7 +607,7 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> bool {
         }
         _ => {}
     }
-    false
+    None
 }
 
 async fn pump_remote_audio_stream(
@@ -782,7 +890,7 @@ fn spawn_audio_capture_thread(
                         .apm
                         .process_stream(&mut frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
                     let gate = state.voice_gate.evaluate(&frame_10ms, Instant::now());
-                    let tx = !state.mic_muted && gate.transmitting;
+                    let tx = !state.mic_muted && !state.deafened && gate.transmitting;
                     (tx, gate.rms)
                 } else {
                     (false, 0.0)

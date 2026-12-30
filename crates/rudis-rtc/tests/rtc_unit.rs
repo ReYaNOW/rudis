@@ -665,3 +665,87 @@ async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&log_path);
 }
+
+#[test]
+fn set_deafened_mutes_microphone_and_matches_media_engine_contract() {
+    let engine = LiveKitMediaEngine::new();
+    assert!(!engine.is_mic_muted());
+    assert!(!engine.is_deafened());
+
+    engine.set_deafened(true).expect("set_deafened(true)");
+    assert!(engine.is_deafened());
+    assert!(
+        engine.is_mic_muted(),
+        "set_deafened(true) must also mute microphone"
+    );
+
+    // Un-deafening leaves mic_muted=true (same contract as MockMediaEngine).
+    engine.set_deafened(false).expect("set_deafened(false)");
+    assert!(!engine.is_deafened());
+    assert!(engine.is_mic_muted());
+
+    engine.set_mic_muted(false).expect("set_mic_muted(false)");
+    assert!(!engine.is_mic_muted());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-deafen-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "deafen",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    engine.set_deafened(true).expect("set_deafened(true)");
+    assert!(engine.is_deafened());
+    assert!(engine.is_mic_muted());
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "jwt-deafen".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join_room while deafened");
+
+    engine.set_deafened(false).expect("undeafen in room");
+    engine.set_deafened(true).expect("redeafen in room");
+    assert!(engine.is_mic_muted());
+
+    engine.leave_room().await.expect("leave_room");
+
+    let logged = std::fs::read_to_string(&log_path).expect("read mock worker log");
+    let mut saw_join_muted_deafened = false;
+    let mut deafen_cmds = Vec::new();
+    for line in logged.lines() {
+        match decode_json_line::<WorkerCommand>(line).expect("decode WorkerCommand") {
+            WorkerCommand::Join {
+                mic_muted,
+                deafened,
+                ..
+            } => {
+                assert!(mic_muted, "Join must carry mic_muted=true when deafened");
+                assert!(deafened, "Join must carry deafened=true");
+                saw_join_muted_deafened = true;
+            }
+            WorkerCommand::SetDeafened { deafened } => deafen_cmds.push(deafened),
+            _ => {}
+        }
+    }
+    assert!(saw_join_muted_deafened, "expected Join command in log");
+    assert_eq!(deafen_cmds, vec![false, true]);
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}

@@ -176,6 +176,18 @@ impl LiveKitMediaEngine {
             .and_then(|cfg| cfg.latest_token.clone())
     }
 
+    /// Return whether the local microphone is currently muted.
+    #[must_use]
+    pub fn is_mic_muted(&self) -> bool {
+        self.config.lock().map(|cfg| cfg.mic_muted).unwrap_or(false)
+    }
+
+    /// Return whether audio output is currently deafened.
+    #[must_use]
+    pub fn is_deafened(&self) -> bool {
+        self.config.lock().map(|cfg| cfg.deafened).unwrap_or(false)
+    }
+
     fn resolve_worker_binary(&self) -> Result<PathBuf, MediaEngineError> {
         if let Some(path) = &self.worker_binary_override {
             if path.is_file() {
@@ -524,6 +536,9 @@ impl MediaEngine for LiveKitMediaEngine {
     fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.deafened = deafened;
+            if deafened {
+                cfg.mic_muted = true;
+            }
         }
         self.forward_to_worker(&WorkerCommand::SetDeafened { deafened })
     }
