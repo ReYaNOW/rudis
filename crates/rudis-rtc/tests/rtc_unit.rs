@@ -749,3 +749,169 @@ async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&log_path);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn c3_leave_room_resets_mic_muted_and_deafened_for_next_call() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-reset-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "reset-audio",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "jwt-call-1".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join call 1");
+
+    engine.set_deafened(true).expect("deafen in call 1");
+    assert!(engine.is_deafened());
+    assert!(engine.is_mic_muted());
+
+    engine.leave_room().await.expect("leave call 1");
+    assert!(!engine.is_deafened(), "leave_room must reset deafened");
+    assert!(!engine.is_mic_muted(), "leave_room must reset mic_muted");
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "jwt-call-2".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join call 2");
+    engine.leave_room().await.expect("leave call 2");
+
+    let logged = std::fs::read_to_string(&log_path).expect("read mock worker log");
+    let joins: Vec<(bool, bool)> = logged
+        .lines()
+        .filter_map(|line| match decode_json_line::<WorkerCommand>(line).ok()? {
+            WorkerCommand::Join {
+                mic_muted,
+                deafened,
+                ..
+            } => Some((mic_muted, deafened)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joins, vec![(false, false), (false, false)]);
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-restart-log-{}.jsonl", Uuid::new_v4()));
+    let marker_path =
+        std::env::temp_dir().join(format!("rudis-mock-restart-marker-{}", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "restart-after-crash",
+        &format!(
+            "#!/bin/sh\nif [ ! -f \"{marker}\" ]; then\n  touch \"{marker}\"\n  IFS= read -r line\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  exit 1\nfi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            marker = marker_path.display(),
+            log = log_path.display(),
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "jwt-initial".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("initial join_room");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for worker_exited")
+        .expect("event channel closed");
+    assert_eq!(
+        event,
+        MediaEvent::Disconnected {
+            reason: "worker_exited".to_string(),
+        }
+    );
+
+    engine
+        .refresh_token("jwt-recovered".to_string())
+        .await
+        .expect("refresh_token must restart crashed worker");
+    assert!(engine.is_worker_running());
+    assert_eq!(engine.latest_token().as_deref(), Some("jwt-recovered"));
+
+    engine.leave_room().await.expect("leave_room after restart");
+
+    let logged = std::fs::read_to_string(&log_path).expect("read restart log");
+    let join_tokens: Vec<String> = logged
+        .lines()
+        .filter_map(|line| match decode_json_line::<WorkerCommand>(line).ok()? {
+            WorkerCommand::Join { token, .. } => Some(token),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        join_tokens,
+        vec!["jwt-initial".to_string(), "jwt-recovered".to_string()]
+    );
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&marker_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn c6_shm_video_ring_create_uses_private_permissions_and_rejects_existing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("rudis-rtc-perms-{}.shm", Uuid::new_v4()));
+    let owner = ShmVideoRing::create(path.clone(), 2, 64).expect("create shm ring");
+
+    let mode = std::fs::metadata(&path)
+        .expect("stat shm file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "shm file must be owner-only (0600)");
+
+    let err = ShmVideoRing::create(path.clone(), 2, 64)
+        .err()
+        .expect("create_new(true) must reject already-existing shm path");
+    match err {
+        IpcError::Io(io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        other => panic!("expected IpcError::Io(AlreadyExists), got {other:?}"),
+    }
+
+    drop(owner);
+    assert!(!path.exists());
+}

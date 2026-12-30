@@ -47,6 +47,7 @@ struct EngineConfig {
     deafened: bool,
     peer_volumes: HashMap<Uuid, f32>,
     latest_token: Option<String>,
+    active_join: Option<JoinParams>,
 }
 
 struct WorkerSession {
@@ -60,6 +61,13 @@ struct WorkerSession {
 }
 
 impl WorkerSession {
+    fn is_alive(&mut self) -> bool {
+        if self.shutdown_done || self.stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     fn send_command(&mut self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(MediaEngineError::NotInRoom);
@@ -239,12 +247,139 @@ impl LiveKitMediaEngine {
     }
 
     fn teardown_worker_and_buffers(&self) {
+        self.teardown_worker_and_buffers_inner(true);
+    }
+
+    fn teardown_worker_and_buffers_inner(&self, reset_call_state: bool) {
         self.stop_local_previews();
         let existing = self.worker.lock().ok().and_then(|mut guard| guard.take());
         if let Some(mut session) = existing {
             session.shutdown();
+            if reset_call_state && let Ok(mut cfg) = self.config.lock() {
+                cfg.mic_muted = false;
+                cfg.deafened = false;
+                cfg.active_join = None;
+            }
         }
         self.video_buffer.clear();
+    }
+
+    fn join_room_locked(
+        &self,
+        params: JoinParams,
+        reset_call_state: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.teardown_worker_and_buffers_inner(reset_call_state);
+
+        let worker_bin = self.resolve_worker_binary()?;
+        let shm_path = next_shm_path();
+        let shm_ring = ShmVideoRing::create(
+            shm_path.clone(),
+            DEFAULT_SHM_SLOT_COUNT,
+            DEFAULT_SHM_SLOT_CAPACITY,
+        )
+        .map_err(|err| {
+            MediaEngineError::OperationFailed(format!("failed to create video shm ring: {err}"))
+        })?;
+
+        let mut cmd = Command::new(&worker_bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = ManagedChild::spawn(&mut cmd).map_err(|err| {
+            MediaEngineError::Unavailable(format!(
+                "failed to spawn rudis-media-worker ({}): {err}",
+                worker_bin.display()
+            ))
+        })?;
+
+        let stdin = child.take_stdin().ok_or_else(|| {
+            MediaEngineError::OperationFailed("worker stdin unavailable".to_string())
+        })?;
+        let stdout = child.take_stdout().ok_or_else(|| {
+            MediaEngineError::OperationFailed("worker stdout unavailable".to_string())
+        })?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut session = WorkerSession {
+            child,
+            stdin: Some(stdin),
+            stop_flag: Arc::clone(&stop_flag),
+            stdout_thread: None,
+            shm_thread: None,
+            shm_path: shm_path.clone(),
+            shutdown_done: false,
+        };
+
+        session.stdout_thread = Some(spawn_stdout_reader(
+            stdout,
+            self.event_tx.clone(),
+            Arc::clone(&self.config),
+            Arc::clone(&stop_flag),
+        )?);
+        session.shm_thread = Some(spawn_shm_reader(
+            shm_ring,
+            Arc::clone(&self.video_buffer),
+            Arc::clone(&stop_flag),
+        )?);
+
+        let saved_params = params.clone();
+        let (voice_mode, mic_muted, deafened, peer_volumes) = {
+            let mut cfg = self.config.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("config mutex poisoned".to_string())
+            })?;
+            cfg.latest_token = Some(params.token.clone());
+            if params.audio_in.is_some() {
+                cfg.audio_in = params.audio_in.clone();
+            }
+            if params.audio_out.is_some() {
+                cfg.audio_out = params.audio_out.clone();
+            }
+            if params.camera.is_some() {
+                cfg.camera = params.camera.clone();
+            }
+            (
+                cfg.voice_mode,
+                cfg.mic_muted,
+                cfg.deafened,
+                cfg.peer_volumes.clone(),
+            )
+        };
+
+        let join_cmd = WorkerCommand::Join {
+            url: params.url,
+            token: params.token,
+            local_user_id: params.local_user_id,
+            with_video: params.with_video,
+            audio_in: params.audio_in,
+            audio_out: params.audio_out,
+            camera: params.camera,
+            shm_path: shm_path.to_string_lossy().into_owned(),
+            voice_mode,
+            mic_muted,
+            deafened,
+        };
+        if let Err(err) = session.send_command(&join_cmd) {
+            session.shutdown();
+            return Err(err);
+        }
+
+        for (user_id, gain) in peer_volumes {
+            let _ = session.send_command(&WorkerCommand::SetPeerVolume { user_id, gain });
+        }
+
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        *guard = Some(session);
+        drop(guard);
+
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.active_join = Some(saved_params);
+        }
+        Ok(())
     }
 
     fn forward_to_worker(&self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
@@ -387,110 +522,7 @@ impl MediaEngine for LiveKitMediaEngine {
         Box::pin(async move {
             validate_join_params(&params)?;
             let _lifecycle_guard = self.lifecycle.lock().await;
-            self.teardown_worker_and_buffers();
-
-            let worker_bin = self.resolve_worker_binary()?;
-            let shm_path = next_shm_path();
-            let shm_ring = ShmVideoRing::create(
-                shm_path.clone(),
-                DEFAULT_SHM_SLOT_COUNT,
-                DEFAULT_SHM_SLOT_CAPACITY,
-            )
-            .map_err(|err| {
-                MediaEngineError::OperationFailed(format!("failed to create video shm ring: {err}"))
-            })?;
-
-            let mut cmd = Command::new(&worker_bin);
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-
-            let mut child = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                MediaEngineError::Unavailable(format!(
-                    "failed to spawn rudis-media-worker ({}): {err}",
-                    worker_bin.display()
-                ))
-            })?;
-
-            let stdin = child.take_stdin().ok_or_else(|| {
-                MediaEngineError::OperationFailed("worker stdin unavailable".to_string())
-            })?;
-            let stdout = child.take_stdout().ok_or_else(|| {
-                MediaEngineError::OperationFailed("worker stdout unavailable".to_string())
-            })?;
-
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let mut session = WorkerSession {
-                child,
-                stdin: Some(stdin),
-                stop_flag: Arc::clone(&stop_flag),
-                stdout_thread: None,
-                shm_thread: None,
-                shm_path: shm_path.clone(),
-                shutdown_done: false,
-            };
-
-            session.stdout_thread = Some(spawn_stdout_reader(
-                stdout,
-                self.event_tx.clone(),
-                Arc::clone(&self.config),
-                Arc::clone(&stop_flag),
-            )?);
-            session.shm_thread = Some(spawn_shm_reader(
-                shm_ring,
-                Arc::clone(&self.video_buffer),
-                Arc::clone(&stop_flag),
-            )?);
-
-            let (voice_mode, mic_muted, deafened, peer_volumes) = {
-                let mut cfg = self.config.lock().map_err(|_| {
-                    MediaEngineError::OperationFailed("config mutex poisoned".to_string())
-                })?;
-                cfg.latest_token = Some(params.token.clone());
-                if params.audio_in.is_some() {
-                    cfg.audio_in = params.audio_in.clone();
-                }
-                if params.audio_out.is_some() {
-                    cfg.audio_out = params.audio_out.clone();
-                }
-                if params.camera.is_some() {
-                    cfg.camera = params.camera.clone();
-                }
-                (
-                    cfg.voice_mode,
-                    cfg.mic_muted,
-                    cfg.deafened,
-                    cfg.peer_volumes.clone(),
-                )
-            };
-
-            let join_cmd = WorkerCommand::Join {
-                url: params.url,
-                token: params.token,
-                local_user_id: params.local_user_id,
-                with_video: params.with_video,
-                audio_in: params.audio_in,
-                audio_out: params.audio_out,
-                camera: params.camera,
-                shm_path: shm_path.to_string_lossy().into_owned(),
-                voice_mode,
-                mic_muted,
-                deafened,
-            };
-            if let Err(err) = session.send_command(&join_cmd) {
-                session.shutdown();
-                return Err(err);
-            }
-
-            for (user_id, gain) in peer_volumes {
-                let _ = session.send_command(&WorkerCommand::SetPeerVolume { user_id, gain });
-            }
-
-            let mut guard = self.worker.lock().map_err(|_| {
-                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
-            })?;
-            *guard = Some(session);
-            Ok(())
+            self.join_room_locked(params, true)
         })
     }
 
@@ -501,20 +533,58 @@ impl MediaEngine for LiveKitMediaEngine {
                     "refreshed LiveKit token must not be empty".to_string(),
                 ));
             }
-            let mut guard = self.worker.lock().map_err(|_| {
-                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
-            })?;
-            let Some(session) = guard.as_mut() else {
-                return Err(MediaEngineError::NotInRoom);
+            let _lifecycle_guard = self.lifecycle.lock().await;
+            let needs_restart = {
+                let mut guard = self.worker.lock().map_err(|_| {
+                    MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+                })?;
+                match guard.as_mut() {
+                    Some(session) => {
+                        if session.is_alive() {
+                            session
+                                .send_command(&WorkerCommand::RefreshToken {
+                                    token: token.clone(),
+                                })
+                                .is_err()
+                        } else {
+                            true
+                        }
+                    }
+                    None => return Err(MediaEngineError::NotInRoom),
+                }
             };
-            session.send_command(&WorkerCommand::RefreshToken {
-                token: token.clone(),
-            })?;
-            drop(guard);
-            if let Ok(mut cfg) = self.config.lock() {
-                cfg.latest_token = Some(token);
+
+            if !needs_restart {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.latest_token = Some(token.clone());
+                    if let Some(active) = cfg.active_join.as_mut() {
+                        active.token = token;
+                    }
+                }
+                return Ok(());
             }
-            Ok(())
+
+            let restart_params = {
+                let cfg = self.config.lock().map_err(|_| {
+                    MediaEngineError::OperationFailed("config mutex poisoned".to_string())
+                })?;
+                let Some(mut params) = cfg.active_join.clone() else {
+                    return Err(MediaEngineError::NotInRoom);
+                };
+                params.token = token;
+                if cfg.audio_in.is_some() {
+                    params.audio_in = cfg.audio_in.clone();
+                }
+                if cfg.audio_out.is_some() {
+                    params.audio_out = cfg.audio_out.clone();
+                }
+                if cfg.camera.is_some() {
+                    params.camera = cfg.camera.clone();
+                }
+                params
+            };
+
+            self.join_room_locked(restart_params, false)
         })
     }
 
@@ -522,6 +592,11 @@ impl MediaEngine for LiveKitMediaEngine {
         Box::pin(async move {
             let _lifecycle_guard = self.lifecycle.lock().await;
             self.teardown_worker_and_buffers();
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.mic_muted = false;
+                cfg.deafened = false;
+                cfg.active_join = None;
+            }
             Ok(())
         })
     }
@@ -585,10 +660,27 @@ impl MediaEngine for LiveKitMediaEngine {
 
 fn next_shm_path() -> PathBuf {
     let dir = rudis_platform::dirs::cache_dir().join("rtc-shm");
-    if std::fs::create_dir_all(&dir).is_ok() {
+    if ensure_private_dir(&dir).is_ok() {
         return dir.join(format!("rudis-rtc-{}.shm", Uuid::new_v4()));
     }
     std::env::temp_dir().join(format!("rudis-rtc-{}.shm", Uuid::new_v4()))
+}
+
+fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 enum IpcLineRead {

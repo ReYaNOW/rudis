@@ -5,16 +5,16 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::future::BoxFuture;
 use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
-    AddChatMemberRequest, ApiError, AuthResponse, ChatDto, CreateGroupRequest, EditMessageRequest,
-    ErrorCode, MarkReadRequest, MuteChatRequest, RegisterRequest, SendMessageRequest,
-    ServerWsFrame, UpdateChatRequest,
+    AddChatMemberRequest, ApiError, AuthResponse, ChatDto, ChatMemberChangeKind,
+    CreateGroupRequest, EditMessageRequest, ErrorCode, MarkReadRequest, MuteChatRequest,
+    RegisterRequest, SendMessageRequest, ServerWsFrame, UpdateChatRequest,
 };
 use rudis_server::config::{
     EventHub, LiveKitClient, NoopLiveKitClient, ServerConfig, init_crypto_provider,
@@ -107,7 +107,62 @@ impl EventHub for NoopEvents {
     }
 }
 
+#[derive(Default)]
+struct RecordingEvents {
+    user_events: Mutex<Vec<(Uuid, ServerWsFrame)>>,
+    chat_events: Mutex<Vec<(Uuid, ServerWsFrame)>>,
+}
+
+impl RecordingEvents {
+    fn clear(&self) {
+        self.user_events.lock().expect("user_events lock").clear();
+        self.chat_events.lock().expect("chat_events lock").clear();
+    }
+
+    fn take_user_events(&self) -> Vec<(Uuid, ServerWsFrame)> {
+        std::mem::take(&mut *self.user_events.lock().expect("user_events lock"))
+    }
+
+    fn take_chat_events(&self) -> Vec<(Uuid, ServerWsFrame)> {
+        std::mem::take(&mut *self.chat_events.lock().expect("chat_events lock"))
+    }
+}
+
+impl EventHub for RecordingEvents {
+    fn publish_chat_event(&self, chat_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        self.chat_events
+            .lock()
+            .expect("chat_events lock")
+            .push((chat_id, frame));
+        Box::pin(async {})
+    }
+
+    fn publish_user_event(&self, user_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        self.user_events
+            .lock()
+            .expect("user_events lock")
+            .push((user_id, frame));
+        Box::pin(async {})
+    }
+
+    fn add_chat_member(&self, _chat_id: Uuid, _user_id: Uuid) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn remove_chat_member(&self, _chat_id: Uuid, _user_id: Uuid) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn revoke_sessions(&self, _user_id: Uuid, _session_ids: Vec<Uuid>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
 async fn spawn_server(pool: PgPool) -> TestServer {
+    spawn_server_with_events(pool, Arc::new(NoopEvents)).await
+}
+
+async fn spawn_server_with_events(pool: PgPool, events: Arc<dyn EventHub>) -> TestServer {
     init_crypto_provider();
     let storage_dir = std::env::temp_dir().join(format!("rudis-test-reg-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_dir).expect("create storage dir");
@@ -116,7 +171,6 @@ async fn spawn_server(pool: PgPool) -> TestServer {
     cfg.storage_dir = storage_dir.clone();
 
     let livekit: Arc<dyn LiveKitClient> = Arc::new(NoopLiveKitClient::healthy());
-    let events: Arc<dyn EventHub> = Arc::new(NoopEvents);
     let state = AppState::new(pool.clone(), cfg, livekit, events).expect("app state");
     bootstrap_db(&pool, &state.keys)
         .await
@@ -595,4 +649,97 @@ async fn i2_mark_read_and_mute_chat_return_403_not_member_on_concurrent_kick(poo
     assert_eq!(mute_after.status(), StatusCode::FORBIDDEN);
     let err: ApiError = mute_after.json().await.expect("api error");
     assert_eq!(err.code, ErrorCode::NotMember);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn add_member_emits_chat_created_user_event_for_initial_and_readd(pool: PgPool) {
+    let events = Arc::new(RecordingEvents::default());
+    let srv = spawn_server_with_events(pool, Arc::clone(&events) as Arc<dyn EventHub>).await;
+    let alice = register_user(&srv, "alice_s1").await;
+    let bob = register_user(&srv, "bob_s1").await;
+
+    let group_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/chats/group",
+            &CreateGroupRequest {
+                title: "S1 Group".to_owned(),
+                member_ids: Vec::new(),
+            },
+        )
+        .await;
+    assert_eq!(group_resp.status(), StatusCode::CREATED);
+    let group: ChatDto = group_resp.json().await.expect("group dto");
+
+    // 1. Initial add emits personal ChatCreated to Bob plus ChatMemberChanged(Added) to the chat.
+    events.clear();
+    let add_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/members", group.id),
+            &AddChatMemberRequest {
+                user_id: bob.user.id,
+            },
+        )
+        .await;
+    assert_eq!(add_resp.status(), StatusCode::OK);
+
+    let user_evs = events.take_user_events();
+    assert!(
+        user_evs.iter().any(|(uid, frame)| {
+            *uid == bob.user.id
+                && matches!(
+                    frame,
+                    ServerWsFrame::ChatCreated { chat }
+                        if chat.id == group.id && chat.title.as_deref() == Some("S1 Group")
+                )
+        }),
+        "expected ChatCreated user event for newly added member, got {user_evs:?}"
+    );
+    let chat_evs = events.take_chat_events();
+    assert!(
+        chat_evs.iter().any(|(cid, frame)| {
+            *cid == group.id
+                && matches!(
+                    frame,
+                    ServerWsFrame::ChatMemberChanged {
+                        user_id,
+                        change: ChatMemberChangeKind::Added,
+                        ..
+                    } if *user_id == bob.user.id
+                )
+        }),
+        "expected ChatMemberChanged(Added) chat event, got {chat_evs:?}"
+    );
+
+    // 2. Kick Bob, then re-add Bob -> must emit personal ChatCreated again.
+    let kick_resp = srv
+        .delete(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/members/{}", group.id, bob.user.id),
+        )
+        .await;
+    assert_eq!(kick_resp.status(), StatusCode::NO_CONTENT);
+
+    events.clear();
+    let readd_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/members", group.id),
+            &AddChatMemberRequest {
+                user_id: bob.user.id,
+            },
+        )
+        .await;
+    assert_eq!(readd_resp.status(), StatusCode::OK);
+
+    let readd_user_evs = events.take_user_events();
+    assert!(
+        readd_user_evs.iter().any(|(uid, frame)| {
+            *uid == bob.user.id
+                && matches!(frame, ServerWsFrame::ChatCreated { chat } if chat.id == group.id)
+        }),
+        "expected ChatCreated user event for re-added member, got {readd_user_evs:?}"
+    );
 }

@@ -369,6 +369,7 @@ pub struct AppState {
     pub selected_chat_id: Option<Uuid>,
     pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
     pub messages_by_chat: HashMap<Uuid, Vec<MessageDto>>,
+    pub history_loaded_chats: HashSet<Uuid>,
     pub has_older_by_chat: HashMap<Uuid, bool>,
     pub has_newer_by_chat: HashMap<Uuid, bool>,
     pub outbox: Vec<OutboxEntry>,
@@ -422,6 +423,7 @@ impl AppState {
             selected_chat_id: None,
             chat_members: HashMap::new(),
             messages_by_chat: HashMap::new(),
+            history_loaded_chats: HashSet::new(),
             has_older_by_chat: HashMap::new(),
             has_newer_by_chat: HashMap::new(),
             outbox: Vec::new(),
@@ -533,6 +535,7 @@ impl AppState {
         self.selected_chat_id = None;
         self.chat_members.clear();
         self.messages_by_chat.clear();
+        self.history_loaded_chats.clear();
         self.has_older_by_chat.clear();
         self.has_newer_by_chat.clear();
         self.outbox.clear();
@@ -563,6 +566,8 @@ impl AppState {
         self.chat_members.retain(|id, _| server_ids.contains(id));
         self.messages_by_chat
             .retain(|id, _| server_ids.contains(id));
+        self.history_loaded_chats
+            .retain(|id| server_ids.contains(id));
         self.active_calls_by_chat
             .retain(|id, _| server_ids.contains(id));
         if let Some(selected) = self.selected_chat_id
@@ -598,6 +603,7 @@ impl AppState {
         self.chat_cursors.remove(&chat_id);
         self.chat_members.remove(&chat_id);
         self.messages_by_chat.remove(&chat_id);
+        self.history_loaded_chats.remove(&chat_id);
         self.has_older_by_chat.remove(&chat_id);
         self.has_newer_by_chat.remove(&chat_id);
         self.active_calls_by_chat.remove(&chat_id);
@@ -612,14 +618,25 @@ impl AppState {
     pub fn replace_chat_messages(&mut self, chat_id: Uuid, page: MessagesPageResponse) {
         let mut msgs = page.messages;
         msgs.sort_by_key(|m| m.seq);
-        msgs.dedup_by(|a, b| a.id == b.id || a.client_msg_id == b.client_msg_id);
+        msgs.dedup_by(|a, b| {
+            a.id == b.id
+                || (a.client_msg_id == b.client_msg_id
+                    && a.sender_id == b.sender_id
+                    && a.chat_id == b.chat_id)
+        });
 
-        let delivered_client_ids: HashSet<Uuid> = msgs.iter().map(|m| m.client_msg_id).collect();
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let delivered_client_ids: HashSet<Uuid> = msgs
+            .iter()
+            .filter(|m| my_id.is_none_or(|me| m.sender_id == me))
+            .map(|m| m.client_msg_id)
+            .collect();
         self.outbox.retain(|entry| {
             !(entry.chat_id == chat_id && delivered_client_ids.contains(&entry.client_msg_id))
         });
 
         self.messages_by_chat.insert(chat_id, msgs);
+        self.history_loaded_chats.insert(chat_id);
         self.has_older_by_chat.insert(chat_id, page.has_more_before);
         self.has_newer_by_chat.insert(chat_id, page.has_more_after);
         self.bump_revision();
@@ -627,10 +644,17 @@ impl AppState {
 
     /// Enqueues an optimistic outbox message if not already present in outbox or timeline.
     pub fn enqueue_outbox(&mut self, entry: OutboxEntry) {
+        let my_id = self.me.as_ref().map(|u| u.id);
         let already_in_timeline = self
             .messages_by_chat
             .get(&entry.chat_id)
-            .is_some_and(|msgs| msgs.iter().any(|m| m.client_msg_id == entry.client_msg_id));
+            .is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m.client_msg_id == entry.client_msg_id
+                        && m.chat_id == entry.chat_id
+                        && my_id.is_none_or(|me| m.sender_id == me)
+                })
+            });
         let already_in_outbox = self
             .outbox
             .iter()
@@ -1080,13 +1104,19 @@ impl AppState {
             self.advance_cursor(chat_id, seq);
         }
 
-        self.outbox
-            .retain(|entry| entry.client_msg_id != message.client_msg_id);
+        if self.me.as_ref().is_none_or(|u| u.id == message.sender_id) {
+            self.outbox.retain(|entry| {
+                !(entry.chat_id == chat_id && entry.client_msg_id == message.client_msg_id)
+            });
+        }
 
         let msgs = self.messages_by_chat.entry(chat_id).or_default();
-        let existing_idx = msgs
-            .iter()
-            .position(|m| m.id == message.id || m.client_msg_id == message.client_msg_id);
+        let existing_idx = msgs.iter().position(|m| {
+            m.id == message.id
+                || (m.client_msg_id == message.client_msg_id
+                    && m.sender_id == message.sender_id
+                    && m.chat_id == message.chat_id)
+        });
 
         let is_new = existing_idx.is_none();
         let msg_seq = message.seq;

@@ -663,9 +663,7 @@ async fn handle_runtime_command(
         }
         WorkerCommand::SetCameraEnabled { enabled, device_id } => {
             call.camera_enabled = enabled;
-            if enabled || device_id.is_some() {
-                call.camera_device = device_id.clone();
-            }
+            let resolved_device = update_camera_device(&mut call.camera_device, device_id);
             if let Some(mut existing) = call.camera_handle.take() {
                 existing.stop();
                 if let Some(sid) = &existing.track_sid
@@ -675,7 +673,9 @@ async fn handle_runtime_command(
                 }
             }
             if enabled && let Some(room) = call.room.as_ref() {
-                match start_camera_publisher(room, device_id, Arc::clone(&call.shm_writer)).await {
+                match start_camera_publisher(room, resolved_device, Arc::clone(&call.shm_writer))
+                    .await
+                {
                     Ok(handle) => call.camera_handle = Some(handle),
                     Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
                 }
@@ -689,6 +689,16 @@ async fn handle_runtime_command(
         }
         WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
     }
+}
+
+fn update_camera_device(
+    current: &mut Option<DeviceId>,
+    device_id: Option<DeviceId>,
+) -> Option<DeviceId> {
+    if device_id.is_some() {
+        *current = device_id;
+    }
+    current.clone()
 }
 
 fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
@@ -1314,5 +1324,21 @@ mod tests {
             playout_samples_for_ms(48_000, 2, 150),
             FRAME_SAMPLES_10MS * 30
         );
+    }
+
+    #[test]
+    fn update_camera_device_preserves_saved_device_when_none() {
+        let mut saved = Some("cam-1".to_string());
+        assert_eq!(
+            update_camera_device(&mut saved, None),
+            Some("cam-1".to_string())
+        );
+        assert_eq!(saved.as_deref(), Some("cam-1"));
+
+        assert_eq!(
+            update_camera_device(&mut saved, Some("cam-2".to_string())),
+            Some("cam-2".to_string())
+        );
+        assert_eq!(saved.as_deref(), Some("cam-2"));
     }
 }

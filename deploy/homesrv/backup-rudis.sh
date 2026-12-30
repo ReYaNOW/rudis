@@ -52,14 +52,19 @@ command -v rsync >/dev/null 2>&1 || die "rsync not found in PATH"
 
 PG_BACKUP_DIR="${BACKUP_ROOT}/postgres"
 ATT_BACKUP_DIR="${BACKUP_ROOT}/attachments"
+LATEST_ATT_LINK="${ATT_BACKUP_DIR}/attachments-latest"
 mkdir -p -- "$PG_BACKUP_DIR" "$ATT_BACKUP_DIR"
 
-timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-final_dump="${PG_BACKUP_DIR}/rudis-${timestamp}.dump"
-tmp_dump="$(mktemp "${PG_BACKUP_DIR}/.rudis-${timestamp}.dump.XXXXXX")"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+final_dump="${PG_BACKUP_DIR}/rudis-${STAMP}.dump"
+tmp_dump="$(mktemp "${PG_BACKUP_DIR}/.rudis-${STAMP}.dump.XXXXXX")"
+tmp_att_dir=""
 
 cleanup() {
     rm -f -- "${tmp_dump:-}"
+    if [[ -n "${tmp_att_dir:-}" ]]; then
+        rm -rf -- "$tmp_att_dir"
+    fi
 }
 trap cleanup EXIT
 
@@ -82,18 +87,33 @@ fi
 
 [[ -n "$ATTACHMENTS_SOURCE" && -d "$ATTACHMENTS_SOURCE" ]] || die "attachments directory not found: ${ATTACHMENTS_SOURCE}"
 
-echo "backup-rudis: syncing attachments from ${ATTACHMENTS_SOURCE}"
+final_att_dir="${ATT_BACKUP_DIR}/attachments-${STAMP}"
+tmp_att_dir="$(mktemp -d "${ATT_BACKUP_DIR}/.attachments-${STAMP}.XXXXXX")"
+rsync_args=(-a)
+if [[ -L "$LATEST_ATT_LINK" && -d "$LATEST_ATT_LINK" ]]; then
+    link_dest_dir="$(cd -- "$LATEST_ATT_LINK" && pwd)"
+    rsync_args+=(--link-dest="$link_dest_dir")
+fi
+
+echo "backup-rudis: syncing attachments from ${ATTACHMENTS_SOURCE} to ${final_att_dir}"
 rsync_rc=0
-rsync -a --delete -- "${ATTACHMENTS_SOURCE}/" "${ATT_BACKUP_DIR}/" || rsync_rc=$?
+rsync "${rsync_args[@]}" -- "${ATTACHMENTS_SOURCE}/" "${tmp_att_dir}/" || rsync_rc=$?
 if (( rsync_rc != 0 && rsync_rc != 24 )); then
     die "rsync failed with exit code ${rsync_rc}"
 elif (( rsync_rc == 24 )); then
     echo "backup-rudis: WARNING: rsync reported vanished files (exit 24); continuing" >&2
 fi
 
+touch -- "$tmp_att_dir"
+mv -- "$tmp_att_dir" "$final_att_dir"
+tmp_att_dir=""
+ln -sfn -- "attachments-${STAMP}" "$LATEST_ATT_LINK"
+echo "backup-rudis: wrote ${final_att_dir} (updated ${LATEST_ATT_LINK})"
+
 retention_days=$((10#$RETENTION_DAYS))
 if (( retention_days > 0 )); then
     find "$PG_BACKUP_DIR" -maxdepth 1 -type f -name 'rudis-*.dump' -mtime "+${retention_days}" -delete
+    find "$ATT_BACKUP_DIR" -maxdepth 1 -mindepth 1 -type d -name 'attachments-*' -mtime "+${retention_days}" -exec rm -rf -- {} +
 fi
 
 echo "backup-rudis: completed successfully"

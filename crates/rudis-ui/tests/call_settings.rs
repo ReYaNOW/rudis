@@ -12,9 +12,11 @@ use rudis_core::ui_contract::{
     ConnectionQuality, CoreCommand, IncomingCallState, WsConnectionState,
 };
 use rudis_draw::{DrawCmd, DrawList, QuadKind, Rect, palette};
+use rudis_media::DecodedRgba;
 use rudis_proto::{
-    AdminOverviewDto, AdminSettingsDto, CallKind, CallParticipantDto, CallParticipantState,
-    CallStatus, CallSummaryDto, ChatKind, ChatMemberRole, UserDto, UserKind,
+    AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind, CallKind,
+    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberRole,
+    MessageDto, UserDto, UserKind,
 };
 use rudis_text::{IconRasterizer, TextSystem};
 use rudis_ui::{
@@ -871,4 +873,289 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let blur = app.handle_event(UiInputEvent::FocusChanged(false));
     assert!(blur.contains(&UiAction::Core(CoreCommand::SetWindowFocused(false))));
     assert!(blur.contains(&UiAction::Core(CoreCommand::SetPttActive(false))));
+}
+
+#[test]
+fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
+    let oleg_id = Uuid::from_u128(201);
+    let anna_id = Uuid::from_u128(202);
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(300),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: oleg_id,
+                display_name: "Олег".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                speaking: false,
+                local_volume: 1.0,
+            },
+            CallParticipantView {
+                user_id: anna_id,
+                display_name: "Анна".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                speaking: false,
+                local_volume: 1.0,
+            },
+        ],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(oleg_id),
+        version: 1,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![180u8; 4 * 4 * 4]),
+    });
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(anna_id),
+        version: 1,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![120u8; 4 * 4 * 4]),
+    });
+    let _ = render_once(&mut app);
+    let tid_oleg = app
+        .video_textures()
+        .texture_id(VideoSlot::Remote(oleg_id))
+        .expect("Oleg texture allocated");
+    let tid_anna = app
+        .video_textures()
+        .texture_id(VideoSlot::Remote(anna_id))
+        .expect("Anna texture allocated");
+
+    // 1. Oleg leaves the active call -> Oleg's frame and GPU texture are freed, Anna's stays.
+    let mut snap_after_leave = snap.clone();
+    if let Some(call) = snap_after_leave.active_call.as_mut() {
+        call.participants.retain(|p| p.user_id != oleg_id);
+    }
+    app.apply_snapshot(snap_after_leave);
+    assert!(app.video_frame(VideoSlot::Remote(oleg_id)).is_none());
+    assert!(app.video_frame(VideoSlot::Remote(anna_id)).is_some());
+
+    let list_after_leave = render_once(&mut app);
+    assert!(
+        list_after_leave
+            .cmds()
+            .contains(&DrawCmd::FreeTexture(tid_oleg)),
+        "leaving participant texture must be freed via DrawCmd::FreeTexture"
+    );
+    assert!(
+        !list_after_leave
+            .cmds()
+            .contains(&DrawCmd::FreeTexture(tid_anna))
+    );
+    assert!(
+        app.video_textures()
+            .texture_id(VideoSlot::Remote(oleg_id))
+            .is_none()
+    );
+    assert_eq!(
+        app.video_textures().texture_id(VideoSlot::Remote(anna_id)),
+        Some(tid_anna)
+    );
+
+    // 2. Call ends -> remaining video frames and GPU textures are freed.
+    let mut snap_ended = snap;
+    snap_ended.active_call = None;
+    snap_ended.camera_preview_active = false;
+    app.apply_snapshot(snap_ended);
+    assert!(app.video_frame(VideoSlot::Remote(anna_id)).is_none());
+
+    let list_ended = render_once(&mut app);
+    assert!(
+        list_ended.cmds().contains(&DrawCmd::FreeTexture(tid_anna)),
+        "ending call must emit DrawCmd::FreeTexture for remaining video textures"
+    );
+    assert!(
+        app.video_textures()
+            .texture_id(VideoSlot::Remote(anna_id))
+            .is_none()
+    );
+}
+
+#[test]
+fn logout_clears_modals_sensitive_fields_chat_feed_and_frees_textures() {
+    let att_id = Uuid::from_u128(501);
+    let chat_id = Uuid::from_u128(10);
+    let me_id = Uuid::from_u128(1);
+    let now = Utc::now();
+
+    let mut snap = base_snapshot(false, UserKind::Guest);
+    snap.mic_test_active = true;
+    snap.camera_preview_active = true;
+    snap.messages = vec![MessageDto {
+        id: Uuid::from_u128(500),
+        chat_id,
+        seq: 1,
+        sender_id: me_id,
+        client_msg_id: Uuid::from_u128(502),
+        reply_to_id: None,
+        body: "photo".to_string(),
+        attachments: vec![AttachmentDto {
+            id: att_id,
+            chat_id,
+            uploader_id: me_id,
+            kind: AttachmentKind::Image,
+            original_filename: "pic.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 64,
+            width: Some(4),
+            height: Some(4),
+            thumbhash: None,
+            created_at: now,
+        }],
+        reactions: vec![],
+        created_at: now,
+        edited_at: None,
+        deleted_at: None,
+    }];
+    snap.decoded_images.insert(
+        att_id,
+        Arc::new(DecodedRgba {
+            w: 4,
+            h: 4,
+            has_alpha: true,
+            rgba: vec![255u8; 4 * 4 * 4],
+        }),
+    );
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::LocalPreview,
+        version: 1,
+        width: 4,
+        height: 4,
+        premul_rgba: Arc::from(vec![200u8; 4 * 4 * 4]),
+    });
+
+    // Populate chat feed composer/reply/edit and open Settings modal with guest upgrade credentials.
+    app.chat_feed_mut().composer.set_value("draft message");
+    app.chat_feed_mut().reply_to = Some(Uuid::from_u128(500));
+    app.chat_feed_mut().editing_message_id = Some(Uuid::from_u128(500));
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Profile, &snap);
+    app.settings_modal_mut()
+        .upgrade_username
+        .set_value("guest_next");
+    app.settings_modal_mut()
+        .upgrade_password
+        .set_value("secret-pass-123");
+
+    // Render once so chat_feed uploads the decoded image texture and settings_modal computes layout.
+    let list_before = render_once(&mut app);
+    let uploaded_textures: Vec<_> = list_before
+        .cmds()
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::UploadTexture(u) => Some(u.tex),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !uploaded_textures.is_empty(),
+        "expected decoded attachment texture to be uploaded"
+    );
+
+    // Clicking Logout in Profile tab closes modal, stops mic/camera tests, clears fields, emits Logout.
+    let logout_rect = app
+        .settings_modal()
+        .layout()
+        .profile_logout_rect
+        .expect("logout button rect");
+    let (lx, ly) = rect_center(logout_rect);
+    let logout_actions = click_at(&mut app, lx, ly);
+    assert!(logout_actions.contains(&UiAction::Core(CoreCommand::SetMicTest(false))));
+    assert!(logout_actions.contains(&UiAction::Core(CoreCommand::SetCameraPreview(false))));
+    assert!(logout_actions.contains(&UiAction::Core(CoreCommand::Logout)));
+    assert!(!app.settings_modal().is_open());
+    assert!(app.settings_modal().upgrade_username.value().is_empty());
+    assert!(app.settings_modal().upgrade_password.value().is_empty());
+
+    // Open members_search modal before LoggedOut snapshot arrives to verify snapshot reset closes it too.
+    app.members_search_mut().open_search();
+    assert!(app.members_search().has_open_modal());
+
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    });
+    assert!(!app.members_search().has_open_modal());
+    assert!(app.chat_feed().composer.value().is_empty());
+    assert!(app.chat_feed().reply_to.is_none());
+    assert!(app.chat_feed().editing_message_id.is_none());
+
+    // Next render on LoggedOut screen frees all chat_feed textures.
+    let list_after_logout = render_once(&mut app);
+    for tex in uploaded_textures {
+        assert!(
+            list_after_logout
+                .cmds()
+                .contains(&DrawCmd::FreeTexture(tex)),
+            "expected DrawCmd::FreeTexture({tex:?}) after logout"
+        );
+    }
+}
+
+#[test]
+fn admin_users_scroll_uses_positive_delta_for_scroll_down() {
+    let now = Utc::now();
+    let mut snap = base_snapshot(true, UserKind::Registered);
+    snap.admin_users = (0..30)
+        .map(|i| UserDto {
+            id: Uuid::from_u128(1000 + i),
+            username: Some(format!("user_{i}")),
+            display_name: format!("Пользователь {i}"),
+            kind: UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: now,
+            last_seen_at: Some(now),
+        })
+        .collect();
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Admin, &snap);
+    let _ = render_once(&mut app);
+
+    let vp_rect = app
+        .settings_modal()
+        .layout()
+        .admin_users_viewport_rect
+        .expect("admin users viewport rect");
+    let (cx, cy) = rect_center(vp_rect);
+
+    assert_eq!(app.settings_modal().admin_users_scroll.offset_dp(1.0), 0.0);
+    app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: 60.0,
+        x_dp: cx,
+        y_dp: cy,
+    });
+    assert!(
+        app.settings_modal().admin_users_scroll.offset_dp(1.0) > 0.0,
+        "positive delta_y_dp must scroll admin_users_scroll downward"
+    );
 }

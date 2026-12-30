@@ -734,6 +734,44 @@ pub async fn delete_message(
         .execute(&mut *tx)
         .await?;
 
+    // Redact historical message_created / message_edited events in-place so WS replay
+    // never leaks deleted body or attachment metadata while keeping event_seq contiguous.
+    let deleted_at_json = serde_json::to_value(now_deleted).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize deleted_at timestamp");
+        AppError::new(ErrorCode::InternalError, "internal server error")
+    })?;
+    let redacted_created_patch = serde_json::json!({
+        "body": "",
+        "attachments": [],
+        "reactions": [],
+        "deleted_at": deleted_at_json,
+    });
+    sqlx::query(
+        "UPDATE chat_events \
+         SET payload = jsonb_set(payload, '{message}', (payload->'message') || $3::jsonb, false) \
+         WHERE chat_id = $1 \
+           AND event_type = 'message_created' \
+           AND payload->'message'->>'id' = $2",
+    )
+    .bind(chat_id)
+    .bind(msg_id.to_string())
+    .bind(&redacted_created_patch)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE chat_events \
+         SET payload = jsonb_set(payload, '{body}', $3::jsonb, false) \
+         WHERE chat_id = $1 \
+           AND event_type = 'message_edited' \
+           AND payload->>'message_id' = $2",
+    )
+    .bind(chat_id)
+    .bind(msg_id.to_string())
+    .bind(serde_json::Value::String(String::new()))
+    .execute(&mut *tx)
+    .await?;
+
     let next_event_seq = last_event_seq.saturating_add(1);
     sqlx::query("UPDATE chat_sequences SET last_event_seq = $2 WHERE chat_id = $1")
         .bind(chat_id)

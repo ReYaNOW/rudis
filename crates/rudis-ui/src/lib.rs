@@ -15,7 +15,7 @@ mod settings_tabs;
 pub mod sidebar;
 pub mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::VoiceMode;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
@@ -311,6 +311,16 @@ impl UiApp {
         self.window_focused
     }
 
+    /// Sets a dismissible local error message displayed in the active chat banner.
+    pub fn set_local_error(&mut self, message: impl Into<String>) {
+        self.chat_feed.local_error = Some(message.into());
+    }
+
+    /// Returns the currently displayed local UI error message, if any.
+    pub fn local_error(&self) -> Option<&str> {
+        self.chat_feed.local_error.as_deref()
+    }
+
     /// Returns `true` when any editable `TextInput` currently holds keyboard focus.
     pub fn is_any_text_input_focused(&self) -> bool {
         self.sidebar.search_input.is_focused()
@@ -323,10 +333,32 @@ impl UiApp {
 
     /// Replaces the current core state snapshot and updates screen sub-states.
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
+        let prev_user_id = self.snapshot.me.as_ref().map(|u| u.id);
+        let next_user_id = snapshot.me.as_ref().map(|u| u.id);
+        let account_changed =
+            prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
+
+        if snapshot.auth_phase != AuthPhase::Authenticated || account_changed {
+            self.members_search.close_modal();
+            self.chat_feed.reset_session();
+            self.settings_modal.reset_session_state();
+        }
+
         self.auth.sync_from_snapshot(&snapshot);
         self.chat_feed.sync_from_snapshot(&snapshot);
         self.call_panel.sync_from_snapshot(&snapshot);
         self.settings_modal.sync_from_snapshot(&snapshot);
+
+        if snapshot.auth_phase != AuthPhase::Authenticated
+            || (snapshot.active_call.is_none() && !snapshot.camera_preview_active)
+        {
+            self.video_frames.clear();
+        } else {
+            let active_slots = active_video_slots(&snapshot);
+            self.video_frames
+                .retain(|slot, _| active_slots.contains(slot));
+        }
+
         if snapshot.auth_phase != AuthPhase::Authenticated
             || !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
         {
@@ -624,6 +656,15 @@ impl UiApp {
         icons.set_scale(vp.scale);
         list.begin(vp.width_px, vp.height_px, vp.scale, Some(palette::BG));
         ts.begin_frame(list);
+        self.chat_feed.flush_pending_texture_frees(list);
+        if self.snapshot.auth_phase != AuthPhase::Authenticated
+            || (self.snapshot.active_call.is_none() && !self.snapshot.camera_preview_active)
+        {
+            self.video_textures.clear_all(list);
+        } else {
+            let active_slots = active_video_slots(&self.snapshot);
+            self.video_textures.reclaim_inactive(list, &active_slots);
+        }
 
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
             self.auth.render(list, ts, icons, &self.snapshot, vp);
@@ -671,6 +712,31 @@ impl UiApp {
             }
         }
     }
+}
+
+/// Collects the set of video slots that are currently active for `snapshot`.
+fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
+    let mut slots = HashSet::new();
+    if snapshot.auth_phase != AuthPhase::Authenticated {
+        return slots;
+    }
+    if snapshot.camera_preview_active {
+        slots.insert(VideoSlot::LocalPreview);
+    }
+    if let Some(call) = snapshot.active_call.as_ref() {
+        let me_id = snapshot.me.as_ref().map(|m| m.id);
+        if call.camera_on {
+            slots.insert(VideoSlot::LocalPreview);
+        }
+        for p in &call.participants {
+            if me_id == Some(p.user_id) {
+                slots.insert(VideoSlot::LocalPreview);
+            } else {
+                slots.insert(VideoSlot::Remote(p.user_id));
+            }
+        }
+    }
+    slots
 }
 
 /// Returns `true` when `key` matches a serialized hotkey binding such as `"KeyV"` or `"Space"`.

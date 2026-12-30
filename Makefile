@@ -27,7 +27,7 @@ headless-smoke:
 	cargo run --manifest-path $(DIR)/Cargo.toml -p rudis-headless -- /tmp/rudis-stage0-smoke.png
 
 build-desktop:
-	cargo build --release --manifest-path $(DIR)/Cargo.toml -p rudis-desktop
+	cargo build --release --manifest-path $(DIR)/Cargo.toml -p rudis-desktop -p rudis-rtc --bin rudis-desktop --bin rudis-media-worker
 
 rss:
 	python3 $(DIR)/scripts/measure_rss.py $(TARGET)/release/rudis-desktop

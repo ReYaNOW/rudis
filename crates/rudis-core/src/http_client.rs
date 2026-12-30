@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Error returned by [`HttpClient`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -314,6 +315,9 @@ impl HttpClient {
     }
 
     /// Calls `POST /api/v1/auth/logout` and always clears local in-memory tokens.
+    ///
+    /// If the access token is expired (`401`) and a refresh token is present, refreshes once
+    /// without restoring local in-memory tokens and retries `POST /api/v1/auth/logout`.
     pub async fn logout(&self) -> Result<(), HttpError> {
         let tokens = {
             let mut guard = self.tokens.write().await;
@@ -325,16 +329,46 @@ impl HttpClient {
         };
         let url = self.endpoint(&["api", "v1", "auth", "logout"])?;
         let body = LogoutRequest {
-            refresh_token: Some(tokens.refresh_token),
+            refresh_token: Some(tokens.refresh_token.clone()),
         };
         let resp = self
             .client
-            .post(url)
+            .post(url.clone())
             .bearer_auth(&tokens.access_token)
             .json(&body)
             .send()
             .await
             .map_err(|err| HttpError::Transport(err.to_string()))?;
+        if resp.status() == StatusCode::UNAUTHORIZED && !tokens.refresh_token.is_empty() {
+            let refresh_url = self.endpoint(&["api", "v1", "auth", "refresh"])?;
+            let refresh_req = RefreshRequest {
+                refresh_token: tokens.refresh_token,
+            };
+            let refresh_resp = self
+                .client
+                .post(refresh_url)
+                .json(&refresh_req)
+                .send()
+                .await
+                .map_err(|err| HttpError::Transport(err.to_string()))?;
+            let payload: RefreshResponsePayload = parse_json_response(refresh_resp).await?;
+            let dto = match payload {
+                RefreshResponsePayload::Tokens(t) => t,
+                RefreshResponsePayload::Auth(auth) => auth.tokens,
+            };
+            let retry_body = LogoutRequest {
+                refresh_token: Some(dto.refresh_token),
+            };
+            let retry_resp = self
+                .client
+                .post(url)
+                .bearer_auth(&dto.access_token)
+                .json(&retry_body)
+                .send()
+                .await
+                .map_err(|err| HttpError::Transport(err.to_string()))?;
+            return parse_empty_response(retry_resp).await;
+        }
         parse_empty_response(resp).await
     }
 
@@ -595,6 +629,7 @@ impl HttpClient {
                 let form = reqwest::multipart::Form::new().part("file", part);
                 self.client
                     .post(url.clone())
+                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
                     .bearer_auth(token)
                     .multipart(form)
             })
@@ -606,7 +641,12 @@ impl HttpClient {
         let att_seg = attachment_id.to_string();
         let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
         let resp = self
-            .send_authed_raw(|token| self.client.get(url.clone()).bearer_auth(token))
+            .send_authed_raw(|token| {
+                self.client
+                    .get(url.clone())
+                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                    .bearer_auth(token)
+            })
             .await?;
         parse_bytes_response(resp).await
     }

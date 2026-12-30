@@ -118,6 +118,7 @@ pub struct ChatFeedState {
     pub composer: TextInput,
     pub reply_to: Option<Uuid>,
     pub editing_message_id: Option<Uuid>,
+    pub local_error: Option<String>,
     pub attach_menu_open: bool,
     pub emoji_picker: Option<EmojiPickerTarget>,
     pub image_viewer_attachment: Option<Uuid>,
@@ -129,6 +130,7 @@ pub struct ChatFeedState {
     next_tex_id: u32,
     thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
     decoded_textures: HashMap<Uuid, (TextureId, usize)>,
+    pending_free_textures: Vec<TextureId>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
 }
@@ -149,6 +151,7 @@ impl ChatFeedState {
             .with_font_size(14.0),
             reply_to: None,
             editing_message_id: None,
+            local_error: None,
             attach_menu_open: false,
             emoji_picker: None,
             image_viewer_attachment: None,
@@ -160,6 +163,7 @@ impl ChatFeedState {
             next_tex_id: UI_TEX_BASE,
             thumbhash_textures: HashMap::new(),
             decoded_textures: HashMap::new(),
+            pending_free_textures: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
         }
@@ -209,11 +213,48 @@ impl ChatFeedState {
             self.last_chat_id = snapshot.selected_chat_id;
             self.reply_to = None;
             self.editing_message_id = None;
+            self.local_error = None;
             self.attach_menu_open = false;
             self.emoji_picker = None;
             self.hovered_message_id = None;
             self.cached_heights.clear();
             self.scroll.set_offset_dp(0.0, 1.0);
+        }
+    }
+
+    /// Clears session-bound composer/overlay state and queues all cached
+    /// attachment textures for GPU reclamation on the next render.
+    pub fn reset_session(&mut self) {
+        self.composer.set_value("");
+        self.composer.set_focused(false);
+        self.reply_to = None;
+        self.editing_message_id = None;
+        self.local_error = None;
+        self.attach_menu_open = false;
+        self.emoji_picker = None;
+        self.image_viewer_attachment = None;
+        self.hovered_message_id = None;
+        self.hovered_emoji = None;
+        self.last_chat_id = None;
+        self.cached_heights.clear();
+        self.y_offsets.clear();
+        self.scroll.set_offset_dp(0.0, 1.0);
+        for (_, (tid, _)) in self.decoded_textures.drain() {
+            self.pending_free_textures.push(tid);
+        }
+        for (_, cached) in self.thumbhash_textures.drain() {
+            if let Some(entry) = cached
+                && entry.uploaded
+            {
+                self.pending_free_textures.push(entry.tex_id);
+            }
+        }
+    }
+
+    /// Emits `DrawCmd::FreeTexture` for any queued reclaimed attachment textures.
+    pub fn flush_pending_texture_frees(&mut self, list: &mut DrawList) {
+        for tid in self.pending_free_textures.drain(..) {
+            list.free_texture(tid);
         }
     }
 
@@ -243,6 +284,7 @@ impl ChatFeedState {
             bytes,
         } = event
         {
+            self.local_error = None;
             if let Some(chat_id) = snapshot.selected_chat_id {
                 actions.push(UiAction::Core(CoreCommand::UploadAttachment {
                     chat_id,
@@ -588,14 +630,18 @@ impl ChatFeedState {
                     }
                 }
 
-                // Banner close (reply/edit).
+                // Banner close (local error / reply / edit).
                 if self
                     .layout
                     .banner_close_rect
                     .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
                 {
-                    self.reply_to = None;
-                    self.editing_message_id = None;
+                    if self.local_error.is_some() {
+                        self.local_error = None;
+                    } else {
+                        self.reply_to = None;
+                        self.editing_message_id = None;
+                    }
                     return (actions, outcome);
                 }
 
@@ -708,7 +754,8 @@ impl ChatFeedState {
 
         render_chat_header(&mut self.layout, list, ts, icons, snapshot, chat, area);
 
-        let has_banner = self.reply_to.is_some()
+        let has_banner = self.local_error.is_some()
+            || self.reply_to.is_some()
             || self.editing_message_id.is_some()
             || snapshot
                 .pending_uploads
@@ -1281,8 +1328,13 @@ impl ChatFeedState {
         );
 
         let mut bar_y = rect.y + 8.0;
-        let banner_text = if self.editing_message_id.is_some() {
-            Some("Редактирование сообщения".to_string())
+        let banner_info = if let Some(err) = self.local_error.as_ref() {
+            Some((err.clone(), palette::ERROR))
+        } else if self.editing_message_id.is_some() {
+            Some((
+                "Редактирование сообщения".to_string(),
+                palette::TEXT_SECONDARY,
+            ))
         } else if let Some(reply_id) = self.reply_to {
             let snippet = snapshot
                 .messages
@@ -1290,7 +1342,7 @@ impl ChatFeedState {
                 .find(|m| m.id == reply_id)
                 .map(|m| m.body.as_str())
                 .unwrap_or("сообщение");
-            Some(format!("Ответ: {snippet}"))
+            Some((format!("Ответ: {snippet}"), palette::TEXT_SECONDARY))
         } else {
             let pending_count = snapshot
                 .pending_uploads
@@ -1298,23 +1350,23 @@ impl ChatFeedState {
                 .filter(|a| a.chat_id == chat_id)
                 .count();
             if pending_count > 0 {
-                Some(format!("Прикреплено файлов: {pending_count}"))
+                Some((
+                    format!("Прикреплено файлов: {pending_count}"),
+                    palette::TEXT_SECONDARY,
+                ))
             } else {
                 None
             }
         };
 
-        if let Some(txt) = banner_text {
+        if let Some((txt, txt_color)) = banner_info {
             let br = snap_rect(
                 Rect::new(rect.x + 16.0, bar_y, (rect.w - 32.0).max(80.0), 24.0),
                 s,
             );
             draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
             let mut bp = Paragraph::new(Wrap::Words);
-            bp.push(
-                &txt,
-                TextStyle::sans(12.0, palette::TEXT_SECONDARY).ellipsis(),
-            );
+            bp.push(&txt, TextStyle::sans(12.0, txt_color).ellipsis());
             bp.layout(ts, (br.w - 36.0).max(40.0), s);
             ts.draw_paragraph(list, &bp, snap_dp(br.x + 8.0, s), snap_dp(br.y + 4.0, s));
 

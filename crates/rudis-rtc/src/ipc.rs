@@ -220,12 +220,15 @@ impl ShmVideoRing {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
         file.set_len(total_size as u64)?;
 
         let mut mmap = map_file_mut(&file)?;

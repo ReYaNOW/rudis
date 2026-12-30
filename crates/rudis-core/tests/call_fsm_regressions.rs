@@ -40,6 +40,7 @@ struct RegressionServerState {
     token_mode: Mutex<TokenMode>,
     token_requests: AtomicUsize,
     token_counter: AtomicU32,
+    leave_requests: AtomicUsize,
     attachment_payload: Mutex<Vec<u8>>,
     ws_tx: broadcast::Sender<ServerWsFrame>,
 }
@@ -57,6 +58,7 @@ impl RegressionServerState {
             }),
             token_requests: AtomicUsize::new(0),
             token_counter: AtomicU32::new(0),
+            leave_requests: AtomicUsize::new(0),
             attachment_payload: Mutex::new(b"hello-rudis-attachment-payload".to_vec()),
             ws_tx,
         })
@@ -346,7 +348,11 @@ async fn handle_call_token(
     }
 }
 
-async fn handle_leave_call() -> impl IntoResponse {
+async fn handle_leave_call(
+    Path(_call_id): Path<Uuid>,
+    State(st): State<Arc<RegressionServerState>>,
+) -> impl IntoResponse {
+    st.leave_requests.fetch_add(1, Ordering::SeqCst);
     StatusCode::NO_CONTENT
 }
 
@@ -646,4 +652,152 @@ async fn r3_download_attachment_write_error_transitions_to_failed() {
         ),
         "storage write error must transition attachment state to Failed"
     );
+}
+
+#[tokio::test]
+async fn c3_enter_call_room_resets_mute_and_deafen_for_next_call() {
+    let h = start_harness(CallFsmConfig::default()).await;
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_some()
+    })
+    .await;
+
+    h.runtime.send_command(CoreCommand::SetDeafened(true));
+    wait_until(Duration::from_secs(2), || {
+        let snap = h.media.snapshot();
+        snap.deafened && snap.muted
+    })
+    .await;
+
+    h.runtime.send_command(CoreCommand::LeaveCall);
+    wait_until(Duration::from_secs(2), || {
+        h.runtime.snapshot().active_call.is_none()
+    })
+    .await;
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_some()
+    })
+    .await;
+
+    let media_snap = h.media.snapshot();
+    assert!(!media_snap.deafened, "next call must start undeafened");
+    assert!(!media_snap.muted, "next call must start unmuted");
+}
+
+#[tokio::test]
+async fn c4_worker_exited_recovery_stops_after_limit_and_ends_call() {
+    let h = start_harness(CallFsmConfig::default()).await;
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+    wait_until(Duration::from_secs(3), || {
+        h.runtime.snapshot().active_call.is_some() && h.media.snapshot().active_room.is_some()
+    })
+    .await;
+
+    h.media.emit_event(MediaEvent::Connected);
+    wait_until(Duration::from_secs(2), || {
+        h.runtime
+            .snapshot()
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.connected)
+    })
+    .await;
+
+    for attempt in 1..=3 {
+        h.media.emit_event(MediaEvent::Disconnected {
+            reason: "worker_exited".to_string(),
+        });
+        wait_until(Duration::from_secs(2), || {
+            h.server.token_requests.load(Ordering::SeqCst) >= attempt
+        })
+        .await;
+        assert!(
+            h.runtime.snapshot().active_call.is_some(),
+            "call should remain active during recovery attempt {attempt}"
+        );
+    }
+
+    h.media.emit_event(MediaEvent::Disconnected {
+        reason: "worker_exited".to_string(),
+    });
+    wait_until(Duration::from_secs(2), || {
+        h.runtime.snapshot().active_call.is_none()
+            && h.server.leave_requests.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    assert_eq!(
+        h.server.token_requests.load(Ordering::SeqCst),
+        3,
+        "must not attempt token refresh beyond recovery limit"
+    );
+    assert!(
+        h.runtime.snapshot().status_banner.is_some(),
+        "must report repeated media worker crash in status_banner"
+    );
+}
+
+#[tokio::test]
+async fn c5_join_room_failure_sends_compensating_leave_call() {
+    let h = start_harness(CallFsmConfig::default()).await;
+    h.media
+        .set_fail_join(Some("worker spawn failed".to_string()));
+
+    h.runtime.send_command(CoreCommand::StartCall {
+        chat_id: h.chat_id,
+        with_video: false,
+    });
+
+    wait_until(Duration::from_secs(3), || {
+        h.server.leave_requests.load(Ordering::SeqCst) == 1
+            && h.runtime.snapshot().status_banner.is_some()
+    })
+    .await;
+
+    assert!(h.runtime.snapshot().active_call.is_none());
+    assert!(h.media.snapshot().active_room.is_none());
+}
+
+#[tokio::test]
+async fn a11_force_reset_stops_mic_test_and_camera_preview_without_active_call() {
+    let h = start_harness(CallFsmConfig::default()).await;
+
+    h.runtime.send_command(CoreCommand::SetMicTest(true));
+    h.runtime.send_command(CoreCommand::SetCameraPreview(true));
+    wait_until(Duration::from_secs(2), || {
+        let snap = h.runtime.snapshot();
+        let media = h.media.snapshot();
+        snap.mic_test_active
+            && snap.camera_preview_active
+            && media.mic_test_active
+            && media.camera_preview_active
+    })
+    .await;
+    assert!(h.runtime.snapshot().active_call.is_none());
+
+    h.runtime.send_command(CoreCommand::Logout);
+    wait_until(Duration::from_secs(2), || {
+        let snap = h.runtime.snapshot();
+        let media = h.media.snapshot();
+        snap.auth_phase == AuthPhase::LoggedOut
+            && !snap.mic_test_active
+            && !snap.camera_preview_active
+            && !media.mic_test_active
+            && !media.camera_preview_active
+    })
+    .await;
 }

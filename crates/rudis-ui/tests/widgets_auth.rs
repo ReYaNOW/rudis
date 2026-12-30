@@ -385,3 +385,39 @@ fn auth_displays_error_and_keyring_warning() {
     assert!(key_rect.bottom() <= err_rect.y);
     assert!(err_rect.bottom() <= layout.submit_button_rect.y);
 }
+
+#[test]
+fn auth_clears_password_and_invite_on_login_and_logout() {
+    let mut app = UiApp::new();
+    app.auth_screen_mut().set_tab(AuthTab::Register);
+    app.auth_screen_mut()
+        .password
+        .set_value("super-secret-password");
+    app.auth_screen_mut().invite_code.set_value("RUDIS-INV-123");
+    app.auth_screen_mut().local_error = Some("stale error".to_string());
+    app.auth_screen_mut().probe_in_flight = true;
+
+    // Transition to Authenticated clears password, invite_code, and transient error state.
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        server_url: "https://chat.example.com".to_string(),
+        ..AppStateSnapshot::default()
+    });
+    assert!(app.auth_screen().password.value().is_empty());
+    assert!(app.auth_screen().invite_code.value().is_empty());
+    assert!(app.auth_screen().local_error.is_none());
+    assert!(!app.auth_screen().probe_in_flight);
+
+    // Even if fields were populated while authenticated, returning to LoggedOut clears them.
+    app.auth_screen_mut().password.set_value("stale-pass");
+    app.auth_screen_mut().invite_code.set_value("STALE-INV");
+    app.auth_screen_mut().local_error = Some("old error".to_string());
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        server_url: "https://chat.example.com".to_string(),
+        ..AppStateSnapshot::default()
+    });
+    assert!(app.auth_screen().password.value().is_empty());
+    assert!(app.auth_screen().invite_code.value().is_empty());
+    assert!(app.auth_screen().local_error.is_none());
+}

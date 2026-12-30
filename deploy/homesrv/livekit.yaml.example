@@ -3,12 +3,11 @@
 
 port: 7880
 
-# Bind HTTP/WS signaling to the Docker Compose bridge gateway so only containers
-# on 172.28.0.0/24 (openresty, rudis-server) can reach :7880.
-# Alternatively, bind 0.0.0.0 and restrict TCP/7880 in the Incus firewall to
-# 172.28.0.0/24 and 127.0.0.1.
-bind_addresses:
-  - "172.28.0.1"
+# Leave bind_addresses unset (default 0.0.0.0) under network_mode: host so LiveKit
+# accepts HAProxy TURN traffic (10.10.10.16:5349) and Incus RTC proxy traffic
+# (10.10.10.16:7881/7882) and starts even before the Docker bridge is up.
+# REQUIRED FIREWALL RULE (Incus/nftables): restrict TCP/7880 to 172.28.0.0/24
+# (openresty, rudis-server) and 127.0.0.1, dropping all other inbound traffic.
 
 keys:
   "<LIVEKIT_API_KEY>": "<LIVEKIT_API_SECRET>"

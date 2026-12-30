@@ -11,8 +11,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
-    AuthResponse, ChatDto, ClientWsFrame, CreateDmRequest, ErrorCode, LoginRequest,
-    RegisterRequest, ServerWsFrame, WsTicketResponse,
+    AuthResponse, ChatDto, ClientWsFrame, CreateDmRequest, EditMessageRequest, ErrorCode,
+    LoginRequest, MessageDto, RegisterRequest, SendMessageRequest, ServerWsFrame, WsTicketResponse,
 };
 use rudis_server::config::{EventHub, ServerConfig, init_crypto_provider};
 use rudis_server::livekit::HttpLiveKitClient;
@@ -116,6 +116,25 @@ impl TestServer {
             .send()
             .await
             .expect("POST empty")
+    }
+
+    async fn patch_json<T: Serialize>(&self, token: &str, path: &str, body: &T) -> Response {
+        self.client
+            .patch(self.url(path))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .expect("PATCH json")
+    }
+
+    async fn delete(&self, token: &str, path: &str) -> Response {
+        self.client
+            .delete(self.url(path))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("DELETE")
     }
 
     async fn register(&self, username: &str, display_name: &str) -> AuthResponse {
@@ -456,4 +475,166 @@ async fn ws_i5_presence_grace_does_not_emit_offline_after_reconnect(pool: PgPool
             .contains(&alice.user.id),
         "alice must remain online"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A3: Soft-deleted message redacts historical chat_events for WS replay
+// ---------------------------------------------------------------------------
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL"]
+async fn ws_a3_deleted_message_redacts_chat_events_replay(pool: PgPool) {
+    let srv = TestServer::start(pool.clone(), WsHubConfig::default()).await;
+    let alice = srv.register("alice_a3", "Alice").await;
+    let bob = srv.register("bob_a3", "Bob").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    // Baseline message (event_seq = 1).
+    let resp1 = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/messages", dm.id),
+            &SendMessageRequest {
+                client_msg_id: Uuid::new_v4(),
+                body: "public baseline".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await;
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+
+    // Secret message created (event_seq = 2), edited (event_seq = 3), then soft-deleted (event_seq = 4).
+    let resp2 = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/messages", dm.id),
+            &SendMessageRequest {
+                client_msg_id: Uuid::new_v4(),
+                body: "top-secret-original".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await;
+    assert_eq!(resp2.status(), StatusCode::CREATED);
+    let msg2: MessageDto = resp2.json().await.expect("msg2 json");
+
+    let edit_resp = srv
+        .patch_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/messages/{}", dm.id, msg2.id),
+            &EditMessageRequest {
+                body: "top-secret-edited".to_owned(),
+            },
+        )
+        .await;
+    assert_eq!(edit_resp.status(), StatusCode::OK);
+
+    let del_resp = srv
+        .delete(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/messages/{}", dm.id, msg2.id),
+        )
+        .await;
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    // Bob reconnects from cursor 1 and replays events 2..=4.
+    let mut cursors = BTreeMap::new();
+    cursors.insert(dm.id, 1);
+    let (mut bob_ws, ack) = srv
+        .ws_connect_hello(&bob.tokens.access_token, cursors)
+        .await;
+
+    match ack {
+        ServerWsFrame::HelloAck { chats, .. } => {
+            let summary = chats
+                .iter()
+                .find(|c| c.chat_id == dm.id)
+                .expect("dm summary in HelloAck");
+            assert_eq!(summary.last_event_seq, 4);
+            assert!(
+                !summary.resync_required,
+                "redacting chat_events must preserve contiguous event_seq replay"
+            );
+        }
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    let f1 = ws_recv_timeout(&mut bob_ws, Duration::from_secs(3))
+        .await
+        .expect("replayed message_created");
+    match f1 {
+        ServerWsFrame::MessageCreated {
+            chat_id,
+            event_seq,
+            message,
+        } => {
+            assert_eq!(chat_id, dm.id);
+            assert_eq!(event_seq, 2);
+            assert_eq!(message.id, msg2.id);
+            assert!(
+                message.body.is_empty(),
+                "deleted message body must be redacted in replayed MessageCreated"
+            );
+            assert!(message.attachments.is_empty());
+            assert!(message.reactions.is_empty());
+            assert!(
+                message.deleted_at.is_some(),
+                "deleted_at must be populated in replayed MessageCreated"
+            );
+        }
+        other => panic!("expected redacted MessageCreated, got {other:?}"),
+    }
+
+    let f2 = ws_recv_timeout(&mut bob_ws, Duration::from_secs(3))
+        .await
+        .expect("replayed message_edited");
+    match f2 {
+        ServerWsFrame::MessageEdited {
+            chat_id,
+            event_seq,
+            message_id,
+            body,
+            ..
+        } => {
+            assert_eq!(chat_id, dm.id);
+            assert_eq!(event_seq, 3);
+            assert_eq!(message_id, msg2.id);
+            assert!(
+                body.is_empty(),
+                "deleted message body must be redacted in replayed MessageEdited"
+            );
+        }
+        other => panic!("expected redacted MessageEdited, got {other:?}"),
+    }
+
+    let f3 = ws_recv_timeout(&mut bob_ws, Duration::from_secs(3))
+        .await
+        .expect("replayed message_deleted");
+    match f3 {
+        ServerWsFrame::MessageDeleted {
+            chat_id,
+            event_seq,
+            message_id,
+            ..
+        } => {
+            assert_eq!(chat_id, dm.id);
+            assert_eq!(event_seq, 4);
+            assert_eq!(message_id, msg2.id);
+        }
+        other => panic!("expected MessageDeleted, got {other:?}"),
+    }
+
+    let leaked_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_events \
+         WHERE chat_id = $1 \
+           AND (payload::text LIKE '%top-secret-original%' \
+                OR payload::text LIKE '%top-secret-edited%')",
+    )
+    .bind(dm.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count leaked chat_events");
+    assert_eq!(leaked_rows, 0, "no deleted text may remain in chat_events");
 }

@@ -9,18 +9,18 @@ use std::thread;
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AuthResponse, ChatDto, CreateDmRequest, CreateGroupRequest,
-    DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest, MarkReadRequest,
-    MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest, SearchMessagesQuery,
-    SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest, UpdateChatRequest,
-    UpdateProfileRequest, UpgradeGuestRequest,
+    AddChatMemberRequest, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
+    CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest,
+    MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
+    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest,
+    UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
-use crate::store::{AppState, AttachmentCache, OutboxEntry};
+use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::traits::{
     FrameSink, MediaDevice, MediaEngine, MediaEvent, NotificationSink, SecretStore, StateStorage,
     UiWaker, VoiceMode,
@@ -256,6 +256,8 @@ impl CoreWorker {
     ) {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
+
+        self.restore_stored_session().await;
 
         loop {
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
@@ -563,6 +565,56 @@ impl CoreWorker {
         self.commit();
     }
 
+    async fn restore_stored_session(&mut self) {
+        let Some(stored) = AppState::load_stored_session(self.secret_store.as_ref()) else {
+            return;
+        };
+        let Some(client) = self.begin_auth(&stored.server_url) else {
+            return;
+        };
+        let tokens = match client.refresh_with_token(&stored.refresh_token).await {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                if err.is_unauthorized() || err.is_session_revoked() {
+                    let _ = self.secret_store.delete_secret(SESSION_SECRET_KEY);
+                }
+                self.fail_auth(err);
+                return;
+            }
+        };
+        let user = match client.get_me().await {
+            Ok(user) => user,
+            Err(err) => {
+                if err.is_unauthorized() || err.is_session_revoked() {
+                    let _ = self.secret_store.delete_secret(SESSION_SECRET_KEY);
+                } else {
+                    let updated = StoredSession {
+                        server_url: stored.server_url.clone(),
+                        user_id: stored.user_id,
+                        session_id: tokens.session_id,
+                        refresh_token: tokens.refresh_token.clone(),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&updated) {
+                        let _ = self.secret_store.save_secret(SESSION_SECRET_KEY, &bytes);
+                    }
+                }
+                self.fail_auth(err);
+                return;
+            }
+        };
+        let latest = client.tokens().await.unwrap_or(tokens);
+        let auth = AuthResponse {
+            user,
+            tokens: AuthTokensDto {
+                access_token: latest.access_token,
+                refresh_token: latest.refresh_token,
+                expires_in_secs: latest.expires_in_secs,
+                session_id: latest.session_id,
+            },
+        };
+        self.complete_auth(stored.server_url, client, auth).await;
+    }
+
     async fn complete_auth(&mut self, server_url: String, http: HttpClient, auth: AuthResponse) {
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
@@ -713,13 +765,14 @@ impl CoreWorker {
         http: &HttpClient,
         chat_id: Uuid,
         req: &SendMessageRequest,
-        clear_uploads: bool,
     ) {
         match http.send_message(chat_id, req).await {
             Ok(msg) => {
                 self.state.on_send_message_ack(msg);
-                if clear_uploads {
-                    self.state.pending_uploads.clear();
+                if !req.attachment_ids.is_empty() {
+                    self.state
+                        .pending_uploads
+                        .retain(|u| !req.attachment_ids.contains(&u.id));
                 }
                 self.publish_snapshot();
             }
@@ -731,6 +784,23 @@ impl CoreWorker {
                     .on_send_message_failed(req.client_msg_id, err.to_string());
                 self.publish_snapshot();
             }
+        }
+    }
+
+    async fn mark_chat_read(&mut self, http: &HttpClient, chat_id: Uuid, last_read_seq: i64) {
+        match http
+            .mark_read(chat_id, &MarkReadRequest { last_read_seq })
+            .await
+        {
+            Ok(resp) => {
+                if let Some(chat) = self.state.chats.get_mut(&chat_id) {
+                    chat.last_read_seq = chat.last_read_seq.max(resp.last_read_seq);
+                    chat.unread_count = resp.unread_count;
+                }
+                self.sync_unread_badge();
+                self.commit();
+            }
+            Err(err) => self.handle_http_failure("Failed to mark read", err).await,
         }
     }
 
@@ -923,22 +993,36 @@ impl CoreWorker {
                     self.commit();
                 }
                 if let Some(id) = chat_id
-                    && !self.state.messages_by_chat.contains_key(&id)
                     && let Some(http) = self.http.clone()
                 {
-                    let query = MessagesQuery {
-                        limit: Some(50),
-                        ..Default::default()
-                    };
-                    match http.get_messages(id, &query).await {
-                        Ok(page) => {
-                            self.state.replace_chat_messages(id, page);
-                            self.publish_snapshot();
+                    if !self.state.history_loaded_chats.contains(&id) {
+                        let query = MessagesQuery {
+                            limit: Some(50),
+                            ..Default::default()
+                        };
+                        match http.get_messages(id, &query).await {
+                            Ok(page) => {
+                                self.state.replace_chat_messages(id, page);
+                                self.publish_snapshot();
+                            }
+                            Err(err) => {
+                                self.handle_http_failure("Failed to load messages", err)
+                                    .await;
+                            }
                         }
-                        Err(err) => {
-                            self.handle_http_failure("Failed to load messages", err)
-                                .await
-                        }
+                    }
+                    let mark_read_target = self.state.chats.get(&id).and_then(|chat| {
+                        let last_loaded_seq = self
+                            .state
+                            .messages_by_chat
+                            .get(&id)
+                            .and_then(|msgs| msgs.last())
+                            .map_or(0, |m| m.seq);
+                        let target_seq = chat.last_msg_seq.max(last_loaded_seq);
+                        (chat.unread_count > 0 && target_seq > 0).then_some(target_seq)
+                    });
+                    if let Some(target_seq) = mark_read_target {
+                        self.mark_chat_read(&http, id, target_seq).await;
                     }
                 }
             }
@@ -1160,20 +1244,9 @@ impl CoreWorker {
             CoreCommand::MarkRead {
                 chat_id,
                 last_read_seq,
-            } => match http
-                .mark_read(chat_id, &MarkReadRequest { last_read_seq })
-                .await
-            {
-                Ok(resp) => {
-                    if let Some(chat) = self.state.chats.get_mut(&chat_id) {
-                        chat.last_read_seq = chat.last_read_seq.max(resp.last_read_seq);
-                        chat.unread_count = resp.unread_count;
-                    }
-                    self.sync_unread_badge();
-                    self.commit();
-                }
-                Err(err) => self.handle_http_failure("Failed to mark read", err).await,
-            },
+            } => {
+                self.mark_chat_read(&http, chat_id, last_read_seq).await;
+            }
             CoreCommand::SetMute {
                 chat_id,
                 muted_until,
@@ -1220,7 +1293,7 @@ impl CoreWorker {
                     reply_to_id,
                     attachment_ids,
                 };
-                self.send_outbox_request(&http, chat_id, &req, true).await;
+                self.send_outbox_request(&http, chat_id, &req).await;
             }
             CoreCommand::RetryOutbox { client_msg_id } => {
                 let Some((chat_id, body, reply_to_id, attachment_ids)) = self
@@ -1247,7 +1320,7 @@ impl CoreWorker {
                     reply_to_id,
                     attachment_ids,
                 };
-                self.send_outbox_request(&http, chat_id, &req, false).await;
+                self.send_outbox_request(&http, chat_id, &req).await;
             }
             CoreCommand::EditMessage {
                 chat_id,

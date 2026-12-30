@@ -39,6 +39,9 @@ pub const DEFAULT_VAD_THRESHOLD_DB: f32 = -42.0;
 /// Fallback retry delay after a transient token refresh failure (avoids hot loops).
 const TOKEN_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
+/// Maximum consecutive recovery attempts after `worker_exited` before ending the call.
+const MAX_WORKER_EXIT_RECOVERIES: u32 = 3;
+
 /// Clamps a per-peer volume gain strictly into `0.0..=2.0`, replacing `NaN` with `1.0`.
 #[must_use]
 pub fn clamp_peer_volume(gain: f32) -> f32 {
@@ -84,6 +87,7 @@ pub struct CallFsm {
     config: CallFsmConfig,
     incoming_ring_deadline: Option<Instant>,
     token_refresh_deadline: Option<Instant>,
+    worker_exit_recoveries: u32,
 }
 
 impl Default for CallFsm {
@@ -106,6 +110,7 @@ impl CallFsm {
             config,
             incoming_ring_deadline: None,
             token_refresh_deadline: None,
+            worker_exit_recoveries: 0,
         }
     }
 
@@ -146,7 +151,7 @@ impl CallFsm {
         match http.start_call(chat_id, &req).await {
             Ok(resp) => {
                 state.livekit_degraded = false;
-                self.enter_call_room(resp, with_video, media, notifications, state)
+                self.enter_call_room(resp, with_video, http, media, notifications, state)
                     .await
             }
             Err(HttpError::Api {
@@ -172,7 +177,7 @@ impl CallFsm {
                 match glare_resp {
                     Ok(resp) => {
                         state.livekit_degraded = false;
-                        self.enter_call_room(resp, with_video, media, notifications, state)
+                        self.enter_call_room(resp, with_video, http, media, notifications, state)
                             .await
                     }
                     Err(err) => {
@@ -208,7 +213,7 @@ impl CallFsm {
         match http.accept_call(call_id, &req).await {
             Ok(resp) => {
                 state.livekit_degraded = false;
-                self.enter_call_room(resp, with_video, media, notifications, state)
+                self.enter_call_room(resp, with_video, http, media, notifications, state)
                     .await
             }
             Err(err) => Err(self.record_http_error("Failed to accept call", err, state)),
@@ -257,7 +262,7 @@ impl CallFsm {
         match http.join_call(call_id, &req).await {
             Ok(resp) => {
                 state.livekit_degraded = false;
-                self.enter_call_room(resp, with_video, media, notifications, state)
+                self.enter_call_room(resp, with_video, http, media, notifications, state)
                     .await
             }
             Err(err) => Err(self.record_http_error("Failed to join call", err, state)),
@@ -468,6 +473,7 @@ impl CallFsm {
     ) {
         match event {
             MediaEvent::Connected => {
+                self.worker_exit_recoveries = 0;
                 if let Some(active) = state.active_call.as_mut() {
                     active.connected = true;
                     active.reconnecting = false;
@@ -488,16 +494,38 @@ impl CallFsm {
                 }
             }
             MediaEvent::Disconnected { reason } => {
-                if let Some(active) = state.active_call.as_mut() {
-                    active.connected = false;
-                    if reason != "local_leave" {
-                        active.reconnecting = true;
-                        state.bump_revision();
-                        if let Some(http_client) = http {
-                            let _ = self.refresh_active_token(http_client, media, state).await;
+                if state.active_call.is_some() {
+                    if reason == "local_leave" {
+                        if let Some(active) = state.active_call.as_mut() {
+                            active.connected = false;
                         }
+                        state.bump_revision();
                         return;
                     }
+                    if reason == "worker_exited" {
+                        if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
+                            if let Some(http_client) = http {
+                                self.leave_call(http_client, media, state).await;
+                            } else {
+                                let _ = media.leave_room().await;
+                                self.clear_active_call_local(state);
+                            }
+                            state.status_banner =
+                                Some("Media worker crashed repeatedly; call ended".to_string());
+                            state.bump_revision();
+                            return;
+                        }
+                        self.worker_exit_recoveries = self.worker_exit_recoveries.saturating_add(1);
+                    }
+                    if let Some(active) = state.active_call.as_mut() {
+                        active.connected = false;
+                        active.reconnecting = true;
+                    }
+                    state.bump_revision();
+                    if let Some(http_client) = http {
+                        let _ = self.refresh_active_token(http_client, media, state).await;
+                    }
+                    return;
                 }
                 state.bump_revision();
             }
@@ -723,6 +751,7 @@ impl CallFsm {
     ) {
         self.incoming_ring_deadline = None;
         self.token_refresh_deadline = None;
+        self.worker_exit_recoveries = 0;
 
         if state.incoming_call.take().is_some() {
             notifications.stop_ringtone();
@@ -730,8 +759,13 @@ impl CallFsm {
         if state.active_call.take().is_some() {
             let _ = media.leave_room().await;
         }
+        let _ = media.stop_mic_test();
+        let _ = media.stop_camera_preview();
+        state.mic_test_active = false;
+        state.camera_preview_active = false;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
+        state.bump_revision();
     }
 
     /// Dispatches call & voice/video [`CoreCommand`] variants.
@@ -849,6 +883,7 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) {
+        self.worker_exit_recoveries = 0;
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
             return;
@@ -865,6 +900,7 @@ impl CallFsm {
         &mut self,
         resp: StartCallResponse,
         with_video: bool,
+        http: &HttpClient,
         media: &dyn MediaEngine,
         notifications: &dyn NotificationSink,
         state: &mut AppState,
@@ -889,17 +925,22 @@ impl CallFsm {
         };
 
         if let Err(err) = media.join_room(join_params).await {
+            let _ = http.leave_call(resp.call.id).await;
             let msg = format!("Failed to connect to media room: {err}");
             state.status_banner = Some(msg.clone());
             state.bump_revision();
             return Err(msg);
         }
 
-        // Apply saved voice mode and per-peer volumes to the newly joined room.
+        // Ensure new calls start unmuted/undeafened and apply saved voice mode and peer volumes.
+        let _ = media.set_deafened(false);
+        let _ = media.set_mic_muted(false);
         let _ = media.set_voice_mode(state.settings.voice_mode);
         for (&peer_id, &gain) in &state.settings.peer_volumes {
             let _ = media.set_peer_volume(peer_id, clamp_peer_volume(gain));
         }
+
+        self.worker_exit_recoveries = 0;
 
         let participants =
             build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
@@ -978,6 +1019,7 @@ impl CallFsm {
 
     fn clear_active_call_local(&mut self, state: &mut AppState) {
         self.token_refresh_deadline = None;
+        self.worker_exit_recoveries = 0;
         state.active_call = None;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();

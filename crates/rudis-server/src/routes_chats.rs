@@ -827,10 +827,21 @@ pub async fn add_member(
 
     tx.commit().await?;
 
+    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
+
     state.events.add_chat_member(chat_id, req.user_id).await;
+    let member_dto = load_chat_dto(&state.pool, chat_id, req.user_id, &online_ids).await?;
+    state
+        .events
+        .publish_user_event(
+            req.user_id,
+            ServerWsFrame::ChatCreated {
+                chat: Box::new(member_dto),
+            },
+        )
+        .await;
     state.events.publish_chat_event(chat_id, frame).await;
 
-    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
     let owner_dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
     Ok(Json(owner_dto))
 }

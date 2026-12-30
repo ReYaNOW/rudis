@@ -103,6 +103,7 @@ pub struct AuthScreenState {
     hovered_tab: Option<AuthTab>,
     submit_hovered: bool,
     submit_pressed: bool,
+    last_auth_phase: AuthPhase,
     layout: AuthScreenLayout,
 }
 
@@ -129,6 +130,7 @@ impl AuthScreenState {
             hovered_tab: None,
             submit_hovered: false,
             submit_pressed: false,
+            last_auth_phase: AuthPhase::LoggedOut,
             layout: AuthScreenLayout::default(),
         }
     }
@@ -160,9 +162,22 @@ impl AuthScreenState {
         if snapshot.server_info.is_some() || snapshot.auth_error.is_some() {
             self.probe_in_flight = false;
         }
-        if snapshot.auth_phase == AuthPhase::Authenticated {
-            self.local_error = None;
+        let entered_authenticated = snapshot.auth_phase == AuthPhase::Authenticated;
+        let returned_from_authenticated = self.last_auth_phase == AuthPhase::Authenticated
+            && snapshot.auth_phase == AuthPhase::LoggedOut;
+        if entered_authenticated || returned_from_authenticated {
+            self.clear_sensitive_fields();
         }
+        self.last_auth_phase = snapshot.auth_phase;
+    }
+
+    /// Clears sensitive credential fields and transient error/input state.
+    pub fn clear_sensitive_fields(&mut self) {
+        self.password.set_value("");
+        self.invite_code.set_value("");
+        self.local_error = None;
+        self.probe_in_flight = false;
+        self.clear_all_focus();
     }
 
     /// Returns whether the invite code field should be shown for the current tab

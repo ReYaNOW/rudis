@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
+use chrono::{DateTime, Utc};
 use rudis_proto::{
     ApiError, CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus,
     CallSummaryDto, CallTokenResponse, ChatKind, ErrorCode, ServerWsFrame, StartCallRequest,
@@ -24,7 +25,7 @@ use crate::livekit::{
     CALL_TOKEN_TTL_SECS, LiveKitWebhookEvent, generate_room_token, parse_call_id_from_room,
     room_name_for_call, verify_webhook_signature,
 };
-use crate::routes_chats::require_active_member;
+use crate::routes_chats::{lock_chat_sequences, require_active_member};
 
 /// Optional JSON extractor: accepts an empty body as `T::default()`, while rejecting
 /// malformed non-empty JSON with `400 BadRequest`.
@@ -197,6 +198,7 @@ pub async fn start_call(
     ensure_livekit_healthy(&state).await?;
 
     let mut tx = state.pool.begin().await?;
+    let _ = lock_chat_sequences(&mut tx, chat_id).await?;
     let membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
     if membership.kind == ChatKind::Dm {
@@ -390,6 +392,8 @@ pub async fn start_call(
             // Concurrent group start won the race: rollback and idempotently join.
             tx.rollback().await?;
             let mut retry_tx = state.pool.begin().await?;
+            let _ = lock_chat_sequences(&mut retry_tx, chat_id).await?;
+            let _ = require_active_member(&mut retry_tx, chat_id, auth.user_id).await?;
             let existing_id = sqlx::query_scalar::<_, Uuid>(
                 "SELECT id FROM calls \
                  WHERE chat_id = $1 AND status IN ('ringing', 'active') \
@@ -530,8 +534,17 @@ pub async fn accept_call(
     ensure_livekit_healthy(&state).await?;
 
     let mut tx = state.pool.begin().await?;
+    let chat_id: Uuid = sqlx::query_scalar("SELECT chat_id FROM calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
+
+    let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+
     let row = sqlx::query(
-        "SELECT chat_id, kind, status, started_by \
+        "SELECT kind, started_by \
          FROM calls \
          WHERE id = $1 \
          FOR UPDATE",
@@ -541,11 +554,9 @@ pub async fn accept_call(
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
 
-    let chat_id: Uuid = row.try_get("chat_id")?;
     let kind = parse_call_kind(&row.try_get::<String, _>("kind")?);
     let started_by: Uuid = row.try_get("started_by")?;
 
-    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if kind != CallKind::Dm {
         return Err(AppError::new(
             ErrorCode::CallNotActive,
@@ -712,8 +723,17 @@ pub async fn join_call(
     ensure_livekit_healthy(&state).await?;
 
     let mut tx = state.pool.begin().await?;
+    let chat_id: Uuid = sqlx::query_scalar("SELECT chat_id FROM calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
+
+    let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+
     let row = sqlx::query(
-        "SELECT chat_id, kind, status \
+        "SELECT kind, status \
          FROM calls \
          WHERE id = $1 \
          FOR UPDATE",
@@ -723,11 +743,9 @@ pub async fn join_call(
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
 
-    let chat_id: Uuid = row.try_get("chat_id")?;
     let kind = parse_call_kind(&row.try_get::<String, _>("kind")?);
     let status = parse_call_status(&row.try_get::<String, _>("status")?);
 
-    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if kind != CallKind::Group || status != CallStatus::Active {
         return Err(AppError::new(
             ErrorCode::CallNotActive,
@@ -786,15 +804,24 @@ pub async fn refresh_call_token(
 ) -> Result<Json<CallTokenResponse>, AppError> {
     ensure_livekit_healthy(&state).await?;
 
-    let mut conn = state.pool.acquire().await?;
-    let call_row = sqlx::query("SELECT chat_id, status FROM calls WHERE id = $1")
+    let mut tx = state.pool.begin().await?;
+    let chat_id: Uuid = sqlx::query_scalar("SELECT chat_id FROM calls WHERE id = $1")
         .bind(call_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
 
-    let chat_id: Uuid = call_row.try_get("chat_id")?;
-    let status = parse_call_status(&call_row.try_get::<String, _>("status")?);
+    let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+
+    let status_str: String =
+        sqlx::query_scalar("SELECT status FROM calls WHERE id = $1 FOR UPDATE")
+            .bind(call_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
+
+    let status = parse_call_status(&status_str);
     if status == CallStatus::Ended {
         return Err(AppError::new(
             ErrorCode::CallNotActive,
@@ -802,8 +829,7 @@ pub async fn refresh_call_token(
         ));
     }
 
-    let _ = require_active_member(&mut conn, chat_id, auth.user_id).await?;
-    verify_joined_session(&mut conn, call_id, auth.user_id, auth.session_id).await?;
+    verify_joined_session(&mut tx, call_id, auth.user_id, auth.session_id).await?;
 
     let token = generate_room_token(
         &state.config.livekit_api_key,
@@ -811,6 +837,7 @@ pub async fn refresh_call_token(
         call_id,
         auth.user_id,
     )?;
+    tx.commit().await?;
 
     Ok(Json(CallTokenResponse {
         call_id,
@@ -1067,6 +1094,7 @@ pub async fn livekit_webhook(
                 return Ok(StatusCode::OK);
             };
 
+            let polled_at = Utc::now();
             // DUPLICATE_IDENTITY guard: confirm with LiveKit that this identity is truly absent.
             match state.livekit.list_participants(&room.name).await {
                 Ok(live_identities) => {
@@ -1089,7 +1117,7 @@ pub async fn livekit_webhook(
                 }
             }
 
-            apply_confirmed_participant_left(&state, call_id, user_id).await?;
+            apply_confirmed_participant_left(&state, call_id, user_id, polled_at).await?;
         }
         "room_finished" => {
             let Some(room) = event.room else {
@@ -1110,6 +1138,7 @@ async fn apply_confirmed_participant_left(
     state: &AppState,
     call_id: Uuid,
     user_id: Uuid,
+    polled_at: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let mut tx = state.pool.begin().await?;
     let Some(call_row) = sqlx::query(
@@ -1137,10 +1166,14 @@ async fn apply_confirmed_participant_left(
     let updated = sqlx::query(
         "UPDATE call_participants \
          SET state = 'left', left_at = now() \
-         WHERE call_id = $1 AND user_id = $2 AND state = 'joined'",
+         WHERE call_id = $1 \
+           AND user_id = $2 \
+           AND state = 'joined' \
+           AND (joined_at IS NULL OR joined_at < $3)",
     )
     .bind(call_id)
     .bind(user_id)
+    .bind(polled_at)
     .execute(&mut *tx)
     .await?;
 

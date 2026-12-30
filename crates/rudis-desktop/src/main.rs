@@ -11,10 +11,10 @@ use platform_bridges::{
 };
 use rudis_core::ui_contract::CoreCommand;
 use rudis_core::{CoreRuntime, StateStorage};
-use rudis_draw::{DrawList, Executor};
+use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
 use rudis_platform::{Clipboard, ExternalRequestLog, ExternalRequestSink};
-use rudis_text::{IconRasterizer, TextSystem};
+use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
 use rudis_ui::{
     ElementState as UiElementState, FilePickMode, KeyCode as UiKeyCode, Modifiers, MouseButtonKind,
     UiAction, UiApp, UiInputEvent, Viewport,
@@ -37,6 +37,7 @@ use winit::window::{UserAttentionType, WindowId};
 const DEFAULT_WIDTH: f64 = 1120.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
 const SCROLL_LINE_STEP_DP: f32 = 40.0;
+const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -208,20 +209,60 @@ fn open_pick_file_dialog(sink: &ExternalRequestSink, mode: FilePickMode) -> Opti
     }
 }
 
-fn read_picked_file_event(mode: FilePickMode, path: &Path) -> Option<DesktopUserEvent> {
-    let bytes = std::fs::read(path).ok()?;
+fn format_attachment_limit(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} МБ", bytes / MIB)
+    } else if bytes >= MIB {
+        format!("{:.1} МБ", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} байт")
+    }
+}
+
+fn read_picked_file_event(
+    mode: FilePickMode,
+    path: &Path,
+    max_attachment_bytes: u64,
+) -> Result<DesktopUserEvent, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
+    let size = meta.len();
+    if size > max_attachment_bytes {
+        return Err(format!(
+            "Файл слишком большой ({} байт; лимит сервера — {})",
+            size,
+            format_attachment_limit(max_attachment_bytes)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
+    if bytes.len() as u64 > max_attachment_bytes {
+        return Err(format!(
+            "Файл слишком большой ({} байт; лимит сервера — {})",
+            bytes.len(),
+            format_attachment_limit(max_attachment_bytes)
+        ));
+    }
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("attachment.bin")
         .to_string();
     let mime_type = guess_mime_type(path).to_string();
-    Some(DesktopUserEvent::FilePicked {
+    Ok(DesktopUserEvent::FilePicked {
         mode,
         filename,
         mime_type,
         bytes,
     })
+}
+
+/// Converts a `winit` mouse wheel delta into UI scroll dp where positive Y scrolls down.
+fn translate_scroll_delta(delta: MouseScrollDelta, scale: f32) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x * SCROLL_LINE_STEP_DP, -y * SCROLL_LINE_STEP_DP),
+        MouseScrollDelta::PixelDelta(pos) => (pos.x as f32 / scale, -(pos.y as f32) / scale),
+    }
 }
 
 /// Reclaims transient `DrawList` capacity and glibc heap pages when transitioning
@@ -486,6 +527,8 @@ struct RudisDesktopApp {
     draw_list: DrawList,
     text_system: TextSystem,
     icons: IconRasterizer,
+    file_pick_error_tx: mpsc::Sender<String>,
+    file_pick_error_rx: mpsc::Receiver<String>,
     pending_saves: HashMap<Uuid, PendingAttachmentSave>,
     last_snapshot_revision: u64,
     was_in_call: bool,
@@ -514,6 +557,7 @@ impl RudisDesktopApp {
         let initial_revision = initial_snapshot.revision;
         let mut ui = UiApp::new();
         ui.apply_snapshot(initial_snapshot);
+        let (file_pick_error_tx, file_pick_error_rx) = mpsc::channel();
 
         Self {
             config,
@@ -526,8 +570,14 @@ impl RudisDesktopApp {
             runtime: None,
             ui,
             draw_list: DrawList::new(),
-            text_system: TextSystem::without_fallback(),
+            text_system: TextSystem::new(
+                Box::new(SystemFallbackFonts::new()),
+                Box::new(BitmapEmojiRaster::new()),
+                TextureIds::new(),
+            ),
             icons: IconRasterizer::new(1.0),
+            file_pick_error_tx,
+            file_pick_error_rx,
             pending_saves: HashMap::new(),
             last_snapshot_revision: initial_revision,
             was_in_call: false,
@@ -636,16 +686,39 @@ impl RudisDesktopApp {
         }
     }
 
+    fn drain_file_pick_errors(&mut self) -> bool {
+        let mut received = false;
+        while let Ok(message) = self.file_pick_error_rx.try_recv() {
+            self.ui.set_local_error(message);
+            self.redraw_needed = true;
+            received = true;
+        }
+        received
+    }
+
     fn spawn_pick_file(&self, mode: FilePickMode) {
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
+        let error_tx = self.file_pick_error_tx.clone();
+        let max_attachment_bytes = self
+            .ui
+            .snapshot()
+            .server_info
+            .as_ref()
+            .and_then(|info| u64::try_from(info.max_attachment_bytes).ok())
+            .filter(|&limit| limit > 0)
+            .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES);
         dispatch_dialog_then_background(
             rudis_platform::native_dialog_requires_main_thread(),
             "rudis-pick-file",
             move || open_pick_file_dialog(&sink, mode),
-            move |path| {
-                if let Some(event) = read_picked_file_event(mode, &path) {
+            move |path| match read_picked_file_event(mode, &path, max_attachment_bytes) {
+                Ok(event) => {
                     let _ = proxy.send_event(event);
+                }
+                Err(message) => {
+                    let _ = error_tx.send(message);
+                    let _ = proxy.send_event(DesktopUserEvent::CoreWake);
                 }
             },
         );
@@ -829,7 +902,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 event_loop.exit();
             }
             DesktopUserEvent::CoreWake => {
-                if self.sync_snapshot_from_core()
+                let had_pick_error = self.drain_file_pick_errors();
+                if (self.sync_snapshot_from_core() || had_pick_error)
                     && !self.hidden_to_tray
                     && let Some(runtime) = self.runtime.as_ref()
                 {
@@ -961,14 +1035,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let scale = self.current_scale();
-                let (delta_x_dp, delta_y_dp) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => {
-                        (x * SCROLL_LINE_STEP_DP, y * SCROLL_LINE_STEP_DP)
-                    }
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        (pos.x as f32 / scale, pos.y as f32 / scale)
-                    }
-                };
+                let (delta_x_dp, delta_y_dp) = translate_scroll_delta(delta, scale);
                 let (x_dp, y_dp) = self.cursor_dp;
                 self.dispatch_ui_event(
                     event_loop,
@@ -1350,5 +1417,61 @@ mod tests {
             compute_control_flow(now, hidden_with_inactive_render),
             ControlFlow::Wait
         );
+    }
+
+    #[test]
+    fn mouse_wheel_scroll_delta_inverts_y_to_positive_down() {
+        // Wheel down in winit is negative Y -> positive delta_y_dp in rudis-ui.
+        let (dx, dy) = translate_scroll_delta(MouseScrollDelta::LineDelta(1.0, -2.0), 1.0);
+        assert_eq!(dx, SCROLL_LINE_STEP_DP);
+        assert_eq!(dy, 2.0 * SCROLL_LINE_STEP_DP);
+
+        // Wheel up in winit is positive Y -> negative delta_y_dp in rudis-ui.
+        let (px, py) = translate_scroll_delta(
+            MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(10.0, 20.0)),
+            2.0,
+        );
+        assert_eq!(px, 5.0);
+        assert_eq!(py, -10.0);
+    }
+
+    #[test]
+    fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("rudis-pick-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small_path = dir.join("small.txt");
+        std::fs::write(&small_path, b"hello").unwrap();
+        let ok = read_picked_file_event(FilePickMode::File, &small_path, 16)
+            .expect("file within limit should succeed");
+        match ok {
+            DesktopUserEvent::FilePicked {
+                mode,
+                filename,
+                bytes,
+                ..
+            } => {
+                assert_eq!(mode, FilePickMode::File);
+                assert_eq!(filename, "small.txt");
+                assert_eq!(bytes, b"hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let big_path = dir.join("big.bin");
+        std::fs::write(&big_path, vec![0u8; 32]).unwrap();
+        let err = read_picked_file_event(FilePickMode::File, &big_path, 16)
+            .expect_err("oversized file must be rejected before reading");
+        assert!(err.contains("слишком большой"), "unexpected error: {err}");
+
+        let missing_path = dir.join("does-not-exist.bin");
+        let missing_err = read_picked_file_event(FilePickMode::File, &missing_path, 16)
+            .expect_err("missing file must return an error");
+        assert!(
+            missing_err.contains("Не удалось прочитать файл"),
+            "unexpected error: {missing_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

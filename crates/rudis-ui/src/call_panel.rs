@@ -2,7 +2,7 @@
 //! 0–200% per-peer local volume popover, call controls), group call join banner,
 //! and floating incoming DM call overlay (`01-main-chat-call.png`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::{UiVideoFrame, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{
@@ -77,6 +77,25 @@ impl VideoTexturePool {
     /// Returns the assigned [`TextureId`] for `slot`, if any.
     pub fn texture_id(&self, slot: VideoSlot) -> Option<TextureId> {
         self.entries.get(&slot).map(|(tid, _)| *tid)
+    }
+
+    /// Frees GPU textures for any slots not present in `active_slots`.
+    pub fn reclaim_inactive(&mut self, list: &mut DrawList, active_slots: &HashSet<VideoSlot>) {
+        self.entries.retain(|slot, (tex_id, _)| {
+            if active_slots.contains(slot) {
+                true
+            } else {
+                list.free_texture(*tex_id);
+                false
+            }
+        });
+    }
+
+    /// Frees all GPU textures currently held by the pool.
+    pub fn clear_all(&mut self, list: &mut DrawList) {
+        for (_, (tex_id, _)) in self.entries.drain() {
+            list.free_texture(tex_id);
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State as AxumState;
 use axum::http::StatusCode as AxumStatusCode;
@@ -15,16 +16,16 @@ use axum::{Json as AxumJson, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
-    AuthResponse, ChatDto, CreateGroupRequest, LoginRequest, RegisterRequest, StartCallResponse,
-    UpdateCallStateRequest,
+    ApiError, AuthResponse, ChatDto, CreateGroupRequest, ErrorCode, LoginRequest, RegisterRequest,
+    StartCallResponse, UpdateCallStateRequest,
 };
 use rudis_server::calls_reconciler::{
     CALL_ACTIVE_GRACE_SECS, reconcile_calls_once, should_evict_missing_participant,
 };
 use rudis_server::config::{ServerConfig, init_crypto_provider};
-use rudis_server::livekit::HttpLiveKitClient;
+use rudis_server::livekit::{HttpLiveKitClient, sign_webhook_jwt};
 use rudis_server::ws_hub::{WsHub, WsHubConfig};
-use rudis_server::{AppState, bootstrap_db, build_router};
+use rudis_server::{AppState, bootstrap_db, build_internal_router, build_router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
@@ -695,4 +696,271 @@ async fn reconciler_protects_fresh_participant_and_concurrent_join_race(pool: Pg
     let rep4 = reconcile_calls_once(&srv.state).await.expect("reconcile 4");
     assert_eq!(rep4.ended_active, 1);
     assert_eq!(srv.call_status(started.call.id).await, "ended");
+}
+
+async fn wait_for_lock_waiter(pool: &PgPool, query_substring: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pattern = format!("%{query_substring}%");
+    while Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE $1 \
+             )",
+        )
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for lock waiter matching {query_substring:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A4 + S3: Concurrent kick serializes with start_call and join_call via chat_sequences
+// ---------------------------------------------------------------------------
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL"]
+async fn calls_a4_s3_concurrent_kick_serializes_with_start_and_join_call(pool: PgPool) {
+    let srv = TestServer::start(pool.clone()).await;
+    let alice = srv.register("alice_a4", "Alice").await;
+    let bob = srv.register("bob_a4", "Bob").await;
+    let carol = srv.register("carol_a4", "Carol").await;
+    let group = srv
+        .create_group(
+            &alice.tokens.access_token,
+            "A4 Group",
+            vec![bob.user.id, carol.user.id],
+        )
+        .await;
+
+    // 1. Race start_call against concurrent kick holding chat_sequences FOR UPDATE.
+    {
+        let mut blocker_tx = pool.begin().await.expect("begin blocker_tx");
+        sqlx::query("SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1 FOR UPDATE")
+            .bind(group.id)
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .expect("lock chat_sequences");
+
+        let client = srv.client.clone();
+        let url = srv.url(&format!("/api/v1/chats/{}/calls", group.id));
+        let token = bob.tokens.access_token.clone();
+        let start_task = tokio::spawn(async move {
+            client
+                .post(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("start_call request")
+        });
+
+        wait_for_lock_waiter(&pool, "FROM chat_sequences").await;
+
+        sqlx::query("UPDATE chat_members SET left_at = now() WHERE chat_id = $1 AND user_id = $2")
+            .bind(group.id)
+            .bind(bob.user.id)
+            .execute(&mut *blocker_tx)
+            .await
+            .expect("kick bob");
+        blocker_tx.commit().await.expect("commit blocker_tx");
+
+        let resp = start_task.await.expect("join start_task");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let err: ApiError = resp.json().await.expect("api error");
+        assert_eq!(err.code, ErrorCode::NotMember);
+
+        let call_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calls WHERE chat_id = $1")
+            .bind(group.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count calls");
+        assert_eq!(call_count, 0, "kicked user must not create a call");
+    }
+
+    // 2. Race join_call against concurrent kick holding chat_sequences FOR UPDATE.
+    let started = srv
+        .start_call_empty(&alice.tokens.access_token, group.id)
+        .await;
+    {
+        let mut blocker_tx = pool.begin().await.expect("begin blocker_tx");
+        sqlx::query("SELECT last_event_seq FROM chat_sequences WHERE chat_id = $1 FOR UPDATE")
+            .bind(group.id)
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .expect("lock chat_sequences");
+
+        let client = srv.client.clone();
+        let url = srv.url(&format!("/api/v1/calls/{}/join", started.call.id));
+        let token = carol.tokens.access_token.clone();
+        let join_task = tokio::spawn(async move {
+            client
+                .post(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("join_call request")
+        });
+
+        wait_for_lock_waiter(&pool, "FROM chat_sequences").await;
+
+        sqlx::query("UPDATE chat_members SET left_at = now() WHERE chat_id = $1 AND user_id = $2")
+            .bind(group.id)
+            .bind(carol.user.id)
+            .execute(&mut *blocker_tx)
+            .await
+            .expect("kick carol");
+        blocker_tx.commit().await.expect("commit blocker_tx");
+
+        let resp = join_task.await.expect("join join_task");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let err: ApiError = resp.json().await.expect("api error");
+        assert_eq!(err.code, ErrorCode::NotMember);
+
+        let carol_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM call_participants WHERE call_id = $1 AND user_id = $2",
+        )
+        .bind(started.call.id)
+        .bind(carol.user.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count carol participant rows");
+        assert_eq!(
+            carol_rows, 0,
+            "kicked user must not be inserted into call_participants"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S2: participant_left webhook does not evict a concurrent rejoin
+// ---------------------------------------------------------------------------
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL"]
+async fn calls_s2_webhook_participant_left_does_not_evict_concurrent_rejoin(pool: PgPool) {
+    let srv = TestServer::start(pool.clone()).await;
+
+    let internal_app = build_internal_router(srv.state.clone());
+    let internal_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind internal");
+    let internal_addr = internal_listener.local_addr().expect("internal addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(internal_listener, internal_app).await;
+    });
+    let webhook_url = format!("http://{internal_addr}/internal/livekit/webhook");
+
+    let alice = srv.register("alice_s2", "Alice").await;
+    let bob = srv.register("bob_s2", "Bob").await;
+    let group = srv
+        .create_group(&alice.tokens.access_token, "S2 Group", vec![bob.user.id])
+        .await;
+
+    let started = srv
+        .start_call_empty(&alice.tokens.access_token, group.id)
+        .await;
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "join")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // LiveKit reports only Alice (Bob briefly disconnected before rejoining).
+    srv.livekit
+        .set_room_participants(&started.call.livekit_room, vec![alice.user.id.to_string()]);
+
+    let webhook_body = serde_json::to_vec(&json!({
+        "event": "participant_left",
+        "room": { "name": started.call.livekit_room },
+        "participant": { "identity": bob.user.id.to_string() }
+    }))
+    .expect("webhook body");
+    let jwt = sign_webhook_jwt(
+        &srv.state.config.livekit_api_key,
+        &srv.state.config.livekit_api_secret,
+        &webhook_body,
+    )
+    .expect("sign webhook");
+
+    // Arm ListParticipants barrier so we can interleave Bob's rejoin after polled_at is captured.
+    let (entered, release) = srv.livekit.arm_list_barrier();
+    let client = srv.client.clone();
+    let wh_url = webhook_url.clone();
+    let wh_body = webhook_body.clone();
+    let wh_jwt = jwt.clone();
+    let wh_task = tokio::spawn(async move {
+        client
+            .post(wh_url)
+            .bearer_auth(wh_jwt)
+            .header("content-type", "application/webhook+json")
+            .body(wh_body)
+            .send()
+            .await
+            .expect("webhook post")
+    });
+
+    entered.notified().await;
+
+    // Sleep briefly so DB now() on rejoin is strictly greater than polled_at.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "leave")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "join")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    release.notify_one();
+    let wh_resp = wh_task.await.expect("webhook task");
+    assert_eq!(wh_resp.status(), StatusCode::OK);
+
+    // Stale participant_left webhook MUST NOT evict Bob's fresh rejoin.
+    let bob_state: String = sqlx::query_scalar(
+        "SELECT state FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob state after stale webhook");
+    assert_eq!(bob_state, "joined");
+
+    // A subsequent webhook polled AFTER Bob's rejoin DOES mark Bob left.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let wh_resp2 = srv
+        .client
+        .post(&webhook_url)
+        .bearer_auth(&jwt)
+        .header("content-type", "application/webhook+json")
+        .body(webhook_body)
+        .send()
+        .await
+        .expect("webhook post 2");
+    assert_eq!(wh_resp2.status(), StatusCode::OK);
+
+    let bob_state2: String = sqlx::query_scalar(
+        "SELECT state FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bob state after fresh webhook");
+    assert_eq!(bob_state2, "left");
 }

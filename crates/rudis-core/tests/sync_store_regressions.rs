@@ -1,19 +1,26 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::post;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rudis_core::{AppState, HttpClient, HttpError, SessionTokens, WsSyncEvent};
+use rudis_core::{
+    AppState, AppStateSnapshot, AuthPhase, CoreCommand, CoreRuntime, CoreRuntimeConfig,
+    CountingUiWaker, HttpClient, HttpError, InMemorySecretStore, InMemoryStorage, MockMediaEngine,
+    NoopNotificationSink, OutboxEntry, SESSION_SECRET_KEY, SecretStore, SessionTokens,
+    StoredSession, WsSyncEvent,
+};
 use rudis_proto::{
-    ApiError, AuthTokensDto, ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, ChatSyncSummary,
-    ErrorCode, MessageDto, MessagesPageResponse, ServerWsFrame, UserDto, UserKind,
+    ApiError, AttachmentDto, AttachmentKind, AttachmentUploadMode, AuthTokensDto, ChatDto,
+    ChatKind, ChatMemberDto, ChatMemberRole, ChatSyncSummary, ErrorCode, LogoutRequest,
+    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, RefreshRequest,
+    SendMessageRequest, ServerWsFrame, UserDto, UserKind,
 };
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 fn make_user(id: Uuid, username: &str, display_name: &str) -> UserDto {
@@ -321,5 +328,570 @@ async fn relogin_during_inflight_failed_refresh_does_not_wipe_new_tokens() {
         client.tokens().await,
         Some(new_tokens),
         "failed stale refresh must not clear tokens installed by a newer epoch"
+    );
+}
+
+#[test]
+fn upsert_message_does_not_overwrite_different_sender_with_same_client_msg_id() {
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let shared_client_msg_id = Uuid::new_v4();
+    let outbox_client_msg_id = Uuid::new_v4();
+
+    let mut state = AppState::default();
+    state.me = Some(make_user(alice_id, "alice", "Alice"));
+    state.replace_chats(vec![make_chat_dto(chat_id, "General", 0, 0, 0, alice_id)]);
+
+    let mut alice_msg = make_message(chat_id, alice_id, 1, "alice message");
+    alice_msg.client_msg_id = shared_client_msg_id;
+    let mut bob_msg = make_message(chat_id, bob_id, 2, "bob message");
+    bob_msg.client_msg_id = shared_client_msg_id;
+
+    state.apply_server_ws_frame(ServerWsFrame::MessageCreated {
+        chat_id,
+        event_seq: 1,
+        message: Box::new(alice_msg),
+    });
+    state.apply_server_ws_frame(ServerWsFrame::MessageCreated {
+        chat_id,
+        event_seq: 2,
+        message: Box::new(bob_msg),
+    });
+
+    let msgs = &state.messages_by_chat[&chat_id];
+    assert_eq!(
+        msgs.len(),
+        2,
+        "different sender with same client_msg_id must not overwrite existing message"
+    );
+    assert_eq!(msgs[0].sender_id, alice_id);
+    assert_eq!(msgs[0].body, "alice message");
+    assert_eq!(msgs[1].sender_id, bob_id);
+    assert_eq!(msgs[1].body, "bob message");
+
+    // Another user reusing an outbox client_msg_id must not remove our pending outbox entry.
+    state.enqueue_outbox(OutboxEntry::new(
+        outbox_client_msg_id,
+        chat_id,
+        "my pending".to_string(),
+        None,
+        Vec::new(),
+    ));
+    let mut bob_collision = make_message(chat_id, bob_id, 3, "bob collision");
+    bob_collision.client_msg_id = outbox_client_msg_id;
+    state.apply_server_ws_frame(ServerWsFrame::MessageCreated {
+        chat_id,
+        event_seq: 3,
+        message: Box::new(bob_collision),
+    });
+    assert_eq!(
+        state.outbox.len(),
+        1,
+        "other user's message must not clear our outbox entry"
+    );
+}
+
+#[test]
+fn history_loaded_chats_tracks_replace_remove_and_clear_only() {
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let secret_store = InMemorySecretStore::new();
+
+    let mut state = AppState::default();
+    state.me = Some(make_user(alice_id, "alice", "Alice"));
+    state.replace_chats(vec![make_chat_dto(chat_id, "General", 5, 5, 0, alice_id)]);
+
+    // WS MessageCreated populates messages_by_chat but must NOT mark history as loaded.
+    state.apply_server_ws_frame(ServerWsFrame::MessageCreated {
+        chat_id,
+        event_seq: 6,
+        message: Box::new(make_message(chat_id, bob_id, 6, "live msg")),
+    });
+    assert!(state.messages_by_chat.contains_key(&chat_id));
+    assert!(!state.history_loaded_chats.contains(&chat_id));
+
+    state.replace_chat_messages(
+        chat_id,
+        MessagesPageResponse {
+            messages: vec![make_message(chat_id, bob_id, 6, "live msg")],
+            has_more_before: true,
+            has_more_after: false,
+        },
+    );
+    assert!(state.history_loaded_chats.contains(&chat_id));
+
+    state.remove_chat(chat_id);
+    assert!(!state.history_loaded_chats.contains(&chat_id));
+
+    state.replace_chat_messages(
+        chat_id,
+        MessagesPageResponse {
+            messages: Vec::new(),
+            has_more_before: false,
+            has_more_after: false,
+        },
+    );
+    assert!(state.history_loaded_chats.contains(&chat_id));
+
+    state.clear_local_session(&secret_store);
+    assert!(state.history_loaded_chats.is_empty());
+}
+
+#[derive(Clone)]
+struct LogoutRefreshState {
+    logout_calls: Arc<AtomicUsize>,
+    refresh_calls: Arc<AtomicUsize>,
+}
+
+async fn logout_with_expired_access(
+    State(state): State<LogoutRefreshState>,
+    headers: HeaderMap,
+    Json(req): Json<LogoutRequest>,
+) -> StatusCode {
+    state.logout_calls.fetch_add(1, Ordering::SeqCst);
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if auth == Some("Bearer access-fresh") && req.refresh_token.as_deref() == Some("refresh-fresh")
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+async fn refresh_for_logout(
+    State(state): State<LogoutRefreshState>,
+    Json(req): Json<RefreshRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    state.refresh_calls.fetch_add(1, Ordering::SeqCst);
+    if req.refresh_token != "refresh-old" {
+        let err = ApiError::new(ErrorCode::Unauthorized, "bad refresh");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(err).expect("serialize ApiError")),
+        );
+    }
+    let tokens = AuthTokensDto {
+        access_token: "access-fresh".to_string(),
+        refresh_token: "refresh-fresh".to_string(),
+        expires_in_secs: 900,
+        session_id: Uuid::new_v4(),
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(tokens).expect("serialize AuthTokensDto")),
+    )
+}
+
+#[tokio::test]
+async fn logout_refreshes_expired_access_token_and_retries_once() {
+    let state = LogoutRefreshState {
+        logout_calls: Arc::new(AtomicUsize::new(0)),
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/api/v1/auth/logout", post(logout_with_expired_access))
+        .route("/api/v1/auth/refresh", post(refresh_for_logout))
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HttpClient::new(&format!("http://{addr}")).expect("create client");
+    client
+        .set_tokens(Some(SessionTokens {
+            access_token: "access-expired".to_string(),
+            refresh_token: "refresh-old".to_string(),
+            expires_in_secs: 900,
+            session_id: Uuid::new_v4(),
+        }))
+        .await;
+
+    client
+        .logout()
+        .await
+        .expect("logout should succeed after refreshing expired access token");
+
+    assert_eq!(state.logout_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        client.tokens().await.is_none(),
+        "local tokens must remain cleared after logout refresh retry"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum RefreshOutcome {
+    Ok,
+    Unauthorized,
+    TransientError,
+}
+
+#[derive(Clone)]
+struct RuntimeMockState {
+    user: UserDto,
+    chats: Vec<ChatDto>,
+    history_messages: Vec<MessageDto>,
+    refresh_outcome: RefreshOutcome,
+    get_messages_calls: Arc<AtomicUsize>,
+    mark_read_seq: Arc<AtomicI64>,
+    next_sent_seq: Arc<AtomicI64>,
+}
+
+async fn wait_for_snapshot<F>(
+    rx: &mut watch::Receiver<AppStateSnapshot>,
+    mut predicate: F,
+) -> AppStateSnapshot
+where
+    F: FnMut(&AppStateSnapshot) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = rx.borrow().clone();
+            if predicate(&snap) {
+                return snap;
+            }
+            rx.changed().await.expect("snapshot channel closed");
+        }
+    })
+    .await
+    .expect("timed out waiting for expected snapshot")
+}
+
+async fn spawn_runtime_mock(state: RuntimeMockState) -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/refresh",
+            post(|State(st): State<RuntimeMockState>| async move {
+                match st.refresh_outcome {
+                    RefreshOutcome::Ok => {
+                        let tokens = AuthTokensDto {
+                            access_token: "access-restored".to_string(),
+                            refresh_token: "refresh-rotated".to_string(),
+                            expires_in_secs: 900,
+                            session_id: Uuid::new_v4(),
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::to_value(tokens).expect("serialize tokens")),
+                        )
+                    }
+                    RefreshOutcome::Unauthorized => {
+                        let err = ApiError::new(ErrorCode::SessionRevoked, "session revoked");
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::to_value(err).expect("serialize ApiError")),
+                        )
+                    }
+                    RefreshOutcome::TransientError => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "error": "temporary outage" })),
+                    ),
+                }
+            }),
+        )
+        .route(
+            "/api/v1/me",
+            get(|State(st): State<RuntimeMockState>| async move { Json(st.user) }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<rudis_proto::UserSummaryDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|State(st): State<RuntimeMockState>| async move { Json(st.chats) }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages",
+            get(
+                |State(st): State<RuntimeMockState>, Path(_chat_id): Path<Uuid>| async move {
+                    st.get_messages_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(MessagesPageResponse {
+                        messages: st.history_messages,
+                        has_more_before: true,
+                        has_more_after: false,
+                    })
+                },
+            )
+            .post(
+                |State(st): State<RuntimeMockState>,
+                 Path(chat_id): Path<Uuid>,
+                 Json(req): Json<SendMessageRequest>| async move {
+                    let seq = st.next_sent_seq.fetch_add(1, Ordering::SeqCst);
+                    Json(MessageDto {
+                        id: Uuid::new_v4(),
+                        chat_id,
+                        seq,
+                        sender_id: st.user.id,
+                        client_msg_id: req.client_msg_id,
+                        reply_to_id: req.reply_to_id,
+                        body: req.body,
+                        attachments: Vec::new(),
+                        reactions: Vec::new(),
+                        created_at: Utc::now(),
+                        edited_at: None,
+                        deleted_at: None,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/read",
+            post(
+                |State(st): State<RuntimeMockState>,
+                 Path(chat_id): Path<Uuid>,
+                 Json(req): Json<MarkReadRequest>| async move {
+                    st.mark_read_seq.store(req.last_read_seq, Ordering::SeqCst);
+                    Json(MarkReadResponse {
+                        chat_id,
+                        last_read_seq: req.last_read_seq,
+                        unread_count: 0,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/attachments",
+            post(
+                |State(st): State<RuntimeMockState>, Path(chat_id): Path<Uuid>| async move {
+                    Json(AttachmentDto {
+                        id: Uuid::new_v4(),
+                        chat_id,
+                        uploader_id: st.user.id,
+                        kind: AttachmentKind::File,
+                        original_filename: "file.txt".to_string(),
+                        mime_type: "text/plain".to_string(),
+                        size_bytes: 4,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                        created_at: Utc::now(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/ws-ticket",
+            post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn seed_stored_session(secret_store: &InMemorySecretStore, server_url: &str, user_id: Uuid) {
+    let stored = StoredSession {
+        server_url: server_url.to_string(),
+        user_id,
+        session_id: Uuid::new_v4(),
+        refresh_token: "refresh-initial".to_string(),
+    };
+    let bytes = serde_json::to_vec(&stored).expect("serialize stored session");
+    secret_store
+        .save_secret(SESSION_SECRET_KEY, &bytes)
+        .expect("save stored session");
+}
+
+#[tokio::test]
+async fn cold_start_restores_session_selects_chat_marks_read_and_preserves_other_uploads() {
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let user = make_user(alice_id, "alice", "Alice");
+
+    let mock_state = RuntimeMockState {
+        user: user.clone(),
+        chats: vec![
+            make_chat_dto(chat_a, "Chat A", 5, 3, 2, alice_id),
+            make_chat_dto(chat_b, "Chat B", 1, 1, 0, alice_id),
+        ],
+        history_messages: vec![
+            make_message(chat_a, bob_id, 4, "older unread"),
+            make_message(chat_a, bob_id, 5, "latest unread"),
+        ],
+        refresh_outcome: RefreshOutcome::Ok,
+        get_messages_calls: Arc::new(AtomicUsize::new(0)),
+        mark_read_seq: Arc::new(AtomicI64::new(0)),
+        next_sent_seq: Arc::new(AtomicI64::new(10)),
+    };
+    let server_url = spawn_runtime_mock(mock_state.clone()).await;
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    seed_stored_session(&secret_store, &server_url, alice_id);
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        secret_store.clone(),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn runtime");
+    let mut rx = runtime.subscribe_snapshots();
+
+    // C1/A1: Cold start restores stored session, loads chats, and persists rotated refresh token.
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.auth_phase == AuthPhase::Authenticated && s.chats.len() == 2
+    })
+    .await;
+    assert_eq!(snap.server_url, server_url);
+    assert_eq!(snap.me.as_ref().map(|u| u.id), Some(alice_id));
+    let rotated = AppState::load_stored_session(secret_store.as_ref())
+        .expect("rotated session should remain stored");
+    assert_eq!(rotated.refresh_token, "refresh-rotated");
+
+    // C2/A9 + A10: Selecting chat_a loads history and automatically sends MarkRead.
+    assert!(runtime.send_command(CoreCommand::SelectChat {
+        chat_id: Some(chat_a),
+    }));
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.selected_chat_id == Some(chat_a)
+            && s.messages.len() == 2
+            && s.has_older_messages
+            && s.chats
+                .iter()
+                .find(|c| c.id == chat_a)
+                .is_some_and(|c| c.unread_count == 0)
+    })
+    .await;
+    assert_eq!(mock_state.get_messages_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_state.mark_read_seq.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        snap.chats
+            .iter()
+            .find(|c| c.id == chat_a)
+            .map(|c| c.last_read_seq),
+        Some(5)
+    );
+
+    // A13: Uploading attachments in chat A and chat B, then sending in chat B removes only chat B's attachment.
+    assert!(runtime.send_command(CoreCommand::UploadAttachment {
+        chat_id: chat_a,
+        filename: "a.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        bytes: b"aaaa".to_vec(),
+        mode: AttachmentUploadMode::File,
+    }));
+    assert!(runtime.send_command(CoreCommand::UploadAttachment {
+        chat_id: chat_b,
+        filename: "b.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        bytes: b"bbbb".to_vec(),
+        mode: AttachmentUploadMode::File,
+    }));
+    let snap = wait_for_snapshot(&mut rx, |s| s.pending_uploads.len() == 2).await;
+    let att_a = snap
+        .pending_uploads
+        .iter()
+        .find(|a| a.chat_id == chat_a)
+        .expect("chat A upload")
+        .id;
+    let att_b = snap
+        .pending_uploads
+        .iter()
+        .find(|a| a.chat_id == chat_b)
+        .expect("chat B upload")
+        .id;
+
+    assert!(runtime.send_command(CoreCommand::SendMessage {
+        chat_id: chat_b,
+        body: "with att b".to_string(),
+        reply_to_id: None,
+        attachment_ids: vec![att_b],
+    }));
+    let snap = wait_for_snapshot(&mut rx, |s| s.pending_uploads.len() == 1).await;
+    assert_eq!(snap.pending_uploads[0].id, att_a);
+    assert_eq!(snap.pending_uploads[0].chat_id, chat_a);
+}
+
+#[tokio::test]
+async fn cold_start_clears_secret_on_401_and_keeps_secret_on_transient_error() {
+    let alice_id = Uuid::new_v4();
+    let user = make_user(alice_id, "alice", "Alice");
+
+    // 1. 401 / SessionRevoked must delete the stale stored secret and preserve server_url.
+    let revoked_url = spawn_runtime_mock(RuntimeMockState {
+        user: user.clone(),
+        chats: Vec::new(),
+        history_messages: Vec::new(),
+        refresh_outcome: RefreshOutcome::Unauthorized,
+        get_messages_calls: Arc::new(AtomicUsize::new(0)),
+        mark_read_seq: Arc::new(AtomicI64::new(0)),
+        next_sent_seq: Arc::new(AtomicI64::new(1)),
+    })
+    .await;
+    let revoked_store = Arc::new(InMemorySecretStore::new());
+    seed_stored_session(&revoked_store, &revoked_url, alice_id);
+
+    let revoked_runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        revoked_store.clone(),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn runtime");
+    let mut rx = revoked_runtime.subscribe_snapshots();
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.auth_phase == AuthPhase::LoggedOut && s.auth_error.is_some()
+    })
+    .await;
+    assert_eq!(snap.server_url, revoked_url);
+    assert!(
+        AppState::load_stored_session(revoked_store.as_ref()).is_none(),
+        "stale secret must be deleted on 401 / SessionRevoked"
+    );
+
+    // 2. Transient 503 error must keep the stored secret and preserve server_url.
+    let transient_url = spawn_runtime_mock(RuntimeMockState {
+        user,
+        chats: Vec::new(),
+        history_messages: Vec::new(),
+        refresh_outcome: RefreshOutcome::TransientError,
+        get_messages_calls: Arc::new(AtomicUsize::new(0)),
+        mark_read_seq: Arc::new(AtomicI64::new(0)),
+        next_sent_seq: Arc::new(AtomicI64::new(1)),
+    })
+    .await;
+    let transient_store = Arc::new(InMemorySecretStore::new());
+    seed_stored_session(&transient_store, &transient_url, alice_id);
+
+    let transient_runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        transient_store.clone(),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn runtime");
+    let mut rx = transient_runtime.subscribe_snapshots();
+    let snap = wait_for_snapshot(&mut rx, |s| {
+        s.auth_phase == AuthPhase::LoggedOut && s.auth_error.is_some()
+    })
+    .await;
+    assert_eq!(snap.server_url, transient_url);
+    assert!(
+        AppState::load_stored_session(transient_store.as_ref()).is_some(),
+        "stored secret must NOT be deleted on transient network/5xx error"
     );
 }

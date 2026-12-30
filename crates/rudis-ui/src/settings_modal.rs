@@ -6,7 +6,7 @@
 //! - Admin tab (strictly gated on `me.is_admin == true`)
 
 use rudis_core::traits::{DeviceId, MediaDevice, VoiceMode};
-use rudis_core::ui_contract::{AppStateSnapshot, ClientSettingsView, CoreCommand};
+use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ClientSettingsView, CoreCommand};
 use rudis_draw::{Color, Rect, palette};
 use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserKind};
 use rudis_text::{Icon, TextStyle, TextSystem};
@@ -252,8 +252,29 @@ impl SettingsModalState {
         actions
     }
 
+    /// Resets session-bound state and sensitive fields (used on logout or account switch).
+    pub fn reset_session_state(&mut self) {
+        self.open = false;
+        self.active_tab = SettingsTab::Profile;
+        self.profile_display_name.set_value("");
+        self.upgrade_username.set_value("");
+        self.upgrade_password.set_value("");
+        self.upgrade_display_name.set_value("");
+        self.upgrade_error = None;
+        self.open_dropdown = None;
+        self.dragging_vad = false;
+        self.capturing_ptt_key = false;
+        self.admin_users_scroll.set_offset_dp(0.0, 1.0);
+        self.synced_user_id = None;
+        self.unfocus_all_inputs();
+    }
+
     /// Syncs state with a new snapshot; leaves `Admin` immediately if `is_admin` drops.
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
+        if snapshot.auth_phase != AuthPhase::Authenticated {
+            self.reset_session_state();
+            return;
+        }
         if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
             self.unfocus_all_inputs();
@@ -265,6 +286,12 @@ impl SettingsModalState {
         if let Some(me) = snapshot.me.as_ref()
             && self.synced_user_id != Some(me.id)
         {
+            if self.synced_user_id.is_some() {
+                self.upgrade_username.set_value("");
+                self.upgrade_password.set_value("");
+                self.upgrade_display_name.set_value("");
+                self.upgrade_error = None;
+            }
             self.synced_user_id = Some(me.id);
             self.profile_display_name.set_value(&me.display_name);
         }
@@ -355,7 +382,7 @@ impl SettingsModalState {
                 .admin_users_viewport_rect
                 .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
         {
-            self.admin_users_scroll.scroll_by(-*delta_y_dp, s);
+            self.admin_users_scroll.scroll_by(*delta_y_dp, s);
             return actions;
         }
 
@@ -466,6 +493,8 @@ impl SettingsModalState {
             .profile_logout_rect
             .is_some_and(|r| rect_contains(r, x_dp, y_dp))
         {
+            actions.extend(self.close(snapshot));
+            self.reset_session_state();
             actions.push(UiAction::Core(CoreCommand::Logout));
         } else if self
             .layout
