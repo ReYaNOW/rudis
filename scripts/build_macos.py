@@ -15,9 +15,11 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -48,6 +50,11 @@ ICON_PNG = ROOT / "assets" / "icon.png"
 DIST_DIR = ROOT / "dist" / "macos"
 TARGET_ARM64 = "aarch64-apple-darwin"
 TARGET_X86_64 = "x86_64-apple-darwin"
+MACOS_MANIFEST_TARGET_MAP: dict[str, str] = {
+    TARGET_ARM64: "macos-aarch64",
+    TARGET_X86_64: "macos-x86_64",
+    "universal2": "macos-universal",
+}
 
 
 def build_support_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -73,6 +80,7 @@ class BundleArtifacts:
     app: Path
     dmg: Path | None
     notarization_upload: Path | None
+    update_zip: Path | None = None
 
 
 def log(message: str) -> None:
@@ -518,6 +526,47 @@ def create_notarization_zip(app: Path, version: str, architecture_label: str) ->
     return archive
 
 
+def create_update_zip(
+    app: Path,
+    version: str,
+    architecture_label: str,
+    *,
+    output_dir: Path = DIST_DIR,
+) -> Path:
+    archive = output_dir / f"{APP_NAME}-{version}-{architecture_label}.zip"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if archive.exists():
+        archive.unlink()
+    if sys.platform == "darwin":
+        require_commands(["ditto"])
+        with tempfile.TemporaryDirectory(prefix="rudis-update-zip-") as directory:
+            staged_app = Path(directory) / f"{APP_NAME}.app"
+            shutil.copytree(app, staged_app, symlinks=True)
+            run(["ditto", "-c", "-k", "--keepParent", "--norsrc", staged_app, archive])
+    else:
+        with zipfile.ZipFile(
+            archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as output:
+            for path in sorted(app.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(app)
+                arcname = f"{APP_NAME}.app/{rel.as_posix()}"
+                info = zipfile.ZipInfo(arcname)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                if rel.parts[:2] == ("Contents", "MacOS") or os.access(path, os.X_OK):
+                    mode = 0o755
+                else:
+                    mode = 0o644
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                output.writestr(info, path.read_bytes())
+    if not archive.is_file():
+        raise BuildError(f"failed to create update archive: {archive}")
+    if os.name == "posix":
+        os.chmod(archive, 0o644)
+    return archive
+
+
 def notarize(
     artifact: Path,
     *,
@@ -571,13 +620,20 @@ def package_bundle(
     if notary_profile:
         upload = create_notarization_zip(app, version, architecture_label)
         notarize(upload, profile=notary_profile, staple_target=app)
+    update_zip = create_update_zip(app, version, architecture_label)
+    log(f"Update ZIP SHA-256: {artifact_digest(update_zip)}")
     if create_disk_image:
         dmg = create_dmg(app, version, architecture_label)
         if notary_profile:
             notarize(dmg, profile=notary_profile, staple_target=dmg)
         log(f"DMG SHA-256: {artifact_digest(dmg)}")
     verify_gatekeeper(app, required=notary_profile is not None)
-    return BundleArtifacts(app=app, dmg=dmg, notarization_upload=upload)
+    return BundleArtifacts(
+        app=app,
+        dmg=dmg,
+        notarization_upload=upload,
+        update_zip=update_zip,
+    )
 
 
 def self_test() -> None:
@@ -602,6 +658,15 @@ def self_test() -> None:
         raise BuildError("native x86_64 target selection failed")
     if targets_for_architecture("universal") != [TARGET_ARM64, TARGET_X86_64]:
         raise BuildError("Universal 2 target selection failed")
+    expected_manifest_map = {
+        TARGET_ARM64: "macos-aarch64",
+        TARGET_X86_64: "macos-x86_64",
+        "universal2": "macos-universal",
+    }
+    if MACOS_MANIFEST_TARGET_MAP != expected_manifest_map:
+        raise BuildError(
+            f"MACOS_MANIFEST_TARGET_MAP mismatch: {MACOS_MANIFEST_TARGET_MAP!r}"
+        )
     if cargo_test_command(TARGET_ARM64) != [
         "cargo",
         "test",
@@ -731,6 +796,43 @@ def self_test() -> None:
             ):
                 raise BuildError(
                     f"target_binary_path (worker) self-test failed for {label}"
+                )
+
+        write_info_plist(fake_app / "Contents" / "Info.plist", version, "12.0")
+        dist_root = root / "dist"
+        update_zip = create_update_zip(
+            fake_app, version, TARGET_ARM64, output_dir=dist_root
+        )
+        expected_zip_name = f"{APP_NAME}-{version}-{TARGET_ARM64}.zip"
+        if update_zip.name != expected_zip_name or not update_zip.is_file():
+            raise BuildError(f"unexpected update ZIP path: {update_zip}")
+        with zipfile.ZipFile(update_zip, "r") as zf:
+            names = zf.namelist()
+            if any(
+                name.startswith("__MACOSX/") or "/__MACOSX/" in name for name in names
+            ):
+                raise BuildError(f"update ZIP must not contain __MACOSX: {names!r}")
+            if not names or not all(name.startswith(f"{APP_NAME}.app/") for name in names):
+                raise BuildError(
+                    f"update ZIP entries must live under {APP_NAME}.app/: {names!r}"
+                )
+            expected_binaries = (
+                f"{APP_NAME}.app/Contents/MacOS/{APP_NAME}",
+                f"{APP_NAME}.app/Contents/MacOS/{MEDIA_WORKER_BIN_NAME}",
+            )
+            for entry in expected_binaries:
+                if entry not in names:
+                    raise BuildError(f"update ZIP missing binary entry: {entry}")
+                entry_mode = (zf.getinfo(entry).external_attr >> 16) & 0o777
+                if entry_mode != 0o755:
+                    raise BuildError(
+                        f"update ZIP binary {entry} mode expected 0o755, got {oct(entry_mode)}"
+                    )
+        if os.name == "posix":
+            zip_mode = stat.S_IMODE(update_zip.stat().st_mode)
+            if zip_mode != 0o644:
+                raise BuildError(
+                    f"update ZIP permissions expected 0o644, got {oct(zip_mode)}"
                 )
     build_plan_self_test()
     log("self-test passed")
@@ -892,6 +994,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         notary_profile=args.notary_profile,
     )
     log(f"app bundle: {artifacts.app}")
+    if artifacts.update_zip is not None:
+        log(f"update archive: {artifacts.update_zip}")
     if artifacts.dmg is not None:
         log(f"disk image: {artifacts.dmg}")
     if plan.run_after_build:

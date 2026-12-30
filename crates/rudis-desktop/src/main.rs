@@ -1,5 +1,6 @@
 mod gl_runtime;
 mod platform_bridges;
+mod update_bridge;
 
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
@@ -10,9 +11,10 @@ use platform_bridges::{
     register_pending_save,
 };
 use rudis_core::ui_contract::CoreCommand;
-use rudis_core::{CoreRuntime, StateStorage};
+use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
+use rudis_platform::updater::PreparedUpdate;
 use rudis_platform::{Clipboard, ExternalRequestLog, ExternalRequestSink};
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
 use rudis_ui::{
@@ -25,6 +27,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use update_bridge::{
+    CloseAction, DesktopConfig, DesktopLaunchMode, PlatformUpdateInstaller, decide_close_action,
+    parse_cli_args, should_ignore_tray_quit,
+};
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
 use winit::event::{
@@ -34,8 +40,6 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode as WinitPhysicalKey, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, UserAttentionType, WindowId};
 
-const DEFAULT_WIDTH: f64 = 1120.0;
-const DEFAULT_HEIGHT: f64 = 720.0;
 const DEFAULT_UI_ZOOM: f32 = 1.07;
 const MIN_UI_ZOOM: f32 = 0.85;
 const MAX_UI_ZOOM: f32 = 1.50;
@@ -45,71 +49,6 @@ const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Debug, PartialEq)]
-struct DesktopConfig {
-    smoke_exit_ms: Option<u64>,
-    width: f64,
-    height: f64,
-}
-
-impl Default for DesktopConfig {
-    fn default() -> Self {
-        Self {
-            smoke_exit_ms: None,
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-        }
-    }
-}
-
-fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<DesktopConfig, String> {
-    let mut config = DesktopConfig::default();
-    let mut iter = args.into_iter();
-    let _program = iter.next();
-
-    while let Some(arg) = iter.next() {
-        if arg == "--smoke-exit-ms" {
-            let value = iter
-                .next()
-                .ok_or_else(|| "--smoke-exit-ms requires a millisecond value".to_string())?;
-            let ms = value
-                .parse::<u64>()
-                .map_err(|_| format!("invalid --smoke-exit-ms value: {value}"))?;
-            config.smoke_exit_ms = Some(ms);
-        } else if let Some(value) = arg.strip_prefix("--smoke-exit-ms=") {
-            let ms = value
-                .parse::<u64>()
-                .map_err(|_| format!("invalid --smoke-exit-ms value: {value}"))?;
-            config.smoke_exit_ms = Some(ms);
-        } else if arg == "--help" || arg == "-h" {
-            return Err("Usage: rudis-desktop [--smoke-exit-ms <milliseconds>]".to_string());
-        } else {
-            return Err(format!("unknown argument: {arg}"));
-        }
-    }
-
-    Ok(config)
-}
-
-/// Decision made on `WindowEvent::CloseRequested`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseAction {
-    MinimizeToTray,
-    Exit,
-}
-
-/// Decides whether closing the window hides it to the system tray or exits cleanly.
-///
-/// If `minimize_to_tray` is enabled but no OS tray is available, the application exits
-/// cleanly instead of hiding the window with no way to restore it.
-fn decide_close_action(minimize_to_tray: bool, tray_available: bool) -> CloseAction {
-    if minimize_to_tray && tray_available {
-        CloseAction::MinimizeToTray
-    } else {
-        CloseAction::Exit
-    }
-}
 
 /// Inputs driving the `winit` event loop [`ControlFlow`] policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -607,6 +546,7 @@ struct RudisDesktopApp {
     next_cursor_tick: Option<Instant>,
     smoke_deadline: Option<Instant>,
     rendered_frames: u64,
+    pending_update: Option<PreparedUpdate>,
     exit_error: Option<String>,
 }
 
@@ -663,6 +603,7 @@ impl RudisDesktopApp {
             next_cursor_tick: None,
             smoke_deadline: None,
             rendered_frames: 0,
+            pending_update: None,
             exit_error: None,
         }
     }
@@ -771,6 +712,9 @@ impl RudisDesktopApp {
                 UiAction::OpenUrl(url) => {
                     self.spawn_open_url(url);
                 }
+                UiAction::RevealPath(path) => {
+                    self.spawn_reveal_path(path);
+                }
                 UiAction::MinimizeToTray => {
                     self.minimize_to_tray_or_exit(event_loop);
                 }
@@ -856,9 +800,28 @@ impl RudisDesktopApp {
             });
     }
 
+    fn spawn_reveal_path(&self, path: String) {
+        let sink: ExternalRequestSink = self.requests_log.sink().clone();
+        let _ = thread::Builder::new()
+            .name("rudis-reveal-path".to_string())
+            .spawn(move || {
+                if let Err(error) = rudis_platform::reveal_path(&sink, Path::new(&path)) {
+                    tracing::warn!("Rudis reveal_path failed for {path}: {error}");
+                }
+            });
+    }
+
     fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
-        let minimize_enabled = self.ui.snapshot().settings.minimize_to_tray;
-        match decide_close_action(minimize_enabled, self.tray_available()) {
+        self.sync_snapshot_from_core();
+        let snapshot = self.ui.snapshot();
+        let minimize_enabled = snapshot.settings.minimize_to_tray;
+        match decide_close_action(
+            minimize_enabled,
+            self.tray_available(),
+            snapshot.auth_phase,
+            &snapshot.update,
+        ) {
+            CloseAction::Ignore => {}
             CloseAction::MinimizeToTray => {
                 if let Some(runtime) = self.runtime.as_ref()
                     && let Some(native) = runtime.window.native()
@@ -884,6 +847,10 @@ impl RudisDesktopApp {
             match cmd {
                 TrayCommand::ShowWindow => self.restore_from_tray(),
                 TrayCommand::Quit => {
+                    self.sync_snapshot_from_core();
+                    if should_ignore_tray_quit(&self.ui.snapshot().update) {
+                        continue;
+                    }
                     event_loop.exit();
                     return true;
                 }
@@ -1001,6 +968,10 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopUserEvent) {
         match event {
+            DesktopUserEvent::RestartForUpdate(prepared) => {
+                self.pending_update = Some(prepared);
+                event_loop.exit();
+            }
             DesktopUserEvent::Shutdown => {
                 // Guaranteed clean exit on SIGTERM/SIGINT regardless of minimize_to_tray.
                 event_loop.exit();
@@ -1332,30 +1303,19 @@ fn init_tracing() {
         .try_init();
 }
 
-fn main() -> std::process::ExitCode {
-    rudis_platform::configure_allocator();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+enum DesktopSessionOutcome {
+    Exited,
+    RestartForUpdate(PreparedUpdate),
+    Failed(String),
+}
 
-    if let Some(root) = std::env::var_os("RUDIS_APP_ROOT").filter(|v| !v.is_empty()) {
-        let _ = rudis_platform::set_app_root_override(PathBuf::from(root));
-    }
-
-    init_tracing();
-    rudis_platform::initialize_gui_application();
-
-    let config = match parse_cli_args(std::env::args()) {
-        Ok(config) => config,
-        Err(message) => {
-            eprintln!("{message}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
+fn run_desktop_session(config: DesktopConfig) -> DesktopSessionOutcome {
     let event_loop = match EventLoop::<DesktopUserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
-            eprintln!("Rudis failed to create event loop: {error}");
-            return std::process::ExitCode::FAILURE;
+            return DesktopSessionOutcome::Failed(format!(
+                "Rudis failed to create event loop: {error}"
+            ));
         }
     };
 
@@ -1368,27 +1328,136 @@ fn main() -> std::process::ExitCode {
     let media = create_media_engine();
     let notifications = Arc::new(PlatformNotificationSink::new(proxy.clone()));
     let waker = Arc::new(EventLoopUiWaker::new(proxy.clone()));
+    let update_installer = Arc::new(PlatformUpdateInstaller::new(proxy.clone()));
+    let core_config = CoreRuntimeConfig::for_desktop(update_installer);
 
-    let core = match CoreRuntime::new(storage, secret_store, media, notifications, waker) {
+    let core = match CoreRuntime::with_config(
+        storage,
+        secret_store,
+        media,
+        notifications,
+        waker,
+        core_config,
+    ) {
         Ok(core) => core,
         Err(error) => {
-            eprintln!("Rudis failed to start core runtime: {error}");
-            return std::process::ExitCode::FAILURE;
+            return DesktopSessionOutcome::Failed(format!(
+                "Rudis failed to start core runtime: {error}"
+            ));
         }
     };
 
     let mut app = RudisDesktopApp::new(config, core, storage_root, proxy);
     if let Err(error) = event_loop.run_app(&mut app) {
-        eprintln!("Rudis event loop error: {error}");
-        return std::process::ExitCode::FAILURE;
+        return DesktopSessionOutcome::Failed(format!("Rudis event loop error: {error}"));
     }
 
-    if let Some(error) = app.exit_error {
-        eprintln!("{error}");
-        return std::process::ExitCode::FAILURE;
+    if let Some(error) = app.exit_error.take() {
+        return DesktopSessionOutcome::Failed(error);
     }
 
-    std::process::ExitCode::SUCCESS
+    if let Some(prepared) = app.pending_update.take() {
+        return DesktopSessionOutcome::RestartForUpdate(prepared);
+    }
+
+    DesktopSessionOutcome::Exited
+}
+
+fn main() -> std::process::ExitCode {
+    rudis_platform::configure_allocator();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    if let Some(root) = std::env::var_os("RUDIS_APP_ROOT").filter(|v| !v.is_empty()) {
+        let _ = rudis_platform::set_app_root_override(PathBuf::from(root));
+    }
+
+    init_tracing();
+
+    let launch_mode = match parse_cli_args(std::env::args_os()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("{message}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let config = match launch_mode {
+        DesktopLaunchMode::ApplyUpdate {
+            source_dir,
+            target_dir,
+            wait_stdin,
+            relaunch,
+        } => {
+            return match rudis_platform::updater::run_apply_update_cli(
+                &source_dir,
+                &target_dir,
+                wait_stdin,
+                relaunch,
+            ) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!("Rudis --apply-update failed: {error}");
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        DesktopLaunchMode::ApplyInstaller {
+            installer,
+            target_dir,
+            wait_stdin,
+            relaunch,
+        } => {
+            return match rudis_platform::updater::run_apply_installer_cli(
+                &installer,
+                &target_dir,
+                wait_stdin,
+                relaunch,
+            ) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!("Rudis --apply-installer failed: {error}");
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        DesktopLaunchMode::Normal {
+            config,
+            cleanup_update,
+        } => {
+            if let Some(stage_dir) = cleanup_update {
+                let _ = thread::Builder::new()
+                    .name("rudis-update-cleanup".to_string())
+                    .spawn(move || {
+                        if let Err(error) =
+                            rudis_platform::updater::run_cleanup_update_cli(&stage_dir)
+                        {
+                            tracing::warn!("Rudis --cleanup-update failed: {error}");
+                        }
+                    });
+            }
+            config
+        }
+    };
+
+    rudis_platform::initialize_gui_application();
+
+    match run_desktop_session(config) {
+        DesktopSessionOutcome::Exited => std::process::ExitCode::SUCCESS,
+        DesktopSessionOutcome::RestartForUpdate(prepared) => {
+            if let Err(error) = rudis_platform::updater::finalize_and_restart(prepared) {
+                tracing::error!("Rudis finalize_and_restart failed: {error}");
+                eprintln!("Rudis failed to restart for update: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        DesktopSessionOutcome::Failed(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

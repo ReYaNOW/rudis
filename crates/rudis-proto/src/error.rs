@@ -34,6 +34,8 @@ pub enum ErrorCode {
     CallAlreadyExists,
     CallNotActive,
     LivekitUnavailable,
+    UpdatesNotConfigured,
+    UpdateManifestInvalid,
 }
 
 impl ErrorCode {
@@ -49,7 +51,7 @@ impl ErrorCode {
             | Self::GuestDisabled
             | Self::UserDisabled
             | Self::NotMember => 403,
-            Self::NotFound => 404,
+            Self::NotFound | Self::UpdatesNotConfigured => 404,
             Self::Conflict
             | Self::UsernameTaken
             | Self::LastAdmin
@@ -60,7 +62,9 @@ impl ErrorCode {
             Self::PayloadTooLarge => 413,
             Self::RateLimited => 429,
             Self::InternalError => 500,
-            Self::ServiceUnavailable | Self::LivekitUnavailable => 503,
+            Self::ServiceUnavailable | Self::LivekitUnavailable | Self::UpdateManifestInvalid => {
+                503
+            }
         }
     }
 
@@ -91,6 +95,8 @@ impl ErrorCode {
         Self::CallAlreadyExists,
         Self::CallNotActive,
         Self::LivekitUnavailable,
+        Self::UpdatesNotConfigured,
+        Self::UpdateManifestInvalid,
     ];
 }
 
@@ -122,6 +128,8 @@ impl fmt::Display for ErrorCode {
             Self::CallAlreadyExists => "CALL_ALREADY_EXISTS",
             Self::CallNotActive => "CALL_NOT_ACTIVE",
             Self::LivekitUnavailable => "LIVEKIT_UNAVAILABLE",
+            Self::UpdatesNotConfigured => "UPDATES_NOT_CONFIGURED",
+            Self::UpdateManifestInvalid => "UPDATE_MANIFEST_INVALID",
         };
         f.write_str(s)
     }

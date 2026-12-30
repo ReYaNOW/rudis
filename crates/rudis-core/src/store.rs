@@ -20,7 +20,7 @@ use crate::traits::{SecretStore, StateStorage, StorageError};
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, ChatSummaryView,
     ClientSettingsView, ConnectionQuality, IncomingCallState, OutboxItemView, OutboxStatus,
-    WsConnectionState,
+    UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -397,6 +397,7 @@ pub struct AppState {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+    pub update: UpdateUiState,
 }
 
 impl Default for AppState {
@@ -454,6 +455,7 @@ impl AppState {
             last_created_invite_plaintext: None,
             secret_store_warning: None,
             online_user_ids: HashSet::new(),
+            update: UpdateUiState::Idle,
         }
     }
 
@@ -1099,6 +1101,7 @@ impl AppState {
             last_created_invite_plaintext: self.last_created_invite_plaintext.clone(),
             secret_store_warning: self.secret_store_warning.clone(),
             online_user_ids: self.online_user_ids.clone(),
+            update: self.update.clone(),
         }
     }
 

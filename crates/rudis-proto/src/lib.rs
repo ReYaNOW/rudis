@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod models;
+pub mod updates;
 pub mod validation;
 pub mod ws;
 
@@ -19,6 +20,11 @@ pub use models::{
     StartCallRequest, StartCallResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
     UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
     UserKind, UserSummaryDto, WsTicketResponse,
+};
+pub use updates::{
+    ALLOWED_TARGETS, AppVersion, LOCAL_ARTIFACT_PREFIX, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    MAX_RELEASE_NOTES_BYTES, ManifestValidationError, UpdateEvaluation, UpdateManifestDto,
+    UpdateTargetDto, evaluate_update, normalize_release_notes, validate_artifact_filename,
 };
 pub use validation::{
     DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MESSAGES_LIMIT, DEFAULT_SEARCH_LIMIT,
@@ -50,6 +56,10 @@ mod tests {
 
     #[test]
     fn error_code_serde_roundtrip() {
+        assert_eq!(ErrorCode::ALL.len(), 27);
+        assert_eq!(ErrorCode::UpdatesNotConfigured.http_status(), 404);
+        assert_eq!(ErrorCode::UpdateManifestInvalid.http_status(), 503);
+
         for &code in ErrorCode::ALL {
             let json = serde_json::to_string(&code).unwrap();
             let back: ErrorCode = serde_json::from_str(&json).unwrap();

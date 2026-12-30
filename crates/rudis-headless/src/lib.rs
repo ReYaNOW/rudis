@@ -7,8 +7,13 @@
 
 pub mod egl;
 pub mod layout_audit;
+pub mod update_scenes;
 
 pub use egl::HeadlessGl;
+pub use update_scenes::{
+    SceneFactory, UPDATE_SCENES, scene_update_downloading, scene_update_error,
+    scene_update_mandatory, scene_update_manual_action, scene_update_optional,
+};
 
 use rudis_core::traits::{MediaDevice, UiVideoFrame, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{
@@ -209,7 +214,7 @@ pub fn scene_auth_login() -> UiApp {
     let mut app = UiApp::new();
     app.apply_snapshot(AppStateSnapshot {
         auth_phase: AuthPhase::LoggedOut,
-        server_url: "https://chat.wexy-dev.ru".to_string(),
+        server_url: rudis_core::DEFAULT_SERVER_URL.to_string(),
         server_info: Some(ServerInfoDto {
             server_name: "Домашний сервер".to_string(),
             require_invite_code: false,
@@ -221,7 +226,7 @@ pub fn scene_auth_login() -> UiApp {
     });
     let auth = app.auth_screen_mut();
     auth.set_tab(AuthTab::Login);
-    auth.server_url.set_value("https://chat.wexy-dev.ru");
+    auth.server_url.set_value(rudis_core::DEFAULT_SERVER_URL);
     auth.username.set_value("reyan");
     auth.username.set_focused(false);
     auth.password.set_value("super-secret-pw");
@@ -1008,6 +1013,11 @@ pub const NAMED_SCENES: &[&str] = &[
     "settings-profile",
     "settings-notifications",
     "create-group",
+    "update-optional",
+    "update-mandatory",
+    "update-downloading",
+    "update-error",
+    "update-manual-action",
 ];
 
 /// Resolves a CLI scene name into a configured [`UiApp`] ready for offscreen rendering.
@@ -1031,6 +1041,11 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "settings-profile" => Ok(scene_settings_profile()),
         "settings-notifications" => Ok(scene_settings_notifications()),
         "create-group" => Ok(scene_create_group_modal()),
+        "update-optional" => Ok(scene_update_optional()),
+        "update-mandatory" => Ok(scene_update_mandatory()),
+        "update-downloading" => Ok(scene_update_downloading()),
+        "update-error" => Ok(scene_update_error()),
+        "update-manual-action" => Ok(scene_update_manual_action()),
         other => Err(format!(
             "unknown scene '{other}'; expected one of: {}",
             NAMED_SCENES.join(", ")

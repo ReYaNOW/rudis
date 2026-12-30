@@ -10,6 +10,7 @@ pub mod routes_auth;
 pub mod routes_calls;
 pub mod routes_chats;
 pub mod routes_messages;
+pub mod updates;
 pub mod ws_hub;
 
 use std::io::Read;
@@ -30,7 +31,9 @@ use sqlx::{PgPool, Row};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-pub use auth::{AdminUser, ApiJson, AppError, AuthUser, RateLimiter, SessionCache, UserRateScope};
+pub use auth::{
+    AdminUser, ApiJson, AppError, AuthUser, IpRateScope, RateLimiter, SessionCache, UserRateScope,
+};
 pub use config::{
     ConfigError, CryptoKeys, EventHub, IpCidr, LiveKitClient, NoopEventHub, NoopLiveKitClient,
     ServerConfig,
@@ -51,6 +54,7 @@ pub struct AppState {
     pub sessions: Arc<SessionCache>,
     pub rate_limiter: Arc<RateLimiter>,
     pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
+    pub manifest_cache: Arc<updates::ManifestCache>,
 }
 
 impl AppState {
@@ -63,6 +67,7 @@ impl AppState {
     ) -> Result<Self, ConfigError> {
         let keys = CryptoKeys::derive(&config.master_secret)?;
         let ws_hub = Arc::new(ws_hub::WsHub::new(pool.clone()));
+        updates::log_releases_dir_status(config.releases_dir.as_deref());
         Ok(Self {
             pool,
             config: Arc::new(config),
@@ -75,6 +80,7 @@ impl AppState {
             image_transcode_sem: Arc::new(tokio::sync::Semaphore::new(
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
+            manifest_cache: Arc::new(updates::ManifestCache::new()),
         })
     }
 
@@ -88,6 +94,7 @@ impl AppState {
     ) -> Result<Self, ConfigError> {
         let keys = CryptoKeys::derive(&config.master_secret)?;
         let events: Arc<dyn EventHub> = ws_hub.clone();
+        updates::log_releases_dir_status(config.releases_dir.as_deref());
         Ok(Self {
             pool,
             config: Arc::new(config),
@@ -100,6 +107,7 @@ impl AppState {
             image_transcode_sem: Arc::new(tokio::sync::Semaphore::new(
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
+            manifest_cache: Arc::new(updates::ManifestCache::new()),
         })
     }
 }
@@ -138,6 +146,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(routes_auth::healthz))
         .route("/readyz", get(routes_auth::readyz))
         .route("/api/v1/server/info", get(routes_auth::server_info))
+        .route("/api/v1/updates/manifest", get(updates::get_manifest))
+        .route(
+            "/api/v1/updates/artifacts/{filename}",
+            get(updates::download_artifact),
+        )
         .route("/api/v1/auth/register", post(routes_auth::register))
         .route("/api/v1/auth/guest", post(routes_auth::guest_login))
         .route("/api/v1/auth/login", post(routes_auth::login))

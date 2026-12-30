@@ -172,6 +172,62 @@ impl Default for ClientSettingsView {
     }
 }
 
+/// User-facing metadata for an offered application update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateOfferView {
+    pub current_version: String,
+    pub latest_version: String,
+    pub min_supported_version: Option<String>,
+    pub release_notes: Option<String>,
+    pub size_bytes: u64,
+    pub source_host: String,
+    pub download_host: String,
+    pub mandatory: bool,
+    pub can_switch_server: bool,
+}
+
+/// UI-visible state machine for the auto-update workflow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Available {
+        info: UpdateOfferView,
+        dismissed: bool,
+    },
+    MandatoryUnsupported {
+        current_version: String,
+        latest_version: String,
+        min_supported_version: Option<String>,
+        release_notes: Option<String>,
+        source_host: String,
+        can_switch_server: bool,
+    },
+    Downloading {
+        info: UpdateOfferView,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Verifying {
+        info: UpdateOfferView,
+    },
+    Installing {
+        info: UpdateOfferView,
+    },
+    ReadyToRestart {
+        info: UpdateOfferView,
+    },
+    ManualActionRequired {
+        info: UpdateOfferView,
+        message: String,
+        archive_path: Option<String>,
+    },
+    Failed {
+        info: UpdateOfferView,
+        message: String,
+    },
+}
+
 /// Complete immutable snapshot of client state consumed by `rudis-ui`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppStateSnapshot {
@@ -217,6 +273,7 @@ pub struct AppStateSnapshot {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+    pub update: UpdateUiState,
 }
 
 impl AppStateSnapshot {
@@ -418,4 +475,10 @@ pub enum CoreCommand {
     AdminDeleteUser {
         user_id: Uuid,
     },
+
+    // Auto-update
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    RetryUpdate,
+    DismissUpdate,
 }

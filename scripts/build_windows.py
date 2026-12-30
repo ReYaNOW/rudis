@@ -13,6 +13,7 @@ import argparse
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -249,7 +250,7 @@ def inno_setup_script(
         AppName={{#MyAppName}}
         AppVersion={{#MyAppVersion}}
         AppPublisher={{#MyAppPublisher}}
-        DefaultDirName={{localappdata}}\\Programs\\{APP_NAME}
+        DefaultDirName={{autopf}}\\{APP_NAME}
         DefaultGroupName={APP_NAME}
         DisableProgramGroupPage=yes
         OutputDir={output}
@@ -260,6 +261,7 @@ def inno_setup_script(
         SolidCompression=yes
         WizardStyle=modern
         PrivilegesRequired=lowest
+        PrivilegesRequiredOverridesAllowed=dialog commandline
         ArchitecturesAllowed=x64compatible
         ArchitecturesInstallIn64BitMode=x64compatible
         CloseApplications=yes
@@ -286,8 +288,8 @@ def inno_setup_script(
         Name: "{{autodesktop}}\\{APP_NAME}"; Filename: "{{app}}\\{{#MyAppExeName}}"; Tasks: desktopicon
 
         [Registry]
-        Root: HKCU; Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{BIN_NAME}.exe"; ValueType: string; ValueName: ""; ValueData: "{{app}}\\{{#MyAppExeName}}"; Flags: uninsdeletekey
-        Root: HKCU; Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{BIN_NAME}.exe"; ValueType: string; ValueName: "Path"; ValueData: "{{app}}"; Flags: uninsdeletekey
+        Root: HKA; Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{BIN_NAME}.exe"; ValueType: string; ValueName: ""; ValueData: "{{app}}\\{{#MyAppExeName}}"; Flags: uninsdeletekey
+        Root: HKA; Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{BIN_NAME}.exe"; ValueType: string; ValueName: "Path"; ValueData: "{{app}}"; Flags: uninsdeletekey
 
         [Run]
         Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "Launch {APP_NAME}"; Flags: nowait postinstall skipifsilent
@@ -779,6 +781,8 @@ def zip_portable(
         for path in sorted(portable.rglob("*")):
             if path.is_file():
                 output.write(path, Path(portable.name) / path.relative_to(portable))
+    if os.name == "posix":
+        os.chmod(archive, 0o644)
     return archive
 
 
@@ -892,7 +896,10 @@ def self_test() -> None:
             media_worker_exe=root / f"{MEDIA_WORKER_BIN_NAME}.exe",
         )
         required = [
+            f"DefaultDirName={{autopf}}\\{APP_NAME}",
             "PrivilegesRequired=lowest",
+            "PrivilegesRequiredOverridesAllowed=dialog commandline",
+            "Root: HKA",
             "App Paths",
             "UninstallDisplayIcon",
             f"AppId={APP_ID}",
@@ -901,6 +908,8 @@ def self_test() -> None:
         ]
         if not all(token in iss for token in required):
             raise BuildError("Inno Setup template self-test failed")
+        if "Root: HKCU" in iss or "[Code]" in iss:
+            raise BuildError("Inno Setup template contains forbidden directive")
 
         fake_exe = root / f"{BIN_NAME}.exe"
         fake_worker = root / f"{MEDIA_WORKER_BIN_NAME}.exe"
@@ -928,6 +937,12 @@ def self_test() -> None:
             raise BuildError(
                 f"portable ZIP missing expected binaries: {expected_zip_entries - names}"
             )
+        if os.name == "posix":
+            mode = stat.S_IMODE(archive.stat().st_mode)
+            if mode != 0o644:
+                raise BuildError(
+                    f"portable ZIP permissions expected 0o644, got {oct(mode)}"
+                )
 
         installation = root / "Visual Studio" / "18" / "BuildTools"
         vc_build = installation / "VC" / "Auxiliary" / "Build"

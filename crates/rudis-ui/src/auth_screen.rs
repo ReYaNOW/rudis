@@ -99,6 +99,7 @@ pub struct AuthScreenState {
     pub password: TextInput,
     pub local_error: Option<String>,
     pub probe_in_flight: bool,
+    pub user_edited_server_url: bool,
     last_probed_url: Option<String>,
     hovered_tab: Option<AuthTab>,
     submit_hovered: bool,
@@ -119,13 +120,15 @@ impl AuthScreenState {
         display_name.set_focused(true);
         Self {
             active_tab: AuthTab::Guest,
-            server_url: TextInput::single_line("https://chat.example.com"),
+            server_url: TextInput::single_line("https://rudis.wexy-dev.ru")
+                .with_value(rudis_core::DEFAULT_SERVER_URL),
             invite_code: TextInput::single_line("RUDIS-2026-HOME"),
             username: TextInput::single_line("username"),
             display_name,
             password: TextInput::single_line("••••••••••••").with_masked(true),
             local_error: None,
             probe_in_flight: false,
+            user_edited_server_url: false,
             last_probed_url: None,
             hovered_tab: None,
             submit_hovered: false,
@@ -155,16 +158,19 @@ impl AuthScreenState {
 
     /// Synchronizes local auth screen state with a fresh [`AppStateSnapshot`].
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
-        if self.server_url.value().is_empty() && !snapshot.server_url.trim().is_empty() {
+        let entered_authenticated = snapshot.auth_phase == AuthPhase::Authenticated;
+        let returned_from_authenticated = self.last_auth_phase == AuthPhase::Authenticated
+            && snapshot.auth_phase == AuthPhase::LoggedOut;
+        if returned_from_authenticated {
+            self.user_edited_server_url = false;
+        }
+        if !self.user_edited_server_url && !snapshot.server_url.trim().is_empty() {
             self.server_url.set_value(snapshot.server_url.trim());
             self.last_probed_url = normalize_server_url(self.server_url.value());
         }
         if snapshot.server_info.is_some() || snapshot.auth_error.is_some() {
             self.probe_in_flight = false;
         }
-        let entered_authenticated = snapshot.auth_phase == AuthPhase::Authenticated;
-        let returned_from_authenticated = self.last_auth_phase == AuthPhase::Authenticated
-            && snapshot.auth_phase == AuthPhase::LoggedOut;
         if entered_authenticated || returned_from_authenticated {
             self.clear_sensitive_fields();
         }
@@ -970,6 +976,7 @@ impl AuthScreenState {
         match url_out {
             TextInputOutcome::Changed => {
                 url_changed = true;
+                self.user_edited_server_url = true;
                 self.local_error = None;
             }
             TextInputOutcome::Submitted => submitted = true,

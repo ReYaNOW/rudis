@@ -1,6 +1,6 @@
 [package]
 name = "rudis-text"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Text shaping, paragraph layout, glyph atlas, fallback/emoji hooks, and vector icons for Rudis"
 

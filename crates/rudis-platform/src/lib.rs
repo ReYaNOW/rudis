@@ -9,6 +9,8 @@ pub mod process;
 pub mod secret_store;
 pub mod sound;
 pub mod tray;
+pub mod updater;
+mod updater_os;
 #[cfg(feature = "window")]
 pub mod window_host;
 #[cfg(windows)]
@@ -27,7 +29,7 @@ pub use process::{
     ManagedChild, ProcessOutputStream, ProcessTree, StreamedOutput, command_for_executable,
     configure_background_command, resolve_executable, run_command_output,
     run_command_output_cancelable, run_command_stdout_with, run_command_stdout_with_cancelable,
-    run_command_streaming_cancelable,
+    run_command_streaming_cancelable, spawn_detached, spawn_detached_with_stdin,
 };
 pub use secret_store::{
     delete_system_user_secret, load_system_user_secret, store_system_user_secret,

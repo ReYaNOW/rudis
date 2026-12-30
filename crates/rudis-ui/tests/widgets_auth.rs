@@ -281,6 +281,7 @@ fn auth_server_info_hides_invite_when_not_required() {
     assert!(app.auth_screen().layout().invite_code_rect.is_some());
 
     // Typing a valid server URL triggers ProbeServerInfo.
+    app.auth_screen_mut().server_url.set_value("");
     let url_rect = app.auth_screen().layout().server_url_rect;
     app.handle_event(UiInputEvent::MouseButton {
         button: MouseButtonKind::Left,
@@ -339,6 +340,7 @@ fn auth_displays_error_and_keyring_warning() {
     let vp = Viewport::new(2560, 1440, 1.333);
 
     // Negative validation: submitting with empty URL sets a visible local error.
+    app.auth_screen_mut().server_url.set_value("");
     let snap = app.snapshot().clone();
     assert!(
         app.auth_screen_mut()

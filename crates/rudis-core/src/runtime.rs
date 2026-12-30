@@ -4,12 +4,13 @@
 //! background ticks (`0%` idle CPU) and wakes the UI via [`UiWaker::wake`] strictly when
 //! state changes or a media event / video frame arrives.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
+    AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
     CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest,
     MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
     SearchMessagesQuery, SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest,
@@ -18,17 +19,22 @@ use rudis_proto::{
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+#[path = "runtime_update.rs"]
+mod runtime_update;
+
 use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::traits::{
-    FrameSink, MediaDevice, MediaEngine, MediaEvent, NotificationSink, SecretStore, StateStorage,
-    UiWaker, VoiceMode,
+    FrameSink, MediaDevice, MediaEngine, MediaEvent, NoopUpdateInstaller, NotificationSink,
+    SecretStore, StateStorage, UiWaker, UpdateInstaller, VoiceMode,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, CoreCommand, OutboxStatus,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
+
+use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, UpdateWorkerState};
 
 const SETTINGS_STORAGE_PATH: &str = "settings.json";
 const DEFAULT_DEVICE_LABEL: &str = "Rudis Desktop";
@@ -39,6 +45,10 @@ pub struct CoreRuntimeConfig {
     pub call_fsm: CallFsmConfig,
     pub ws_backoff: BackoffPolicy,
     pub device_label: String,
+    pub default_server_url: Option<String>,
+    pub current_version: AppVersion,
+    pub target_platform: String,
+    pub update_installer: Arc<dyn UpdateInstaller>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -47,6 +57,25 @@ impl Default for CoreRuntimeConfig {
             call_fsm: CallFsmConfig::default(),
             ws_backoff: BackoffPolicy::default(),
             device_label: DEFAULT_DEVICE_LABEL.to_string(),
+            default_server_url: None,
+            current_version: crate::current_app_version(),
+            target_platform: crate::current_target_platform(),
+            update_installer: Arc::new(NoopUpdateInstaller),
+        }
+    }
+}
+
+impl CoreRuntimeConfig {
+    /// Builds the desktop production configuration with [`crate::DEFAULT_SERVER_URL`]
+    /// and a platform [`UpdateInstaller`].
+    #[must_use]
+    pub fn for_desktop(installer: Arc<dyn UpdateInstaller>) -> Self {
+        Self {
+            default_server_url: Some(crate::DEFAULT_SERVER_URL.to_owned()),
+            current_version: crate::current_app_version(),
+            target_platform: crate::current_target_platform(),
+            update_installer: installer,
+            ..Self::default()
         }
     }
 }
@@ -98,6 +127,8 @@ impl CoreRuntime {
         }
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
+        } else if let Some(default_url) = config.default_server_url.as_ref() {
+            initial_state.server_url = default_url.clone();
         }
         let initial_snapshot = initial_state.snapshot();
 
@@ -128,10 +159,11 @@ impl CoreRuntime {
                             notifications,
                             waker: worker_waker,
                             snapshot_tx,
+                            cmd_rx,
                         },
                         config,
                     );
-                    worker.run(cmd_rx, shutdown_rx).await;
+                    worker.run(shutdown_rx).await;
                 });
             })
             .map_err(|err| format!("failed to spawn rudis-core thread: {err}"))?;
@@ -196,6 +228,7 @@ struct WorkerDeps {
     notifications: Arc<dyn NotificationSink>,
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
+    cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
 }
 
 struct CoreWorker {
@@ -206,8 +239,11 @@ struct CoreWorker {
     secret_store: Arc<dyn SecretStore>,
     media: Arc<dyn MediaEngine>,
     notifications: Arc<dyn NotificationSink>,
+    muted_notifications: RingtoneMutedNotificationSink,
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
+    cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+    deferred_cmds: VecDeque<CoreCommand>,
     http: Option<HttpClient>,
     ws_handle: Option<WsSyncHandle>,
     ws_rx: Option<mpsc::UnboundedReceiver<WsSyncEvent>>,
@@ -220,6 +256,7 @@ struct CoreWorker {
     window_focused: bool,
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
+    update: UpdateWorkerState,
 }
 
 impl CoreWorker {
@@ -234,9 +271,12 @@ impl CoreWorker {
             storage: deps.storage,
             secret_store: deps.secret_store,
             media: deps.media,
+            muted_notifications: RingtoneMutedNotificationSink(Arc::clone(&deps.notifications)),
             notifications: deps.notifications,
             waker: deps.waker,
             snapshot_tx: deps.snapshot_tx,
+            cmd_rx: deps.cmd_rx,
+            deferred_cmds: VecDeque::new(),
             http: None,
             ws_handle: None,
             ws_rx: None,
@@ -249,20 +289,29 @@ impl CoreWorker {
             window_focused: true,
             last_published_revision,
             last_unread_badge: None,
+            update: UpdateWorkerState::new(),
         }
     }
 
-    async fn run(
-        &mut self,
-        mut cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
+    async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
 
-        self.restore_stored_session().await;
+        if !self.run_startup_sequence(&mut shutdown_rx).await {
+            self.update.shutdown();
+            return;
+        }
 
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            if let Some(cmd) = self.deferred_cmds.pop_front() {
+                self.handle_command(cmd, &mut shutdown_rx).await;
+                continue;
+            }
+
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
             let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
             let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
@@ -275,10 +324,15 @@ impl CoreWorker {
                         break;
                     }
                 }
-                maybe_cmd = cmd_rx.recv() => {
+                maybe_cmd = self.cmd_rx.recv() => {
                     match maybe_cmd {
-                        Some(cmd) => self.handle_command(cmd).await,
+                        Some(cmd) => self.handle_command(cmd, &mut shutdown_rx).await,
                         None => break,
+                    }
+                }
+                maybe_update_ev = self.update.bg_event_rx.recv() => {
+                    if let Some(ev) = maybe_update_ev {
+                        self.handle_update_bg_event(ev).await;
                     }
                 }
                 maybe_tokens = self.token_refresh_rx.recv() => {
@@ -322,7 +376,12 @@ impl CoreWorker {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if self.call_fsm.on_incoming_timeout(self.notifications.as_ref(), &mut self.state) {
+                    let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                        &self.muted_notifications
+                    } else {
+                        self.notifications.as_ref()
+                    };
+                    if self.call_fsm.on_incoming_timeout(notif, &mut self.state) {
                         self.publish_snapshot();
                     }
                 }
@@ -333,12 +392,17 @@ impl CoreWorker {
                     }
                 } => {
                     if let Some(http) = self.http.clone() {
+                        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                            &self.muted_notifications
+                        } else {
+                            self.notifications.as_ref()
+                        };
                         let _ = self
                             .call_fsm
                             .refresh_active_token(
                                 &http,
                                 self.media.as_ref(),
-                                self.notifications.as_ref(),
+                                notif,
                                 &mut self.state,
                             )
                             .await;
@@ -358,6 +422,7 @@ impl CoreWorker {
             }
         }
 
+        self.update.shutdown();
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
         }
@@ -432,11 +497,16 @@ impl CoreWorker {
                     _ => Vec::new(),
                 };
                 self.state.apply_ws_sync_event(ev);
+                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                    &self.muted_notifications
+                } else {
+                    self.notifications.as_ref()
+                };
                 self.call_fsm
                     .on_hello_ack_calls(
                         &calls_snapshot,
                         self.media.as_ref(),
-                        self.notifications.as_ref(),
+                        notif,
                         &mut self.state,
                     )
                     .await;
@@ -465,13 +535,13 @@ impl CoreWorker {
                 self.state.apply_ws_sync_event(WsSyncEvent::Frame(frame));
 
                 if let Some(cf) = call_frame.as_ref() {
+                    let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                        &self.muted_notifications
+                    } else {
+                        self.notifications.as_ref()
+                    };
                     self.call_fsm
-                        .on_ws_frame(
-                            cf,
-                            self.media.as_ref(),
-                            self.notifications.as_ref(),
-                            &mut self.state,
-                        )
+                        .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                 }
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
@@ -535,12 +605,17 @@ impl CoreWorker {
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
         let http = self.http.clone();
+        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+            &self.muted_notifications
+        } else {
+            self.notifications.as_ref()
+        };
         self.call_fsm
             .on_media_event(
                 event,
                 http.as_ref(),
                 self.media.as_ref(),
-                self.notifications.as_ref(),
+                notif,
                 &mut self.state,
             )
             .await;
@@ -572,6 +647,42 @@ impl CoreWorker {
     // -----------------------------------------------------------------------
     // Shared helpers
     // -----------------------------------------------------------------------
+
+    fn drain_queued_auth_duplicates(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                CoreCommand::Login { .. }
+                | CoreCommand::Register { .. }
+                | CoreCommand::GuestLogin { .. } => {}
+                other => self.deferred_cmds.push_back(other),
+            }
+        }
+    }
+
+    async fn begin_pre_login_auth(
+        &mut self,
+        server_url: &str,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<HttpClient> {
+        if self.state.auth_phase != AuthPhase::LoggedOut {
+            return None;
+        }
+        self.state.auth_phase = AuthPhase::Authenticating;
+        self.state.auth_error = None;
+        self.state.server_url = server_url.to_string();
+        self.commit();
+
+        if self.pre_login_update_check(server_url, shutdown_rx).await
+            != PreLoginCheckResult::Proceed
+        {
+            if self.state.auth_phase == AuthPhase::Authenticating {
+                self.state.auth_phase = AuthPhase::LoggedOut;
+                self.commit();
+            }
+            return None;
+        }
+        self.begin_auth(server_url)
+    }
 
     fn begin_auth(&mut self, server_url: &str) -> Option<HttpClient> {
         self.state.auth_phase = AuthPhase::Authenticating;
@@ -619,17 +730,29 @@ impl CoreWorker {
                 return;
             }
         };
+        let rotated = StoredSession {
+            server_url: authed_server_url(&client),
+            user_id: stored.user_id,
+            session_id: tokens.session_id,
+            refresh_token: tokens.refresh_token.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&rotated) {
+            let _ = self.secret_store.save_secret(SESSION_SECRET_KEY, &bytes);
+        }
         let user = match client.get_me().await {
             Ok(user) => user,
             Err(err) => {
                 if err.is_unauthorized() || err.is_session_revoked() {
                     let _ = self.secret_store.delete_secret(SESSION_SECRET_KEY);
-                } else {
+                } else if let Some(latest) = client.tokens().await
+                    && (latest.refresh_token != rotated.refresh_token
+                        || latest.session_id != rotated.session_id)
+                {
                     let updated = StoredSession {
                         server_url: authed_server_url(&client),
                         user_id: stored.user_id,
-                        session_id: tokens.session_id,
-                        refresh_token: tokens.refresh_token.clone(),
+                        session_id: latest.session_id,
+                        refresh_token: latest.refresh_token,
                     };
                     if let Ok(bytes) = serde_json::to_vec(&updated) {
                         let _ = self.secret_store.save_secret(SESSION_SECRET_KEY, &bytes);
@@ -898,9 +1021,14 @@ impl CoreWorker {
     // CoreCommand dispatch
     // -----------------------------------------------------------------------
 
-    async fn handle_command(&mut self, command: CoreCommand) {
+    async fn handle_command(
+        &mut self,
+        command: CoreCommand,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
         match command {
             CoreCommand::ProbeServerInfo { server_url } => {
+                self.cancel_background_startup_checks();
                 if self.state.auth_phase == AuthPhase::Authenticated {
                     return;
                 }
@@ -927,50 +1055,50 @@ impl CoreWorker {
                 password,
                 invite_code,
             } => {
-                let Some(client) = self.begin_auth(&server_url) else {
-                    return;
-                };
-                let req = RegisterRequest {
-                    username,
-                    display_name,
-                    password,
-                    device_label: self.config.device_label.clone(),
-                    invite_code,
-                };
-                let res = client.register(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = RegisterRequest {
+                        username,
+                        display_name,
+                        password,
+                        device_label: self.config.device_label.clone(),
+                        invite_code,
+                    };
+                    let res = client.register(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Login {
                 server_url,
                 username,
                 password,
             } => {
-                let Some(client) = self.begin_auth(&server_url) else {
-                    return;
-                };
-                let req = LoginRequest {
-                    username,
-                    password,
-                    device_label: self.config.device_label.clone(),
-                };
-                let res = client.login(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = LoginRequest {
+                        username,
+                        password,
+                        device_label: self.config.device_label.clone(),
+                    };
+                    let res = client.login(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::GuestLogin {
                 server_url,
                 display_name,
                 invite_code,
             } => {
-                let Some(client) = self.begin_auth(&server_url) else {
-                    return;
-                };
-                let req = GuestLoginRequest {
-                    display_name,
-                    device_label: self.config.device_label.clone(),
-                    invite_code,
-                };
-                let res = client.guest_login(&req).await;
-                self.finish_auth(client, res).await;
+                if let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await {
+                    let req = GuestLoginRequest {
+                        display_name,
+                        device_label: self.config.device_label.clone(),
+                        invite_code,
+                    };
+                    let res = client.guest_login(&req).await;
+                    self.finish_auth(client, res).await;
+                }
+                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Logout => {
                 if let Some(handle) = self.ws_handle.take() {
@@ -1080,13 +1208,18 @@ impl CoreWorker {
             | CoreCommand::SetPttActive(_)
             | CoreCommand::SetPeerVolume { .. }) => {
                 let http = self.http.clone();
+                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                    &self.muted_notifications
+                } else {
+                    self.notifications.as_ref()
+                };
                 let should_persist = self
                     .call_fsm
                     .dispatch_command(
                         cmd,
                         http.as_ref(),
                         self.media.as_ref(),
-                        self.notifications.as_ref(),
+                        notif,
                         &mut self.state,
                     )
                     .await;
@@ -1149,6 +1282,10 @@ impl CoreWorker {
                 }
                 self.commit();
             }
+            CoreCommand::StartUpdateDownload => self.handle_start_update_download(),
+            CoreCommand::CancelUpdateDownload => self.handle_cancel_update_download(),
+            CoreCommand::RetryUpdate => self.handle_retry_update(shutdown_rx).await,
+            CoreCommand::DismissUpdate => self.handle_dismiss_update(),
             authed => {
                 let Some(http) = self.require_http() else {
                     return;

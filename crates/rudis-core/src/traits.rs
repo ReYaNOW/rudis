@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -216,9 +217,101 @@ pub trait UiWaker: Send + Sync + 'static {
     fn wake(&self);
 }
 
+/// Errors returned by [`UpdateInstaller`] and update HTTP operations.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum CoreUpdateError {
+    #[error("{0}")]
+    Message(String),
+}
+
+impl CoreUpdateError {
+    /// Creates a new [`CoreUpdateError`] with the given message.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+/// Kind of staged update artifact downloaded for installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreStagedArtifactKind {
+    ZipArchive,
+    WindowsInstaller,
+}
+
+/// Writability and elevation status of the current application install target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreUpdateTargetAccess {
+    Writable,
+    ReadOnlyRequiresElevation { install_dir: PathBuf },
+    Unsupported { reason: String },
+}
+
+/// Opaque platform-prepared update payload passed from `rudis-core` back to `rudis-desktop`.
+#[derive(Clone)]
+pub struct CorePreparedUpdate(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for CorePreparedUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorePreparedUpdate").finish_non_exhaustive()
+    }
+}
+
+/// Platform-independent update staging and installation bridge implemented by `rudis-desktop`.
+pub trait UpdateInstaller: Send + Sync + std::fmt::Debug + 'static {
+    fn check_install_target(&self) -> CoreUpdateTargetAccess;
+    fn staging_root(&self) -> Result<PathBuf, CoreUpdateError>;
+    fn prepare_update(
+        &self,
+        staged_archive: &Path,
+        kind: CoreStagedArtifactKind,
+        version: &str,
+    ) -> Result<CorePreparedUpdate, CoreUpdateError>;
+    fn take_last_update_error(&self) -> Option<String>;
+    fn cleanup_stale_staging(&self);
+    fn notify_restart_ready(&self, prepared: CorePreparedUpdate);
+}
+
 // ---------------------------------------------------------------------------
 // Test & headless mocks
 // ---------------------------------------------------------------------------
+
+/// No-op [`UpdateInstaller`] suitable for tests and headless runtimes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopUpdateInstaller;
+
+impl UpdateInstaller for NoopUpdateInstaller {
+    fn check_install_target(&self) -> CoreUpdateTargetAccess {
+        CoreUpdateTargetAccess::Unsupported {
+            reason: "updates are not configured for this runtime".to_string(),
+        }
+    }
+
+    fn staging_root(&self) -> Result<PathBuf, CoreUpdateError> {
+        Err(CoreUpdateError::new(
+            "updates are not configured for this runtime",
+        ))
+    }
+
+    fn prepare_update(
+        &self,
+        _staged_archive: &Path,
+        _kind: CoreStagedArtifactKind,
+        _version: &str,
+    ) -> Result<CorePreparedUpdate, CoreUpdateError> {
+        Err(CoreUpdateError::new(
+            "updates are not configured for this runtime",
+        ))
+    }
+
+    fn take_last_update_error(&self) -> Option<String> {
+        None
+    }
+
+    fn cleanup_stale_staging(&self) {}
+
+    fn notify_restart_ready(&self, _prepared: CorePreparedUpdate) {}
+}
 
 /// No-op [`NotificationSink`] suitable for headless and unit tests.
 #[derive(Debug, Default)]

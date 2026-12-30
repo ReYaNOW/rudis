@@ -1,32 +1,203 @@
 use super::*;
+use rudis_core::ui_contract::{AuthPhase, UpdateOfferView, UpdateUiState};
 use rudis_draw::{Rect, palette};
+
+fn sample_offer(mandatory: bool) -> UpdateOfferView {
+    UpdateOfferView {
+        current_version: "0.1.0".to_string(),
+        latest_version: "0.2.0".to_string(),
+        min_supported_version: mandatory.then(|| "0.2.0".to_string()),
+        release_notes: Some("Bug fixes".to_string()),
+        size_bytes: 18 * 1024 * 1024,
+        source_host: "rudis.wexy-dev.ru".to_string(),
+        download_host: "rudis.wexy-dev.ru".to_string(),
+        mandatory,
+        can_switch_server: true,
+    }
+}
 
 #[test]
 fn cli_args_parse_defaults_and_smoke_exit_forms() {
-    let default = parse_cli_args(["rudis-desktop".to_string()]).unwrap();
-    assert_eq!(default.smoke_exit_ms, None);
+    let default = parse_cli_args(["rudis-desktop"]).unwrap();
+    assert_eq!(
+        default,
+        DesktopLaunchMode::Normal {
+            config: DesktopConfig::default(),
+            cleanup_update: None,
+        }
+    );
 
-    let separate = parse_cli_args([
-        "rudis-desktop".to_string(),
-        "--smoke-exit-ms".to_string(),
-        "250".to_string(),
+    let separate = parse_cli_args(["rudis-desktop", "--smoke-exit-ms", "250"]).unwrap();
+    assert_eq!(
+        separate,
+        DesktopLaunchMode::Normal {
+            config: DesktopConfig {
+                smoke_exit_ms: Some(250),
+                ..DesktopConfig::default()
+            },
+            cleanup_update: None,
+        }
+    );
+
+    let inline = parse_cli_args(["rudis-desktop", "--smoke-exit-ms=0"]).unwrap();
+    assert_eq!(
+        inline,
+        DesktopLaunchMode::Normal {
+            config: DesktopConfig {
+                smoke_exit_ms: Some(0),
+                ..DesktopConfig::default()
+            },
+            cleanup_update: None,
+        }
+    );
+
+    assert!(parse_cli_args(["rudis-desktop", "--smoke-exit-ms"]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--smoke-exit-ms=abc"]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--unknown"]).is_err());
+}
+
+#[test]
+fn parse_cli_args_apply_update_and_apply_installer_modes() {
+    let apply_update = parse_cli_args([
+        "rudis-desktop",
+        "--apply-update",
+        "--wait-stdin",
+        "--source-dir",
+        "/tmp/stage-1",
+        "--target-dir",
+        "/opt/rudis",
+        "--relaunch",
     ])
     .unwrap();
-    assert_eq!(separate.smoke_exit_ms, Some(250));
+    assert_eq!(
+        apply_update,
+        DesktopLaunchMode::ApplyUpdate {
+            source_dir: PathBuf::from("/tmp/stage-1"),
+            target_dir: PathBuf::from("/opt/rudis"),
+            wait_stdin: true,
+            relaunch: true,
+        }
+    );
 
-    let inline =
-        parse_cli_args(["rudis-desktop".to_string(), "--smoke-exit-ms=0".to_string()]).unwrap();
-    assert_eq!(inline.smoke_exit_ms, Some(0));
+    let apply_installer = parse_cli_args([
+        "rudis-desktop",
+        "--apply-installer",
+        "--wait-stdin",
+        "--installer",
+        "C:\\cache\\updates\\stage\\Rudis-Setup.exe",
+        "--target-dir",
+        "C:\\Program Files\\Rudis",
+        "--relaunch",
+    ])
+    .unwrap();
+    assert_eq!(
+        apply_installer,
+        DesktopLaunchMode::ApplyInstaller {
+            installer: PathBuf::from("C:\\cache\\updates\\stage\\Rudis-Setup.exe"),
+            target_dir: PathBuf::from("C:\\Program Files\\Rudis"),
+            wait_stdin: true,
+            relaunch: true,
+        }
+    );
 
-    assert!(parse_cli_args(["rudis-desktop".to_string(), "--smoke-exit-ms".to_string()]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--apply-update"]).is_err());
     assert!(
         parse_cli_args([
-            "rudis-desktop".to_string(),
-            "--smoke-exit-ms=abc".to_string()
+            "rudis-desktop",
+            "--apply-update",
+            "--source-dir",
+            "/tmp/stage-1",
         ])
         .is_err()
     );
-    assert!(parse_cli_args(["rudis-desktop".to_string(), "--unknown".to_string()]).is_err());
+    assert!(
+        parse_cli_args([
+            "rudis-desktop",
+            "--apply-installer",
+            "--target-dir",
+            "/opt/rudis",
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "rudis-desktop",
+            "--apply-update",
+            "--apply-installer",
+            "--source-dir",
+            "/a",
+            "--installer",
+            "/b",
+            "--target-dir",
+            "/c",
+        ])
+        .is_err()
+    );
+
+    let err = parse_cli_args([
+        "rudis-desktop",
+        "--apply-update",
+        "--source-dir",
+        "/tmp/stage-1",
+        "--target-dir",
+        "/opt/rudis",
+        "--relaunch",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--wait-stdin"), "unexpected error: {err}");
+
+    let err = parse_cli_args([
+        "rudis-desktop",
+        "--apply-installer",
+        "--installer",
+        "C:\\cache\\updates\\stage\\Rudis-Setup.exe",
+        "--target-dir",
+        "C:\\Program Files\\Rudis",
+        "--relaunch",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--wait-stdin"), "unexpected error: {err}");
+}
+
+#[test]
+fn parse_cli_args_cleanup_update_and_smoke_exit_ms() {
+    let cleanup_with_smoke = parse_cli_args([
+        "rudis-desktop",
+        "--cleanup-update",
+        "/tmp/cache/updates/stage-1",
+        "--smoke-exit-ms",
+        "500",
+    ])
+    .unwrap();
+    assert_eq!(
+        cleanup_with_smoke,
+        DesktopLaunchMode::Normal {
+            config: DesktopConfig {
+                smoke_exit_ms: Some(500),
+                ..DesktopConfig::default()
+            },
+            cleanup_update: Some(PathBuf::from("/tmp/cache/updates/stage-1")),
+        }
+    );
+
+    let inline_cleanup = parse_cli_args([
+        "rudis-desktop",
+        "--cleanup-update=/tmp/cache/updates/stage-2",
+    ])
+    .unwrap();
+    assert_eq!(
+        inline_cleanup,
+        DesktopLaunchMode::Normal {
+            config: DesktopConfig::default(),
+            cleanup_update: Some(PathBuf::from("/tmp/cache/updates/stage-2")),
+        }
+    );
+
+    assert!(parse_cli_args(["rudis-desktop", "--cleanup-update"]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--cleanup-update="]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--wait-stdin"]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--relaunch"]).is_err());
+    assert!(parse_cli_args(["rudis-desktop", "--unknown-flag"]).is_err());
 }
 
 #[test]
@@ -109,10 +280,98 @@ fn control_flow_policy_waits_when_idle_and_wait_until_when_active() {
 
 #[test]
 fn close_requested_exits_when_tray_unavailable_even_if_minimize_enabled() {
-    assert_eq!(decide_close_action(true, true), CloseAction::MinimizeToTray);
-    assert_eq!(decide_close_action(true, false), CloseAction::Exit);
-    assert_eq!(decide_close_action(false, true), CloseAction::Exit);
-    assert_eq!(decide_close_action(false, false), CloseAction::Exit);
+    let idle = UpdateUiState::Idle;
+    assert_eq!(
+        decide_close_action(true, true, AuthPhase::Authenticated, &idle),
+        CloseAction::MinimizeToTray
+    );
+    assert_eq!(
+        decide_close_action(true, false, AuthPhase::Authenticated, &idle),
+        CloseAction::Exit
+    );
+    assert_eq!(
+        decide_close_action(false, true, AuthPhase::Authenticated, &idle),
+        CloseAction::Exit
+    );
+    assert_eq!(
+        decide_close_action(false, false, AuthPhase::Authenticated, &idle),
+        CloseAction::Exit
+    );
+}
+
+#[test]
+fn close_policy_blocks_during_verifying_and_installing() {
+    let verifying = UpdateUiState::Verifying {
+        info: sample_offer(false),
+    };
+    let installing = UpdateUiState::Installing {
+        info: sample_offer(true),
+    };
+    let downloading = UpdateUiState::Downloading {
+        info: sample_offer(false),
+        downloaded_bytes: 512,
+        total_bytes: 1024,
+    };
+    let ready = UpdateUiState::ReadyToRestart {
+        info: sample_offer(true),
+    };
+    let failed = UpdateUiState::Failed {
+        info: sample_offer(false),
+        message: "checksum mismatch".to_string(),
+    };
+
+    for state in [&verifying, &installing] {
+        assert_eq!(
+            decide_close_action(true, true, AuthPhase::Authenticated, state),
+            CloseAction::Ignore
+        );
+        assert_eq!(
+            decide_close_action(false, false, AuthPhase::LoggedOut, state),
+            CloseAction::Ignore
+        );
+        assert!(should_ignore_tray_quit(state));
+    }
+
+    for state in [&UpdateUiState::Idle, &downloading, &ready, &failed] {
+        assert!(!should_ignore_tray_quit(state));
+    }
+}
+
+#[test]
+fn close_policy_exits_without_tray_on_mandatory_logged_out_and_respects_minimize_to_tray() {
+    let mandatory_available = UpdateUiState::Available {
+        info: sample_offer(true),
+        dismissed: false,
+    };
+    let mandatory_unsupported = UpdateUiState::MandatoryUnsupported {
+        current_version: "0.1.0".to_string(),
+        latest_version: "0.2.0".to_string(),
+        min_supported_version: Some("0.2.0".to_string()),
+        release_notes: None,
+        source_host: "rudis.wexy-dev.ru".to_string(),
+        can_switch_server: true,
+    };
+    let optional_available = UpdateUiState::Available {
+        info: sample_offer(false),
+        dismissed: false,
+    };
+
+    assert_eq!(
+        decide_close_action(true, true, AuthPhase::LoggedOut, &mandatory_available),
+        CloseAction::Exit
+    );
+    assert_eq!(
+        decide_close_action(true, true, AuthPhase::LoggedOut, &mandatory_unsupported),
+        CloseAction::Exit
+    );
+    assert_eq!(
+        decide_close_action(true, true, AuthPhase::Authenticated, &optional_available),
+        CloseAction::MinimizeToTray
+    );
+    assert_eq!(
+        decide_close_action(false, true, AuthPhase::Authenticated, &optional_available),
+        CloseAction::Exit
+    );
 }
 
 #[test]

@@ -6,7 +6,30 @@ pub mod runtime;
 pub mod store;
 pub mod traits;
 pub mod ui_contract;
+pub mod updater;
 pub mod ws_sync;
+
+use rudis_proto::AppVersion;
+
+/// Default Rudis server URL used on the login screen and for startup update checks.
+pub const DEFAULT_SERVER_URL: &str = match option_env!("RUDIS_DEFAULT_SERVER_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "https://rudis.wexy-dev.ru",
+};
+
+/// Returns the compile-time application version parsed from `CARGO_PKG_VERSION`.
+#[must_use]
+pub fn current_app_version() -> AppVersion {
+    env!("CARGO_PKG_VERSION")
+        .parse()
+        .unwrap_or(AppVersion::new(0, 1, 0))
+}
+
+/// Returns the compile-time update target platform key (e.g. `linux-x86_64`, `macos-aarch64`).
+#[must_use]
+pub fn current_target_platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
 
 pub use call_fsm::{
     CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, DEFAULT_RINGING_TIMEOUT, DEFAULT_VAD_THRESHOLD_DB,
@@ -20,15 +43,17 @@ pub use store::{
     MAX_DECODED_IMAGE_COUNT, OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
 };
 pub use traits::{
-    BoxFuture, CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage,
-    JoinParams, MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine,
-    MockMediaSnapshot, NoopNotificationSink, NotificationSink, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, VideoSlot, VoiceMode,
+    BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess,
+    CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage, JoinParams,
+    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine, MockMediaSnapshot,
+    NoopNotificationSink, NoopUpdateInstaller, NotificationSink, SecretStore, SecretStoreError,
+    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot,
+    VoiceMode,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, IncomingCallState,
-    OutboxItemView, OutboxStatus, WsConnectionState,
+    OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,
