@@ -729,3 +729,146 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
         "camera toggle must be disabled when cameras list is empty"
     );
 }
+
+#[test]
+fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    snap.settings.ptt_key = "KeyV".to_string();
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(101),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // 1. KeyDown V -> open Settings modal -> KeyUp V must still release PTT.
+    let down_v = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        down_v,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    assert!(app.settings_modal().is_open());
+
+    let up_v = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        up_v,
+        vec![UiAction::Core(CoreCommand::SetPttActive(false))],
+        "KeyUp of held PTT key must emit SetPttActive(false) even when Settings modal is open"
+    );
+
+    // Close Settings modal (Escape) and verify next KeyDown V works (not suppressed as repeat).
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    assert!(!app.settings_modal().is_open());
+
+    let down_v_again = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        down_v_again,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))],
+        "subsequent KeyDown V after closing Settings must activate PTT again"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+
+    // 2. KeyDown M -> open Settings modal -> KeyUp M must clear mute_key_held.
+    let down_m = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(down_m, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
+
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Profile, &snap);
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    assert!(!app.settings_modal().is_open());
+
+    let down_m_again = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        down_m_again,
+        vec![UiAction::Core(CoreCommand::SetMuted(true))],
+        "subsequent KeyDown M after closing Settings must not be suppressed as repeat"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::M,
+        modifiers: Modifiers::default(),
+    });
+
+    // 3. KeyDown V -> open Search modal -> KeyUp V releases PTT.
+    let down_v_search = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        down_v_search,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+    app.members_search_mut().open_search();
+    assert!(app.members_search().has_open_modal());
+
+    let up_v_search = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        up_v_search,
+        vec![UiAction::Core(CoreCommand::SetPttActive(false))],
+        "KeyUp of held PTT key must release PTT even when Search modal is open"
+    );
+
+    // 4. KeyDown V -> open Settings modal -> FocusChanged(false) releases PTT.
+    app.members_search_mut().close_modal();
+    let down_v_blur = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        down_v_blur,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    let blur = app.handle_event(UiInputEvent::FocusChanged(false));
+    assert!(blur.contains(&UiAction::Core(CoreCommand::SetWindowFocused(false))));
+    assert!(blur.contains(&UiAction::Core(CoreCommand::SetPttActive(false))));
+}

@@ -210,7 +210,7 @@ pub struct UiApp {
     video_textures: VideoTexturePool,
     viewport: Viewport,
     window_focused: bool,
-    ptt_key_held: bool,
+    ptt_key_held: Option<KeyCode>,
     mute_key_held: bool,
     scratch_text: TextSystem,
 }
@@ -241,7 +241,7 @@ impl UiApp {
             video_textures: VideoTexturePool::new(),
             viewport: Viewport::new(1280, 720, 1.0),
             window_focused: true,
-            ptt_key_held: false,
+            ptt_key_held: None,
             mute_key_held: false,
             scratch_text: TextSystem::without_fallback(),
         }
@@ -327,8 +327,13 @@ impl UiApp {
         self.chat_feed.sync_from_snapshot(&snapshot);
         self.call_panel.sync_from_snapshot(&snapshot);
         self.settings_modal.sync_from_snapshot(&snapshot);
-        if !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. }) {
-            self.ptt_key_held = false;
+        if snapshot.auth_phase != AuthPhase::Authenticated
+            || !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
+        {
+            self.ptt_key_held = None;
+        }
+        if snapshot.auth_phase != AuthPhase::Authenticated {
+            self.mute_key_held = false;
         }
         self.snapshot = snapshot;
     }
@@ -355,8 +360,7 @@ impl UiApp {
             self.window_focused = focused;
             actions.push(UiAction::Core(CoreCommand::SetWindowFocused(focused)));
             if !focused {
-                if self.ptt_key_held {
-                    self.ptt_key_held = false;
+                if self.ptt_key_held.take().is_some() {
                     actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
                 }
                 self.mute_key_held = false;
@@ -371,6 +375,11 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(auth_actions);
+            return actions;
+        }
+
+        // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
+        if self.handle_hotkey_key_up(&event, &mut actions) {
             return actions;
         }
 
@@ -506,57 +515,60 @@ impl UiApp {
         actions
     }
 
+    fn handle_hotkey_key_up(&mut self, event: &UiInputEvent, actions: &mut Vec<UiAction>) -> bool {
+        let UiInputEvent::KeyUp { key, .. } = event else {
+            return false;
+        };
+        let mut consumed = false;
+        if self.ptt_key_held == Some(*key) {
+            self.ptt_key_held = None;
+            actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
+            consumed = true;
+        }
+        if self.mute_key_held && *key == KeyCode::M {
+            self.mute_key_held = false;
+            consumed = true;
+        }
+        consumed
+    }
+
     fn handle_in_focus_hotkeys(
         &mut self,
         event: &UiInputEvent,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        match event {
-            UiInputEvent::KeyDown { key, modifiers } => {
-                if !self.window_focused
-                    || self.is_any_text_input_focused()
-                    || self.members_search.has_open_modal()
-                    || self.chat_feed.has_blocking_overlay()
-                {
-                    return false;
-                }
-                if matches!(
-                    self.snapshot.settings.voice_mode,
-                    VoiceMode::PushToTalk { .. }
-                ) && key_matches_binding(*key, &self.snapshot.settings.ptt_key)
-                    && !modifiers.primary()
-                    && !modifiers.alt
-                {
-                    if !self.ptt_key_held {
-                        self.ptt_key_held = true;
-                        actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
-                    }
-                    return true;
-                }
-                if *key == KeyCode::M && !modifiers.alt {
-                    if !self.mute_key_held {
-                        self.mute_key_held = true;
-                        let muted = self.snapshot.active_call.as_ref().is_some_and(|c| c.muted);
-                        actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
-                    }
-                    return true;
-                }
-                false
-            }
-            UiInputEvent::KeyUp { key, .. } => {
-                if self.ptt_key_held && key_matches_binding(*key, &self.snapshot.settings.ptt_key) {
-                    self.ptt_key_held = false;
-                    actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
-                    return true;
-                }
-                if self.mute_key_held && *key == KeyCode::M {
-                    self.mute_key_held = false;
-                    return true;
-                }
-                false
-            }
-            _ => false,
+        let UiInputEvent::KeyDown { key, modifiers } = event else {
+            return false;
+        };
+        if !self.window_focused
+            || self.is_any_text_input_focused()
+            || self.members_search.has_open_modal()
+            || self.chat_feed.has_blocking_overlay()
+        {
+            return false;
         }
+        if matches!(
+            self.snapshot.settings.voice_mode,
+            VoiceMode::PushToTalk { .. }
+        ) && key_matches_binding(*key, &self.snapshot.settings.ptt_key)
+            && !modifiers.primary()
+            && !modifiers.alt
+        {
+            if self.ptt_key_held.is_none() {
+                self.ptt_key_held = Some(*key);
+                actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
+            }
+            return true;
+        }
+        if *key == KeyCode::M && !modifiers.alt {
+            if !self.mute_key_held {
+                self.mute_key_held = true;
+                let muted = self.snapshot.active_call.as_ref().is_some_and(|c| c.muted);
+                actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
+            }
+            return true;
+        }
+        false
     }
 
     fn split_center_column(&self, center_rect: Rect) -> (Rect, Rect) {
