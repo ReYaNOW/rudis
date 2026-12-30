@@ -1,19 +1,44 @@
 mod gl_runtime;
+mod platform_bridges;
 
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
-use rudis_draw::{DrawList, Executor, GradientDir, Rect, palette};
-use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use platform_bridges::{
+    DesktopUserEvent, EventLoopUiWaker, PlatformNotificationSink, PlatformSecretStore,
+    PlatformStateStorage, create_media_engine,
+};
+use rudis_core::ui_contract::{AttachmentLoadState, CoreCommand};
+use rudis_core::{CoreRuntime, StateStorage};
+use rudis_draw::{DrawList, Executor};
+use rudis_platform::tray::{TrayCommand, TrayHandle};
+use rudis_platform::{Clipboard, ExternalRequestLog, ExternalRequestSink};
+use rudis_text::{IconRasterizer, TextSystem};
+use rudis_ui::{
+    ElementState as UiElementState, FilePickMode, KeyCode as UiKeyCode, Modifiers, MouseButtonKind,
+    UiAction, UiApp, UiInputEvent, Viewport,
+};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::WindowId;
+use winit::event::{
+    ElementState as WinitElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode as WinitPhysicalKey, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{UserAttentionType, WindowId};
 
 const DEFAULT_WIDTH: f64 = 1120.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
+const SCROLL_LINE_STEP_DP: f32 = 40.0;
+const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const TRAY_HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq)]
 struct DesktopConfig {
@@ -61,130 +86,616 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<DesktopConfi
     Ok(config)
 }
 
-/// Records a dark Stage 0 placeholder frame into `list` (in dp, scaled to
-/// physical pixels by `DrawList`).
-fn render_placeholder_frame(
-    list: &mut DrawList,
-    text: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    width: u32,
-    height: u32,
-    scale: f32,
-) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
+/// Decision made on `WindowEvent::CloseRequested`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    MinimizeToTray,
+    Exit,
+}
+
+/// Decides whether closing the window hides it to the system tray or exits cleanly.
+///
+/// If `minimize_to_tray` is enabled but no OS tray is available, the application exits
+/// cleanly instead of hiding the window with no way to restore it.
+fn decide_close_action(minimize_to_tray: bool, tray_available: bool) -> CloseAction {
+    if minimize_to_tray && tray_available {
+        CloseAction::MinimizeToTray
     } else {
-        1.0
+        CloseAction::Exit
+    }
+}
+
+/// Inputs driving the `winit` event loop [`ControlFlow`] policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlFlowInputs {
+    active_video: bool,
+    active_call: bool,
+    cursor_blink_active: bool,
+    next_timer: Option<Instant>,
+    smoke_deadline: Option<Instant>,
+}
+
+/// Computes the next [`ControlFlow`] from active UI/media/timer deadlines.
+///
+/// Returns [`ControlFlow::Wait`] in idle (~0% CPU) and [`ControlFlow::WaitUntil`]
+/// only when video frames, active call ticks, cursor blink, or an explicit timer
+/// require a scheduled wakeup.
+fn compute_control_flow(now: Instant, inputs: ControlFlowInputs) -> ControlFlow {
+    let mut earliest: Option<Instant> = None;
+    let mut consider = |candidate: Instant| {
+        earliest = Some(match earliest {
+            Some(current) => current.min(candidate),
+            None => candidate,
+        });
     };
-    icons.set_scale(scale);
-    list.begin(width, height, scale, Some(palette::BG));
-    text.begin_frame(list);
 
-    let logical_w = width as f32 / scale;
-    let logical_h = height as f32 / scale;
+    if inputs.active_video {
+        consider(now + VIDEO_FRAME_INTERVAL);
+    }
+    if inputs.active_call {
+        consider(now + CALL_TICK_INTERVAL);
+    }
+    if inputs.cursor_blink_active {
+        consider(now + CURSOR_BLINK_INTERVAL);
+    }
+    if let Some(timer) = inputs.next_timer {
+        consider(timer);
+    }
+    if let Some(smoke) = inputs.smoke_deadline {
+        consider(smoke);
+    }
 
-    // Subtle top header bar.
-    let header_h = 44.0_f32.min(logical_h);
-    list.rect(Rect::new(0.0, 0.0, logical_w, header_h), palette::SURFACE);
-    list.rect(Rect::new(0.0, header_h, logical_w, 1.0), palette::BORDER);
+    match earliest {
+        Some(deadline) => ControlFlow::WaitUntil(deadline),
+        None => ControlFlow::Wait,
+    }
+}
 
-    // Centered Stage 0 surface card with an accent banner, icon, and title/status.
-    let card_w = (logical_w - 48.0).clamp(0.0, 440.0);
-    let card_h = (logical_h - header_h - 48.0).clamp(0.0, 220.0);
-    if card_w >= 80.0 && card_h >= 60.0 {
-        let card_x = ((logical_w - card_w) * 0.5).floor();
-        let card_y = (header_h + (logical_h - header_h - card_h) * 0.5).floor();
-        let card = Rect::new(card_x, card_y, card_w, card_h);
-        let radii = [12.0; 4];
+/// Reclaims transient `DrawList` capacity and glibc heap pages when transitioning
+/// out of an active call. Returns `true` if reclamation ran.
+fn handle_call_exit_reclamation(
+    was_in_call: &mut bool,
+    is_in_call: bool,
+    draw_list: &mut DrawList,
+) -> bool {
+    let exited = *was_in_call && !is_in_call;
+    *was_in_call = is_in_call;
+    if exited {
+        draw_list.shrink_transient_buffers();
+        rudis_platform::trim_allocator();
+    }
+    exited
+}
 
-        list.rounded_rect(card, radii, palette::SURFACE);
-        list.rounded_rect_border(card, radii, 1.0, palette::BORDER);
+fn translate_modifiers(state: ModifiersState) -> Modifiers {
+    Modifiers {
+        shift: state.shift_key(),
+        ctrl: state.control_key(),
+        alt: state.alt_key(),
+        meta: state.super_key(),
+    }
+}
 
-        let accent_bar = Rect::new(card_x + 20.0, card_y + 20.0, card_w - 40.0, 6.0);
-        list.gradient(
-            accent_bar,
-            [3.0; 4],
-            palette::ACCENT,
-            palette::ACCENT_FOCUS,
-            GradientDir::Horizontal,
-        );
+fn translate_key(event: &KeyEvent) -> Option<UiKeyCode> {
+    if let Key::Named(named) = &event.logical_key {
+        let mapped = match named {
+            NamedKey::Enter => Some(UiKeyCode::Enter),
+            NamedKey::Backspace => Some(UiKeyCode::Backspace),
+            NamedKey::Delete => Some(UiKeyCode::Delete),
+            NamedKey::Tab => Some(UiKeyCode::Tab),
+            NamedKey::Escape => Some(UiKeyCode::Escape),
+            NamedKey::ArrowLeft => Some(UiKeyCode::Left),
+            NamedKey::ArrowRight => Some(UiKeyCode::Right),
+            NamedKey::ArrowUp => Some(UiKeyCode::Up),
+            NamedKey::ArrowDown => Some(UiKeyCode::Down),
+            NamedKey::Home => Some(UiKeyCode::Home),
+            NamedKey::End => Some(UiKeyCode::End),
+            NamedKey::Space => Some(UiKeyCode::Space),
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
 
-        let inner_panel = Rect::new(
-            card_x + 20.0,
-            card_y + 42.0,
-            card_w - 40.0,
-            (card_h - 62.0).max(0.0),
-        );
-        list.rounded_rect(inner_panel, [8.0; 4], palette::CODE_BG);
+    if let PhysicalKey::Code(code) = event.physical_key {
+        return Some(match code {
+            WinitPhysicalKey::Enter | WinitPhysicalKey::NumpadEnter => UiKeyCode::Enter,
+            WinitPhysicalKey::Backspace => UiKeyCode::Backspace,
+            WinitPhysicalKey::Delete => UiKeyCode::Delete,
+            WinitPhysicalKey::Tab => UiKeyCode::Tab,
+            WinitPhysicalKey::Escape => UiKeyCode::Escape,
+            WinitPhysicalKey::ArrowLeft => UiKeyCode::Left,
+            WinitPhysicalKey::ArrowRight => UiKeyCode::Right,
+            WinitPhysicalKey::ArrowUp => UiKeyCode::Up,
+            WinitPhysicalKey::ArrowDown => UiKeyCode::Down,
+            WinitPhysicalKey::Home => UiKeyCode::Home,
+            WinitPhysicalKey::End => UiKeyCode::End,
+            WinitPhysicalKey::KeyA => UiKeyCode::A,
+            WinitPhysicalKey::KeyC => UiKeyCode::C,
+            WinitPhysicalKey::KeyM => UiKeyCode::M,
+            WinitPhysicalKey::KeyV => UiKeyCode::V,
+            WinitPhysicalKey::KeyX => UiKeyCode::X,
+            WinitPhysicalKey::Space => UiKeyCode::Space,
+            other => UiKeyCode::Other(other as u32),
+        });
+    }
 
-        if inner_panel.w >= 120.0 && inner_panel.h >= 64.0 {
-            let pad = 16.0;
-            let badge = Rect::new(inner_panel.x + pad, inner_panel.y + pad, 36.0, 36.0);
-            list.rounded_rect(badge, [10.0; 4], palette::ACCENT);
-            text.draw_icon(
-                list,
-                icons,
-                Icon::Send,
-                Rect::new(badge.x + 8.0, badge.y + 8.0, 20.0, 20.0),
-                palette::TEXT,
-            );
+    if let Key::Character(text) = &event.logical_key {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return match ch.to_ascii_lowercase() {
+                'a' => Some(UiKeyCode::A),
+                'c' => Some(UiKeyCode::C),
+                'm' => Some(UiKeyCode::M),
+                'v' => Some(UiKeyCode::V),
+                'x' => Some(UiKeyCode::X),
+                ' ' => Some(UiKeyCode::Space),
+                _ => None,
+            };
+        }
+    }
 
-            let text_x = (badge.right() + 14.0).round();
-            let text_w = (inner_panel.right() - pad - text_x).max(40.0);
+    None
+}
 
-            let mut title = Paragraph::new(Wrap::Words);
-            title.push("Rudis — Stage 0", TextStyle::sans_bold(18.0, palette::TEXT));
-            title.layout(text, text_w, scale);
-            text.draw_paragraph(list, &title, text_x, (badge.y - 2.0).round());
+fn extract_printable_text(event: &KeyEvent, raw_modifiers: ModifiersState) -> Option<String> {
+    if !rudis_platform::text_input_modifiers_allowed(raw_modifiers) {
+        return None;
+    }
+    let text = event.text.as_deref()?;
+    let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
 
-            let mut status = Paragraph::new(Wrap::Words);
-            status.push(
-                "Desktop foundation ready · OpenGL + rudis-text",
-                TextStyle::sans(12.5, palette::TEXT_SECONDARY),
-            );
-            status.layout(text, text_w, scale);
-            text.draw_paragraph(list, &status, text_x, (badge.y + 24.0).round());
+fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("pdf") => "application/pdf",
+        Some("txt") | Some("md") | Some("log") => "text/plain",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
 
-            if inner_panel.h >= 112.0 {
-                let mut note = Paragraph::new(Wrap::Words);
-                note.push(
-                    "Press Esc or close window to exit.",
-                    TextStyle::mono(11.5, palette::SYN_KEYWORD),
-                );
-                note.layout(text, (inner_panel.w - pad * 2.0).max(40.0), scale);
-                let note_y = (inner_panel.bottom() - pad - note.height_dp()).round();
-                text.draw_paragraph(list, &note, (inner_panel.x + pad).round(), note_y);
+enum ClipboardCommand {
+    Copy(String),
+    Paste,
+}
+
+/// Lazily spawned clipboard worker thread so idle memory/threads stay at zero
+/// and `arboard` calls never block the `winit` UI thread.
+struct LazyClipboardWorker {
+    tx: Option<mpsc::Sender<ClipboardCommand>>,
+    proxy: EventLoopProxy<DesktopUserEvent>,
+}
+
+impl LazyClipboardWorker {
+    fn new(proxy: EventLoopProxy<DesktopUserEvent>) -> Self {
+        Self { tx: None, proxy }
+    }
+
+    fn send(&mut self, cmd: ClipboardCommand) {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<ClipboardCommand>();
+            let proxy = self.proxy.clone();
+            if thread::Builder::new()
+                .name("rudis-clipboard".to_string())
+                .spawn(move || {
+                    let mut clipboard = Clipboard::deferred_system();
+                    while let Ok(command) = rx.recv() {
+                        match command {
+                            ClipboardCommand::Copy(text) => {
+                                let _ = clipboard.set_text(text);
+                            }
+                            ClipboardCommand::Paste => {
+                                if let Ok(text) = clipboard.get_text() {
+                                    let _ = proxy.send_event(DesktopUserEvent::ClipboardText(text));
+                                }
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                self.tx = Some(tx);
             }
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
         }
     }
 }
 
+/// Background listener translating `SIGTERM` / `SIGINT` (Unix) or `Ctrl+C` (non-Unix)
+/// into [`DesktopUserEvent::Shutdown`] so `scripts/measure_rss.py` and process managers
+/// always trigger a clean exit regardless of `minimize_to_tray`.
+struct ShutdownSignalGuard {
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for ShutdownSignalGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_shutdown_signal_listener(
+    proxy: EventLoopProxy<DesktopUserEvent>,
+) -> Option<ShutdownSignalGuard> {
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = thread::Builder::new()
+        .name("rudis-signal".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let mut sigint = signal(SignalKind::interrupt()).ok();
+                    tokio::select! {
+                        _ = cancel_rx => {}
+                        _ = async {
+                            if let Some(s) = sigterm.as_mut() {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            let _ = proxy.send_event(DesktopUserEvent::Shutdown);
+                        }
+                        _ = async {
+                            if let Some(s) = sigint.as_mut() {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            let _ = proxy.send_event(DesktopUserEvent::Shutdown);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        _ = cancel_rx => {}
+                        res = tokio::signal::ctrl_c() => {
+                            if res.is_ok() {
+                                let _ = proxy.send_event(DesktopUserEvent::Shutdown);
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .ok()?;
+    Some(ShutdownSignalGuard {
+        cancel_tx: Some(cancel_tx),
+        handle: Some(handle),
+    })
+}
+
 struct RudisDesktopApp {
     config: DesktopConfig,
+    core: CoreRuntime,
+    storage_root: PathBuf,
+    proxy: EventLoopProxy<DesktopUserEvent>,
+    requests_log: ExternalRequestLog,
+    clipboard: LazyClipboardWorker,
+    tray: Option<TrayHandle>,
     runtime: Option<BootstrappedWindow>,
+    ui: UiApp,
     draw_list: DrawList,
     text_system: TextSystem,
     icons: IconRasterizer,
+    pending_saves: HashMap<Uuid, PathBuf>,
+    last_snapshot_revision: u64,
+    was_in_call: bool,
+    window_focused: bool,
+    hidden_to_tray: bool,
+    raw_modifiers: ModifiersState,
+    modifiers: Modifiers,
+    cursor_dp: (f32, f32),
+    redraw_needed: bool,
+    next_video_tick: Option<Instant>,
+    next_call_tick: Option<Instant>,
+    next_cursor_tick: Option<Instant>,
     smoke_deadline: Option<Instant>,
     rendered_frames: u64,
     exit_error: Option<String>,
 }
 
 impl RudisDesktopApp {
-    fn new(config: DesktopConfig) -> Self {
+    fn new(
+        config: DesktopConfig,
+        core: CoreRuntime,
+        storage_root: PathBuf,
+        proxy: EventLoopProxy<DesktopUserEvent>,
+    ) -> Self {
+        let initial_snapshot = core.snapshot();
+        let initial_revision = initial_snapshot.revision;
+        let mut ui = UiApp::new();
+        ui.apply_snapshot(initial_snapshot);
+
         Self {
             config,
+            core,
+            storage_root,
+            clipboard: LazyClipboardWorker::new(proxy.clone()),
+            proxy,
+            requests_log: ExternalRequestLog::new(false),
+            tray: None,
             runtime: None,
+            ui,
             draw_list: DrawList::new(),
             text_system: TextSystem::without_fallback(),
             icons: IconRasterizer::new(1.0),
+            pending_saves: HashMap::new(),
+            last_snapshot_revision: initial_revision,
+            was_in_call: false,
+            window_focused: true,
+            hidden_to_tray: false,
+            raw_modifiers: ModifiersState::empty(),
+            modifiers: Modifiers::default(),
+            cursor_dp: (0.0, 0.0),
+            redraw_needed: true,
+            next_video_tick: None,
+            next_call_tick: None,
+            next_cursor_tick: None,
             smoke_deadline: None,
             rendered_frames: 0,
             exit_error: None,
         }
     }
 
+    fn tray_available(&self) -> bool {
+        self.tray.as_ref().is_some_and(TrayHandle::is_active)
+    }
+
+    fn current_scale(&self) -> f32 {
+        self.runtime
+            .as_ref()
+            .map(|r| {
+                let s = r.window.scale_factor() as f32;
+                if s.is_finite() && s > 0.0 { s } else { 1.0 }
+            })
+            .unwrap_or(1.0)
+    }
+
+    fn sync_snapshot_from_core(&mut self) -> bool {
+        let snapshot = self.core.snapshot();
+        if snapshot.revision == self.last_snapshot_revision {
+            return false;
+        }
+        self.last_snapshot_revision = snapshot.revision;
+
+        let is_in_call = snapshot.active_call.is_some();
+        handle_call_exit_reclamation(&mut self.was_in_call, is_in_call, &mut self.draw_list);
+        self.flush_completed_attachment_saves(&snapshot);
+        self.ui.apply_snapshot(snapshot);
+        self.redraw_needed = true;
+        true
+    }
+
+    fn flush_completed_attachment_saves(&mut self, snapshot: &rudis_core::AppStateSnapshot) {
+        if self.pending_saves.is_empty() {
+            return;
+        }
+        let mut ready_to_copy = Vec::new();
+        let mut failed_ids = Vec::new();
+        for (&attachment_id, dest_path) in &self.pending_saves {
+            match snapshot.attachment_states.get(&attachment_id) {
+                Some(AttachmentLoadState::Ready {
+                    local_path: Some(rel_path),
+                }) => {
+                    ready_to_copy.push((attachment_id, rel_path.clone(), dest_path.clone()));
+                }
+                Some(AttachmentLoadState::Failed(_)) => {
+                    failed_ids.push(attachment_id);
+                }
+                _ => {}
+            }
+        }
+        for id in failed_ids {
+            self.pending_saves.remove(&id);
+        }
+        for (attachment_id, rel_path, dest_path) in ready_to_copy {
+            self.pending_saves.remove(&attachment_id);
+            let storage = PlatformStateStorage::new(self.storage_root.clone());
+            let _ = thread::Builder::new()
+                .name("rudis-save-copy".to_string())
+                .spawn(move || {
+                    if let Ok(Some(bytes)) = storage.read_file(&rel_path) {
+                        let _ = rudis_platform::atomic_write(&dest_path, &bytes);
+                    }
+                });
+        }
+    }
+
+    fn dispatch_ui_event(&mut self, event_loop: &ActiveEventLoop, event: UiInputEvent) {
+        let actions = self.ui.handle_event(event);
+        self.redraw_needed = true;
+        self.process_ui_actions(event_loop, actions);
+    }
+
+    fn process_ui_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<UiAction>) {
+        for action in actions {
+            match action {
+                UiAction::Core(cmd) => {
+                    let _ = self.core.send_command(cmd);
+                }
+                UiAction::CopyToClipboard(text) => {
+                    self.clipboard.send(ClipboardCommand::Copy(text));
+                }
+                UiAction::RequestPaste => {
+                    self.clipboard.send(ClipboardCommand::Paste);
+                }
+                UiAction::PickFile { mode } => {
+                    self.spawn_pick_file(mode);
+                }
+                UiAction::SaveFile {
+                    suggested_name,
+                    attachment_id,
+                } => {
+                    self.spawn_save_file(suggested_name, attachment_id);
+                }
+                UiAction::OpenUrl(url) => {
+                    self.spawn_open_url(url);
+                }
+                UiAction::MinimizeToTray => {
+                    self.minimize_to_tray_or_exit(event_loop);
+                }
+                UiAction::Quit => {
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn spawn_pick_file(&self, mode: FilePickMode) {
+        let sink: ExternalRequestSink = self.requests_log.sink().clone();
+        let proxy = self.proxy.clone();
+        let _ = thread::Builder::new()
+            .name("rudis-pick-file".to_string())
+            .spawn(move || {
+                let picked = match mode {
+                    FilePickMode::Image => rudis_platform::pick_file_with_filter(
+                        &sink,
+                        "Выберите изображение",
+                        "Images",
+                        &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+                    ),
+                    FilePickMode::File => rudis_platform::pick_file(&sink, "Выберите файл"),
+                };
+                let Some(path) = picked else {
+                    return;
+                };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return;
+                };
+                let filename = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+                let mime_type = guess_mime_type(&path).to_string();
+                let _ = proxy.send_event(DesktopUserEvent::FilePicked {
+                    mode,
+                    filename,
+                    mime_type,
+                    bytes,
+                });
+            });
+    }
+
+    fn spawn_save_file(&self, suggested_name: String, attachment_id: Uuid) {
+        let sink: ExternalRequestSink = self.requests_log.sink().clone();
+        let proxy = self.proxy.clone();
+        let _ = thread::Builder::new()
+            .name("rudis-save-file".to_string())
+            .spawn(move || {
+                if let Some(dest_path) =
+                    rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
+                {
+                    let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
+                        attachment_id,
+                        dest_path,
+                    });
+                }
+            });
+    }
+
+    fn spawn_open_url(&self, url: String) {
+        let sink: ExternalRequestSink = self.requests_log.sink().clone();
+        let _ = thread::Builder::new()
+            .name("rudis-open-url".to_string())
+            .spawn(move || {
+                let _ = rudis_platform::open_url(&sink, &url);
+            });
+    }
+
+    fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
+        let minimize_enabled = self.ui.snapshot().settings.minimize_to_tray;
+        match decide_close_action(minimize_enabled, self.tray_available()) {
+            CloseAction::MinimizeToTray => {
+                if let Some(runtime) = self.runtime.as_ref()
+                    && let Some(native) = runtime.window.native()
+                {
+                    native.set_visible(false);
+                }
+                self.hidden_to_tray = true;
+                self.window_focused = false;
+                self.dispatch_ui_event(event_loop, UiInputEvent::FocusChanged(false));
+            }
+            CloseAction::Exit => {
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn restore_from_tray(&mut self) {
+        self.hidden_to_tray = false;
+        if let Some(runtime) = self.runtime.as_ref() {
+            if let Some(native) = runtime.window.native() {
+                native.set_visible(true);
+                native.set_minimized(false);
+                // Best-effort focus on Wayland (compositors may ignore focus_window without an
+                // xdg-activation token, so also hint user attention).
+                native.focus_window();
+                native.request_user_attention(Some(UserAttentionType::Informational));
+            }
+            runtime.window.request_redraw();
+        }
+        self.redraw_needed = true;
+    }
+
+    fn active_video_streaming(&self) -> bool {
+        let snap = self.ui.snapshot();
+        snap.camera_preview_active
+            || snap
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.camera_on || c.participants.iter().any(|p| p.camera_on))
+    }
+
+    fn active_call_or_audio(&self) -> bool {
+        let snap = self.ui.snapshot();
+        snap.active_call.is_some() || snap.incoming_call.is_some() || snap.mic_test_active
+    }
+
+    fn cursor_blink_active(&self) -> bool {
+        !self.hidden_to_tray && self.window_focused && self.ui.is_any_text_input_focused()
+    }
+
     fn render_frame(&mut self) {
+        self.sync_snapshot_from_core();
+        self.core.poll_video_frames(&mut self.ui);
+
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
@@ -193,24 +704,24 @@ impl RudisDesktopApp {
             return;
         }
         let scale = runtime.window.scale_factor() as f32;
-        render_placeholder_frame(
+        let viewport = Viewport::new(size.width, size.height, scale);
+        self.ui.render(
             &mut self.draw_list,
             &mut self.text_system,
             &mut self.icons,
-            size.width,
-            size.height,
-            scale,
+            viewport,
         );
         runtime.executor.execute(&self.draw_list);
         if let Err(error) = runtime.surface.swap_buffers(&runtime.context) {
-            eprintln!("Rudis swap_buffers failed: {error}");
+            tracing::warn!("Rudis swap_buffers failed: {error}");
         }
         rudis_platform::finish_present();
         self.rendered_frames = self.rendered_frames.saturating_add(1);
+        self.redraw_needed = false;
     }
 }
 
-impl ApplicationHandler for RudisDesktopApp {
+impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.runtime.is_some() {
             return;
@@ -226,17 +737,74 @@ impl ApplicationHandler for RudisDesktopApp {
                 }
             };
 
-        eprintln!(
+        runtime.window.set_ime_allowed(true);
+        tracing::info!(
             "Rudis graphics: {} ({})",
             runtime.requested_context,
             runtime.executor.gl_version()
         );
         runtime.window.request_redraw();
         self.runtime = Some(runtime);
+
+        if self.tray.is_none() {
+            self.tray = Some(TrayHandle::new("Rudis"));
+        }
+
         rudis_platform::trim_allocator();
 
         if let Some(ms) = self.config.smoke_exit_ms {
             self.smoke_deadline = Some(Instant::now() + Duration::from_millis(ms));
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopUserEvent) {
+        match event {
+            DesktopUserEvent::Shutdown => {
+                // Guaranteed clean exit on SIGTERM/SIGINT regardless of minimize_to_tray.
+                event_loop.exit();
+            }
+            DesktopUserEvent::CoreWake => {
+                if self.sync_snapshot_from_core()
+                    && !self.hidden_to_tray
+                    && let Some(runtime) = self.runtime.as_ref()
+                {
+                    runtime.window.request_redraw();
+                }
+            }
+            DesktopUserEvent::UnreadBadge(count) => {
+                if let Some(tray) = self.tray.as_ref() {
+                    tray.set_unread_badge(count);
+                }
+            }
+            DesktopUserEvent::ClipboardText(text) => {
+                self.dispatch_ui_event(event_loop, UiInputEvent::ClipboardText(text));
+            }
+            DesktopUserEvent::FilePicked {
+                mode,
+                filename,
+                mime_type,
+                bytes,
+            } => {
+                self.dispatch_ui_event(
+                    event_loop,
+                    UiInputEvent::FilePicked {
+                        mode,
+                        filename,
+                        mime_type,
+                        bytes,
+                    },
+                );
+            }
+            DesktopUserEvent::SaveFileChosen {
+                attachment_id,
+                dest_path,
+            } => {
+                self.pending_saves.insert(attachment_id, dest_path);
+                let _ = self.core.send_command(CoreCommand::DownloadAttachment {
+                    attachment_id,
+                    save_path: None,
+                });
+            }
         }
     }
 
@@ -248,7 +816,7 @@ impl ApplicationHandler for RudisDesktopApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                event_loop.exit();
+                self.minimize_to_tray_or_exit(event_loop);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(runtime) = self.runtime.as_ref()
@@ -259,19 +827,121 @@ impl ApplicationHandler for RudisDesktopApp {
                 {
                     runtime.surface.resize(&runtime.context, width, height);
                     runtime.window.request_redraw();
+                    self.redraw_needed = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(runtime) = self.runtime.as_ref() {
                     runtime.window.request_redraw();
+                    self.redraw_needed = true;
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && matches!(event.logical_key, Key::Named(NamedKey::Escape)) =>
-            {
-                event_loop.exit();
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                self.dispatch_ui_event(event_loop, UiInputEvent::FocusChanged(focused));
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.raw_modifiers = mods.state();
+                self.modifiers = translate_modifiers(mods.state());
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = self.current_scale();
+                let x_dp = position.x as f32 / scale;
+                let y_dp = position.y as f32 / scale;
+                self.cursor_dp = (x_dp, y_dp);
+                self.dispatch_ui_event(event_loop, UiInputEvent::MouseMove { x_dp, y_dp });
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(kind) = (match button {
+                    MouseButton::Left => Some(MouseButtonKind::Left),
+                    MouseButton::Right => Some(MouseButtonKind::Right),
+                    MouseButton::Middle => Some(MouseButtonKind::Middle),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let ui_state = match state {
+                    WinitElementState::Pressed => UiElementState::Pressed,
+                    WinitElementState::Released => UiElementState::Released,
+                };
+                let (x_dp, y_dp) = self.cursor_dp;
+                self.dispatch_ui_event(
+                    event_loop,
+                    UiInputEvent::MouseButton {
+                        button: kind,
+                        state: ui_state,
+                        x_dp,
+                        y_dp,
+                        modifiers: self.modifiers,
+                    },
+                );
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.current_scale();
+                let (delta_x_dp, delta_y_dp) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        (x * SCROLL_LINE_STEP_DP, y * SCROLL_LINE_STEP_DP)
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        (pos.x as f32 / scale, pos.y as f32 / scale)
+                    }
+                };
+                let (x_dp, y_dp) = self.cursor_dp;
+                self.dispatch_ui_event(
+                    event_loop,
+                    UiInputEvent::Scroll {
+                        delta_x_dp,
+                        delta_y_dp,
+                        x_dp,
+                        y_dp,
+                    },
+                );
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if is_synthetic && event.state == WinitElementState::Pressed {
+                    return;
+                }
+                match event.state {
+                    WinitElementState::Pressed => {
+                        if let Some(key) = translate_key(&event) {
+                            self.dispatch_ui_event(
+                                event_loop,
+                                UiInputEvent::KeyDown {
+                                    key,
+                                    modifiers: self.modifiers,
+                                },
+                            );
+                        }
+                        if let Some(text) = extract_printable_text(&event, self.raw_modifiers) {
+                            self.dispatch_ui_event(event_loop, UiInputEvent::Text(text));
+                        }
+                    }
+                    WinitElementState::Released => {
+                        if let Some(key) = translate_key(&event) {
+                            self.dispatch_ui_event(
+                                event_loop,
+                                UiInputEvent::KeyUp {
+                                    key,
+                                    modifiers: self.modifiers,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Preedit(text, cursor) => {
+                    self.dispatch_ui_event(event_loop, UiInputEvent::ImePreedit { text, cursor });
+                }
+                Ime::Commit(text) => {
+                    self.dispatch_ui_event(event_loop, UiInputEvent::ImeCommit(text));
+                }
+                Ime::Enabled | Ime::Disabled => {}
+            },
             WindowEvent::RedrawRequested => {
                 self.render_frame();
             }
@@ -280,28 +950,116 @@ impl ApplicationHandler for RudisDesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(deadline) = self.smoke_deadline {
-            let now = Instant::now();
-            if now >= deadline {
-                let rss = rudis_platform::current_process_memory_kb()
-                    .map(|kb| format!("{kb} KiB"))
-                    .unwrap_or_else(|| "unavailable".to_string());
-                eprintln!(
-                    "Rudis smoke exit: frames={}, rss={rss}",
-                    self.rendered_frames
-                );
-                event_loop.exit();
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        while let Some(cmd) = self.tray.as_ref().and_then(TrayHandle::poll_command) {
+            match cmd {
+                TrayCommand::ShowWindow => self.restore_from_tray(),
+                TrayCommand::Quit => {
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if let Some(deadline) = self.smoke_deadline
+            && now >= deadline
+        {
+            let rss = rudis_platform::current_process_memory_kb()
+                .map(|kb| format!("{kb} KiB"))
+                .unwrap_or_else(|| "unavailable".to_string());
+            eprintln!(
+                "Rudis smoke exit: frames={}, rss={rss}",
+                self.rendered_frames
+            );
+            event_loop.exit();
+            return;
+        }
+
+        let active_video = !self.hidden_to_tray && self.active_video_streaming();
+        let active_call = !self.hidden_to_tray && self.active_call_or_audio();
+        let cursor_blink = self.cursor_blink_active();
+
+        let mut timer_fired = false;
+        if active_video {
+            let due = self
+                .next_video_tick
+                .get_or_insert(now + VIDEO_FRAME_INTERVAL);
+            if now >= *due {
+                *due = now + VIDEO_FRAME_INTERVAL;
+                timer_fired = true;
             }
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            self.next_video_tick = None;
         }
+
+        if active_call {
+            let due = self.next_call_tick.get_or_insert(now + CALL_TICK_INTERVAL);
+            if now >= *due {
+                *due = now + CALL_TICK_INTERVAL;
+                timer_fired = true;
+            }
+        } else {
+            self.next_call_tick = None;
+        }
+
+        if cursor_blink {
+            let due = self
+                .next_cursor_tick
+                .get_or_insert(now + CURSOR_BLINK_INTERVAL);
+            if now >= *due {
+                *due = now + CURSOR_BLINK_INTERVAL;
+                timer_fired = true;
+            }
+        } else {
+            self.next_cursor_tick = None;
+        }
+
+        if (self.redraw_needed || timer_fired)
+            && !self.hidden_to_tray
+            && let Some(runtime) = self.runtime.as_ref()
+        {
+            runtime.window.request_redraw();
+            self.redraw_needed = false;
+        }
+
+        let hidden_tray_timer = if self.hidden_to_tray && self.tray_available() {
+            Some(now + TRAY_HIDDEN_POLL_INTERVAL)
+        } else {
+            None
+        };
+
+        let flow = compute_control_flow(
+            now,
+            ControlFlowInputs {
+                active_video,
+                active_call,
+                cursor_blink_active: cursor_blink,
+                next_timer: hidden_tray_timer,
+                smoke_deadline: self.smoke_deadline,
+            },
+        );
+        event_loop.set_control_flow(flow);
     }
+}
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
 }
 
 fn main() -> std::process::ExitCode {
     rudis_platform::configure_allocator();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    if let Some(root) = std::env::var_os("RUDIS_APP_ROOT").filter(|v| !v.is_empty()) {
+        let _ = rudis_platform::set_app_root_override(PathBuf::from(root));
+    }
+
+    init_tracing();
     rudis_platform::initialize_gui_application();
 
     let config = match parse_cli_args(std::env::args()) {
@@ -312,7 +1070,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<DesktopUserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
             eprintln!("Rudis failed to create event loop: {error}");
@@ -320,7 +1078,25 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let mut app = RudisDesktopApp::new(config);
+    let proxy = event_loop.create_proxy();
+    let _signal_guard = spawn_shutdown_signal_listener(proxy.clone());
+
+    let storage = Arc::new(PlatformStateStorage::from_app_paths());
+    let storage_root = storage.root().to_path_buf();
+    let secret_store = Arc::new(PlatformSecretStore::from_app_paths());
+    let media = create_media_engine();
+    let notifications = Arc::new(PlatformNotificationSink::new(proxy.clone()));
+    let waker = Arc::new(EventLoopUiWaker::new(proxy.clone()));
+
+    let core = match CoreRuntime::new(storage, secret_store, media, notifications, waker) {
+        Ok(core) => core,
+        Err(error) => {
+            eprintln!("Rudis failed to start core runtime: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let mut app = RudisDesktopApp::new(config, core, storage_root, proxy);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("Rudis event loop error: {error}");
         return std::process::ExitCode::FAILURE;
@@ -337,6 +1113,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rudis_draw::{Rect, palette};
 
     #[test]
     fn cli_args_parse_defaults_and_smoke_exit_forms() {
@@ -369,24 +1146,106 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_frame_records_background_and_quads() {
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut icons = IconRasterizer::new(1.5);
-        render_placeholder_frame(&mut list, &mut text, &mut icons, 1280, 720, 1.5);
-        assert_eq!(list.viewport(), (1280, 720));
-        assert_eq!(list.scale(), 1.5);
-        assert_eq!(list.clear_color(), Some(palette::BG));
-        assert!(!list.quads().is_empty());
+    fn control_flow_policy_waits_when_idle_and_wait_until_when_active() {
+        let now = Instant::now();
+
+        // Pure idle returns ControlFlow::Wait (~0% idle CPU).
+        assert_eq!(
+            compute_control_flow(now, ControlFlowInputs::default()),
+            ControlFlow::Wait
+        );
+
+        // Active video schedules WaitUntil at VIDEO_FRAME_INTERVAL.
+        assert_eq!(
+            compute_control_flow(
+                now,
+                ControlFlowInputs {
+                    active_video: true,
+                    ..ControlFlowInputs::default()
+                }
+            ),
+            ControlFlow::WaitUntil(now + VIDEO_FRAME_INTERVAL)
+        );
+
+        // Active call schedules WaitUntil at CALL_TICK_INTERVAL.
+        assert_eq!(
+            compute_control_flow(
+                now,
+                ControlFlowInputs {
+                    active_call: true,
+                    ..ControlFlowInputs::default()
+                }
+            ),
+            ControlFlow::WaitUntil(now + CALL_TICK_INTERVAL)
+        );
+
+        // Cursor blink schedules WaitUntil at CURSOR_BLINK_INTERVAL.
+        assert_eq!(
+            compute_control_flow(
+                now,
+                ControlFlowInputs {
+                    cursor_blink_active: true,
+                    ..ControlFlowInputs::default()
+                }
+            ),
+            ControlFlow::WaitUntil(now + CURSOR_BLINK_INTERVAL)
+        );
+
+        // Explicit timer / smoke deadline chooses the earliest deadline.
+        let soon = now + Duration::from_millis(5);
+        assert_eq!(
+            compute_control_flow(
+                now,
+                ControlFlowInputs {
+                    active_video: true,
+                    active_call: true,
+                    cursor_blink_active: true,
+                    next_timer: Some(now + Duration::from_millis(250)),
+                    smoke_deadline: Some(soon),
+                }
+            ),
+            ControlFlow::WaitUntil(soon)
+        );
     }
 
     #[test]
-    fn placeholder_frame_handles_tiny_viewports_and_bad_scale() {
+    fn close_requested_exits_when_tray_unavailable_even_if_minimize_enabled() {
+        assert_eq!(decide_close_action(true, true), CloseAction::MinimizeToTray);
+        assert_eq!(decide_close_action(true, false), CloseAction::Exit);
+        assert_eq!(decide_close_action(false, true), CloseAction::Exit);
+        assert_eq!(decide_close_action(false, false), CloseAction::Exit);
+    }
+
+    #[test]
+    fn call_exit_transition_reclaims_draw_list_buffers() {
         let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut icons = IconRasterizer::new(1.0);
-        render_placeholder_frame(&mut list, &mut text, &mut icons, 32, 32, f32::NAN);
-        assert_eq!(list.scale(), 1.0);
-        assert_eq!(list.clear_color(), Some(palette::BG));
+        list.begin(1280, 720, 1.0, Some(palette::BG));
+        for i in 0..256 {
+            list.rect(Rect::new(i as f32, 0.0, 4.0, 4.0), palette::ACCENT);
+        }
+        let mut was_in_call = false;
+        assert!(!handle_call_exit_reclamation(
+            &mut was_in_call,
+            true,
+            &mut list
+        ));
+        assert!(was_in_call);
+
+        assert!(!handle_call_exit_reclamation(
+            &mut was_in_call,
+            true,
+            &mut list
+        ));
+        assert!(handle_call_exit_reclamation(
+            &mut was_in_call,
+            false,
+            &mut list
+        ));
+        assert!(!was_in_call);
+        assert!(!handle_call_exit_reclamation(
+            &mut was_in_call,
+            false,
+            &mut list
+        ));
     }
 }
