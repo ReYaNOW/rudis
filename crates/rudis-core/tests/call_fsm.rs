@@ -1422,6 +1422,21 @@ async fn notifications_respect_muted_until_and_session_revoked_resets_state() {
     );
 }
 
+async fn wait_for_wake(waker: &CountingUiWaker, min_count: usize, timeout: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let count = waker.wake_count();
+        if count >= min_count {
+            return count;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for UiWaker count >= {min_count} (current: {count})"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn ui_waker_called_only_on_state_or_frame_change() {
     let media = Arc::new(MockMediaEngine::new());
@@ -1450,8 +1465,9 @@ async fn ui_waker_called_only_on_state_or_frame_change() {
         (s.settings.vad_threshold - (-38.0)).abs() < f32::EPSILON
     })
     .await;
-    let after_cmd = waker.wake_count();
-    assert!(after_cmd >= 1);
+    // `publish_snapshot` sends to `watch` before calling `waker.wake()`, so wait
+    // for the wake counter to advance rather than reading it immediately.
+    let after_cmd = wait_for_wake(&waker, 1, Duration::from_secs(3)).await;
 
     // Idle again: wake count stays flat
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1463,8 +1479,7 @@ async fn ui_waker_called_only_on_state_or_frame_change() {
         (s.local_mic_level - 0.45).abs() < 1e-4
     })
     .await;
-    let after_media = waker.wake_count();
-    assert!(after_media > after_cmd);
+    let after_media = wait_for_wake(&waker, after_cmd + 1, Duration::from_secs(3)).await;
 
     // Video frame notification wakes UI
     runtime.notify_video_frame();
