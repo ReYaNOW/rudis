@@ -618,7 +618,7 @@ fn search_modal_jumps_to_around_seq() {
     };
 
     let mut app = UiApp::new();
-    app.apply_snapshot(AppStateSnapshot {
+    let mut snapshot = AppStateSnapshot {
         auth_phase: AuthPhase::Authenticated,
         me: Some(make_user(me_id, "Сергей", true)),
         selected_chat_id: Some(chat_id),
@@ -639,12 +639,26 @@ fn search_modal_jumps_to_around_seq() {
             last_message_at: None,
             active_call_id: None,
         }],
-        search_results: vec![hit_msg],
         online_user_ids: HashSet::from([me_id]),
         ..AppStateSnapshot::default()
-    });
+    };
+    app.apply_snapshot(snapshot.clone());
 
     app.members_search_mut().open_search();
+    let _ = app.handle_event(UiInputEvent::Text("livekit".to_string()));
+    let search_actions = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(
+        search_actions,
+        vec![UiAction::Core(CoreCommand::SearchMessages {
+            chat_id,
+            query: "livekit".to_string(),
+        })]
+    );
+    snapshot.search_results = vec![hit_msg];
+    app.apply_snapshot(snapshot);
     render_once(&mut app);
 
     let (res_chat, res_seq, row_rect) = app.members_search().modal_layout().search_result_rows[0];

@@ -9,6 +9,7 @@ pub mod auth_screen;
 pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_overlays;
+pub(crate) mod chat_selection;
 pub mod members_search;
 pub mod scroll;
 pub mod settings_modal;
@@ -37,6 +38,7 @@ pub use chat_feed::{
     can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
     parse_message_blocks,
 };
+pub use chat_selection::{ChatTextSelection, RenderedTextBlock, TextAnchor};
 pub use members_search::{
     ActiveModal, MEMBERS_PANEL_WIDTH_DP, MemberRowAction, MembersPanelLayout, MembersSearchState,
     ModalLayout, can_kick_member, can_leave_group, can_manage_group,
@@ -408,12 +410,32 @@ impl UiApp {
             || self.update_modal.has_active_animations()
     }
 
+    /// Advances the live search debounce/pending timers and emits a server
+    /// search action once the debounce window elapses.
+    pub fn tick_search_debounce(
+        &mut self,
+        dt_secs: f32,
+        state: &AppStateSnapshot,
+    ) -> Option<UiAction> {
+        self.members_search.tick_search_debounce(dt_secs, state)
+    }
+
     /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
         if self.has_smooth_animations() {
             return Some(std::time::Duration::from_millis(4));
         }
-        self.chat_feed.next_animation_wake()
+        let feed_wake = self.chat_feed.next_animation_wake();
+        let search_wake = self
+            .members_search
+            .next_search_wake_ms()
+            .map(std::time::Duration::from_millis);
+        match (feed_wake, search_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Returns `true` when the authenticated main chat is active with a selected chat
@@ -467,6 +489,7 @@ impl UiApp {
     /// Replaces the current core state snapshot and updates screen sub-states.
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
         let prev_user_id = self.snapshot.me.as_ref().map(|u| u.id);
+        let prev_chat_id = self.snapshot.selected_chat_id;
         let next_user_id = snapshot.me.as_ref().map(|u| u.id);
         let account_changed =
             prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
@@ -475,6 +498,8 @@ impl UiApp {
             self.members_search.close_modal();
             self.chat_feed.reset_session();
             self.settings_modal.reset_session_state();
+        } else if prev_chat_id != snapshot.selected_chat_id {
+            self.members_search.on_chat_changed();
         }
 
         self.auth.sync_from_snapshot(&snapshot);

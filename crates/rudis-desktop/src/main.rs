@@ -1255,7 +1255,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.next_cursor_tick = None;
         }
 
-        let (poll_animation, anim_tick) = if !self.hidden_to_tray && self.ui.has_active_animations()
+        let (poll_animation, anim_tick) = if !self.hidden_to_tray
+            && (self.ui.has_active_animations() || self.ui.next_animation_wake().is_some())
         {
             let dt = self
                 .last_anim_tick
@@ -1264,6 +1265,15 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.last_anim_tick = Some(now);
             if self.ui.tick_animations(dt) {
                 timer_fired = true;
+            }
+            if self.ui.members_search().next_search_wake_ms().is_some() {
+                let snapshot = self.ui.snapshot().clone();
+                if let Some(action) = self.ui.tick_search_debounce(dt, &snapshot) {
+                    self.process_ui_actions(event_loop, vec![action]);
+                    timer_fired = true;
+                } else if self.ui.members_search().next_search_wake_ms().is_none() {
+                    timer_fired = true;
+                }
             }
             if self.ui.has_smooth_animations() {
                 (true, None)

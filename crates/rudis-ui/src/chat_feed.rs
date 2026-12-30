@@ -30,6 +30,9 @@ pub use crate::chat_overlays::{
     InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
     can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
 };
+use crate::chat_selection::{
+    ChatTextSelection, RenderedTextBlock, hit_test_blocks, hit_test_blocks_clamped,
+};
 use crate::members_search::resolve_sender_name;
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, format_short_time};
 use crate::widgets::{
@@ -92,6 +95,7 @@ pub struct ChatFeedLayout {
     pub header_members_rect: Option<Rect>,
     pub feed_viewport_rect: Rect,
     pub message_rows: Vec<(Uuid, Rect)>,
+    pub text_blocks: Vec<RenderedTextBlock>,
     pub link_hits: Vec<(Rect, String)>,
     pub reaction_hits: Vec<(Uuid, String, Rect)>,
     pub image_hits: Vec<(Uuid, Rect)>,
@@ -140,6 +144,8 @@ pub struct ChatFeedState {
     pub emoji_picker: Option<EmojiPickerTarget>,
     pub image_viewer_attachment: Option<Uuid>,
     pub hovered_message_id: Option<Uuid>,
+    pub text_selection: Option<ChatTextSelection>,
+    prev_text_blocks: Vec<RenderedTextBlock>,
     hovered_emoji: Option<usize>,
     hovered_btn: Option<ChatButton>,
     hovered_file_id: Option<Uuid>,
@@ -183,6 +189,8 @@ impl ChatFeedState {
             emoji_picker: None,
             image_viewer_attachment: None,
             hovered_message_id: None,
+            text_selection: None,
+            prev_text_blocks: Vec::new(),
             hovered_emoji: None,
             hovered_btn: None,
             hovered_file_id: None,
@@ -351,7 +359,22 @@ impl ChatFeedState {
         {
             return UiCursor::Pointer;
         }
-        chat_feed_desired_cursor(&self.layout, pointer)
+        if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
+            return UiCursor::Text;
+        }
+        let cursor = chat_feed_desired_cursor(&self.layout, pointer);
+        if cursor == UiCursor::Default
+            && let Some((x_dp, y_dp)) = pointer
+            && rect_contains(self.layout.feed_viewport_rect, x_dp, y_dp)
+            && self
+                .layout
+                .text_blocks
+                .iter()
+                .any(|b| rect_contains(b.rect, x_dp, y_dp))
+        {
+            return UiCursor::Text;
+        }
+        cursor
     }
 
     pub fn desired_overlay_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
@@ -388,6 +411,8 @@ impl ChatFeedState {
             self.file_drag_hover = None;
             self.emoji_picker = None;
             self.hovered_message_id = None;
+            self.text_selection = None;
+            self.prev_text_blocks.clear();
             self.cached_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
@@ -450,6 +475,8 @@ impl ChatFeedState {
         self.emoji_picker = None;
         self.image_viewer_attachment = None;
         self.hovered_message_id = None;
+        self.text_selection = None;
+        self.prev_text_blocks.clear();
         self.hovered_emoji = None;
         self.hovered_btn = None;
         self.hovered_file_id = None;
@@ -808,6 +835,15 @@ impl ChatFeedState {
                     }
                     return (actions, outcome);
                 }
+                if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
+                    if let Some(hit) =
+                        hit_test_blocks_clamped(&self.layout.text_blocks, *x_dp, *y_dp)
+                        && let Some(sel) = &mut self.text_selection
+                    {
+                        sel.focus = hit;
+                    }
+                    return (actions, outcome);
+                }
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.hovered_message_id = self
                         .layout
@@ -856,7 +892,7 @@ impl ChatFeedState {
                 state: ElementState::Pressed,
                 x_dp,
                 y_dp,
-                ..
+                modifiers,
             } => {
                 let prev_offset = self.scroll.offset_dp(s);
                 if self
@@ -1024,6 +1060,28 @@ impl ChatFeedState {
                     return (actions, outcome);
                 }
 
+                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    if let Some(hit) = hit_test_blocks(&self.layout.text_blocks, *x_dp, *y_dp) {
+                        self.composer.set_focused(false);
+                        if modifiers.shift
+                            && let Some(sel) = &mut self.text_selection
+                        {
+                            sel.focus = hit;
+                            sel.dragging = true;
+                        } else {
+                            self.text_selection = Some(ChatTextSelection {
+                                anchor: hit,
+                                focus: hit,
+                                dragging: true,
+                            });
+                        }
+                        return (actions, outcome);
+                    }
+                    self.text_selection = None;
+                } else if rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
+                    self.text_selection = None;
+                }
+
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
             }
@@ -1033,13 +1091,46 @@ impl ChatFeedState {
                 ..
             } => {
                 self.scroll.handle_mouse_up();
+                if let Some(sel) = &mut self.text_selection
+                    && sel.dragging
+                {
+                    sel.dragging = false;
+                    if sel.is_empty() {
+                        self.text_selection = None;
+                    }
+                }
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
             }
             UiInputEvent::FocusChanged(false) => {
                 self.scroll.handle_mouse_up();
+                if let Some(sel) = &mut self.text_selection {
+                    sel.dragging = false;
+                }
                 self.composer
                     .handle_event(event, self.layout.composer_input_rect, ts, s);
+            }
+            UiInputEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } if self.text_selection.is_some() => {
+                self.text_selection = None;
+            }
+            UiInputEvent::KeyDown {
+                key: KeyCode::C,
+                modifiers,
+            } if modifiers.primary()
+                && (!self.composer.is_focused() || self.composer.selection_range().is_none()) =>
+            {
+                if let Some(sel) = &self.text_selection
+                    && let Some(text) = sel.extract_text(&self.layout.text_blocks)
+                {
+                    actions.push(UiAction::CopyToClipboard(text));
+                } else if self.composer.is_focused() {
+                    let _ =
+                        self.composer
+                            .handle_event(event, self.layout.composer_input_rect, ts, s);
+                }
             }
             _ => {
                 if self.composer.is_focused() {
@@ -1121,6 +1212,7 @@ impl ChatFeedState {
     ) {
         let s = safe_scale(viewport.scale);
         let area = snap_rect(area_rect, s);
+        self.prev_text_blocks = std::mem::take(&mut self.layout.text_blocks);
         self.layout = ChatFeedLayout {
             area_rect: area,
             ..ChatFeedLayout::default()
@@ -1133,6 +1225,7 @@ impl ChatFeedState {
         list.rect(area, palette::BG);
 
         let Some(chat_id) = snapshot.selected_chat_id else {
+            self.prev_text_blocks.clear();
             render_no_chat_selected(&mut self.layout, self.hovered_btn, list, ts, icons, area);
             return;
         };
@@ -1168,6 +1261,7 @@ impl ChatFeedState {
         self.layout.feed_viewport_rect = feed_rect;
 
         self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
+        self.prev_text_blocks.clear();
 
         let composer_rect = snap_rect(
             Rect::new(area.x, feed_rect.bottom(), area.w, composer_area_h),
@@ -1496,12 +1590,14 @@ impl ChatFeedState {
             cy = snap_dp(cy + (dp.height_px() as f32 / s).max(21.0) + 4.0, s);
         } else {
             let blocks = parse_message_blocks(&msg.body);
-            for block in blocks {
+            for (block_idx, block) in blocks.into_iter().enumerate() {
                 match block {
                     MessageBlock::Text(tokens) => {
                         cy = self.render_inline_tokens(
                             list,
                             ts,
+                            msg.id,
+                            block_idx,
                             &tokens,
                             Rect::new(content_x, cy, content_w, 0.0),
                         );
@@ -1517,16 +1613,33 @@ impl ChatFeedState {
                         }
                         cp.push(&code, TextStyle::mono(13.5, palette::TEXT));
                         cp.layout(ts, (content_w - pad * 2.0).max(60.0), s);
-                        let bh = (cp.height_px() as f32 / s).max(21.0) + pad * 2.0;
+                        let text_h = (cp.height_px() as f32 / s).max(21.0);
+                        let bh = text_h + pad * 2.0;
                         let box_r =
                             snap_rect(Rect::new(content_x, cy, content_w.min(580.0), bh), s);
                         draw_card_with_fill(list, box_r, 8.0, palette::CODE_BG, palette::BORDER, s);
-                        ts.draw_paragraph(
-                            list,
-                            &cp,
-                            snap_dp(box_r.x + pad, s),
-                            snap_dp(box_r.y + pad, s),
-                        );
+                        let origin_x = snap_dp(box_r.x + pad, s);
+                        let origin_y = snap_dp(box_r.y + pad, s);
+                        let inner_w = (box_r.w - pad * 2.0)
+                            .max(cp.max_line_width_px() / s)
+                            .max(20.0);
+                        let block_rect =
+                            snap_rect(Rect::new(origin_x, origin_y, inner_w, text_h), s);
+                        let order = self.layout.text_blocks.len();
+                        let rendered = RenderedTextBlock {
+                            msg_id: msg.id,
+                            block_idx,
+                            order,
+                            text: cp.text().to_string(),
+                            rect: block_rect,
+                            origin_x,
+                            origin_y,
+                            scale: s,
+                            paragraph: cp,
+                        };
+                        self.draw_text_selection_highlight(list, &rendered, s);
+                        ts.draw_paragraph(list, &rendered.paragraph, origin_x, origin_y);
+                        self.layout.text_blocks.push(rendered);
                         cy = snap_dp(cy + bh + 6.0, s);
                     }
                 }
@@ -1690,6 +1803,8 @@ impl ChatFeedState {
         &mut self,
         list: &mut DrawList,
         ts: &mut TextSystem,
+        msg_id: Uuid,
+        block_idx: usize,
         tokens: &[InlineToken],
         bounds: Rect,
     ) -> f32 {
@@ -1712,18 +1827,59 @@ impl ChatFeedState {
         }
         para.layout(ts, max_w, s);
         let h = (para.height_px() as f32 / s).max(21.0);
-        ts.draw_paragraph(list, &para, snap_dp(x, s), snap_dp(y, s));
+        let origin_x = snap_dp(x, s);
+        let origin_y = snap_dp(y, s);
+        let text_w = (para.max_line_width_px() / s).min(max_w).max(20.0);
+        let block_rect = snap_rect(Rect::new(origin_x, origin_y, text_w, h), s);
+        let order = self.layout.text_blocks.len();
+        let rendered = RenderedTextBlock {
+            msg_id,
+            block_idx,
+            order,
+            text: para.text().to_string(),
+            rect: block_rect,
+            origin_x,
+            origin_y,
+            scale: s,
+            paragraph: para,
+        };
+        self.draw_text_selection_highlight(list, &rendered, s);
+        ts.draw_paragraph(list, &rendered.paragraph, origin_x, origin_y);
+        self.layout.text_blocks.push(rendered);
 
         if !link_urls.is_empty() {
-            let link_rect = snap_rect(
-                Rect::new(x, y, (para.max_line_width_px() / s).min(max_w).max(20.0), h),
-                s,
-            );
             for url in link_urls {
-                self.layout.link_hits.push((link_rect, url));
+                self.layout.link_hits.push((block_rect, url));
             }
         }
         snap_dp(y + h + 4.0, s)
+    }
+
+    fn draw_text_selection_highlight(
+        &self,
+        list: &mut DrawList,
+        block: &RenderedTextBlock,
+        s: f32,
+    ) {
+        let Some(sel) = self.text_selection else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let Some(range) = sel.selection_range_for_block(block, &self.prev_text_blocks) else {
+            return;
+        };
+        let mut rects = Vec::new();
+        block.paragraph.range_rects(range, &mut rects);
+        let sel_color = palette::ACCENT.with_alpha(0.35);
+        for r in rects {
+            let sr = snap_rect(
+                Rect::new(block.origin_x + r.x, block.origin_y + r.y, r.w, r.h),
+                s,
+            );
+            list.rounded_rect(sr, [2.0; 4], sel_color);
+        }
     }
 
     fn render_image_attachment(

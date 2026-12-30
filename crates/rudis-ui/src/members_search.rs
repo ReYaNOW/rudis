@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use rudis_core::ui_contract::{AppStateSnapshot, ChatSummaryView, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_proto::{ChatKind, ChatMemberDto, ChatMemberRole, UserKind};
+use rudis_proto::{ChatKind, ChatMemberDto, ChatMemberRole, MessageDto, UserKind};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -34,6 +34,9 @@ pub const MEMBERS_PANEL_WIDTH_DP: f32 = 240.0;
 const PANEL_HEADER_H: f32 = 52.0;
 const MEMBER_ROW_H: f32 = 46.0;
 const SECTION_HEADER_H: f32 = 26.0;
+const SEARCH_DEBOUNCE_SECS: f32 = 0.18;
+const SERVER_SEARCH_PENDING_SECS: f32 = 0.7;
+const LOCAL_SEARCH_LIMIT: usize = 50;
 
 /// RBAC §4.3: renaming a group or adding members is allowed only for group owners.
 pub fn can_manage_group(chat: &ChatSummaryView) -> bool {
@@ -99,6 +102,11 @@ pub struct MembersSearchState {
     pub selected_member_ids: HashSet<Uuid>,
     pub members_scroll: ScrollArea,
     pub modal_list_scroll: ScrollArea,
+    search_debounce_secs: Option<f32>,
+    last_submitted_query: Option<String>,
+    last_submitted_chat_id: Option<Uuid>,
+    server_search_pending_secs: Option<f32>,
+    last_server_results_sig: Vec<Uuid>,
     hovered_search_row: Option<usize>,
     hovered_user_row: Option<Uuid>,
     hovered_panel_btn: Option<PanelButton>,
@@ -128,6 +136,11 @@ impl MembersSearchState {
             selected_member_ids: HashSet::new(),
             members_scroll: ScrollArea::new(),
             modal_list_scroll: ScrollArea::new(),
+            search_debounce_secs: None,
+            last_submitted_query: None,
+            last_submitted_chat_id: None,
+            server_search_pending_secs: None,
+            last_server_results_sig: Vec::new(),
             hovered_search_row: None,
             hovered_user_row: None,
             hovered_panel_btn: None,
@@ -159,6 +172,14 @@ impl MembersSearchState {
         self.modal != ActiveModal::None || self.confirm_modal.is_open()
     }
 
+    fn reset_search_tracking(&mut self) {
+        self.search_debounce_secs = None;
+        self.last_submitted_query = None;
+        self.last_submitted_chat_id = None;
+        self.server_search_pending_secs = None;
+        self.last_server_results_sig.clear();
+    }
+
     pub fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
         self.confirm_modal.close();
@@ -168,12 +189,160 @@ impl MembersSearchState {
         self.hovered_modal_close = false;
         self.hovered_modal_submit = false;
         self.modal_layout = ModalLayout::default();
+        self.reset_search_tracking();
     }
 
     pub fn open_search(&mut self) {
         self.modal = ActiveModal::Search;
         self.search_input.set_focused(true);
         self.search_scroll.set_offset_dp(0.0, 1.0);
+        self.reset_search_tracking();
+        if !self.search_input.value().trim().is_empty() {
+            self.search_debounce_secs = Some(SEARCH_DEBOUNCE_SECS);
+        }
+    }
+
+    pub fn on_chat_changed(&mut self) {
+        self.reset_search_tracking();
+        self.search_scroll.set_offset_dp(0.0, 1.0);
+        self.hovered_search_row = None;
+        if self.modal == ActiveModal::Search && !self.search_input.value().trim().is_empty() {
+            self.search_debounce_secs = Some(SEARCH_DEBOUNCE_SECS);
+        }
+    }
+
+    pub fn effective_search_results<'a>(
+        &self,
+        state: &'a AppStateSnapshot,
+        query: &str,
+    ) -> Vec<&'a MessageDto> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut results = local_search_messages(&state.messages, trimmed, LOCAL_SEARCH_LIMIT);
+        if let Some(chat_id) = state.selected_chat_id {
+            results.retain(|msg| msg.chat_id == chat_id);
+        }
+        let server_results_ready = self.server_search_pending_secs.is_none()
+            || search_results_sig(&state.search_results) != self.last_server_results_sig;
+        if server_results_ready
+            && self.last_submitted_query.as_deref() == Some(trimmed)
+            && self.last_submitted_chat_id.is_some()
+            && self.last_submitted_chat_id == state.selected_chat_id
+        {
+            let mut seen: HashSet<Uuid> = results.iter().map(|m| m.id).collect();
+            for msg in &state.search_results {
+                if msg.deleted_at.is_none() && seen.insert(msg.id) {
+                    results.push(msg);
+                }
+            }
+            results.sort_by(|a, b| b.seq.cmp(&a.seq));
+        }
+        results
+    }
+
+    pub fn search_empty_state_text(&self, state: &AppStateSnapshot) -> Option<&'static str> {
+        let trimmed = self.search_input.value().trim();
+        if trimmed.is_empty() {
+            return Some("Введите запрос для поиска по сообщениям");
+        }
+        if !self.effective_search_results(state, trimmed).is_empty() {
+            return None;
+        }
+        let results_changed =
+            search_results_sig(&state.search_results) != self.last_server_results_sig;
+        let server_pending = self.server_search_pending_secs.is_some() && !results_changed;
+        let in_flight = self.search_debounce_secs.is_some()
+            || server_pending
+            || self.last_submitted_query.as_deref() != Some(trimmed)
+            || self.last_submitted_chat_id != state.selected_chat_id;
+        if in_flight {
+            Some("Поиск...")
+        } else {
+            Some("Совпадений не найдено")
+        }
+    }
+
+    pub fn tick_search_debounce(
+        &mut self,
+        dt_secs: f32,
+        state: &AppStateSnapshot,
+    ) -> Option<UiAction> {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs
+        } else {
+            0.0
+        };
+
+        if self.last_submitted_chat_id.is_some()
+            && self.last_submitted_chat_id != state.selected_chat_id
+        {
+            self.on_chat_changed();
+        }
+
+        let current_sig = search_results_sig(&state.search_results);
+        if current_sig != self.last_server_results_sig {
+            self.last_server_results_sig = current_sig;
+            self.server_search_pending_secs = None;
+        }
+
+        if let Some(rem) = self.server_search_pending_secs {
+            let next = rem - dt;
+            if next <= 0.0 {
+                self.server_search_pending_secs = None;
+            } else {
+                self.server_search_pending_secs = Some(next);
+            }
+        }
+
+        if self.modal != ActiveModal::Search {
+            self.search_debounce_secs = None;
+            return None;
+        }
+
+        let rem = self.search_debounce_secs?;
+        let next = rem - dt;
+        if next > 0.0 {
+            self.search_debounce_secs = Some(next);
+            return None;
+        }
+        self.search_debounce_secs = None;
+
+        let trimmed = self.search_input.value().trim();
+        let chat_id = state.selected_chat_id?;
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.last_submitted_query.as_deref() == Some(trimmed)
+            && self.last_submitted_chat_id == Some(chat_id)
+        {
+            return None;
+        }
+
+        self.last_submitted_query = Some(trimmed.to_string());
+        self.last_submitted_chat_id = Some(chat_id);
+        self.last_server_results_sig = search_results_sig(&state.search_results);
+        self.server_search_pending_secs = Some(SERVER_SEARCH_PENDING_SECS);
+
+        Some(UiAction::Core(CoreCommand::SearchMessages {
+            chat_id,
+            query: trimmed.to_string(),
+        }))
+    }
+
+    pub fn next_search_wake_ms(&self) -> Option<u64> {
+        if self.modal != ActiveModal::Search {
+            return None;
+        }
+        let rem_secs = match (self.search_debounce_secs, self.server_search_pending_secs) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let ms = (rem_secs.max(0.0) * 1000.0).ceil() as u64;
+        Some(ms.clamp(16, 250))
     }
 
     pub fn open_create_dm(&mut self) {
@@ -530,11 +699,12 @@ impl MembersSearchState {
                     ),
                     s,
                 );
+                let results = self.effective_search_results(snapshot, self.search_input.value());
                 let row_h = 62.0;
-                let total_h = snapshot.search_results.len() as f32 * row_h;
+                let total_h = results.len() as f32 * row_h;
                 self.search_scroll.set_bounds(list_vp.h, total_h, s);
                 let mut cy = list_vp.y - self.search_scroll.offset_dp(s);
-                for msg in &snapshot.search_results {
+                for msg in results {
                     let row = snap_rect(Rect::new(list_vp.x, cy, list_vp.w, row_h - 6.0), s);
                     if row.bottom() >= list_vp.y && row.y <= list_vp.bottom() {
                         search_result_rows.push((msg.chat_id, msg.seq, row));
@@ -811,6 +981,18 @@ impl MembersSearchState {
         }
     }
 
+    fn on_search_input_changed(&mut self, scale: f32) {
+        self.search_scroll.set_offset_dp(0.0, scale);
+        self.hovered_search_row = None;
+        if self.search_input.value().trim().is_empty() {
+            self.search_debounce_secs = None;
+            self.server_search_pending_secs = None;
+            self.last_submitted_query = None;
+        } else {
+            self.search_debounce_secs = Some(SEARCH_DEBOUNCE_SECS);
+        }
+    }
+
     fn route_modal_input(
         &mut self,
         event: &UiInputEvent,
@@ -822,6 +1004,11 @@ impl MembersSearchState {
         let Some(rect) = self.modal_layout.primary_input_rect else {
             return;
         };
+        let prev_search_value = if self.modal == ActiveModal::Search {
+            Some(self.search_input.value().to_string())
+        } else {
+            None
+        };
         let outcome = match self.modal {
             ActiveModal::Search => self.search_input.handle_event(event, rect, ts, s),
             ActiveModal::CreateGroup | ActiveModal::RenameGroup { .. } => {
@@ -832,6 +1019,11 @@ impl MembersSearchState {
             }
             ActiveModal::None => TextInputOutcome::Ignored,
         };
+        if let Some(prev) = prev_search_value
+            && self.search_input.value() != prev
+        {
+            self.on_search_input_changed(s);
+        }
         match outcome {
             TextInputOutcome::Submitted => self.submit_modal(snapshot, actions),
             TextInputOutcome::CopyToClipboard(t) => actions.push(UiAction::CopyToClipboard(t)),
@@ -845,10 +1037,15 @@ impl MembersSearchState {
     fn submit_modal(&mut self, snapshot: &AppStateSnapshot, actions: &mut Vec<UiAction>) {
         match self.modal {
             ActiveModal::Search => {
+                self.search_debounce_secs = None;
                 let q = self.search_input.value().trim();
                 if let Some(chat_id) = snapshot.selected_chat_id
                     && !q.is_empty()
                 {
+                    self.last_submitted_query = Some(q.to_string());
+                    self.last_submitted_chat_id = Some(chat_id);
+                    self.last_server_results_sig = search_results_sig(&snapshot.search_results);
+                    self.server_search_pending_secs = Some(SERVER_SEARCH_PENDING_SECS);
                     actions.push(UiAction::Core(CoreCommand::SearchMessages {
                         chat_id,
                         query: q.to_string(),
@@ -1247,12 +1444,11 @@ impl MembersSearchState {
         s: f32,
     ) {
         list.push_clip(vp);
-        if snapshot.search_results.is_empty() {
-            let msg = if self.search_input.value().trim().is_empty() {
-                "Введите запрос и нажмите Enter для поиска по истории чата"
-            } else {
-                "Совпадений не найдено"
-            };
+        let results = self.effective_search_results(snapshot, self.search_input.value());
+        if results.is_empty() {
+            let msg = self
+                .search_empty_state_text(snapshot)
+                .unwrap_or("Совпадений не найдено");
             let mut ep = Paragraph::new(Wrap::Words);
             ep.push(msg, TextStyle::sans(13.0, palette::TEXT_MUTED));
             ep.layout(ts, (vp.w - 16.0).max(40.0), s);
@@ -1263,7 +1459,7 @@ impl MembersSearchState {
 
         let row_h = 62.0;
         let mut cy = vp.y - self.search_scroll.offset_dp(s);
-        for (idx, msg) in snapshot.search_results.iter().enumerate() {
+        for (idx, msg) in results.iter().enumerate() {
             let row = snap_rect(Rect::new(vp.x, cy, vp.w, row_h - 6.0), s);
             if row.bottom() >= vp.y && row.y <= vp.bottom() {
                 let fill = if self.hovered_search_row == Some(idx) {
@@ -1549,4 +1745,209 @@ fn split_online_offline<'a>(
         }
     }
     (online, offline)
+}
+
+/// Instant case-insensitive multi-token search over loaded chat messages.
+pub fn local_search_messages<'a>(
+    messages: &'a [MessageDto],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a MessageDto> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+    let mut matches: Vec<&'a MessageDto> = messages
+        .iter()
+        .filter(|msg| {
+            if msg.deleted_at.is_some() {
+                return false;
+            }
+            let body_lower = msg.body.to_lowercase();
+            tokens.iter().all(|tok| body_lower.contains(tok.as_str()))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.seq.cmp(&a.seq));
+    matches.truncate(limit);
+    matches
+}
+
+fn search_results_sig(results: &[MessageDto]) -> Vec<Uuid> {
+    results.iter().map(|m| m.id).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn sample_message(chat_id: Uuid, seq: i64, body: &str, deleted: bool) -> MessageDto {
+        MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id: Uuid::new_v4(),
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: body.to_string(),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: Utc::now(),
+            edited_at: None,
+            deleted_at: deleted.then(Utc::now),
+        }
+    }
+
+    #[test]
+    fn typing_immediately_finds_local_cyrillic_multi_token_matches() {
+        let chat_id = Uuid::new_v4();
+        let m1 = sample_message(chat_id, 1, "Привет, запускаем Релиз завтра", false);
+        let m2 = sample_message(chat_id, 2, "Удалённый релиз привет", true);
+        let m3 = sample_message(chat_id, 5, "РЕЛИЗ готов, привет команде!", false);
+        let m4 = sample_message(chat_id, 3, "Только привет", false);
+        let state = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![m1, m2, m3, m4],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_search();
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        ui.compute_modal_layout(&state, vp);
+
+        let (consumed, actions) = ui.handle_modal_event(
+            &UiInputEvent::Text("привет релиз".to_string()),
+            &state,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+
+        let results = ui.effective_search_results(&state, ui.search_input.value());
+        let seqs: Vec<i64> = results.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![5, 1]);
+        assert_eq!(ui.search_empty_state_text(&state), None);
+    }
+
+    #[test]
+    fn empty_state_shows_searching_while_typing_and_pending() {
+        let chat_id = Uuid::new_v4();
+        let state = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![sample_message(chat_id, 1, "Обычное сообщение", false)],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_search();
+        assert_eq!(
+            ui.search_empty_state_text(&state),
+            Some("Введите запрос для поиска по сообщениям")
+        );
+
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        ui.compute_modal_layout(&state, vp);
+        ui.handle_modal_event(
+            &UiInputEvent::Text("несущ".to_string()),
+            &state,
+            &mut ts,
+            vp,
+        );
+
+        assert_eq!(ui.search_empty_state_text(&state), Some("Поиск..."));
+        assert!(ui.next_search_wake_ms().is_some());
+
+        let action = ui.tick_search_debounce(0.20, &state);
+        assert_eq!(
+            action,
+            Some(UiAction::Core(CoreCommand::SearchMessages {
+                chat_id,
+                query: "несущ".to_string(),
+            }))
+        );
+        assert_eq!(ui.search_empty_state_text(&state), Some("Поиск..."));
+        assert!(ui.next_search_wake_ms().is_some());
+
+        assert_eq!(ui.tick_search_debounce(0.75, &state), None);
+        assert_eq!(
+            ui.search_empty_state_text(&state),
+            Some("Совпадений не найдено")
+        );
+        assert_eq!(ui.next_search_wake_ms(), None);
+    }
+
+    #[test]
+    fn stale_server_results_are_not_mixed_into_new_query() {
+        let chat_id = Uuid::new_v4();
+        let old_server_msg = sample_message(chat_id, 10, "Старый ответ альфа", false);
+        let new_server_msg = sample_message(chat_id, 12, "Новый ответ бета", false);
+        let local_msg = sample_message(chat_id, 15, "Локальная бета", false);
+        let mut state = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![local_msg.clone()],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_search();
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        ui.compute_modal_layout(&state, vp);
+
+        ui.handle_modal_event(
+            &UiInputEvent::Text("альфа".to_string()),
+            &state,
+            &mut ts,
+            vp,
+        );
+        assert!(ui.tick_search_debounce(0.20, &state).is_some());
+        state.search_results = vec![old_server_msg.clone()];
+        assert_eq!(ui.tick_search_debounce(0.05, &state), None);
+        let alpha_ids: Vec<Uuid> = ui
+            .effective_search_results(&state, "альфа")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(alpha_ids, vec![old_server_msg.id]);
+
+        ui.search_input.set_value("");
+        ui.handle_modal_event(&UiInputEvent::Text("бета".to_string()), &state, &mut ts, vp);
+        let beta_before_submit: Vec<Uuid> = ui
+            .effective_search_results(&state, "бета")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(beta_before_submit, vec![local_msg.id]);
+
+        assert_eq!(
+            ui.tick_search_debounce(0.20, &state),
+            Some(UiAction::Core(CoreCommand::SearchMessages {
+                chat_id,
+                query: "бета".to_string(),
+            }))
+        );
+        let beta_while_pending: Vec<Uuid> = ui
+            .effective_search_results(&state, "бета")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(beta_while_pending, vec![local_msg.id]);
+
+        state.search_results = vec![local_msg.clone(), new_server_msg.clone()];
+        assert_eq!(ui.tick_search_debounce(0.05, &state), None);
+        assert_eq!(ui.next_search_wake_ms(), None);
+
+        let beta_merged: Vec<Uuid> = ui
+            .effective_search_results(&state, "бета")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(beta_merged, vec![local_msg.id, new_server_msg.id]);
+    }
 }
