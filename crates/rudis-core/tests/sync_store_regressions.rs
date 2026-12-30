@@ -8,10 +8,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use rudis_core::{
-    AppState, AppStateSnapshot, AuthPhase, CoreCommand, CoreRuntime, CoreRuntimeConfig,
-    CountingUiWaker, HttpClient, HttpError, InMemorySecretStore, InMemoryStorage, MockMediaEngine,
-    NoopNotificationSink, OutboxEntry, SESSION_SECRET_KEY, SecretStore, SessionTokens,
-    StoredSession, WsSyncEvent,
+    AppState, AppStateSnapshot, AuthPhase, BackoffPolicy, CoreCommand, CoreRuntime,
+    CoreRuntimeConfig, CountingUiWaker, HttpClient, HttpError, InMemorySecretStore,
+    InMemoryStorage, MockMediaEngine, NoopNotificationSink, OutboxEntry, SESSION_SECRET_KEY,
+    SecretStore, SessionTokens, StoredSession, WsConnectionState, WsSyncEvent,
 };
 use rudis_proto::{
     ApiError, AttachmentDto, AttachmentKind, AttachmentUploadMode, AuthTokensDto, ChatDto,
@@ -1089,13 +1089,22 @@ async fn select_chat_does_not_mark_read_when_history_fetch_fails() {
         Arc::new(MockMediaEngine::new()),
         Arc::new(NoopNotificationSink),
         Arc::new(CountingUiWaker::new()),
-        CoreRuntimeConfig::default(),
+        CoreRuntimeConfig {
+            ws_backoff: BackoffPolicy {
+                base_ms: 60_000,
+                max_ms: 60_000,
+                jitter_ratio: 0.0,
+            },
+            ..CoreRuntimeConfig::default()
+        },
     )
     .expect("spawn runtime");
     let mut rx = runtime.subscribe_snapshots();
 
     let _ = wait_for_snapshot(&mut rx, |s| {
-        s.auth_phase == AuthPhase::Authenticated && s.chats.len() == 1
+        s.auth_phase == AuthPhase::Authenticated
+            && s.chats.len() == 1
+            && s.ws_state == WsConnectionState::Reconnecting
     })
     .await;
 

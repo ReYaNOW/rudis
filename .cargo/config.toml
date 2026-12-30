@@ -1,0 +1,4 @@
+# LiveKit's prebuilt Windows libwebrtc is compiled against the static MSVC CRT (/MT).
+# Align Rust and C++ wrapper crates with +crt-static to avoid LNK2038 RuntimeLibrary mismatches.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]
