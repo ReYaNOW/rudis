@@ -9,7 +9,7 @@ use std::thread;
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
+    AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
     CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest,
     MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
     SearchMessagesQuery, SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest,
@@ -18,17 +18,22 @@ use rudis_proto::{
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+#[path = "runtime_update.rs"]
+mod runtime_update;
+
 use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::traits::{
-    FrameSink, MediaDevice, MediaEngine, MediaEvent, NotificationSink, SecretStore, StateStorage,
-    UiWaker, VoiceMode,
+    FrameSink, MediaDevice, MediaEngine, MediaEvent, NoopUpdateInstaller, NotificationSink,
+    SecretStore, StateStorage, UiWaker, UpdateInstaller, VoiceMode,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, CoreCommand, OutboxStatus,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
+
+use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, UpdateWorkerState};
 
 const SETTINGS_STORAGE_PATH: &str = "settings.json";
 const DEFAULT_DEVICE_LABEL: &str = "Rudis Desktop";
@@ -39,6 +44,10 @@ pub struct CoreRuntimeConfig {
     pub call_fsm: CallFsmConfig,
     pub ws_backoff: BackoffPolicy,
     pub device_label: String,
+    pub default_server_url: Option<String>,
+    pub current_version: AppVersion,
+    pub target_platform: String,
+    pub update_installer: Arc<dyn UpdateInstaller>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -47,6 +56,25 @@ impl Default for CoreRuntimeConfig {
             call_fsm: CallFsmConfig::default(),
             ws_backoff: BackoffPolicy::default(),
             device_label: DEFAULT_DEVICE_LABEL.to_string(),
+            default_server_url: None,
+            current_version: crate::current_app_version(),
+            target_platform: crate::current_target_platform(),
+            update_installer: Arc::new(NoopUpdateInstaller),
+        }
+    }
+}
+
+impl CoreRuntimeConfig {
+    /// Builds the desktop production configuration with [`crate::DEFAULT_SERVER_URL`]
+    /// and a platform [`UpdateInstaller`].
+    #[must_use]
+    pub fn for_desktop(installer: Arc<dyn UpdateInstaller>) -> Self {
+        Self {
+            default_server_url: Some(crate::DEFAULT_SERVER_URL.to_owned()),
+            current_version: crate::current_app_version(),
+            target_platform: crate::current_target_platform(),
+            update_installer: installer,
+            ..Self::default()
         }
     }
 }
@@ -98,6 +126,8 @@ impl CoreRuntime {
         }
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
+        } else if let Some(default_url) = config.default_server_url.as_ref() {
+            initial_state.server_url = default_url.clone();
         }
         let initial_snapshot = initial_state.snapshot();
 
@@ -206,6 +236,7 @@ struct CoreWorker {
     secret_store: Arc<dyn SecretStore>,
     media: Arc<dyn MediaEngine>,
     notifications: Arc<dyn NotificationSink>,
+    muted_notifications: RingtoneMutedNotificationSink,
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
     http: Option<HttpClient>,
@@ -220,6 +251,7 @@ struct CoreWorker {
     window_focused: bool,
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
+    update: UpdateWorkerState,
 }
 
 impl CoreWorker {
@@ -234,6 +266,7 @@ impl CoreWorker {
             storage: deps.storage,
             secret_store: deps.secret_store,
             media: deps.media,
+            muted_notifications: RingtoneMutedNotificationSink(Arc::clone(&deps.notifications)),
             notifications: deps.notifications,
             waker: deps.waker,
             snapshot_tx: deps.snapshot_tx,
@@ -249,6 +282,7 @@ impl CoreWorker {
             window_focused: true,
             last_published_revision,
             last_unread_badge: None,
+            update: UpdateWorkerState::new(),
         }
     }
 
@@ -260,9 +294,16 @@ impl CoreWorker {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
 
-        self.restore_stored_session().await;
+        if !self.run_startup_sequence(&mut shutdown_rx).await {
+            self.update.shutdown();
+            return;
+        }
 
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
             let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
             let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
@@ -277,8 +318,13 @@ impl CoreWorker {
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
-                        Some(cmd) => self.handle_command(cmd).await,
+                        Some(cmd) => self.handle_command(cmd, &mut shutdown_rx).await,
                         None => break,
+                    }
+                }
+                maybe_update_ev = self.update.bg_event_rx.recv() => {
+                    if let Some(ev) = maybe_update_ev {
+                        self.handle_update_bg_event(ev).await;
                     }
                 }
                 maybe_tokens = self.token_refresh_rx.recv() => {
@@ -322,7 +368,12 @@ impl CoreWorker {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if self.call_fsm.on_incoming_timeout(self.notifications.as_ref(), &mut self.state) {
+                    let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                        &self.muted_notifications
+                    } else {
+                        self.notifications.as_ref()
+                    };
+                    if self.call_fsm.on_incoming_timeout(notif, &mut self.state) {
                         self.publish_snapshot();
                     }
                 }
@@ -333,12 +384,17 @@ impl CoreWorker {
                     }
                 } => {
                     if let Some(http) = self.http.clone() {
+                        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                            &self.muted_notifications
+                        } else {
+                            self.notifications.as_ref()
+                        };
                         let _ = self
                             .call_fsm
                             .refresh_active_token(
                                 &http,
                                 self.media.as_ref(),
-                                self.notifications.as_ref(),
+                                notif,
                                 &mut self.state,
                             )
                             .await;
@@ -358,6 +414,7 @@ impl CoreWorker {
             }
         }
 
+        self.update.shutdown();
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
         }
@@ -432,11 +489,16 @@ impl CoreWorker {
                     _ => Vec::new(),
                 };
                 self.state.apply_ws_sync_event(ev);
+                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                    &self.muted_notifications
+                } else {
+                    self.notifications.as_ref()
+                };
                 self.call_fsm
                     .on_hello_ack_calls(
                         &calls_snapshot,
                         self.media.as_ref(),
-                        self.notifications.as_ref(),
+                        notif,
                         &mut self.state,
                     )
                     .await;
@@ -465,13 +527,13 @@ impl CoreWorker {
                 self.state.apply_ws_sync_event(WsSyncEvent::Frame(frame));
 
                 if let Some(cf) = call_frame.as_ref() {
+                    let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                        &self.muted_notifications
+                    } else {
+                        self.notifications.as_ref()
+                    };
                     self.call_fsm
-                        .on_ws_frame(
-                            cf,
-                            self.media.as_ref(),
-                            self.notifications.as_ref(),
-                            &mut self.state,
-                        )
+                        .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                 }
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
@@ -535,12 +597,17 @@ impl CoreWorker {
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
         let http = self.http.clone();
+        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+            &self.muted_notifications
+        } else {
+            self.notifications.as_ref()
+        };
         self.call_fsm
             .on_media_event(
                 event,
                 http.as_ref(),
                 self.media.as_ref(),
-                self.notifications.as_ref(),
+                notif,
                 &mut self.state,
             )
             .await;
@@ -898,9 +965,14 @@ impl CoreWorker {
     // CoreCommand dispatch
     // -----------------------------------------------------------------------
 
-    async fn handle_command(&mut self, command: CoreCommand) {
+    async fn handle_command(
+        &mut self,
+        command: CoreCommand,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
         match command {
             CoreCommand::ProbeServerInfo { server_url } => {
+                self.cancel_background_startup_checks();
                 if self.state.auth_phase == AuthPhase::Authenticated {
                     return;
                 }
@@ -927,6 +999,11 @@ impl CoreWorker {
                 password,
                 invite_code,
             } => {
+                if self.pre_login_update_check(&server_url, shutdown_rx).await
+                    != PreLoginCheckResult::Proceed
+                {
+                    return;
+                }
                 let Some(client) = self.begin_auth(&server_url) else {
                     return;
                 };
@@ -945,6 +1022,11 @@ impl CoreWorker {
                 username,
                 password,
             } => {
+                if self.pre_login_update_check(&server_url, shutdown_rx).await
+                    != PreLoginCheckResult::Proceed
+                {
+                    return;
+                }
                 let Some(client) = self.begin_auth(&server_url) else {
                     return;
                 };
@@ -961,6 +1043,11 @@ impl CoreWorker {
                 display_name,
                 invite_code,
             } => {
+                if self.pre_login_update_check(&server_url, shutdown_rx).await
+                    != PreLoginCheckResult::Proceed
+                {
+                    return;
+                }
                 let Some(client) = self.begin_auth(&server_url) else {
                     return;
                 };
@@ -1080,13 +1167,18 @@ impl CoreWorker {
             | CoreCommand::SetPttActive(_)
             | CoreCommand::SetPeerVolume { .. }) => {
                 let http = self.http.clone();
+                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                    &self.muted_notifications
+                } else {
+                    self.notifications.as_ref()
+                };
                 let should_persist = self
                     .call_fsm
                     .dispatch_command(
                         cmd,
                         http.as_ref(),
                         self.media.as_ref(),
-                        self.notifications.as_ref(),
+                        notif,
                         &mut self.state,
                     )
                     .await;
@@ -1149,10 +1241,10 @@ impl CoreWorker {
                 }
                 self.commit();
             }
-            CoreCommand::StartUpdateDownload
-            | CoreCommand::CancelUpdateDownload
-            | CoreCommand::RetryUpdate
-            | CoreCommand::DismissUpdate => {}
+            CoreCommand::StartUpdateDownload => self.handle_start_update_download(),
+            CoreCommand::CancelUpdateDownload => self.handle_cancel_update_download(),
+            CoreCommand::RetryUpdate => self.handle_retry_update(shutdown_rx).await,
+            CoreCommand::DismissUpdate => self.handle_dismiss_update(),
             authed => {
                 let Some(http) = self.require_http() else {
                     return;

@@ -246,6 +246,7 @@ impl TestClient {
                 jitter_ratio: 0.1,
             },
             device_label: label.to_owned(),
+            ..CoreRuntimeConfig::default()
         };
         let runtime = CoreRuntime::with_config(
             storage.clone(),

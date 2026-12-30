@@ -397,6 +397,7 @@ pub struct AppState {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+    pub update: UpdateUiState,
 }
 
 impl Default for AppState {
@@ -454,6 +455,7 @@ impl AppState {
             last_created_invite_plaintext: None,
             secret_store_warning: None,
             online_user_ids: HashSet::new(),
+            update: UpdateUiState::Idle,
         }
     }
 
@@ -1099,7 +1101,7 @@ impl AppState {
             last_created_invite_plaintext: self.last_created_invite_plaintext.clone(),
             secret_store_warning: self.secret_store_warning.clone(),
             online_user_ids: self.online_user_ids.clone(),
-            update: UpdateUiState::Idle,
+            update: self.update.clone(),
         }
     }
 
