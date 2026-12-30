@@ -370,3 +370,124 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
         Err(IpcError::LineTooLarge(_))
     ));
 }
+
+#[test]
+fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let path = std::env::temp_dir().join(format!("rudis-rtc-stress-{}.shm", Uuid::new_v4()));
+    // Use 2 slots with 4096-byte capacity so slots wrap constantly under contention.
+    let mut reader = ShmVideoRing::create(path.clone(), 2, 32 * 32 * 4).expect("create shm ring");
+    let mut writer = ShmVideoRing::open(&path).expect("open shm ring");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let peer = Uuid::new_v4();
+
+    let writer_handle = thread::spawn(move || {
+        // Alternate between two dimensions and two slot kinds so any torn header or torn
+        // payload immediately produces a dimension/payload mismatch or mixed pixel bytes.
+        let mut buf_small = vec![0_u8; 16 * 16 * 4];
+        let mut buf_large = vec![0_u8; 32 * 32 * 4];
+        for i in 0_u64..8_000 {
+            let tag = ((i % 251) + 1) as u8;
+            let pixel = [tag, tag ^ 0x55, tag ^ 0xAA, 0xFF];
+            if i % 2 == 0 {
+                for chunk in buf_small.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+                writer
+                    .write_frame(VideoSlot::LocalPreview, 16, 16, &buf_small)
+                    .expect("write small frame");
+            } else {
+                for chunk in buf_large.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+                writer
+                    .write_frame(VideoSlot::Remote(peer), 32, 32, &buf_large)
+                    .expect("write large frame");
+            }
+        }
+        stop_writer.store(true, Ordering::Release);
+    });
+
+    let mut frames_verified = 0_usize;
+    while !stop.load(Ordering::Acquire) {
+        let count = reader
+            .read_new_frames(|meta, payload| {
+                match meta.slot {
+                    VideoSlot::LocalPreview => {
+                        assert_eq!((meta.width, meta.height), (16, 16));
+                        assert_eq!(payload.len(), 16 * 16 * 4);
+                    }
+                    VideoSlot::Remote(id) => {
+                        assert_eq!(id, peer);
+                        assert_eq!((meta.width, meta.height), (32, 32));
+                        assert_eq!(payload.len(), 32 * 32 * 4);
+                    }
+                }
+                let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
+                assert_ne!(expected_pixel[0], 0, "uninitialized pixel");
+                assert_eq!(expected_pixel[1], expected_pixel[0] ^ 0x55);
+                assert_eq!(expected_pixel[2], expected_pixel[0] ^ 0xAA);
+                assert_eq!(expected_pixel[3], 0xFF);
+                for chunk in payload.chunks_exact(4) {
+                    assert_eq!(
+                        chunk, expected_pixel,
+                        "torn payload detected in frame seq={}",
+                        meta.seq
+                    );
+                }
+                frames_verified += 1;
+            })
+            .expect("concurrent read_new_frames must not return spurious CorruptFrame");
+        if count == 0 {
+            thread::yield_now();
+        }
+    }
+    reader
+        .read_new_frames(|meta, payload| {
+            let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
+            for chunk in payload.chunks_exact(4) {
+                assert_eq!(
+                    chunk, expected_pixel,
+                    "torn payload on final drain seq={}",
+                    meta.seq
+                );
+            }
+            frames_verified += 1;
+        })
+        .expect("final drain must succeed");
+
+    writer_handle.join().expect("writer thread panicked");
+    assert!(
+        frames_verified > 0,
+        "reader must observe at least one frame"
+    );
+
+    // Also verify non-8-byte-aligned slot_capacity aligns slot_stride to 8 bytes cleanly.
+    let align_path = std::env::temp_dir().join(format!("rudis-rtc-align-{}.shm", Uuid::new_v4()));
+    let mut align_owner =
+        ShmVideoRing::create(align_path.clone(), 3, 20).expect("create unaligned-cap ring");
+    let mut align_writer = ShmVideoRing::open(&align_path).expect("open unaligned-cap ring");
+    for n in 0_u8..6 {
+        let px = [n + 1, 0x10, 0x20, 0xFF];
+        let payload = [px, px, px, px].concat();
+        align_writer
+            .write_frame(VideoSlot::LocalPreview, 2, 2, &payload)
+            .expect("write 2x2 into cap=20 ring");
+        let mut got = 0;
+        align_owner
+            .read_new_frames(|meta, bytes| {
+                assert_eq!((meta.width, meta.height), (2, 2));
+                assert_eq!(bytes, payload.as_slice());
+                got += 1;
+            })
+            .expect("read from cap=20 ring");
+        assert_eq!(got, 1);
+    }
+    drop(align_owner);
+    drop(align_writer);
+    assert!(!align_path.exists());
+}
