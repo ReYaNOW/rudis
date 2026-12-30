@@ -1,6 +1,6 @@
 # Rudis — Спека Этапа 2 (Трек 1): Демонстрация экрана со звуком приложений и глобальные хоткеи
 
-**Дата:** 2026-12-31 (`rev1` — после 1-го круга ревью `ds-high`, `consultant` и `consultant-astra`)
+**Дата:** 2026-12-31 (`rev2` — после 2-го круга ревью `ds-high`, `consultant` и `consultant-astra`)
 **Ветка / worktree:** `feat/stage2-screenshare-hotkeys` (`.worktrees/stage2-screenshare-hotkeys`)
 **Охват:** `rudis-platform`, `rudis-rtc`, `rudis-core`, `rudis-ui`, `rudis-desktop`, `rudis-text`, `rudis-headless`, `Cargo.toml`, `.github/workflows/{ci,release}.yml`, `scripts/build_macos.py`. Без миграций БД и без изменений `rudis-server`.
 
@@ -15,7 +15,7 @@
 **Обязательные инварианты:**
 - **Dormant media engine до звонка:** захват экрана, захват звука демки и LiveKit/PipeWire/WGC/SCStream не запускаются до входа в звонок и полностью освобождаются при остановке демки или выходе из звонка. `rudis-server` и `rudis-desktop --no-default-features` не линкуются с захватными/десктопными системными библиотеками.
 - **Нет `.unwrap()` / `.expect()` в продакшен-коде**; все ошибки захвата, аудио, прав доступа и хоткеев обрабатываются явно без паник и циклов перезапуска.
-- **Граница платформы (`rudis-platform`) и граф зависимостей:** `rudis-core` не зависит от `rudis-platform`, `winit`, `glow` или `livekit`. Все общие POD-типы (настройки, `VideoSlot`, `ScreenShare*`, `Hotkey*`, `GlobalHotkeyBackendStatus`) определены в `rudis-core::traits`; `rudis-desktop/src/hotkeys_bridge.rs` транслирует типы `rudis-platform::hotkeys` ↔ `rudis-core`.
+- **Граница платформы (`rudis-platform`) и граф зависимостей:** `rudis-core` не зависит от `rudis-platform`, `winit`, `glow` или `livekit`, а `rudis-platform` не зависит от `rudis-core`. Все сериализуемые POD-типы (настройки, `VideoSlot`, `ScreenShare*`, `Hotkey*`, `GlobalHotkeyBackendStatus`) определены в `rudis-core::traits`; в `rudis-platform::hotkeys` живут самодостаточные зеркальные типы (`PlatformHotkey*`) и все OS-таблицы маппинга; `rudis-desktop/src/hotkeys_bridge.rs` выполняет `1:1` трансляцию `PlatformHotkey*` ↔ `rudis-core` и `winit::keyboard::PhysicalKey` ↔ `HotkeyKey`.
 - **Пиксельная стабильность, 240 FPS и лимит 1500 строк на файл:** нет блокирующих вызовов и дискового I/O на render-потоке; буферы переиспользуются; новый функционал выносится в выделенные модули (`screen_share_picker.rs`, `settings_hotkeys_tab.rs`, `media_worker/screen_share.rs`, `screen_capture/`, `hotkeys/`, `hotkeys_bridge.rs`).
 - **Защита от эха и приватность звука:** при отказе изоляции звука приложения система **никогда** не переключается молча на общий системный микс; в режиме `System` собственный вывод Rudis исключается, где это поддерживает ОС, а где ОС не позволяет исключить процесс (legacy PulseAudio / старая Windows), режим не выбирается по умолчанию и явно предупреждает о риске эха.
 - **Безопасный failsafe PTT:** аварийный сброс PTT не трогает `VoiceMode::Vad`, обходит 150 мс hold-таймер `VoiceGate` и мгновенно закрывает микрофон.
@@ -57,13 +57,13 @@ pub enum VideoSlot {
   - `DEFAULT_SHM_SLOT_COUNT: u32 = 12` (в пределах `MAX_SHM_SLOT_COUNT = 16`, исключает вытеснение камер при 2+ демках 60 FPS);
   - `DEFAULT_SHM_SLOT_CAPACITY: usize = 1920 * 1080 * 4` (`8_294_400` байт sparse mmap; 0 физических страниц до появления видеокадров, idle RSS до звонка не меняется).
 - **Устранение инверсии порядка и лишнего копирования в `read_new_frames`:**
-  - Проход 1: прочитать только заголовки всех слотов `0..slot_count`, отсеять torn/невалидные и выбрать **строго максимальный `seq` для каждого уникального `VideoSlot`**.
-  - Проход 2: скопировать payload только для победивших слотов (по одному свежему кадру на `VideoSlot`, в порядке возрастания `seq`), обновляя `last_read_seq` всех просмотренных слотов.
-  - Копирование payload перевести на `AtomicU64` (8-байтовое выравнивание, вдвое меньше атомарных операций).
+  - Проход 1: прочитать только заголовки всех слотов `0..slot_count`, отсеять torn/невалидные и выбрать **строго максимальный `seq` для каждого уникального `VideoSlot`**. Для пропущенных устаревших слотов `last_read_seq[idx]` обновляется только при валидном заголовке (не на torn-слотах).
+  - Проход 2: скопировать payload только для победивших слотов (по одному свежему кадру на `VideoSlot`, в порядке возрастания `seq`), обновляя `last_read_seq[idx]` победившего слота строго после успешной финальной проверки seqlock.
+  - Копирование payload перевести на `AtomicU64` (8-байтовое выравнивание, вдвое меньше атомарных операций) с обработкой 4-байтового хвоста (`payload_len % 8 == 4`) через `AtomicU32`.
 - **Защита от переполнения и бюджет CPU/памяти:**
   - Если входящий удалённый кадр превышает `1920x1080`, `media_worker` масштабирует его с сохранением пропорций в `<= 1920x1080` (чётные размеры) до записи в SHM.
   - Локальное превью `VideoSlot::LocalScreen` пишется в SHM с ограничением **`<= 1280x720 @ 30 FPS`** (независимо от того, что в LiveKit идёт 1080p60) — снижает трафик SHM и GL-аплоада в ~4.5 раза без потери качества для зрителей.
-  - Конвертация цветов на обоих концах (`pump_remote_video_stream` и `screen_share.rs`) использует SIMD `livekit::webrtc::native::yuv_helper` (`argb_to_i420` / `abgr_to_i420` на отправке, `i420_to_abgr` на приёме) с обязательным юнит-тестом порядка каналов R/G/B/A.
+  - Конвертация цветов на обоих концах (`pump_remote_video_stream` и `screen_share.rs`) использует SIMD `libwebrtc::native::yuv_helper` (`argb_to_i420` / `abgr_to_i420` на отправке, `i420_to_abgr` на приёме; optional `libwebrtc = "0.5.2"` под `feature = "worker"`) с обязательным юнит-тестом порядка каналов R/G/B/A.
   - Интервал опроса `SHM_POLL_INTERVAL` в `rudis-rtc/src/lib.rs`: `4 ms` при активной демке 60 FPS (иначе `8 ms`).
   - В `rudis-desktop/src/main.rs`: `active_video_streaming()` включает `active_call.local_screen_share.is_some()` и любое `p.screen_sharing`; в `rudis-ui/src/lib.rs`: `active_video_slots()` включает `VideoSlot::LocalScreen` и `VideoSlot::RemoteScreen(p.user_id)`, вычищая неактивные слоты из `video_frames` и `VideoTexturePool`.
 
@@ -123,11 +123,11 @@ pub struct ScreenShareConfig {
 - **`NativeVideoSource::new(VideoResolution { width, height }, is_screencast)`:**
   - `is_screencast = matches!(cfg.content_type, ScreenContentType::Clarity)`.
 - **Кодек (`C2` / `RTC-01`):**
-  - Проверяем наличие аппаратного H264-кодировщика через `VideoEncoderBackend::list_available()` (или возможности `H264` в `VideoEncoderBackend::Auto`): при наличии аппаратного `H264` выбираем `VideoCodec::H264` + `VideoEncoderBackend::Auto`; иначе `VideoCodec::VP8` (программный `VP9` не форсируется на 60 FPS, чтобы не перегружать CPU поверх игр).
+  - Детерминированное правило: проверяем наличие аппаратного H264 через `PeerConnectionFactory::video_encoder_codecs(VideoEncoderBackend::Hardware)` (прямой `libwebrtc = "0.5.2"` под `feature = "worker"`). Если список содержит `H264` — публикуем `VideoCodec::H264` + `VideoEncoderBackend::Hardware` (при ошибке публикации/инициализации кодека — явный откат на `VideoCodec::VP8` + `VideoEncoderBackend::Auto`); если аппаратный `H264` отсутствует — сразу выбираем `VideoCodec::VP8` + `VideoEncoderBackend::Auto` (программный `VP9` не форсируется на 60 FPS, чтобы не перегружать CPU поверх игр).
 - **`TrackPublishOptions`:**
   - `source: TrackSource::Screenshare`
-  - `simulcast: false` — сохраняет 100% исходящего канала на основной поток и **разрешает FlexFEC** (`livekit-0.15.0/src/room/options.rs:173-177`).
-  - `fec: FecProtection::adaptive()` — 0% оверхеда на чистом узком канале и автоматическая проактивная защита FlexFEC при появлении потерь пакетов. На приёмной стороне для `TrackSource::Screenshare` также вызывается `publication.set_fec_protection(FecProtection::adaptive())` (требует включённого downstream FlexFEC на LiveKit SFU `homesrv` — проверяется при деплое).
+  - `simulcast: false` — сохраняет весь исходящий канал на основной поток и **разрешает FlexFEC** (`livekit-0.15.0/src/room/options.rs:173-177`).
+  - `fec: FecProtection::adaptive()` — минимизирует оверхед на чистом канале и включает проактивную защиту FlexFEC при появлении потерь пакетов. На приёмной стороне для `TrackSource::Screenshare` также вызывается `publication.set_fec_protection(FecProtection::adaptive())` (требует включённого downstream FlexFEC на LiveKit SFU `homesrv` — проверяется при деплое).
   - `degradation_preference`:
     - `Smoothness` → `Some(DegradationPreference::MaintainFramerate)` (держит плавность FPS на плохом интернете; при сильной просадке канала допускает временное снижение разрешения вместо слайдшоу);
     - `Clarity` → `Some(DegradationPreference::MaintainResolution)` (держит чёткость шрифтов; при просадке канала допускает снижение FPS).
@@ -154,9 +154,9 @@ pub struct ScreenShareConfig {
    - `ScreenVideoPublisher` владеет `NativeVideoSource`, `LocalVideoTrack` и `TrackSid`.
    - При `UpdateScreenShare`:
      - Если изменился только `audio_mode` → `ScreenVideoPublisher` и `CaptureSession` видео не трогаются; пересоздаётся только аудио-захват и `ScreenshareAudio`-публикация.
-     - Если изменились `resolution`, `fps` или `content_type` → `CaptureSession` **не останавливается** (Wayland-портал повторно не открывается!); обновляются параметры скейла/пейсера, старый `Screenshare`-трек снимается (`unpublish_track(old_sid)`), создаётся новый `NativeVideoSource` + `LocalVideoTrack`, публикуется с новыми `TrackPublishOptions`, новый `NativeVideoSource` атомарно подставляется в `CaptureSession`, сохраняется новый `TrackSid`.
-3. **Реконнект и `LocalTrackRepublished` (`I2`):**
-   - В `RoomEvent::LocalTrackRepublished` обновляются сохранённые `screen_video_sid` / `screen_audio_sid` по `publication.source()`.
+     - Если изменились `resolution`, `fps` или `content_type` → `CaptureSession` **не останавливается** (Wayland-портал повторно не открывается!); сбрасываем текущий приёмник кадров (`*sink = None`) **до** `unpublish_track(old_sid)`, обновляем параметры скейла/пейсера, создаём новый `NativeVideoSource` + `LocalVideoTrack`, публикуем с новыми `TrackPublishOptions`, атомарно подставляем новый `NativeVideoSource` в `CaptureSession` и сохраняем новый `TrackSid`. При ошибке `publish_track` останавливаем `CaptureSession` (не оставляя зомби-захват) и эмитим `ScreenShareStopped { reason: Some(...) }`.
+3. **Реконнект и `LocalTrackRepublished` (`I2` / `RTC-02`):**
+   - В `RoomEvent::LocalTrackRepublished { publication, previous_sid, .. }` сверяем `previous_sid` с актуальным `screen_video_sid` / `screen_audio_sid` (и текущим `screen_gen`): при совпадении обновляем сохранённый `TrackSid`; если перепубликован устаревший `previous_sid` (поздний реконнект после новой публикации или остановки демки), немедленно снимаем лишнюю публикацию (`unpublish_track(&publication.sid())`).
    - При `teardown_room_streams` / `worker_exited` / `Disconnected`: локальная демка и все удалённые демки корректно останавливаются, ресурсы освобождаются, в `CoreRuntime` приходят `ScreenShareStopped { reason: Some("Соединение прервано") }` и сброс `remote_screens`.
 
 ### 3.4 Подписка, `TrackSid`-таблицы и `CallFsm`
@@ -168,7 +168,7 @@ pub struct ScreenShareConfig {
   - `(TrackSource::ScreenshareAudio, RemoteTrack::Audio)` → `screen_audio_queues[(peer_id, sid)]`, отдельная громкость `screen_volumes[peer_id]` (`0.0..=2.0`, по умолчанию `1.0`), **не** обновляет `SpeakingChanged`/`RemoteAudioLevel`, эмитит `WorkerEvent::RemoteScreenAudioChanged { user_id, active: true }`.
   - `(TrackSource::Unknown, RemoteTrack::Video)` → принимается как `Camera` только если у `peer_id` нет активного трека `Camera`, иначе игнорируется без спавна потока; `(TrackSource::Unknown, RemoteTrack::Audio)` → `Microphone`.
   - Невалидный UUID в `participant.identity()` пропускается с `tracing::warn!` (не схлопывается в `Uuid::nil()`).
-- В `RoomEvent::TrackUnsubscribed`: останавливается и удаляется **только** задача/очередь конкретного `publication.sid()`; отписка от видео никогда не удаляет голосовые очереди.
+- В `RoomEvent::TrackUnsubscribed` (и `RoomEvent::TrackUnpublished`): останавливается и удаляется **только** задача/очередь конкретного `publication.sid()`; отписка от видео никогда не удаляет голосовые очереди. После удаления проверяется, остались ли у `peer_id` активные треки того же `TrackSource`: если не осталось ни одного `TrackSource::Screenshare` — эмитится `WorkerEvent::RemoteScreenShareChanged { user_id: peer_id, active: false, width: 0, height: 0, fps: 0 }`; если не осталось ни одного `TrackSource::ScreenshareAudio` — эмитится `WorkerEvent::RemoteScreenAudioChanged { user_id: peer_id, active: false }`.
 - В `RoomEvent::ParticipantDisconnected`: абортятся все задачи `TrackSid` этого `peer_id`, чистятся `voice_queues` и `screen_audio_queues`, эмитятся `RemoteScreenShareChanged { active: false }` и `RemoteScreenAudioChanged { active: false }`.
 - В `audio_io.rs` (включая ветку `SYNTHETIC_AUDIO_OUTPUT_ID`!): дренируются и `voice_queues` (с `peer_volumes`), и `screen_audio_queues` (с `screen_volumes`), суммируются до `soft_clip` и передаются в `apm.process_reverse_stream` (AEC знает о звуке чужой демки в колонках); `deafened` глушит оба.
 - В `LiveKitMediaEngine`: `screen_volumes: HashMap<Uuid, f32>` кэшируется в `config` и пересылается воркеру в `join_room_locked` / `reconnect` по образцу `peer_volumes`.
@@ -178,31 +178,33 @@ pub struct ScreenShareConfig {
 
 | Слой | Новые методы / варианты / поля |
 |---|---|
-| `WorkerCommand` (`rudis-rtc/src/ipc.rs`) | `StartScreenShare { config }`, `UpdateScreenShare { resolution, fps, content_type, audio_mode }`, `StopScreenShare`, `SetScreenShareVolume { user_id, gain }`, `ForcePttRelease` |
-| `WorkerEvent` & `MediaEvent` | `ScreenShareStarted { width, height, fps, audio_active }`, `ScreenShareUpdated { width, height, fps, audio_active }`, `ScreenShareStopped { reason }`, `ScreenAudioUnavailable { reason }`, `RemoteScreenShareChanged { user_id, active, width, height, fps }`, `RemoteScreenAudioChanged { user_id, active }` |
-| `trait MediaEngine` (`rudis-core/src/traits.rs`) | `list_screen_sources() -> Vec<ScreenSourceInfo>`, `list_screen_audio_sources() -> Vec<AudioAppSourceInfo>`, `start_screen_share(config)`, `update_screen_share(resolution, fps, content_type, audio_mode)`, `stop_screen_share()`, `set_screen_share_volume(user_id, gain)`, `force_ptt_release()` (с дефолтными no-op реализациями для моков) |
+| `WorkerCommand` (`rudis-rtc/src/ipc.rs`) | `ListScreenSources`, `StartScreenShare { config }`, `UpdateScreenShare { resolution, fps, content_type, audio_mode }`, `StopScreenShare`, `SetScreenShareVolume { user_id, gain }`, `ForcePttRelease` |
+| `WorkerEvent` & `MediaEvent` | `ScreenSourcesUpdated { video, audio }`, `ScreenShareStarted { width, height, fps, audio_active }`, `ScreenShareUpdated { width, height, fps, audio_active }`, `ScreenShareStopped { reason }`, `ScreenAudioUnavailable { reason }`, `RemoteScreenShareChanged { user_id, active, width, height, fps }`, `RemoteScreenAudioChanged { user_id, active }` |
+| `trait MediaEngine` (`rudis-core/src/traits.rs`) | `refresh_screen_sources()`, `start_screen_share(config)`, `update_screen_share(resolution, fps, content_type, audio_mode)`, `stop_screen_share()`, `set_screen_share_volume(user_id, gain)`, `force_ptt_release()` (с дефолтными no-op реализациями для моков) |
 | `CoreCommand` (`rudis-core/src/ui_contract.rs`) | `RefreshScreenSources`, `StartScreenShare(ScreenShareConfig)`, `UpdateScreenShare { resolution, fps, content_type, audio_mode }`, `StopScreenShare`, `DismissScreenAudioWarning`, `SetScreenShareVolume { user_id, gain }`, `ForcePttRelease`, `UpdateGlobalHotkeyStatus(GlobalHotkeyBackendStatus)` |
-| `UiAction` (`rudis-ui/src/lib.rs`) | `SetWindowFullscreen(bool)`, `ConfigureSystemHotkeys`, `RequestHotkeyPermission` |
+| `UiInputEvent` & `UiAction` (`rudis-ui/src/lib.rs`) | `UiInputEvent::KeyDown` / `KeyUp` расширены полем `physical_key: Option<HotkeyKey>`, `MouseButtonKind` расширен `Back`/`Forward`; `UiAction::{SetWindowFullscreen(bool), ConfigureSystemHotkeys, RequestHotkeyPermission}` |
 | `AppStateSnapshot` (`rudis-core/src/ui_contract.rs`) | `screen_sources: Vec<ScreenSourceInfo>`, `screen_audio_sources: Vec<AudioAppSourceInfo>`, `global_hotkey_status: GlobalHotkeyBackendStatus`; в `ActiveCallState`: `local_screen_share: Option<LocalScreenShareState>`; в `CallParticipantView`: `screen_sharing`, `screen_width`, `screen_height`, `screen_fps`, `screen_audio_active`, `screen_local_volume` |
-| `ClientSettingsView` (все новые поля с `#[serde(default)]`!) | `hotkeys: Option<GlobalHotkeysConfig>`, `call_panel_height_dp: Option<f32>`, `screen_volumes: HashMap<Uuid, f32>`, `screen_share_defaults: ScreenShareDefaults` |
+| `ClientSettingsView` (все новые поля + `ptt_key` с `#[serde(default)]`!) | `ptt_key` (`#[serde(default = "default_ptt_key")]`), `hotkeys: Option<GlobalHotkeysConfig>`, `call_panel_height_dp: Option<f32>`, `screen_volumes: HashMap<Uuid, f32>`, `screen_share_defaults: ScreenShareDefaults` |
 
 ---
 
 ## 4. Платформенные бэкенды захвата экрана, звука и feature-гейты
 
-### 4.1 Feature-гейты и сборка CI (`C8` / `R5` / `I9`)
+### 4.1 Feature-гейты и сборка CI (`C8` / `R5` / `I9` / `F1` / `F2`)
 
-- **`crates/rudis-rtc/Cargo.toml`:** все захватные зависимости (`windows-capture = "=2.0.1"`, `wasapi = "0.29.0"`, `ashpd = "0.14"` с `screencast`+`tokio`, `pipewire = "0.10"`, `x11rb = "0.13"` с `shm`+`composite`+`randr`, `objc2-screen-capture-kit = "0.3"`) строго optional и включены **только под `feature = "worker"`**. `rudis-server` и `rudis-desktop --no-default-features` их не компилируют и не линкуют.
-- **`crates/rudis-platform/Cargo.toml`:** `ashpd` (`global_shortcuts`+`tokio`) и `x11rb` (`xinput`) строго optional под `feature = "window"`; на Linux `winit` включает `["rwh_06", "wayland", "x11"]`. В `crates/rudis-server/Cargo.toml` зависимость `rudis-platform` подключается с `default-features = false` (без `window`/`ashpd`/`x11rb`).
-- **`crates/rudis-desktop/Cargo.toml`:** на Linux `winit`/`glutin`/`glutin-winit` включают и `wayland`, и `x11` в дефолтной сборке (Q7).
-- **`.github/workflows/ci.yml` и `release.yml`:** на `ubuntu-24.04` добавить `libpipewire-0.3-dev libspa-0.2-dev`. Для Linux-десктопа `libpipewire-0.3` фиксируется как минимальная рантайм-зависимость `rudis-media-worker` (установлена по умолчанию во всех современных дистрибутивах; `rudis-server` не зависит от неё).
-- **Листинг источников без воркера:** `list_screen_sources()` и `list_screen_audio_sources()` работают без спавна `rudis-media-worker` (на Wayland `list_screen_sources()` возвращает статический `WaylandPortal` без `pipewire`/`ashpd`). В headless/CI (`RUDIS_SYNTHETIC_MEDIA=1`) доступен источник `rudis:synthetic:screen` (видео + опциональный 440 Гц аудио-тест).
+- **`crates/rudis-rtc/Cargo.toml`:**
+  - `rudis-platform = { path = "../rudis-platform", default-features = false }` (исключает транзитивное включение `window`/`winit`/`ashpd`/`x11rb` в `rudis-rtc` и `rudis-server`).
+  - Все захватные и WebRTC-зависимости (`libwebrtc = "0.5.2"`, `windows-capture = "=2.0.1"`, `wasapi = "0.29.0"`, `ashpd = "0.14"` с `screencast`+`tokio`, `pipewire = "0.10"`, `x11rb = "0.13"` с `shm`+`composite`+`randr`, `objc2-screen-capture-kit = "0.3"`) строго optional и включены **только под `feature = "worker"`**. `rudis-desktop` (который подключает `rudis-rtc` с `default-features = false`), `rudis-server` и `rudis-desktop --no-default-features` их **не компилируют и не линкуют**.
+- **`crates/rudis-platform/Cargo.toml`:** `ashpd` (`global_shortcuts`+`tokio`) и `x11rb` (`xinput`) строго optional под `feature = "window"`; на Linux `winit` включает `["rwh_06", "wayland", "x11"]`. В `crates/rudis-server/Cargo.toml` (`[dependencies]` и `[dev-dependencies]`) зависимость `rudis-platform` подключается с `default-features = false`.
+- **`crates/rudis-desktop/Cargo.toml`:** на Linux в дефолтные фичи включена вся существующая связка `linux-x11` (`glutin/glx`, `glutin/x11`, `glutin-winit/glx`, `glutin-winit/x11`, `winit/x11`) поверх `wayland`, а фича `linux-x11 = []` сохраняется как no-op алиас для обратной совместимости (Q7).
+- **`.github/workflows/ci.yml` и `release.yml`:** на `ubuntu-24.04` добавить `libpipewire-0.3-dev libspa-0.2-dev`. Для Linux-десктопа `libpipewire-0.3` фиксируется как минимальная рантайм-зависимость `rudis-media-worker` (установлена по умолчанию во всех современных дистрибутивах; `rudis-server` и `rudis-desktop` не зависят от неё).
+- **Листинг источников через IPC (`F1` / `R2-C1`):** пикер демки открывается только внутри активного звонка, когда `rudis-media-worker` уже запущен. `MediaEngine::refresh_screen_sources()` отправляет `WorkerCommand::ListScreenSources` в живой воркер (воркер асинхронно в `spawn_blocking` перечисляет видео- и аудио-источники без блокировки `select!` и возвращает `WorkerEvent::ScreenSourcesUpdated { video, audio }`). Вне звонка `refresh_screen_sources()` не спавнит воркер (dormant media engine сохранён) и возвращает пустой список; в headless/CI (`RUDIS_SYNTHETIC_MEDIA=1`) синхронно отдаётся `rudis:synthetic:screen` (видео + опциональный 440 Гц аудио-тест).
 
 ### 4.2 Windows (`#[cfg(windows)]`)
-- **Видео:** `windows-capture = "=2.0.1"` (WGC — сам управляет WinRT-потоком; не смешивать `windows-core` разных генераций). Перечисление мониторов (`EnumDisplayMonitors`) и видимых не-cloaked окон (`EnumWindows` + `GetWindowThreadProcessId`). Закрытие окна → `ScreenShareStopped { reason: Some("Окно закрыто") }`.
-- **Звук:** `wasapi = "0.29.0"` на выделенном MTA COM-потоке (`PendingActivation::join()?`):
-  - `Application { pid: Some(pid), .. }`: `AudioClient::new_application_loopback_client(pid, true)` + явный `WaveFormat` (48 кГц, f32/s16) + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` (не вызывать `get_mixformat()`/`get_buffer_size()`!). При ошибке активации/инициализации (ОС < build 20348/2004 или защищённый процесс) — **без фолбэка на `System`**, эмитится `ScreenAudioUnavailable`.
-  - `System`: сначала `AudioClient::new_application_loopback_client(std::process::id(), false)` (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` — исключает дерево `rudis-media-worker`, предотвращая эхо голосов звонка!). Если ОС не поддерживает exclude-loopback — предупреждение об эхе; при явном выборе `System` используется render-device loopback с переоткрытием при смене устройства.
+- **Видео:** `windows-capture = "=2.0.1"` (WGC — сам управляет WinRT-потоком; не смешивать `windows-core` разных генераций). Перечисление мониторов (`EnumDisplayMonitors`) и видимых не-cloaked окон (`EnumWindows` + `GetWindowThreadProcessId`) выполняется в `rudis-media-worker`. Закрытие окна → `ScreenShareStopped { reason: Some("Окно закрыто") }`.
+- **Звук:** `wasapi = "0.29.0"` на выделенном MTA COM-потоке (`PendingActivation::join()?`), режим `Direction::Capture` + `ShareMode::Shared`, явный `WaveFormat` (48 кГц, f32/s16) + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` (не вызывать `get_mixformat()` / `get_buffer_size()`!) для **обоих** process-loopback режимов (`Application` и `System` exclude-PID):
+  - `Application { pid: Some(pid), .. }`: `AudioClient::new_application_loopback_client(pid, true)` (минимум Windows 10 build `20348+` / Windows 11). При ошибке активации/инициализации (ОС < build `20348` или защищённый процесс) — **без фолбэка на `System`**, эмитится `ScreenAudioUnavailable`.
+  - `System`: сначала `AudioClient::new_application_loopback_client(std::process::id(), false)` (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, те же `Direction::Capture`, `ShareMode::Shared`, явный `WaveFormat` + `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` — исключает дерево `rudis-media-worker`, предотвращая эхо голосов звонка!). Если ОС < build `20348` — предупреждение об эхе; при явном выборе `System` используется render-device loopback с переоткрытием при смене устройства.
 
 ### 4.3 Linux (`#[cfg(target_os = "linux")]`)
 - **Определение среды:** `WAYLAND_DISPLAY` / `XDG_SESSION_TYPE == "wayland"` → Wayland; иначе `DISPLAY` → X11; иначе только синтетический/недоступно.
@@ -220,11 +222,17 @@ pub struct ScreenShareConfig {
   - `System`: запись с `.monitor` активного sink. Так как `.monitor` на PulseAudio включает вывод `rudis-media-worker`, на Linux дефолт для экрана — `None`, а выбор `System` в пикере показывает явное предупреждение об эхе (Q1).
 
 ### 4.4 macOS (`#[cfg(target_os = "macos")]`)
-- **Видео и звук:** `objc2-screen-capture-kit = "0.3"` (без Swift-моста).
-- **Weak linking (`MAC-01 / I10`):** `ScreenCaptureKit.framework` линкуется как `-weak_framework ScreenCaptureKit` (через `build.rs` / флаги линковки для `rudis-media-worker` и `rudis-desktop`, с проверкой `LC_LOAD_WEAK_DYLIB` в `scripts/build_macos.py --self-test`), а все вызовы `SCShareableContent`/`SCStream` защищены проверкой `NSProcessInfo.operatingSystemVersion` (`>= 12.3` для видео, `>= 13.0` для аудио) и `respondsToSelector:` перед вызовом `capturesAudio` / `excludesCurrentProcessAudio`.
-- **Изоляция звука (`C6`):**
-  - `Application`: `SCContentFilter(display:includingApplications:[target_app] exceptingWindows:[])` (изолирует звук именно целевого приложения, а не весь системный звук как `desktopIndependentWindow`) + `excludesCurrentProcessAudio = true`.
-  - `System`: `SCContentFilter(display:excludingApplications:[rudis_app] exceptingWindows:[])` + `excludesCurrentProcessAudio = true`.
+- **Видео и звук:** `objc2-screen-capture-kit = "0.3"` (без Swift-моста), линкуется **только** в `rudis-media-worker` (`feature = "worker"`).
+- **Минимальная версия ОС и проверка Mach-O (`MAC-01 / I10 / R2-I1`):** поднимаем дефолтный `--minimum-system` (`MACOSX_DEPLOYMENT_TARGET`) в `scripts/build_macos.py` с `"12.0"` до `"12.3"` (где `ScreenCaptureKit` присутствует системно, что исключает падение `dyld` без хрупкого переопределения сильного линка `objc2-screen-capture-kit`). Все вызовы аудио-селекторов (`capturesAudio` / `excludesCurrentProcessAudio`) защищены проверкой `NSProcessInfo.operatingSystemVersion >= 13.0` и `respondsToSelector:`. В darwin-шаге упаковки `scripts/build_macos.py` (после сборки бинарников) выполняется реальная проверка `otool -L`/`otool -l`: `rudis-desktop` **не** линкует `ScreenCaptureKit`, а `rudis-media-worker` собран с `minos >= 12.3`; в `scripts/build_macos.py --self-test` (Linux CI) проверяется парсер этой проверки на синтетических фикстурах.
+- **Захват окна vs монитора и изоляция звука (`C6 / F3 / R2-C3`):**
+  - **Окно (`ScreenSourceKind::Window`):**
+    - `None`: один видео-`SCStream` с `SCContentFilter(desktopIndependentWindow: target_window)` и `capturesAudio = false`.
+    - `Application` (macOS 13+): два `SCStream` — видео-`SCStream` с `SCContentFilter(desktopIndependentWindow: target_window)` (`capturesAudio = false`, чистый захват одного окна без утечки соседних окон приложения) + лёгкий аудио-`SCStream` с `SCContentFilter(display:includingApplications:[target_app] exceptingWindows:[])`, `capturesAudio = true`, `excludesCurrentProcessAudio = true` и минимальной видеоконфигурацией (`width = 2`, `height = 2`, редкий `minimumFrameInterval`, видео-сэмплы отбрасываются).
+    - `System` (macOS 13+): видео-`SCStream` с `desktopIndependentWindow: target_window` (`capturesAudio = false`) + лёгкий аудио-`SCStream` с `SCContentFilter(display:excludingApplications:[rudis_app] exceptingWindows:[])` (`capturesAudio = true`, `excludesCurrentProcessAudio = true`).
+  - **Монитор (`ScreenSourceKind::Monitor`):**
+    - `None`: один `SCStream` с `display:excludingApplications:[rudis_app] exceptingWindows:[]` (`capturesAudio = false`).
+    - `System` (macOS 13+): один `SCStream` с `display:excludingApplications:[rudis_app] exceptingWindows:[]` (`capturesAudio = true`, `excludesCurrentProcessAudio = true`).
+    - `Application` (macOS 13+): видео-`SCStream` с `display:excludingApplications:[rudis_app] exceptingWindows:[]` (`capturesAudio = false`) + лёгкий аудио-`SCStream` с `display:includingApplications:[target_app] exceptingWindows:[]` (`capturesAudio = true`, `excludesCurrentProcessAudio = true`).
 - При отказе разрешения Screen Recording (TCC) — понятное сообщение с подсказкой в UI без цикла перезапуска; на macOS 12.3–12.7 при запросе звука видео работает, а аудио возвращает `ScreenAudioUnavailable`.
 
 ---
@@ -285,13 +293,14 @@ pub struct GlobalHotkeysConfig {
 }
 ```
 
-- **Миграция `settings.json` (`R12`):** в `ClientSettingsView` поле `#[serde(default)] pub hotkeys: Option<GlobalHotkeysConfig>`.
+- **Миграция `settings.json` (`R12` / `R2-C2`):** в `ClientSettingsView` у старого поля `ptt_key: String` добавляется `#[serde(default = "default_ptt_key")]` (чтобы конфиг с `hotkeys` без `ptt_key` корректно десериализовался), а новое поле объявляется как `#[serde(default)] pub hotkeys: Option<GlobalHotkeysConfig>`.
   - При загрузке старого `settings.json` (`hotkeys == None`): однократно мигрируем `ptt_key` → `push_to_talk = parse_legacy_ptt_key(&ptt_key)` (по умолчанию `KeyV`), `toggle_mute = None`, `toggle_deafen = None`.
   - При `hotkeys == Some(cfg)`: уважаем даже явное `push_to_talk: None`.
   - `sanitize_settings` валидирует и дедуплицирует биндинги, клампит `screen_volumes` (`0.0..=2.0`), отбрасывает non-finite/`<= 0` `call_panel_height_dp` и держит legacy `ptt_key` синхронизированным с `hotkeys.push_to_talk`.
-- **Единые коды в `rudis-ui` и `rudis-desktop`:**
-  - `MouseButtonKind` расширяется вариантами `Back` (`Mouse4`) и `Forward` (`Mouse5`); `rudis-desktop/src/main.rs` перестаёт отбрасывать `winit::event::MouseButton::Back`/`Forward`.
-  - `rudis-desktop/src/hotkeys_bridge.rs` содержит двусторонние таблицы маппинга `HotkeyKey` ↔ `winit::keyboard::PhysicalKey` / Win32 VK+scancode / Linux X11 physical `evdev` keycode (`detail - 8`, независимо от русской/английской раскладки!) / macOS `CGKeyCode` / Wayland trigger. Сырые дискриминанты `winit` (`Other(u32)`) в `settings.json` больше не пишутся.
+- **Единые коды и владение типами (`C7` / `R2-C2` / `F4`):**
+  - В `rudis-platform/src/hotkeys/` живут самодостаточные зеркальные типы (`PlatformHotkeyKey`, `PlatformModifierSet`, `PlatformHotkeyAction`, `PlatformHotkeyBinding`, `PlatformHotkeyBackendStatus`), **все OS-таблицы маппинга** (Win32 VK+scancode, Linux X11 physical `evdev` keycode `detail - 8` независимо от раскладки, macOS `CGKeyCode`, Wayland trigger) и логика subset/exact-матчинга — поэтому `rudis-platform` и его юнит-тесты компилируются полностью автономно без зависимости от `rudis-core`.
+  - `rudis-desktop/src/hotkeys_bridge.rs` выполняет тонкую `1:1` конвертацию `PlatformHotkey*` ↔ `rudis_core::traits::Hotkey*` и `winit::keyboard::PhysicalKey` ↔ `HotkeyKey`.
+  - В `crates/rudis-ui/src/lib.rs`: `UiInputEvent::KeyDown` и `UiInputEvent::KeyUp` расширяются полем `physical_key: Option<HotkeyKey>` (заполняется в `rudis-desktop/src/main.rs` через `hotkeys_bridge`), а `MouseButtonKind` — вариантами `Back` (`Mouse4`) и `Forward` (`Mouse5`); `rudis-desktop/src/main.rs` перестаёт отбрасывать `winit::event::MouseButton::Back`/`Forward`. `SettingsTab::Hotkeys` и `UiApp::handle_in_focus_hotkeys` используют `physical_key` и `MouseButtonKind::{Back, Forward}`; сырые дискриминанты `winit` (`Other(u32)`) в `settings.json` больше не пишутся.
 
 ### 5.2 Семантика срабатывания, failsafe и анти-дубль (`R3 / R10 / I4 / HK-01`)
 
@@ -300,21 +309,21 @@ pub struct GlobalHotkeysConfig {
   - `ToggleMute` и `ToggleDeafen`: работают и во время звонка, и до звонка, обновляя `AppStateSnapshot` и мгновенно синхронизируясь с кнопками панели звонка.
   - Звуки mute/deafen играет **только `CallFsm`** (`set_muted` / `set_deafened`) — `rudis-desktop` звуков не дублирует.
 - **Матчинг модификаторов:**
-  - Для `PushToTalk` с пустыми `modifiers`: **subset-матчинг** (`binding.modifiers ⊆ pressed_mods`), чтобы в игре работало `Shift+W+V` (бег + разговор). Отпускание основной клавиши (или любого обязательного модификатора при заданном аккорде) вызывает `Released(PushToTalk)`.
+  - Для `PushToTalk` (при любых `modifiers`, включая пустые): **subset-матчинг** (`binding.modifiers ⊆ pressed_mods`), чтобы в игре работали и `Shift+W+V`, и `Shift+W+Ctrl+V`. Отпускание основной клавиши или любого обязательного модификатора из `binding.modifiers` вызывает `Released(PushToTalk)`.
   - Для `ToggleMute` и `ToggleDeafen`: **точное совпадение** модификаторов (`pressed_mods == binding.modifiers`), срабатывание строго по фронту нажатия (автоповтор игнорируется).
   - Левый и правый `Ctrl`/`Alt`/`Shift`/`Super` объединяются в единый `ModifierSet` (отпускание левого `Shift` при зажатом правом не сбрасывает `shift`).
-- **Подавление в текстовых полях Rudis:** когда `window_focused && ui.is_any_text_input_focused()`, глобальные биндинги без модификаторов на печатаемые клавиши и `Space` (например, `KeyV`) подавляются, чтобы не включать микрофон при наборе текста в чат.
+- **Подавление в текстовых полях Rudis (`F5`):** когда `window_focused && ui.is_any_text_input_focused()`, подавляются **только события `Pressed(...)`** глобальных биндингов без модификаторов на печатаемые клавиши и `Space` (например, `KeyV`), чтобы не включать микрофон при наборе текста в чат; `Released(PushToTalk)` доставляется **всегда**, исключая залипание микрофона.
 - **Анти-дубль и фолбэк в фокусе:** `UiApp` получает актуальный `GlobalHotkeyBackendStatus` (и набор действий, реально привязанных на глобальном бэкенде). Если действие обслуживается глобальным бэкендом, `UiApp::handle_in_focus_hotkeys` его пропускает. Если глобальный бэкенд `Unavailable` или `PermissionRequired` (или действие не привязано на Wayland-портале), `UiApp::handle_in_focus_hotkeys` обслуживает все 3 действия (включая модификаторы и `Mouse4`/`Mouse5`) в фокусе окна, а при `toggle_mute == None` сохраняет прежний локальный `M`.
 - **Режим записи хоткея и failsafe PTT:**
   - При входе в `capturing_hotkey: None -> Some(_)`: немедленно отправляется `CoreCommand::ForcePttRelease`, глобальная диспетчеризация ставится на паузу, `detect_ui_zoom_shortcut` в `main.rs` временно отключается (чтобы можно было назначить `Ctrl+0`/`Ctrl+-`/`Ctrl+=`).
   - `CallFsm::set_ptt_active(active)` и `ForcePttRelease` проверяют `matches!(voice_mode, VoiceMode::PushToTalk { .. })` — **никогда** не переключают `VoiceMode::Vad` в `PushToTalk`!
-  - `ForcePttRelease` в `media_worker` / `audio.rs` сбрасывает `VoiceGate` мгновенно, **в обход 150 мс hold-таймера**.
+  - `ForcePttRelease` в `crates/rudis-rtc/src/audio.rs` сбрасывает `VoiceGate` мгновенно, **в обход 150 мс hold-таймера**.
 
 ### 5.3 Платформенные бэкенды хоткеев (`rudis-platform/src/hotkeys/`)
 
-- **Windows:** выделенный поток с message loop + `WH_KEYBOARD_LL` (и `WH_MOUSE_LL` при наличии `Mouse4`/`Mouse5`), мгновенный неблокирующий push + `CallNextHookEx`. Дополнительно: пока `PushToTalk` активно удерживается, таймер каждые `100 ms` сверяет состояние клавиши через `GetAsyncKeyState` (watchdog на случай тихого снятия хука Windows или потери `KEYUP` на границе UAC/UIPI — немедленно шлёт `Released(PushToTalk)`). Подсказка в Настройках про UIPI (игры от Администратора).
+- **Windows:** выделенный поток с message loop + `WH_KEYBOARD_LL` (и `WH_MOUSE_LL` при наличии `Mouse4`/`Mouse5`), мгновенный неблокирующий push + `CallNextHookEx`. Дополнительно: пока `PushToTalk` активно удерживается, таймер каждые `100 ms` сверяет состояние основной клавиши и каждого обязательного модификатора аккорда через `GetAsyncKeyState` (watchdog на случай тихого снятия хука Windows или потери `KEYUP` на границе UAC/UIPI — при потере клавиши, модификатора или отказе бэкенда немедленно шлёт **`ForcePttRelease`** в обход 150 мс hold). Подсказка в Настройках про UIPI (игры от Администратора).
 - **Linux (выбор: `WAYLAND_DISPLAY` → Portal; `DISPLAY` → X11 XI2; иначе `Unavailable`):**
-  - **Wayland (`ashpd` `GlobalShortcuts`):** запускается лениво только при `WAYLAND_DISPLAY`. При старте вызывает `list_shortcuts(&session)` — **не** открывает системный диалог на каждом запуске; `bind_shortcuts` (или `configure_shortcuts` на portal v2 с `WindowIdentifier`) вызывается только если биндинги отсутствуют или пользователь нажал «Настроить в системе». Хранит список фактически привязанных действий из ответа портала; слушает `Activated`/`Deactivated`/`ShortcutsChanged`.
+  - **Wayland (`ashpd` `GlobalShortcuts`):** запускается лениво только при `WAYLAND_DISPLAY`. При старте вызывает `list_shortcuts(&session, ListShortcutsOptions::default())` — **не** открывает системный диалог на каждом запуске. Учитывает ограничение портала (`BindShortcuts` разрешён ровно один раз за сессию): на portal v2 для повторного назначения используется `configure_shortcuts` с `WindowIdentifier`; на portal v1 для повторного назначения пересоздаётся новая сессия (`create_session` → `bind_shortcuts`). Хранит список фактически привязанных действий из ответа портала; слушает `Activated`/`Deactivated`/`ShortcutsChanged`.
   - **X11 (`x11rb` XInput2 ≥ 2.1):** пассивные `RawKeyPress`/`RawKeyRelease`/`RawButtonPress`/`RawButtonRelease` (кнопки 8/9 = `Mouse4`/`Mouse5`) на root-окне с маппингом физического `evdev` keycode (`detail - 8`) — работает поверх полноэкранных игр и на русской раскладке.
 - **macOS:** `CGPreflightListenEventAccess()` → при отказе `PermissionRequired` и кнопка «Запросить доступ» (`CGRequestListenEventAccess()`); при наличии доступа — `CGEventTap` (`kCGEventTapOptionListenOnly`) для `keyDown`/`keyUp`/`flagsChanged`/`otherMouseDown`/`otherMouseUp` (кнопки 3/4), авто-перевключение при `kCGEventTapDisabledByTimeout` + `ForcePttRelease`.
 - **Headless / тесты:** `HeadlessHotkeyBackend` с детерминированной инъекцией событий.
@@ -378,7 +387,7 @@ pub struct GlobalHotkeysConfig {
    - `rudis-platform`: `HotkeyKey` / `ModifierSet` / `Mouse4`/`Mouse5` маппинги (включая X11 physical keycode независимый от раскладки), subset-матчинг PTT vs exact-матчинг Mute/Deafen, failsafe reset, `HeadlessHotkeyBackend`, `WindowHost::set_fullscreen`.
    - `rudis-core`: миграция `settings.json` (`hotkeys: None` из `ptt_key` vs `Some(push_to_talk: None)`), `sanitize_settings`, сохранение `remote_screens` через WS `CallUpdated`, `CallFsm::set_ptt_active` no-op на VAD, `ForcePttRelease`, синхронизация глобальных хоткеев без двойного звука.
    - `rudis-ui`: перетаскивание шторки (включая окно `480×360` и `collapsed`), сетка с отдельными плитками демки, `Grid ↔ Focus ↔ Fullscreen`, debounce автовыхода из `Focus`, `VolumeTarget::{Voice, Screen}`, `ScreenSharePickerModal` (Start/Update, disabled без источника, предупреждение эха на Linux `System`), `SettingsTab::Hotkeys` (модификаторы, `Mouse4`/`Mouse5`, `Esc`, дубли, анти-дубль при активном глобальном бэкенде, подавление в текстовых полях).
-   - Проверка `cargo check -p rudis-desktop --no-default-features`, `cargo check -p rudis-server` (без `libpipewire`/`ashpd`/`x11rb`), `make rss` (dormant idle RSS не регрессирует), `scripts/build_macos.py --self-test` (weak-link проверка).
+   - Проверка `cargo check -p rudis-desktop --no-default-features`, `cargo check -p rudis-server` (без `libpipewire`/`ashpd`/`x11rb`), `make rss` (dormant idle RSS не регрессирует), `scripts/build_macos.py --self-test` (юнит-тест парсера `otool -L`/`otool -l` + живая проверка Mach-O в macOS-упаковке).
 2. **Визуальная проверка (`rudis-headless`, `2560x1440` scale `1.333`, осмотр PNG глазами):**
    - Сетка звонка с участниками + отдельной плиткой демки (`720p 60 FPS`, `В ЭФИРЕ`, `contain`) + шторка (обычная и перетянутая высота).
    - Фокус-режим демки с лентой миниатюр снизу, баннером предупреждения звука и открытым поповером громкости демки.
