@@ -574,6 +574,7 @@ impl CallFsm {
                 };
                 state.bump_revision();
             }
+            MediaEvent::RemoteAudioLevel { .. } => {}
             MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
                 loss_pct,

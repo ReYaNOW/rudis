@@ -2,7 +2,7 @@
 DIR ?= .
 TARGET ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(DIR)/target)
 
-.PHONY: fmt fmt-check check clippy test test-server-db headless-smoke build-desktop rss
+.PHONY: fmt fmt-check check clippy test test-server-db test-e2e-rtc headless-smoke build-desktop rss
 
 fmt:
 	cargo fmt --all --manifest-path $(DIR)/Cargo.toml
@@ -22,6 +22,12 @@ test:
 test-server-db:
 	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
 	cargo test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored
+
+test-e2e-rtc:
+	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
+	@test -n "$$LIVEKIT_URL" || test -x "$$LIVEKIT_BIN" || command -v livekit-server >/dev/null 2>&1 || (echo "ERROR: set LIVEKIT_URL, LIVEKIT_BIN, or install livekit-server in PATH" >&2; exit 1)
+	cargo build --manifest-path $(DIR)/Cargo.toml -p rudis-rtc --bin rudis-media-worker
+	HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 RUDIS_MEDIA_WORKER_BIN=$(abspath $(TARGET))/debug/rudis-media-worker cargo test --manifest-path $(DIR)/Cargo.toml -p rudis-server --features e2e-rtc --test e2e_rtc_call -- --ignored --nocapture --test-threads=1
 
 headless-smoke:
 	cargo run --manifest-path $(DIR)/Cargo.toml -p rudis-headless -- /tmp/rudis-stage0-smoke.png

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Pure-Rust backend server for Rudis"
 
+[features]
+e2e-rtc = []
+
 [dependencies]
 argon2 = { workspace = true }
 axum = { workspace = true }
@@ -36,4 +39,10 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 rudis-core = { path = "../rudis-core" }
+rudis-platform = { path = "../rudis-platform" }
+rudis-rtc = { path = "../rudis-rtc", default-features = false }
 tokio-tungstenite = { workspace = true }
+
+[[test]]
+name = "e2e_rtc_call"
+required-features = ["e2e-rtc"]

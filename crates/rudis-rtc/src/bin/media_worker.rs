@@ -36,18 +36,18 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use rudis_rtc::audio::{
-    FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, mix_streams_48k,
-    preferred_stream_config, resample_f32_to_mono_48k, resample_mono_48k_to_f32,
-    resolve_input_device, resolve_output_device,
+    FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, compute_rms_and_db,
+    fill_synthetic_tone_pcm, mix_streams_48k, preferred_stream_config, resample_f32_to_mono_48k,
+    resample_mono_48k_to_f32, resolve_input_device, resolve_output_device,
 };
 use rudis_rtc::ipc::{
-    MAX_IPC_LINE_BYTES, ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line,
-    encode_json_line,
+    MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID,
+    ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
 };
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
-    MAX_FRAME_QUEUE_DEPTH, i420_to_premul_rgba, open_camera_720p, rgb24_to_i420,
-    rgb24_to_premul_rgba,
+    MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, i420_to_premul_rgba, open_camera_720p,
+    rgb24_to_i420, rgb24_to_premul_rgba,
 };
 
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
@@ -56,6 +56,11 @@ const PLAYOUT_TARGET_MS: usize = 40;
 const PLAYOUT_MAX_MS: usize = 150;
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
 const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+const SYNTHETIC_TONE_FREQ_HZ: f64 = 440.0;
+const SYNTHETIC_TONE_AMPLITUDE: f32 = 0.25;
+const SYNTHETIC_CAMERA_WIDTH: u32 = 320;
+const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
+const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 
 struct SpeakerDelta {
     started: Vec<Uuid>,
@@ -799,10 +804,29 @@ async fn pump_remote_audio_stream(
     mut stream: NativeAudioStream,
     audio_state: Arc<Mutex<SharedAudioState>>,
 ) {
+    let mut last_level_emit: Option<Instant> = None;
+    let mut peak_rms = 0.0_f32;
+    let mut last_emitted_active = false;
     while let Some(frame) = stream.next().await {
+        let samples = frame.data.as_ref();
+        let (rms, _) = compute_rms_and_db(samples);
+        peak_rms = peak_rms.max(rms);
+        let now = Instant::now();
+        let onset = !last_emitted_active && rms >= 0.05;
+        let interval_due = last_level_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
+        if onset || interval_due {
+            emit_event(&WorkerEvent::RemoteAudioLevel {
+                user_id: peer_id,
+                level: peak_rms,
+            });
+            last_level_emit = Some(now);
+            last_emitted_active = onset || peak_rms >= 0.01;
+            peak_rms = 0.0;
+        }
         if let Ok(mut state) = audio_state.lock() {
             let queue = state.peer_queues.entry(peer_id).or_default();
-            for &sample in frame.data.as_ref() {
+            for &sample in samples {
                 if queue.len() >= MAX_MIXER_BUFFER_SAMPLES {
                     let _ = queue.pop_front();
                 }
@@ -810,6 +834,10 @@ async fn pump_remote_audio_stream(
             }
         }
     }
+    emit_event(&WorkerEvent::RemoteAudioLevel {
+        user_id: peer_id,
+        level: 0.0,
+    });
 }
 
 async fn pump_remote_video_stream(
@@ -854,15 +882,65 @@ async fn pump_remote_video_stream(
     }
 }
 
+struct CameraScratch {
+    y_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    v_buf: Vec<u8>,
+    rgba_buf: Vec<u8>,
+}
+
+fn publish_rgb24_frame(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    source: &NativeVideoSource,
+    shm_writer: &Arc<Mutex<ShmVideoRing>>,
+    scratch: &mut CameraScratch,
+) {
+    if rgb24_to_i420(
+        raw,
+        width,
+        height,
+        &mut scratch.y_buf,
+        &mut scratch.u_buf,
+        &mut scratch.v_buf,
+    ) {
+        let mut i420 = I420Buffer::new(width, height);
+        let (dy, du, dv) = i420.data_mut();
+        let y_copy = dy.len().min(scratch.y_buf.len());
+        let u_copy = du.len().min(scratch.u_buf.len());
+        let v_copy = dv.len().min(scratch.v_buf.len());
+        dy[..y_copy].copy_from_slice(&scratch.y_buf[..y_copy]);
+        du[..u_copy].copy_from_slice(&scratch.u_buf[..u_copy]);
+        dv[..v_copy].copy_from_slice(&scratch.v_buf[..v_copy]);
+        let vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
+        let _ = source.capture_frame(&vf);
+    }
+    if let Some(rgba_len) = rudis_rtc::video::checked_rgba_len(width, height) {
+        scratch.rgba_buf.resize(rgba_len, 0);
+        if rgb24_to_premul_rgba(raw, width, height, &mut scratch.rgba_buf)
+            && let Ok(mut writer) = shm_writer.lock()
+        {
+            let _ = writer.write_frame(VideoSlot::LocalPreview, width, height, &scratch.rgba_buf);
+        }
+    }
+}
+
 async fn start_camera_publisher(
     room: &Room,
     device_id: Option<DeviceId>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
 ) -> Result<CameraPublisherHandle, String> {
+    let is_synthetic = device_id.as_deref() == Some(SYNTHETIC_CAMERA_ID);
+    let (init_w, init_h) = if is_synthetic {
+        (SYNTHETIC_CAMERA_WIDTH, SYNTHETIC_CAMERA_HEIGHT)
+    } else {
+        (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)
+    };
     let video_source = NativeVideoSource::new(
         VideoResolution {
-            width: DEFAULT_CAPTURE_WIDTH,
-            height: DEFAULT_CAPTURE_HEIGHT,
+            width: init_w,
+            height: init_h,
         },
         false,
     );
@@ -875,6 +953,37 @@ async fn start_camera_publisher(
     let join_handle = thread::Builder::new()
         .name("rudis-worker-camera".to_string())
         .spawn(move || {
+            let mut scratch = CameraScratch {
+                y_buf: Vec::new(),
+                u_buf: Vec::new(),
+                v_buf: Vec::new(),
+                rgba_buf: Vec::new(),
+            };
+            if is_synthetic {
+                let _ = init_tx.send(Ok(()));
+                let mut rgb_buf = Vec::new();
+                let mut frame_idx = 0_u64;
+                while !stop_for_thread.load(Ordering::Acquire) {
+                    generate_synthetic_rgb24_frame(
+                        SYNTHETIC_CAMERA_WIDTH,
+                        SYNTHETIC_CAMERA_HEIGHT,
+                        frame_idx,
+                        &mut rgb_buf,
+                    );
+                    frame_idx = frame_idx.wrapping_add(1);
+                    publish_rgb24_frame(
+                        &rgb_buf,
+                        SYNTHETIC_CAMERA_WIDTH,
+                        SYNTHETIC_CAMERA_HEIGHT,
+                        &source_for_thread,
+                        &shm_writer,
+                        &mut scratch,
+                    );
+                    thread::sleep(SYNTHETIC_CAMERA_FRAME_INTERVAL);
+                }
+                return;
+            }
+
             let mut camera = match open_camera_720p(device_id.as_deref()) {
                 Ok(cam) => cam,
                 Err(err) => {
@@ -888,47 +997,19 @@ async fn start_camera_publisher(
             }
             let _ = init_tx.send(Ok(()));
 
-            let mut y_buf = Vec::new();
-            let mut u_buf = Vec::new();
-            let mut v_buf = Vec::new();
-            let mut rgba_buf = Vec::new();
-
             while !stop_for_thread.load(Ordering::Acquire) {
                 match camera.frame() {
                     Ok(frame) => {
                         let res = frame.resolution();
-                        let width = res.width();
-                        let height = res.height();
                         if let Ok(decoded) = frame.decode_image::<RgbFormat>() {
-                            let raw = decoded.as_raw();
-                            if rgb24_to_i420(raw, width, height, &mut y_buf, &mut u_buf, &mut v_buf)
-                            {
-                                let mut i420 = I420Buffer::new(width, height);
-                                let (dy, du, dv) = i420.data_mut();
-                                let y_copy = dy.len().min(y_buf.len());
-                                let u_copy = du.len().min(u_buf.len());
-                                let v_copy = dv.len().min(v_buf.len());
-                                dy[..y_copy].copy_from_slice(&y_buf[..y_copy]);
-                                du[..u_copy].copy_from_slice(&u_buf[..u_copy]);
-                                dv[..v_copy].copy_from_slice(&v_buf[..v_copy]);
-                                let vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
-                                let _ = source_for_thread.capture_frame(&vf);
-                            }
-                            if let Some(rgba_len) =
-                                rudis_rtc::video::checked_rgba_len(width, height)
-                            {
-                                rgba_buf.resize(rgba_len, 0);
-                                if rgb24_to_premul_rgba(raw, width, height, &mut rgba_buf)
-                                    && let Ok(mut writer) = shm_writer.lock()
-                                {
-                                    let _ = writer.write_frame(
-                                        VideoSlot::LocalPreview,
-                                        width,
-                                        height,
-                                        &rgba_buf,
-                                    );
-                                }
-                            }
+                            publish_rgb24_frame(
+                                decoded.as_raw(),
+                                res.width(),
+                                res.height(),
+                                &source_for_thread,
+                                &shm_writer,
+                                &mut scratch,
+                            );
                         }
                     }
                     Err(_) => {
@@ -978,6 +1059,51 @@ async fn start_camera_publisher(
     })
 }
 
+fn process_and_publish_capture_frame(
+    frame_10ms: &mut [i16],
+    audio_state: &Arc<Mutex<SharedAudioState>>,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+    last_level_emit: &mut Option<Instant>,
+    last_emitted_zero: &mut bool,
+    peak_rms: &mut f32,
+) {
+    let now = Instant::now();
+    let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
+        let _ = state
+            .apm
+            .process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
+        let gate = state.voice_gate.evaluate(frame_10ms, now);
+        let tx = !state.mic_muted && !state.deafened && gate.transmitting;
+        (tx, gate.rms)
+    } else {
+        (false, 0.0)
+    };
+
+    *peak_rms = peak_rms.max(rms);
+    let due = last_level_emit
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
+    if due {
+        let is_zero = *peak_rms <= 0.0;
+        if !is_zero || !*last_emitted_zero {
+            emit_event(&WorkerEvent::LocalMicLevel { level: *peak_rms });
+            *last_emitted_zero = is_zero;
+        }
+        *last_level_emit = Some(now);
+        *peak_rms = 0.0;
+    }
+    if !transmitting {
+        frame_10ms.fill(0);
+    }
+    let audio_frame = AudioFrame {
+        data: Cow::Borrowed(frame_10ms),
+        sample_rate: TARGET_SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES_10MS as u32,
+    };
+    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
+}
+
 fn spawn_audio_capture_thread(
     device_id: Option<DeviceId>,
     audio_source: NativeAudioSource,
@@ -988,6 +1114,42 @@ fn spawn_audio_capture_thread(
     thread::Builder::new()
         .name("rudis-worker-audio-in".to_string())
         .spawn(move || {
+            let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
+            let mut last_level_emit: Option<Instant> = None;
+            let mut last_emitted_zero = false;
+            let mut peak_rms = 0.0_f32;
+
+            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
+                let mut phase = 0.0_f64;
+                let mut next_tick = Instant::now();
+                while !stop_flag.load(Ordering::Acquire) {
+                    fill_synthetic_tone_pcm(
+                        &mut phase,
+                        SYNTHETIC_TONE_FREQ_HZ,
+                        TARGET_SAMPLE_RATE,
+                        SYNTHETIC_TONE_AMPLITUDE,
+                        &mut frame_10ms,
+                    );
+                    process_and_publish_capture_frame(
+                        &mut frame_10ms,
+                        &audio_state,
+                        &audio_source,
+                        &rt_handle,
+                        &mut last_level_emit,
+                        &mut last_emitted_zero,
+                        &mut peak_rms,
+                    );
+                    next_tick += Duration::from_millis(10);
+                    let now = Instant::now();
+                    if let Some(rem) = next_tick.checked_duration_since(now) {
+                        thread::sleep(rem);
+                    } else if now.saturating_duration_since(next_tick) > Duration::from_millis(50) {
+                        next_tick = now;
+                    }
+                }
+                return;
+            }
+
             let Ok(device) = resolve_input_device(device_id.as_deref()) else {
                 return;
             };
@@ -1057,10 +1219,6 @@ fn spawn_audio_capture_thread(
                 return;
             }
 
-            let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
-            let mut last_level_emit: Option<Instant> = None;
-            let mut last_emitted_zero = false;
-            let mut peak_rms = 0.0_f32;
             while !stop_flag.load(Ordering::Acquire) {
                 let ready = if let Ok(mut q) = pending.lock() {
                     if q.len() >= FRAME_SAMPLES_10MS {
@@ -1080,41 +1238,15 @@ fn spawn_audio_capture_thread(
                     continue;
                 }
 
-                let now = Instant::now();
-                let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
-                    let _ = state
-                        .apm
-                        .process_stream(&mut frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
-                    let gate = state.voice_gate.evaluate(&frame_10ms, now);
-                    let tx = !state.mic_muted && !state.deafened && gate.transmitting;
-                    (tx, gate.rms)
-                } else {
-                    (false, 0.0)
-                };
-
-                peak_rms = peak_rms.max(rms);
-                let due = last_level_emit.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL
-                });
-                if due {
-                    let is_zero = peak_rms <= 0.0;
-                    if !is_zero || !last_emitted_zero {
-                        emit_event(&WorkerEvent::LocalMicLevel { level: peak_rms });
-                        last_emitted_zero = is_zero;
-                    }
-                    last_level_emit = Some(now);
-                    peak_rms = 0.0;
-                }
-                if !transmitting {
-                    frame_10ms.fill(0);
-                }
-                let audio_frame = AudioFrame {
-                    data: Cow::Borrowed(&frame_10ms),
-                    sample_rate: TARGET_SAMPLE_RATE,
-                    num_channels: 1,
-                    samples_per_channel: FRAME_SAMPLES_10MS as u32,
-                };
-                let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
+                process_and_publish_capture_frame(
+                    &mut frame_10ms,
+                    &audio_state,
+                    &audio_source,
+                    &rt_handle,
+                    &mut last_level_emit,
+                    &mut last_emitted_zero,
+                    &mut peak_rms,
+                );
             }
             drop(stream);
         })
@@ -1129,6 +1261,19 @@ fn spawn_audio_playout_thread(
     thread::Builder::new()
         .name("rudis-worker-audio-out".to_string())
         .spawn(move || {
+            if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Ok(mut state) = audio_state.lock() {
+                        for queue in state.peer_queues.values_mut() {
+                            let n = queue.len().min(FRAME_SAMPLES_10MS);
+                            queue.drain(..n);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+
             let Ok(device) = resolve_output_device(device_id.as_deref()) else {
                 return;
             };

@@ -101,6 +101,10 @@ pub enum MediaEvent {
         speaking: bool,
     },
     LocalMicLevel(f32),
+    RemoteAudioLevel {
+        user_id: Uuid,
+        level: f32,
+    },
     ConnectionQualityChanged {
         rtt_ms: u32,
         loss_pct: f32,
