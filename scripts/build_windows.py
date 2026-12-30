@@ -40,6 +40,8 @@ DEFAULT_TARGET = "x86_64-pc-windows-msvc"
 APP_NAME = "Rudis"
 PACKAGE_NAME = "rudis-desktop"
 BIN_NAME = "rudis-desktop"
+MEDIA_WORKER_PACKAGE_NAME = "rudis-rtc"
+MEDIA_WORKER_BIN_NAME = "rudis-media-worker"
 APP_ID = "{{4F9C2B6E-7D1A-4E83-9B25-3C6E8A1D5F04}"
 PUBLISHER = "Rudis"
 ICON_PNG = ROOT / "assets" / "icon.png"
@@ -65,6 +67,7 @@ class BuildArtifacts:
     portable_dir: Path
     portable_zip: Path | None
     installer: Path | None
+    media_worker: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -207,8 +210,16 @@ def inno_setup_script(
     icon: Path,
     output_dir: Path,
     version: str,
+    *,
+    media_worker_exe: Path | None = None,
 ) -> str:
     source = str(source_exe.resolve()).replace('"', '""')
+    worker_line = ""
+    if media_worker_exe is not None:
+        worker_source = str(media_worker_exe.resolve()).replace('"', '""')
+        worker_line = (
+            f'\n        Source: "{worker_source}"; DestDir: "{{app}}"; Flags: ignoreversion'
+        )
     icon_path = str(icon.resolve()).replace('"', '""')
     output = str(output_dir.resolve()).replace('"', '""')
     version_info = ".".join(str(part) for part in version_quad(version))
@@ -254,7 +265,7 @@ def inno_setup_script(
         Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
         [Files]
-        Source: "{source}"; DestDir: "{{app}}"; Flags: ignoreversion
+        Source: "{source}"; DestDir: "{{app}}"; Flags: ignoreversion{worker_line}
 
         [Icons]
         Name: "{{autoprograms}}\\{APP_NAME}"; Filename: "{{app}}\\{{#MyAppExeName}}"
@@ -585,6 +596,23 @@ def windows_build_command(target: str, *, release: bool) -> list[str]:
     return command
 
 
+def windows_media_worker_build_command(target: str, *, release: bool) -> list[str]:
+    command = [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        MEDIA_WORKER_PACKAGE_NAME,
+        "--bin",
+        MEDIA_WORKER_BIN_NAME,
+        "--target",
+        target,
+    ]
+    if release:
+        command.append("--release")
+    return command
+
+
 def prepare_resources(environment: Mapping[str, str], version: str) -> Path:
     BUILD_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
     icon = BUILD_SUPPORT_DIR / "rudis.ico"
@@ -652,6 +680,24 @@ def build_rudis(
     return executable
 
 
+def build_media_worker(
+    environment: Mapping[str, str],
+    *,
+    target: str,
+    release: bool,
+    install_target: bool,
+) -> Path:
+    target_env = windows_target_environment(
+        environment, target=target, install_target=install_target
+    )
+    profile = "release" if release else "debug"
+    run(windows_media_worker_build_command(target, release=release), env=target_env)
+    worker = ROOT / "target" / target / profile / f"{MEDIA_WORKER_BIN_NAME}.exe"
+    if not worker.is_file():
+        raise BuildError(f"built media worker executable not found: {worker}")
+    return worker
+
+
 def sign_file(
     path: Path,
     environment: Mapping[str, str],
@@ -679,12 +725,22 @@ def sign_file(
     run([signtool, "verify", "/pa", "/v", path], env=environment)
 
 
-def stage_portable(executable: Path, version: str) -> Path:
-    portable = DIST_DIR / f"{APP_NAME}-{version}-x86_64"
+def stage_portable(
+    executable: Path,
+    version: str,
+    *,
+    media_worker: Path | None = None,
+    output_dir: Path = DIST_DIR,
+) -> Path:
+    portable = output_dir / f"{APP_NAME}-{version}-x86_64"
     if portable.exists():
         shutil.rmtree(portable)
     portable.mkdir(parents=True)
     shutil.copy2(executable, portable / f"{BIN_NAME}.exe")
+    if media_worker is not None:
+        if not media_worker.is_file():
+            raise BuildError(f"media worker executable not found: {media_worker}")
+        shutil.copy2(media_worker, portable / f"{MEDIA_WORKER_BIN_NAME}.exe")
     readme = portable / "README.txt"
     readme.write_text(
         f"{APP_NAME} portable build\n\nRun {BIN_NAME}.exe. User configuration stays in "
@@ -694,8 +750,13 @@ def stage_portable(executable: Path, version: str) -> Path:
     return portable
 
 
-def zip_portable(portable: Path, version: str) -> Path:
-    archive = DIST_DIR / f"{APP_NAME}-{version}-x86_64-portable.zip"
+def zip_portable(
+    portable: Path,
+    version: str,
+    *,
+    output_dir: Path = DIST_DIR,
+) -> Path:
+    archive = output_dir / f"{APP_NAME}-{version}-x86_64-portable.zip"
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
         for path in sorted(portable.rglob("*")):
@@ -708,13 +769,24 @@ def build_installer(
     executable: Path,
     version: str,
     environment: Mapping[str, str],
+    *,
+    media_worker: Path | None = None,
 ) -> Path:
     iscc = find_iscc()
     if iscc is None:
         raise BuildError("Inno Setup 6 not found. Install package JRSoftware.InnoSetup.")
     icon = BUILD_SUPPORT_DIR / "rudis.ico"
     script = BUILD_SUPPORT_DIR / "rudis.iss"
-    script.write_text(inno_setup_script(executable, icon, DIST_DIR, version), encoding="utf-8")
+    script.write_text(
+        inno_setup_script(
+            executable,
+            icon,
+            DIST_DIR,
+            version,
+            media_worker_exe=media_worker,
+        ),
+        encoding="utf-8",
+    )
     run([iscc, script], env=environment)
     installer = DIST_DIR / f"{APP_NAME}-{version}-x86_64-setup.exe"
     if not installer.is_file():
@@ -728,17 +800,30 @@ def package(
     *,
     create_installer: bool,
     signing: SigningOptions,
+    media_worker: Path | None = None,
 ) -> BuildArtifacts:
     version = cargo_version()
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     sign_file(executable, environment, signing)
-    portable = stage_portable(executable, version)
+    if media_worker is not None:
+        sign_file(media_worker, environment, signing)
+    portable = stage_portable(executable, version, media_worker=media_worker)
     archive = zip_portable(portable, version)
     installer = None
     if create_installer:
-        installer = build_installer(portable / f"{BIN_NAME}.exe", version, environment)
+        staged_worker = (
+            portable / f"{MEDIA_WORKER_BIN_NAME}.exe"
+            if media_worker is not None
+            else None
+        )
+        installer = build_installer(
+            portable / f"{BIN_NAME}.exe",
+            version,
+            environment,
+            media_worker=staged_worker,
+        )
         sign_file(installer, environment, signing)
-    return BuildArtifacts(executable, portable, archive, installer)
+    return BuildArtifacts(executable, portable, archive, installer, media_worker)
 
 
 def windows_msvc_capture_smoke_test() -> None:
@@ -781,16 +866,50 @@ def self_test() -> None:
         rc = windows_resource_script(ico, version)
         if "VERSIONINFO" not in rc or "101 ICON" not in rc or f"{BIN_NAME}.exe" not in rc:
             raise BuildError("resource script self-test failed")
-        iss = inno_setup_script(root / f"{BIN_NAME}.exe", ico, root, version)
+        iss = inno_setup_script(
+            root / f"{BIN_NAME}.exe",
+            ico,
+            root,
+            version,
+            media_worker_exe=root / f"{MEDIA_WORKER_BIN_NAME}.exe",
+        )
         required = [
             "PrivilegesRequired=lowest",
             "App Paths",
             "UninstallDisplayIcon",
             f"AppId={APP_ID}",
             f"{BIN_NAME}.exe",
+            f"{MEDIA_WORKER_BIN_NAME}.exe",
         ]
         if not all(token in iss for token in required):
             raise BuildError("Inno Setup template self-test failed")
+
+        fake_exe = root / f"{BIN_NAME}.exe"
+        fake_worker = root / f"{MEDIA_WORKER_BIN_NAME}.exe"
+        fake_exe.write_bytes(b"MZ")
+        fake_worker.write_bytes(b"MZ")
+        dist_root = root / "dist"
+        portable = stage_portable(
+            fake_exe,
+            version,
+            media_worker=fake_worker,
+            output_dir=dist_root,
+        )
+        if not (portable / f"{BIN_NAME}.exe").is_file():
+            raise BuildError("portable staging missing main executable")
+        if not (portable / f"{MEDIA_WORKER_BIN_NAME}.exe").is_file():
+            raise BuildError("portable staging missing media worker executable")
+        archive = zip_portable(portable, version, output_dir=dist_root)
+        with zipfile.ZipFile(archive, "r") as zf:
+            names = set(zf.namelist())
+        expected_zip_entries = {
+            f"{portable.name}/{BIN_NAME}.exe",
+            f"{portable.name}/{MEDIA_WORKER_BIN_NAME}.exe",
+        }
+        if not expected_zip_entries.issubset(names):
+            raise BuildError(
+                f"portable ZIP missing expected binaries: {expected_zip_entries - names}"
+            )
 
         installation = root / "Visual Studio" / "18" / "BuildTools"
         vc_build = installation / "VC" / "Auxiliary" / "Build"
@@ -867,6 +986,19 @@ def self_test() -> None:
             "--release",
         ]:
             raise BuildError("Windows build command self-test failed")
+        if windows_media_worker_build_command(DEFAULT_TARGET, release=True) != [
+            "cargo",
+            "build",
+            "--locked",
+            "-p",
+            MEDIA_WORKER_PACKAGE_NAME,
+            "--bin",
+            MEDIA_WORKER_BIN_NAME,
+            "--target",
+            DEFAULT_TARGET,
+            "--release",
+        ]:
+            raise BuildError("Windows media worker build command self-test failed")
     build_plan_self_test()
     windows_msvc_capture_smoke_test()
     log("self-test passed")
@@ -947,12 +1079,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise BuildError("Windows build must run on Windows 11; use --self-test elsewhere")
     environment = import_msvc_environment(os.environ)
     executable: Path | None = None
+    media_worker: Path | None = None
     if plan.build:
         executable = build_rudis(
             environment,
             target=args.target,
             release=plan.release,
             run_tests=plan.run_tests,
+            install_target=args.install_target,
+        )
+        media_worker = build_media_worker(
+            environment,
+            target=args.target,
+            release=plan.release,
             install_target=args.install_target,
         )
     elif plan.run_tests:
@@ -977,10 +1116,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             environment,
             create_installer=plan.installer,
             signing=signing,
+            media_worker=media_worker,
         )
     elif signing.pfx is not None or signing.certificate_sha1:
         sign_file(executable, environment, signing)
+        if media_worker is not None:
+            sign_file(media_worker, environment, signing)
     log(f"executable: {executable}")
+    if media_worker is not None:
+        log(f"media worker: {media_worker}")
     if artifacts is not None:
         log(f"portable ZIP: {artifacts.portable_zip}")
         if artifacts.installer is not None:

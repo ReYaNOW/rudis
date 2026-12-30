@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rudis
+          POSTGRES_PASSWORD: rudis_ci_password
+          POSTGRES_DB: rudis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rudis -d rudis_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      CC: clang-21
+      CXX: clang++-21
+      LIBCLANG_PATH: /usr/lib/llvm-21/lib
+      DATABASE_URL: postgres://rudis:rudis_ci_password@127.0.0.1:5432/rudis_test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies and LLVM 21
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release software-properties-common \
+            pkg-config cmake ninja-build \
+            libv4l-dev libasound2-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libssl-dev libdbus-1-dev
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends libclang-21-dev
+          clang-21 --version
+
+      - name: Install Rust toolchain (>= 1.92)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache webrtc-sys-build / LiveKit prebuilt
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/scratch
+            target/debug/build/webrtc-sys-*
+            ~/.cache/livekit-webrtc
+          key: ${{ runner.os }}-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-webrtc-sys-
+
+      - name: Check formatting
+        run: make fmt-check
+
+      - name: Check workspace
+        run: make check
+
+      - name: Run Clippy
+        run: make clippy
+
+      - name: Run workspace tests
+        run: make test
+
+      - name: Run server DB integration tests
+        run: make test-server-db
+
+      - name: Run headless smoke render (software Mesa)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: make headless-smoke
+
+      - name: Self-test packaging scripts
+        run: |
+          python3 scripts/build_macos.py --self-test
+          python3 scripts/build_windows.py --self-test
+
+  desktop-os:
+    name: ${{ matrix.name }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (>= 1.92)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache webrtc-sys-build / LiveKit prebuilt
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/scratch
+            target/debug/build/webrtc-sys-*
+            ~/.cache/livekit-webrtc
+          key: ${{ runner.os }}-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-webrtc-sys-
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Self-test Windows packaging script
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 scripts/build_windows.py --self-test
+          else
+            python scripts/build_windows.py --self-test
+          fi
+
+      - name: Self-test macOS packaging script
+        if: matrix.os == 'macos-latest'
+        run: python3 scripts/build_macos.py --self-test
