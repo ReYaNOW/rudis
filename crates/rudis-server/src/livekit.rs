@@ -92,8 +92,38 @@ pub struct LiveKitWebhookEvent {
     pub participant: Option<LiveKitWebhookParticipant>,
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default, alias = "createdAt")]
+    #[serde(
+        default,
+        alias = "createdAt",
+        deserialize_with = "deserialize_optional_i64_or_string"
+    )]
     pub created_at: Option<i64>,
+}
+
+/// LiveKit serializes protobuf `int64` fields (`createdAt`) as JSON strings per proto3 JSON mapping,
+/// while internal tests may send numeric integers. Accept both forms cleanly.
+fn deserialize_optional_i64_or_string<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrI64 {
+        I64(i64),
+        Str(String),
+    }
+
+    match Option::<StringOrI64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrI64::I64(n)) => Ok(Some(n)),
+        Some(StringOrI64::Str(s)) => {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                s.parse::<i64>().map(Some).map_err(serde::de::Error::custom)
+            }
+        }
+    }
 }
 
 /// Room object embedded in a LiveKit webhook event.
@@ -549,6 +579,30 @@ mod tests {
         )
         .unwrap();
         assert!(verify_webhook_signature("lk-key", "lk-secret", Some(&expired_jwt), body).is_err());
+    }
+
+    #[test]
+    fn webhook_event_deserializes_protojson_string_and_int_created_at() {
+        // Real LiveKit protojson encodes int64 createdAt as a quoted string.
+        let protojson = r#"{
+            "event": "participant_left",
+            "id": "EV_zTwKEauYomeo",
+            "createdAt": "1798643963",
+            "room": {"name": "call:00000000-0000-0000-0000-000000000001", "sid": "RM_abc"},
+            "participant": {"identity": "4a19f6c3-ff4d-44c8-b7f3-17695242523b", "sid": "PA_123"}
+        }"#;
+        let parsed: LiveKitWebhookEvent = serde_json::from_str(protojson).unwrap();
+        assert_eq!(parsed.event, "participant_left");
+        assert_eq!(parsed.created_at, Some(1_798_643_963));
+
+        // Integer createdAt and omitted createdAt remain supported.
+        let int_json = r#"{"event": "room_finished", "createdAt": 1798643964}"#;
+        let parsed_int: LiveKitWebhookEvent = serde_json::from_str(int_json).unwrap();
+        assert_eq!(parsed_int.created_at, Some(1_798_643_964));
+
+        let omitted_json = r#"{"event": "room_started"}"#;
+        let parsed_none: LiveKitWebhookEvent = serde_json::from_str(omitted_json).unwrap();
+        assert_eq!(parsed_none.created_at, None);
     }
 
     #[test]
