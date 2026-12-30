@@ -1,0 +1,751 @@
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
+
+use rudis_core::traits::{
+    FrameSink, JoinParams, MediaEngine, MediaEngineError, MediaEvent, UiVideoFrame, VideoSlot,
+    VoiceMode,
+};
+use rudis_rtc::LiveKitMediaEngine;
+use rudis_rtc::audio::{
+    PTT_HOLD_MS, VAD_HOLD_MS, VoiceGate, apply_peer_gain_i16, clamp_peer_gain, mix_streams_48k,
+    soft_clip,
+};
+use rudis_rtc::ipc::{IpcError, SHM_HEADER_SIZE, ShmVideoRing, WorkerCommand, decode_json_line};
+use rudis_rtc::video::{
+    DropOldestFrameQueue, I420Planes, MAX_FRAME_QUEUE_DEPTH, VideoFrameDoubleBuffer,
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+struct RecordingSink {
+    frames: Vec<(VideoSlot, u64, u32, u32, usize, [u8; 4])>,
+}
+
+impl FrameSink for RecordingSink {
+    fn on_frame(&mut self, frame: &UiVideoFrame) {
+        let first_pixel = [
+            frame.premul_rgba[0],
+            frame.premul_rgba[1],
+            frame.premul_rgba[2],
+            frame.premul_rgba[3],
+        ];
+        self.frames.push((
+            frame.slot,
+            frame.version,
+            frame.width,
+            frame.height,
+            frame.premul_rgba.as_ptr() as usize,
+            first_pixel,
+        ));
+    }
+}
+
+#[test]
+fn dormant_construction_and_device_enum_never_init_runtime() {
+    let engine = LiveKitMediaEngine::new();
+    assert!(
+        !engine.is_worker_running(),
+        "new engine must remain dormant without spawning worker"
+    );
+
+    let inputs = engine.list_audio_inputs();
+    let outputs = engine.list_audio_outputs();
+    let cameras = engine.list_cameras();
+    assert!(inputs.is_ok(), "list_audio_inputs failed: {inputs:?}");
+    assert!(outputs.is_ok(), "list_audio_outputs failed: {outputs:?}");
+    assert!(cameras.is_ok(), "list_cameras failed: {cameras:?}");
+    assert!(
+        !engine.is_worker_running(),
+        "device enumeration must not spawn rudis-media-worker"
+    );
+}
+
+#[test]
+fn vad_threshold_and_ptt_hold_state_machine() {
+    let loud = vec![16_000_i16; 480];
+    let quiet = vec![10_i16; 480];
+
+    let mut vad = VoiceGate::new(VoiceMode::Vad {
+        threshold_db: -30.0,
+    });
+    assert!(!vad.evaluate_at_ms(&quiet, 0).transmitting);
+
+    let active = vad.evaluate_at_ms(&loud, 100);
+    assert!(active.transmitting);
+    assert!(active.db > -30.0);
+
+    // Within 250 ms hold window -> stays open.
+    assert!(
+        vad.evaluate_at_ms(&quiet, 100 + VAD_HOLD_MS - 1)
+            .transmitting
+    );
+    // At exact 250 ms hold expiry -> closes.
+    assert!(!vad.evaluate_at_ms(&quiet, 100 + VAD_HOLD_MS).transmitting);
+
+    let mut ptt = VoiceGate::new(VoiceMode::PushToTalk { active: false });
+    assert!(!ptt.evaluate_at_ms(&loud, 0).transmitting);
+
+    ptt.set_mode(VoiceMode::PushToTalk { active: true });
+    assert!(ptt.evaluate_at_ms(&quiet, 500).transmitting);
+
+    ptt.set_mode(VoiceMode::PushToTalk { active: false });
+    // Within 150 ms PTT hold -> stays open.
+    assert!(
+        ptt.evaluate_at_ms(&quiet, 500 + PTT_HOLD_MS - 1)
+            .transmitting
+    );
+    // At exact 150 ms PTT hold expiry -> closes.
+    assert!(!ptt.evaluate_at_ms(&quiet, 500 + PTT_HOLD_MS).transmitting);
+}
+
+#[test]
+fn peer_volume_clamps_0_to_2_with_soft_clip() {
+    assert_eq!(clamp_peer_gain(-1.0), 0.0);
+    assert_eq!(clamp_peer_gain(0.0), 0.0);
+    assert_eq!(clamp_peer_gain(1.5), 1.5);
+    assert_eq!(clamp_peer_gain(5.0), 2.0);
+    assert_eq!(clamp_peer_gain(f32::NAN), 1.0);
+
+    // Soft clip is transparent below knee and monotonically bounded below 1.0 above knee.
+    assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
+    let c1 = soft_clip(1.2);
+    let c2 = soft_clip(1.8);
+    assert!(c1 > 0.85 && c1 < 1.0);
+    assert!(c2 > c1 && c2 <= 1.0);
+
+    let mut out_muted = Vec::new();
+    apply_peer_gain_i16(&[20_000, -20_000], -0.5, &mut out_muted);
+    assert_eq!(out_muted, vec![0, 0]);
+
+    let mut out_boost = Vec::new();
+    let mut out_over = Vec::new();
+    apply_peer_gain_i16(&[24_000, -24_000], 2.0, &mut out_boost);
+    apply_peer_gain_i16(&[24_000, -24_000], 9.0, &mut out_over);
+    assert_eq!(out_boost, out_over, "gain > 2.0 must clamp to 2.0");
+    assert!(out_boost[0] > 28_000 && out_boost[0] < i16::MAX);
+    assert!(out_boost[1] < -28_000 && out_boost[1] > i16::MIN);
+
+    let mut mixed = Vec::new();
+    mix_streams_48k(&[(&[20_000], 2.0), (&[20_000], 2.0)], &mut mixed);
+    assert_eq!(mixed.len(), 1);
+    assert!(mixed[0] > 30_000);
+
+    let engine = LiveKitMediaEngine::new();
+    let peer = Uuid::new_v4();
+    engine.set_peer_volume(peer, 3.5).expect("set_peer_volume");
+    assert_eq!(engine.peer_volume(peer), 2.0);
+}
+
+#[test]
+fn i420_to_premul_rgba_double_buffer_zero_alloc_poll() {
+    let db = VideoFrameDoubleBuffer::new();
+    let slot = VideoSlot::Remote(Uuid::new_v4());
+    let (w, h) = (4_u32, 4_u32);
+
+    // Frame 1: Y=235, U=128, V=128 -> near-white opaque RGBA (255, 255, 255, 255).
+    let y1 = vec![235_u8; (w * h) as usize];
+    let u1 = vec![128_u8; ((w / 2) * (h / 2)) as usize];
+    let v1 = vec![128_u8; ((w / 2) * (h / 2)) as usize];
+    let planes1 = I420Planes {
+        width: w,
+        height: h,
+        y: &y1,
+        stride_y: w as usize,
+        u: &u1,
+        stride_u: (w / 2) as usize,
+        v: &v1,
+        stride_v: (w / 2) as usize,
+    };
+    let ver1 = db.write_i420(slot, &planes1).expect("write frame 1");
+    assert_eq!(ver1, 1);
+
+    let mut sink = RecordingSink::default();
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(sink.frames[0].1, 1);
+    assert_eq!(sink.frames[0].5, [255, 255, 255, 255]);
+    let ptr1 = sink.frames[0].4;
+
+    // Polling again with no new frame delivers nothing.
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 1);
+
+    // Frame 2: Y=16, U=128, V=128 -> pure black opaque RGBA (0, 0, 0, 255).
+    let y2 = vec![16_u8; (w * h) as usize];
+    let planes2 = I420Planes {
+        width: w,
+        height: h,
+        y: &y2,
+        stride_y: w as usize,
+        u: &u1,
+        stride_u: (w / 2) as usize,
+        v: &v1,
+        stride_v: (w / 2) as usize,
+    };
+    let ver2 = db.write_i420(slot, &planes2).expect("write frame 2");
+    assert_eq!(ver2, 2);
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(sink.frames[1].1, 2);
+    assert_eq!(sink.frames[1].5, [0, 0, 0, 255]);
+    let ptr2 = sink.frames[1].4;
+
+    // Frame 3: reuses the swapped-back first Arc<[u8]> buffer with zero reallocation!
+    let ver3 = db.write_i420(slot, &planes1).expect("write frame 3");
+    assert_eq!(ver3, 3);
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 3);
+    assert_eq!(sink.frames[2].1, 3);
+    assert_eq!(
+        sink.frames[2].4, ptr1,
+        "third frame must reuse first buffer pointer without reallocating"
+    );
+    assert_ne!(
+        ptr1, ptr2,
+        "double buffer must alternate two backing buffers"
+    );
+
+    // Verify bounded drop-oldest 2-frame queue semantics.
+    let mut queue = DropOldestFrameQueue::new(MAX_FRAME_QUEUE_DEPTH);
+    assert!(!queue.push(1_u32));
+    assert!(!queue.push(2_u32));
+    assert!(queue.push(3_u32));
+    assert_eq!(queue.dropped_count(), 1);
+    assert_eq!(queue.pop(), Some(2));
+    assert_eq!(queue.pop(), Some(3));
+    assert_eq!(queue.pop(), None);
+}
+
+#[tokio::test]
+async fn leave_room_when_idle_is_idempotent_and_clears_buffers() {
+    let engine = LiveKitMediaEngine::new();
+    let buf: Arc<VideoFrameDoubleBuffer> = engine.video_buffer();
+    let rgba = vec![255_u8; 4 * 4 * 4];
+    assert!(
+        buf.write_premul_rgba(VideoSlot::LocalPreview, 4, 4, &rgba)
+            .is_some()
+    );
+    assert_eq!(buf.slot_count(), 1);
+
+    engine.leave_room().await.expect("first idle leave_room");
+    assert_eq!(buf.slot_count(), 0, "leave_room must clear video buffers");
+    assert!(!engine.is_worker_running());
+
+    // Second call while still idle is idempotent.
+    engine.leave_room().await.expect("second idle leave_room");
+    assert_eq!(buf.slot_count(), 0);
+}
+
+#[tokio::test]
+async fn invalid_join_url_returns_clean_error() {
+    let engine = LiveKitMediaEngine::new();
+    let bad_urls = [
+        "",
+        "http://example.com",
+        "https://livekit.example.com",
+        "ws://",
+        "wss://bad host/path",
+    ];
+
+    for bad in bad_urls {
+        let params = JoinParams {
+            url: bad.to_string(),
+            token: "test-jwt-token".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        };
+        let err = engine
+            .join_room(params)
+            .await
+            .expect_err(&format!("URL '{bad}' must be rejected"));
+        assert!(
+            matches!(err, MediaEngineError::InvalidArgument(_)),
+            "expected InvalidArgument for '{bad}', got {err:?}"
+        );
+        assert!(
+            !engine.is_worker_running(),
+            "invalid URL must be rejected before spawning worker"
+        );
+    }
+
+    // Empty token must also be rejected cleanly.
+    let empty_token = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "   ".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+    let err = engine
+        .join_room(empty_token)
+        .await
+        .expect_err("empty token must be rejected");
+    assert!(matches!(err, MediaEngineError::InvalidArgument(_)));
+    assert!(!engine.is_worker_running());
+}
+
+#[test]
+fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
+    let path = std::env::temp_dir().join(format!("rudis-rtc-test-{}.shm", Uuid::new_v4()));
+    let mut owner = ShmVideoRing::create(path.clone(), 2, 64).expect("create shm ring");
+    let mut writer = ShmVideoRing::open(&path).expect("open shm ring");
+
+    let peer = Uuid::new_v4();
+    let payload: Vec<u8> = (0..16_u8).collect();
+    writer
+        .write_frame(VideoSlot::Remote(peer), 2, 2, &payload)
+        .expect("write 2x2 frame");
+
+    let mut seen = Vec::new();
+    let count = owner
+        .read_new_frames(|meta, bytes| {
+            seen.push((meta, bytes.to_vec()));
+        })
+        .expect("read valid frame");
+    assert_eq!(count, 1);
+    assert_eq!(seen[0].0.slot, VideoSlot::Remote(peer));
+    assert_eq!(seen[0].0.width, 2);
+    assert_eq!(seen[0].0.height, 2);
+    assert_eq!(seen[0].1, payload);
+
+    // Oversized frame exceeding slot capacity (64 bytes) is rejected cleanly.
+    let big = vec![0_u8; 8 * 8 * 4];
+    let err = writer
+        .write_frame(VideoSlot::LocalPreview, 8, 8, &big)
+        .expect_err("oversized frame must fail");
+    assert!(matches!(err, IpcError::FrameTooLarge { .. }));
+
+    // Corrupt slot 1 header directly with impossible dimensions (u32::MAX x u32::MAX) and commit.
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open shm for corruption test");
+        let slot1_offset = (SHM_HEADER_SIZE + (48 + 64)) as u64;
+        f.seek(SeekFrom::Start(slot1_offset)).expect("seek slot 1");
+        let mut bad_hdr = [0_u8; 48];
+        bad_hdr[0..8].copy_from_slice(&3_u64.to_le_bytes()); // seq_before (odd)
+        bad_hdr[8..12].copy_from_slice(&0_u32.to_le_bytes()); // LocalPreview
+        bad_hdr[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow width
+        bad_hdr[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow height
+        bad_hdr[20..24].copy_from_slice(&64_u32.to_le_bytes()); // payload_len
+        bad_hdr[40..48].copy_from_slice(&4_u64.to_le_bytes()); // seq_after (even)
+        f.write_all(&bad_hdr).expect("write corrupt slot header");
+        f.flush().expect("flush");
+    }
+    let err = owner
+        .read_new_frames(|_, _| {})
+        .expect_err("corrupt frame dimensions must be rejected");
+    assert!(matches!(err, IpcError::CorruptFrame(_)));
+
+    // Corrupt global magic and verify open() rejects it.
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open shm for magic corruption");
+        f.seek(SeekFrom::Start(0)).expect("seek 0");
+        f.write_all(b"BAD!").expect("write bad magic");
+        f.flush().expect("flush");
+    }
+    assert!(matches!(
+        ShmVideoRing::open(&path),
+        Err(IpcError::CorruptHeader(_))
+    ));
+
+    // Dropping owner removes the shm file from disk.
+    drop(owner);
+    drop(writer);
+    assert!(!path.exists(), "owner drop must delete shm file");
+
+    // Oversized IPC JSON line is rejected.
+    let huge_line = "x".repeat(70 * 1024);
+    assert!(matches!(
+        decode_json_line::<WorkerCommand>(&huge_line),
+        Err(IpcError::LineTooLarge(_))
+    ));
+}
+
+#[test]
+fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let path = std::env::temp_dir().join(format!("rudis-rtc-stress-{}.shm", Uuid::new_v4()));
+    // Use 2 slots with 4096-byte capacity so slots wrap constantly under contention.
+    let mut reader = ShmVideoRing::create(path.clone(), 2, 32 * 32 * 4).expect("create shm ring");
+    let mut writer = ShmVideoRing::open(&path).expect("open shm ring");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let peer = Uuid::new_v4();
+
+    let writer_handle = thread::spawn(move || {
+        // Alternate between two dimensions and two slot kinds so any torn header or torn
+        // payload immediately produces a dimension/payload mismatch or mixed pixel bytes.
+        let mut buf_small = vec![0_u8; 16 * 16 * 4];
+        let mut buf_large = vec![0_u8; 32 * 32 * 4];
+        for i in 0_u64..8_000 {
+            let tag = ((i % 251) + 1) as u8;
+            let pixel = [tag, tag ^ 0x55, tag ^ 0xAA, 0xFF];
+            if i % 2 == 0 {
+                for chunk in buf_small.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+                writer
+                    .write_frame(VideoSlot::LocalPreview, 16, 16, &buf_small)
+                    .expect("write small frame");
+            } else {
+                for chunk in buf_large.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+                writer
+                    .write_frame(VideoSlot::Remote(peer), 32, 32, &buf_large)
+                    .expect("write large frame");
+            }
+        }
+        stop_writer.store(true, Ordering::Release);
+    });
+
+    let mut frames_verified = 0_usize;
+    while !stop.load(Ordering::Acquire) {
+        let count = reader
+            .read_new_frames(|meta, payload| {
+                match meta.slot {
+                    VideoSlot::LocalPreview => {
+                        assert_eq!((meta.width, meta.height), (16, 16));
+                        assert_eq!(payload.len(), 16 * 16 * 4);
+                    }
+                    VideoSlot::Remote(id) => {
+                        assert_eq!(id, peer);
+                        assert_eq!((meta.width, meta.height), (32, 32));
+                        assert_eq!(payload.len(), 32 * 32 * 4);
+                    }
+                }
+                let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
+                assert_ne!(expected_pixel[0], 0, "uninitialized pixel");
+                assert_eq!(expected_pixel[1], expected_pixel[0] ^ 0x55);
+                assert_eq!(expected_pixel[2], expected_pixel[0] ^ 0xAA);
+                assert_eq!(expected_pixel[3], 0xFF);
+                for chunk in payload.chunks_exact(4) {
+                    assert_eq!(
+                        chunk, expected_pixel,
+                        "torn payload detected in frame seq={}",
+                        meta.seq
+                    );
+                }
+                frames_verified += 1;
+            })
+            .expect("concurrent read_new_frames must not return spurious CorruptFrame");
+        if count == 0 {
+            thread::yield_now();
+        }
+    }
+    reader
+        .read_new_frames(|meta, payload| {
+            let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
+            for chunk in payload.chunks_exact(4) {
+                assert_eq!(
+                    chunk, expected_pixel,
+                    "torn payload on final drain seq={}",
+                    meta.seq
+                );
+            }
+            frames_verified += 1;
+        })
+        .expect("final drain must succeed");
+
+    writer_handle.join().expect("writer thread panicked");
+    assert!(
+        frames_verified > 0,
+        "reader must observe at least one frame"
+    );
+
+    // Also verify non-8-byte-aligned slot_capacity aligns slot_stride to 8 bytes cleanly.
+    let align_path = std::env::temp_dir().join(format!("rudis-rtc-align-{}.shm", Uuid::new_v4()));
+    let mut align_owner =
+        ShmVideoRing::create(align_path.clone(), 3, 20).expect("create unaligned-cap ring");
+    let mut align_writer = ShmVideoRing::open(&align_path).expect("open unaligned-cap ring");
+    for n in 0_u8..6 {
+        let px = [n + 1, 0x10, 0x20, 0xFF];
+        let payload = [px, px, px, px].concat();
+        align_writer
+            .write_frame(VideoSlot::LocalPreview, 2, 2, &payload)
+            .expect("write 2x2 into cap=20 ring");
+        let mut got = 0;
+        align_owner
+            .read_new_frames(|meta, bytes| {
+                assert_eq!((meta.width, meta.height), (2, 2));
+                assert_eq!(bytes, payload.as_slice());
+                got += 1;
+            })
+            .expect("read from cap=20 ring");
+        assert_eq!(got, 1);
+    }
+    drop(align_owner);
+    drop(align_writer);
+    assert!(!align_path.exists());
+}
+
+#[tokio::test]
+async fn refresh_token_when_idle_returns_not_in_room() {
+    let engine = LiveKitMediaEngine::new();
+    let err = engine
+        .refresh_token("fresh-jwt-token".to_string())
+        .await
+        .expect_err("refresh_token while idle must return NotInRoom");
+    assert!(
+        matches!(err, MediaEngineError::NotInRoom),
+        "expected NotInRoom, got {err:?}"
+    );
+    assert_eq!(
+        engine.latest_token(),
+        None,
+        "idle refresh_token must not mutate latest_token"
+    );
+}
+
+#[cfg(unix)]
+fn write_mock_worker_script(name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("rudis-mock-worker-{name}-{}.sh", Uuid::new_v4()));
+    std::fs::write(&path, body).expect("write mock worker script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x mock worker script");
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-crash-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "crash",
+        &format!(
+            "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > \"{}\"\nexit 1\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "test-jwt".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join_room with crashing mock worker");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for Disconnected event")
+        .expect("event channel closed");
+    assert_eq!(
+        event,
+        MediaEvent::Disconnected {
+            reason: "worker_exited".to_string(),
+        }
+    );
+
+    let logged = std::fs::read_to_string(&log_path).expect("read captured Join command");
+    let first_line = logged.lines().next().expect("Join line logged");
+    let shm_path = match decode_json_line::<WorkerCommand>(first_line).expect("decode Join") {
+        WorkerCommand::Join { shm_path, .. } => std::path::PathBuf::from(shm_path),
+        other => panic!("expected WorkerCommand::Join, got {other:?}"),
+    };
+
+    engine.leave_room().await.expect("leave_room after crash");
+    assert!(
+        !shm_path.exists(),
+        "shm file must be removed after leave_room: {}",
+        shm_path.display()
+    );
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-graceful-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "graceful",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let mut rx = engine.subscribe_events();
+
+    let params1 = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "jwt-1".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+    let params2 = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "jwt-2".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+
+    // Concurrent join_room calls must be serialized by the lifecycle mutex without leaking.
+    let (r1, r2) = tokio::join!(engine.join_room(params1), engine.join_room(params2));
+    r1.expect("first concurrent join_room");
+    r2.expect("second concurrent join_room");
+    assert!(engine.is_worker_running());
+
+    // refresh_token succeeds while a worker session is active.
+    engine
+        .refresh_token("jwt-refreshed".to_string())
+        .await
+        .expect("refresh_token while in room");
+    assert_eq!(engine.latest_token().as_deref(), Some("jwt-refreshed"));
+
+    // Dropping the engine invokes WorkerSession::Drop -> graceful Leave + wait_timeout + shm cleanup.
+    drop(engine);
+
+    // Graceful shutdown must not emit a spurious worker_exited Disconnected event.
+    assert!(
+        rx.try_recv().is_err(),
+        "graceful shutdown must not emit spurious Disconnected event"
+    );
+
+    let logged = std::fs::read_to_string(&log_path).expect("read graceful mock worker log");
+    let mut shm_paths = Vec::new();
+    let mut leave_count = 0_usize;
+    let mut refresh_count = 0_usize;
+    for line in logged.lines() {
+        match decode_json_line::<WorkerCommand>(line).expect("decode logged WorkerCommand") {
+            WorkerCommand::Join { shm_path, .. } => {
+                shm_paths.push(std::path::PathBuf::from(shm_path));
+            }
+            WorkerCommand::Leave => leave_count += 1,
+            WorkerCommand::RefreshToken { .. } => refresh_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(shm_paths.len(), 2, "expected 2 Join commands logged");
+    assert_eq!(leave_count, 2, "expected 2 graceful Leave commands logged");
+    assert_eq!(refresh_count, 1, "expected 1 RefreshToken command logged");
+    for path in &shm_paths {
+        assert!(
+            !path.exists(),
+            "shm file must be cleaned up on teardown/drop: {}",
+            path.display()
+        );
+    }
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[test]
+fn set_deafened_mutes_microphone_and_matches_media_engine_contract() {
+    let engine = LiveKitMediaEngine::new();
+    assert!(!engine.is_mic_muted());
+    assert!(!engine.is_deafened());
+
+    engine.set_deafened(true).expect("set_deafened(true)");
+    assert!(engine.is_deafened());
+    assert!(
+        engine.is_mic_muted(),
+        "set_deafened(true) must also mute microphone"
+    );
+
+    // Un-deafening leaves mic_muted=true (same contract as MockMediaEngine).
+    engine.set_deafened(false).expect("set_deafened(false)");
+    assert!(!engine.is_deafened());
+    assert!(engine.is_mic_muted());
+
+    engine.set_mic_muted(false).expect("set_mic_muted(false)");
+    assert!(!engine.is_mic_muted());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
+    let log_path =
+        std::env::temp_dir().join(format!("rudis-mock-deafen-log-{}.jsonl", Uuid::new_v4()));
+    let script = write_mock_worker_script(
+        "deafen",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
+            log_path.display()
+        ),
+    );
+
+    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    engine.set_deafened(true).expect("set_deafened(true)");
+    assert!(engine.is_deafened());
+    assert!(engine.is_mic_muted());
+
+    engine
+        .join_room(JoinParams {
+            url: "wss://livekit.example.com".to_string(),
+            token: "jwt-deafen".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })
+        .await
+        .expect("join_room while deafened");
+
+    engine.set_deafened(false).expect("undeafen in room");
+    engine.set_deafened(true).expect("redeafen in room");
+    assert!(engine.is_mic_muted());
+
+    engine.leave_room().await.expect("leave_room");
+
+    let logged = std::fs::read_to_string(&log_path).expect("read mock worker log");
+    let mut saw_join_muted_deafened = false;
+    let mut deafen_cmds = Vec::new();
+    for line in logged.lines() {
+        match decode_json_line::<WorkerCommand>(line).expect("decode WorkerCommand") {
+            WorkerCommand::Join {
+                mic_muted,
+                deafened,
+                ..
+            } => {
+                assert!(mic_muted, "Join must carry mic_muted=true when deafened");
+                assert!(deafened, "Join must carry deafened=true");
+                saw_join_muted_deafened = true;
+            }
+            WorkerCommand::SetDeafened { deafened } => deafen_cmds.push(deafened),
+            _ => {}
+        }
+    }
+    assert!(saw_join_muted_deafened, "expected Join command in log");
+    assert_eq!(deafen_cmds, vec![false, true]);
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&log_path);
+}

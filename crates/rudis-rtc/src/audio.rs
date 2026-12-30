@@ -1,0 +1,538 @@
+//! Dormant audio device enumeration, mic-test, VAD/PTT gate, per-peer gain with soft-clip,
+//! and 48 kHz mono resampling/mixing via `cpal`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, SampleRate, StreamConfig};
+use rudis_core::traits::{DeviceId, MediaDevice, MediaEngineError, MediaEvent, VoiceMode};
+use tokio::sync::broadcast;
+
+/// Canonical internal audio sample rate (48 kHz, matching Opus / WebRTC APM).
+pub const TARGET_SAMPLE_RATE: u32 = 48_000;
+/// Canonical internal channel count (mono).
+pub const MONO_CHANNELS: u16 = 1;
+/// Number of samples in a 10 ms mono frame at 48 kHz.
+pub const FRAME_SAMPLES_10MS: usize = 480;
+/// Hold time after voice drops below VAD threshold (ms).
+pub const VAD_HOLD_MS: u64 = 250;
+/// Hold time after Push-to-Talk key release (ms).
+pub const PTT_HOLD_MS: u64 = 150;
+/// Minimum allowed per-peer gain multiplier.
+pub const MIN_PEER_GAIN: f32 = 0.0;
+/// Maximum allowed per-peer gain multiplier.
+pub const MAX_PEER_GAIN: f32 = 2.0;
+
+const SILENCE_DB: f32 = -100.0;
+const SOFT_CLIP_KNEE: f32 = 0.85;
+
+/// Enumerate audio input devices via `cpal` without initializing WebRTC or spawning a worker.
+pub fn list_audio_inputs() -> Result<Vec<MediaDevice>, MediaEngineError> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_input_device()
+        .and_then(|device| device.name().ok());
+    let Ok(devices) = host.input_devices() else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    for (idx, device) in devices.enumerate() {
+        let name = device
+            .name()
+            .unwrap_or_else(|_| format!("Input Device {}", idx + 1));
+        let is_default = default_name.as_deref() == Some(name.as_str());
+        result.push(MediaDevice {
+            id: name.clone(),
+            name,
+            is_default,
+        });
+    }
+    Ok(result)
+}
+
+/// Enumerate audio output devices via `cpal` without initializing WebRTC or spawning a worker.
+pub fn list_audio_outputs() -> Result<Vec<MediaDevice>, MediaEngineError> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|device| device.name().ok());
+    let Ok(devices) = host.output_devices() else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    for (idx, device) in devices.enumerate() {
+        let name = device
+            .name()
+            .unwrap_or_else(|_| format!("Output Device {}", idx + 1));
+        let is_default = default_name.as_deref() == Some(name.as_str());
+        result.push(MediaDevice {
+            id: name.clone(),
+            name,
+            is_default,
+        });
+    }
+    Ok(result)
+}
+
+/// Select an input `cpal::Device` by optional device ID (matching device name) or system default.
+pub fn resolve_input_device(device_id: Option<&str>) -> Result<cpal::Device, MediaEngineError> {
+    let host = cpal::default_host();
+    if let Some(target) = device_id
+        && let Ok(devices) = host.input_devices()
+    {
+        for device in devices {
+            if device.name().ok().as_deref() == Some(target) {
+                return Ok(device);
+            }
+        }
+        return Err(MediaEngineError::DeviceNotFound(target.to_string()));
+    }
+    host.default_input_device()
+        .ok_or_else(|| MediaEngineError::DeviceNotFound("default audio input".to_string()))
+}
+
+/// Select an output `cpal::Device` by optional device ID (matching device name) or system default.
+pub fn resolve_output_device(device_id: Option<&str>) -> Result<cpal::Device, MediaEngineError> {
+    let host = cpal::default_host();
+    if let Some(target) = device_id
+        && let Ok(devices) = host.output_devices()
+    {
+        for device in devices {
+            if device.name().ok().as_deref() == Some(target) {
+                return Ok(device);
+            }
+        }
+        return Err(MediaEngineError::DeviceNotFound(target.to_string()));
+    }
+    host.default_output_device()
+        .ok_or_else(|| MediaEngineError::DeviceNotFound("default audio output".to_string()))
+}
+
+/// Clamp per-peer volume gain into `0.0..=2.0` (NaN falls back to `1.0`).
+#[must_use]
+pub fn clamp_peer_gain(gain: f32) -> f32 {
+    if !gain.is_finite() {
+        return 1.0;
+    }
+    gain.clamp(MIN_PEER_GAIN, MAX_PEER_GAIN)
+}
+
+/// Smooth soft-clipper for normalized float audio samples.
+///
+/// Linear below `SOFT_CLIP_KNEE` (0.85) and smoothly saturates toward `±1.0` above the knee,
+/// preventing harsh digital clipping when per-peer gain exceeds `1.0` or multiple peers mix.
+#[must_use]
+pub fn soft_clip(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= SOFT_CLIP_KNEE {
+        return sample;
+    }
+    let headroom = 1.0 - SOFT_CLIP_KNEE;
+    let excess = (abs - SOFT_CLIP_KNEE) / headroom;
+    let shaped = SOFT_CLIP_KNEE + headroom * excess.tanh();
+    sample.signum() * shaped.min(1.0)
+}
+
+/// Apply clamped per-peer gain (`0.0..=2.0`) with soft-clipping to `i16` PCM samples.
+pub fn apply_peer_gain_i16(input: &[i16], gain: f32, out: &mut Vec<i16>) {
+    let clamped = clamp_peer_gain(gain);
+    out.clear();
+    out.reserve(input.len());
+    for &sample in input {
+        let normalized = (f32::from(sample) / 32_768.0) * clamped;
+        let clipped = soft_clip(normalized);
+        out.push(f32_to_i16(clipped));
+    }
+}
+
+/// Mix multiple 48 kHz mono `i16` peer streams with individual `0.0..=2.0` gains and soft-clip.
+pub fn mix_streams_48k(streams: &[(&[i16], f32)], out: &mut Vec<i16>) {
+    out.clear();
+    let max_len = streams.iter().map(|(s, _)| s.len()).max().unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+    out.resize(max_len, 0);
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let mut sum = 0.0_f32;
+        for (samples, gain) in streams {
+            if let Some(&s) = samples.get(idx) {
+                sum += (f32::from(s) / 32_768.0) * clamp_peer_gain(*gain);
+            }
+        }
+        *dst = f32_to_i16(soft_clip(sum));
+    }
+}
+
+/// Compute normalized RMS (`0.0..=1.0`) and dBFS (`-100.0..=0.0`) of an `i16` PCM buffer.
+#[must_use]
+pub fn compute_rms_and_db(samples: &[i16]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, SILENCE_DB);
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let norm = f64::from(s) / 32_768.0;
+        sum_sq += norm * norm;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32;
+    let db = if rms <= 1e-5 {
+        SILENCE_DB
+    } else {
+        (20.0 * rms.log10()).clamp(SILENCE_DB, 0.0)
+    };
+    (rms, db)
+}
+
+/// Output of a single [`VoiceGate`] evaluation step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoiceGateOutput {
+    pub transmitting: bool,
+    pub rms: f32,
+    pub db: f32,
+}
+
+/// Local voice activity detection (VAD) and Push-to-Talk (PTT) transmission gate.
+///
+/// - VAD: opens when RMS dBFS >= `threshold_db`, holds open for [`VAD_HOLD_MS`] (250 ms) after
+///   dropping below threshold.
+/// - PTT: opens while `active == true`, holds open for [`PTT_HOLD_MS`] (150 ms) after release.
+#[derive(Clone, Debug)]
+pub struct VoiceGate {
+    mode: VoiceMode,
+    origin: Instant,
+    last_active_ms: Option<u64>,
+    was_transmitting: bool,
+}
+
+impl VoiceGate {
+    #[must_use]
+    pub fn new(mode: VoiceMode) -> Self {
+        Self {
+            mode,
+            origin: Instant::now(),
+            last_active_ms: None,
+            was_transmitting: false,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: VoiceMode) {
+        self.mode = mode;
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> VoiceMode {
+        self.mode
+    }
+
+    /// Evaluate the gate at a monotonic millisecond timestamp (deterministic for tests).
+    pub fn evaluate_at_ms(&mut self, samples: &[i16], now_ms: u64) -> VoiceGateOutput {
+        let (rms, db) = compute_rms_and_db(samples);
+        let transmitting = match self.mode {
+            VoiceMode::Vad { threshold_db } => {
+                if db >= threshold_db {
+                    self.last_active_ms = Some(now_ms);
+                    true
+                } else {
+                    self.last_active_ms
+                        .is_some_and(|last| now_ms.saturating_sub(last) < VAD_HOLD_MS)
+                }
+            }
+            VoiceMode::PushToTalk { active } => {
+                if active {
+                    self.last_active_ms = Some(now_ms);
+                    true
+                } else {
+                    self.last_active_ms
+                        .is_some_and(|last| now_ms.saturating_sub(last) < PTT_HOLD_MS)
+                }
+            }
+        };
+        self.was_transmitting = transmitting;
+        VoiceGateOutput {
+            transmitting,
+            rms,
+            db,
+        }
+    }
+
+    /// Evaluate the gate using wall-clock [`Instant`].
+    pub fn evaluate(&mut self, samples: &[i16], now: Instant) -> VoiceGateOutput {
+        let elapsed_ms = now
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.evaluate_at_ms(samples, elapsed_ms)
+    }
+
+    pub fn reset(&mut self) {
+        self.last_active_ms = None;
+        self.was_transmitting = false;
+    }
+}
+
+/// Downmix interleaved `f32` audio and linearly resample to 48 kHz mono `i16`.
+pub fn resample_f32_to_mono_48k(
+    input: &[f32],
+    src_rate: u32,
+    src_channels: usize,
+    out: &mut Vec<i16>,
+) {
+    out.clear();
+    if input.is_empty() || src_rate == 0 || src_channels == 0 {
+        return;
+    }
+    let src_frames = input.len() / src_channels;
+    if src_frames == 0 {
+        return;
+    }
+    if src_rate == TARGET_SAMPLE_RATE {
+        out.reserve(src_frames);
+        for frame in 0..src_frames {
+            let sample = downmix_frame_f32(input, frame, src_channels);
+            out.push(f32_to_i16(sample));
+        }
+        return;
+    }
+
+    let ratio = f64::from(src_rate) / f64::from(TARGET_SAMPLE_RATE);
+    let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
+    out.reserve(dst_frames);
+    for dst_idx in 0..dst_frames {
+        let src_pos = (dst_idx as f64) * ratio;
+        let idx0 = (src_pos.floor() as usize).min(src_frames - 1);
+        let idx1 = (idx0 + 1).min(src_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        let s0 = downmix_frame_f32(input, idx0, src_channels);
+        let s1 = downmix_frame_f32(input, idx1, src_channels);
+        let interp = s0 + (s1 - s0) * frac;
+        out.push(f32_to_i16(interp));
+    }
+}
+
+/// Resample mono 48 kHz `i16` audio into interleaved `f32` output frames.
+pub fn resample_mono_48k_to_f32(
+    input: &[i16],
+    dst_rate: u32,
+    dst_channels: usize,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    if input.is_empty() || dst_rate == 0 || dst_channels == 0 {
+        return;
+    }
+    if dst_rate == TARGET_SAMPLE_RATE {
+        out.reserve(input.len() * dst_channels);
+        for &s in input {
+            let val = f32::from(s) / 32_768.0;
+            for _ in 0..dst_channels {
+                out.push(val);
+            }
+        }
+        return;
+    }
+
+    let ratio = f64::from(TARGET_SAMPLE_RATE) / f64::from(dst_rate);
+    let dst_frames = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    out.reserve(dst_frames * dst_channels);
+    for dst_idx in 0..dst_frames {
+        let src_pos = (dst_idx as f64) * ratio;
+        let idx0 = (src_pos.floor() as usize).min(input.len() - 1);
+        let idx1 = (idx0 + 1).min(input.len() - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        let s0 = f32::from(input[idx0]) / 32_768.0;
+        let s1 = f32::from(input[idx1]) / 32_768.0;
+        let interp = s0 + (s1 - s0) * frac;
+        for _ in 0..dst_channels {
+            out.push(interp);
+        }
+    }
+}
+
+fn downmix_frame_f32(input: &[f32], frame_idx: usize, channels: usize) -> f32 {
+    let base = frame_idx * channels;
+    let mut sum = 0.0_f32;
+    for ch in 0..channels {
+        if let Some(&val) = input.get(base + ch) {
+            sum += val;
+        }
+    }
+    sum / (channels as f32)
+}
+
+#[inline]
+fn f32_to_i16(sample: f32) -> i16 {
+    let clamped = sample.clamp(-1.0, 1.0);
+    if clamped >= 1.0 {
+        i16::MAX
+    } else if clamped <= -1.0 {
+        i16::MIN
+    } else {
+        (clamped * 32_767.0).round() as i16
+    }
+}
+
+/// Active microphone level test running on a dedicated `cpal` capture thread.
+pub struct MicTestSession {
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl MicTestSession {
+    /// Start capturing microphone input on `device_id` and emitting `MediaEvent::LocalMicLevel`.
+    pub fn start(
+        device_id: Option<DeviceId>,
+        event_tx: broadcast::Sender<MediaEvent>,
+    ) -> Result<Self, MediaEngineError> {
+        // Validate device availability up front so errors are synchronous.
+        let _device = resolve_input_device(device_id.as_deref())?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop_flag);
+
+        let handle = thread::Builder::new()
+            .name("rudis-mic-test".to_string())
+            .spawn(move || {
+                if let Err(err) =
+                    run_mic_test_loop(device_id.as_deref(), &stop_for_thread, event_tx)
+                {
+                    tracing::debug!("mic test loop ended with error: {err}");
+                }
+            })
+            .map_err(|err| {
+                MediaEngineError::OperationFailed(format!("failed to spawn mic test thread: {err}"))
+            })?;
+
+        Ok(Self {
+            stop_flag,
+            join_handle: Some(handle),
+        })
+    }
+
+    /// Stop the mic test and wait for the capture thread to exit cleanly.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MicTestSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_mic_test_loop(
+    device_id: Option<&str>,
+    stop_flag: &AtomicBool,
+    event_tx: broadcast::Sender<MediaEvent>,
+) -> Result<(), MediaEngineError> {
+    let device = resolve_input_device(device_id)?;
+    let supported = device.default_input_config().map_err(|err| {
+        MediaEngineError::Unavailable(format!("failed to query default input config: {err}"))
+    })?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let err_fn = |err| tracing::debug!("cpal mic-test stream error: {err}");
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let tx = event_tx.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    let rms = rms_f32(data);
+                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let tx = event_tx.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    let (rms, _) = compute_rms_and_db(data);
+                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let tx = event_tx.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    let rms = rms_u16(data);
+                    let _ = tx.send(MediaEvent::LocalMicLevel(rms));
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            return Err(MediaEngineError::Unavailable(format!(
+                "unsupported audio input sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|err| {
+        MediaEngineError::OperationFailed(format!("failed to build mic stream: {err}"))
+    })?;
+
+    stream.play().map_err(|err| {
+        MediaEngineError::OperationFailed(format!("failed to start mic stream: {err}"))
+    })?;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(stream);
+    let _ = event_tx.send(MediaEvent::LocalMicLevel(0.0));
+    Ok(())
+}
+
+/// Build a preferred `StreamConfig` for 48 kHz capture/playout if supported, otherwise default.
+pub fn preferred_stream_config(
+    supported: cpal::SupportedStreamConfig,
+) -> (StreamConfig, SampleFormat) {
+    let format = supported.sample_format();
+    let mut config: StreamConfig = supported.into();
+    if config.sample_rate.0 == 0 {
+        config.sample_rate = SampleRate(TARGET_SAMPLE_RATE);
+    }
+    (config, format)
+}
+
+fn rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let v = f64::from(s);
+        sum_sq += v * v;
+    }
+    (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32
+}
+
+fn rms_u16(samples: &[u16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let norm = (f64::from(s) - 32_768.0) / 32_768.0;
+        sum_sq += norm * norm;
+    }
+    (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32
+}
