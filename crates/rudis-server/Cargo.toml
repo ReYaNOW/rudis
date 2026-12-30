@@ -37,6 +37,9 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rudis-core = { path = "../rudis-core" }
 rudis-platform = { path = "../rudis-platform" }

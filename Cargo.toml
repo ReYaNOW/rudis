@@ -57,6 +57,7 @@ notify-rust = "4.19.1"
 rodio = { version = "0.20.1", default-features = false, features = ["wav"] }
 cpal = "0.15"
 memmap2 = "0.9"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3
