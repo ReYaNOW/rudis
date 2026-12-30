@@ -644,3 +644,106 @@ pub struct ImportGifRequest {
     #[serde(default)]
     pub title: Option<String>,
 }
+
+// ---------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryEventKind {
+    CallSample,
+    CallEnded,
+    MessageE2e,
+    WsError,
+    RtcError,
+    UploadError,
+}
+
+impl TelemetryEventKind {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::CallSample => "call_sample",
+            Self::CallEnded => "call_ended",
+            Self::MessageE2e => "message_e2e",
+            Self::WsError => "ws_error",
+            Self::RtcError => "rtc_error",
+            Self::UploadError => "upload_error",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "call_sample" => Some(Self::CallSample),
+            "call_ended" => Some(Self::CallEnded),
+            "message_e2e" => Some(Self::MessageE2e),
+            "ws_error" => Some(Self::WsError),
+            "rtc_error" => Some(Self::RtcError),
+            "upload_error" => Some(Self::UploadError),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryEventInput {
+    pub kind: TelemetryEventKind,
+    pub occurred_at: DateTime<Utc>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub jitter_ms: Option<u32>,
+    #[serde(default)]
+    pub packet_loss_pct: Option<f32>,
+    #[serde(default)]
+    pub message_e2e_ms: Option<u32>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryBatchRequest {
+    pub events: Vec<TelemetryEventInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryBatchResponse {
+    pub accepted: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminTelemetryErrorItemDto {
+    pub occurred_at: DateTime<Utc>,
+    pub kind: TelemetryEventKind,
+    pub error_code: Option<String>,
+    pub platform: Option<String>,
+    pub client_version: Option<String>,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdminTelemetrySummaryDto {
+    pub window_hours: u32,
+    pub total_events: i64,
+    pub active_reporters: i64,
+    pub call_samples: i64,
+    pub avg_rtt_ms: Option<f64>,
+    pub p95_rtt_ms: Option<f64>,
+    pub avg_jitter_ms: Option<f64>,
+    pub p95_jitter_ms: Option<f64>,
+    pub avg_packet_loss_pct: Option<f64>,
+    pub p95_packet_loss_pct: Option<f64>,
+    pub message_samples: i64,
+    pub avg_message_e2e_ms: Option<f64>,
+    pub p95_message_e2e_ms: Option<f64>,
+    pub ws_errors: i64,
+    pub rtc_errors: i64,
+    pub upload_errors: i64,
+    pub recent_errors: Vec<AdminTelemetryErrorItemDto>,
+}

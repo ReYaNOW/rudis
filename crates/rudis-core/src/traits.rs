@@ -108,6 +108,7 @@ pub enum MediaEvent {
     },
     ConnectionQualityChanged {
         rtt_ms: u32,
+        jitter_ms: u32,
         loss_pct: f32,
         transport: String,
     },

@@ -753,6 +753,15 @@ pub fn spawn_background_maintenance(
                     tracing::warn!(error = ?err, "chat_events pruning failed");
                 }
             }
+            match crate::routes_telemetry::prune_old_telemetry_events(&pool).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(pruned = n, "pruned expired client_telemetry_events");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "client_telemetry_events pruning failed");
+                }
+            }
         }
     })
 }

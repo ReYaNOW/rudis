@@ -7,9 +7,14 @@
 
 pub mod egl;
 pub mod layout_audit;
+pub mod telemetry_scenes;
 pub mod update_scenes;
 
 pub use egl::HeadlessGl;
+pub use telemetry_scenes::{
+    scene_settings_metrics_empty, scene_settings_metrics_filled,
+    scene_settings_notifications_telemetry,
+};
 pub use update_scenes::{
     SceneFactory, UPDATE_SCENES, scene_update_downloading, scene_update_error,
     scene_update_mandatory, scene_update_manual_action, scene_update_optional,
@@ -637,6 +642,7 @@ pub fn scene_call_active_grid() -> UiApp {
     snap.cameras = cams;
     snap.connection_quality = ConnectionQuality {
         rtt_ms: Some(14),
+        jitter_ms: Some(3),
         loss_pct: 0.0,
         transport: "UDP mux".to_string(),
     };
@@ -1012,6 +1018,9 @@ pub const NAMED_SCENES: &[&str] = &[
     "call-group-banner",
     "settings-profile",
     "settings-notifications",
+    "settings-notifications-telemetry",
+    "settings-metrics-filled",
+    "settings-metrics-empty",
     "create-group",
     "update-optional",
     "update-mandatory",
@@ -1040,6 +1049,9 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "call-group-banner" => Ok(scene_call_group_banner()),
         "settings-profile" => Ok(scene_settings_profile()),
         "settings-notifications" => Ok(scene_settings_notifications()),
+        "settings-notifications-telemetry" => Ok(scene_settings_notifications_telemetry()),
+        "settings-metrics-filled" => Ok(scene_settings_metrics_filled()),
+        "settings-metrics-empty" => Ok(scene_settings_metrics_empty()),
         "create-group" => Ok(scene_create_group_modal()),
         "update-optional" => Ok(scene_update_optional()),
         "update-mandatory" => Ok(scene_update_mandatory()),
@@ -2277,5 +2289,52 @@ mod tests {
             "composer right {} exceeds 400dp viewport",
             composer_rect.right()
         );
+    }
+
+    #[test]
+    fn headless_render_telemetry_settings_scenes_qhd() {
+        let out_dir = std::env::temp_dir().join("rudis-telemetry-ui");
+        let (w, h, scale) = (2560, 1440, 1.333f32);
+        let scenes: [(&str, UiApp); 3] = [
+            (
+                "settings-notifications-telemetry.png",
+                scene_settings_notifications_telemetry(),
+            ),
+            (
+                "settings-metrics-filled.png",
+                scene_settings_metrics_filled(),
+            ),
+            ("settings-metrics-empty.png", scene_settings_metrics_empty()),
+        ];
+
+        let mut rendered_buffers = Vec::with_capacity(scenes.len());
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+
+            let file = std::fs::File::open(&path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{filename} width");
+            assert_eq!(info.height, h, "{filename} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(info.bit_depth, png::BitDepth::Eight);
+
+            rendered_buffers.push(rgba);
+        }
+
+        assert_ne!(rendered_buffers[0], rendered_buffers[1]);
+        assert_ne!(rendered_buffers[1], rendered_buffers[2]);
+        assert_ne!(rendered_buffers[0], rendered_buffers[2]);
     }
 }

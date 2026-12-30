@@ -4,6 +4,7 @@ pub mod call_fsm;
 pub mod http_client;
 pub mod runtime;
 pub mod store;
+pub mod telemetry;
 pub mod traits;
 pub mod ui_contract;
 pub mod updater;
@@ -42,6 +43,9 @@ pub use store::{
     AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
     MAX_DECODED_IMAGE_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, SECRET_STORE_WARNING,
     SESSION_SECRET_KEY, StoredSession,
+};
+pub use telemetry::{
+    CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
 };
 pub use traits::{
     BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess,

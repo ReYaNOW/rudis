@@ -11,6 +11,7 @@ pub mod routes_calls;
 pub mod routes_chats;
 pub mod routes_gifs;
 pub mod routes_messages;
+pub mod routes_telemetry;
 pub mod updates;
 pub mod ws_hub;
 
@@ -253,7 +254,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/calls/{call_id}/state",
             post(routes_calls::update_call_state),
         )
+        .route(
+            "/api/v1/telemetry",
+            post(routes_telemetry::ingest_telemetry),
+        )
         .route("/api/v1/admin/overview", get(routes_admin::overview))
+        .route(
+            "/api/v1/admin/telemetry",
+            get(routes_telemetry::admin_telemetry_summary),
+        )
         .route(
             "/api/v1/admin/invite/rotate",
             post(routes_admin::rotate_static_invite),

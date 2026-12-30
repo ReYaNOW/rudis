@@ -18,8 +18,8 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use futures_util::StreamExt;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::{
-    LocalAudioTrack, LocalTrack, LocalVideoTrack, RemoteTrack, Room, RoomEvent, RoomOptions,
-    TrackSource,
+    LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
+    RoomOptions, TrackSource,
 };
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -44,6 +44,7 @@ use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID,
     ShmVideoRing, WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
 };
+use rudis_rtc::stats::{InboundLossTracker, extract_webrtc_quality, update_active_speakers};
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
     MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, i420_to_premul_rgba, open_camera_720p,
@@ -61,21 +62,7 @@ const SYNTHETIC_TONE_AMPLITUDE: f32 = 0.25;
 const SYNTHETIC_CAMERA_WIDTH: u32 = 320;
 const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
-
-struct SpeakerDelta {
-    started: Vec<Uuid>,
-    stopped: Vec<Uuid>,
-}
-
-fn update_active_speakers(
-    active: &mut HashSet<Uuid>,
-    next_speakers: HashSet<Uuid>,
-) -> SpeakerDelta {
-    let started = next_speakers.difference(active).copied().collect();
-    let stopped = active.difference(&next_speakers).copied().collect();
-    *active = next_speakers;
-    SpeakerDelta { started, stopped }
-}
+const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn push_bounded_drop_oldest<T: Copy>(queue: &mut VecDeque<T>, samples: &[T], max_len: usize) {
     if max_len == 0 {
@@ -170,6 +157,9 @@ struct ActiveCall {
     playout_thread: Option<JoinHandle<()>>,
     camera_handle: Option<CameraPublisherHandle>,
     remote_tasks: Vec<tokio::task::JoinHandle<()>>,
+    last_quality_transport: String,
+    last_quality: Option<(u32, u32, f32)>,
+    inbound_loss_tracker: InboundLossTracker,
 }
 
 impl ActiveCall {
@@ -186,6 +176,9 @@ impl ActiveCall {
         }
         self.audio_source = None;
         self.active_speakers.clear();
+        self.last_quality_transport.clear();
+        self.last_quality = None;
+        self.inbound_loss_tracker.reset();
         if let Ok(mut state) = self.audio_state.lock() {
             state.peer_queues.clear();
         }
@@ -295,6 +288,8 @@ async fn run_worker() {
 
     let mut active_call: Option<ActiveCall> = None;
     let mut room_events: Option<mpsc::UnboundedReceiver<RoomEvent>> = None;
+    let mut stats_interval = tokio::time::interval(STATS_POLL_INTERVAL);
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -374,6 +369,32 @@ async fn run_worker() {
                         call.teardown_room_streams().await;
                         call.disconnected = true;
                         emit_event(&WorkerEvent::Disconnected { reason });
+                    }
+                }
+            }
+            _ = stats_interval.tick(), if active_call.as_ref().is_some_and(|c| c.room.is_some()) => {
+                if let Some(call) = active_call.as_mut() {
+                    let stats = match call.room.as_ref() {
+                        Some(room) => tokio::time::timeout(
+                            Duration::from_millis(1500),
+                            room.get_stats(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                        None => None,
+                    };
+                    if let Some(stats) = stats
+                        && let Some((rtt_ms, jitter_ms, loss_pct)) =
+                            extract_webrtc_quality(&stats, &mut call.inbound_loss_tracker)
+                    {
+                        call.last_quality = Some((rtt_ms, jitter_ms, loss_pct));
+                        emit_event(&WorkerEvent::ConnectionQualityChanged {
+                            rtt_ms,
+                            jitter_ms,
+                            loss_pct,
+                            transport: call.last_quality_transport.clone(),
+                        });
                     }
                 }
             }
@@ -614,6 +635,9 @@ async fn start_call(
             playout_thread,
             camera_handle: connected.camera_handle,
             remote_tasks: Vec::new(),
+            last_quality_transport: String::new(),
+            last_quality: None,
+            inbound_loss_tracker: InboundLossTracker::default(),
         },
         connected.rx,
     ))
@@ -787,12 +811,19 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
                 state.peer_queues.remove(&peer_id);
             }
         }
-        RoomEvent::ConnectionQualityChanged { quality, .. } => {
-            emit_event(&WorkerEvent::ConnectionQualityChanged {
-                rtt_ms: 0,
-                loss_pct: 0.0,
-                transport: format!("{quality:?}"),
-            });
+        RoomEvent::ConnectionQualityChanged {
+            quality,
+            participant: Participant::Local(_),
+        } => {
+            call.last_quality_transport = format!("{quality:?}");
+            if let Some((rtt_ms, jitter_ms, loss_pct)) = call.last_quality {
+                emit_event(&WorkerEvent::ConnectionQualityChanged {
+                    rtt_ms,
+                    jitter_ms,
+                    loss_pct,
+                    transport: call.last_quality_transport.clone(),
+                });
+            }
         }
         _ => {}
     }
@@ -1407,33 +1438,6 @@ fn spawn_audio_playout_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn active_speakers_delta_emits_started_and_stopped() {
-        let u1 = Uuid::from_u128(1);
-        let u2 = Uuid::from_u128(2);
-        let u3 = Uuid::from_u128(3);
-        let mut active = HashSet::new();
-
-        let d1 = update_active_speakers(&mut active, HashSet::from([u1, u2]));
-        assert_eq!(
-            d1.started.into_iter().collect::<HashSet<_>>(),
-            HashSet::from([u1, u2])
-        );
-        assert!(d1.stopped.is_empty());
-
-        let d2 = update_active_speakers(&mut active, HashSet::from([u2, u3]));
-        assert_eq!(d2.started, vec![u3]);
-        assert_eq!(d2.stopped, vec![u1]);
-
-        let d3 = update_active_speakers(&mut active, HashSet::new());
-        assert!(d3.started.is_empty());
-        assert_eq!(
-            d3.stopped.into_iter().collect::<HashSet<_>>(),
-            HashSet::from([u2, u3])
-        );
-        assert!(active.is_empty());
-    }
 
     #[test]
     fn bounded_audio_queue_drops_oldest_on_overflow() {

@@ -8,7 +8,7 @@
 use rudis_core::traits::{DeviceId, MediaDevice, VoiceMode};
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ClientSettingsView, CoreCommand};
 use rudis_draw::{Color, Rect, palette};
-use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserKind};
+use rudis_proto::UserKind;
 use rudis_text::{Icon, TextStyle, TextSystem};
 use uuid::Uuid;
 
@@ -33,6 +33,11 @@ pub enum SettingsTab {
     AudioVideo,
     NotificationsTray,
     Admin,
+    Metrics,
+}
+
+fn is_admin_tab(tab: SettingsTab) -> bool {
+    matches!(tab, SettingsTab::Admin | SettingsTab::Metrics)
 }
 
 /// Which device dropdown is currently expanded on the Audio & Video tab.
@@ -82,6 +87,8 @@ pub struct SettingsModalLayout {
     pub toggle_tray_rect: Option<Rect>,
     pub toggle_notifications_rect: Option<Rect>,
     pub toggle_sounds_rect: Option<Rect>,
+    pub toggle_telemetry_rect: Option<Rect>,
+    pub toggle_telemetry_row_rect: Option<Rect>,
 
     pub admin_copy_static_rect: Option<Rect>,
     pub admin_rotate_static_rect: Option<Rect>,
@@ -91,6 +98,11 @@ pub struct SettingsModalLayout {
     pub admin_create_invite_rect: Option<Rect>,
     pub admin_users_viewport_rect: Option<Rect>,
     pub admin_user_actions: Vec<(AdminUserAction, Rect)>,
+
+    pub metrics_period_1h_rect: Option<Rect>,
+    pub metrics_period_24h_rect: Option<Rect>,
+    pub metrics_period_7d_rect: Option<Rect>,
+    pub metrics_refresh_rect: Option<Rect>,
 }
 
 /// Returns `true` iff the signed-in user in `snapshot` has admin privileges.
@@ -332,15 +344,11 @@ impl SettingsModalState {
         actions
     }
 
-    /// Switches tabs while strictly enforcing `me.is_admin == true` for `Admin`.
+    /// Switches tabs while strictly enforcing `me.is_admin == true` for admin tabs.
     pub fn select_tab(&mut self, tab: SettingsTab, snapshot: &AppStateSnapshot) -> Vec<UiAction> {
         let mut actions = Vec::new();
-        let target = if tab == SettingsTab::Admin && !is_admin_user(snapshot) {
-            if self.active_tab == SettingsTab::Admin {
-                SettingsTab::Profile
-            } else {
-                self.active_tab
-            }
+        let target = if is_admin_tab(tab) && !is_admin_user(snapshot) {
+            SettingsTab::Profile
         } else {
             tab
         };
@@ -364,6 +372,11 @@ impl SettingsModalState {
             SettingsTab::AudioVideo => actions.push(UiAction::Core(CoreCommand::RefreshDevices)),
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 actions.push(UiAction::Core(CoreCommand::AdminLoadOverview));
+            }
+            SettingsTab::Metrics if is_admin_user(snapshot) => {
+                actions.push(UiAction::Core(CoreCommand::AdminLoadTelemetry {
+                    hours: snapshot.admin_telemetry_hours.max(1),
+                }));
             }
             _ => {}
         }
@@ -397,7 +410,7 @@ impl SettingsModalState {
             self.reset_session_state();
             return;
         }
-        if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
+        if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
             self.unfocus_all_inputs();
         }
@@ -462,7 +475,7 @@ impl SettingsModalState {
             }
             _ => {}
         }
-        if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
+        if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
         }
         self.compute_layout(snapshot, ts, viewport);
@@ -606,7 +619,10 @@ impl SettingsModalState {
                     }
                     self.handle_admin_click(*x_dp, *y_dp, snapshot, &mut actions);
                 }
-                SettingsTab::Admin => {}
+                SettingsTab::Metrics if is_admin_user(snapshot) => {
+                    self.handle_metrics_click(*x_dp, *y_dp, snapshot, &mut actions);
+                }
+                SettingsTab::Admin | SettingsTab::Metrics => {}
             }
             return actions;
         }
@@ -882,96 +898,20 @@ impl SettingsModalState {
             .is_some_and(|r| rect_contains(r, x, y))
         {
             next.sounds_enabled = !next.sounds_enabled;
+        } else if self
+            .layout
+            .toggle_telemetry_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            || self
+                .layout
+                .toggle_telemetry_row_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.telemetry_enabled = !next.telemetry_enabled;
         } else {
             return;
         }
         actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
-    }
-
-    fn handle_admin_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        snapshot: &AppStateSnapshot,
-        actions: &mut Vec<UiAction>,
-    ) {
-        if !is_admin_user(snapshot) {
-            return;
-        }
-        if self
-            .layout
-            .admin_copy_static_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && let Some(ov) = snapshot.admin_overview.as_ref()
-        {
-            actions.push(UiAction::CopyToClipboard(ov.static_invite_code.clone()));
-        } else if self
-            .layout
-            .admin_rotate_static_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            actions.push(UiAction::Core(CoreCommand::AdminRotateStaticInvite));
-        } else if self
-            .layout
-            .admin_copy_onetime_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && let Some(code) = snapshot.last_created_invite_plaintext.as_ref()
-        {
-            actions.push(UiAction::CopyToClipboard(code.clone()));
-        } else if self
-            .layout
-            .admin_toggle_require_invite_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && let Some(ov) = snapshot.admin_overview.as_ref()
-        {
-            actions.push(UiAction::Core(CoreCommand::AdminUpdateSettings(
-                UpdateAdminSettingsRequest {
-                    require_invite_code: Some(!ov.settings.require_invite_code),
-                    allow_guest_join: None,
-                    max_attachment_bytes: None,
-                },
-            )));
-        } else if self
-            .layout
-            .admin_toggle_allow_guest_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && let Some(ov) = snapshot.admin_overview.as_ref()
-        {
-            actions.push(UiAction::Core(CoreCommand::AdminUpdateSettings(
-                UpdateAdminSettingsRequest {
-                    require_invite_code: None,
-                    allow_guest_join: Some(!ov.settings.allow_guest_join),
-                    max_attachment_bytes: None,
-                },
-            )));
-        } else if self
-            .layout
-            .admin_create_invite_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
-                CreateInviteRequest {
-                    max_uses: Some(1),
-                    expires_in_hours: Some(24),
-                },
-            )));
-        } else if let Some((act, _)) = self
-            .layout
-            .admin_user_actions
-            .iter()
-            .find(|(_, r)| rect_contains(*r, x, y))
-        {
-            let cmd = match *act {
-                AdminUserAction::RevokeSessions(user_id) => {
-                    CoreCommand::AdminRevokeUserSessions { user_id }
-                }
-                AdminUserAction::ToggleDisabled { user_id, disabled } => {
-                    CoreCommand::AdminSetUserDisabled { user_id, disabled }
-                }
-                AdminUserAction::DeleteGuest(user_id) => CoreCommand::AdminDeleteUser { user_id },
-            };
-            actions.push(UiAction::Core(cmd));
-        }
     }
 
     /// Renders the Settings modal overlay when open or animating closed.
@@ -985,7 +925,7 @@ impl SettingsModalState {
             self.desired_cursor = UiCursor::Default;
             return;
         }
-        if self.active_tab == SettingsTab::Admin && !is_admin_user(snapshot) {
+        if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
         }
         self.compute_layout(snapshot, ctx.ts, viewport);
@@ -1047,6 +987,7 @@ impl SettingsModalState {
                 SettingsTab::AudioVideo => ("Аудио и видео", None),
                 SettingsTab::NotificationsTray => ("Уведомления и трей", None),
                 SettingsTab::Admin => ("Админ", Some(Icon::Shield)),
+                SettingsTab::Metrics => ("Метрики", None),
             };
             let fg = if active || hovered {
                 palette::TEXT
@@ -1087,6 +1028,7 @@ impl SettingsModalState {
             SettingsTab::AudioVideo => "Аудио и видео",
             SettingsTab::NotificationsTray => "Уведомления и трей",
             SettingsTab::Admin => "Управление сервером",
+            SettingsTab::Metrics => "Метрики",
         };
         draw_text(
             list,
@@ -1140,7 +1082,10 @@ impl SettingsModalState {
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 self.render_admin_tab(ctx, snapshot, body, s, &mut cursor);
             }
-            SettingsTab::Admin => {}
+            SettingsTab::Metrics if is_admin_user(snapshot) => {
+                self.render_metrics_tab(ctx, snapshot, body, s, &mut cursor);
+            }
+            SettingsTab::Admin | SettingsTab::Metrics => {}
         }
 
         self.desired_cursor = if self.open { cursor } else { UiCursor::Default };
@@ -1177,6 +1122,7 @@ impl SettingsModalState {
         ];
         if is_admin_user(snapshot) {
             tabs.push(SettingsTab::Admin);
+            tabs.push(SettingsTab::Metrics);
         }
         for (i, tab) in tabs.into_iter().enumerate() {
             layout.nav_tabs.push((
@@ -1366,6 +1312,12 @@ impl SettingsModalState {
                     Some(snap_rect(Rect::new(sw_x, cy + 92.0, 42.0, 22.0), s));
                 layout.toggle_sounds_rect =
                     Some(snap_rect(Rect::new(sw_x, cy + 136.0, 42.0, 22.0), s));
+                layout.toggle_telemetry_rect =
+                    Some(snap_rect(Rect::new(sw_x, cy + 180.0, 42.0, 22.0), s));
+                layout.toggle_telemetry_row_rect = Some(snap_rect(
+                    Rect::new(cx + 12.0, cy + 176.0, cw - 24.0, 48.0),
+                    s,
+                ));
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 let inv_y = cy + 88.0;
@@ -1471,7 +1423,10 @@ impl SettingsModalState {
                     layout.admin_user_actions.push((second, right_r));
                 }
             }
-            SettingsTab::Admin => {}
+            SettingsTab::Metrics if is_admin_user(snapshot) => {
+                crate::settings_metrics_tab::compute_metrics_layout(&mut layout, cx, cy, cw, ts, s);
+            }
+            SettingsTab::Admin | SettingsTab::Metrics => {}
         }
         self.layout = layout;
     }

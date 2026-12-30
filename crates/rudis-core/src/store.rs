@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use rudis_media::{DecodedRgba, MediaError};
 use rudis_proto::{
-    AdminOverviewDto, AttachmentDto, AttachmentKind, AuthResponse, CallSummaryDto, ChatDto,
-    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, FavoriteGifDto, GifItemDto,
+    AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentKind, AuthResponse,
+    CallSummaryDto, ChatDto, ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole,
+    FavoriteGifDto, GifItemDto,
     InviteDto, MessageDto, MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame,
     UserDto, UserSummaryDto,
 };
@@ -20,8 +21,8 @@ use crate::http_client::{HttpClient, SessionTokens};
 use crate::traits::{SecretStore, StateStorage, StorageError};
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, ChatSummaryView,
-    ClientSettingsView, ConnectionQuality, GifPreviewState, IncomingCallState, OutboxItemView,
-    OutboxStatus, UpdateUiState, WsConnectionState,
+    ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS, GifPreviewState,
+    IncomingCallState, OutboxItemView, OutboxStatus, UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -484,6 +485,10 @@ pub struct AppState {
     pub camera_preview_active: bool,
     pub settings: ClientSettingsView,
     pub admin_overview: Option<AdminOverviewDto>,
+    pub admin_telemetry: Option<AdminTelemetrySummaryDto>,
+    pub admin_telemetry_loading: bool,
+    pub admin_telemetry_error: Option<String>,
+    pub admin_telemetry_hours: u32,
     pub admin_invites: Vec<InviteDto>,
     pub admin_users: Vec<UserDto>,
     pub last_created_invite_plaintext: Option<String>,
@@ -550,6 +555,10 @@ impl AppState {
             camera_preview_active: false,
             settings: ClientSettingsView::default(),
             admin_overview: None,
+            admin_telemetry: None,
+            admin_telemetry_loading: false,
+            admin_telemetry_error: None,
+            admin_telemetry_hours: DEFAULT_ADMIN_TELEMETRY_HOURS,
             admin_invites: Vec::new(),
             admin_users: Vec::new(),
             last_created_invite_plaintext: None,
@@ -680,6 +689,10 @@ impl AppState {
         self.local_muted = false;
         self.local_deafened = false;
         self.admin_overview = None;
+        self.admin_telemetry = None;
+        self.admin_telemetry_loading = false;
+        self.admin_telemetry_error = None;
+        self.admin_telemetry_hours = DEFAULT_ADMIN_TELEMETRY_HOURS;
         self.admin_invites.clear();
         self.admin_users.clear();
         self.last_created_invite_plaintext = None;
@@ -1230,6 +1243,10 @@ impl AppState {
             cameras: Vec::new(),
             settings: self.settings.clone(),
             admin_overview: self.admin_overview.clone(),
+            admin_telemetry: self.admin_telemetry.clone(),
+            admin_telemetry_loading: self.admin_telemetry_loading,
+            admin_telemetry_error: self.admin_telemetry_error.clone(),
+            admin_telemetry_hours: self.admin_telemetry_hours,
             admin_invites: self.admin_invites.clone(),
             admin_users: self.admin_users.clone(),
             last_created_invite_plaintext: self.last_created_invite_plaintext.clone(),

@@ -1184,6 +1184,47 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
             |_| Vec::new(),
         );
 
+        let mut settings_notifications_tel = crate::scene_settings_notifications_telemetry();
+        render_and_audit(
+            "settings-notifications-telemetry",
+            vp,
+            &mut settings_notifications_tel,
+            &mut ctx,
+            |_| Vec::new(),
+        );
+
+        let metrics_btns = |app: &UiApp, primary_hours: u32| {
+            let l = app.settings_modal().layout();
+            let mut btns = Vec::new();
+            for (rect, label, has_icon, is_primary) in [
+                (l.metrics_period_1h_rect, "1ч", false, primary_hours == 1),
+                (l.metrics_period_24h_rect, "24ч", false, primary_hours == 24),
+                (l.metrics_period_7d_rect, "7д", false, primary_hours == 168),
+                (l.metrics_refresh_rect, "Обновить", true, false),
+            ] {
+                push_opt_btn(&mut btns, rect, label, has_icon, is_primary);
+            }
+            btns
+        };
+
+        let mut settings_metrics_filled = crate::scene_settings_metrics_filled();
+        render_and_audit(
+            "settings-metrics-filled",
+            vp,
+            &mut settings_metrics_filled,
+            &mut ctx,
+            |app| metrics_btns(app, 24),
+        );
+
+        let mut settings_metrics_empty = crate::scene_settings_metrics_empty();
+        render_and_audit(
+            "settings-metrics-empty",
+            vp,
+            &mut settings_metrics_empty,
+            &mut ctx,
+            |app| metrics_btns(app, 1),
+        );
+
         let mut settings_admin = crate::scene_settings_admin_long_invite();
         render_and_audit(
             "settings-admin-long-invite",

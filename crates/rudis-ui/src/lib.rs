@@ -13,6 +13,7 @@ pub mod emoji_catalog;
 pub mod gif_emoji_picker;
 pub mod members_search;
 pub mod scroll;
+mod settings_metrics_tab;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;

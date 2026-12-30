@@ -2,13 +2,12 @@
 //! Profile, Audio & Video, Notifications & Tray, and Admin tabs.
 
 use rudis_core::traits::{MediaDevice, VideoSlot, VoiceMode};
-use rudis_core::ui_contract::AppStateSnapshot;
+use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_proto::{UserDto, UserKind};
+use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserDto, UserKind};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
-use crate::UiCursor;
 use crate::call_panel::{CallRenderCtx, draw_text};
 use crate::chat_overlays::format_bytes;
 use crate::settings_modal::{
@@ -19,6 +18,7 @@ use crate::widgets::{
     Button, ButtonState, ButtonStyle, apply_button_cursor, apply_pointer_cursor, apply_text_cursor,
     draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
 };
+use crate::{UiAction, UiCursor};
 
 impl SettingsModalState {
     pub(crate) fn render_profile_tab(
@@ -565,7 +565,7 @@ impl SettingsModalState {
     ) {
         let s = safe_scale(scale);
         let pointer = self.pointer_pos();
-        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 184.0), s);
+        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 244.0), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
             list,
@@ -614,6 +614,122 @@ impl SettingsModalState {
                     },
                 );
             }
+        }
+        if let Some(sw) = self.layout.toggle_telemetry_rect {
+            let hit = self.layout.toggle_telemetry_row_rect.unwrap_or(sw);
+            let hovered = self.open && (self.is_hovered(sw) || self.is_hovered(hit));
+            let pressed = hovered && (self.is_pressed(sw) || self.is_pressed(hit));
+            if hovered {
+                apply_pointer_cursor(hit, pointer, false, cursor);
+            }
+            draw_toggle_row(
+                list,
+                ts,
+                ToggleRowView {
+                    label_x: card.x + 16.0,
+                    sw,
+                    label: "Телеметрия звонков и ошибок",
+                    enabled: snapshot.settings.telemetry_enabled,
+                    hovered,
+                    pressed,
+                    scale: s,
+                },
+            );
+            draw_text(
+                list,
+                ts,
+                (snap_dp(card.x + 16.0, s), snap_dp(sw.y + 24.0, s)),
+                (sw.x - (card.x + 16.0) - 12.0).max(80.0),
+                "Отправлять диагностику звонков и ошибок (без текстов сообщений)",
+                TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
+                s,
+            );
+        }
+    }
+
+    pub(crate) fn handle_admin_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        snapshot: &AppStateSnapshot,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !is_admin_user(snapshot) {
+            return;
+        }
+        if self
+            .layout
+            .admin_copy_static_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            && let Some(ov) = snapshot.admin_overview.as_ref()
+        {
+            actions.push(UiAction::CopyToClipboard(ov.static_invite_code.clone()));
+        } else if self
+            .layout
+            .admin_rotate_static_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            actions.push(UiAction::Core(CoreCommand::AdminRotateStaticInvite));
+        } else if self
+            .layout
+            .admin_copy_onetime_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            && let Some(code) = snapshot.last_created_invite_plaintext.as_ref()
+        {
+            actions.push(UiAction::CopyToClipboard(code.clone()));
+        } else if self
+            .layout
+            .admin_toggle_require_invite_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            && let Some(ov) = snapshot.admin_overview.as_ref()
+        {
+            actions.push(UiAction::Core(CoreCommand::AdminUpdateSettings(
+                UpdateAdminSettingsRequest {
+                    require_invite_code: Some(!ov.settings.require_invite_code),
+                    allow_guest_join: None,
+                    max_attachment_bytes: None,
+                },
+            )));
+        } else if self
+            .layout
+            .admin_toggle_allow_guest_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            && let Some(ov) = snapshot.admin_overview.as_ref()
+        {
+            actions.push(UiAction::Core(CoreCommand::AdminUpdateSettings(
+                UpdateAdminSettingsRequest {
+                    require_invite_code: None,
+                    allow_guest_join: Some(!ov.settings.allow_guest_join),
+                    max_attachment_bytes: None,
+                },
+            )));
+        } else if self
+            .layout
+            .admin_create_invite_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
+                CreateInviteRequest {
+                    max_uses: Some(1),
+                    expires_in_hours: Some(24),
+                },
+            )));
+        } else if let Some((act, _)) = self
+            .layout
+            .admin_user_actions
+            .iter()
+            .find(|(_, r)| rect_contains(*r, x, y))
+        {
+            let cmd = match *act {
+                AdminUserAction::RevokeSessions(user_id) => {
+                    CoreCommand::AdminRevokeUserSessions { user_id }
+                }
+                AdminUserAction::ToggleDisabled { user_id, disabled } => {
+                    CoreCommand::AdminSetUserDisabled { user_id, disabled }
+                }
+                AdminUserAction::DeleteGuest(user_id) => CoreCommand::AdminDeleteUser { user_id },
+            };
+            actions.push(UiAction::Core(cmd));
         }
     }
 
@@ -932,7 +1048,12 @@ impl SettingsModalState {
     }
 }
 
-fn flat_btn(label: &str, icon: Option<Icon>, style: ButtonStyle, state: ButtonState) -> Button<'_> {
+pub(crate) fn flat_btn(
+    label: &str,
+    icon: Option<Icon>,
+    style: ButtonStyle,
+    state: ButtonState,
+) -> Button<'_> {
     Button {
         label,
         icon,

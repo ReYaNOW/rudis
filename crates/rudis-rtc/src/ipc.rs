@@ -131,6 +131,8 @@ pub enum WorkerEvent {
     },
     ConnectionQualityChanged {
         rtt_ms: u32,
+        #[serde(default)]
+        jitter_ms: u32,
         loss_pct: f32,
         transport: String,
     },
@@ -157,10 +159,12 @@ impl WorkerEvent {
             }
             Self::ConnectionQualityChanged {
                 rtt_ms,
+                jitter_ms,
                 loss_pct,
                 transport,
             } => Some(MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
+                jitter_ms,
                 loss_pct,
                 transport,
             }),

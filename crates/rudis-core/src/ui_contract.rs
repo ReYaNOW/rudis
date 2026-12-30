@@ -8,10 +8,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rudis_media::DecodedRgba;
 use rudis_proto::{
-    AdminOverviewDto, AttachmentDto, AttachmentUploadMode, CallKind, CallParticipantState,
-    CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateInviteRequest,
-    FavoriteGifDto, GifItemDto, InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest,
-    UserDto, UserSummaryDto,
+    AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentUploadMode, CallKind,
+    CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole,
+    CreateInviteRequest, FavoriteGifDto, GifItemDto, InviteDto, MessageDto, ServerInfoDto,
+    UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -142,10 +142,18 @@ pub struct IncomingCallState {
     pub received_at: DateTime<Utc>,
 }
 
+/// Default lookback window (in hours) for the admin telemetry dashboard.
+pub const DEFAULT_ADMIN_TELEMETRY_HOURS: u32 = 24;
+
+fn default_telemetry_enabled() -> bool {
+    true
+}
+
 /// Live media transport telemetry for the active call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionQuality {
     pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
     pub loss_pct: f32,
     pub transport: String,
 }
@@ -170,6 +178,8 @@ pub struct ClientSettingsView {
     pub members_width_dp: Option<f32>,
     #[serde(default)]
     pub recent_emojis: Vec<String>,
+    #[serde(default = "default_telemetry_enabled")]
+    pub telemetry_enabled: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -188,6 +198,7 @@ impl Default for ClientSettingsView {
             sidebar_width_dp: None,
             members_width_dp: None,
             recent_emojis: Vec::new(),
+            telemetry_enabled: true,
         }
     }
 }
@@ -288,6 +299,10 @@ pub struct AppStateSnapshot {
     pub cameras: Vec<MediaDevice>,
     pub settings: ClientSettingsView,
     pub admin_overview: Option<AdminOverviewDto>,
+    pub admin_telemetry: Option<AdminTelemetrySummaryDto>,
+    pub admin_telemetry_loading: bool,
+    pub admin_telemetry_error: Option<String>,
+    pub admin_telemetry_hours: u32,
     pub admin_invites: Vec<InviteDto>,
     pub admin_users: Vec<UserDto>,
     pub last_created_invite_plaintext: Option<String>,
@@ -344,6 +359,10 @@ impl Default for AppStateSnapshot {
             cameras: Vec::new(),
             settings: ClientSettingsView::default(),
             admin_overview: None,
+            admin_telemetry: None,
+            admin_telemetry_loading: false,
+            admin_telemetry_error: None,
+            admin_telemetry_hours: DEFAULT_ADMIN_TELEMETRY_HOURS,
             admin_invites: Vec::new(),
             admin_users: Vec::new(),
             last_created_invite_plaintext: None,
@@ -569,6 +588,9 @@ pub enum CoreCommand {
 
     // Admin panel
     AdminLoadOverview,
+    AdminLoadTelemetry {
+        hours: u32,
+    },
     AdminUpdateSettings(UpdateAdminSettingsRequest),
     AdminCreateInvite(CreateInviteRequest),
     AdminRevokeInvite {
