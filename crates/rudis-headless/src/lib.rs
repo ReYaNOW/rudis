@@ -9,17 +9,23 @@ pub mod egl;
 
 pub use egl::HeadlessGl;
 
-use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ChatSummaryView, WsConnectionState};
+use rudis_core::traits::{MediaDevice, UiVideoFrame, VideoSlot, VoiceMode};
+use rudis_core::ui_contract::{
+    ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
+    ConnectionQuality, IncomingCallState, WsConnectionState,
+};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
 use rudis_proto::{
-    AttachmentDto, AttachmentKind, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
-    ReactionDto, ServerInfoDto, UserDto, UserKind,
+    AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind, CallKind,
+    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto,
+    ChatMemberRole, MessageDto, ReactionDto, ServerInfoDto, UserDto, UserKind,
 };
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
-use rudis_ui::{AuthTab, EmojiPickerTarget, UiApp, Viewport};
+use rudis_ui::{AuthTab, EmojiPickerTarget, SettingsTab, UiApp, Viewport};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 
 struct ContextPair {
@@ -503,6 +509,300 @@ pub fn scene_chat_emoji_picker() -> UiApp {
     app
 }
 
+fn sample_devices() -> (Vec<MediaDevice>, Vec<MediaDevice>, Vec<MediaDevice>) {
+    (
+        vec![
+            MediaDevice {
+                id: "mic-usb".to_string(),
+                name: "USB Condenser Microphone (Default)".to_string(),
+                is_default: true,
+            },
+            MediaDevice {
+                id: "mic-headset".to_string(),
+                name: "HyperX Cloud II Mic".to_string(),
+                is_default: false,
+            },
+        ],
+        vec![
+            MediaDevice {
+                id: "out-hyperx".to_string(),
+                name: "HyperX Cloud II Wireless".to_string(),
+                is_default: true,
+            },
+            MediaDevice {
+                id: "out-hdmi".to_string(),
+                name: "Monitor HDMI Audio".to_string(),
+                is_default: false,
+            },
+        ],
+        vec![MediaDevice {
+            id: "cam-c920".to_string(),
+            name: "Logitech C920 HD Pro (720p @ 30fps)".to_string(),
+            is_default: true,
+        }],
+    )
+}
+
+fn synthetic_video_rgba(w: u32, h: u32) -> Arc<[u8]> {
+    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = (36 + (x * 90 / w.max(1))) as u8;
+            let g = (42 + (y * 110 / h.max(1))) as u8;
+            let b = (78 + ((x + y) * 70 / (w + h).max(1))) as u8;
+            buf.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    Arc::from(buf)
+}
+
+/// Builds the active call scene with 3 participants, speaking border, video frame,
+/// and open 0–200% local volume popover (`01-main-chat-call.png`).
+pub fn scene_call_active_grid() -> UiApp {
+    use chrono::{TimeZone, Utc};
+
+    let t = Utc
+        .with_ymd_and_hms(2026, 12, 30, 23, 55, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let me_id = Uuid::from_u128(0x01);
+    let oleg_id = Uuid::from_u128(0x02);
+    let alex_id = Uuid::from_u128(0x03);
+    let group_id = Uuid::from_u128(0x10);
+    let (audio_in, audio_out, cams) = sample_devices();
+    snap.audio_inputs = audio_in;
+    snap.audio_outputs = audio_out;
+    snap.cameras = cams;
+    snap.connection_quality = ConnectionQuality {
+        rtt_ms: Some(14),
+        loss_pct: 0.0,
+        transport: "UDP mux".to_string(),
+    };
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(0x900),
+        chat_id: group_id,
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: t,
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: oleg_id,
+                display_name: "Олег".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                speaking: true,
+                local_volume: 1.3,
+            },
+            CallParticipantView {
+                user_id: alex_id,
+                display_name: "Алексей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+            },
+            CallParticipantView {
+                user_id: me_id,
+                display_name: "Сергей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+            },
+        ],
+    });
+    app.apply_snapshot(snap);
+    app.update_video_frame(UiVideoFrame {
+        slot: VideoSlot::Remote(oleg_id),
+        version: 1,
+        width: 160,
+        height: 90,
+        premul_rgba: synthetic_video_rgba(160, 90),
+    });
+    // Open Олег's volume popover anchored near the top-right of the call grid.
+    app.call_panel_mut().open_volume_popover(
+        oleg_id,
+        "Олег".to_string(),
+        rudis_draw::Rect::new(1520.0, 220.0, 68.0, 24.0),
+    );
+    app
+}
+
+/// Builds the incoming DM call floating overlay scene.
+pub fn scene_call_incoming_dm() -> UiApp {
+    use chrono::{TimeZone, Utc};
+
+    let t = Utc
+        .with_ymd_and_hms(2026, 12, 30, 23, 59, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let (audio_in, audio_out, cams) = sample_devices();
+    snap.audio_inputs = audio_in;
+    snap.audio_outputs = audio_out;
+    snap.cameras = cams;
+    snap.incoming_call = Some(IncomingCallState {
+        call_id: Uuid::from_u128(0x901),
+        chat_id: Uuid::from_u128(0x22),
+        caller_id: Uuid::from_u128(0x04),
+        caller_name: "Макс".to_string(),
+        with_video: false,
+        received_at: t,
+    });
+    app.apply_snapshot(snap);
+    app
+}
+
+/// Builds the group chat scene with an active joinable group call banner.
+pub fn scene_call_group_banner() -> UiApp {
+    use chrono::{TimeZone, Utc};
+
+    let t = Utc
+        .with_ymd_and_hms(2026, 12, 30, 23, 56, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let group_id = Uuid::from_u128(0x10);
+    let oleg_id = Uuid::from_u128(0x02);
+    let alex_id = Uuid::from_u128(0x03);
+    let (audio_in, audio_out, cams) = sample_devices();
+    snap.audio_inputs = audio_in;
+    snap.audio_outputs = audio_out;
+    snap.cameras = cams;
+    snap.active_calls_by_chat.insert(
+        group_id,
+        CallSummaryDto {
+            id: Uuid::from_u128(0x902),
+            chat_id: group_id,
+            kind: CallKind::Group,
+            status: CallStatus::Active,
+            started_by: oleg_id,
+            started_at: t,
+            participants: vec![
+                CallParticipantDto {
+                    user_id: oleg_id,
+                    state: CallParticipantState::Joined,
+                    muted: false,
+                    deafened: false,
+                    camera_on: true,
+                    joined_at: Some(t),
+                },
+                CallParticipantDto {
+                    user_id: alex_id,
+                    state: CallParticipantState::Joined,
+                    muted: false,
+                    deafened: false,
+                    camera_on: false,
+                    joined_at: Some(t),
+                },
+            ],
+        },
+    );
+    app.apply_snapshot(snap);
+    app
+}
+
+/// Builds the Settings -> Audio & Video modal scene (`03-settings-admin.png` left).
+pub fn scene_settings_audio_video() -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let (audio_in, audio_out, cams) = sample_devices();
+    snap.audio_inputs = audio_in;
+    snap.audio_outputs = audio_out;
+    snap.cameras = cams;
+    snap.settings.vad_threshold = -38.0;
+    snap.settings.voice_mode = VoiceMode::Vad {
+        threshold_db: -38.0,
+    };
+    snap.local_mic_level = 0.56;
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    app
+}
+
+/// Builds the Settings -> Admin modal scene (`03-settings-admin.png` right).
+pub fn scene_settings_admin() -> UiApp {
+    use chrono::{TimeZone, Utc};
+
+    let t = Utc
+        .with_ymd_and_hms(2026, 12, 30, 23, 50, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    let me_id = Uuid::from_u128(0x01);
+    let oleg_id = Uuid::from_u128(0x02);
+    let maks_id = Uuid::from_u128(0x04);
+    snap.admin_overview = Some(AdminOverviewDto {
+        settings: AdminSettingsDto {
+            require_invite_code: true,
+            allow_guest_join: true,
+            max_attachment_bytes: 100 * 1024 * 1024,
+            updated_at: t,
+        },
+        static_invite_code: "RUDIS-2026-HOME".to_string(),
+        total_users: 6,
+        active_users: 6,
+        online_users: 3,
+        active_calls: 1,
+        storage_bytes: 412 * 1024 * 1024,
+    });
+    snap.admin_users = vec![
+        UserDto {
+            id: me_id,
+            username: Some("reyan".to_string()),
+            display_name: "Сергей".to_string(),
+            kind: UserKind::Registered,
+            is_admin: true,
+            disabled_at: None,
+            created_at: t,
+            last_seen_at: Some(t),
+        },
+        UserDto {
+            id: oleg_id,
+            username: Some("oleg".to_string()),
+            display_name: "Олег".to_string(),
+            kind: UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: t,
+            last_seen_at: Some(t),
+        },
+        UserDto {
+            id: maks_id,
+            username: None,
+            display_name: "Макс".to_string(),
+            kind: UserKind::Guest,
+            is_admin: false,
+            disabled_at: None,
+            created_at: t,
+            last_seen_at: Some(t),
+        },
+    ];
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Admin, &snap);
+    app
+}
+
 /// Renders the Stage 0 welcome card offscreen and returns RGBA8 pixels.
 pub fn render_welcome_card(width: u32, height: u32, scale: f32) -> Result<Vec<u8>, String> {
     let mut renderer = HeadlessRenderer::new(width, height)?;
@@ -787,6 +1087,55 @@ mod tests {
                 assert_ne!(
                     rendered_buffers[i], rendered_buffers[j],
                     "chat scenes {i} and {j} must be visually distinct"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headless_render_call_and_settings_scenes_qhd() {
+        let out_dir = std::env::temp_dir().join("rudis-task17-scenes");
+        let (w, h, scale) = (2560, 1440, 1.333f32);
+        let scenes: [(&str, UiApp); 5] = [
+            ("call-active-grid-volume.png", scene_call_active_grid()),
+            ("call-incoming-dm.png", scene_call_incoming_dm()),
+            ("call-group-banner.png", scene_call_group_banner()),
+            ("settings-audio-video.png", scene_settings_audio_video()),
+            ("settings-admin.png", scene_settings_admin()),
+        ];
+
+        let mut rendered_buffers = Vec::with_capacity(scenes.len());
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+
+            let file = std::fs::File::open(&path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{filename} width");
+            assert_eq!(info.height, h, "{filename} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(info.bit_depth, png::BitDepth::Eight);
+
+            rendered_buffers.push(rgba);
+        }
+
+        // All 5 call & settings scenes must produce visibly distinct frames.
+        for i in 0..rendered_buffers.len() {
+            for j in (i + 1)..rendered_buffers.len() {
+                assert_ne!(
+                    rendered_buffers[i], rendered_buffers[j],
+                    "call/settings scenes {i} and {j} must be visually distinct"
                 );
             }
         }

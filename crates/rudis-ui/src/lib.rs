@@ -6,21 +6,28 @@
 //! windowing, OpenGL, LiveKit, disk I/O, or networking.
 
 pub mod auth_screen;
+pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_overlays;
 pub mod members_search;
+pub mod settings_modal;
+mod settings_tabs;
 pub mod sidebar;
 pub mod widgets;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
+use rudis_core::traits::VoiceMode;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
+pub use call_panel::{
+    CallPanelLayout, CallPanelOutcome, CallPanelState, CallRenderCtx, GroupCallBannerLayout,
+    IncomingCallLayout, VideoTexturePool, VolumePopoverState, active_group_banner_summary,
+};
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, HoverActionHit,
     HoverActionKind, InlineToken, MessageBlock, VENDORED_EMOJIS, can_delete_message,
@@ -29,6 +36,11 @@ pub use chat_feed::{
 pub use members_search::{
     ActiveModal, MEMBERS_PANEL_WIDTH_DP, MemberRowAction, MembersPanelLayout, MembersSearchState,
     ModalLayout, can_kick_member, can_leave_group, can_manage_group,
+};
+pub use rudis_core::traits::{FrameSink, UiVideoFrame, VideoSlot};
+pub use settings_modal::{
+    AdminUserAction, DeviceDropdownKind, SettingsModalLayout, SettingsModalState, SettingsTab,
+    is_admin_user, synced_settings_with_vad,
 };
 pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
 pub use widgets::{
@@ -61,15 +73,6 @@ impl Viewport {
     pub fn height_dp(&self) -> f32 {
         self.height_px as f32 / safe_scale(self.scale)
     }
-}
-
-/// Decoded RGBA8 video frame delivered to the UI for a call participant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UiVideoFrame {
-    pub user_id: Uuid,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Arc<[u8]>,
 }
 
 /// Pointer button identifier.
@@ -118,8 +121,10 @@ pub enum KeyCode {
     End,
     A,
     C,
+    M,
     V,
     X,
+    Space,
     Other(u32),
 }
 
@@ -199,15 +204,26 @@ pub struct UiApp {
     sidebar: SidebarState,
     chat_feed: ChatFeedState,
     members_search: MembersSearchState,
-    video_frames: HashMap<Uuid, UiVideoFrame>,
+    call_panel: CallPanelState,
+    settings_modal: SettingsModalState,
+    video_frames: HashMap<VideoSlot, UiVideoFrame>,
+    video_textures: VideoTexturePool,
     viewport: Viewport,
     window_focused: bool,
+    ptt_key_held: Option<KeyCode>,
+    mute_key_held: bool,
     scratch_text: TextSystem,
 }
 
 impl Default for UiApp {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl FrameSink for UiApp {
+    fn on_frame(&mut self, frame: &UiVideoFrame) {
+        self.update_video_frame(frame.clone());
     }
 }
 
@@ -219,9 +235,14 @@ impl UiApp {
             sidebar: SidebarState::new(),
             chat_feed: ChatFeedState::new(),
             members_search: MembersSearchState::new(),
+            call_panel: CallPanelState::new(),
+            settings_modal: SettingsModalState::new(),
             video_frames: HashMap::new(),
+            video_textures: VideoTexturePool::new(),
             viewport: Viewport::new(1280, 720, 1.0),
             window_focused: true,
+            ptt_key_held: None,
+            mute_key_held: false,
             scratch_text: TextSystem::without_fallback(),
         }
     }
@@ -262,22 +283,62 @@ impl UiApp {
         &mut self.members_search
     }
 
-    pub fn video_frame(&self, user_id: &Uuid) -> Option<&UiVideoFrame> {
-        self.video_frames.get(user_id)
+    pub fn call_panel(&self) -> &CallPanelState {
+        &self.call_panel
+    }
+
+    pub fn call_panel_mut(&mut self) -> &mut CallPanelState {
+        &mut self.call_panel
+    }
+
+    pub fn settings_modal(&self) -> &SettingsModalState {
+        &self.settings_modal
+    }
+
+    pub fn settings_modal_mut(&mut self) -> &mut SettingsModalState {
+        &mut self.settings_modal
+    }
+
+    pub fn video_frame(&self, slot: VideoSlot) -> Option<&UiVideoFrame> {
+        self.video_frames.get(&slot)
+    }
+
+    pub fn video_textures(&self) -> &VideoTexturePool {
+        &self.video_textures
     }
 
     pub fn window_focused(&self) -> bool {
         self.window_focused
     }
 
+    /// Returns `true` when any editable `TextInput` currently holds keyboard focus.
+    pub fn is_any_text_input_focused(&self) -> bool {
+        self.sidebar.search_input.is_focused()
+            || self.chat_feed.composer.is_focused()
+            || self.members_search.search_input.is_focused()
+            || self.members_search.title_input.is_focused()
+            || self.members_search.user_filter_input.is_focused()
+            || self.settings_modal.is_any_text_input_focused()
+    }
+
     /// Replaces the current core state snapshot and updates screen sub-states.
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
         self.auth.sync_from_snapshot(&snapshot);
         self.chat_feed.sync_from_snapshot(&snapshot);
+        self.call_panel.sync_from_snapshot(&snapshot);
+        self.settings_modal.sync_from_snapshot(&snapshot);
+        if snapshot.auth_phase != AuthPhase::Authenticated
+            || !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
+        {
+            self.ptt_key_held = None;
+        }
+        if snapshot.auth_phase != AuthPhase::Authenticated {
+            self.mute_key_held = false;
+        }
         self.snapshot = snapshot;
     }
 
-    /// Updates the latest decoded RGBA video frame for a call participant.
+    /// Updates the latest decoded premultiplied RGBA video frame for a slot.
     /// Frames with zero dimensions or mismatched byte lengths are ignored.
     pub fn update_video_frame(&mut self, frame: UiVideoFrame) {
         let Some(expected) = (frame.width as usize)
@@ -286,10 +347,10 @@ impl UiApp {
         else {
             return;
         };
-        if frame.width == 0 || frame.height == 0 || frame.rgba.len() != expected {
+        if frame.width == 0 || frame.height == 0 || frame.premul_rgba.len() != expected {
             return;
         }
-        self.video_frames.insert(frame.user_id, frame);
+        self.video_frames.insert(frame.slot, frame);
     }
 
     /// Processes a single UI input event and returns any resulting [`UiAction`]s.
@@ -298,6 +359,12 @@ impl UiApp {
         if let UiInputEvent::FocusChanged(focused) = event {
             self.window_focused = focused;
             actions.push(UiAction::Core(CoreCommand::SetWindowFocused(focused)));
+            if !focused {
+                if self.ptt_key_held.take().is_some() {
+                    actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
+                }
+                self.mute_key_held = false;
+            }
         }
 
         if self.snapshot.auth_phase != AuthPhase::Authenticated {
@@ -308,6 +375,37 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(auth_actions);
+            return actions;
+        }
+
+        // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
+        if self.handle_hotkey_key_up(&event, &mut actions) {
+            return actions;
+        }
+
+        // Settings modal captures all input while open.
+        if self.settings_modal.is_open() {
+            let modal_actions = self.settings_modal.handle_event(
+                &event,
+                &self.snapshot,
+                &mut self.scratch_text,
+                self.viewport,
+            );
+            actions.extend(modal_actions);
+            return actions;
+        }
+
+        // In-focus PTT and Mute hotkeys (guarded against text inputs, modals, and key repeat).
+        if self.handle_in_focus_hotkeys(&event, &mut actions) {
+            return actions;
+        }
+
+        // Floating incoming DM call card takes priority over background widgets.
+        let (incoming_consumed, incoming_actions) =
+            self.call_panel
+                .handle_incoming_event(&event, &self.snapshot, self.viewport);
+        actions.extend(incoming_actions);
+        if incoming_consumed {
             return actions;
         }
 
@@ -326,16 +424,35 @@ impl UiApp {
         }
 
         let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);
+        let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
 
         if self.chat_feed.has_blocking_overlay() {
             let (feed_actions, _) = self.chat_feed.handle_event(
                 &event,
                 &self.snapshot,
                 &mut self.scratch_text,
-                center_rect,
+                feed_rect,
                 self.viewport,
             );
             actions.extend(feed_actions);
+            return actions;
+        }
+
+        let (call_consumed, call_actions, call_outcome) = self.call_panel.handle_panel_event(
+            &event,
+            &self.snapshot,
+            call_top_rect,
+            self.viewport,
+        );
+        actions.extend(call_actions);
+        if call_outcome == CallPanelOutcome::OpenAudioSettings {
+            let open_actions = self
+                .settings_modal
+                .open_on_tab(SettingsTab::AudioVideo, &self.snapshot);
+            actions.extend(open_actions);
+            return actions;
+        }
+        if call_consumed {
             return actions;
         }
 
@@ -356,14 +473,20 @@ impl UiApp {
                 self.members_search.open_create_group();
                 actions.push(UiAction::Core(CoreCommand::LoadUsers));
             }
-            SidebarOutcome::OpenSettings | SidebarOutcome::None => {}
+            SidebarOutcome::OpenSettings => {
+                let open_actions = self
+                    .settings_modal
+                    .open_on_tab(SettingsTab::Profile, &self.snapshot);
+                actions.extend(open_actions);
+            }
+            SidebarOutcome::None => {}
         }
 
         let (feed_actions, feed_outcome) = self.chat_feed.handle_event(
             &event,
             &self.snapshot,
             &mut self.scratch_text,
-            center_rect,
+            feed_rect,
             self.viewport,
         );
         actions.extend(feed_actions);
@@ -390,6 +513,82 @@ impl UiApp {
         actions.extend(panel_actions);
 
         actions
+    }
+
+    fn handle_hotkey_key_up(&mut self, event: &UiInputEvent, actions: &mut Vec<UiAction>) -> bool {
+        let UiInputEvent::KeyUp { key, .. } = event else {
+            return false;
+        };
+        let mut consumed = false;
+        if self.ptt_key_held == Some(*key) {
+            self.ptt_key_held = None;
+            actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
+            consumed = true;
+        }
+        if self.mute_key_held && *key == KeyCode::M {
+            self.mute_key_held = false;
+            consumed = true;
+        }
+        consumed
+    }
+
+    fn handle_in_focus_hotkeys(
+        &mut self,
+        event: &UiInputEvent,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        let UiInputEvent::KeyDown { key, modifiers } = event else {
+            return false;
+        };
+        if !self.window_focused
+            || self.is_any_text_input_focused()
+            || self.members_search.has_open_modal()
+            || self.chat_feed.has_blocking_overlay()
+        {
+            return false;
+        }
+        if matches!(
+            self.snapshot.settings.voice_mode,
+            VoiceMode::PushToTalk { .. }
+        ) && key_matches_binding(*key, &self.snapshot.settings.ptt_key)
+            && !modifiers.primary()
+            && !modifiers.alt
+        {
+            if self.ptt_key_held.is_none() {
+                self.ptt_key_held = Some(*key);
+                actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
+            }
+            return true;
+        }
+        if *key == KeyCode::M && !modifiers.alt {
+            if !self.mute_key_held {
+                self.mute_key_held = true;
+                let muted = self.snapshot.active_call.as_ref().is_some_and(|c| c.muted);
+                actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn split_center_column(&self, center_rect: Rect) -> (Rect, Rect) {
+        let call_h =
+            self.call_panel
+                .desired_top_height_dp(&self.snapshot, center_rect.w, center_rect.h);
+        if call_h <= 0.0 {
+            return (
+                Rect::new(center_rect.x, center_rect.y, center_rect.w, 0.0),
+                center_rect,
+            );
+        }
+        let call_rect = Rect::new(center_rect.x, center_rect.y, center_rect.w, call_h);
+        let feed_rect = Rect::new(
+            center_rect.x,
+            center_rect.y + call_h,
+            center_rect.w,
+            (center_rect.h - call_h).max(120.0),
+        );
+        (call_rect, feed_rect)
     }
 
     fn authenticated_columns(&self, vp: Viewport) -> (Rect, Rect, Rect) {
@@ -430,10 +629,22 @@ impl UiApp {
             self.auth.render(list, ts, icons, &self.snapshot, vp);
         } else {
             let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
+            let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
             self.sidebar
                 .render(list, ts, icons, &self.snapshot, sidebar_rect, vp.scale);
+            {
+                let mut ctx = CallRenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    video_frames: &self.video_frames,
+                    video_textures: &mut self.video_textures,
+                };
+                self.call_panel
+                    .render_top_zone(&mut ctx, &self.snapshot, call_top_rect, vp);
+            }
             self.chat_feed
-                .render(list, ts, icons, &self.snapshot, center_rect, vp);
+                .render(list, ts, icons, &self.snapshot, feed_rect, vp);
             self.members_search.render_panel(
                 list,
                 ts,
@@ -444,9 +655,48 @@ impl UiApp {
             );
             self.chat_feed
                 .render_overlays(list, ts, icons, &self.snapshot, vp);
+            self.call_panel
+                .render_overlays(list, ts, icons, &self.snapshot, vp);
             self.members_search
                 .render_modal(list, ts, icons, &self.snapshot, vp);
+            {
+                let mut ctx = CallRenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    video_frames: &self.video_frames,
+                    video_textures: &mut self.video_textures,
+                };
+                self.settings_modal.render(&mut ctx, &self.snapshot, vp);
+            }
         }
+    }
+}
+
+/// Returns `true` when `key` matches a serialized hotkey binding such as `"KeyV"` or `"Space"`.
+pub fn key_matches_binding(key: KeyCode, binding: &str) -> bool {
+    let trimmed = binding.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match key {
+        KeyCode::V => trimmed.eq_ignore_ascii_case("KeyV") || trimmed.eq_ignore_ascii_case("V"),
+        KeyCode::M => trimmed.eq_ignore_ascii_case("KeyM") || trimmed.eq_ignore_ascii_case("M"),
+        KeyCode::A => trimmed.eq_ignore_ascii_case("KeyA") || trimmed.eq_ignore_ascii_case("A"),
+        KeyCode::C => trimmed.eq_ignore_ascii_case("KeyC") || trimmed.eq_ignore_ascii_case("C"),
+        KeyCode::X => trimmed.eq_ignore_ascii_case("KeyX") || trimmed.eq_ignore_ascii_case("X"),
+        KeyCode::Space => trimmed.eq_ignore_ascii_case("Space") || trimmed == " ",
+        KeyCode::Other(code) => {
+            if let Some(inner) = trimmed
+                .strip_prefix("Key(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                inner.parse::<u32>().ok() == Some(code)
+            } else {
+                trimmed.parse::<u32>().ok() == Some(code)
+            }
+        }
+        _ => false,
     }
 }
 
