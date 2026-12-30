@@ -15,8 +15,10 @@ Rudis is a native, cross-platform messenger and voice/video application (Windows
   - `make fmt` (and `make fmt-check` clean; workspace stays rustfmt-clean with `edition = "2024"`)
   - `cargo check --workspace --all-targets` (`make check`)
   - `cargo test --workspace` (`make test`)
-  - `cargo clippy --workspace --all-targets` (`make clippy`)
-- Before committing server code (`rudis-server`) to `main`, additionally pass `make test-server-db` with `DATABASE_URL` set (fails with a non-zero exit code if `DATABASE_URL` is unset).
+  - `cargo clippy --workspace --all-targets -- -D clippy::all` (`make clippy`, matches CI strictness)
+- **Before every `git push` to `main`, run the full local Linux CI mirror (`make ci-local`)**: `fmt-check`, `check`, strict `clippy` (`-D clippy::all`), `test` (with `LIBGL_ALWAYS_SOFTWARE=1`), `headless-smoke`, `test-server-db` when `DATABASE_URL` is set, and packaging self-tests (`build_macos.py`, `build_windows.py`). Narrow `-p <crate>` checks never substitute for the full workspace pre-push gate. (Windows/macOS `#[cfg(target_os = ...)]` branches are still verified by CI `desktop-os`.)
+- **Keep toolchain parity with CI:** CI installs latest `dtolnay/rust-toolchain@stable` (a stale local `stable` misses newer `clippy::all` lints). Check `rustup check` (or compare `rustc --version` with the `Install Rust toolchain` step of the latest CI log) and run under the matching version via `RUSTUP_TOOLCHAIN=<ci-version> make ci-local` or `rustup update stable`.
+- **Server DB tests (`make test-server-db`):** Linux CI runs `make test-server-db` unconditionally on every push. Locally it is mandatory (with `DATABASE_URL` set; fails non-zero if unset) before committing or pushing changes to `crates/rudis-server/` (including `crates/rudis-server/migrations/`), `rudis-proto`, `rudis-media`, `rudis-core`, `rudis-platform`, `rudis-rtc`, `Cargo.toml`, or `Cargo.lock`.
 - During iteration, run narrow checks (`cargo check -p <crate>`, `cargo test -p <crate>`) before running the full workspace gate.
 - **Parallel tracks and build hygiene:**
   - In a parallel wave, implementing agents do not run `cargo test --workspace` or `cargo build --workspace`; use narrow `cargo check -p <crate>` and `cargo test -p <crate>` during the wave (full workspace gates run on integration to `main`).

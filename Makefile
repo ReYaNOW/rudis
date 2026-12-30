@@ -1,8 +1,10 @@
 # DIR — checkout path (current directory by default; override for worktrees).
 DIR ?= .
 TARGET ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(DIR)/target)
+LIBGL_ALWAYS_SOFTWARE ?= 1
 
-.PHONY: fmt fmt-check check clippy test test-server-db test-e2e-rtc test-e2e-rtc-degraded headless-smoke build-desktop rss
+.NOTPARALLEL:
+.PHONY: fmt fmt-check check clippy test test-server-db test-e2e-rtc test-e2e-rtc-degraded headless-smoke ci-local build-desktop rss
 
 fmt:
 	cargo fmt --all --manifest-path $(DIR)/Cargo.toml
@@ -14,10 +16,10 @@ check:
 	cargo check --workspace --all-targets --manifest-path $(DIR)/Cargo.toml
 
 clippy:
-	cargo clippy --workspace --all-targets --manifest-path $(DIR)/Cargo.toml
+	cargo clippy --workspace --all-targets --manifest-path $(DIR)/Cargo.toml -- -D clippy::all
 
 test:
-	cargo test --workspace --manifest-path $(DIR)/Cargo.toml
+	LIBGL_ALWAYS_SOFTWARE=$(LIBGL_ALWAYS_SOFTWARE) cargo test --workspace --manifest-path $(DIR)/Cargo.toml
 
 test-server-db:
 	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
@@ -33,7 +35,16 @@ test-e2e-rtc-degraded:
 	DIR=$(abspath $(DIR)) $(DIR)/scripts/run_e2e_rtc_degraded.sh
 
 headless-smoke:
-	cargo run --manifest-path $(DIR)/Cargo.toml -p rudis-headless -- /tmp/rudis-stage0-smoke.png
+	LIBGL_ALWAYS_SOFTWARE=$(LIBGL_ALWAYS_SOFTWARE) cargo run --manifest-path $(DIR)/Cargo.toml -p rudis-headless -- /tmp/rudis-stage0-smoke.png
+
+ci-local: fmt-check check clippy test headless-smoke
+	@if [ -n "$$DATABASE_URL" ]; then \
+		$(MAKE) -f $(firstword $(MAKEFILE_LIST)) DIR=$(DIR) test-server-db; \
+	else \
+		echo "WARN: DATABASE_URL is unset; skipped make test-server-db (always runs on Linux CI)" >&2; \
+	fi
+	python3 $(DIR)/scripts/build_macos.py --self-test
+	python3 $(DIR)/scripts/build_windows.py --self-test
 
 build-desktop:
 	cargo build --release --manifest-path $(DIR)/Cargo.toml -p rudis-desktop -p rudis-rtc --bin rudis-desktop --bin rudis-media-worker

@@ -161,6 +161,13 @@ pub(crate) struct ViewerImage {
     pub allow_upscale: bool,
 }
 
+/// Shared drawing handles passed to chat header and overlay renderers.
+pub(crate) struct OverlayDrawCtx<'a> {
+    pub list: &'a mut DrawList,
+    pub ts: &'a mut TextSystem,
+    pub icons: &'a mut IconRasterizer,
+}
+
 /// Computes an aspect-fit, centered destination rectangle inside `avail` for an
 /// image of `(src_w, src_h)` pixels. When `allow_upscale` is `false`, images
 /// smaller than `avail` are kept at 1:1 physical pixel size instead of being
@@ -395,13 +402,12 @@ fn push_text_with_safe_links(segment: &str, out: &mut Vec<InlineToken>) {
 pub(crate) fn render_chat_header(
     layout: &mut ChatFeedLayout,
     hovered_btn: Option<ChatButton>,
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
+    draw: OverlayDrawCtx<'_>,
     snapshot: &AppStateSnapshot,
     chat: Option<&ChatSummaryView>,
     area: Rect,
 ) {
+    let OverlayDrawCtx { list, ts, icons } = draw;
     let s = safe_scale(list.scale());
     let header_h = 52.0;
     let header = snap_rect(Rect::new(area.x, area.y, area.w, header_h), s);
@@ -764,13 +770,12 @@ pub(crate) fn render_emoji_picker(
 pub(crate) fn render_image_viewer_shell(
     layout: &mut ChatFeedLayout,
     hovered_btn: Option<ChatButton>,
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
+    draw: OverlayDrawCtx<'_>,
     name: &str,
     img: Option<ViewerImage>,
     viewport: Viewport,
 ) {
+    let OverlayDrawCtx { list, ts, icons } = draw;
     let s = safe_scale(viewport.scale);
     let vw = viewport.width_dp();
     let vh = viewport.height_dp();

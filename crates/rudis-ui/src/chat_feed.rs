@@ -19,7 +19,7 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::chat_overlays::{
-    ChatButton, ComposerRenderState, ViewerImage, chat_feed_desired_cursor,
+    ChatButton, ComposerRenderState, OverlayDrawCtx, ViewerImage, chat_feed_desired_cursor,
     chat_overlays_desired_cursor, estimate_message_height, find_attachment, format_bytes,
     hit_attach_button, hit_chat_button, hit_empty_button, hit_viewer_button, image_preview_size,
     render_attach_menu, render_chat_header, render_composer_bar, render_emoji_picker,
@@ -1063,9 +1063,7 @@ impl ChatFeedState {
         render_chat_header(
             &mut self.layout,
             self.hovered_btn,
-            list,
-            ts,
-            icons,
+            OverlayDrawCtx { list, ts, icons },
             snapshot,
             chat,
             area,
@@ -1165,8 +1163,8 @@ impl ChatFeedState {
                         {
                             ViewerImage {
                                 tex_id,
-                                src_w: aw as u32,
-                                src_h: ah as u32,
+                                src_w: aw,
+                                src_h: ah,
                                 allow_upscale: false,
                             }
                         } else {
@@ -1184,9 +1182,7 @@ impl ChatFeedState {
             render_image_viewer_shell(
                 &mut self.layout,
                 self.hovered_btn,
-                list,
-                ts,
-                icons,
+                OverlayDrawCtx { list, ts, icons },
                 name,
                 img,
                 viewport,

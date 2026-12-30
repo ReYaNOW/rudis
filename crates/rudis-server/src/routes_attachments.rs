@@ -869,8 +869,10 @@ mod tests {
         assert_eq!(map_media_error(err).0.code, ErrorCode::AttachmentInvalid);
 
         // Server GIF upload limits stay strictly within client decode limits and reject oversized headers.
-        assert!(MAX_GIF_UPLOAD_DIM <= rudis_media::MAX_IMAGE_DIM);
-        assert!(MAX_GIF_UPLOAD_PIXELS <= rudis_media::MAX_IMAGE_PIXELS);
+        const {
+            assert!(MAX_GIF_UPLOAD_DIM <= rudis_media::MAX_IMAGE_DIM);
+            assert!(MAX_GIF_UPLOAD_PIXELS <= rudis_media::MAX_IMAGE_PIXELS);
+        }
         let mut oversized_gif = b"GIF89a".to_vec();
         oversized_gif.extend_from_slice(&((MAX_GIF_UPLOAD_DIM + 1) as u16).to_le_bytes());
         oversized_gif.extend_from_slice(&1u16.to_le_bytes());

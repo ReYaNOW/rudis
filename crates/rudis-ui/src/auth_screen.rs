@@ -190,15 +190,16 @@ impl AuthScreenState {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
         apply_text_cursor(self.layout.server_url_rect, pointer, &mut cursor);
-        for opt_rect in [
+        for rect in [
             self.layout.invite_code_rect,
             self.layout.username_rect,
             self.layout.display_name_rect,
             self.layout.password_rect,
-        ] {
-            if let Some(rect) = opt_rect {
-                apply_text_cursor(rect, pointer, &mut cursor);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply_text_cursor(rect, pointer, &mut cursor);
         }
         let is_busy = snapshot.auth_phase == AuthPhase::Authenticating;
         apply_pointer_cursor(

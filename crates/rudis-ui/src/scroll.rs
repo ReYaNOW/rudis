@@ -280,13 +280,12 @@ pub fn scrollbar_drag_target(
     {
         return None;
     }
-    let offset = drag_offset.unwrap_or_else(|| {
-        if pointer >= thumb.start && pointer <= thumb.start + thumb.len {
-            pointer - thumb.start
-        } else {
-            thumb.len * 0.5
-        }
-    });
+    let default_offset = if pointer >= thumb.start && pointer <= thumb.start + thumb.len {
+        pointer - thumb.start
+    } else {
+        thumb.len * 0.5
+    };
+    let offset = drag_offset.unwrap_or(default_offset);
     let ratio = (pointer - track_start - offset) / (track_len - thumb.len).max(0.0001);
     Some((offset, (ratio * max_scroll).clamp(0.0, max_scroll)))
 }
