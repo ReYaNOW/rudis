@@ -753,33 +753,55 @@ pub(crate) fn is_rudis_backup_name(name: &str) -> bool {
 /// Best-effort cleanup of stale staging directories and leftover Rudis `.bak.<pid>` backups.
 pub fn cleanup_stale_staging_in(cache_dir: &Path, install_dir: Option<&Path>) {
     let updates_dir = cache_dir.join("updates");
-    if let Ok(entries) = fs::read_dir(&updates_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with("run-") && !name_str.starts_with("stage-") {
-                continue;
-            }
-            let path = entry.path();
-            let _ = crate::remove_path_entry(&path);
+    match fs::symlink_metadata(&updates_dir) {
+        Ok(meta) if crate::metadata_is_link(&meta) => {
+            eprintln!(
+                "rudis-platform: skipping update staging cleanup for symlink: {}",
+                updates_dir.display()
+            );
         }
+        Ok(meta) if meta.is_dir() => {
+            if let Ok(entries) = fs::read_dir(&updates_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    if !name_str.starts_with("run-") && !name_str.starts_with("stage-") {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let _ = crate::remove_path_entry(&path);
+                }
+            }
+        }
+        Ok(_) | Err(_) => {}
     }
 
-    if let Some(install_dir) = install_dir
-        && let Ok(entries) = fs::read_dir(install_dir)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !is_rudis_backup_name(name_str) {
-                continue;
+    if let Some(install_dir) = install_dir {
+        match fs::symlink_metadata(install_dir) {
+            Ok(meta) if crate::metadata_is_link(&meta) => {
+                eprintln!(
+                    "rudis-platform: skipping backup cleanup for symlink install dir: {}",
+                    install_dir.display()
+                );
             }
-            let path = entry.path();
-            let _ = crate::remove_path_entry(&path);
+            Ok(meta) if meta.is_dir() => {
+                if let Ok(entries) = fs::read_dir(install_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        if !is_rudis_backup_name(name_str) {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let _ = crate::remove_path_entry(&path);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {}
         }
     }
 }

@@ -133,6 +133,30 @@ fn parse_cli_args_apply_update_and_apply_installer_modes() {
         ])
         .is_err()
     );
+
+    let err = parse_cli_args([
+        "rudis-desktop",
+        "--apply-update",
+        "--source-dir",
+        "/tmp/stage-1",
+        "--target-dir",
+        "/opt/rudis",
+        "--relaunch",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--wait-stdin"), "unexpected error: {err}");
+
+    let err = parse_cli_args([
+        "rudis-desktop",
+        "--apply-installer",
+        "--installer",
+        "C:\\cache\\updates\\stage\\Rudis-Setup.exe",
+        "--target-dir",
+        "C:\\Program Files\\Rudis",
+        "--relaunch",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--wait-stdin"), "unexpected error: {err}");
 }
 
 #[test]

@@ -1,7 +1,8 @@
 use rudis_platform::updater::{
     ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, PE_MACHINE_AMD64, PE_MACHINE_I386, TargetPlatformOs,
-    UpdateError, run_cleanup_update_in, swap_linux_binaries_in_dir, unique_staging_token,
-    validate_apply_installer_paths, validate_apply_update_paths, wait_for_stdin_eof,
+    UpdateError, cleanup_stale_staging_in, run_cleanup_update_in, swap_linux_binaries_in_dir,
+    unique_staging_token, validate_apply_installer_paths, validate_apply_update_paths,
+    wait_for_stdin_eof,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -609,5 +610,52 @@ fn apply_installer_cli_rejects_non_exe_symlink_and_outside_cache() {
         validate_apply_installer_paths(&helper_exe, &cache_dir, &valid_installer, &empty_target)
             .is_err(),
         "target_dir without rudis-desktop.exe must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_stale_staging_does_not_follow_symlink_updates_dir() {
+    let tmp = TempDirGuard::new("rudis-cleanup-symlink-root");
+    let cache_dir = tmp.path().join("cache");
+    let victim_dir = tmp.path().join("victim-updates");
+    let victim_run = victim_dir.join("run-victim");
+    let victim_stage = victim_dir.join("stage-victim");
+    let victim_sentinel = victim_run.join("keep.txt");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    fs::create_dir_all(&victim_run).expect("create victim run dir");
+    fs::create_dir_all(&victim_stage).expect("create victim stage dir");
+    fs::write(&victim_sentinel, b"must-survive").expect("write victim sentinel");
+
+    let updates_link = cache_dir.join("updates");
+    std::os::unix::fs::symlink(&victim_dir, &updates_link).expect("symlink updates dir");
+
+    let victim_install = tmp.path().join("victim-install");
+    let victim_backup = victim_install.join(".rudis-desktop.bak.12345");
+    fs::create_dir_all(&victim_install).expect("create victim install dir");
+    fs::write(&victim_backup, b"keep-backup").expect("write victim backup");
+    let install_link = tmp.path().join("install-link");
+    std::os::unix::fs::symlink(&victim_install, &install_link).expect("symlink install dir");
+
+    cleanup_stale_staging_in(&cache_dir, Some(&install_link));
+
+    assert!(
+        victim_sentinel.exists(),
+        "cleanup must not delete files inside symlinked updates dir"
+    );
+    assert!(
+        victim_stage.exists(),
+        "cleanup must not delete stage-* inside symlinked updates dir"
+    );
+    assert!(
+        victim_backup.exists(),
+        "cleanup must not delete backups inside symlinked install dir"
+    );
+    assert!(
+        fs::symlink_metadata(&updates_link)
+            .expect("updates link metadata")
+            .file_type()
+            .is_symlink(),
+        "updates symlink itself must remain untouched"
     );
 }

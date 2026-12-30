@@ -1,4 +1,8 @@
-use super::{WindowsSwapPaths, swap_windows_staged_files};
+use super::{WindowsSwapPaths, stage_windows_installer, swap_windows_staged_files};
+use crate::updater::{
+    PE_MACHINE_AMD64, PE_MACHINE_I386, PreparedUpdatePayload, StagedArtifactKind, TargetPlatformOs,
+};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -197,4 +201,78 @@ fn windows_swap_rollback_with_existing_worker_restores_both() {
     assert!(!bak_worker.exists());
     assert!(!new_main.exists());
     assert!(!new_worker.exists());
+}
+
+fn make_pe_with_tag(machine: u16, tag: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x90 + tag.len()];
+    bytes[0..2].copy_from_slice(b"MZ");
+    let pe_offset: u32 = 0x80;
+    bytes[0x3C..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+    bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+    bytes[0x90..].copy_from_slice(tag);
+    bytes
+}
+
+#[test]
+fn windows_installer_named_rudis_desktop_exe_does_not_collide_with_helper() {
+    for archive_name in ["rudis-desktop.exe", "RUDIS-DESKTOP.EXE"] {
+        let dir = TempDir::new();
+        let download_dir = dir.path().join("download");
+        let stage_dir = dir.path().join("stage");
+        let install_dir = dir.path().join("install");
+        fs::create_dir_all(&download_dir).expect("create download dir");
+        fs::create_dir_all(&install_dir).expect("create install dir");
+
+        let installer_bytes = make_pe_with_tag(PE_MACHINE_I386, b"verified-installer");
+        let helper_bytes = make_pe_with_tag(PE_MACHINE_AMD64, b"current-client");
+        let staged_archive = download_dir.join(archive_name);
+        let current_exe = install_dir.join("rudis-desktop.exe");
+        fs::write(&staged_archive, &installer_bytes).expect("write installer");
+        fs::write(&current_exe, &helper_bytes).expect("write current exe");
+
+        let payload = stage_windows_installer(
+            &staged_archive,
+            &stage_dir,
+            &current_exe,
+            &install_dir,
+            TargetPlatformOs::WindowsX86_64,
+        )
+        .expect("stage windows installer");
+
+        let PreparedUpdatePayload::Windows {
+            helper_exe,
+            args,
+            stage_dir: returned_stage,
+            kind,
+        } = payload
+        else {
+            panic!("expected Windows payload");
+        };
+
+        let expected_installer = stage_dir.join("rudis-setup.exe");
+        assert_eq!(kind, StagedArtifactKind::WindowsInstaller);
+        assert_eq!(returned_stage, stage_dir);
+        assert_eq!(helper_exe, stage_dir.join("rudis-desktop.exe"));
+        assert_ne!(helper_exe, expected_installer);
+        assert_eq!(
+            fs::read(&expected_installer).expect("read staged installer"),
+            installer_bytes,
+            "staged installer must not be overwritten by helper copy for {archive_name}"
+        );
+        assert_eq!(
+            fs::read(&helper_exe).expect("read helper exe"),
+            helper_bytes,
+            "helper exe must contain current client bytes for {archive_name}"
+        );
+        let installer_arg = args
+            .windows(2)
+            .find(|pair| pair[0] == OsStr::new("--installer"))
+            .map(|pair| &pair[1]);
+        assert_eq!(
+            installer_arg.map(|arg| arg.as_os_str()),
+            Some(expected_installer.as_os_str()),
+            "--installer arg must point to rudis-setup.exe for {archive_name}"
+        );
+    }
 }

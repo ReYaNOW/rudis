@@ -581,3 +581,92 @@ fn server_config_reads_optional_releases_dir() {
         Some(PathBuf::from("/tmp/rudis-releases"))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manifest_returns_503_and_clears_cache_on_chmod_000_after_warmup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let dir = TempDir::new("updates-chmod-000");
+    let artifact = b"chmod-payload";
+    let valid_manifest = sample_manifest_json("0.2.0", "Rudis-0.2.0-linux-x86_64.zip", artifact);
+    let manifest_path = dir.path().join("manifest.json");
+    write_atomic(dir.path(), "manifest.json", &valid_manifest);
+
+    let srv = spawn_server(Some(dir.path().to_path_buf())).await;
+    let url = format!("{}/api/v1/updates/manifest", srv.base_url);
+
+    // Warm the cache.
+    let resp = srv.client.get(&url).send().await.expect("warm request");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Revoke read permissions without changing mtime/len/ino.
+    let _restore = RestorePerms(manifest_path.clone());
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 manifest.json");
+
+    let resp = srv
+        .client
+        .get(&url)
+        .send()
+        .await
+        .expect("chmod 000 request");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: ApiError = resp.json().await.expect("503 chmod error");
+    assert_eq!(err.code, ErrorCode::UpdateManifestInvalid);
+
+    // Restore permissions so TempDir cleans up cleanly and verify recovery.
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644))
+        .expect("restore manifest.json permissions");
+    let resp = srv
+        .client
+        .get(&url)
+        .send()
+        .await
+        .expect("recovered request");
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_rejects_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let dir = TempDir::new("updates-artifact-fifo");
+    let filename = "Rudis-0.2.0-linux-x86_64.zip";
+    let payload = b"fifo-placeholder";
+    write_atomic(
+        dir.path(),
+        "manifest.json",
+        &sample_manifest_json("0.2.0", filename, payload),
+    );
+
+    let fifo_path = dir.path().join(filename);
+    let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("valid CString path");
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let srv = spawn_server(Some(dir.path().to_path_buf())).await;
+    let url = format!("{}/api/v1/updates/artifacts/{filename}", srv.base_url);
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), srv.client.get(&url).send())
+        .await
+        .expect("FIFO artifact request must not block")
+        .expect("FIFO artifact request");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: ApiError = resp.json().await.expect("503 FIFO error");
+    assert_eq!(err.code, ErrorCode::UpdateManifestInvalid);
+}

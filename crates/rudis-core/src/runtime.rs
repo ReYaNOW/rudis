@@ -640,6 +640,31 @@ impl CoreWorker {
     // Shared helpers
     // -----------------------------------------------------------------------
 
+    async fn begin_pre_login_auth(
+        &mut self,
+        server_url: &str,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<HttpClient> {
+        if self.state.auth_phase != AuthPhase::LoggedOut {
+            return None;
+        }
+        self.state.auth_phase = AuthPhase::Authenticating;
+        self.state.auth_error = None;
+        self.state.server_url = server_url.to_string();
+        self.commit();
+
+        if self.pre_login_update_check(server_url, shutdown_rx).await
+            != PreLoginCheckResult::Proceed
+        {
+            if self.state.auth_phase == AuthPhase::Authenticating {
+                self.state.auth_phase = AuthPhase::LoggedOut;
+                self.commit();
+            }
+            return None;
+        }
+        self.begin_auth(server_url)
+    }
+
     fn begin_auth(&mut self, server_url: &str) -> Option<HttpClient> {
         self.state.auth_phase = AuthPhase::Authenticating;
         self.state.auth_error = None;
@@ -686,17 +711,29 @@ impl CoreWorker {
                 return;
             }
         };
+        let rotated = StoredSession {
+            server_url: authed_server_url(&client),
+            user_id: stored.user_id,
+            session_id: tokens.session_id,
+            refresh_token: tokens.refresh_token.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&rotated) {
+            let _ = self.secret_store.save_secret(SESSION_SECRET_KEY, &bytes);
+        }
         let user = match client.get_me().await {
             Ok(user) => user,
             Err(err) => {
                 if err.is_unauthorized() || err.is_session_revoked() {
                     let _ = self.secret_store.delete_secret(SESSION_SECRET_KEY);
-                } else {
+                } else if let Some(latest) = client.tokens().await
+                    && (latest.refresh_token != rotated.refresh_token
+                        || latest.session_id != rotated.session_id)
+                {
                     let updated = StoredSession {
                         server_url: authed_server_url(&client),
                         user_id: stored.user_id,
-                        session_id: tokens.session_id,
-                        refresh_token: tokens.refresh_token.clone(),
+                        session_id: latest.session_id,
+                        refresh_token: latest.refresh_token,
                     };
                     if let Ok(bytes) = serde_json::to_vec(&updated) {
                         let _ = self.secret_store.save_secret(SESSION_SECRET_KEY, &bytes);
@@ -999,12 +1036,7 @@ impl CoreWorker {
                 password,
                 invite_code,
             } => {
-                if self.pre_login_update_check(&server_url, shutdown_rx).await
-                    != PreLoginCheckResult::Proceed
-                {
-                    return;
-                }
-                let Some(client) = self.begin_auth(&server_url) else {
+                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
                     return;
                 };
                 let req = RegisterRequest {
@@ -1022,12 +1054,7 @@ impl CoreWorker {
                 username,
                 password,
             } => {
-                if self.pre_login_update_check(&server_url, shutdown_rx).await
-                    != PreLoginCheckResult::Proceed
-                {
-                    return;
-                }
-                let Some(client) = self.begin_auth(&server_url) else {
+                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
                     return;
                 };
                 let req = LoginRequest {
@@ -1043,12 +1070,7 @@ impl CoreWorker {
                 display_name,
                 invite_code,
             } => {
-                if self.pre_login_update_check(&server_url, shutdown_rx).await
-                    != PreLoginCheckResult::Proceed
-                {
-                    return;
-                }
-                let Some(client) = self.begin_auth(&server_url) else {
+                let Some(client) = self.begin_pre_login_auth(&server_url, shutdown_rx).await else {
                     return;
                 };
                 let req = GuestLoginRequest {

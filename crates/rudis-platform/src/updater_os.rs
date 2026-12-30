@@ -179,8 +179,7 @@ fn prepare_linux_like_update(
 
     ensure_dir_writable(install_dir)?;
 
-    let updates_root = staging_root()?;
-    let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
+    let stage_dir = staging_root()?.join(format!("stage-{}", unique_staging_token()));
     let result = (|| {
         extract_zip_safely(staged_archive, &stage_dir)?;
         let staged = validate_staged_payload(&stage_dir, target)?;
@@ -220,8 +219,7 @@ fn prepare_windows_update(
             )
         })?;
 
-    let updates_root = staging_root()?;
-    let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
+    let stage_dir = staging_root()?.join(format!("stage-{}", unique_staging_token()));
 
     let outcome = match kind {
         StagedArtifactKind::ZipArchive => {
@@ -229,78 +227,81 @@ fn prepare_windows_update(
             (|| {
                 extract_zip_safely(staged_archive, &stage_dir)?;
                 let staged = validate_staged_payload(&stage_dir, target)?;
+                let io = |e: io::Error| UpdateError::Io(e.to_string());
                 let helper_exe = stage_dir.join("rudis-desktop.exe");
                 let staged_worker = stage_dir.join("rudis-media-worker.exe");
                 if staged.main_binary != helper_exe {
-                    fs::copy(&staged.main_binary, &helper_exe)
-                        .map_err(|error| UpdateError::Io(error.to_string()))?;
+                    fs::copy(&staged.main_binary, &helper_exe).map_err(io)?;
                 }
                 if staged.media_worker != staged_worker {
-                    fs::copy(&staged.media_worker, &staged_worker)
-                        .map_err(|error| UpdateError::Io(error.to_string()))?;
+                    fs::copy(&staged.media_worker, &staged_worker).map_err(io)?;
                 }
-                let args = vec![
-                    OsString::from("--apply-update"),
-                    OsString::from("--wait-stdin"),
-                    OsString::from("--source-dir"),
-                    stage_dir.as_os_str().to_os_string(),
-                    OsString::from("--target-dir"),
-                    install_dir.as_os_str().to_os_string(),
-                    OsString::from("--relaunch"),
-                ];
                 Ok(PreparedUpdatePayload::Windows {
                     helper_exe,
-                    args,
+                    args: vec![
+                        OsString::from("--apply-update"),
+                        OsString::from("--wait-stdin"),
+                        OsString::from("--source-dir"),
+                        stage_dir.as_os_str().to_os_string(),
+                        OsString::from("--target-dir"),
+                        install_dir.as_os_str().to_os_string(),
+                        OsString::from("--relaunch"),
+                    ],
                     stage_dir: stage_dir.clone(),
                     kind,
                 })
             })()
         }
-        StagedArtifactKind::WindowsInstaller => (|| {
-            validate_windows_installer_file(staged_archive, target)?;
-            fs::create_dir_all(&stage_dir).map_err(|error| UpdateError::Io(error.to_string()))?;
-            let installer_name = staged_archive
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| name.to_ascii_lowercase().ends_with(".exe"))
-                .unwrap_or("rudis-setup.exe");
-            let staged_installer = stage_dir.join(installer_name);
-            fs::copy(staged_archive, &staged_installer)
-                .map_err(|error| UpdateError::Io(error.to_string()))?;
-            let helper_exe = stage_dir.join("rudis-desktop.exe");
-            fs::copy(&current_exe, &helper_exe)
-                .map_err(|error| UpdateError::Io(error.to_string()))?;
-            let args = vec![
-                OsString::from("--apply-installer"),
-                OsString::from("--wait-stdin"),
-                OsString::from("--installer"),
-                staged_installer.as_os_str().to_os_string(),
-                OsString::from("--target-dir"),
-                install_dir.as_os_str().to_os_string(),
-                OsString::from("--relaunch"),
-            ];
-            Ok(PreparedUpdatePayload::Windows {
-                helper_exe,
-                args,
-                stage_dir: stage_dir.clone(),
-                kind,
-            })
-        })(),
+        StagedArtifactKind::WindowsInstaller => stage_windows_installer(
+            staged_archive,
+            &stage_dir,
+            &current_exe,
+            &install_dir,
+            target,
+        ),
     };
 
-    match outcome {
-        Ok(payload) => {
-            cleanup_consumed_archive_dir(staged_archive);
-            Ok(PreparedUpdate {
-                version: version.to_string(),
-                payload,
-            })
-        }
+    let payload = match outcome {
+        Ok(payload) => payload,
         Err(error) => {
             let _ = fs::remove_dir_all(&stage_dir);
-            Err(error)
+            return Err(error);
         }
-    }
+    };
+    cleanup_consumed_archive_dir(staged_archive);
+    Ok(PreparedUpdate {
+        version: version.to_string(),
+        payload,
+    })
+}
+
+fn stage_windows_installer(
+    staged_archive: &Path,
+    stage_dir: &Path,
+    current_exe: &Path,
+    install_dir: &Path,
+    target: TargetPlatformOs,
+) -> Result<PreparedUpdatePayload, UpdateError> {
+    validate_windows_installer_file(staged_archive, target)?;
+    fs::create_dir_all(stage_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let staged_installer = stage_dir.join("rudis-setup.exe");
+    fs::copy(staged_archive, &staged_installer).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let helper_exe = stage_dir.join("rudis-desktop.exe");
+    fs::copy(current_exe, &helper_exe).map_err(|e| UpdateError::Io(e.to_string()))?;
+    Ok(PreparedUpdatePayload::Windows {
+        helper_exe,
+        args: vec![
+            OsString::from("--apply-installer"),
+            OsString::from("--wait-stdin"),
+            OsString::from("--installer"),
+            staged_installer.into_os_string(),
+            OsString::from("--target-dir"),
+            install_dir.as_os_str().to_os_string(),
+            OsString::from("--relaunch"),
+        ],
+        stage_dir: stage_dir.to_path_buf(),
+        kind: StagedArtifactKind::WindowsInstaller,
+    })
 }
 
 fn prepare_macos_update(

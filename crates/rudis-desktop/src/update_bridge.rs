@@ -167,6 +167,9 @@ where
                         .to_string(),
                 );
             }
+            if !wait_stdin {
+                return Err("--apply-update requires --wait-stdin".to_string());
+            }
             let source_dir =
                 source_dir.ok_or_else(|| "--apply-update requires --source-dir".to_string())?;
             let target_dir =
@@ -184,6 +187,9 @@ where
                     "--apply-installer cannot be combined with normal launch or --source-dir flags"
                         .to_string(),
                 );
+            }
+            if !wait_stdin {
+                return Err("--apply-installer requires --wait-stdin".to_string());
             }
             let installer =
                 installer.ok_or_else(|| "--apply-installer requires --installer".to_string())?;

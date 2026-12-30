@@ -226,6 +226,15 @@ enum ManifestBehavior {
         delay: Duration,
         manifest: UpdateManifestDto,
     },
+    GatedNotFound {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
+    },
+    GatedJson {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
+        manifest: UpdateManifestDto,
+    },
     Hang,
 }
 
@@ -244,12 +253,15 @@ enum ArtifactBehavior {
 struct MockUpdateServer {
     server_name: String,
     probe_delay: Duration,
+    probe_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    me_hang: Mutex<Option<Arc<Notify>>>,
     manifest: Mutex<ManifestBehavior>,
     artifact: Mutex<ArtifactBehavior>,
     manifest_hits: AtomicUsize,
     artifact_hits: AtomicUsize,
     refresh_hits: AtomicUsize,
     login_hits: AtomicUsize,
+    guest_login_hits: AtomicUsize,
     me: UserDto,
     peer: UserDto,
     dm_chat: ChatDto,
@@ -317,17 +329,28 @@ impl MockUpdateServer {
         Self {
             server_name: server_name.to_string(),
             probe_delay: Duration::ZERO,
+            probe_gate: Mutex::new(None),
+            me_hang: Mutex::new(None),
             manifest: Mutex::new(ManifestBehavior::NotFound),
             artifact: Mutex::new(ArtifactBehavior::Status(StatusCode::NOT_FOUND)),
             manifest_hits: AtomicUsize::new(0),
             artifact_hits: AtomicUsize::new(0),
             refresh_hits: AtomicUsize::new(0),
             login_hits: AtomicUsize::new(0),
+            guest_login_hits: AtomicUsize::new(0),
             me,
             peer,
             dm_chat,
             ws_tx: Mutex::new(None),
         }
+    }
+
+    fn set_probe_gate(&self, started: Arc<Notify>, gate: Arc<Notify>) {
+        *self.probe_gate.lock().unwrap() = Some((started, gate));
+    }
+
+    fn set_me_hang(&self, started: Arc<Notify>) {
+        *self.me_hang.lock().unwrap() = Some(started);
     }
 
     fn set_manifest(&self, behavior: ManifestBehavior) {
@@ -353,6 +376,7 @@ async fn spawn_server(state: Arc<MockUpdateServer>) -> String {
         .route("/api/v1/updates/artifacts/{name}", get(handle_artifact))
         .route("/api/v1/auth/refresh", post(handle_refresh))
         .route("/api/v1/auth/login", post(handle_login))
+        .route("/api/v1/auth/guest", post(handle_guest_login))
         .route("/api/v1/me", get(handle_me))
         .route("/api/v1/users", get(handle_users))
         .route("/api/v1/chats", get(handle_chats))
@@ -371,6 +395,11 @@ async fn spawn_server(state: Arc<MockUpdateServer>) -> String {
 }
 
 async fn handle_server_info(State(s): State<Arc<MockUpdateServer>>) -> Response {
+    let probe_gate = s.probe_gate.lock().unwrap().clone();
+    if let Some((started, gate)) = probe_gate {
+        started.notify_one();
+        gate.notified().await;
+    }
     if !s.probe_delay.is_zero() {
         tokio::time::sleep(s.probe_delay).await;
     }
@@ -401,6 +430,20 @@ async fn handle_manifest(State(s): State<Arc<MockUpdateServer>>) -> Response {
         ManifestBehavior::Json(m) => axum::Json(m).into_response(),
         ManifestBehavior::DelayedJson { delay, manifest } => {
             tokio::time::sleep(delay).await;
+            axum::Json(manifest).into_response()
+        }
+        ManifestBehavior::GatedNotFound { started, gate } => {
+            started.notify_one();
+            gate.notified().await;
+            StatusCode::NOT_FOUND.into_response()
+        }
+        ManifestBehavior::GatedJson {
+            started,
+            gate,
+            manifest,
+        } => {
+            started.notify_one();
+            gate.notified().await;
             axum::Json(manifest).into_response()
         }
         ManifestBehavior::Hang => {
@@ -479,7 +522,26 @@ async fn handle_login(State(s): State<Arc<MockUpdateServer>>) -> Response {
     .into_response()
 }
 
+async fn handle_guest_login(State(s): State<Arc<MockUpdateServer>>) -> Response {
+    s.guest_login_hits.fetch_add(1, Ordering::SeqCst);
+    axum::Json(AuthResponse {
+        user: s.me.clone(),
+        tokens: AuthTokensDto {
+            access_token: "access-guest-1".to_string(),
+            refresh_token: "refresh-guest-1".to_string(),
+            expires_in_secs: 3600,
+            session_id: Uuid::new_v4(),
+        },
+    })
+    .into_response()
+}
+
 async fn handle_me(State(s): State<Arc<MockUpdateServer>>) -> Response {
+    let me_hang = s.me_hang.lock().unwrap().clone();
+    if let Some(started) = me_hang {
+        started.notify_one();
+        std::future::pending::<()>().await;
+    }
     axum::Json(s.me.clone()).into_response()
 }
 
@@ -2297,5 +2359,367 @@ async fn switching_back_to_previously_checked_server_clears_other_server_mandato
     assert!(
         server_a.manifest_hits.load(Ordering::SeqCst) > hits_before,
         "server A must be re-checked after leaving fast-path for server B"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_session_shutdown_during_get_me_persists_rotated_refresh_token() {
+    let tmp = TempDirGuard::new("rudis-c1-refresh-persist");
+    let server = Arc::new(MockUpdateServer::new("C1 Refresh Server"));
+    server.set_manifest(ManifestBehavior::NotFound);
+    let me_started = Arc::new(Notify::new());
+    server.set_me_hang(Arc::clone(&me_started));
+    let url = spawn_server(Arc::clone(&server)).await;
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    save_stored_session(&secrets, &url);
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(MockUpdateInstaller::new(
+                tmp.path().to_path_buf(),
+                CoreUpdateTargetAccess::Writable,
+            )),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), me_started.notified())
+        .await
+        .expect("restore_stored_session should reach /api/v1/me after refresh");
+    assert_eq!(server.refresh_hits.load(Ordering::SeqCst), 1);
+
+    // Shut down while /api/v1/me is still pending.
+    drop(runtime);
+
+    let raw = secrets
+        .load_secret(SESSION_SECRET_KEY)
+        .unwrap()
+        .expect("rotated session secret must remain stored after shutdown during /me");
+    let stored: StoredSession = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        stored.refresh_token, "refresh-2",
+        "rotated refresh token must be persisted before /me completes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_update_download_racing_with_download_completion_prevents_prepare_and_cleans_staging()
+ {
+    let tmp = TempDirGuard::new("rudis-i1-cancel-prepare-race");
+    let first_chunk = b"part-one-".to_vec();
+    let rest = b"part-two-race-check".to_vec();
+    let mut full_artifact = first_chunk.clone();
+    full_artifact.extend_from_slice(&rest);
+
+    let dl_started = Arc::new(Notify::new());
+    let dl_gate = Arc::new(Notify::new());
+    let server = Arc::new(MockUpdateServer::new("I1 Update Server"));
+    server.set_manifest(ManifestBehavior::Json(make_manifest(
+        AppVersion::new(0, 2, 0),
+        None,
+        "linux-x86_64",
+        &full_artifact,
+    )));
+    server.set_artifact(ArtifactBehavior::GatedBytes {
+        first_chunk,
+        rest,
+        gate: Arc::clone(&dl_gate),
+        started: Arc::clone(&dl_started),
+    });
+    let url = spawn_server(Arc::clone(&server)).await;
+
+    let probe_started = Arc::new(Notify::new());
+    let probe_gate = Arc::new(Notify::new());
+    let probe_server = Arc::new(MockUpdateServer::new("I1 Probe Blocker"));
+    probe_server.set_probe_gate(Arc::clone(&probe_started), Arc::clone(&probe_gate));
+    let probe_url = spawn_server(Arc::clone(&probe_server)).await;
+
+    let installer = Arc::new(MockUpdateInstaller::new(
+        tmp.path().to_path_buf(),
+        CoreUpdateTargetAccess::Writable,
+    ));
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: Some(url),
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    wait_for(
+        &runtime,
+        Duration::from_secs(3),
+        |s| matches!(&s.update, UpdateUiState::Available { info, .. } if !info.mandatory),
+    )
+    .await;
+
+    runtime.send_command(CoreCommand::StartUpdateDownload);
+    tokio::time::timeout(Duration::from_secs(3), dl_started.notified())
+        .await
+        .expect("artifact download should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        matches!(
+            &s.update,
+            UpdateUiState::Downloading {
+                downloaded_bytes,
+                ..
+            } if *downloaded_bytes > 0
+        )
+    })
+    .await;
+
+    // Hold CoreWorker busy in ProbeServerInfo so DownloadReadyToPrepare queues in bg_event_rx
+    // before CoreWorker can process it.
+    runtime.send_command(CoreCommand::ProbeServerInfo {
+        server_url: probe_url,
+    });
+    tokio::time::timeout(Duration::from_secs(3), probe_started.notified())
+        .await
+        .expect("ProbeServerInfo should hold CoreWorker");
+
+    // Let download_artifact finish and stage the verified file into run-*, queuing
+    // DownloadVerifying + DownloadReadyToPrepare.
+    dl_gate.notify_one();
+
+    let staging_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let has_run_dir = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("run-"))
+            });
+        if has_run_dir {
+            break;
+        }
+        assert!(
+            Instant::now() < staging_deadline,
+            "expected staged run-* directory to be created"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // prepare_update must NOT have started while CoreWorker has not yet entered Installing.
+    assert!(
+        installer.prepare_calls().is_empty(),
+        "prepare_update must not run before CoreWorker commits Installing"
+    );
+
+    // Queue CancelUpdateDownload (biased cmd_rx runs before bg_event_rx) and unblock CoreWorker.
+    runtime.send_command(CoreCommand::CancelUpdateDownload);
+    probe_gate.notify_one();
+
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        matches!(&s.update, UpdateUiState::Available { .. })
+    })
+    .await;
+
+    // Wait for cancelled DownloadReadyToPrepare handler to remove the staged run-* directory.
+    let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining_run_dirs = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("run-"))
+            })
+            .count();
+        if remaining_run_dirs == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "cancelled DownloadReadyToPrepare must clean up staged run-* directory"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        installer.prepare_calls().is_empty(),
+        "prepare_update must never be called after CancelUpdateDownload won the race"
+    );
+    assert_eq!(installer.restart_notifications(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn double_submit_auth_during_slow_pre_login_check_sets_authenticating_and_ignores_duplicate()
+{
+    let tmp = TempDirGuard::new("rudis-i6-double-submit");
+    let artifact = b"update-artifact-i6".to_vec();
+
+    let server = Arc::new(MockUpdateServer::new("I6 Auth Server"));
+    let login_manifest_started = Arc::new(Notify::new());
+    let login_manifest_gate = Arc::new(Notify::new());
+    server.set_manifest(ManifestBehavior::GatedNotFound {
+        started: Arc::clone(&login_manifest_started),
+        gate: Arc::clone(&login_manifest_gate),
+    });
+    let url = spawn_server(Arc::clone(&server)).await;
+
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockMediaEngine::new()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig {
+            ws_backoff: fast_backoff(),
+            default_server_url: None,
+            current_version: AppVersion::new(0, 1, 0),
+            target_platform: "linux-x86_64".to_string(),
+            update_installer: Arc::new(MockUpdateInstaller::new(
+                tmp.path().to_path_buf(),
+                CoreUpdateTargetAccess::Writable,
+            )),
+            ..CoreRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Part A: Login sets AuthPhase::Authenticating before pre-login manifest finishes,
+    // and a duplicate Login submitted during that check is ignored.
+    runtime.send_command(CoreCommand::Login {
+        server_url: url.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    tokio::time::timeout(Duration::from_secs(3), login_manifest_started.notified())
+        .await
+        .expect("pre-login manifest check should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticating
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::Login {
+        server_url: url.clone(),
+        username: "alice".to_string(),
+        password: "pw".to_string(),
+    });
+    login_manifest_gate.notify_one();
+
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        server.login_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate Login must be ignored"
+    );
+
+    // Part B: Mandatory update block resets AuthPhase::Authenticating back to LoggedOut;
+    // subsequent double-submitted GuestLogin only executes once.
+    runtime.send_command(CoreCommand::Logout);
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+
+    let server_mandatory = Arc::new(MockUpdateServer::new("I6 Mandatory Server"));
+    let mand_started = Arc::new(Notify::new());
+    let mand_gate = Arc::new(Notify::new());
+    server_mandatory.set_manifest(ManifestBehavior::GatedJson {
+        started: Arc::clone(&mand_started),
+        gate: Arc::clone(&mand_gate),
+        manifest: make_manifest(
+            AppVersion::new(2, 0, 0),
+            Some(AppVersion::new(1, 0, 0)),
+            "linux-x86_64",
+            &artifact,
+        ),
+    });
+    let mand_url = spawn_server(Arc::clone(&server_mandatory)).await;
+
+    runtime.send_command(CoreCommand::GuestLogin {
+        server_url: mand_url,
+        display_name: "Guest".to_string(),
+        invite_code: None,
+    });
+    tokio::time::timeout(Duration::from_secs(3), mand_started.notified())
+        .await
+        .expect("mandatory pre-login manifest check should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticating
+    })
+    .await;
+
+    mand_gate.notify_one();
+    let blocked_snap = wait_for(
+        &runtime,
+        Duration::from_secs(3),
+        |s| matches!(&s.update, UpdateUiState::Available { info, .. } if info.mandatory),
+    )
+    .await;
+    assert_eq!(
+        blocked_snap.auth_phase,
+        AuthPhase::LoggedOut,
+        "mandatory block must reset auth_phase to LoggedOut"
+    );
+    assert_eq!(server_mandatory.guest_login_hits.load(Ordering::SeqCst), 0);
+
+    // Now submit GuestLogin twice to a server allowing login.
+    let guest_started = Arc::new(Notify::new());
+    let guest_gate = Arc::new(Notify::new());
+    server.set_manifest(ManifestBehavior::GatedNotFound {
+        started: Arc::clone(&guest_started),
+        gate: Arc::clone(&guest_gate),
+    });
+
+    runtime.send_command(CoreCommand::GuestLogin {
+        server_url: url.clone(),
+        display_name: "Guest".to_string(),
+        invite_code: None,
+    });
+    tokio::time::timeout(Duration::from_secs(3), guest_started.notified())
+        .await
+        .expect("guest pre-login manifest check should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticating
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::GuestLogin {
+        server_url: url,
+        display_name: "Guest".to_string(),
+        invite_code: None,
+    });
+    guest_gate.notify_one();
+
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        server.guest_login_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate GuestLogin must be ignored"
     );
 }

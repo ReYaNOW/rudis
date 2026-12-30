@@ -93,69 +93,9 @@ impl ManifestCache {
 
         let manifest_path = dir.join("manifest.json");
 
-        // Fast-path stat check (symlink_metadata does not follow symlinks).
-        let sym_meta = match tokio::fs::symlink_metadata(&manifest_path).await {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.clear().await;
-                return Err(AppError::new(
-                    ErrorCode::UpdatesNotConfigured,
-                    "update manifest not found",
-                ));
-            }
-            Err(err) => {
-                self.clear().await;
-                tracing::error!(
-                    error = %err,
-                    path = %manifest_path.display(),
-                    "failed to stat update manifest"
-                );
-                return Err(AppError::new(
-                    ErrorCode::UpdateManifestInvalid,
-                    "update manifest is unreadable",
-                ));
-            }
-        };
-
-        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-            self.clear().await;
-            tracing::error!(
-                path = %manifest_path.display(),
-                "update manifest is not a regular file"
-            );
-            return Err(AppError::new(
-                ErrorCode::UpdateManifestInvalid,
-                "update manifest is invalid",
-            ));
-        }
-
-        let stat_meta = match ManifestMeta::from_metadata(&sym_meta) {
-            Ok(meta) => meta,
-            Err(err) => {
-                self.clear().await;
-                tracing::error!(
-                    error = %err,
-                    path = %manifest_path.display(),
-                    "failed to read update manifest metadata"
-                );
-                return Err(AppError::new(
-                    ErrorCode::UpdateManifestInvalid,
-                    "update manifest metadata is unreadable",
-                ));
-            }
-        };
-
-        {
-            let guard = self.inner.read().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.meta == stat_meta
-            {
-                return Ok(Arc::clone(cached));
-            }
-        }
-
-        // Slow-path: open with O_NOFOLLOW, verify via fstat, read, parse, and validate
-        // strictly outside the write lock.
+        // Open with O_NOFOLLOW | O_NONBLOCK and verify via fstat before checking the cache,
+        // so permission revocation (e.g. chmod 000), symlink swaps, or non-regular files
+        // always invalidate the cache instead of hitting a stale metadata entry.
         let file = match open_no_follow(&manifest_path).await {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -224,6 +164,15 @@ impl ManifestCache {
                 ));
             }
         };
+
+        {
+            let guard = self.inner.read().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.meta == fd_meta
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
 
         let mut raw = Vec::with_capacity(
             usize::try_from(fd_metadata.len())
@@ -515,7 +464,7 @@ async fn open_no_follow(path: &Path) -> std::io::Result<File> {
     {
         let mut opts = tokio::fs::OpenOptions::new();
         opts.read(true);
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         opts.open(path).await
     }
     #[cfg(not(unix))]

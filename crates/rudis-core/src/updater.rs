@@ -24,6 +24,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ARTIFACT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
 const FALLBACK_ARTIFACT_FILENAME: &str = "update-artifact.bin";
+const FALLBACK_INSTALLER_FILENAME: &str = "update-installer.exe";
 
 /// Outcome of fetching `GET /api/v1/updates/manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -582,6 +583,14 @@ fn extract_safe_filename(url: &Url) -> String {
     {
         return last.to_owned();
     }
+    if url
+        .path()
+        .as_bytes()
+        .last_chunk::<4>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+    {
+        return FALLBACK_INSTALLER_FILENAME.to_owned();
+    }
     FALLBACK_ARTIFACT_FILENAME.to_owned()
 }
 
@@ -597,4 +606,43 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_safe_filename_preserves_exe_extension_on_fallback() {
+        let valid = Url::parse("https://cdn.example.com/Rudis-0.2.0-setup.exe").unwrap();
+        assert_eq!(extract_safe_filename(&valid), "Rudis-0.2.0-setup.exe");
+
+        let encoded_space = Url::parse("https://cdn.example.com/Rudis%200.2.0-setup.exe").unwrap();
+        assert_eq!(
+            extract_safe_filename(&encoded_space),
+            FALLBACK_INSTALLER_FILENAME
+        );
+
+        let plus_upper = Url::parse("https://cdn.example.com/Rudis+0.2.0-setup.EXE").unwrap();
+        assert_eq!(
+            extract_safe_filename(&plus_upper),
+            FALLBACK_INSTALLER_FILENAME
+        );
+
+        let long_name = format!("https://cdn.example.com/{}-setup.exe", "a".repeat(130));
+        let long_url = Url::parse(&long_name).unwrap();
+        assert_eq!(
+            extract_safe_filename(&long_url),
+            FALLBACK_INSTALLER_FILENAME
+        );
+
+        let non_exe = Url::parse("https://cdn.example.com/Rudis%200.2.0.zip").unwrap();
+        assert_eq!(extract_safe_filename(&non_exe), FALLBACK_ARTIFACT_FILENAME);
+
+        let empty_path = Url::parse("https://cdn.example.com/").unwrap();
+        assert_eq!(
+            extract_safe_filename(&empty_path),
+            FALLBACK_ARTIFACT_FILENAME
+        );
+    }
 }

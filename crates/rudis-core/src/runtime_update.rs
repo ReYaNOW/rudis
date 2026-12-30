@@ -1,6 +1,6 @@
 //! Auto-update lifecycle integration for [`CoreWorker`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,9 +117,11 @@ pub(super) enum UpdateBgEvent {
         download_id: u64,
         info: UpdateOfferView,
     },
-    DownloadInstalling {
+    DownloadReadyToPrepare {
         download_id: u64,
         info: UpdateOfferView,
+        staged_path: PathBuf,
+        install_mode: InstallMode,
     },
     DownloadManualAction {
         download_id: u64,
@@ -671,12 +673,74 @@ impl CoreWorker {
                 self.set_update_state(UpdateUiState::Verifying { info });
                 self.commit();
             }
-            UpdateBgEvent::DownloadInstalling { download_id, info } => {
+            UpdateBgEvent::DownloadReadyToPrepare {
+                download_id,
+                info,
+                staged_path,
+                install_mode,
+            } => {
                 if download_id != self.update.download_id || !self.update.download_active {
+                    if let Some(run_dir) = staged_path.parent().map(Path::to_path_buf) {
+                        tokio::spawn(async move {
+                            let _ = tokio::fs::remove_dir_all(run_dir).await;
+                        });
+                    }
                     return;
                 }
-                self.set_update_state(UpdateUiState::Installing { info });
-                self.commit();
+                match install_mode {
+                    InstallMode::ManualArchive { install_dir } => {
+                        self.update.download_active = false;
+                        self.update.download_cancel = None;
+                        let message = format!(
+                            "Недостаточно прав для записи в {}. Архив проверен и сохранён — установите обновление вручную.",
+                            install_dir.display()
+                        );
+                        self.set_update_state(UpdateUiState::ManualActionRequired {
+                            info,
+                            message,
+                            archive_path: Some(staged_path.to_string_lossy().into_owned()),
+                        });
+                        self.commit();
+                    }
+                    InstallMode::Prepare(kind) => {
+                        self.set_update_state(UpdateUiState::Installing { info: info.clone() });
+                        self.commit();
+
+                        let version = info.latest_version.clone();
+                        let installer = Arc::clone(&self.config.update_installer);
+                        let tx = self.update.bg_event_tx.clone();
+                        tokio::spawn(async move {
+                            let prepare_res = tokio::task::spawn_blocking(move || {
+                                installer.prepare_update(&staged_path, kind, &version)
+                            })
+                            .await;
+
+                            match prepare_res {
+                                Ok(Ok(prepared)) => {
+                                    let _ = tx.send(UpdateBgEvent::DownloadPrepared {
+                                        download_id,
+                                        info,
+                                        prepared,
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = tx.send(UpdateBgEvent::DownloadFailed {
+                                        download_id,
+                                        info,
+                                        message: err.to_string(),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(UpdateBgEvent::DownloadFailed {
+                                        download_id,
+                                        info,
+                                        message: format!("Ошибка установки обновления: {err}"),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
             }
             UpdateBgEvent::DownloadManualAction {
                 download_id,
@@ -1128,58 +1192,12 @@ impl CoreWorker {
                 download_id,
                 info: info.clone(),
             });
-
-            match install_mode {
-                InstallMode::ManualArchive { install_dir } => {
-                    let message = format!(
-                        "Недостаточно прав для записи в {}. Архив проверен и сохранён — установите обновление вручную.",
-                        install_dir.display()
-                    );
-                    let _ = tx.send(UpdateBgEvent::DownloadManualAction {
-                        download_id,
-                        info,
-                        message,
-                        archive_path: Some(staged_path.to_string_lossy().into_owned()),
-                    });
-                }
-                InstallMode::Prepare(kind) => {
-                    let _ = tx.send(UpdateBgEvent::DownloadInstalling {
-                        download_id,
-                        info: info.clone(),
-                    });
-                    let version = info.latest_version.clone();
-                    let prepare_path = staged_path.clone();
-                    let installer_for_prepare = Arc::clone(&installer);
-                    let prepare_res = tokio::task::spawn_blocking(move || {
-                        installer_for_prepare.prepare_update(&prepare_path, kind, &version)
-                    })
-                    .await;
-
-                    match prepare_res {
-                        Ok(Ok(prepared)) => {
-                            let _ = tx.send(UpdateBgEvent::DownloadPrepared {
-                                download_id,
-                                info,
-                                prepared,
-                            });
-                        }
-                        Ok(Err(err)) => {
-                            let _ = tx.send(UpdateBgEvent::DownloadFailed {
-                                download_id,
-                                info,
-                                message: err.to_string(),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(UpdateBgEvent::DownloadFailed {
-                                download_id,
-                                info,
-                                message: format!("Ошибка установки обновления: {err}"),
-                            });
-                        }
-                    }
-                }
-            }
+            let _ = tx.send(UpdateBgEvent::DownloadReadyToPrepare {
+                download_id,
+                info,
+                staged_path,
+                install_mode,
+            });
         });
     }
 
@@ -1330,7 +1348,7 @@ impl CoreWorker {
     }
 }
 
-enum InstallMode {
+pub(super) enum InstallMode {
     Prepare(CoreStagedArtifactKind),
     ManualArchive { install_dir: PathBuf },
 }

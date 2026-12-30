@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -164,18 +165,35 @@ def build_binaries(
     return executable, media_worker
 
 
+def linux_arch_label(target: str | None = None) -> str:
+    if target is not None:
+        if target.startswith("x86_64-"):
+            return "linux-x86_64"
+        if target.startswith("aarch64-"):
+            return "linux-aarch64"
+        raise BuildError(f"unsupported Linux target architecture: {target}")
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "linux-x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "linux-aarch64"
+    raise BuildError(f"unsupported Linux host architecture: {machine or 'unknown'}")
+
+
 def package_archive(
     executable: Path,
     media_worker: Path,
     version: str,
     *,
+    target: str | None = None,
     output_dir: Path = DIST_DIR,
 ) -> Path:
     if not executable.is_file():
         raise BuildError(f"executable not found: {executable}")
     if not media_worker.is_file():
         raise BuildError(f"media worker executable not found: {media_worker}")
-    root_name = f"{APP_NAME}-{version}-linux-x86_64"
+    arch_label = linux_arch_label(target)
+    root_name = f"{APP_NAME}-{version}-{arch_label}"
     archive = output_dir / f"{root_name}.zip"
     archive.parent.mkdir(parents=True, exist_ok=True)
     if archive.exists():
@@ -249,7 +267,11 @@ def self_test() -> None:
         dist_root = root / "dist"
 
         archive = package_archive(
-            fake_exe, fake_worker, version, output_dir=dist_root
+            fake_exe,
+            fake_worker,
+            version,
+            target=DEFAULT_TARGET,
+            output_dir=dist_root,
         )
         root_name = f"{APP_NAME}-{version}-linux-x86_64"
         expected_name = f"{root_name}.zip"
@@ -278,6 +300,48 @@ def self_test() -> None:
                 raise BuildError(
                     f"Linux archive permissions expected 0o644, got {oct(zip_mode)}"
                 )
+
+        # Explicit aarch64 target must label the archive as linux-aarch64.
+        aarch64_archive = package_archive(
+            fake_exe,
+            fake_worker,
+            version,
+            target="aarch64-unknown-linux-gnu",
+            output_dir=dist_root,
+        )
+        aarch64_root = f"{APP_NAME}-{version}-linux-aarch64"
+        if (
+            aarch64_archive.name != f"{aarch64_root}.zip"
+            or not aarch64_archive.is_file()
+        ):
+            raise BuildError(
+                f"unexpected aarch64 Linux archive path: {aarch64_archive}"
+            )
+        with zipfile.ZipFile(aarch64_archive, "r") as zf:
+            aarch64_names = set(zf.namelist())
+            expected_aarch64_entries = {
+                f"{aarch64_root}/{BIN_NAME}",
+                f"{aarch64_root}/{MEDIA_WORKER_BIN_NAME}",
+            }
+            if aarch64_names != expected_aarch64_entries:
+                raise BuildError(
+                    f"aarch64 Linux archive entries mismatch: got {aarch64_names!r}, "
+                    f"expected {expected_aarch64_entries!r}"
+                )
+
+        # Unsupported target must fail explicitly.
+        try:
+            package_archive(
+                fake_exe,
+                fake_worker,
+                version,
+                target="riscv64gc-unknown-linux-gnu",
+                output_dir=dist_root,
+            )
+        except BuildError:
+            pass
+        else:
+            raise BuildError("expected BuildError for unsupported Linux target")
 
         # Negative cases: missing main executable or missing media worker must fail.
         for bad_exe, bad_worker in (
@@ -378,7 +442,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     archive = None
     if plan.package:
-        archive = package_archive(executable, media_worker, version)
+        archive = package_archive(
+            executable, media_worker, version, target=args.target
+        )
         log(f"Linux archive SHA-256: {artifact_digest(archive)}")
     artifacts = BuildArtifacts(
         executable=executable,
