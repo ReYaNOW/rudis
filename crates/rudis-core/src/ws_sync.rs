@@ -342,8 +342,6 @@ impl WsSyncClient {
         };
 
         *attempt = 0;
-        let _ = event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Connected));
-
         self.handle_hello_ack(cursors, hello_ack, event_tx).await;
 
         loop {
@@ -521,6 +519,10 @@ impl WsSyncClient {
             removed_chat_ids: plan.removed_chat_ids,
             resync_chat_ids: plan.resync_chat_ids.clone(),
         });
+        // Emit `Connected` after `HelloAck` so `CoreWorker` always reconciles initial
+        // server state (including `active_calls`) before callers observing `Connected`
+        // can send commands such as `JoinCall`.
+        let _ = event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Connected));
 
         if plan.resync_chat_ids.is_empty() {
             return;
