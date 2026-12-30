@@ -9,6 +9,8 @@ pub mod auth_screen;
 pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_overlays;
+pub mod emoji_catalog;
+pub mod gif_emoji_picker;
 pub mod members_search;
 pub mod scroll;
 pub mod settings_modal;
@@ -32,10 +34,14 @@ pub use call_panel::{
     IncomingCallLayout, VideoTexturePool, VolumePopoverState, active_group_banner_summary,
 };
 pub use chat_feed::{
-    ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, HoverActionHit,
-    HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS,
-    can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
+    ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
+    HoverActionHit, HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock,
+    VENDORED_EMOJIS, can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
     parse_message_blocks,
+};
+pub use gif_emoji_picker::{
+    EMOJI_CATALOG, EmojiCategory, EmojiMeta, GifCardHit, GifEmojiPickerLayout, GifEmojiPickerState,
+    GifSubTab, PickerTab, RECENT_EMOJIS_MAX, update_recent_emojis,
 };
 pub use members_search::{
     ActiveModal, MEMBERS_PANEL_WIDTH_DP, MemberRowAction, MembersPanelLayout, MembersSearchState,
@@ -452,6 +458,7 @@ impl UiApp {
         self.settings_modal.admin_users_scroll.settle();
         self.chat_feed.scroll.settle();
         self.chat_feed.composer.settle_animations();
+        self.chat_feed.picker.settle_animations();
         self.sidebar.scroll.settle();
         self.members_search.members_scroll.settle();
         self.members_search.search_scroll.settle();
@@ -476,6 +483,7 @@ impl UiApp {
         }
         self.sidebar.search_input.is_focused()
             || self.chat_feed.composer.is_focused()
+            || self.chat_feed.is_picker_search_focused()
             || self.members_search.search_input.is_focused()
             || self.members_search.title_input.is_focused()
             || self.members_search.user_filter_input.is_focused()
@@ -648,8 +656,7 @@ impl UiApp {
                     let vw = self.viewport.width_dp();
                     if self.resizing_left {
                         let max_sidebar = if members_rect.w > 0.0 {
-                            (vw - CENTER_MIN_W - members_rect.w)
-                                .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+                            (vw - CENTER_MIN_W - members_rect.w).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
                         } else {
                             (vw - CENTER_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
                         };
@@ -981,9 +988,8 @@ impl UiApp {
             return;
         };
         let on_left = (x - sidebar_rect.right()).abs() < RESIZE_HIT_HALF_W;
-        let on_right = !on_left
-            && members_rect.w > 0.0
-            && (x - members_rect.x).abs() < RESIZE_HIT_HALF_W;
+        let on_right =
+            !on_left && members_rect.w > 0.0 && (x - members_rect.x).abs() < RESIZE_HIT_HALF_W;
         self.hover_resize_left = self.resizing_left || on_left;
         self.hover_resize_right = self.resizing_right || on_right;
     }
@@ -1014,7 +1020,7 @@ impl UiApp {
                 (sw, mw)
             }
         } else {
-            let max_sidebar = (vw - CENTER_MIN_W).max(SIDEBAR_MIN_W).min(SIDEBAR_MAX_W);
+            let max_sidebar = (vw - CENTER_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
             (raw_sidebar.min(max_sidebar), 0.0)
         };
         let center_w = (vw - sidebar_w - members_w).max(CENTER_MIN_W.min(vw));

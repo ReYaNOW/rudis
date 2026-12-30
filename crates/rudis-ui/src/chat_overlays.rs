@@ -9,7 +9,8 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use url::Url;
 use uuid::Uuid;
 
-use crate::chat_feed::{ChatFeedLayout, EmojiPickerTarget, HoverActionKind};
+use crate::chat_feed::{ChatFeedLayout, HoverActionKind};
+use crate::gif_emoji_picker::draw_composer_gif_button;
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, draw_icon_pill_sized};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, TextInput, apply_pointer_cursor, apply_text_cursor,
@@ -29,6 +30,7 @@ pub(crate) enum ChatButton {
     Attach,
     AttachPhoto,
     AttachFile,
+    Gif,
     Emoji,
     BannerClose,
     ViewerSave,
@@ -58,6 +60,7 @@ pub(crate) fn hit_chat_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option
     }
     for (r, btn) in [
         (layout.attach_btn_rect, ChatButton::Attach),
+        (layout.gif_btn_rect, ChatButton::Gif),
         (layout.emoji_btn_rect, ChatButton::Emoji),
     ] {
         if rect_contains(r, x, y) {
@@ -698,73 +701,6 @@ pub(crate) fn render_attach_menu(
     );
 }
 
-pub(crate) fn render_emoji_picker(
-    layout: &mut ChatFeedLayout,
-    hovered_emoji: Option<usize>,
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    target: EmojiPickerTarget,
-    viewport: Viewport,
-) {
-    let s = safe_scale(viewport.scale);
-    let cols = 8usize;
-    let rows = 8usize;
-    let cell = 40.0;
-    let pad = 12.0;
-    let header_h = 28.0;
-    let pw = cols as f32 * cell + pad * 2.0;
-    let ph = header_h + rows as f32 * cell + pad * 2.0;
-
-    let anchor = layout.emoji_btn_rect;
-    let px = (anchor.right() - pw).clamp(12.0, (viewport.width_dp() - pw - 12.0).max(12.0));
-    let py = (anchor.y - ph - 8.0).clamp(12.0, (viewport.height_dp() - ph - 12.0).max(12.0));
-    let card = snap_rect(Rect::new(px, py, pw, ph), s);
-    draw_card_with_fill(list, card, 12.0, palette::SURFACE, palette::BORDER, s);
-
-    let title = match target {
-        EmojiPickerTarget::Composer => "Эмодзи",
-        EmojiPickerTarget::Reaction { .. } => "Реакция",
-    };
-    let mut tp = Paragraph::new(Wrap::Words);
-    tp.push(title, TextStyle::sans_bold(12.5, palette::TEXT_SECONDARY));
-    tp.layout(ts, pw - pad * 2.0, s);
-    ts.draw_paragraph(
-        list,
-        &tp,
-        snap_dp(card.x + pad, s),
-        snap_dp(card.y + 8.0, s),
-    );
-
-    layout.emoji_picker_rect = Some(card);
-    layout.emoji_cells.clear();
-    let grid_x = card.x + pad;
-    let grid_y = card.y + pad + header_h - 4.0;
-
-    for (idx, &emoji) in VENDORED_EMOJIS.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let cr = snap_rect(
-            Rect::new(
-                grid_x + col as f32 * cell,
-                grid_y + row as f32 * cell,
-                cell,
-                cell,
-            ),
-            s,
-        );
-        if hovered_emoji == Some(idx) {
-            list.rounded_rect(cr, [6.0; 4], Color::hex(0x3E4152));
-        }
-        let mut ep = Paragraph::new(Wrap::Words);
-        ep.push(emoji, TextStyle::sans(24.0, palette::TEXT));
-        ep.layout(ts, cell, s);
-        let ex = round_px(cr.x + (cr.w - ep.max_line_width_px() / s) * 0.5, s) / s;
-        let ey = round_px(cr.y + (cr.h - ep.height_px() as f32 / s) * 0.5, s) / s;
-        ts.draw_paragraph(list, &ep, ex, ey);
-        layout.emoji_cells.push((emoji, cr));
-    }
-}
-
 pub(crate) fn render_image_viewer_shell(
     layout: &mut ChatFeedLayout,
     hovered_btn: Option<ChatButton>,
@@ -989,6 +925,7 @@ pub(crate) struct ComposerRenderState<'a> {
     pub reply_to: Option<Uuid>,
     pub editing_message_id: Option<Uuid>,
     pub attach_menu_open: bool,
+    pub gif_picker_open: bool,
     pub emoji_picker_open: bool,
     pub hovered_btn: Option<ChatButton>,
 }
@@ -1096,12 +1033,22 @@ pub(crate) fn render_composer_bar(
         ),
         s,
     );
+    let gif_r = snap_rect(
+        Rect::new(
+            emoji_r.x - gap - icon_btn_sz,
+            icon_btn_y,
+            icon_btn_sz,
+            icon_btn_sz,
+        ),
+        s,
+    );
     let input_x = attach_r.right() + gap;
-    let input_w = (emoji_r.x - gap - input_x).max(80.0);
+    let input_w = (gif_r.x - gap - input_x).max(80.0);
     let input_r = snap_rect(Rect::new(input_x, input_top, input_w, input_h), s);
 
     state.layout.attach_btn_rect = attach_r;
     state.layout.composer_input_rect = input_r;
+    state.layout.gif_btn_rect = gif_r;
     state.layout.emoji_btn_rect = emoji_r;
 
     let attach_hovered = state.attach_menu_open || state.hovered_btn == Some(ChatButton::Attach);
@@ -1123,6 +1070,14 @@ pub(crate) fn render_composer_bar(
         },
     );
     state.composer.render(list, ts, input_r, s);
+    draw_composer_gif_button(
+        list,
+        ts,
+        gif_r,
+        state.gif_picker_open,
+        state.hovered_btn == Some(ChatButton::Gif),
+        s,
+    );
     let emoji_hovered = state.emoji_picker_open || state.hovered_btn == Some(ChatButton::Emoji);
     draw_icon_pill_sized(
         list,
@@ -1163,7 +1118,11 @@ pub(crate) fn chat_feed_desired_cursor(
         apply_pointer_cursor(rect, pointer, false, &mut cursor);
     }
     apply_text_cursor(layout.composer_input_rect, pointer, &mut cursor);
-    for rect in [layout.attach_btn_rect, layout.emoji_btn_rect] {
+    for rect in [
+        layout.attach_btn_rect,
+        layout.gif_btn_rect,
+        layout.emoji_btn_rect,
+    ] {
         apply_pointer_cursor(rect, pointer, false, &mut cursor);
     }
     if pointer.is_some_and(|(x, y)| rect_contains(layout.feed_viewport_rect, x, y)) {
@@ -1175,6 +1134,9 @@ pub(crate) fn chat_feed_desired_cursor(
         }
         for (_, _, rect) in &layout.reaction_hits {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for hit in &layout.gif_star_hits {
+            apply_pointer_cursor(hit.rect, pointer, false, &mut cursor);
         }
         for (_, rect) in &layout.image_hits {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);

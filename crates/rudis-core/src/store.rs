@@ -8,8 +8,9 @@ use chrono::{DateTime, Utc};
 use rudis_media::{DecodedRgba, MediaError};
 use rudis_proto::{
     AdminOverviewDto, AttachmentDto, AttachmentKind, AuthResponse, CallSummaryDto, ChatDto,
-    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, MessageDto,
-    MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, UserDto, UserSummaryDto,
+    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, FavoriteGifDto, GifItemDto,
+    InviteDto, MessageDto, MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame,
+    UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,8 +20,8 @@ use crate::http_client::{HttpClient, SessionTokens};
 use crate::traits::{SecretStore, StateStorage, StorageError};
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, ChatSummaryView,
-    ClientSettingsView, ConnectionQuality, IncomingCallState, OutboxItemView, OutboxStatus,
-    UpdateUiState, WsConnectionState,
+    ClientSettingsView, ConnectionQuality, GifPreviewState, IncomingCallState, OutboxItemView,
+    OutboxStatus, UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -30,6 +31,8 @@ pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of simultaneously cached decoded images.
 pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
+/// Maximum number of simultaneously cached GIF picker preview states.
+pub const MAX_GIF_PREVIEW_COUNT: usize = 120;
 /// Key under which the serialized session refresh token is stored in [`SecretStore`].
 pub const SESSION_SECRET_KEY: &str = "rudis_session_v1";
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
@@ -350,6 +353,63 @@ impl DecodedImageLru {
     }
 }
 
+/// Bounded in-memory LRU cache for GIF picker preview states (≤ 120 entries).
+#[derive(Clone, Debug)]
+struct GifPreviewCache {
+    entries: HashMap<String, (GifPreviewState, u64)>,
+    clock: u64,
+    max_count: usize,
+}
+
+impl Default for GifPreviewCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            max_count: MAX_GIF_PREVIEW_COUNT,
+        }
+    }
+}
+
+impl GifPreviewCache {
+    fn insert(&mut self, key: String, state: GifPreviewState) {
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(key.clone(), (state, self.clock));
+
+        while self.entries.len() > self.max_count {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = oldest else {
+                break;
+            };
+            self.entries.remove(&evict_key);
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&GifPreviewState> {
+        self.entries.get(key).map(|(state, _)| state)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn as_map(&self) -> HashMap<String, GifPreviewState> {
+        self.entries
+            .iter()
+            .map(|(k, (state, _))| (k.clone(), state.clone()))
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Core client state store shared between network sync, outbox, cache, and UI snapshots.
 #[derive(Debug)]
 pub struct AppState {
@@ -398,6 +458,14 @@ pub struct AppState {
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
     pub update: UpdateUiState,
+    pub gif_configured: bool,
+    pub gif_loading: bool,
+    pub gif_error: Option<String>,
+    pub gif_query: String,
+    pub gif_items: Vec<GifItemDto>,
+    pub gif_favorites: Vec<FavoriteGifDto>,
+    pub gif_favorites_loaded: bool,
+    gif_previews: GifPreviewCache,
 }
 
 impl Default for AppState {
@@ -456,6 +524,14 @@ impl AppState {
             secret_store_warning: None,
             online_user_ids: HashSet::new(),
             update: UpdateUiState::Idle,
+            gif_configured: true,
+            gif_loading: false,
+            gif_error: None,
+            gif_query: String::new(),
+            gif_items: Vec::new(),
+            gif_favorites: Vec::new(),
+            gif_favorites_loaded: false,
+            gif_previews: GifPreviewCache::default(),
         }
     }
 
@@ -577,6 +653,14 @@ impl AppState {
         self.last_created_invite_plaintext = None;
         self.secret_store_warning = None;
         self.online_user_ids.clear();
+        self.gif_configured = true;
+        self.gif_loading = false;
+        self.gif_error = None;
+        self.gif_query.clear();
+        self.gif_items.clear();
+        self.gif_favorites.clear();
+        self.gif_favorites_loaded = false;
+        self.gif_previews.clear();
         self.bump_revision();
     }
 
@@ -723,6 +807,24 @@ impl AppState {
     #[must_use]
     pub fn decoded_image_count(&self) -> usize {
         self.decoded_images.entries.len()
+    }
+
+    /// Looks up the cached GIF preview state for `key`.
+    #[must_use]
+    pub fn gif_preview_state(&self, key: &str) -> Option<&GifPreviewState> {
+        self.gif_previews.get(key)
+    }
+
+    /// Updates the bounded GIF preview cache (≤ [`MAX_GIF_PREVIEW_COUNT`] entries).
+    pub fn set_gif_preview(&mut self, key: String, state: GifPreviewState) {
+        self.gif_previews.insert(key, state);
+        self.bump_revision();
+    }
+
+    /// Returns the number of cached GIF preview entries.
+    #[must_use]
+    pub fn gif_preview_count(&self) -> usize {
+        self.gif_previews.len()
     }
 
     /// Returns the total unread count across all chats.
@@ -1102,6 +1204,14 @@ impl AppState {
             secret_store_warning: self.secret_store_warning.clone(),
             online_user_ids: self.online_user_ids.clone(),
             update: self.update.clone(),
+            gif_configured: self.gif_configured,
+            gif_loading: self.gif_loading,
+            gif_error: self.gif_error.clone(),
+            gif_query: self.gif_query.clone(),
+            gif_items: self.gif_items.clone(),
+            gif_favorites: self.gif_favorites.clone(),
+            gif_favorites_loaded: self.gif_favorites_loaded,
+            gif_previews: self.gif_previews.as_map(),
         }
     }
 
@@ -1311,5 +1421,59 @@ fn format_last_message_preview(
         format!("{name}: {content}")
     } else {
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::InMemorySecretStore;
+
+    #[test]
+    fn gif_preview_cache_evicts_oldest_above_limit() {
+        let mut state = AppState::new();
+        assert!(state.gif_configured);
+        assert_eq!(state.gif_preview_count(), 0);
+
+        for i in 0..(MAX_GIF_PREVIEW_COUNT + 5) {
+            state.set_gif_preview(format!("k{i}"), GifPreviewState::Loading);
+        }
+        assert_eq!(state.gif_preview_count(), MAX_GIF_PREVIEW_COUNT);
+        assert!(state.gif_preview_state("k0").is_none());
+        assert!(state.gif_preview_state("k4").is_none());
+        assert_eq!(
+            state.gif_preview_state("k5"),
+            Some(&GifPreviewState::Loading)
+        );
+        let last_key = format!("k{}", MAX_GIF_PREVIEW_COUNT + 4);
+        assert_eq!(
+            state.gif_preview_state(&last_key),
+            Some(&GifPreviewState::Loading)
+        );
+
+        let snap = state.snapshot();
+        assert_eq!(snap.gif_previews.len(), MAX_GIF_PREVIEW_COUNT);
+        assert!(snap.gif_configured);
+
+        // Updating an existing key refreshes its recency and keeps size bounded.
+        state.set_gif_preview("k5".to_string(), GifPreviewState::Failed("err".into()));
+        state.set_gif_preview("k_extra".to_string(), GifPreviewState::Loading);
+        assert_eq!(state.gif_preview_count(), MAX_GIF_PREVIEW_COUNT);
+        assert_eq!(
+            state.gif_preview_state("k5"),
+            Some(&GifPreviewState::Failed("err".into()))
+        );
+        assert!(state.gif_preview_state("k6").is_none());
+
+        // Logout resets GIF state and preview cache.
+        state.gif_configured = false;
+        state.gif_query = "cats".to_string();
+        state.gif_favorites_loaded = true;
+        let secrets = InMemorySecretStore::new();
+        state.clear_local_session(&secrets);
+        assert!(state.gif_configured);
+        assert!(state.gif_query.is_empty());
+        assert!(!state.gif_favorites_loaded);
+        assert_eq!(state.gif_preview_count(), 0);
     }
 }

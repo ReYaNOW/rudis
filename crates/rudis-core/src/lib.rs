@@ -40,7 +40,8 @@ pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
     AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
-    MAX_DECODED_IMAGE_COUNT, OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
+    MAX_DECODED_IMAGE_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, SECRET_STORE_WARNING,
+    SESSION_SECRET_KEY, StoredSession,
 };
 pub use traits::{
     BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess,
@@ -52,8 +53,9 @@ pub use traits::{
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
-    ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, IncomingCallState,
-    OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState, WsConnectionState,
+    ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, GifPreviewState,
+    IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState,
+    WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,

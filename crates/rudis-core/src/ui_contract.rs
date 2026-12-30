@@ -10,7 +10,8 @@ use rudis_media::DecodedRgba;
 use rudis_proto::{
     AdminOverviewDto, AttachmentDto, AttachmentUploadMode, CallKind, CallParticipantState,
     CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateInviteRequest,
-    InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+    FavoriteGifDto, GifItemDto, InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest,
+    UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -91,6 +92,16 @@ pub enum AttachmentLoadState {
     Failed(String),
 }
 
+/// Download/decode lifecycle state for a GIF picker preview thumbnail.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GifPreviewState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Arc<DecodedRgba>),
+    Failed(String),
+}
+
 /// Per-participant state inside the active call panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallParticipantView {
@@ -157,6 +168,8 @@ pub struct ClientSettingsView {
     pub sidebar_width_dp: Option<f32>,
     #[serde(default)]
     pub members_width_dp: Option<f32>,
+    #[serde(default)]
+    pub recent_emojis: Vec<String>,
 }
 
 impl Default for ClientSettingsView {
@@ -174,6 +187,7 @@ impl Default for ClientSettingsView {
             peer_volumes: HashMap::new(),
             sidebar_width_dp: None,
             members_width_dp: None,
+            recent_emojis: Vec::new(),
         }
     }
 }
@@ -235,7 +249,7 @@ pub enum UpdateUiState {
 }
 
 /// Complete immutable snapshot of client state consumed by `rudis-ui`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AppStateSnapshot {
     pub revision: u64,
     pub auth_phase: AuthPhase,
@@ -280,6 +294,72 @@ pub struct AppStateSnapshot {
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
     pub update: UpdateUiState,
+    pub gif_configured: bool,
+    pub gif_loading: bool,
+    pub gif_error: Option<String>,
+    pub gif_query: String,
+    pub gif_items: Vec<GifItemDto>,
+    pub gif_favorites: Vec<FavoriteGifDto>,
+    pub gif_favorites_loaded: bool,
+    pub gif_previews: HashMap<String, GifPreviewState>,
+}
+
+impl Default for AppStateSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            auth_phase: AuthPhase::default(),
+            restoring_session: false,
+            ws_state: WsConnectionState::default(),
+            server_url: String::new(),
+            server_info: None,
+            auth_error: None,
+            status_banner: None,
+            me: None,
+            directory_users: Vec::new(),
+            chats: Vec::new(),
+            selected_chat_id: None,
+            chat_members: HashMap::new(),
+            messages: Vec::new(),
+            has_older_messages: false,
+            has_newer_messages: false,
+            outbox: Vec::new(),
+            pending_uploads: Vec::new(),
+            search_results: Vec::new(),
+            around_seq: None,
+            decoded_images: HashMap::new(),
+            attachment_states: HashMap::new(),
+            active_calls_by_chat: HashMap::new(),
+            active_call: None,
+            incoming_call: None,
+            local_muted: false,
+            local_deafened: false,
+            local_mic_level: 0.0,
+            connection_quality: ConnectionQuality::default(),
+            livekit_degraded: false,
+            mic_test_active: false,
+            camera_preview_active: false,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            cameras: Vec::new(),
+            settings: ClientSettingsView::default(),
+            admin_overview: None,
+            admin_invites: Vec::new(),
+            admin_users: Vec::new(),
+            last_created_invite_plaintext: None,
+            secret_store_warning: None,
+            online_user_ids: HashSet::new(),
+            update: UpdateUiState::default(),
+            gif_configured: true,
+            gif_loading: false,
+            gif_error: None,
+            gif_query: String::new(),
+            gif_items: Vec::new(),
+            gif_favorites: Vec::new(),
+            gif_favorites_loaded: false,
+            gif_previews: HashMap::new(),
+        }
+    }
 }
 
 impl AppStateSnapshot {
@@ -415,6 +495,34 @@ pub enum CoreCommand {
     },
     RequestImagePreview {
         attachment_id: Uuid,
+    },
+
+    // GIF picker (Klipy proxy, favorites, previews & sending)
+    LoadGifTrending,
+    SearchGifs {
+        query: String,
+    },
+    LoadGifFavorites,
+    ToggleFavoriteGif {
+        gif_key: String,
+        title: String,
+        attachment_id: Option<Uuid>,
+        gif_url: String,
+        preview_url: String,
+        width: u32,
+        height: u32,
+    },
+    RequestGifPreview {
+        key: String,
+        url: Option<String>,
+        attachment_id: Option<Uuid>,
+    },
+    SendGif {
+        chat_id: Uuid,
+        gif_url: Option<String>,
+        attachment_id: Option<Uuid>,
+        title: Option<String>,
+        reply_to_id: Option<Uuid>,
     },
 
     // Calls, voice/video controls & devices

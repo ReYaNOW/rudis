@@ -1641,4 +1641,559 @@ mod tests {
         app.render(&mut list, &mut ts, &mut icons, vp);
         assert_eq!(app.desired_cursor(), UiCursor::EwResize);
     }
+
+    fn make_colored_gif_decoded(w: u32, h: u32, c0: [u8; 3], c1: [u8; 3]) -> Arc<DecodedRgba> {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let ty = y as f32 / (h.max(1) - 1).max(1) as f32;
+            for x in 0..w {
+                let tx = x as f32 / (w.max(1) - 1).max(1) as f32;
+                let t = (tx * 0.6 + ty * 0.4).clamp(0.0, 1.0);
+                let idx = ((y * w + x) * 4) as usize;
+                let stripe = if ((x / 12) + (y / 12)) % 2 == 0 {
+                    12i16
+                } else {
+                    -8i16
+                };
+                for ch in 0..3 {
+                    let base = c0[ch] as f32 * (1.0 - t) + c1[ch] as f32 * t;
+                    rgba[idx + ch] = (base as i16 + stripe).clamp(0, 255) as u8;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let frame0 = rudis_media::DecodedFrame {
+            rgba: rgba.clone(),
+            delay_ms: 100,
+        };
+        let frame1 = rudis_media::DecodedFrame {
+            rgba: rgba.clone(),
+            delay_ms: 100,
+        };
+        Arc::new(DecodedRgba {
+            w,
+            h,
+            has_alpha: false,
+            rgba,
+            frames: vec![frame0, frame1],
+        })
+    }
+
+    fn populate_test_gif_catalog(app: &mut UiApp) {
+        use rudis_core::ui_contract::GifPreviewState;
+        use rudis_proto::{FavoriteGifDto, GifItemDto};
+
+        let mut snap = app.snapshot().clone();
+        snap.gif_configured = true;
+        snap.gif_loading = false;
+        snap.gif_favorites_loaded = true;
+        let items = vec![
+            GifItemDto {
+                id: "klipy-cat".to_string(),
+                title: "Dancing Cat".to_string(),
+                gif_url: "https://media.klipy.example/cat.gif".to_string(),
+                preview_url: "https://media.klipy.example/cat-preview.gif".to_string(),
+                width: 320,
+                height: 200,
+            },
+            GifItemDto {
+                id: "klipy-party".to_string(),
+                title: "Party Parrot".to_string(),
+                gif_url: "https://media.klipy.example/party.gif".to_string(),
+                preview_url: "https://media.klipy.example/party-preview.gif".to_string(),
+                width: 320,
+                height: 200,
+            },
+            GifItemDto {
+                id: "klipy-rocket".to_string(),
+                title: "Rocket Launch".to_string(),
+                gif_url: "https://media.klipy.example/rocket.gif".to_string(),
+                preview_url: "https://media.klipy.example/rocket-preview.gif".to_string(),
+                width: 320,
+                height: 200,
+            },
+            GifItemDto {
+                id: "klipy-coffee".to_string(),
+                title: "Morning Coffee".to_string(),
+                gif_url: "https://media.klipy.example/coffee.gif".to_string(),
+                preview_url: "https://media.klipy.example/coffee-preview.gif".to_string(),
+                width: 320,
+                height: 200,
+            },
+        ];
+        snap.gif_previews.insert(
+            items[0].preview_url.clone(),
+            GifPreviewState::Ready(make_colored_gif_decoded(
+                160,
+                100,
+                [235, 95, 115],
+                [250, 175, 80],
+            )),
+        );
+        snap.gif_previews.insert(
+            items[1].preview_url.clone(),
+            GifPreviewState::Ready(make_colored_gif_decoded(
+                160,
+                100,
+                [72, 185, 145],
+                [65, 130, 235],
+            )),
+        );
+        snap.gif_previews.insert(
+            items[2].preview_url.clone(),
+            GifPreviewState::Ready(make_colored_gif_decoded(
+                160,
+                100,
+                [135, 92, 235],
+                [225, 85, 175],
+            )),
+        );
+        snap.gif_previews.insert(
+            items[3].preview_url.clone(),
+            GifPreviewState::Ready(make_colored_gif_decoded(
+                160,
+                100,
+                [215, 145, 70],
+                [115, 75, 55],
+            )),
+        );
+        snap.gif_favorites = vec![FavoriteGifDto {
+            gif_key: "klipy:klipy-cat".to_string(),
+            title: "Dancing Cat".to_string(),
+            attachment_id: None,
+            gif_url: items[0].gif_url.clone(),
+            preview_url: items[0].preview_url.clone(),
+            width: 320,
+            height: 200,
+            created_at: chrono::Utc::now(),
+        }];
+        snap.gif_items = items;
+        app.apply_snapshot(snap);
+    }
+
+    #[test]
+    fn gif_button_opens_picker_and_requests_trending_and_favorites() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, PickerTab, UiAction, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let gif_btn = app.chat_feed().layout().gif_btn_rect;
+        assert!(gif_btn.w >= 33.0 && gif_btn.h >= 33.0);
+
+        let actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: gif_btn.x + gif_btn.w * 0.5,
+            y_dp: gif_btn.y + gif_btn.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(
+            app.chat_feed().emoji_picker,
+            Some(EmojiPickerTarget::Composer)
+        );
+        assert_eq!(app.chat_feed().picker.active_tab, PickerTab::Gifs);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadGifTrending))),
+            "opening GIF picker should dispatch LoadGifTrending"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::LoadGifFavorites))),
+            "opening GIF picker should dispatch LoadGifFavorites"
+        );
+
+        // Clicking GIF button again closes the picker.
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: gif_btn.x + gif_btn.w * 0.5,
+            y_dp: gif_btn.y + gif_btn.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert!(app.chat_feed().emoji_picker.is_none());
+    }
+
+    #[test]
+    fn picker_switches_tabs_and_gif_subtabs() {
+        use rudis_ui::{
+            ElementState, GifSubTab, Modifiers, MouseButtonKind, PickerTab, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        populate_test_gif_catalog(&mut app);
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let gif_btn = app.chat_feed().layout().gif_btn_rect;
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: gif_btn.x + 10.0,
+            y_dp: gif_btn.y + 10.0,
+            modifiers: Modifiers::default(),
+        });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.chat_feed().picker.active_tab, PickerTab::Gifs);
+        assert_eq!(app.chat_feed().picker.gif_sub_tab, GifSubTab::Trending);
+
+        // Switch GIF subtab: Trending -> Favorites.
+        let fav_tab = app
+            .chat_feed()
+            .picker
+            .layout
+            .subtab_favorites_rect
+            .expect("favorites subtab rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: fav_tab.x + 10.0,
+            y_dp: fav_tab.y + 10.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.chat_feed().picker.gif_sub_tab, GifSubTab::Favorites);
+
+        // Switch back: Favorites -> Trending.
+        let trend_tab = app
+            .chat_feed()
+            .picker
+            .layout
+            .subtab_trending_rect
+            .expect("trending subtab rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: trend_tab.x + 10.0,
+            y_dp: trend_tab.y + 10.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.chat_feed().picker.gif_sub_tab, GifSubTab::Trending);
+
+        // Switch top tab: Gifs -> Emojis -> Gifs.
+        let emoji_tab = app
+            .chat_feed()
+            .picker
+            .layout
+            .tab_emojis_rect
+            .expect("emojis top tab rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: emoji_tab.x + 20.0,
+            y_dp: emoji_tab.y + 15.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.chat_feed().picker.active_tab, PickerTab::Emojis);
+
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        let gifs_tab = app
+            .chat_feed()
+            .picker
+            .layout
+            .tab_gifs_rect
+            .expect("gifs top tab rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: gifs_tab.x + 20.0,
+            y_dp: gifs_tab.y + 15.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.chat_feed().picker.active_tab, PickerTab::Gifs);
+    }
+
+    #[test]
+    fn gif_picker_card_click_sends_gif_and_star_toggles_favorite() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, UiAction, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        populate_test_gif_catalog(&mut app);
+        let snap = app.snapshot().clone();
+        let _ = app.chat_feed_mut().open_gif_picker(&snap);
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let second = app
+            .chat_feed()
+            .picker
+            .layout
+            .gif_cards
+            .get(1)
+            .cloned()
+            .expect("second GIF card");
+
+        // Click star -> ToggleFavoriteGif, does NOT send GIF, picker stays open.
+        let star_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: second.star_rect.x + second.star_rect.w * 0.5,
+            y_dp: second.star_rect.y + second.star_rect.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            star_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::ToggleFavoriteGif { gif_key, .. })
+                    if gif_key == "klipy:klipy-party"
+            )),
+            "clicking star must emit ToggleFavoriteGif, got {star_actions:?}"
+        );
+        assert!(
+            !star_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::SendGif { .. }))),
+            "clicking star must NOT send GIF"
+        );
+        assert!(app.chat_feed().emoji_picker.is_some());
+
+        // Click card body -> SendGif and closes picker.
+        let send_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: second.rect.x + 20.0,
+            y_dp: second.rect.y + second.rect.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            send_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::SendGif { gif_url: Some(u), .. })
+                    if u == "https://media.klipy.example/party.gif"
+            )),
+            "clicking GIF card must emit SendGif, got {send_actions:?}"
+        );
+        assert!(app.chat_feed().emoji_picker.is_none());
+    }
+
+    #[test]
+    fn chat_gif_attachment_star_toggles_favorite_without_opening_lightbox() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, UiAction, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let gif_star = app
+            .chat_feed()
+            .layout()
+            .gif_star_hits
+            .first()
+            .cloned()
+            .expect("GIF attachment star hit in chat feed");
+        let actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: gif_star.rect.x + gif_star.rect.w * 0.5,
+            y_dp: gif_star.rect.y + gif_star.rect.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::ToggleFavoriteGif {
+                    gif_key,
+                    attachment_id: Some(att_id),
+                    ..
+                }) if gif_key == &format!("att:{att_id}") && *att_id == gif_star.attachment_id
+            )),
+            "clicking ★ on chat GIF must emit ToggleFavoriteGif, got {actions:?}"
+        );
+        assert!(
+            app.chat_feed().image_viewer_attachment.is_none(),
+            "clicking ★ on chat GIF must NOT open image lightbox"
+        );
+    }
+
+    #[test]
+    fn emoji_picker_russian_search_and_recent_emojis_update() {
+        use rudis_core::ui_contract::CoreCommand;
+        use rudis_ui::{
+            ElementState, Modifiers, MouseButtonKind, UiAction, UiInputEvent, Viewport,
+        };
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        let mut app = scene_chat_filled();
+        app.chat_feed_mut()
+            .open_emoji_picker(EmojiPickerTarget::Composer);
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        // Focus search input and type Russian query "огонь".
+        let sr = app
+            .chat_feed()
+            .picker
+            .layout
+            .search_input_rect
+            .expect("picker search rect");
+        let _ = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: sr.x + 10.0,
+            y_dp: sr.y + 10.0,
+            modifiers: Modifiers::default(),
+        });
+        let _ = app.handle_event(UiInputEvent::Text("огонь".to_string()));
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let cells = &app.chat_feed().layout().emoji_cells;
+        assert!(
+            cells.iter().any(|(e, _)| *e == "🔥"),
+            "Russian search 'огонь' must match 🔥"
+        );
+        assert!(
+            !cells.iter().any(|(e, _)| *e == "😀"),
+            "Russian search 'огонь' must filter out unrelated emojis"
+        );
+
+        let (_, fire_rect) = cells
+            .iter()
+            .copied()
+            .find(|(e, _)| *e == "🔥")
+            .expect("🔥 cell");
+        let actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: fire_rect.x + fire_rect.w * 0.5,
+            y_dp: fire_rect.y + fire_rect.h * 0.5,
+            modifiers: Modifiers::default(),
+        });
+        assert!(app.chat_feed().composer.value().contains('🔥'));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::UpdateClientSettings(s))
+                    if s.recent_emojis.first().map(String::as_str) == Some("🔥")
+            )),
+            "picking emoji must update recent_emojis via UpdateClientSettings, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn render_ui_panels_and_gif_picker_qhd() {
+        use rudis_core::ui_contract::GifPreviewState;
+        use rudis_proto::FavoriteGifDto;
+        use rudis_ui::{GifSubTab, UiInputEvent};
+
+        let out_dir = std::path::PathBuf::from("/tmp/rudis-ui-panels-gif-png");
+        std::fs::create_dir_all(&out_dir).expect("create PNG output dir");
+        let (w, h, scale) = (2560u32, 1440u32, 1.333f32);
+        let vp = Viewport::new(w, h, scale);
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+
+        // 1. Default compact 52dp composer aligned with left profile bar.
+        let mut app1 = scene_chat_filled();
+        app1.chat_feed_mut().composer.set_value("");
+        app1.members_search_mut().panel_open = true;
+
+        // 2. Resized panels (~360dp left, ~195dp right) with divider hover highlight.
+        let mut app2 = scene_chat_filled();
+        app2.members_search_mut().panel_open = true;
+        let mut snap2 = app2.snapshot().clone();
+        snap2.settings.sidebar_width_dp = Some(360.0);
+        snap2.settings.members_width_dp = Some(195.0);
+        app2.apply_snapshot(snap2);
+        app2.render(&mut list, &mut ts, &mut icons, vp);
+        let left_div_x = app2.sidebar().layout().panel_rect.right();
+        let _ = app2.handle_event(UiInputEvent::MouseMove {
+            x_dp: left_div_x,
+            y_dp: 360.0,
+        });
+
+        // 3. Open GIF picker on Trending with colored decoded GIFs + stars (one favorited).
+        let mut app3 = scene_chat_filled();
+        app3.members_search_mut().panel_open = true;
+        populate_test_gif_catalog(&mut app3);
+        let snap3 = app3.snapshot().clone();
+        let _ = app3.chat_feed_mut().open_gif_picker(&snap3);
+
+        // 4. Open GIF picker on Favorites + chat GIF attachment with gold ★.
+        let mut app4 = scene_chat_filled();
+        app4.members_search_mut().panel_open = true;
+        populate_test_gif_catalog(&mut app4);
+        let gif_att_id = Uuid::from_u128(0x202);
+        let chat_gif_decoded = make_colored_gif_decoded(320, 180, [52, 145, 235], [140, 85, 240]);
+        let mut snap4 = app4.snapshot().clone();
+        snap4
+            .decoded_images
+            .insert(gif_att_id, Arc::clone(&chat_gif_decoded));
+        let att_key = format!("att:{gif_att_id}");
+        snap4
+            .gif_previews
+            .insert(att_key.clone(), GifPreviewState::Ready(chat_gif_decoded));
+        snap4.gif_favorites.push(FavoriteGifDto {
+            gif_key: att_key,
+            title: "reconnect-demo.gif".to_string(),
+            attachment_id: Some(gif_att_id),
+            gif_url: String::new(),
+            preview_url: String::new(),
+            width: 480,
+            height: 270,
+            created_at: chrono::Utc::now(),
+        });
+        app4.apply_snapshot(snap4);
+        let snap4_ready = app4.snapshot().clone();
+        let _ = app4.chat_feed_mut().open_gif_picker(&snap4_ready);
+        app4.chat_feed_mut().picker.gif_sub_tab = GifSubTab::Favorites;
+
+        // 5. Open Emoji picker with "Часто используемые", categories, and search bar.
+        let mut app5 = scene_chat_filled();
+        app5.members_search_mut().panel_open = true;
+        let mut snap5 = app5.snapshot().clone();
+        snap5.settings.recent_emojis = vec![
+            "🔥".to_string(),
+            "👍".to_string(),
+            "😂".to_string(),
+            "❤️".to_string(),
+            "🚀".to_string(),
+            "🎉".to_string(),
+        ];
+        app5.apply_snapshot(snap5);
+        app5.chat_feed_mut()
+            .open_emoji_picker(EmojiPickerTarget::Composer);
+
+        let scenes: [(&str, UiApp); 5] = [
+            ("01-default-compact-composer.png", app1),
+            ("02-resized-panels-hover.png", app2),
+            ("03-gif-picker-trending.png", app3),
+            ("04-gif-picker-favorites-and-chat-star.png", app4),
+            ("05-emoji-picker-recent.png", app5),
+        ];
+
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+        }
+    }
 }

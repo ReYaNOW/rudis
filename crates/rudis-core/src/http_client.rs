@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use reqwest::{Method, Response, StatusCode};
 use rudis_proto::{
-    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, ApiError, AttachmentDto,
-    AttachmentUploadMode, AuthResponse, AuthTokensDto, CallTokenResponse, ChatDto, CreateDmRequest,
-    CreateGroupRequest, CreateInviteRequest, CreateInviteResponse, EditMessageRequest, ErrorCode,
-    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
+    AddChatMemberRequest, AddFavoriteGifRequest, AdminOverviewDto, AdminSettingsDto, ApiError,
+    AttachmentDto, AttachmentUploadMode, AuthResponse, AuthTokensDto, CallTokenResponse, ChatDto,
+    CreateDmRequest, CreateGroupRequest, CreateInviteRequest, CreateInviteResponse,
+    EditMessageRequest, ErrorCode, FavoriteGifDto, GifSearchResponse, GuestLoginRequest,
+    HealthResponse, ImportGifRequest, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
     MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
     ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
@@ -649,6 +650,90 @@ impl HttpClient {
             })
             .await?;
         parse_bytes_response(resp).await
+    }
+
+    // -----------------------------------------------------------------------
+    // GIFs (Klipy proxy, favorites & import)
+    // -----------------------------------------------------------------------
+
+    pub async fn gif_trending(
+        &self,
+        page: u32,
+        per_page: u32,
+        locale: &str,
+    ) -> Result<GifSearchResponse, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "gifs", "trending"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("per_page", &per_page.to_string());
+            pairs.append_pair("locale", locale);
+        }
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn gif_search(
+        &self,
+        query: &str,
+        page: u32,
+        per_page: u32,
+        locale: &str,
+    ) -> Result<GifSearchResponse, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "gifs", "search"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("per_page", &per_page.to_string());
+            pairs.append_pair("locale", locale);
+        }
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn gif_proxy_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError> {
+        let mut endpoint = self.endpoint(&["api", "v1", "gifs", "proxy"])?;
+        endpoint.query_pairs_mut().append_pair("url", url);
+        let resp = self
+            .send_authed_raw(|token| {
+                self.client
+                    .get(endpoint.clone())
+                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                    .bearer_auth(token)
+            })
+            .await?;
+        parse_bytes_response(resp).await
+    }
+
+    pub async fn gif_favorites(&self) -> Result<Vec<FavoriteGifDto>, HttpError> {
+        let url = self.endpoint(&["api", "v1", "gifs", "favorites"])?;
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn gif_add_favorite(
+        &self,
+        req: &AddFavoriteGifRequest,
+    ) -> Result<FavoriteGifDto, HttpError> {
+        let url = self.endpoint(&["api", "v1", "gifs", "favorites"])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
+    }
+
+    pub async fn gif_remove_favorite(&self, gif_key: &str) -> Result<(), HttpError> {
+        let url = self.endpoint(&["api", "v1", "gifs", "favorites", gif_key])?;
+        self.send_authed_empty(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn gif_import(
+        &self,
+        chat_id: Uuid,
+        req: &ImportGifRequest,
+    ) -> Result<AttachmentDto, HttpError> {
+        let chat_seg = chat_id.to_string();
+        let url = self.endpoint(&["api", "v1", "chats", &chat_seg, "gifs", "import"])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
     }
 
     // -----------------------------------------------------------------------

@@ -22,12 +22,16 @@ use crate::chat_overlays::{
     ChatButton, ComposerRenderState, OverlayDrawCtx, ViewerImage, chat_feed_desired_cursor,
     chat_overlays_desired_cursor, estimate_message_height, find_attachment, format_bytes,
     hit_attach_button, hit_chat_button, hit_empty_button, hit_viewer_button, image_preview_size,
-    render_attach_menu, render_chat_header, render_composer_bar, render_emoji_picker,
-    render_file_card, render_image_viewer_shell, render_no_chat_selected,
+    render_attach_menu, render_chat_header, render_composer_bar, render_file_card,
+    render_image_viewer_shell, render_no_chat_selected,
 };
 pub use crate::chat_overlays::{
     InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
     can_edit_message, is_message_grouped, is_safe_http_url, parse_message_blocks,
+};
+use crate::gif_emoji_picker::{
+    GifEmojiPickerState, PickerEventCtx, PickerEventOutcome, PickerRenderCtx, PickerTab,
+    draw_gif_star_badge, update_recent_emojis,
 };
 use crate::members_search::resolve_sender_name;
 use crate::sidebar::{
@@ -91,6 +95,16 @@ pub struct HoverActionHit {
     pub rect: Rect,
 }
 
+/// Recorded hit-box for a `★` favorite button on a GIF attachment in the feed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GifAttachmentStarHit {
+    pub attachment_id: Uuid,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub rect: Rect,
+}
+
 /// Recorded hit-boxes for the chat feed and its popovers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatFeedLayout {
@@ -104,6 +118,7 @@ pub struct ChatFeedLayout {
     pub link_hits: Vec<(Rect, String)>,
     pub reaction_hits: Vec<(Uuid, String, Rect)>,
     pub image_hits: Vec<(Uuid, Rect)>,
+    pub gif_star_hits: Vec<GifAttachmentStarHit>,
     pub file_hits: Vec<(Uuid, String, Rect)>,
     pub hover_actions: Vec<HoverActionHit>,
     pub composer_rect: Rect,
@@ -111,6 +126,7 @@ pub struct ChatFeedLayout {
     pub attach_photo_rect: Option<Rect>,
     pub attach_file_rect: Option<Rect>,
     pub composer_input_rect: Rect,
+    pub gif_btn_rect: Rect,
     pub emoji_btn_rect: Rect,
     pub banner_close_rect: Option<Rect>,
     pub emoji_picker_rect: Option<Rect>,
@@ -146,9 +162,11 @@ pub struct ChatFeedState {
     pub local_error: Option<String>,
     pub attach_menu_open: bool,
     pub emoji_picker: Option<EmojiPickerTarget>,
+    pub picker: GifEmojiPickerState,
     pub image_viewer_attachment: Option<Uuid>,
     pub hovered_message_id: Option<Uuid>,
-    hovered_emoji: Option<usize>,
+    hovered_image_id: Option<Uuid>,
+    hovered_gif_star_id: Option<Uuid>,
     hovered_btn: Option<ChatButton>,
     hovered_file_id: Option<Uuid>,
     last_chat_id: Option<Uuid>,
@@ -185,9 +203,11 @@ impl ChatFeedState {
             local_error: None,
             attach_menu_open: false,
             emoji_picker: None,
+            picker: GifEmojiPickerState::new(),
             image_viewer_attachment: None,
             hovered_message_id: None,
-            hovered_emoji: None,
+            hovered_image_id: None,
+            hovered_gif_star_id: None,
             hovered_btn: None,
             hovered_file_id: None,
             last_chat_id: None,
@@ -254,14 +274,16 @@ impl ChatFeedState {
                 }
             }
         }
-        scroll_active || composer_active || gif_frame_changed
+        let picker_active = self.picker.tick_animations(dt_secs);
+        scroll_active || composer_active || gif_frame_changed || picker_active
     }
 
-    /// Returns `true` when smooth scroll, composer, or any visible animated GIF is active.
+    /// Returns `true` when smooth scroll, composer, picker, or any visible animated GIF is active.
     pub fn has_active_animations(&self) -> bool {
         self.scroll.is_animating()
             || self.composer.is_animating()
             || !self.visible_animated_gifs.is_empty()
+            || self.picker.has_active_animations()
     }
 
     /// Returns the delay until the next animation wake-up is needed, or `None` when idle.
@@ -269,10 +291,7 @@ impl ChatFeedState {
         if self.scroll.is_animating() || self.composer.is_animating() {
             return Some(std::time::Duration::from_millis(4));
         }
-        if self.visible_animated_gifs.is_empty() {
-            return None;
-        }
-        let mut min_rem_ms: Option<f32> = None;
+        let mut min_wake = self.picker.next_animation_wake();
         for att_id in &self.visible_animated_gifs {
             let Some(anim) = self.gif_anims.get(att_id) else {
                 continue;
@@ -286,16 +305,14 @@ impl ChatFeedState {
                 .copied()
                 .unwrap_or(100)
                 .max(10) as f32;
-            let rem = (delay - anim.elapsed_ms).max(0.0);
-            min_rem_ms = Some(match min_rem_ms {
-                Some(cur) => cur.min(rem),
-                None => rem,
+            let rem = (delay - anim.elapsed_ms).max(0.0).ceil().clamp(4.0, 1000.0) as u64;
+            let dur = std::time::Duration::from_millis(rem);
+            min_wake = Some(match min_wake {
+                Some(cur) => cur.min(dur),
+                None => dur,
             });
         }
-        min_rem_ms.map(|ms| {
-            let clamped = ms.ceil().clamp(4.0, 1000.0) as u64;
-            std::time::Duration::from_millis(clamped)
-        })
+        min_wake
     }
 
     /// Returns `true` while the multiline composer scrollbar thumb is actively dragged.
@@ -310,6 +327,20 @@ impl ChatFeedState {
     pub fn open_emoji_picker(&mut self, target: EmojiPickerTarget) {
         self.emoji_picker = Some(target);
         self.attach_menu_open = false;
+        let _ = self.picker.prepare_open(PickerTab::Emojis, None);
+    }
+
+    /// Opens the unified picker in Composer mode on the GIFs tab and returns any
+    /// initial load commands (`LoadGifTrending`, `LoadGifFavorites`).
+    pub fn open_gif_picker(&mut self, snapshot: &AppStateSnapshot) -> Vec<CoreCommand> {
+        self.emoji_picker = Some(EmojiPickerTarget::Composer);
+        self.attach_menu_open = false;
+        self.picker.prepare_open(PickerTab::Gifs, Some(snapshot))
+    }
+
+    /// Returns `true` when the picker popover is open and its search input is focused.
+    pub fn is_picker_search_focused(&self) -> bool {
+        self.emoji_picker.is_some() && self.picker.is_search_focused()
     }
 
     pub fn close_overlays(&mut self) -> bool {
@@ -319,6 +350,7 @@ impl ChatFeedState {
         }
         if self.emoji_picker.is_some() {
             self.emoji_picker = None;
+            self.picker.on_close();
             return true;
         }
         if self.attach_menu_open {
@@ -345,17 +377,30 @@ impl ChatFeedState {
     }
 
     pub fn desired_overlay_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
-        chat_overlays_desired_cursor(
-            &self.layout,
-            self.image_viewer_attachment.is_some(),
-            self.emoji_picker.is_some(),
-            self.attach_menu_open,
-            pointer,
-        )
+        if self.image_viewer_attachment.is_some() {
+            return chat_overlays_desired_cursor(&self.layout, true, false, false, pointer);
+        }
+        if self.emoji_picker.is_some() {
+            let mut cursor = self
+                .picker
+                .desired_cursor(&self.layout.emoji_cells, pointer);
+            if cursor == UiCursor::Default
+                && pointer.is_some_and(|(x, y)| {
+                    rect_contains(self.layout.gif_btn_rect, x, y)
+                        || rect_contains(self.layout.emoji_btn_rect, x, y)
+                })
+            {
+                cursor = UiCursor::Pointer;
+            }
+            return cursor;
+        }
+        chat_overlays_desired_cursor(&self.layout, false, false, self.attach_menu_open, pointer)
     }
 
     pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
-        std::mem::take(&mut self.pending_commands)
+        let mut cmds = std::mem::take(&mut self.pending_commands);
+        cmds.extend(self.picker.drain_pending_commands());
+        cmds
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
@@ -367,7 +412,10 @@ impl ChatFeedState {
             self.local_error = None;
             self.attach_menu_open = false;
             self.emoji_picker = None;
+            self.picker.on_close();
             self.hovered_message_id = None;
+            self.hovered_image_id = None;
+            self.hovered_gif_star_id = None;
             self.cached_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
@@ -418,9 +466,11 @@ impl ChatFeedState {
         self.local_error = None;
         self.attach_menu_open = false;
         self.emoji_picker = None;
+        self.picker.reset_session();
         self.image_viewer_attachment = None;
         self.hovered_message_id = None;
-        self.hovered_emoji = None;
+        self.hovered_image_id = None;
+        self.hovered_gif_star_id = None;
         self.hovered_btn = None;
         self.hovered_file_id = None;
         self.last_chat_id = None;
@@ -492,6 +542,7 @@ impl ChatFeedState {
         for tid in self.pending_free_textures.drain(..) {
             list.free_texture(tid);
         }
+        self.picker.flush_pending_texture_frees(list);
     }
 
     fn alloc_tex_id(&mut self) -> TextureId {
@@ -587,66 +638,74 @@ impl ChatFeedState {
             }
         }
 
-        // Emoji picker popover captures clicks while open.
+        // Unified GIF + Emoji picker popover captures input while open.
         if let Some(target) = self.emoji_picker {
-            match event {
-                UiInputEvent::KeyDown {
-                    key: KeyCode::Escape,
-                    ..
-                } => {
+            let picker_outcome = self.picker.handle_event(
+                event,
+                PickerEventCtx {
+                    target,
+                    snapshot,
+                    reply_to: self.reply_to,
+                    gif_btn_rect: self.layout.gif_btn_rect,
+                    emoji_btn_rect: self.layout.emoji_btn_rect,
+                    emoji_cells: &self.layout.emoji_cells,
+                    scale: s,
+                },
+                ts,
+                &mut actions,
+            );
+            match picker_outcome {
+                PickerEventOutcome::Consumed => {}
+                PickerEventOutcome::Close => {
                     self.emoji_picker = None;
-                    return (actions, outcome);
+                    self.picker.on_close();
                 }
-                UiInputEvent::MouseMove { x_dp, y_dp } => {
-                    self.hovered_emoji = self
-                        .layout
-                        .emoji_cells
-                        .iter()
-                        .position(|(_, r)| rect_contains(*r, *x_dp, *y_dp));
-                    return (actions, outcome);
+                PickerEventOutcome::GifSent => {
+                    self.reply_to = None;
+                    self.emoji_picker = None;
+                    self.picker.on_close();
                 }
-                UiInputEvent::MouseButton {
-                    button: MouseButtonKind::Left,
-                    state: ElementState::Pressed,
-                    x_dp,
-                    y_dp,
-                    ..
-                } => {
-                    for &(emoji, r) in &self.layout.emoji_cells {
-                        if rect_contains(r, *x_dp, *y_dp) {
-                            match target {
-                                EmojiPickerTarget::Composer => {
-                                    let mut val = self.composer.value().to_string();
-                                    val.push_str(emoji);
-                                    self.composer.set_value(val);
-                                    self.composer.set_focused(true);
-                                }
-                                EmojiPickerTarget::Reaction {
-                                    chat_id,
-                                    message_id,
-                                } => {
-                                    actions.push(UiAction::Core(CoreCommand::ToggleReaction {
-                                        chat_id,
-                                        message_id,
-                                        emoji: emoji.to_string(),
-                                    }));
-                                }
-                            }
-                            self.emoji_picker = None;
-                            return (actions, outcome);
+                PickerEventOutcome::ToggleComposerTab(tab) => {
+                    if self.picker.active_tab == tab {
+                        self.emoji_picker = None;
+                        self.picker.on_close();
+                    } else {
+                        let cmds = self.picker.prepare_open(tab, Some(snapshot));
+                        actions.extend(cmds.into_iter().map(UiAction::Core));
+                    }
+                }
+                PickerEventOutcome::EmojiPicked(emoji) => {
+                    let mut next_settings = snapshot.settings.clone();
+                    next_settings.recent_emojis =
+                        update_recent_emojis(&snapshot.settings.recent_emojis, emoji);
+                    match target {
+                        EmojiPickerTarget::Composer => {
+                            let mut val = self.composer.value().to_string();
+                            val.push_str(emoji);
+                            self.composer.set_value(val);
+                            self.composer.set_focused(true);
+                            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
+                                next_settings,
+                            )));
+                        }
+                        EmojiPickerTarget::Reaction {
+                            chat_id,
+                            message_id,
+                        } => {
+                            actions.push(UiAction::Core(CoreCommand::ToggleReaction {
+                                chat_id,
+                                message_id,
+                                emoji: emoji.to_string(),
+                            }));
+                            self.pending_commands
+                                .push(CoreCommand::UpdateClientSettings(next_settings));
                         }
                     }
-                    if self
-                        .layout
-                        .emoji_picker_rect
-                        .is_none_or(|r| !rect_contains(r, *x_dp, *y_dp))
-                    {
-                        self.emoji_picker = None;
-                    }
-                    return (actions, outcome);
+                    self.emoji_picker = None;
+                    self.picker.on_close();
                 }
-                _ => return (actions, outcome),
             }
+            return (actions, outcome);
         }
 
         // Attach menu popover.
@@ -751,13 +810,29 @@ impl ChatFeedState {
                         .iter()
                         .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
                         .map(|(id, _)| *id);
-                } else if !self
-                    .layout
-                    .hover_actions
-                    .iter()
-                    .any(|h| rect_contains(h.rect, *x_dp, *y_dp))
-                {
-                    self.hovered_message_id = None;
+                    self.hovered_image_id = self
+                        .layout
+                        .image_hits
+                        .iter()
+                        .find(|(_, r)| rect_contains(*r, *x_dp, *y_dp))
+                        .map(|(id, _)| *id);
+                    self.hovered_gif_star_id = self
+                        .layout
+                        .gif_star_hits
+                        .iter()
+                        .find(|h| rect_contains(h.rect, *x_dp, *y_dp))
+                        .map(|h| h.attachment_id);
+                } else {
+                    self.hovered_image_id = None;
+                    self.hovered_gif_star_id = None;
+                    if !self
+                        .layout
+                        .hover_actions
+                        .iter()
+                        .any(|h| rect_contains(h.rect, *x_dp, *y_dp))
+                    {
+                        self.hovered_message_id = None;
+                    }
                 }
                 self.hovered_file_id = self
                     .layout
@@ -907,6 +982,22 @@ impl ChatFeedState {
                     }
                 }
 
+                // GIF attachment ★ favorite buttons (must precede image lightbox hit).
+                for hit in &self.layout.gif_star_hits {
+                    if rect_contains(hit.rect, *x_dp, *y_dp) {
+                        actions.push(UiAction::Core(CoreCommand::ToggleFavoriteGif {
+                            gif_key: format!("att:{}", hit.attachment_id),
+                            title: hit.title.clone(),
+                            attachment_id: Some(hit.attachment_id),
+                            gif_url: String::new(),
+                            preview_url: String::new(),
+                            width: hit.width,
+                            height: hit.height,
+                        }));
+                        return (actions, outcome);
+                    }
+                }
+
                 // Image previews.
                 for (att_id, r) in &self.layout.image_hits {
                     if rect_contains(*r, *x_dp, *y_dp) {
@@ -949,6 +1040,11 @@ impl ChatFeedState {
                 // Composer buttons.
                 if rect_contains(self.layout.attach_btn_rect, *x_dp, *y_dp) {
                     self.attach_menu_open = !self.attach_menu_open;
+                    return (actions, outcome);
+                }
+                if rect_contains(self.layout.gif_btn_rect, *x_dp, *y_dp) {
+                    let cmds = self.open_gif_picker(snapshot);
+                    actions.extend(cmds.into_iter().map(UiAction::Core));
                     return (actions, outcome);
                 }
                 if rect_contains(self.layout.emoji_btn_rect, *x_dp, *y_dp) {
@@ -1042,11 +1138,9 @@ impl ChatFeedState {
         if val.is_empty() && preedit.is_none() {
             return COMPOSER_MIN_H;
         }
-        let input_w = (area_w
-            - COMPOSER_PAD_X * 2.0
-            - COMPOSER_BTN_SIZE * 2.0
-            - COMPOSER_GAP * 2.0)
-            .max(80.0);
+        let input_w =
+            (area_w - COMPOSER_PAD_X * 2.0 - COMPOSER_BTN_SIZE * 3.0 - COMPOSER_GAP * 3.0)
+                .max(80.0);
         let wrap_w = (input_w - COMPOSER_TEXT_PAD_X * 2.0).max(16.0);
         let mut text = String::from(val);
         if let Some(pe) = preedit {
@@ -1149,7 +1243,10 @@ impl ChatFeedState {
                 reply_to: self.reply_to,
                 editing_message_id: self.editing_message_id,
                 attach_menu_open: self.attach_menu_open,
-                emoji_picker_open: self.emoji_picker.is_some(),
+                gif_picker_open: self.emoji_picker == Some(EmojiPickerTarget::Composer)
+                    && self.picker.active_tab == PickerTab::Gifs,
+                emoji_picker_open: self.emoji_picker == Some(EmojiPickerTarget::Composer)
+                    && self.picker.active_tab == PickerTab::Emojis,
                 hovered_btn: self.hovered_btn,
             },
             list,
@@ -1175,13 +1272,18 @@ impl ChatFeedState {
             render_attach_menu(&mut self.layout, self.hovered_btn, list, ts, icons);
         }
         if let Some(target) = self.emoji_picker {
-            render_emoji_picker(
-                &mut self.layout,
-                self.hovered_emoji,
+            let anchor = self.layout.emoji_btn_rect;
+            self.picker.render(
                 list,
                 ts,
-                target,
-                viewport,
+                PickerRenderCtx {
+                    snapshot,
+                    target,
+                    anchor,
+                    viewport,
+                },
+                &mut self.layout.emoji_picker_rect,
+                &mut self.layout.emoji_cells,
             );
         }
         if let Some(att_id) = self.image_viewer_attachment {
@@ -1739,6 +1841,30 @@ impl ChatFeedState {
             let gx = round_px(badge_rect.x + (badge_rect.w - text_w) * 0.5, s) / s;
             let gy = round_px(badge_rect.y + (badge_rect.h - text_h) * 0.5, s) / s;
             ts.draw_paragraph(list, &gp, gx, gy);
+
+            // Favorite star `★` button in top-right corner of the GIF attachment.
+            let star_sz = 26.0;
+            let star_rect = snap_rect(
+                Rect::new(rect.right() - star_sz - 8.0, rect.y + 8.0, star_sz, star_sz),
+                s,
+            );
+            self.layout.gif_star_hits.push(GifAttachmentStarHit {
+                attachment_id: att.id,
+                title: att.original_filename.clone(),
+                width: att.width.unwrap_or(0),
+                height: att.height.unwrap_or(0),
+                rect: star_rect,
+            });
+            let att_key = format!("att:{}", att.id);
+            let is_fav = snapshot
+                .gif_favorites
+                .iter()
+                .any(|f| f.gif_key == att_key || f.attachment_id == Some(att.id));
+            let card_hovered = self.hovered_image_id == Some(att.id);
+            let star_hovered = self.hovered_gif_star_id == Some(att.id);
+            if is_fav || card_hovered || star_hovered {
+                draw_gif_star_badge(list, ts, star_rect, is_fav, card_hovered, star_hovered, s);
+            }
         }
 
         // Bottom caption strip.
