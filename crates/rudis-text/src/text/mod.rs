@@ -23,11 +23,16 @@ use swash::zeno::{Angle, Format, Transform, Vector};
 use swash::{Charmap, FontRef};
 
 pub mod emoji;
+pub mod emoji_raster;
 pub mod fallback;
+pub mod fallback_sys;
+pub mod hit_test;
 pub mod layout;
 
 pub use emoji::{EmojiBitmap, EmojiRaster, NoEmoji};
+pub use emoji_raster::BitmapEmojiRaster;
 pub use fallback::{EmptyFallback, FallbackFonts, FontData};
+pub use fallback_sys::SystemFallbackFonts;
 pub use layout::{
     Cluster, Inline, InlinePlace, InlineSegment, Line, LineFrame, Paragraph, ShapedGlyph, Wrap,
 };

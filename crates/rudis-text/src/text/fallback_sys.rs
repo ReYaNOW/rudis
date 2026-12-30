@@ -1,0 +1,122 @@
+//! System fallback font chain for Cyrillic, symbols, and extended scripts.
+//!
+//! Discovers well-known OS font files without spawning external tools and
+//! degrades cleanly when no system fonts are present (or in deterministic
+//! headless mode).
+
+use std::path::PathBuf;
+
+use swash::FontRef;
+
+use super::fallback::{FallbackFonts, FontData};
+
+/// OS-provided fallback font chain implementing [`FallbackFonts`].
+///
+/// Use [`SystemFallbackFonts::new`] for desktop runtime discovery or
+/// [`SystemFallbackFonts::headless`] for deterministic rendering with no host
+/// font dependency.
+#[derive(Clone, Debug)]
+pub struct SystemFallbackFonts {
+    paths: Vec<PathBuf>,
+}
+
+impl SystemFallbackFonts {
+    /// Discovers existing system fallback fonts for Cyrillic and general
+    /// Unicode symbols on the current OS. Missing paths are silently skipped.
+    pub fn new() -> Self {
+        let paths = candidate_paths()
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        Self { paths }
+    }
+
+    /// Deterministic fallback chain for headless tests and snapshots: loads no
+    /// host OS fonts so output does not depend on the machine's font set.
+    pub fn headless() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    /// Builds a fallback chain from an explicit list of font file paths.
+    /// Non-existent or unreadable paths degrade cleanly to `None` on load.
+    pub fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            paths: paths.into_iter().collect(),
+        }
+    }
+
+    /// Returns the discovered candidate font file paths.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+}
+
+impl Default for SystemFallbackFonts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FallbackFonts for SystemFallbackFonts {
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn load(&mut self, index: usize) -> Option<FontData> {
+        let path = self.paths.get(index)?;
+        let bytes = std::fs::read(path).ok()?;
+        // Reject empty or non-font files so TextSystem degrades cleanly.
+        FontRef::from_index(&bytes, 0)?;
+        Some(FontData::new(bytes))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn candidate_paths() -> Vec<PathBuf> {
+    const LINUX_CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    ];
+    LINUX_CANDIDATES.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn candidate_paths() -> Vec<PathBuf> {
+    const MACOS_CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ];
+    MACOS_CANDIDATES.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn candidate_paths() -> Vec<PathBuf> {
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts = windir.join("Fonts");
+    ["segoeui.ttf", "arial.ttf", "seguisym.ttf", "consola.ttf"]
+        .into_iter()
+        .map(|name| fonts.join(name))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn candidate_paths() -> Vec<PathBuf> {
+    Vec::new()
+}

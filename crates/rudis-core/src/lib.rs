@@ -1,12 +1,19 @@
 //! Platform-independent client core for Rudis.
 
+pub mod call_fsm;
 pub mod http_client;
+pub mod runtime;
 pub mod store;
 pub mod traits;
 pub mod ui_contract;
 pub mod ws_sync;
 
+pub use call_fsm::{
+    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, DEFAULT_RINGING_TIMEOUT, DEFAULT_VAD_THRESHOLD_DB,
+    MAX_PEER_VOLUME, MIN_PEER_VOLUME, clamp_peer_volume, sanitize_vad_threshold,
+};
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
+pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
     AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
     MAX_DECODED_IMAGE_COUNT, OutboxEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,

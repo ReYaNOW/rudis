@@ -1,0 +1,1491 @@
+//! Dedicated background runtime facade (`CoreRuntime`) bridging `rudis-ui` and `rudis-core`.
+//!
+//! Runs a lightweight single-threaded Tokio worker on a dedicated OS thread with zero idle
+//! background ticks (`0%` idle CPU) and wakes the UI via [`UiWaker::wake`] strictly when
+//! state changes or a media event / video frame arrives.
+
+use std::sync::Arc;
+use std::thread;
+
+use chrono::Utc;
+use rudis_proto::{
+    AddChatMemberRequest, AuthResponse, ChatDto, CreateDmRequest, CreateGroupRequest,
+    DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest, MarkReadRequest,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest, SearchMessagesQuery,
+    SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest, UpdateChatRequest,
+    UpdateProfileRequest, UpgradeGuestRequest,
+};
+use tokio::sync::{broadcast, mpsc, watch};
+use uuid::Uuid;
+
+use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
+use crate::http_client::{HttpClient, HttpError, SessionTokens};
+use crate::store::{AppState, AttachmentCache, OutboxEntry};
+use crate::traits::{
+    FrameSink, MediaDevice, MediaEngine, MediaEvent, NotificationSink, SecretStore, StateStorage,
+    UiWaker, VoiceMode,
+};
+use crate::ui_contract::{
+    AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, CoreCommand, OutboxStatus,
+};
+use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
+
+const SETTINGS_STORAGE_PATH: &str = "settings.json";
+const DEFAULT_DEVICE_LABEL: &str = "Rudis Desktop";
+
+/// Configuration for [`CoreRuntime`].
+#[derive(Clone, Debug)]
+pub struct CoreRuntimeConfig {
+    pub call_fsm: CallFsmConfig,
+    pub ws_backoff: BackoffPolicy,
+    pub device_label: String,
+}
+
+impl Default for CoreRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            call_fsm: CallFsmConfig::default(),
+            ws_backoff: BackoffPolicy::default(),
+            device_label: DEFAULT_DEVICE_LABEL.to_string(),
+        }
+    }
+}
+
+/// Facade owning the background `rudis-core` Tokio worker and non-blocking UI channels.
+pub struct CoreRuntime {
+    cmd_tx: mpsc::UnboundedSender<CoreCommand>,
+    snapshot_rx: watch::Receiver<AppStateSnapshot>,
+    shutdown_tx: watch::Sender<bool>,
+    media: Arc<dyn MediaEngine>,
+    waker: Arc<dyn UiWaker>,
+    worker_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CoreRuntime {
+    /// Spawns a new [`CoreRuntime`] with default Stage 1 configuration.
+    pub fn new(
+        storage: Arc<dyn StateStorage>,
+        secret_store: Arc<dyn SecretStore>,
+        media: Arc<dyn MediaEngine>,
+        notifications: Arc<dyn NotificationSink>,
+        waker: Arc<dyn UiWaker>,
+    ) -> Result<Self, String> {
+        Self::with_config(
+            storage,
+            secret_store,
+            media,
+            notifications,
+            waker,
+            CoreRuntimeConfig::default(),
+        )
+    }
+
+    /// Spawns a new [`CoreRuntime`] with custom configuration (useful for tests).
+    pub fn with_config(
+        storage: Arc<dyn StateStorage>,
+        secret_store: Arc<dyn SecretStore>,
+        media: Arc<dyn MediaEngine>,
+        notifications: Arc<dyn NotificationSink>,
+        waker: Arc<dyn UiWaker>,
+        config: CoreRuntimeConfig,
+    ) -> Result<Self, String> {
+        let mut initial_state = AppState::new();
+        if let Ok(Some(raw)) = storage.read_file(SETTINGS_STORAGE_PATH)
+            && let Ok(mut settings) = serde_json::from_slice::<ClientSettingsView>(&raw)
+        {
+            sanitize_settings(&mut settings);
+            initial_state.settings = settings;
+        }
+        let initial_snapshot = initial_state.snapshot();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_media = Arc::clone(&media);
+        let worker_waker = Arc::clone(&waker);
+
+        let handle = thread::Builder::new()
+            .name("rudis-core".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!("failed to build rudis-core tokio runtime");
+                    return;
+                };
+                rt.block_on(async move {
+                    let mut worker = CoreWorker::new(
+                        initial_state,
+                        WorkerDeps {
+                            storage,
+                            secret_store,
+                            media: worker_media,
+                            notifications,
+                            waker: worker_waker,
+                            snapshot_tx,
+                        },
+                        config,
+                    );
+                    worker.run(cmd_rx, shutdown_rx).await;
+                });
+            })
+            .map_err(|err| format!("failed to spawn rudis-core thread: {err}"))?;
+
+        Ok(Self {
+            cmd_tx,
+            snapshot_rx,
+            shutdown_tx,
+            media,
+            waker,
+            worker_thread: Some(handle),
+        })
+    }
+
+    /// Enqueues a [`CoreCommand`] onto the background worker without blocking the UI thread.
+    pub fn send_command(&self, command: CoreCommand) -> bool {
+        self.cmd_tx.send(command).is_ok()
+    }
+
+    /// Returns a clone of the latest published [`AppStateSnapshot`] without blocking.
+    #[must_use]
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    /// Returns a watch receiver for observing snapshot updates asynchronously.
+    #[must_use]
+    pub fn subscribe_snapshots(&self) -> watch::Receiver<AppStateSnapshot> {
+        self.snapshot_rx.clone()
+    }
+
+    /// Non-blocking pull of latest video frames on the UI thread.
+    pub fn poll_video_frames(&self, sink: &mut dyn FrameSink) {
+        self.media.poll_video_frames(sink);
+    }
+
+    /// Notifies the UI event loop that a new video frame is available for rendering.
+    pub fn notify_video_frame(&self) {
+        self.waker.wake();
+    }
+}
+
+impl Drop for CoreRuntime {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.worker_thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background worker
+// ---------------------------------------------------------------------------
+
+struct WorkerDeps {
+    storage: Arc<dyn StateStorage>,
+    secret_store: Arc<dyn SecretStore>,
+    media: Arc<dyn MediaEngine>,
+    notifications: Arc<dyn NotificationSink>,
+    waker: Arc<dyn UiWaker>,
+    snapshot_tx: watch::Sender<AppStateSnapshot>,
+}
+
+struct CoreWorker {
+    state: AppState,
+    call_fsm: CallFsm,
+    config: CoreRuntimeConfig,
+    storage: Arc<dyn StateStorage>,
+    secret_store: Arc<dyn SecretStore>,
+    media: Arc<dyn MediaEngine>,
+    notifications: Arc<dyn NotificationSink>,
+    waker: Arc<dyn UiWaker>,
+    snapshot_tx: watch::Sender<AppStateSnapshot>,
+    http: Option<HttpClient>,
+    ws_handle: Option<WsSyncHandle>,
+    ws_rx: Option<mpsc::UnboundedReceiver<WsSyncEvent>>,
+    token_refresh_tx: mpsc::UnboundedSender<SessionTokens>,
+    token_refresh_rx: mpsc::UnboundedReceiver<SessionTokens>,
+    audio_inputs: Vec<MediaDevice>,
+    audio_outputs: Vec<MediaDevice>,
+    cameras: Vec<MediaDevice>,
+    devices_dirty: bool,
+    window_focused: bool,
+    last_published_revision: u64,
+    last_unread_badge: Option<u32>,
+}
+
+impl CoreWorker {
+    fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
+        let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
+        let last_published_revision = state.revision;
+        let call_fsm = CallFsm::with_config(config.call_fsm);
+        Self {
+            state,
+            call_fsm,
+            config,
+            storage: deps.storage,
+            secret_store: deps.secret_store,
+            media: deps.media,
+            notifications: deps.notifications,
+            waker: deps.waker,
+            snapshot_tx: deps.snapshot_tx,
+            http: None,
+            ws_handle: None,
+            ws_rx: None,
+            token_refresh_tx,
+            token_refresh_rx,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            cameras: Vec::new(),
+            devices_dirty: false,
+            window_focused: true,
+            last_published_revision,
+            last_unread_badge: None,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        mut cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut media_rx = self.media.subscribe_events();
+        let mut media_rx_closed = false;
+
+        loop {
+            let incoming_deadline = self.call_fsm.incoming_ring_deadline();
+            let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
+
+            tokio::select! {
+                biased;
+
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(cmd) => self.handle_command(cmd).await,
+                        None => break,
+                    }
+                }
+                maybe_tokens = self.token_refresh_rx.recv() => {
+                    if let Some(tokens) = maybe_tokens {
+                        self.state.on_tokens_refreshed(&tokens, self.secret_store.as_ref());
+                        self.publish_snapshot();
+                    }
+                }
+                maybe_ws = async {
+                    match self.ws_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match maybe_ws {
+                        Some(event) => self.handle_ws_event(event).await,
+                        None => self.ws_rx = None,
+                    }
+                }
+                media_ev = async {
+                    if media_rx_closed {
+                        std::future::pending().await
+                    } else {
+                        media_rx.recv().await
+                    }
+                } => {
+                    match media_ev {
+                        Ok(event) => self.handle_media_event(event).await,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "media event stream lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => media_rx_closed = true,
+                    }
+                }
+                () = async {
+                    match incoming_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if self.call_fsm.on_incoming_timeout(self.notifications.as_ref(), &mut self.state) {
+                        self.publish_snapshot();
+                    }
+                }
+                () = async {
+                    match token_refresh_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(http) = self.http.clone() {
+                        let _ = self
+                            .call_fsm
+                            .refresh_active_token(&http, self.media.as_ref(), &mut self.state)
+                            .await;
+                        self.publish_snapshot();
+                    }
+                }
+            }
+        }
+
+        if let Some(handle) = self.ws_handle.take() {
+            handle.stop();
+        }
+        self.call_fsm
+            .force_reset(
+                self.media.as_ref(),
+                self.notifications.as_ref(),
+                &mut self.state,
+            )
+            .await;
+    }
+
+    fn commit(&mut self) {
+        self.state.bump_revision();
+        self.publish_snapshot();
+    }
+
+    fn publish_snapshot(&mut self) {
+        if self.state.revision == self.last_published_revision && !self.devices_dirty {
+            return;
+        }
+        let mut snap = self.state.snapshot();
+        snap.audio_inputs = self.audio_inputs.clone();
+        snap.audio_outputs = self.audio_outputs.clone();
+        snap.cameras = self.cameras.clone();
+        self.last_published_revision = snap.revision;
+        self.devices_dirty = false;
+        let _ = self.snapshot_tx.send(snap);
+        self.waker.wake();
+    }
+
+    fn sync_unread_badge(&mut self) {
+        let now = Utc::now();
+        let total: u64 = self
+            .state
+            .chats
+            .values()
+            .filter(|chat| chat.muted_until.is_none_or(|until| until <= now))
+            .map(|chat| chat.unread_count)
+            .sum();
+        let badge = u32::try_from(total).unwrap_or(u32::MAX);
+        if self.last_unread_badge != Some(badge) {
+            self.last_unread_badge = Some(badge);
+            self.notifications.set_unread_badge(badge);
+        }
+    }
+
+    fn persist_settings(&self) {
+        if let Ok(bytes) = serde_json::to_vec(&self.state.settings) {
+            let _ = self.storage.write_file(SETTINGS_STORAGE_PATH, &bytes);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // WebSocket & Media event handling
+    // -----------------------------------------------------------------------
+
+    async fn handle_ws_event(&mut self, event: WsSyncEvent) {
+        match event {
+            WsSyncEvent::AuthFailed(reason) => {
+                self.handle_session_revoked(reason).await;
+                return;
+            }
+            WsSyncEvent::Frame(ServerWsFrame::SessionRevoked { .. }) => {
+                self.handle_session_revoked("Session revoked. Please sign in again.".to_string())
+                    .await;
+                return;
+            }
+            ev @ WsSyncEvent::HelloAck { .. } => {
+                let calls_snapshot = match &ev {
+                    WsSyncEvent::HelloAck { active_calls, .. } => active_calls.clone(),
+                    _ => Vec::new(),
+                };
+                self.state.apply_ws_sync_event(ev);
+                self.call_fsm
+                    .on_hello_ack_calls(
+                        &calls_snapshot,
+                        self.media.as_ref(),
+                        self.notifications.as_ref(),
+                        &mut self.state,
+                    )
+                    .await;
+                self.sync_unread_badge();
+            }
+            WsSyncEvent::Frame(frame) => {
+                let notify_info = match &frame {
+                    ServerWsFrame::MessageCreated {
+                        chat_id, message, ..
+                    } => Some((
+                        *chat_id,
+                        message.sender_id,
+                        message.body.clone(),
+                        !message.attachments.is_empty(),
+                    )),
+                    _ => None,
+                };
+                let is_read_receipt = matches!(frame, ServerWsFrame::ReadReceipt { .. });
+                let call_frame = match &frame {
+                    ServerWsFrame::CallRinging { .. }
+                    | ServerWsFrame::CallUpdated { .. }
+                    | ServerWsFrame::CallEnded { .. } => Some(frame.clone()),
+                    _ => None,
+                };
+
+                self.state.apply_ws_sync_event(WsSyncEvent::Frame(frame));
+
+                if let Some(cf) = call_frame.as_ref() {
+                    self.call_fsm
+                        .on_ws_frame(
+                            cf,
+                            self.media.as_ref(),
+                            self.notifications.as_ref(),
+                            &mut self.state,
+                        )
+                        .await;
+                }
+                if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
+                    self.maybe_notify_message(chat_id, sender_id, &body, has_attachments);
+                    self.sync_unread_badge();
+                } else if is_read_receipt {
+                    self.sync_unread_badge();
+                }
+            }
+            WsSyncEvent::ChatsReloaded(chats) => {
+                self.state
+                    .apply_ws_sync_event(WsSyncEvent::ChatsReloaded(chats));
+                self.sync_unread_badge();
+            }
+            other => self.state.apply_ws_sync_event(other),
+        }
+        self.publish_snapshot();
+    }
+
+    fn maybe_notify_message(
+        &self,
+        chat_id: Uuid,
+        sender_id: Uuid,
+        body: &str,
+        has_attachments: bool,
+    ) {
+        if self.state.me.as_ref().is_some_and(|u| u.id == sender_id) {
+            return;
+        }
+        let now = Utc::now();
+        let is_muted = self
+            .state
+            .chats
+            .get(&chat_id)
+            .and_then(|c| c.muted_until)
+            .is_some_and(|until| until > now);
+        if is_muted || (self.window_focused && self.state.selected_chat_id == Some(chat_id)) {
+            return;
+        }
+
+        let title = self
+            .state
+            .chats
+            .get(&chat_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "New message".to_string());
+        let preview = if !body.is_empty() {
+            body
+        } else if has_attachments {
+            "[Attachment]"
+        } else {
+            ""
+        };
+        if self.state.settings.notifications_enabled {
+            self.notifications.notify_message(chat_id, &title, preview);
+        }
+        if self.state.settings.sounds_enabled {
+            self.notifications.play_message_sound();
+        }
+    }
+
+    async fn handle_media_event(&mut self, event: MediaEvent) {
+        let http = self.http.clone();
+        self.call_fsm
+            .on_media_event(event, http.as_ref(), self.media.as_ref(), &mut self.state)
+            .await;
+        self.publish_snapshot();
+    }
+
+    async fn handle_session_revoked(&mut self, reason: String) {
+        if let Some(handle) = self.ws_handle.take() {
+            handle.stop();
+        }
+        self.ws_rx = None;
+        self.call_fsm
+            .force_reset(
+                self.media.as_ref(),
+                self.notifications.as_ref(),
+                &mut self.state,
+            )
+            .await;
+        if let Some(http) = self.http.take() {
+            http.clear_tokens().await;
+        }
+        self.state.clear_local_session(self.secret_store.as_ref());
+        self.state.auth_error = Some(reason);
+        self.last_unread_badge = Some(0);
+        self.notifications.set_unread_badge(0);
+        self.commit();
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared helpers
+    // -----------------------------------------------------------------------
+
+    fn begin_auth(&mut self, server_url: &str) -> Option<HttpClient> {
+        self.state.auth_phase = AuthPhase::Authenticating;
+        self.state.auth_error = None;
+        self.state.server_url = server_url.to_string();
+        self.commit();
+        match HttpClient::new(server_url) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                self.fail_auth(err);
+                None
+            }
+        }
+    }
+
+    fn fail_auth(&mut self, err: HttpError) {
+        self.state.auth_phase = AuthPhase::LoggedOut;
+        self.state.auth_error = Some(err.to_string());
+        self.commit();
+    }
+
+    async fn complete_auth(&mut self, server_url: String, http: HttpClient, auth: AuthResponse) {
+        if let Some(handle) = self.ws_handle.take() {
+            handle.stop();
+        }
+        self.ws_rx = None;
+
+        let refresh_tx = self.token_refresh_tx.clone();
+        http.set_token_refresh_hook(Some(Arc::new(move |tokens| {
+            let _ = refresh_tx.send(tokens.clone());
+        })))
+        .await;
+
+        self.state.on_authenticated(
+            server_url,
+            auth,
+            self.secret_store.as_ref(),
+            Arc::clone(&self.storage),
+        );
+        self.http = Some(http.clone());
+        self.publish_snapshot();
+
+        if let Ok(users) = http.list_users().await {
+            self.state.directory_users = users;
+            self.state.bump_revision();
+        }
+        if let Ok(chats) = http.list_chats().await {
+            self.state.replace_chats(chats);
+            self.sync_unread_badge();
+        }
+
+        let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
+        let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
+        self.ws_handle = Some(handle);
+        self.ws_rx = Some(rx);
+        self.publish_snapshot();
+    }
+
+    fn require_http(&mut self) -> Option<HttpClient> {
+        if let Some(http) = self.http.clone() {
+            Some(http)
+        } else {
+            self.state.status_banner = Some("Not authenticated".to_string());
+            self.commit();
+            None
+        }
+    }
+
+    async fn handle_http_failure(&mut self, context: &str, err: HttpError) {
+        if err.is_session_revoked() {
+            self.handle_session_revoked(err.to_string()).await;
+            return;
+        }
+        self.state.status_banner = Some(format!("{context}: {err}"));
+        self.commit();
+    }
+
+    fn insert_and_select_chat(&mut self, chat: ChatDto) {
+        let chat_id = chat.id;
+        self.state
+            .apply_server_ws_frame(ServerWsFrame::ChatCreated {
+                chat: Box::new(chat),
+            });
+        self.state.selected_chat_id = Some(chat_id);
+        self.commit();
+    }
+
+    fn merge_messages_page(&mut self, chat_id: Uuid, page: MessagesPageResponse, older: bool) {
+        let entry = self.state.messages_by_chat.entry(chat_id).or_default();
+        for msg in page.messages {
+            if !entry.iter().any(|m| m.id == msg.id) {
+                entry.push(msg);
+            }
+        }
+        entry.sort_by_key(|m| m.seq);
+        if older {
+            self.state
+                .has_older_by_chat
+                .insert(chat_id, page.has_more_before);
+        } else {
+            self.state
+                .has_newer_by_chat
+                .insert(chat_id, page.has_more_after);
+        }
+        self.commit();
+    }
+
+    async fn fetch_attachment_bytes(
+        &self,
+        http: &HttpClient,
+        attachment_id: Uuid,
+    ) -> Result<(Vec<u8>, Option<String>), HttpError> {
+        if let Some(cache) = self.state.attachment_cache.as_ref()
+            && let Ok(Some(bytes)) = cache.get(attachment_id)
+        {
+            return Ok((bytes, Some(cache.rel_path_for(attachment_id))));
+        }
+        let bytes = http.download_attachment(attachment_id).await?;
+        let stored = if let Some(cache) = self.state.attachment_cache.clone() {
+            cache
+                .put_background(attachment_id, bytes.clone())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        Ok((bytes, stored))
+    }
+
+    async fn finish_auth(
+        &mut self,
+        server_url: String,
+        client: HttpClient,
+        res: Result<AuthResponse, HttpError>,
+    ) {
+        match res {
+            Ok(auth) => self.complete_auth(server_url, client, auth).await,
+            Err(err) => self.fail_auth(err),
+        }
+    }
+
+    async fn load_messages_page(&mut self, http: &HttpClient, chat_id: Uuid, older: bool) {
+        let msgs = self.state.messages_by_chat.get(&chat_id);
+        let q = MessagesQuery {
+            before_seq: older
+                .then(|| msgs.and_then(|m| m.first()).map(|m| m.seq))
+                .flatten(),
+            after_seq: (!older)
+                .then(|| msgs.and_then(|m| m.last()).map(|m| m.seq))
+                .flatten(),
+            limit: Some(50),
+            ..Default::default()
+        };
+        match http.get_messages(chat_id, &q).await {
+            Ok(page) => self.merge_messages_page(chat_id, page, older),
+            Err(err) => {
+                let ctx = if older {
+                    "Failed to load older messages"
+                } else {
+                    "Failed to load newer messages"
+                };
+                self.handle_http_failure(ctx, err).await;
+            }
+        }
+    }
+
+    async fn send_outbox_request(
+        &mut self,
+        http: &HttpClient,
+        chat_id: Uuid,
+        req: &SendMessageRequest,
+        clear_uploads: bool,
+    ) {
+        match http.send_message(chat_id, req).await {
+            Ok(msg) => {
+                self.state.on_send_message_ack(msg);
+                if clear_uploads {
+                    self.state.pending_uploads.clear();
+                }
+                self.publish_snapshot();
+            }
+            Err(err) if err.is_session_revoked() => {
+                self.handle_session_revoked(err.to_string()).await;
+            }
+            Err(err) => {
+                self.state
+                    .on_send_message_failed(req.client_msg_id, err.to_string());
+                self.publish_snapshot();
+            }
+        }
+    }
+
+    async fn load_attachment(
+        &mut self,
+        http: &HttpClient,
+        attachment_id: Uuid,
+        save_path: Option<String>,
+        decode_preview: bool,
+    ) {
+        if decode_preview && self.state.get_decoded_image(attachment_id).is_some() {
+            return;
+        }
+        self.state.attachment_states.insert(
+            attachment_id,
+            AttachmentLoadState::Loading { progress_pct: None },
+        );
+        self.commit();
+        let next = match self.fetch_attachment_bytes(http, attachment_id).await {
+            Ok((bytes, stored)) if decode_preview => {
+                match AttachmentCache::decode_image_background(bytes).await {
+                    Ok(decoded) => {
+                        self.state.cache_decoded_image(attachment_id, decoded);
+                        AttachmentLoadState::Ready { local_path: stored }
+                    }
+                    Err(err) => AttachmentLoadState::Failed(err.to_string()),
+                }
+            }
+            Ok((bytes, stored)) => match save_path {
+                Some(rel_path) => match self.storage.write_file(&rel_path, &bytes) {
+                    Ok(()) => AttachmentLoadState::Ready {
+                        local_path: Some(rel_path),
+                    },
+                    Err(err) => AttachmentLoadState::Failed(err.to_string()),
+                },
+                None => AttachmentLoadState::Ready { local_path: stored },
+            },
+            Err(err) => AttachmentLoadState::Failed(err.to_string()),
+        };
+        self.state.attachment_states.insert(attachment_id, next);
+        self.commit();
+    }
+
+    async fn update_admin_user(
+        &mut self,
+        http: &HttpClient,
+        user_id: Uuid,
+        req: UpdateAdminUserRequest,
+        ctx: &str,
+    ) {
+        match http.admin_update_user(user_id, &req).await {
+            Ok(updated) => {
+                if let Some(u) = self.state.admin_users.iter_mut().find(|u| u.id == user_id) {
+                    *u = updated;
+                }
+                self.commit();
+            }
+            Err(err) => self.handle_http_failure(ctx, err).await,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // CoreCommand dispatch
+    // -----------------------------------------------------------------------
+
+    async fn handle_command(&mut self, command: CoreCommand) {
+        match command {
+            CoreCommand::ProbeServerInfo { server_url } => {
+                self.state.server_url = server_url.clone();
+                self.state.auth_error = None;
+                match HttpClient::new(&server_url) {
+                    Ok(client) => match client.server_info().await {
+                        Ok(info) => {
+                            self.state.server_info = Some(info);
+                            if let Ok(ready) = client.readyz().await {
+                                self.state.livekit_degraded = ready.livekit != DependencyStatus::Ok;
+                            }
+                        }
+                        Err(err) => self.state.auth_error = Some(err.to_string()),
+                    },
+                    Err(err) => self.state.auth_error = Some(err.to_string()),
+                }
+                self.commit();
+            }
+            CoreCommand::Register {
+                server_url,
+                username,
+                display_name,
+                password,
+                invite_code,
+            } => {
+                let Some(client) = self.begin_auth(&server_url) else {
+                    return;
+                };
+                let req = RegisterRequest {
+                    username,
+                    display_name,
+                    password,
+                    device_label: self.config.device_label.clone(),
+                    invite_code,
+                };
+                let res = client.register(&req).await;
+                self.finish_auth(server_url, client, res).await;
+            }
+            CoreCommand::Login {
+                server_url,
+                username,
+                password,
+            } => {
+                let Some(client) = self.begin_auth(&server_url) else {
+                    return;
+                };
+                let req = LoginRequest {
+                    username,
+                    password,
+                    device_label: self.config.device_label.clone(),
+                };
+                let res = client.login(&req).await;
+                self.finish_auth(server_url, client, res).await;
+            }
+            CoreCommand::GuestLogin {
+                server_url,
+                display_name,
+                invite_code,
+            } => {
+                let Some(client) = self.begin_auth(&server_url) else {
+                    return;
+                };
+                let req = GuestLoginRequest {
+                    display_name,
+                    device_label: self.config.device_label.clone(),
+                    invite_code,
+                };
+                let res = client.guest_login(&req).await;
+                self.finish_auth(server_url, client, res).await;
+            }
+            CoreCommand::Logout => {
+                if let Some(handle) = self.ws_handle.take() {
+                    handle.stop();
+                }
+                self.ws_rx = None;
+                if let Some(http) = self.http.take() {
+                    self.call_fsm
+                        .leave_call(&http, self.media.as_ref(), &mut self.state)
+                        .await;
+                    self.call_fsm
+                        .force_reset(
+                            self.media.as_ref(),
+                            self.notifications.as_ref(),
+                            &mut self.state,
+                        )
+                        .await;
+                    self.state.logout(&http, self.secret_store.as_ref()).await;
+                } else {
+                    self.call_fsm
+                        .force_reset(
+                            self.media.as_ref(),
+                            self.notifications.as_ref(),
+                            &mut self.state,
+                        )
+                        .await;
+                    self.state.clear_local_session(self.secret_store.as_ref());
+                }
+                self.last_unread_badge = Some(0);
+                self.notifications.set_unread_badge(0);
+                self.publish_snapshot();
+            }
+            CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
+            CoreCommand::UpdateClientSettings(mut settings) => {
+                sanitize_settings(&mut settings);
+                let _ = self.media.set_voice_mode(settings.voice_mode);
+                let _ = self
+                    .media
+                    .set_audio_input(settings.selected_audio_input.clone());
+                let _ = self
+                    .media
+                    .set_audio_output(settings.selected_audio_output.clone());
+                for (&peer_id, &gain) in &settings.peer_volumes {
+                    let _ = self.media.set_peer_volume(peer_id, gain);
+                }
+                self.state.settings = settings;
+                self.persist_settings();
+                self.commit();
+            }
+            CoreCommand::SelectChat { chat_id } => {
+                if self.state.selected_chat_id != chat_id {
+                    self.state.selected_chat_id = chat_id;
+                    self.state.search_results.clear();
+                    self.state.around_seq = None;
+                    self.commit();
+                }
+                if let Some(id) = chat_id
+                    && !self.state.messages_by_chat.contains_key(&id)
+                    && let Some(http) = self.http.clone()
+                {
+                    let query = MessagesQuery {
+                        limit: Some(50),
+                        ..Default::default()
+                    };
+                    match http.get_messages(id, &query).await {
+                        Ok(page) => {
+                            self.state.replace_chat_messages(id, page);
+                            self.publish_snapshot();
+                        }
+                        Err(err) => {
+                            self.handle_http_failure("Failed to load messages", err)
+                                .await
+                        }
+                    }
+                }
+            }
+            cmd @ (CoreCommand::StartCall { .. }
+            | CoreCommand::AcceptCall { .. }
+            | CoreCommand::DeclineCall { .. }
+            | CoreCommand::JoinCall { .. }
+            | CoreCommand::LeaveCall
+            | CoreCommand::SetMuted(_)
+            | CoreCommand::SetDeafened(_)
+            | CoreCommand::SetCameraEnabled(_)
+            | CoreCommand::SetVoiceMode(_)
+            | CoreCommand::SetVadThreshold(_)
+            | CoreCommand::SetPttActive(_)
+            | CoreCommand::SetPeerVolume { .. }) => {
+                let http = self.http.clone();
+                let should_persist = self
+                    .call_fsm
+                    .dispatch_command(
+                        cmd,
+                        http.as_ref(),
+                        self.media.as_ref(),
+                        self.notifications.as_ref(),
+                        &mut self.state,
+                    )
+                    .await;
+                if should_persist {
+                    self.persist_settings();
+                }
+                self.publish_snapshot();
+            }
+            CoreCommand::RefreshDevices => {
+                if let Ok(inputs) = self.media.list_audio_inputs() {
+                    self.audio_inputs = inputs;
+                }
+                if let Ok(outputs) = self.media.list_audio_outputs() {
+                    self.audio_outputs = outputs;
+                }
+                if let Ok(cameras) = self.media.list_cameras() {
+                    self.cameras = cameras;
+                }
+                self.devices_dirty = true;
+                self.commit();
+            }
+            CoreCommand::SelectDevices {
+                audio_in,
+                audio_out,
+                camera,
+            } => {
+                let _ = self.media.set_audio_input(audio_in.clone());
+                let _ = self.media.set_audio_output(audio_out.clone());
+                self.state.settings.selected_audio_input = audio_in;
+                self.state.settings.selected_audio_output = audio_out;
+                self.state.settings.selected_camera = camera;
+                self.persist_settings();
+                self.commit();
+            }
+            CoreCommand::SetMicTest(active) => {
+                let res = if active {
+                    self.media
+                        .start_mic_test(self.state.settings.selected_audio_input.clone())
+                } else {
+                    self.media.stop_mic_test()
+                };
+                match res {
+                    Ok(()) => self.state.mic_test_active = active,
+                    Err(err) => self.state.status_banner = Some(format!("Mic test failed: {err}")),
+                }
+                self.commit();
+            }
+            CoreCommand::SetCameraPreview(active) => {
+                let res = if active {
+                    self.media
+                        .start_camera_preview(self.state.settings.selected_camera.clone())
+                } else {
+                    self.media.stop_camera_preview()
+                };
+                match res {
+                    Ok(()) => self.state.camera_preview_active = active,
+                    Err(err) => {
+                        self.state.status_banner = Some(format!("Camera preview failed: {err}"));
+                    }
+                }
+                self.commit();
+            }
+            authed => {
+                let Some(http) = self.require_http() else {
+                    return;
+                };
+                self.handle_authed_command(http, authed).await;
+            }
+        }
+    }
+
+    async fn handle_authed_command(&mut self, http: HttpClient, command: CoreCommand) {
+        match command {
+            CoreCommand::UpgradeGuest {
+                username,
+                password,
+                display_name,
+            } => {
+                let req = UpgradeGuestRequest {
+                    username,
+                    password,
+                    display_name,
+                };
+                match http.upgrade_guest(&req).await {
+                    Ok(user) => {
+                        self.state.me = Some(user);
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to upgrade guest", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::UpdateProfile { display_name } => {
+                match http
+                    .update_profile(&UpdateProfileRequest { display_name })
+                    .await
+                {
+                    Ok(user) => {
+                        self.state.me = Some(user);
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to update profile", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::LoadUsers => match http.list_users().await {
+                Ok(users) => {
+                    self.state.directory_users = users;
+                    self.commit();
+                }
+                Err(err) => self.handle_http_failure("Failed to load users", err).await,
+            },
+            CoreCommand::CreateDm { peer_user_id } => {
+                match http.create_dm(&CreateDmRequest { peer_user_id }).await {
+                    Ok(chat) => self.insert_and_select_chat(chat),
+                    Err(err) => self.handle_http_failure("Failed to create DM", err).await,
+                }
+            }
+            CoreCommand::CreateGroup { title, member_ids } => {
+                match http
+                    .create_group(&CreateGroupRequest { title, member_ids })
+                    .await
+                {
+                    Ok(chat) => self.insert_and_select_chat(chat),
+                    Err(err) => {
+                        self.handle_http_failure("Failed to create group", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::RenameGroup { chat_id, title } => {
+                match http
+                    .update_chat(chat_id, &UpdateChatRequest { title })
+                    .await
+                {
+                    Ok(chat) => {
+                        if let Some(summary) = self.state.chats.get_mut(&chat_id) {
+                            summary.raw_title = chat.title.clone();
+                            if let Some(t) = chat.title {
+                                summary.title = t;
+                            }
+                        }
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to rename group", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::AddMember { chat_id, user_id } => {
+                match http
+                    .add_chat_member(chat_id, &AddChatMemberRequest { user_id })
+                    .await
+                {
+                    Ok(()) => {
+                        if let Ok(chats) = http.list_chats().await {
+                            self.state.replace_chats(chats);
+                        }
+                        self.publish_snapshot();
+                    }
+                    Err(err) => self.handle_http_failure("Failed to add member", err).await,
+                }
+            }
+            CoreCommand::KickMember { chat_id, user_id } => {
+                match http.remove_chat_member(chat_id, user_id).await {
+                    Ok(()) => {
+                        if let Some(members) = self.state.chat_members.get_mut(&chat_id) {
+                            members.retain(|m| m.user_id != user_id);
+                            if let Some(chat) = self.state.chats.get_mut(&chat_id) {
+                                chat.member_count = members.len();
+                            }
+                        }
+                        self.commit();
+                    }
+                    Err(err) => self.handle_http_failure("Failed to kick member", err).await,
+                }
+            }
+            CoreCommand::LeaveChat { chat_id } => {
+                let Some(my_id) = self.state.me.as_ref().map(|u| u.id) else {
+                    return;
+                };
+                match http.remove_chat_member(chat_id, my_id).await {
+                    Ok(()) => {
+                        self.state.remove_chat(chat_id);
+                        self.sync_unread_badge();
+                        self.publish_snapshot();
+                    }
+                    Err(err) => self.handle_http_failure("Failed to leave chat", err).await,
+                }
+            }
+            CoreCommand::MarkRead {
+                chat_id,
+                last_read_seq,
+            } => match http
+                .mark_read(chat_id, &MarkReadRequest { last_read_seq })
+                .await
+            {
+                Ok(resp) => {
+                    if let Some(chat) = self.state.chats.get_mut(&chat_id) {
+                        chat.last_read_seq = chat.last_read_seq.max(resp.last_read_seq);
+                        chat.unread_count = resp.unread_count;
+                    }
+                    self.sync_unread_badge();
+                    self.commit();
+                }
+                Err(err) => self.handle_http_failure("Failed to mark read", err).await,
+            },
+            CoreCommand::SetMute {
+                chat_id,
+                muted_until,
+            } => match http
+                .mute_chat(chat_id, &MuteChatRequest { muted_until })
+                .await
+            {
+                Ok(()) => {
+                    if let Some(chat) = self.state.chats.get_mut(&chat_id) {
+                        chat.muted_until = muted_until;
+                    }
+                    self.sync_unread_badge();
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to update chat mute", err)
+                        .await
+                }
+            },
+            CoreCommand::LoadOlderMessages { chat_id } => {
+                self.load_messages_page(&http, chat_id, true).await;
+            }
+            CoreCommand::LoadNewerMessages { chat_id } => {
+                self.load_messages_page(&http, chat_id, false).await;
+            }
+            CoreCommand::SendMessage {
+                chat_id,
+                body,
+                reply_to_id,
+                attachment_ids,
+            } => {
+                let client_msg_id = Uuid::new_v4();
+                self.state.enqueue_outbox(OutboxEntry::new(
+                    client_msg_id,
+                    chat_id,
+                    body.clone(),
+                    reply_to_id,
+                    attachment_ids.clone(),
+                ));
+                self.publish_snapshot();
+                let req = SendMessageRequest {
+                    client_msg_id,
+                    body,
+                    reply_to_id,
+                    attachment_ids,
+                };
+                self.send_outbox_request(&http, chat_id, &req, true).await;
+            }
+            CoreCommand::RetryOutbox { client_msg_id } => {
+                let Some((chat_id, body, reply_to_id, attachment_ids)) = self
+                    .state
+                    .outbox
+                    .iter_mut()
+                    .find(|o| o.client_msg_id == client_msg_id)
+                    .map(|o| {
+                        o.status = OutboxStatus::Sending;
+                        (
+                            o.chat_id,
+                            o.body.clone(),
+                            o.reply_to_id,
+                            o.attachment_ids.clone(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                self.commit();
+                let req = SendMessageRequest {
+                    client_msg_id,
+                    body,
+                    reply_to_id,
+                    attachment_ids,
+                };
+                self.send_outbox_request(&http, chat_id, &req, false).await;
+            }
+            CoreCommand::EditMessage {
+                chat_id,
+                message_id,
+                body,
+            } => match http
+                .edit_message(chat_id, message_id, &EditMessageRequest { body })
+                .await
+            {
+                Ok(msg) => {
+                    if let Some(msgs) = self.state.messages_by_chat.get_mut(&chat_id)
+                        && let Some(existing) = msgs.iter_mut().find(|m| m.id == msg.id)
+                    {
+                        *existing = msg;
+                    }
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to edit message", err)
+                        .await
+                }
+            },
+            CoreCommand::DeleteMessage {
+                chat_id,
+                message_id,
+            } => {
+                if let Err(err) = http.delete_message(chat_id, message_id).await {
+                    self.handle_http_failure("Failed to delete message", err)
+                        .await;
+                }
+            }
+            CoreCommand::ToggleReaction {
+                chat_id,
+                message_id,
+                emoji,
+            } => {
+                let reacted = self.state.me.as_ref().is_some_and(|me| {
+                    self.state
+                        .messages_by_chat
+                        .get(&chat_id)
+                        .and_then(|msgs| msgs.iter().find(|m| m.id == message_id))
+                        .is_some_and(|m| {
+                            m.reactions
+                                .iter()
+                                .any(|r| r.emoji == emoji && r.user_ids.contains(&me.id))
+                        })
+                });
+                let res = if reacted {
+                    http.remove_reaction(chat_id, message_id, &emoji).await
+                } else {
+                    http.add_reaction(chat_id, message_id, &emoji).await
+                };
+                if let Err(err) = res {
+                    self.handle_http_failure("Failed to toggle reaction", err)
+                        .await;
+                }
+            }
+            CoreCommand::SearchMessages { chat_id, query } => {
+                let req = SearchMessagesQuery {
+                    q: query,
+                    limit: Some(30),
+                };
+                match http.search_messages(chat_id, &req).await {
+                    Ok(results) => {
+                        self.state.search_results = results.messages;
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to search messages", err)
+                            .await;
+                    }
+                }
+            }
+            CoreCommand::JumpAroundSeq { chat_id, seq } => {
+                let q = MessagesQuery {
+                    around_seq: Some(seq),
+                    limit: Some(50),
+                    ..Default::default()
+                };
+                match http.get_messages(chat_id, &q).await {
+                    Ok(page) => {
+                        self.state.replace_chat_messages(chat_id, page);
+                        self.state.around_seq = Some(seq);
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to jump to message", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::UploadAttachment {
+                chat_id,
+                filename,
+                mime_type,
+                bytes,
+                mode,
+            } => match http
+                .upload_attachment(chat_id, &filename, &mime_type, bytes, mode)
+                .await
+            {
+                Ok(attachment) => {
+                    self.state.pending_uploads.push(attachment);
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to upload attachment", err)
+                        .await;
+                }
+            },
+            CoreCommand::DownloadAttachment {
+                attachment_id,
+                save_path,
+            } => {
+                self.load_attachment(&http, attachment_id, save_path, false)
+                    .await
+            }
+            CoreCommand::RequestImagePreview { attachment_id } => {
+                self.load_attachment(&http, attachment_id, None, true).await;
+            }
+            CoreCommand::AdminLoadOverview => {
+                match http.admin_overview().await {
+                    Ok(overview) => self.state.admin_overview = Some(overview),
+                    Err(err) => {
+                        self.handle_http_failure("Failed to load admin overview", err)
+                            .await;
+                        return;
+                    }
+                }
+                if let Ok(invites) = http.admin_list_invites().await {
+                    self.state.admin_invites = invites;
+                }
+                if let Ok(users) = http.admin_list_users().await {
+                    self.state.admin_users = users;
+                }
+                self.commit();
+            }
+            CoreCommand::AdminUpdateSettings(req) => match http.admin_update_settings(&req).await {
+                Ok(settings) => {
+                    if let Some(overview) = self.state.admin_overview.as_mut() {
+                        overview.settings = settings;
+                    }
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to update admin settings", err)
+                        .await;
+                }
+            },
+            CoreCommand::AdminCreateInvite(req) => match http.admin_create_invite(&req).await {
+                Ok(resp) => {
+                    self.state.last_created_invite_plaintext = Some(resp.plaintext_code);
+                    self.state.admin_invites.insert(0, resp.invite);
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to create invite", err)
+                        .await
+                }
+            },
+            CoreCommand::AdminRevokeInvite { invite_id } => {
+                match http.admin_revoke_invite(invite_id).await {
+                    Ok(()) => {
+                        self.state.admin_invites.retain(|i| i.id != invite_id);
+                        self.commit();
+                    }
+                    Err(err) => {
+                        self.handle_http_failure("Failed to revoke invite", err)
+                            .await
+                    }
+                }
+            }
+            CoreCommand::AdminRotateStaticInvite => match http.admin_rotate_static_invite().await {
+                Ok(resp) => {
+                    if let Some(overview) = self.state.admin_overview.as_mut() {
+                        overview.static_invite_code = resp.static_invite_code.clone();
+                    }
+                    self.state.last_created_invite_plaintext = Some(resp.static_invite_code);
+                    self.commit();
+                }
+                Err(err) => {
+                    self.handle_http_failure("Failed to rotate static invite", err)
+                        .await;
+                }
+            },
+            CoreCommand::AdminSetUserRole { user_id, is_admin } => {
+                self.update_admin_user(
+                    &http,
+                    user_id,
+                    UpdateAdminUserRequest {
+                        is_admin: Some(is_admin),
+                        disabled: None,
+                    },
+                    "Failed to update user role",
+                )
+                .await;
+            }
+            CoreCommand::AdminSetUserDisabled { user_id, disabled } => {
+                self.update_admin_user(
+                    &http,
+                    user_id,
+                    UpdateAdminUserRequest {
+                        is_admin: None,
+                        disabled: Some(disabled),
+                    },
+                    "Failed to update user status",
+                )
+                .await;
+            }
+            CoreCommand::AdminRevokeUserSessions { user_id } => {
+                if let Err(err) = http.admin_revoke_user_sessions(user_id).await {
+                    self.handle_http_failure("Failed to revoke user sessions", err)
+                        .await;
+                }
+            }
+            CoreCommand::AdminDeleteUser { user_id } => {
+                match http.admin_delete_user(user_id).await {
+                    Ok(()) => {
+                        self.state.admin_users.retain(|u| u.id != user_id);
+                        self.commit();
+                    }
+                    Err(err) => self.handle_http_failure("Failed to delete user", err).await,
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_settings(settings: &mut ClientSettingsView) {
+    let vad = sanitize_vad_threshold(settings.vad_threshold);
+    settings.vad_threshold = vad;
+    if let VoiceMode::Vad { threshold_db } = settings.voice_mode {
+        let db = sanitize_vad_threshold(threshold_db);
+        settings.vad_threshold = db;
+        settings.voice_mode = VoiceMode::Vad { threshold_db: db };
+    }
+    for gain in settings.peer_volumes.values_mut() {
+        *gain = clamp_peer_volume(*gain);
+    }
+}

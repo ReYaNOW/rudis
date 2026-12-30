@@ -9,9 +9,12 @@ pub mod egl;
 
 pub use egl::HeadlessGl;
 
-use rudis_draw::{DrawList, Executor, Rect, palette};
+use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase};
+use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
-use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_proto::ServerInfoDto;
+use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
+use rudis_ui::{AuthTab, UiApp, Viewport};
 use std::path::Path;
 
 struct ContextPair {
@@ -126,9 +129,7 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
     Ok(())
 }
 
-/// Records the Stage 0 Rudis welcome card into `list` (dark background,
-/// rounded card with border, Russian + ASCII text via `rudis-text`, and vector
-/// icons).
+/// Records the Stage 0 Rudis welcome card into `list` via `rudis-ui`.
 pub fn build_welcome_card(
     width: u32,
     height: u32,
@@ -137,97 +138,97 @@ pub fn build_welcome_card(
     icons: &mut IconRasterizer,
     list: &mut DrawList,
 ) {
-    let scale = scale.max(0.5);
-    icons.set_scale(scale);
-    list.begin(width, height, scale, Some(palette::BG));
-    ts.begin_frame(list);
+    rudis_ui::draw_welcome_card(width, height, scale, ts, icons, list);
+}
 
-    let view_w = width as f32 / scale;
-    let view_h = height as f32 / scale;
-    let card_w = 400.0f32.min((view_w - 32.0).max(160.0));
-    let card_h = 200.0f32.min((view_h - 32.0).max(120.0));
-    let cx = ((view_w - card_w) * 0.5).round();
-    let cy = ((view_h - card_h) * 0.5).round();
-
-    let card = Rect::new(cx, cy, card_w, card_h);
-    list.rounded_rect(card, [16.0; 4], palette::SURFACE);
-    list.rounded_rect_border(card, [16.0; 4], 1.0, palette::BORDER);
-
-    // Accent badge with vector icon.
-    let pad = 24.0;
-    let badge = Rect::new(cx + pad, cy + pad, 40.0, 40.0);
-    list.rounded_rect(badge, [12.0; 4], palette::ACCENT);
-    ts.draw_icon(
-        list,
-        icons,
-        Icon::Send,
-        Rect::new(badge.x + 10.0, badge.y + 10.0, 20.0, 20.0),
-        palette::TEXT,
+/// Renders a [`UiApp`] scene offscreen at `(width, height, scale)` and writes
+/// the resulting RGBA8 image to `path` as PNG.
+pub fn render_ui_scene_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    scale: f32,
+    app: &mut UiApp,
+) -> Result<Vec<u8>, String> {
+    let mut renderer = HeadlessRenderer::new(width, height)?;
+    let mut ts = TextSystem::new(
+        Box::new(SystemFallbackFonts::headless()),
+        Box::new(BitmapEmojiRaster::bundled_only()),
+        TextureIds::new(),
     );
-
-    // Title & Russian subtitle.
-    let text_x = badge.right() + 14.0;
-    let header_w = (card.right() - pad - text_x).max(60.0);
-    let mut title = Paragraph::new(Wrap::Words);
-    title.push("Rudis — Stage 0", TextStyle::sans_bold(20.0, palette::TEXT));
-    title.layout(ts, header_w, scale);
-    ts.draw_paragraph(list, &title, text_x, cy + pad - 2.0);
-
-    let mut subtitle = Paragraph::new(Wrap::Words);
-    subtitle.push(
-        "Чистый фундамент UI и графики",
-        TextStyle::sans(13.0, palette::TEXT_SECONDARY),
+    let mut icons = IconRasterizer::new(scale);
+    let mut list = DrawList::new();
+    app.render(
+        &mut list,
+        &mut ts,
+        &mut icons,
+        Viewport::new(width, height, scale),
     );
-    subtitle.layout(ts, header_w, scale);
-    ts.draw_paragraph(list, &subtitle, text_x, cy + pad + 26.0);
+    renderer.render_to_png(&list, path)
+}
 
-    // Body text mixing Cyrillic and ASCII.
-    let body_w = (card_w - pad * 2.0).max(80.0);
-    let mut body = Paragraph::new(Wrap::Words);
-    body.push(
-        "Привет, Rudis! Rendering rounded cards, Cyrillic & ASCII typography, and vector icons on OpenGL.",
-        TextStyle::sans(13.5, palette::TEXT),
+/// Builds the Guest login (`Гость`) scene matching `02-auth-login.png`.
+pub fn scene_auth_guest() -> UiApp {
+    let mut app = UiApp::new();
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        server_url: "https://chat.wexy-dev.ru".to_string(),
+        server_info: Some(ServerInfoDto {
+            server_name: "Домашний сервер".to_string(),
+            require_invite_code: true,
+            allow_guest_join: true,
+            max_attachment_bytes: 100 * 1024 * 1024,
+            proto_version: 1,
+        }),
+        ..AppStateSnapshot::default()
+    });
+    let auth = app.auth_screen_mut();
+    auth.set_tab(AuthTab::Guest);
+    auth.server_url.set_value("https://chat.wexy-dev.ru");
+    auth.invite_code.set_value("RUDIS-2026-HOME");
+    auth.display_name.set_value("Макс");
+    auth.display_name.set_focused(true);
+    app
+}
+
+/// Builds the Login (`Войти`) scene matching `02-auth-login.png`.
+pub fn scene_auth_login() -> UiApp {
+    let mut app = UiApp::new();
+    app.apply_snapshot(AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        server_url: "https://chat.wexy-dev.ru".to_string(),
+        server_info: Some(ServerInfoDto {
+            server_name: "Домашний сервер".to_string(),
+            require_invite_code: false,
+            allow_guest_join: true,
+            max_attachment_bytes: 100 * 1024 * 1024,
+            proto_version: 1,
+        }),
+        ..AppStateSnapshot::default()
+    });
+    let auth = app.auth_screen_mut();
+    auth.set_tab(AuthTab::Login);
+    auth.server_url.set_value("https://chat.wexy-dev.ru");
+    auth.username.set_value("reyan");
+    auth.username.set_focused(false);
+    auth.password.set_value("super-secret-pw");
+    auth.password.set_focused(true);
+    app
+}
+
+/// Builds the Auth error + keyring warning scene.
+pub fn scene_auth_error() -> UiApp {
+    let mut app = scene_auth_login();
+    let mut snap = app.snapshot().clone();
+    snap.auth_error = Some(
+        "Неверный логин или пароль. Проверьте введённые данные и повторите попытку.".to_string(),
     );
-    body.layout(ts, body_w, scale);
-    ts.draw_paragraph(list, &body, cx + pad, cy + 84.0);
-
-    // Footer: mono tag pill on the left, icon badges on the right.
-    let footer_y = card.bottom() - pad - 28.0;
-    let pill = Rect::new(cx + pad, footer_y, 188.0, 28.0);
-    list.rounded_rect(pill, [8.0; 4], palette::CODE_BG);
-    list.rounded_rect_border(pill, [8.0; 4], 1.0, palette::BORDER);
-
-    let mut tag = Paragraph::new(Wrap::Words);
-    tag.push(
-        "rudis-gl · GLES/Core",
-        TextStyle::mono(11.5, palette::SYN_KEYWORD),
+    snap.secret_store_warning = Some(
+        "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска"
+            .to_string(),
     );
-    tag.layout(ts, pill.w - 16.0, scale);
-    let tag_y = (footer_y + ((pill.h - tag.height_dp()) * 0.5).max(0.0)).round();
-    ts.draw_paragraph(list, &tag, pill.x + 12.0, tag_y);
-
-    let footer_icons = [
-        (Icon::Mic, palette::SUCCESS),
-        (Icon::Video, palette::TEXT),
-        (Icon::Settings, palette::TEXT_SECONDARY),
-    ];
-    let btn = 28.0;
-    let gap = 8.0;
-    let group_w = footer_icons.len() as f32 * btn + (footer_icons.len() - 1) as f32 * gap;
-    let start_x = card.right() - pad - group_w;
-    for (idx, (icon, color)) in footer_icons.into_iter().enumerate() {
-        let bx = start_x + idx as f32 * (btn + gap);
-        let box_rect = Rect::new(bx, footer_y, btn, btn);
-        list.rounded_rect(box_rect, [8.0; 4], palette::CODE_BG);
-        list.rounded_rect_border(box_rect, [8.0; 4], 1.0, palette::BORDER);
-        ts.draw_icon(
-            list,
-            icons,
-            icon,
-            Rect::new(bx + 6.0, footer_y + 6.0, 16.0, 16.0),
-            color,
-        );
-    }
+    app.apply_snapshot(snap);
+    app
 }
 
 /// Renders the Stage 0 welcome card offscreen and returns RGBA8 pixels.
@@ -255,7 +256,7 @@ pub fn write_welcome_card_png(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use rudis_draw::TextureId;
+    use rudis_draw::{Rect, TextureId, palette};
     use std::collections::HashSet;
 
     #[test]
@@ -427,5 +428,47 @@ mod tests {
             .expect("render post-resize sub-image update");
         assert!(near(px(&rgba3, 4, 16), [0, 255, 255, 255]));
         assert!(near(px(&rgba3, 28, 16), [0, 255, 255, 255]));
+    }
+
+    #[test]
+    fn headless_render_auth_scenes_qhd() {
+        let out_dir = std::env::temp_dir().join("rudis-task15-scenes");
+        let (w, h, scale) = (2560, 1440, 1.333f32);
+        let scenes: [(&str, UiApp); 3] = [
+            ("auth-guest.png", scene_auth_guest()),
+            ("auth-login.png", scene_auth_login()),
+            ("auth-error.png", scene_auth_error()),
+        ];
+
+        let mut rendered_buffers = Vec::with_capacity(scenes.len());
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+
+            let file = std::fs::File::open(&path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{filename} width");
+            assert_eq!(info.height, h, "{filename} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(info.bit_depth, png::BitDepth::Eight);
+
+            rendered_buffers.push(rgba);
+        }
+
+        // Each auth scene must produce visibly distinct pixels.
+        assert_ne!(rendered_buffers[0], rendered_buffers[1]);
+        assert_ne!(rendered_buffers[1], rendered_buffers[2]);
+        assert_ne!(rendered_buffers[0], rendered_buffers[2]);
     }
 }
