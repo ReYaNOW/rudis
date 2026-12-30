@@ -9,7 +9,7 @@
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -19,6 +19,15 @@ const RINGTONE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 struct ActiveRingtone {
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for ActiveRingtone {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Plays built-in notification chimes and looped call ringtones without holding
@@ -71,6 +80,10 @@ impl SoundPlayer {
         }
     }
 
+    fn lock_ringtone(&self) -> MutexGuard<'_, Option<ActiveRingtone>> {
+        self.ringtone.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Starts the looped incoming-call ringtone and returns its cancellation
     /// flag. Any previously running ringtone is stopped first.
     ///
@@ -78,7 +91,8 @@ impl SoundPlayer {
     /// cancellation flag is still tracked and flipped to `true` by
     /// [`Self::stop_ringtone`].
     pub fn start_ringtone(&self) -> Arc<AtomicBool> {
-        self.stop_ringtone();
+        let mut guard = self.lock_ringtone();
+        drop(guard.take());
 
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = if self.is_headless() {
@@ -92,12 +106,10 @@ impl SoundPlayer {
             .ok()
         };
 
-        if let Ok(mut guard) = self.ringtone.lock() {
-            *guard = Some(ActiveRingtone {
-                cancel: Arc::clone(&cancel),
-                worker,
-            });
-        }
+        *guard = Some(ActiveRingtone {
+            cancel: Arc::clone(&cancel),
+            worker,
+        });
 
         cancel
     }
@@ -105,26 +117,15 @@ impl SoundPlayer {
     /// Stops any active ringtone, flips its cancellation flag to `true`, and
     /// waits for its short-lived worker thread to close the audio stream.
     pub fn stop_ringtone(&self) {
-        let active = self.ringtone.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(active) = active {
-            active.cancel.store(true, Ordering::SeqCst);
-            if let Some(worker) = active.worker {
-                let _ = worker.join();
-            }
-        }
+        let mut guard = self.lock_ringtone();
+        drop(guard.take());
     }
 
     /// Returns `true` if a ringtone is currently active and not cancelled.
     pub fn is_ringtone_active(&self) -> bool {
-        self.ringtone
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .map(|active| !active.cancel.load(Ordering::Acquire))
-            })
-            .unwrap_or(false)
+        self.lock_ringtone()
+            .as_ref()
+            .is_some_and(|active| !active.cancel.load(Ordering::Acquire))
     }
 }
 
@@ -281,5 +282,70 @@ mod tests {
         assert_eq!(ringtone.channels(), 1);
         assert_eq!(ringtone.sample_rate(), SAMPLE_RATE);
         assert!(ringtone.take(16).count() == 16);
+    }
+
+    #[test]
+    fn active_ringtone_drop_cancels_and_joins_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !thread_cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            thread_finished.store(true, Ordering::Release);
+        });
+
+        let active = ActiveRingtone {
+            cancel: Arc::clone(&cancel),
+            worker: Some(worker),
+        };
+        drop(active);
+
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_ringtone_cancels_all_handles() {
+        use std::sync::Barrier;
+
+        let player = Arc::new(SoundPlayer::headless());
+        let threads = 8;
+        let iterations = 50;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let player = Arc::clone(&player);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut cancels = Vec::with_capacity(iterations);
+                barrier.wait();
+                for i in 0..iterations {
+                    cancels.push(player.start_ringtone());
+                    if (tid + i) % 3 == 0 {
+                        player.stop_ringtone();
+                    }
+                }
+                cancels
+            }));
+        }
+
+        let mut all_cancels = Vec::with_capacity(threads * iterations);
+        for handle in handles {
+            all_cancels.extend(handle.join().unwrap());
+        }
+
+        player.stop_ringtone();
+        assert!(!player.is_ringtone_active());
+        assert!(
+            all_cancels
+                .iter()
+                .all(|cancel| cancel.load(Ordering::Acquire)),
+            "all ringtone cancel flags must be set to true after stop_ringtone"
+        );
     }
 }
