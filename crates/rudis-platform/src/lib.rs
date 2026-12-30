@@ -1,5 +1,6 @@
 //! Cross-platform desktop OS abstraction for Rudis.
 
+pub mod clipboard;
 pub mod desktop_request;
 pub mod dirs;
 #[cfg(target_os = "macos")]
@@ -13,9 +14,13 @@ pub mod updater;
 mod updater_os;
 #[cfg(feature = "window")]
 pub mod window_host;
+pub mod window_state;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+pub(crate) use clipboard::normalize_linux_arboard_file_list;
+pub use clipboard::*;
 pub use desktop_request::{
     ExternalRequest, ExternalRequestLog, ExternalRequestSink, external_requests_intercepted,
     open_path, open_url, pick_file, pick_file_with_filter, pick_files, pick_folder, reveal_path,
@@ -36,9 +41,9 @@ pub use secret_store::{
 };
 #[cfg(feature = "window")]
 pub use window_host::{HeadlessWindow, WindowHost};
+pub use window_state::{WindowState, load_window_state, save_window_state};
 
 use std::ffi::OsString;
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
@@ -52,10 +57,6 @@ const PATH_RECORD_PREFIX: &str = "rudis-path-v1:";
 const DPAPI_RECORD_PREFIX: &[u8] = b"rudis-dpapi-v1:";
 const KEYCHAIN_RECORD_PREFIX: &[u8] = b"rudis-keychain-v1:";
 const SECRET_SERVICE_RECORD_PREFIX: &[u8] = b"rudis-secret-service-v1:";
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-const CLIPBOARD_RETRY_COUNT: usize = 5;
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(8);
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1306,185 +1307,6 @@ pub fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
             "symbolic links are not supported on this platform",
         ))
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClipboardError {
-    ContentNotAvailable,
-    NotSupported,
-    Backend(String),
-}
-
-impl fmt::Display for ClipboardError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ContentNotAvailable => write!(f, "clipboard content is not available"),
-            Self::NotSupported => write!(f, "clipboard is not supported on this platform"),
-            Self::Backend(message) => write!(f, "clipboard error: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for ClipboardError {}
-
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-impl From<arboard::Error> for ClipboardError {
-    fn from(error: arboard::Error) -> Self {
-        match error {
-            arboard::Error::ContentNotAvailable => Self::ContentNotAvailable,
-            arboard::Error::ClipboardNotSupported => Self::NotSupported,
-            other => Self::Backend(other.to_string()),
-        }
-    }
-}
-
-pub struct Clipboard {
-    backend: ClipboardBackend,
-}
-
-enum ClipboardBackend {
-    /// System clipboard not connected yet: connecting talks to the display
-    /// server, so defer it until first use instead of blocking startup.
-    Deferred,
-    Unavailable,
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    System(arboard::Clipboard),
-    InMemory(Option<String>),
-}
-
-impl Clipboard {
-    pub fn deferred_system() -> Self {
-        Self {
-            backend: ClipboardBackend::Deferred,
-        }
-    }
-
-    pub fn in_memory() -> Self {
-        Self {
-            backend: ClipboardBackend::InMemory(None),
-        }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    fn system_mut(&mut self) -> Result<&mut arboard::Clipboard, ClipboardError> {
-        if matches!(self.backend, ClipboardBackend::Deferred) {
-            self.backend = match arboard::Clipboard::new() {
-                Ok(inner) => ClipboardBackend::System(inner),
-                Err(_) => ClipboardBackend::Unavailable,
-            };
-        }
-        match &mut self.backend {
-            ClipboardBackend::System(inner) => Ok(inner),
-            _ => Err(ClipboardError::NotSupported),
-        }
-    }
-
-    pub fn is_in_memory(&self) -> bool {
-        matches!(&self.backend, ClipboardBackend::InMemory(_))
-    }
-
-    pub fn in_memory_text(&self) -> Option<&str> {
-        match &self.backend {
-            ClipboardBackend::InMemory(text) => text.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn set_text(&mut self, text: String) -> Result<(), ClipboardError> {
-        if let ClipboardBackend::InMemory(contents) = &mut self.backend {
-            *contents = Some(text);
-            return Ok(());
-        }
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        {
-            let inner = self.system_mut()?;
-            clipboard_retry(|| inner.set_text(text.clone()).map_err(ClipboardError::from))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            self.backend = ClipboardBackend::Unavailable;
-            let _ = text;
-            Err(ClipboardError::NotSupported)
-        }
-    }
-
-    pub fn get_text(&mut self) -> Result<String, ClipboardError> {
-        match &self.backend {
-            ClipboardBackend::InMemory(Some(text)) => return Ok(text.clone()),
-            ClipboardBackend::InMemory(None) => return Err(ClipboardError::ContentNotAvailable),
-            _ => {}
-        }
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        {
-            let inner = self.system_mut()?;
-            clipboard_retry(|| inner.get_text().map_err(ClipboardError::from))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            self.backend = ClipboardBackend::Unavailable;
-            Err(ClipboardError::NotSupported)
-        }
-    }
-
-    pub fn get_file_list(&mut self) -> Result<Vec<PathBuf>, ClipboardError> {
-        if matches!(self.backend, ClipboardBackend::InMemory(_)) {
-            return Ok(Vec::new());
-        }
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        {
-            let inner = self.system_mut()?;
-            let paths = clipboard_retry(|| inner.get().file_list().map_err(ClipboardError::from))?;
-            #[cfg(target_os = "linux")]
-            let paths = {
-                let mut paths = paths;
-                normalize_linux_arboard_file_list(&mut paths);
-                paths
-            };
-            Ok(paths)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            self.backend = ClipboardBackend::Unavailable;
-            Err(ClipboardError::NotSupported)
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn normalize_linux_arboard_file_list(paths: &mut [PathBuf]) {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-    // text/uri-list uses CRLF; strip a trailing transport CR before paths enter app code.
-    for path in paths {
-        if path.as_os_str().as_bytes().last() != Some(&b'\r') {
-            continue;
-        }
-        let mut bytes = std::mem::take(path).into_os_string().into_vec();
-        bytes.pop();
-        *path = PathBuf::from(OsString::from_vec(bytes));
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-fn clipboard_retry<T>(
-    mut action: impl FnMut() -> Result<T, ClipboardError>,
-) -> Result<T, ClipboardError> {
-    let attempts = if cfg!(windows) {
-        CLIPBOARD_RETRY_COUNT
-    } else {
-        1
-    };
-    let mut last_error = None;
-    for attempt in 0..attempts {
-        match action() {
-            Ok(value) => return Ok(value),
-            Err(error) => last_error = Some(error),
-        }
-        if attempt + 1 < attempts {
-            std::thread::sleep(CLIPBOARD_RETRY_DELAY);
-        }
-    }
-    Err(last_error.unwrap_or(ClipboardError::NotSupported))
 }
 
 #[cfg(test)]

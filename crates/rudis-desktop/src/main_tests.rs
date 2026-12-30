@@ -260,6 +260,19 @@ fn control_flow_policy_waits_when_idle_and_wait_until_when_active() {
         ControlFlow::WaitUntil(saved_tick)
     );
 
+    // Active smooth animation uses ControlFlow::Poll to avoid Windows 15.6ms timer jitter.
+    assert_eq!(
+        compute_control_flow(
+            now,
+            ControlFlowInputs {
+                poll_animation: true,
+                next_timer: Some(now + Duration::from_millis(50)),
+                ..ControlFlowInputs::default()
+            }
+        ),
+        ControlFlow::Poll
+    );
+
     // Explicit timer / smoke deadline chooses the earliest deadline.
     let soon = now + Duration::from_millis(5);
     assert_eq!(
@@ -429,6 +442,7 @@ fn hidden_to_tray_idle_uses_control_flow_wait_without_polling() {
 #[test]
 fn mouse_wheel_scroll_delta_inverts_y_to_positive_down() {
     // Wheel down in winit is negative Y -> positive delta_y_dp in rudis-ui.
+    assert_eq!(SCROLL_LINE_STEP_DP, 104.0);
     let (dx, dy) = translate_scroll_delta(MouseScrollDelta::LineDelta(1.0, -2.0), 1.0);
     assert_eq!(dx, SCROLL_LINE_STEP_DP);
     assert_eq!(dy, 2.0 * SCROLL_LINE_STEP_DP);
@@ -494,4 +508,22 @@ fn ui_zoom_steps_and_reset_to_default() {
     assert!((zoomed_out - 1.02).abs() < 1e-6);
     assert!((apply_zoom_step(MAX_UI_ZOOM, UiZoomAction::ZoomIn) - MAX_UI_ZOOM).abs() < 1e-6);
     assert!((apply_zoom_step(MIN_UI_ZOOM, UiZoomAction::ZoomOut) - MIN_UI_ZOOM).abs() < 1e-6);
+}
+
+#[test]
+fn file_pick_mode_for_path_classifies_images_case_insensitively() {
+    for name in ["a.png", "B.JPG", "c.jpeg", "d.WeBp", "e.gif", "f.BMP"] {
+        assert_eq!(
+            file_pick_mode_for_path(Path::new(name)),
+            FilePickMode::Image,
+            "{name} should be Image"
+        );
+    }
+    for name in ["doc.pdf", "archive.zip", "README", "notes.txt"] {
+        assert_eq!(
+            file_pick_mode_for_path(Path::new(name)),
+            FilePickMode::File,
+            "{name} should be File"
+        );
+    }
 }

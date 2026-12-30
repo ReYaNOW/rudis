@@ -195,6 +195,10 @@ pub enum UiInputEvent {
         mime_type: String,
         bytes: Vec<u8>,
     },
+    FileDragHover {
+        filename: Option<String>,
+    },
+    FileDragCancel,
     FocusChanged(bool),
 }
 
@@ -363,6 +367,7 @@ impl UiApp {
         let settings_was_active = self.settings_modal.has_active_animation();
         let _ = self.settings_modal.tick_animation(dt_secs, self.viewport);
         let settings_changed = settings_was_active && dt_secs.is_finite() && dt_secs > 0.0;
+        let auth_changed = self.auth.tick_animations(dt_secs);
         let admin_scroll_changed = self.settings_modal.admin_users_scroll.tick(dt_secs);
         let feed_changed = self.chat_feed.tick_animations(dt_secs);
         let sidebar_changed = self.sidebar.scroll.tick(dt_secs);
@@ -371,6 +376,7 @@ impl UiApp {
         let modal_list_changed = self.members_search.modal_list_scroll.tick(dt_secs);
         let update_notes_changed = self.update_modal.tick_animations(dt_secs);
         settings_changed
+            || auth_changed
             || admin_scroll_changed
             || feed_changed
             || sidebar_changed
@@ -383,6 +389,7 @@ impl UiApp {
     /// Returns `true` when any UI animation is currently in progress.
     pub fn has_active_animations(&self) -> bool {
         self.settings_modal.has_active_animation()
+            || self.auth.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
             || self.chat_feed.has_active_animations()
             || self.sidebar.scroll.is_animating()
@@ -395,6 +402,7 @@ impl UiApp {
     /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
         if self.settings_modal.has_active_animation()
+            || self.auth.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
             || self.sidebar.scroll.is_animating()
             || self.members_search.members_scroll.is_animating()
@@ -410,6 +418,7 @@ impl UiApp {
     /// Immediately completes all running UI animations to their target state.
     pub fn settle_animations(&mut self) {
         self.settings_modal.settle_animation();
+        self.auth.settle_animations();
         self.settings_modal.admin_users_scroll.settle();
         self.chat_feed.scroll.settle();
         self.chat_feed.composer.settle_animations();
@@ -528,6 +537,34 @@ impl UiApp {
 
         // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
         if self.handle_hotkey_key_up(&event, &mut actions) {
+            return actions;
+        }
+
+        // Always clear drag-hover overlay on cancel regardless of active modal/screen.
+        if matches!(event, UiInputEvent::FileDragCancel) {
+            self.chat_feed.clear_file_drag_hover();
+            return actions;
+        }
+        if matches!(event, UiInputEvent::FileDragHover { .. }) {
+            let main_chat_active = !UpdateModalState::is_visible(&self.snapshot.update)
+                && self.snapshot.auth_phase == AuthPhase::Authenticated
+                && !self.settings_modal.is_open()
+                && !self.members_search.has_open_modal()
+                && self.snapshot.selected_chat_id.is_some();
+            if main_chat_active {
+                let (_, center_rect, _) = self.authenticated_columns(self.viewport);
+                let (_, feed_rect) = self.split_center_column(center_rect);
+                let (feed_actions, _) = self.chat_feed.handle_event(
+                    &event,
+                    &self.snapshot,
+                    &mut self.scratch_text,
+                    feed_rect,
+                    self.viewport,
+                );
+                actions.extend(feed_actions);
+            } else {
+                self.chat_feed.clear_file_drag_hover();
+            }
             return actions;
         }
 

@@ -1,7 +1,14 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod clipboard_worker;
 mod gl_runtime;
 mod platform_bridges;
 mod update_bridge;
 
+use clipboard_worker::{
+    ClipboardCommand, LazyClipboardWorker, file_pick_mode_for_path, open_pick_file_dialog,
+    read_picked_file_event,
+};
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
 use platform_bridges::{
@@ -15,7 +22,7 @@ use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
 use rudis_platform::updater::PreparedUpdate;
-use rudis_platform::{Clipboard, ExternalRequestLog, ExternalRequestSink};
+use rudis_platform::{ExternalRequestLog, ExternalRequestSink, WindowState};
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
 use rudis_ui::{
     ElementState as UiElementState, FilePickMode, KeyCode as UiKeyCode, Modifiers, MouseButtonKind,
@@ -44,7 +51,8 @@ const DEFAULT_UI_ZOOM: f32 = 1.07;
 const MIN_UI_ZOOM: f32 = 0.85;
 const MAX_UI_ZOOM: f32 = 1.50;
 const UI_ZOOM_STEP: f32 = 0.05;
-const SCROLL_LINE_STEP_DP: f32 = 40.0;
+const SCROLL_LINE_STEP_DP: f32 = 104.0;
+const ANIM_POLL_THRESHOLD: Duration = Duration::from_millis(8);
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -53,6 +61,7 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 /// Inputs driving the `winit` event loop [`ControlFlow`] policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControlFlowInputs {
+    poll_animation: bool,
     active_video: bool,
     active_call: bool,
     cursor_blink_active: bool,
@@ -65,10 +74,14 @@ struct ControlFlowInputs {
 
 /// Computes the next [`ControlFlow`] from active UI/media/timer deadlines.
 ///
-/// Returns [`ControlFlow::Wait`] in idle (~0% CPU) and [`ControlFlow::WaitUntil`]
-/// only when video frames, active call ticks, cursor blink, or an explicit timer
-/// require a scheduled wakeup.
+/// Returns [`ControlFlow::Poll`] while smooth animations are running (matching
+/// `rriter` to avoid Windows 15.6ms timer jitter), [`ControlFlow::Wait`] in
+/// idle (~0% CPU), and [`ControlFlow::WaitUntil`] for scheduled timers.
 fn compute_control_flow(now: Instant, inputs: ControlFlowInputs) -> ControlFlow {
+    if inputs.poll_animation {
+        return ControlFlow::Poll;
+    }
+
     let mut earliest: Option<Instant> = None;
     let mut consider = |candidate: Instant| {
         earliest = Some(match earliest {
@@ -129,6 +142,7 @@ fn control_flow_inputs_for_state(
         };
     }
     ControlFlowInputs {
+        poll_animation: false,
         active_video: video_tick.is_some(),
         active_call: call_tick.is_some(),
         cursor_blink_active: cursor_tick.is_some(),
@@ -138,66 +152,6 @@ fn control_flow_inputs_for_state(
         next_timer: None,
         smoke_deadline,
     }
-}
-
-fn open_pick_file_dialog(sink: &ExternalRequestSink, mode: FilePickMode) -> Option<PathBuf> {
-    match mode {
-        FilePickMode::Image => rudis_platform::pick_file_with_filter(
-            sink,
-            "Выберите изображение",
-            "Images",
-            &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-        ),
-        FilePickMode::File => rudis_platform::pick_file(sink, "Выберите файл"),
-    }
-}
-
-fn format_attachment_limit(bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= MIB && bytes.is_multiple_of(MIB) {
-        format!("{} МБ", bytes / MIB)
-    } else if bytes >= MIB {
-        format!("{:.1} МБ", bytes as f64 / MIB as f64)
-    } else {
-        format!("{bytes} байт")
-    }
-}
-
-fn read_picked_file_event(
-    mode: FilePickMode,
-    path: &Path,
-    max_attachment_bytes: u64,
-) -> Result<DesktopUserEvent, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
-    let size = meta.len();
-    if size > max_attachment_bytes {
-        return Err(format!(
-            "Файл слишком большой ({} байт; лимит сервера — {})",
-            size,
-            format_attachment_limit(max_attachment_bytes)
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
-    if bytes.len() as u64 > max_attachment_bytes {
-        return Err(format!(
-            "Файл слишком большой ({} байт; лимит сервера — {})",
-            bytes.len(),
-            format_attachment_limit(max_attachment_bytes)
-        ));
-    }
-    let filename = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("attachment.bin")
-        .to_string();
-    let mime_type = guess_mime_type(path).to_string();
-    Ok(DesktopUserEvent::FilePicked {
-        mode,
-        filename,
-        mime_type,
-        bytes,
-    })
 }
 
 /// Converts a `winit` mouse wheel delta into UI scroll dp where positive Y scrolls down.
@@ -357,74 +311,6 @@ fn extract_printable_text(event: &KeyEvent, raw_modifiers: ModifiersState) -> Op
     }
 }
 
-fn guess_mime_type(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("bmp") => "image/bmp",
-        Some("pdf") => "application/pdf",
-        Some("txt") | Some("md") | Some("log") => "text/plain",
-        Some("json") => "application/json",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
-}
-
-enum ClipboardCommand {
-    Copy(String),
-    Paste,
-}
-
-/// Lazily spawned clipboard worker thread so idle memory/threads stay at zero
-/// and `arboard` calls never block the `winit` UI thread.
-struct LazyClipboardWorker {
-    tx: Option<mpsc::Sender<ClipboardCommand>>,
-    proxy: EventLoopProxy<DesktopUserEvent>,
-}
-
-impl LazyClipboardWorker {
-    fn new(proxy: EventLoopProxy<DesktopUserEvent>) -> Self {
-        Self { tx: None, proxy }
-    }
-
-    fn send(&mut self, cmd: ClipboardCommand) {
-        if self.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<ClipboardCommand>();
-            let proxy = self.proxy.clone();
-            if thread::Builder::new()
-                .name("rudis-clipboard".to_string())
-                .spawn(move || {
-                    let mut clipboard = Clipboard::deferred_system();
-                    while let Ok(command) = rx.recv() {
-                        match command {
-                            ClipboardCommand::Copy(text) => {
-                                let _ = clipboard.set_text(text);
-                            }
-                            ClipboardCommand::Paste => {
-                                if let Ok(text) = clipboard.get_text() {
-                                    let _ = proxy.send_event(DesktopUserEvent::ClipboardText(text));
-                                }
-                            }
-                        }
-                    }
-                })
-                .is_ok()
-            {
-                self.tx = Some(tx);
-            }
-        }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(cmd);
-        }
-    }
-}
-
 /// Background listener translating `SIGTERM` / `SIGINT` (Unix) or `Ctrl+C` (non-Unix)
 /// into [`DesktopUserEvent::Shutdown`] so `scripts/measure_rss.py` and process managers
 /// always trigger a clean exit regardless of `minimize_to_tray`.
@@ -517,6 +403,8 @@ struct RudisDesktopApp {
     config: DesktopConfig,
     core: CoreRuntime,
     storage_root: PathBuf,
+    saved_window_state: Option<WindowState>,
+    window_state: WindowState,
     proxy: EventLoopProxy<DesktopUserEvent>,
     requests_log: ExternalRequestLog,
     clipboard: LazyClipboardWorker,
@@ -546,6 +434,8 @@ struct RudisDesktopApp {
     next_cursor_tick: Option<Instant>,
     smoke_deadline: Option<Instant>,
     rendered_frames: u64,
+    pending_initial_reveal: bool,
+    pending_initial_maximize: bool,
     pending_update: Option<PreparedUpdate>,
     exit_error: Option<String>,
 }
@@ -565,12 +455,26 @@ impl RudisDesktopApp {
             let _ = core.send_command(cmd);
         }
         let (file_pick_error_tx, file_pick_error_rx) = mpsc::channel();
+        let saved_window_state = rudis_platform::load_window_state(&storage_root);
+        let defer_initial_reveal =
+            gl_runtime::should_defer_initial_reveal(rudis_platform::CURRENT_PLATFORM);
+        let pending_initial_maximize =
+            defer_initial_reveal && saved_window_state.as_ref().is_some_and(|s| s.maximized);
+        let window_state = saved_window_state.clone().unwrap_or_else(|| WindowState {
+            x: None,
+            y: None,
+            width: config.width.round().max(480.0) as u32,
+            height: config.height.round().max(360.0) as u32,
+            maximized: false,
+        });
 
         Self {
             config,
             core,
             storage_root,
-            clipboard: LazyClipboardWorker::new(proxy.clone()),
+            saved_window_state,
+            window_state,
+            clipboard: LazyClipboardWorker::new(proxy.clone(), file_pick_error_tx.clone()),
             proxy,
             requests_log: ExternalRequestLog::new(false),
             tray: None,
@@ -603,6 +507,8 @@ impl RudisDesktopApp {
             next_cursor_tick: None,
             smoke_deadline: None,
             rendered_frames: 0,
+            pending_initial_reveal: defer_initial_reveal,
+            pending_initial_maximize,
             pending_update: None,
             exit_error: None,
         }
@@ -698,7 +604,10 @@ impl RudisDesktopApp {
                     self.clipboard.send(ClipboardCommand::Copy(text));
                 }
                 UiAction::RequestPaste => {
-                    self.clipboard.send(ClipboardCommand::Paste);
+                    let max_attachment_bytes = self.max_attachment_bytes();
+                    self.clipboard.send(ClipboardCommand::Paste {
+                        max_attachment_bytes,
+                    });
                 }
                 UiAction::PickFile { mode } => {
                     self.spawn_pick_file(mode);
@@ -719,6 +628,7 @@ impl RudisDesktopApp {
                     self.minimize_to_tray_or_exit(event_loop);
                 }
                 UiAction::Quit => {
+                    self.persist_window_state();
                     event_loop.exit();
                 }
             }
@@ -735,18 +645,48 @@ impl RudisDesktopApp {
         received
     }
 
-    fn spawn_pick_file(&self, mode: FilePickMode) {
-        let sink: ExternalRequestSink = self.requests_log.sink().clone();
-        let proxy = self.proxy.clone();
-        let error_tx = self.file_pick_error_tx.clone();
-        let max_attachment_bytes = self
-            .ui
+    fn max_attachment_bytes(&self) -> u64 {
+        self.ui
             .snapshot()
             .server_info
             .as_ref()
             .and_then(|info| u64::try_from(info.max_attachment_bytes).ok())
             .filter(|&limit| limit > 0)
-            .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES);
+            .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
+    }
+
+    fn persist_window_state(&self) {
+        let _ = rudis_platform::save_window_state(&self.storage_root, &self.window_state);
+    }
+
+    fn spawn_read_dropped_file(&self, path: PathBuf) {
+        let proxy = self.proxy.clone();
+        let error_tx = self.file_pick_error_tx.clone();
+        let max_attachment_bytes = self.max_attachment_bytes();
+        let _ = thread::Builder::new()
+            .name("rudis-drop-file".to_string())
+            .spawn(move || {
+                if !path.is_file() {
+                    return;
+                }
+                let mode = file_pick_mode_for_path(&path);
+                match read_picked_file_event(mode, &path, max_attachment_bytes) {
+                    Ok(event) => {
+                        let _ = proxy.send_event(event);
+                    }
+                    Err(message) => {
+                        let _ = error_tx.send(message);
+                        let _ = proxy.send_event(DesktopUserEvent::CoreWake);
+                    }
+                }
+            });
+    }
+
+    fn spawn_pick_file(&self, mode: FilePickMode) {
+        let sink: ExternalRequestSink = self.requests_log.sink().clone();
+        let proxy = self.proxy.clone();
+        let error_tx = self.file_pick_error_tx.clone();
+        let max_attachment_bytes = self.max_attachment_bytes();
         dispatch_dialog_then_background(
             rudis_platform::native_dialog_requires_main_thread(),
             "rudis-pick-file",
@@ -851,6 +791,7 @@ impl RudisDesktopApp {
                     if should_ignore_tray_quit(&self.ui.snapshot().update) {
                         continue;
                     }
+                    self.persist_window_state();
                     event_loop.exit();
                     return true;
                 }
@@ -932,16 +873,20 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         if self.runtime.is_some() {
             return;
         }
-        let runtime =
-            match gl_runtime::bootstrap(event_loop, "Rudis", self.config.width, self.config.height)
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    self.exit_error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
-            };
+        let runtime = match gl_runtime::bootstrap(
+            event_loop,
+            "Rudis",
+            self.config.width,
+            self.config.height,
+            self.saved_window_state.as_ref(),
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.exit_error = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
 
         runtime.window.set_ime_allowed(true);
         tracing::info!(
@@ -949,7 +894,6 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             runtime.requested_context,
             runtime.executor.gl_version()
         );
-        runtime.window.request_redraw();
         self.runtime = Some(runtime);
 
         if self.tray.is_none() {
@@ -957,6 +901,26 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.tray = Some(TrayHandle::new_with_wake("Rudis", move || {
                 let _ = tray_proxy.send_event(DesktopUserEvent::TrayWake);
             }));
+        }
+
+        if self.pending_initial_reveal {
+            self.pending_initial_reveal = false;
+            self.render_frame();
+            let should_maximize = std::mem::take(&mut self.pending_initial_maximize);
+            if let Some(runtime) = self.runtime.as_ref() {
+                if let Some(native) = runtime.window.native() {
+                    native.set_visible(true);
+                    if should_maximize {
+                        native.set_maximized(true);
+                    }
+                    native.focus_window();
+                }
+                if should_maximize || self.rendered_frames == 0 {
+                    runtime.window.request_redraw();
+                }
+            }
+        } else if let Some(runtime) = self.runtime.as_ref() {
+            runtime.window.request_redraw();
         }
 
         rudis_platform::trim_allocator();
@@ -969,11 +933,13 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopUserEvent) {
         match event {
             DesktopUserEvent::RestartForUpdate(prepared) => {
+                self.persist_window_state();
                 self.pending_update = Some(prepared);
                 event_loop.exit();
             }
             DesktopUserEvent::Shutdown => {
                 // Guaranteed clean exit on SIGTERM/SIGINT regardless of minimize_to_tray.
+                self.persist_window_state();
                 event_loop.exit();
             }
             DesktopUserEvent::CoreWake => {
@@ -1048,19 +1014,54 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                self.persist_window_state();
                 self.minimize_to_tray_or_exit(event_loop);
             }
-            WindowEvent::Resized(new_size) => {
+            WindowEvent::Moved(pos) => {
                 if let Some(runtime) = self.runtime.as_ref()
-                    && let (Some(width), Some(height)) = (
+                    && let Some(native) = runtime.window.native()
+                    && !native.is_minimized().unwrap_or(false)
+                {
+                    let maximized = native.is_maximized();
+                    self.window_state.maximized = maximized;
+                    if !maximized && pos.x > -16000 && pos.y > -16000 {
+                        self.window_state.x = Some(pos.x);
+                        self.window_state.y = Some(pos.y);
+                    }
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(runtime) = self.runtime.as_ref() {
+                    if let Some(native) = runtime.window.native()
+                        && !native.is_minimized().unwrap_or(false)
+                    {
+                        let maximized = native.is_maximized();
+                        self.window_state.maximized = maximized;
+                        if !maximized && new_size.width >= 480 && new_size.height >= 360 {
+                            self.window_state.width = new_size.width;
+                            self.window_state.height = new_size.height;
+                        }
+                    }
+                    if let (Some(width), Some(height)) = (
                         NonZeroU32::new(new_size.width),
                         NonZeroU32::new(new_size.height),
-                    )
-                {
-                    runtime.surface.resize(&runtime.context, width, height);
-                    runtime.window.request_redraw();
-                    self.redraw_needed = true;
+                    ) {
+                        runtime.surface.resize(&runtime.context, width, height);
+                        runtime.window.request_redraw();
+                        self.redraw_needed = true;
+                    }
                 }
+            }
+            WindowEvent::HoveredFile(path) => {
+                let filename = path.file_name().map(|s| s.to_string_lossy().into_owned());
+                self.dispatch_ui_event(event_loop, UiInputEvent::FileDragHover { filename });
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.dispatch_ui_event(event_loop, UiInputEvent::FileDragCancel);
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.dispatch_ui_event(event_loop, UiInputEvent::FileDragCancel);
+                self.spawn_read_dropped_file(path);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let scale = self.current_scale();
@@ -1245,24 +1246,29 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.next_cursor_tick = None;
         }
 
-        let anim_tick = if !self.hidden_to_tray && self.ui.has_active_animations() {
+        let (poll_animation, anim_tick) = if !self.hidden_to_tray && self.ui.has_active_animations()
+        {
             let dt = self
                 .last_anim_tick
-                .map(|t| t.elapsed().as_secs_f32().clamp(0.0, 1.0))
+                .map(|t| t.elapsed().as_secs_f32().min(0.016))
                 .unwrap_or(0.0);
             self.last_anim_tick = Some(now);
             if self.ui.tick_animations(dt) {
                 timer_fired = true;
             }
             if let Some(wake) = self.ui.next_animation_wake() {
-                Some(now + wake)
+                if wake <= ANIM_POLL_THRESHOLD {
+                    (true, None)
+                } else {
+                    (false, Some(now + wake))
+                }
             } else {
                 self.last_anim_tick = None;
-                None
+                (false, None)
             }
         } else {
             self.last_anim_tick = None;
-            None
+            (false, None)
         };
 
         if (self.redraw_needed || timer_fired)
@@ -1281,6 +1287,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.smoke_deadline,
         );
         if !self.hidden_to_tray {
+            inputs.poll_animation = poll_animation;
             inputs.next_timer = anim_tick;
         }
         let flow = compute_control_flow(now, inputs);

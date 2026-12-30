@@ -135,6 +135,7 @@ pub struct ChatFeedState {
     pub editing_message_id: Option<Uuid>,
     pub local_error: Option<String>,
     pub attach_menu_open: bool,
+    pub file_drag_hover: Option<Option<String>>,
     pub emoji_picker: Option<EmojiPickerTarget>,
     pub image_viewer_attachment: Option<Uuid>,
     pub hovered_message_id: Option<Uuid>,
@@ -174,6 +175,7 @@ impl ChatFeedState {
             editing_message_id: None,
             local_error: None,
             attach_menu_open: false,
+            file_drag_hover: None,
             emoji_picker: None,
             image_viewer_attachment: None,
             hovered_message_id: None,
@@ -302,6 +304,14 @@ impl ChatFeedState {
         self.attach_menu_open = false;
     }
 
+    pub fn is_file_drag_hovering(&self) -> bool {
+        self.file_drag_hover.is_some()
+    }
+
+    pub fn clear_file_drag_hover(&mut self) {
+        self.file_drag_hover = None;
+    }
+
     pub fn close_overlays(&mut self) -> bool {
         if self.image_viewer_attachment.is_some() {
             self.image_viewer_attachment = None;
@@ -356,6 +366,7 @@ impl ChatFeedState {
             self.editing_message_id = None;
             self.local_error = None;
             self.attach_menu_open = false;
+            self.file_drag_hover = None;
             self.emoji_picker = None;
             self.hovered_message_id = None;
             self.cached_heights.clear();
@@ -503,6 +514,19 @@ impl ChatFeedState {
         let mut outcome = ChatFeedOutcome::None;
         let s = safe_scale(viewport.scale);
 
+        if let UiInputEvent::FileDragHover { filename } = event {
+            if snapshot.selected_chat_id.is_some() {
+                self.file_drag_hover = Some(filename.clone());
+            } else {
+                self.file_drag_hover = None;
+            }
+            return (actions, outcome);
+        }
+        if matches!(event, UiInputEvent::FileDragCancel) {
+            self.file_drag_hover = None;
+            return (actions, outcome);
+        }
+
         if let UiInputEvent::FilePicked {
             mode,
             filename,
@@ -510,6 +534,7 @@ impl ChatFeedState {
             bytes,
         } = event
         {
+            self.file_drag_hover = None;
             self.local_error = None;
             if let Some(chat_id) = snapshot.selected_chat_id {
                 actions.push(UiAction::Core(CoreCommand::UploadAttachment {
@@ -1188,6 +1213,23 @@ impl ChatFeedState {
                 viewport,
             );
         }
+        if let Some(filename) = self.file_drag_hover.as_ref()
+            && snapshot.selected_chat_id.is_some()
+        {
+            let area = if self.layout.area_rect.w > 0.0 && self.layout.area_rect.h > 0.0 {
+                self.layout.area_rect
+            } else {
+                Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp())
+            };
+            render_file_drag_overlay(
+                list,
+                ts,
+                icons,
+                area,
+                filename.as_deref(),
+                safe_scale(viewport.scale),
+            );
+        }
     }
 
     fn render_messages(
@@ -1831,4 +1873,153 @@ struct MessageRenderCtx {
     my_role: Option<ChatMemberRole>,
     origin: Rect,
     is_grouped: bool,
+}
+
+fn render_file_drag_overlay(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    area: Rect,
+    filename: Option<&str>,
+    scale: f32,
+) {
+    let s = safe_scale(scale);
+    let area = snap_rect(area, s);
+    list.rect(area, Color::hex(0x0B0C10).with_alpha(0.68));
+
+    let pad = 24.0;
+    let card_w = 380.0_f32.min((area.w - 32.0).max(200.0));
+    let inner_w = (card_w - pad * 2.0).max(120.0);
+
+    let mut title = Paragraph::new(Wrap::Words);
+    title.push(
+        "Отпустите файл, чтобы прикрепить",
+        TextStyle::sans_bold(15.0, palette::TEXT),
+    );
+    title.layout(ts, inner_w, s);
+    let title_h = title.height_dp().ceil();
+
+    let name_para = filename.map(str::trim).filter(|n| !n.is_empty()).map(|n| {
+        let mut p = Paragraph::new(Wrap::Words);
+        p.push(n, TextStyle::sans(13.0, palette::TEXT_SECONDARY).ellipsis());
+        p.layout(ts, inner_w, s);
+        p
+    });
+    let name_block_h = name_para
+        .as_ref()
+        .map(|p| 6.0 + p.height_dp().ceil())
+        .unwrap_or(0.0);
+
+    let badge_size = 44.0;
+    let card_h = pad + badge_size + 14.0 + title_h + name_block_h + pad;
+    let card_x = round_px(area.x + (area.w - card_w) * 0.5, s) / s;
+    let card_y = round_px(area.y + (area.h - card_h) * 0.5, s) / s;
+    let card = snap_rect(Rect::new(card_x, card_y, card_w, card_h), s);
+
+    list.rounded_rect(card, [14.0; 4], palette::SURFACE);
+    list.rounded_rect_border(card, [14.0; 4], 2.0, palette::ACCENT_FOCUS);
+
+    let badge_x = round_px(card.x + (card.w - badge_size) * 0.5, s) / s;
+    let badge_y = round_px(card.y + pad, s) / s;
+    let badge = snap_rect(Rect::new(badge_x, badge_y, badge_size, badge_size), s);
+    list.rounded_rect(badge, [12.0; 4], palette::ACCENT.with_alpha(0.22));
+    let icon_size = 22.0;
+    let icon_rect = snap_rect(
+        Rect::new(
+            badge.x + (badge.w - icon_size) * 0.5,
+            badge.y + (badge.h - icon_size) * 0.5,
+            icon_size,
+            icon_size,
+        ),
+        s,
+    );
+    ts.draw_icon(list, icons, Icon::File, icon_rect, palette::ACCENT_FOCUS);
+
+    let title_y = round_px(badge.bottom() + 14.0, s) / s;
+    let title_x = round_px(
+        card.x + ((card.w - title.max_line_width_px() / s) * 0.5).max(pad),
+        s,
+    ) / s;
+    ts.draw_paragraph(list, &title, title_x, title_y);
+
+    if let Some(p) = name_para {
+        let name_y = round_px(title_y + title_h + 6.0, s) / s;
+        let name_x = round_px(
+            card.x + ((card.w - p.max_line_width_px() / s) * 0.5).max(pad),
+            s,
+        ) / s;
+        ts.draw_paragraph(list, &p, name_x, name_y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_drag_hover_toggles_and_resets_on_cancel_or_pick() {
+        let mut feed = ChatFeedState::new();
+        let mut snapshot = AppStateSnapshot::default();
+        let chat_id = Uuid::new_v4();
+        snapshot.selected_chat_id = Some(chat_id);
+
+        let area = Rect::new(260.0, 0.0, 740.0, 720.0);
+        let viewport = Viewport::new(1000, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+
+        assert!(!feed.is_file_drag_hovering());
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragHover {
+                filename: Some("report.pdf".to_string()),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(feed.is_file_drag_hovering());
+        assert_eq!(feed.file_drag_hover, Some(Some("report.pdf".to_string())));
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragCancel,
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(!feed.is_file_drag_hovering());
+        assert_eq!(feed.file_drag_hover, None);
+
+        let _ = feed.handle_event(
+            &UiInputEvent::FileDragHover { filename: None },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(feed.is_file_drag_hovering());
+
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                mode: FilePickMode::File,
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(!feed.is_file_drag_hovering());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::UploadAttachment {
+                chat_id: id,
+                filename,
+                ..
+            }) if *id == chat_id && filename == "report.pdf"
+        )));
+    }
 }

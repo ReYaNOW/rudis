@@ -9,8 +9,8 @@ use rudis_draw::Rect;
 
 use crate::widgets::{rect_contains, safe_scale};
 
-/// Default animation speed for smooth wheel scrolling.
-pub const DEFAULT_SCROLL_ANIM_SPEED: f32 = 15.0;
+/// Default animation speed for smooth wheel scrolling (matches `rriter`).
+pub const DEFAULT_SCROLL_ANIM_SPEED: f32 = 7.0;
 
 /// Interactive hit-test width (in dp) for vertical scrollbars.
 pub const SCROLLBAR_LANE_WIDTH_DP: f32 = 12.0;
@@ -437,7 +437,8 @@ mod tests {
 
     #[test]
     fn smooth_scroll_converges_and_settles() {
-        let mut s = ScrollState::new(15.0);
+        assert_eq!(DEFAULT_SCROLL_ANIM_SPEED, 7.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         assert!(s.is_settled());
         s.scroll_by(120.0);
         assert!(!s.is_settled());
@@ -456,7 +457,7 @@ mod tests {
 
     #[test]
     fn smooth_scroll_sub_15_landing_curve_settles() {
-        let mut s = ScrollState::new(15.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         s.scroll_by(8.0);
         for _ in 0..120 {
             s.update(1.0 / 120.0);
@@ -470,7 +471,7 @@ mod tests {
 
     #[test]
     fn non_finite_inputs_are_sanitized() {
-        let mut s = ScrollState::new(15.0);
+        let mut s = ScrollState::new(DEFAULT_SCROLL_ANIM_SPEED);
         s.scroll_by(f32::NAN);
         s.scroll_by(f32::INFINITY);
         assert_eq!(s.target, 0.0);

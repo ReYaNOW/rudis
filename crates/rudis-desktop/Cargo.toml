@@ -16,6 +16,7 @@ linux-x11 = [
 ]
 
 [dependencies]
+png = { workspace = true }
 rudis-core = { path = "../rudis-core" }
 rudis-draw = { path = "../rudis-draw" }
 rudis-gl = { path = "../rudis-gl" }

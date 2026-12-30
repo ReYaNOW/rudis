@@ -8,6 +8,7 @@
 pub mod egl;
 pub mod layout_audit;
 pub mod update_scenes;
+mod win_polish_scenes;
 
 pub use egl::HeadlessGl;
 pub use update_scenes::{
