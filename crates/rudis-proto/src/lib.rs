@@ -8,12 +8,13 @@ pub mod ws;
 
 pub use error::{ApiError, ErrorCode};
 pub use models::{
-    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind,
-    AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto, CallDto, CallKind,
-    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
-    ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
-    CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
-    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
+    AddChatMemberRequest, AddFavoriteGifRequest, AdminOverviewDto, AdminSettingsDto, AttachmentDto,
+    AttachmentKind, AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto,
+    CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto,
+    CallTokenResponse, ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest,
+    CreateGroupRequest, CreateInviteRequest, CreateInviteResponse, DependencyStatus,
+    EditMessageRequest, FavoriteGifDto, GifItemDto, GifSearchResponse, GuestLoginRequest,
+    HealthResponse, ImportGifRequest, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
     MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
     ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,

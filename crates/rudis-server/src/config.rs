@@ -169,6 +169,10 @@ pub struct ServerConfig {
     pub livekit_api_secret: String,
     pub storage_dir: PathBuf,
     pub releases_dir: Option<PathBuf>,
+    pub klipy_api_key: Option<String>,
+    pub klipy_base_url: String,
+    pub klipy_allowed_hosts: Vec<String>,
+    pub klipy_allow_insecure_http: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -186,6 +190,13 @@ impl std::fmt::Debug for ServerConfig {
             .field("livekit_api_secret", &"[REDACTED]")
             .field("storage_dir", &self.storage_dir)
             .field("releases_dir", &self.releases_dir)
+            .field(
+                "klipy_api_key",
+                &self.klipy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("klipy_base_url", &self.klipy_base_url)
+            .field("klipy_allowed_hosts", &self.klipy_allowed_hosts)
+            .field("klipy_allow_insecure_http", &self.klipy_allow_insecure_http)
             .finish()
     }
 }
@@ -267,6 +278,26 @@ impl ServerConfig {
         let releases_dir =
             parse_releases_dir_env(std::env::var("RUDIS_RELEASES_DIR").ok().as_deref());
 
+        let klipy_api_key = std::env::var("RUDIS_KLIPY_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("KLIPY_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let klipy_base_url = std::env::var("RUDIS_KLIPY_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://api.klipy.com".to_owned());
+
+        let klipy_allowed_hosts = vec!["klipy.com".to_owned()];
+        let klipy_allow_insecure_http = false;
+
         Ok(Self {
             bind_addr,
             webhook_bind_addr,
@@ -280,6 +311,10 @@ impl ServerConfig {
             livekit_api_secret,
             storage_dir,
             releases_dir,
+            klipy_api_key,
+            klipy_base_url,
+            klipy_allowed_hosts,
+            klipy_allow_insecure_http,
         })
     }
 
@@ -300,6 +335,10 @@ impl ServerConfig {
             livekit_api_secret: "test-secret".to_owned(),
             storage_dir: PathBuf::from("/tmp/rudis-test-attachments"),
             releases_dir: None,
+            klipy_api_key: None,
+            klipy_base_url: "https://api.klipy.com".to_owned(),
+            klipy_allowed_hosts: vec!["klipy.com".to_owned()],
+            klipy_allow_insecure_http: false,
         }
     }
 }

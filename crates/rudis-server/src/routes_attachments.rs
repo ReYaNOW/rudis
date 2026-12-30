@@ -50,20 +50,20 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const ORPHAN_GC_BATCH_LIMIT: i64 = 200;
 
 /// Best-effort RAII guard that removes a temporary file if not disarmed.
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.path = None;
     }
 
-    async fn cleanup(mut self) {
+    pub(crate) async fn cleanup(mut self) {
         if let Some(path) = self.path.take() {
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -156,14 +156,14 @@ pub fn format_content_disposition(filename: &str) -> String {
     format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{rfc5987}")
 }
 
-fn storage_relative_path(attachment_id: Uuid, ext: &str) -> String {
+pub(crate) fn storage_relative_path(attachment_id: Uuid, ext: &str) -> String {
     let simple = attachment_id.simple().to_string();
     let aa = &simple[0..2];
     let bb = &simple[2..4];
     format!("{aa}/{bb}/{attachment_id}.{ext}")
 }
 
-fn map_media_error(err: MediaError) -> AppError {
+pub(crate) fn map_media_error(err: MediaError) -> AppError {
     match err {
         MediaError::TooLarge => AppError::new(
             ErrorCode::PayloadTooLarge,
