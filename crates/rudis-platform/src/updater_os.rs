@@ -1159,12 +1159,17 @@ fn apply_windows_portable_update(
     }
 
     let swap_result = swap_windows_staged_files(
-        &dst_main,
-        &dst_worker,
-        &new_main,
-        &new_worker,
-        &bak_main,
-        &bak_worker,
+        &WindowsSwapPaths {
+            dst_main: &dst_main,
+            dst_worker: &dst_worker,
+            new_main: &new_main,
+            new_worker: &new_worker,
+            bak_main: &bak_main,
+            bak_worker: &bak_worker,
+        },
+        WINDOWS_SWAP_RETRY_WINDOW,
+        WINDOWS_SWAP_RETRY_STEP,
+        fs::rename,
     );
     match swap_result {
         Ok(()) => {
@@ -1183,45 +1188,53 @@ fn apply_windows_portable_update(
     }
 }
 
-#[cfg(windows)]
-fn swap_windows_staged_files(
-    dst_main: &Path,
-    dst_worker: &Path,
-    new_main: &Path,
-    new_worker: &Path,
-    bak_main: &Path,
-    bak_worker: &Path,
-) -> Result<(), String> {
-    let deadline = Instant::now() + WINDOWS_SWAP_RETRY_WINDOW;
-    let mut main_backed_up = false;
-    let mut worker_backed_up = false;
-    let mut main_placed = false;
-    let mut worker_placed = false;
-    let mut last_error = String::new();
+#[cfg(any(windows, test))]
+struct WindowsSwapPaths<'a> {
+    dst_main: &'a Path,
+    dst_worker: &'a Path,
+    new_main: &'a Path,
+    new_worker: &'a Path,
+    bak_main: &'a Path,
+    bak_worker: &'a Path,
+}
+
+#[cfg(any(windows, test))]
+fn swap_windows_staged_files<F>(
+    p: &WindowsSwapPaths<'_>,
+    retry_window: Duration,
+    retry_step: Duration,
+    mut rename: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let deadline = Instant::now() + retry_window;
+    let (mut main_bak, mut worker_bak_done, mut worker_had_bak) = (false, false, false);
+    let (mut main_placed, mut worker_placed) = (false, false);
+    let mut last_error;
 
     loop {
         let step_result = (|| -> io::Result<()> {
-            if !main_backed_up {
-                let _ = fs::remove_file(bak_main);
-                fs::rename(dst_main, bak_main)?;
-                main_backed_up = true;
+            if !main_bak {
+                let _ = fs::remove_file(p.bak_main);
+                rename(p.dst_main, p.bak_main)?;
+                main_bak = true;
             }
-            if !worker_backed_up {
-                let _ = fs::remove_file(bak_worker);
-                match fs::rename(dst_worker, bak_worker) {
-                    Ok(()) => worker_backed_up = true,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        worker_backed_up = false;
-                    }
+            if !worker_bak_done {
+                let _ = fs::remove_file(p.bak_worker);
+                match rename(p.dst_worker, p.bak_worker) {
+                    Ok(()) => worker_had_bak = true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
+                worker_bak_done = true;
             }
             if !worker_placed {
-                fs::rename(new_worker, dst_worker)?;
+                rename(p.new_worker, p.dst_worker)?;
                 worker_placed = true;
             }
             if !main_placed {
-                fs::rename(new_main, dst_main)?;
+                rename(p.new_main, p.dst_main)?;
                 main_placed = true;
             }
             Ok(())
@@ -1234,51 +1247,41 @@ fn swap_windows_staged_files(
                 if Instant::now() >= deadline {
                     break;
                 }
-                thread::sleep(WINDOWS_SWAP_RETRY_STEP);
+                thread::sleep(retry_step);
             }
         }
     }
 
     // Roll back in reverse order with retry.
-    let rollback_deadline = Instant::now() + WINDOWS_SWAP_RETRY_WINDOW;
-    while Instant::now() < rollback_deadline {
+    let rollback_deadline = Instant::now() + retry_window;
+    loop {
         let mut ok = true;
-        if main_placed {
-            if fs::rename(dst_main, new_main).is_ok() {
-                main_placed = false;
-            } else {
-                ok = false;
+        let mut step = |active: bool, flag: &mut bool, from: &Path, to: &Path| {
+            if active && *flag {
+                if rename(from, to).is_ok() {
+                    *flag = false;
+                } else {
+                    ok = false;
+                }
             }
-        }
-        if worker_placed {
-            if fs::rename(dst_worker, new_worker).is_ok() {
-                worker_placed = false;
-            } else {
-                ok = false;
-            }
-        }
-        if worker_backed_up {
-            if fs::rename(bak_worker, dst_worker).is_ok() {
-                worker_backed_up = false;
-            } else {
-                ok = false;
-            }
-        }
-        if main_backed_up {
-            if fs::rename(bak_main, dst_main).is_ok() {
-                main_backed_up = false;
-            } else {
-                ok = false;
-            }
-        }
-        if ok {
+        };
+        step(true, &mut main_placed, p.dst_main, p.new_main);
+        step(true, &mut worker_placed, p.dst_worker, p.new_worker);
+        step(
+            !worker_placed,
+            &mut worker_had_bak,
+            p.bak_worker,
+            p.dst_worker,
+        );
+        step(!main_placed, &mut main_bak, p.bak_main, p.dst_main);
+        if ok || Instant::now() >= rollback_deadline {
             break;
         }
-        thread::sleep(WINDOWS_SWAP_RETRY_STEP);
+        thread::sleep(retry_step);
     }
 
-    let _ = fs::remove_file(new_main);
-    let _ = fs::remove_file(new_worker);
+    let _ = fs::remove_file(p.new_main);
+    let _ = fs::remove_file(p.new_worker);
     Err(last_error)
 }
 
@@ -1489,3 +1492,7 @@ fn run_windows_elevated_installer(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "updater_os_tests.rs"]
+mod tests;
