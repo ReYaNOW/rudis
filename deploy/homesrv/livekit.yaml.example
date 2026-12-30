@@ -1,0 +1,39 @@
+# LiveKit Server configuration template for homesrv Incus container (10.10.10.16).
+# Copy to livekit.yaml and replace all <...> placeholders before starting.
+
+port: 7880
+
+# Bind HTTP/WS signaling to the Docker Compose bridge gateway so only containers
+# on 172.28.0.0/24 (openresty, rudis-server) can reach :7880.
+# Alternatively, bind 0.0.0.0 and restrict TCP/7880 in the Incus firewall to
+# 172.28.0.0/24 and 127.0.0.1.
+bind_addresses:
+  - "172.28.0.1"
+
+keys:
+  "<LIVEKIT_API_KEY>": "<LIVEKIT_API_SECRET>"
+
+webhook:
+  api_key: "<LIVEKIT_API_KEY>"
+  urls:
+    - "http://127.0.0.1:3001/internal/livekit/webhook"
+
+rtc:
+  # Single-port UDP mux + ICE/TCP fallback (do not set port_range_start/port_range_end).
+  udp_port: 7882
+  tcp_port: 7881
+  use_external_ip: false
+  node_ip: "<PUBLIC_STATIC_IP>"
+  # Optional (O5): if home LAN clients cannot reach <PUBLIC_STATIC_IP> due to
+  # missing hairpin NAT, test enabling LAN ICE / split-horizon DNS per README.md.
+
+turn:
+  enabled: true
+  domain: "turn.<domain>"
+  tls_port: 5349
+  external_tls: false
+  proxy_protocol: true
+  proxy_protocol_trusted_cidrs:
+    - "10.10.10.1/32"
+  cert_file: /etc/livekit/turn.crt
+  key_file: /etc/livekit/turn.key
