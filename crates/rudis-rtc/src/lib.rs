@@ -648,18 +648,40 @@ impl MediaEngine for LiveKitMediaEngine {
         enabled: bool,
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
-        if let Ok(mut cfg) = self.config.lock() {
-            if device_id.is_some() {
-                cfg.camera = device_id.clone();
-            }
-            if let Some(active) = cfg.active_join.as_mut() {
-                active.with_video = enabled;
+        if enabled {
+            self.forward_to_worker(&WorkerCommand::SetCameraEnabled {
+                enabled: true,
+                device_id: device_id.clone(),
+            })?;
+            if let Ok(mut cfg) = self.config.lock() {
                 if device_id.is_some() {
-                    active.camera = device_id.clone();
+                    cfg.camera = device_id.clone();
+                }
+                if let Some(active) = cfg.active_join.as_mut() {
+                    active.with_video = true;
+                    if device_id.is_some() {
+                        active.camera = device_id;
+                    }
                 }
             }
+            Ok(())
+        } else {
+            if let Ok(mut cfg) = self.config.lock() {
+                if device_id.is_some() {
+                    cfg.camera = device_id.clone();
+                }
+                if let Some(active) = cfg.active_join.as_mut() {
+                    active.with_video = false;
+                    if device_id.is_some() {
+                        active.camera = device_id.clone();
+                    }
+                }
+            }
+            self.forward_to_worker(&WorkerCommand::SetCameraEnabled {
+                enabled: false,
+                device_id,
+            })
         }
-        self.forward_to_worker(&WorkerCommand::SetCameraEnabled { enabled, device_id })
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {

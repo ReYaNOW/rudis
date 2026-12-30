@@ -986,7 +986,7 @@ async fn probe_server_info_ignored_when_authenticated_and_refresh_keeps_authed_u
     let probe_b_calls = Arc::new(AtomicUsize::new(0));
     let probe_b_counter = probe_b_calls.clone();
     let server_b_app = Router::new().route(
-        "/api/v1/server-info",
+        "/api/v1/server/info",
         get(move || {
             let counter = probe_b_counter.clone();
             async move {
@@ -1109,6 +1109,10 @@ async fn select_chat_does_not_mark_read_when_history_fetch_fails() {
                 .is_some_and(|banner| banner.contains("Failed to load messages"))
     })
     .await;
+
+    // Wait for a subsequent marker command to confirm SelectChat(Some(chat_a)) fully completed.
+    assert!(runtime.send_command(CoreCommand::SelectChat { chat_id: None }));
+    let _ = wait_for_snapshot(&mut rx, |s| s.selected_chat_id.is_none()).await;
 
     assert_eq!(get_messages_calls.load(Ordering::SeqCst), 1);
     assert_eq!(mark_read_seq.load(Ordering::SeqCst), 0);
