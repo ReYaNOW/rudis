@@ -112,6 +112,9 @@ struct ControlFlowInputs {
     active_video: bool,
     active_call: bool,
     cursor_blink_active: bool,
+    next_video_tick: Option<Instant>,
+    next_call_tick: Option<Instant>,
+    next_cursor_tick: Option<Instant>,
     next_timer: Option<Instant>,
     smoke_deadline: Option<Instant>,
 }
@@ -131,13 +134,25 @@ fn compute_control_flow(now: Instant, inputs: ControlFlowInputs) -> ControlFlow 
     };
 
     if inputs.active_video {
-        consider(now + VIDEO_FRAME_INTERVAL);
+        consider(
+            inputs
+                .next_video_tick
+                .unwrap_or_else(|| now + VIDEO_FRAME_INTERVAL),
+        );
     }
     if inputs.active_call {
-        consider(now + CALL_TICK_INTERVAL);
+        consider(
+            inputs
+                .next_call_tick
+                .unwrap_or_else(|| now + CALL_TICK_INTERVAL),
+        );
     }
     if inputs.cursor_blink_active {
-        consider(now + CURSOR_BLINK_INTERVAL);
+        consider(
+            inputs
+                .next_cursor_tick
+                .unwrap_or_else(|| now + CURSOR_BLINK_INTERVAL),
+        );
     }
     if let Some(timer) = inputs.next_timer {
         consider(timer);
@@ -158,15 +173,24 @@ fn compute_control_flow(now: Instant, inputs: ControlFlowInputs) -> ControlFlow 
 /// because tray events wake the `winit` event loop via [`DesktopUserEvent::TrayWake`].
 fn control_flow_inputs_for_state(
     hidden_to_tray: bool,
-    active_video_streaming: bool,
-    active_call_or_audio: bool,
-    cursor_blink: bool,
+    video_tick: Option<Instant>,
+    call_tick: Option<Instant>,
+    cursor_tick: Option<Instant>,
     smoke_deadline: Option<Instant>,
 ) -> ControlFlowInputs {
+    if hidden_to_tray {
+        return ControlFlowInputs {
+            smoke_deadline,
+            ..ControlFlowInputs::default()
+        };
+    }
     ControlFlowInputs {
-        active_video: !hidden_to_tray && active_video_streaming,
-        active_call: !hidden_to_tray && active_call_or_audio,
-        cursor_blink_active: !hidden_to_tray && cursor_blink,
+        active_video: video_tick.is_some(),
+        active_call: call_tick.is_some(),
+        cursor_blink_active: cursor_tick.is_some(),
+        next_video_tick: video_tick,
+        next_call_tick: call_tick,
+        next_cursor_tick: cursor_tick,
         next_timer: None,
         smoke_deadline,
     }
@@ -1077,9 +1101,9 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
 
         let inputs = control_flow_inputs_for_state(
             self.hidden_to_tray,
-            active_video,
-            active_call,
-            cursor_blink,
+            self.next_video_tick,
+            self.next_call_tick,
+            self.next_cursor_tick,
             self.smoke_deadline,
         );
         let flow = compute_control_flow(now, inputs);
@@ -1236,6 +1260,20 @@ mod tests {
             ControlFlow::WaitUntil(now + CURSOR_BLINK_INTERVAL)
         );
 
+        // Stored next_*_tick deadlines take precedence over now + INTERVAL.
+        let saved_tick = now + Duration::from_millis(7);
+        assert_eq!(
+            compute_control_flow(
+                now,
+                ControlFlowInputs {
+                    active_call: true,
+                    next_call_tick: Some(saved_tick),
+                    ..ControlFlowInputs::default()
+                }
+            ),
+            ControlFlow::WaitUntil(saved_tick)
+        );
+
         // Explicit timer / smoke deadline chooses the earliest deadline.
         let soon = now + Duration::from_millis(5);
         assert_eq!(
@@ -1247,6 +1285,7 @@ mod tests {
                     cursor_blink_active: true,
                     next_timer: Some(now + Duration::from_millis(250)),
                     smoke_deadline: Some(soon),
+                    ..ControlFlowInputs::default()
                 }
             ),
             ControlFlow::WaitUntil(soon)
@@ -1297,11 +1336,16 @@ mod tests {
     #[test]
     fn hidden_to_tray_idle_uses_control_flow_wait_without_polling() {
         let now = Instant::now();
-        let idle_hidden = control_flow_inputs_for_state(true, false, false, false, None);
+        let idle_hidden = control_flow_inputs_for_state(true, None, None, None, None);
         assert_eq!(compute_control_flow(now, idle_hidden), ControlFlow::Wait);
 
-        let hidden_with_inactive_render =
-            control_flow_inputs_for_state(true, true, true, true, None);
+        let hidden_with_inactive_render = control_flow_inputs_for_state(
+            true,
+            Some(now + VIDEO_FRAME_INTERVAL),
+            Some(now + CALL_TICK_INTERVAL),
+            Some(now + CURSOR_BLINK_INTERVAL),
+            None,
+        );
         assert_eq!(
             compute_control_flow(now, hidden_with_inactive_render),
             ControlFlow::Wait

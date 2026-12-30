@@ -560,7 +560,7 @@ impl UiApp {
             }
             return true;
         }
-        if *key == KeyCode::M && !modifiers.alt {
+        if *key == KeyCode::M && !modifiers.primary() && !modifiers.alt {
             if !self.mute_key_held {
                 self.mute_key_held = true;
                 let muted = self.snapshot.active_call.as_ref().is_some_and(|c| c.muted);

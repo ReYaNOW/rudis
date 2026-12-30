@@ -327,9 +327,6 @@ impl SettingsModalState {
                     if let Some(slider) = self.layout.vad_slider_rect {
                         let db = slider_x_to_vad_db(*x_dp, slider);
                         actions.push(UiAction::Core(CoreCommand::SetVadThreshold(db)));
-                        actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
-                            synced_settings_with_vad(&snapshot.settings, db),
-                        )));
                     }
                     return actions;
                 }

@@ -125,6 +125,7 @@ pub struct ChatFeedState {
     hovered_emoji: Option<usize>,
     last_chat_id: Option<Uuid>,
     cached_heights: HashMap<(Uuid, u32, usize), f32>,
+    y_offsets: Vec<f32>,
     next_tex_id: u32,
     thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
     decoded_textures: HashMap<Uuid, (TextureId, usize)>,
@@ -155,6 +156,7 @@ impl ChatFeedState {
             hovered_emoji: None,
             last_chat_id: None,
             cached_heights: HashMap::new(),
+            y_offsets: Vec::new(),
             next_tex_id: UI_TEX_BASE,
             thumbhash_textures: HashMap::new(),
             decoded_textures: HashMap::new(),
@@ -795,10 +797,11 @@ impl ChatFeedState {
         }
 
         let width_bucket = (vp.w / 16.0).round().max(1.0) as u32;
-        let mut y_offsets = Vec::with_capacity(snapshot.messages.len() + 1);
+        self.y_offsets.clear();
+        self.y_offsets.reserve(snapshot.messages.len() + 1);
         let mut total_h = 16.0f32;
         for msg in &snapshot.messages {
-            y_offsets.push(total_h);
+            self.y_offsets.push(total_h);
             let sig = msg.body.len()
                 + msg.attachments.len() * 31
                 + msg.reactions.len() * 17
@@ -811,7 +814,7 @@ impl ChatFeedState {
                 .unwrap_or_else(|| estimate_message_height(msg));
             total_h += h + 10.0;
         }
-        y_offsets.push(total_h);
+        self.y_offsets.push(total_h);
         total_h += 12.0;
 
         self.scroll.set_bounds(vp.h, total_h, s);
@@ -820,19 +823,18 @@ impl ChatFeedState {
         let vis_bot = scroll_off + vp.h + OVERSCAN_DP;
 
         // Binary search first potentially visible message.
-        let first_idx = y_offsets
+        let first_idx = self
+            .y_offsets
             .partition_point(|&y| y < vis_top)
             .saturating_sub(1);
 
         list.push_clip(vp);
         let my_role = chat.and_then(|c| c.my_role);
 
-        for (msg, &msg_y_content) in snapshot
-            .messages
-            .iter()
-            .zip(y_offsets.iter())
-            .skip(first_idx)
-        {
+        for (idx, msg) in snapshot.messages.iter().enumerate().skip(first_idx) {
+            let Some(&msg_y_content) = self.y_offsets.get(idx) else {
+                break;
+            };
             if msg_y_content > vis_bot {
                 break;
             }

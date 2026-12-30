@@ -5,7 +5,7 @@ use chrono::{TimeZone, Utc};
 use rudis_core::ui_contract::{
     AppStateSnapshot, AuthPhase, ChatSummaryView, CoreCommand, WsConnectionState,
 };
-use rudis_draw::DrawList;
+use rudis_draw::{DrawList, QuadKind, palette};
 use rudis_media::{DecodedRgba, encode_thumbhash};
 use rudis_proto::{
     AttachmentDto, AttachmentKind, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
@@ -113,10 +113,18 @@ fn sidebar_chat_selection_and_unread_badges() {
     snap.online_user_ids.insert(peer_id);
 
     let mut app = UiApp::new();
-    app.apply_snapshot(snap);
+    app.apply_snapshot(snap.clone());
     let list = render_once(&mut app);
     assert!(!list.quads().is_empty());
 
+    let group_rect = app
+        .sidebar()
+        .layout()
+        .chat_rows
+        .iter()
+        .find(|(id, _)| *id == group_id)
+        .map(|(_, r)| *r)
+        .expect("group row must be laid out in sidebar");
     let dm_rect = app
         .sidebar()
         .layout()
@@ -126,12 +134,48 @@ fn sidebar_chat_selection_and_unread_badges() {
         .map(|(_, r)| *r)
         .expect("DM row must be laid out in sidebar");
 
+    let accent = [
+        palette::ACCENT.r,
+        palette::ACCENT.g,
+        palette::ACCENT.b,
+        palette::ACCENT.a,
+    ];
+    let has_unread_badge = |draw_list: &DrawList, row: rudis_draw::Rect| {
+        draw_list.quads().iter().any(|q| {
+            q.kind() == QuadKind::Rounded
+                && q.color == accent
+                && q.rect[0] >= row.x
+                && q.rect[0] + q.rect[2] <= row.right()
+                && q.rect[1] >= row.y
+                && q.rect[1] + q.rect[3] <= row.bottom()
+                && (q.rect[3] - 18.0).abs() < 1.0
+        })
+    };
+    assert!(
+        has_unread_badge(&list, group_rect),
+        "group row with unread_count=2 must render an unread badge pill"
+    );
+    assert!(
+        has_unread_badge(&list, dm_rect),
+        "DM row with unread_count=3 must render an unread badge pill"
+    );
+
     let actions = app.handle_event(click(dm_rect.x + 20.0, dm_rect.y + 20.0));
     assert!(
         actions.contains(&UiAction::Core(CoreCommand::SelectChat {
             chat_id: Some(dm_id)
         })),
         "clicking DM row must emit SelectChat(dm_id), got {actions:?}"
+    );
+
+    for chat in &mut snap.chats {
+        chat.unread_count = 0;
+    }
+    app.apply_snapshot(snap);
+    let cleared_list = render_once(&mut app);
+    assert!(
+        !has_unread_badge(&cleared_list, group_rect) && !has_unread_badge(&cleared_list, dm_rect),
+        "rows with unread_count=0 must not render unread badge pills"
     );
 }
 
