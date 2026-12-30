@@ -216,7 +216,7 @@ pub const DEFAULT_ACCENT_COLOR: [f32; 4] = [114.0 / 255.0, 89.0 / 255.0, 175.0 /
 pub fn system_accent_color() -> Option<[f32; 4]> {
     #[cfg(windows)]
     {
-        return windows::system_accent_color();
+        windows::system_accent_color()
     }
     #[cfg(not(windows))]
     {
@@ -468,7 +468,7 @@ pub fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
-        return windows::relative_to(path, root);
+        windows::relative_to(path, root)
     }
 
     #[cfg(not(windows))]
@@ -1204,18 +1204,16 @@ pub fn is_cross_device_error(error: &io::Error) -> bool {
 }
 
 pub fn metadata_is_link(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        metadata.file_type().is_symlink()
     }
 }
 
@@ -1433,10 +1431,13 @@ impl Clipboard {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let inner = self.system_mut()?;
-            let mut paths =
-                clipboard_retry(|| inner.get().file_list().map_err(ClipboardError::from))?;
+            let paths = clipboard_retry(|| inner.get().file_list().map_err(ClipboardError::from))?;
             #[cfg(target_os = "linux")]
-            normalize_linux_arboard_file_list(&mut paths);
+            let paths = {
+                let mut paths = paths;
+                normalize_linux_arboard_file_list(&mut paths);
+                paths
+            };
             Ok(paths)
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]

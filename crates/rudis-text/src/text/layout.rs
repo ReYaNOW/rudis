@@ -281,8 +281,7 @@ impl Paragraph {
             let mut pen = 0.0f32;
             let mut start = None;
             let mut width = 0.0f32;
-            for k in line.clusters.start as usize..line.clusters.end as usize {
-                let c = &self.clusters[k];
+            for c in &self.clusters[line.clusters.start as usize..line.clusters.end as usize] {
                 if cluster_in(inline, c) {
                     start.get_or_insert(pen);
                     width += c.advance;

@@ -170,9 +170,9 @@ fn normalize_windows_units(mut units: Vec<u16>) -> Vec<u16> {
         out.push(BACKSLASH);
     }
     for part in parts {
-        if !out.is_empty() && !out.ends_with(&[BACKSLASH]) && !out.ends_with(&[COLON]) {
-            out.push(BACKSLASH);
-        } else if out.ends_with(&[COLON]) && rooted {
+        if (!out.is_empty() && !out.ends_with(&[BACKSLASH]) && !out.ends_with(&[COLON]))
+            || (out.ends_with(&[COLON]) && rooted)
+        {
             out.push(BACKSLASH);
         }
         out.extend_from_slice(&part);
@@ -397,8 +397,10 @@ pub(crate) fn current_process_memory_kb() -> Option<usize> {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
     (ok != 0).then_some(counters.WorkingSetSize / 1024)
 }
