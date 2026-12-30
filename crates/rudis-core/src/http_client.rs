@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use reqwest::{Method, Response, StatusCode};
 use rudis_proto::{
-    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, ApiError, AttachmentDto,
-    AttachmentUploadMode, AuthResponse, AuthTokensDto, CallTokenResponse, ChatDto, CreateDmRequest,
-    CreateGroupRequest, CreateInviteRequest, CreateInviteResponse, EditMessageRequest, ErrorCode,
-    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
-    MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
-    ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
-    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
-    StartCallRequest, StartCallResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
+    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, AdminTelemetrySummaryDto, ApiError,
+    AttachmentDto, AttachmentUploadMode, AuthResponse, AuthTokensDto, CallTokenResponse, ChatDto,
+    CreateDmRequest, CreateGroupRequest, CreateInviteRequest, CreateInviteResponse,
+    EditMessageRequest, ErrorCode, GuestLoginRequest, HealthResponse, InviteDto, LoginRequest,
+    LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse,
+    MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest,
+    RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest,
+    ServerInfoDto, StartCallRequest, StartCallResponse, TelemetryBatchRequest,
+    TelemetryBatchResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
     UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
     UserSummaryDto, WsTicketResponse,
 };
@@ -717,11 +718,27 @@ impl HttpClient {
     }
 
     // -----------------------------------------------------------------------
-    // Admin
+    // Telemetry & Admin
     // -----------------------------------------------------------------------
+
+    pub async fn send_telemetry_batch(
+        &self,
+        req: &TelemetryBatchRequest,
+    ) -> Result<TelemetryBatchResponse, HttpError> {
+        let url = self.endpoint(&["api", "v1", "telemetry"])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
+    }
 
     pub async fn admin_overview(&self) -> Result<AdminOverviewDto, HttpError> {
         let url = self.endpoint(&["api", "v1", "admin", "overview"])?;
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn admin_telemetry(&self, hours: u32) -> Result<AdminTelemetrySummaryDto, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "admin", "telemetry"])?;
+        url.query_pairs_mut()
+            .append_pair("hours", &hours.to_string());
         self.send_authed_json(Method::GET, url, Option::<&()>::None)
             .await
     }

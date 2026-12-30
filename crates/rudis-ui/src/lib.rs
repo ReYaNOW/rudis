@@ -11,6 +11,7 @@ pub mod chat_feed;
 pub mod chat_overlays;
 pub mod members_search;
 pub mod scroll;
+mod settings_metrics_tab;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;

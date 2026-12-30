@@ -8,18 +8,19 @@ pub mod ws;
 
 pub use error::{ApiError, ErrorCode};
 pub use models::{
-    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, AttachmentDto, AttachmentKind,
-    AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto, CallDto, CallKind,
-    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
-    ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
-    CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
-    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
-    MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
-    ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
-    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
-    StartCallRequest, StartCallResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
-    UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest, UserDto,
-    UserKind, UserSummaryDto, WsTicketResponse,
+    AddChatMemberRequest, AdminOverviewDto, AdminSettingsDto, AdminTelemetryErrorItemDto,
+    AdminTelemetrySummaryDto, AttachmentDto, AttachmentKind, AttachmentUploadMode,
+    AttachmentUploadQuery, AuthResponse, AuthTokensDto, CallDto, CallKind, CallParticipantDto,
+    CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse, ChatDto, ChatKind,
+    ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest, CreateInviteRequest,
+    CreateInviteResponse, DependencyStatus, EditMessageRequest, GuestLoginRequest, HealthResponse,
+    InviteDto, LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReactionDto, ReadyResponse,
+    RefreshRequest, RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery,
+    SearchMessagesResponse, SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse,
+    TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEventInput, TelemetryEventKind,
+    UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
+    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserKind, UserSummaryDto, WsTicketResponse,
 };
 pub use updates::{
     ALLOWED_TARGETS, AppVersion, LOCAL_ARTIFACT_PREFIX, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
@@ -31,13 +32,14 @@ pub use validation::{
     MAX_ATTACHMENT_BYTES_SETTING, MAX_ATTACHMENTS_PER_MSG, MAX_DEVICE_LABEL_LEN, MAX_EMOJI_LEN,
     MAX_FILENAME_LEN, MAX_GROUP_MEMBERS, MAX_GROUP_TITLE_LEN, MAX_IMAGE_UPLOAD_BYTES,
     MAX_INVITE_CODE_LEN, MAX_MESSAGE_LEN, MAX_MESSAGES_LIMIT, MAX_PASSWORD_BYTES,
-    MAX_REACTIONS_PER_MSG, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MAX_UPLOAD_IMAGE_DIM,
+    MAX_REACTIONS_PER_MSG, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_LEN, MAX_TELEMETRY_BATCH_EVENTS,
+    MAX_TELEMETRY_ERROR_CODE_LEN, MAX_TELEMETRY_META_LEN, MAX_TELEMETRY_MS, MAX_UPLOAD_IMAGE_DIM,
     MAX_UPLOAD_IMAGE_PIXELS, MAX_USERNAME_LEN, MIN_ATTACHMENT_BYTES_SETTING, MIN_DISPLAY_NAME_LEN,
     MIN_GROUP_TITLE_LEN, MIN_INVITE_CODE_LEN, MIN_PASSWORD_BYTES, MIN_USERNAME_LEN, PROTO_VERSION,
     ValidationError, canonicalize_invite_code, canonicalize_username, is_single_emoji_cluster,
     sanitize_filename, validate_device_label, validate_display_name, validate_group_title,
     validate_max_attachment_bytes, validate_message_body, validate_password,
-    validate_reaction_emoji,
+    validate_reaction_emoji, validate_telemetry_batch,
 };
 pub use ws::{ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame};
 
@@ -655,5 +657,76 @@ mod tests {
             zero_limit.validate(),
             Err(ValidationError::LimitOutOfRange { .. })
         ));
+    }
+
+    #[test]
+    fn telemetry_kind_and_batch_validation() {
+        for kind in [
+            TelemetryEventKind::CallSample,
+            TelemetryEventKind::CallEnded,
+            TelemetryEventKind::MessageE2e,
+            TelemetryEventKind::WsError,
+            TelemetryEventKind::RtcError,
+            TelemetryEventKind::UploadError,
+        ] {
+            assert_eq!(TelemetryEventKind::from_str_opt(kind.as_str()), Some(kind));
+            let json = serde_json::to_string(&kind).unwrap();
+            let back: TelemetryEventKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, kind);
+        }
+        assert_eq!(TelemetryEventKind::from_str_opt("unknown"), None);
+
+        let valid_event = TelemetryEventInput {
+            kind: TelemetryEventKind::CallSample,
+            occurred_at: sample_ts(),
+            rtt_ms: Some(45),
+            jitter_ms: Some(6),
+            packet_loss_pct: Some(0.5),
+            message_e2e_ms: None,
+            error_code: None,
+            client_version: Some("0.1.0".to_owned()),
+            platform: Some("linux".to_owned()),
+        };
+        assert!(
+            validate_telemetry_batch(&TelemetryBatchRequest {
+                events: vec![valid_event.clone()],
+            })
+            .is_ok()
+        );
+
+        assert!(validate_telemetry_batch(&TelemetryBatchRequest { events: vec![] }).is_err());
+        assert!(
+            validate_telemetry_batch(&TelemetryBatchRequest {
+                events: vec![valid_event.clone(); MAX_TELEMETRY_BATCH_EVENTS + 1],
+            })
+            .is_err()
+        );
+
+        let mut bad_loss = valid_event.clone();
+        bad_loss.packet_loss_pct = Some(f32::NAN);
+        assert!(
+            validate_telemetry_batch(&TelemetryBatchRequest {
+                events: vec![bad_loss]
+            })
+            .is_err()
+        );
+
+        let mut bad_ms = valid_event.clone();
+        bad_ms.rtt_ms = Some(MAX_TELEMETRY_MS + 1);
+        assert!(
+            validate_telemetry_batch(&TelemetryBatchRequest {
+                events: vec![bad_ms]
+            })
+            .is_err()
+        );
+
+        let mut bad_ctrl = valid_event;
+        bad_ctrl.error_code = Some("bad\ncode".to_owned());
+        assert!(
+            validate_telemetry_batch(&TelemetryBatchRequest {
+                events: vec![bad_ctrl]
+            })
+            .is_err()
+        );
     }
 }

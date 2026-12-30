@@ -1,0 +1,168 @@
+//! Client telemetry ingestion (`POST /api/v1/telemetry`), admin summary
+//! (`GET /api/v1/admin/telemetry`), and 30-day retention pruning.
+
+use axum::Json;
+use axum::extract::{Query, State};
+use chrono::{DateTime, Duration, Utc};
+use rudis_proto::{
+    AdminTelemetryErrorItemDto, AdminTelemetrySummaryDto, ErrorCode, TelemetryBatchRequest,
+    TelemetryBatchResponse, TelemetryEventKind, validate_telemetry_batch,
+};
+use serde::Deserialize;
+use sqlx::{PgPool, Row};
+
+use crate::AppState;
+use crate::auth::{AdminUser, ApiJson, AppError, AuthUser};
+
+const DEFAULT_TELEMETRY_WINDOW_HOURS: u32 = 24;
+const MIN_TELEMETRY_WINDOW_HOURS: u32 = 1;
+const MAX_TELEMETRY_WINDOW_HOURS: u32 = 720;
+const RECENT_ERRORS_LIMIT: i64 = 15;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TelemetrySummaryQuery {
+    #[serde(default)]
+    pub hours: Option<u32>,
+}
+
+/// `POST /api/v1/telemetry` — ingests a validated batch of client telemetry events.
+pub async fn ingest_telemetry(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<TelemetryBatchRequest>,
+) -> Result<Json<TelemetryBatchResponse>, AppError> {
+    validate_telemetry_batch(&req).map_err(|msg| AppError::new(ErrorCode::ValidationError, msg))?;
+
+    let now = Utc::now();
+    let min_occurred = now - Duration::hours(24);
+    let max_occurred = now + Duration::minutes(5);
+    let accepted = req.events.len();
+
+    let mut tx = state.pool.begin().await?;
+    for ev in &req.events {
+        let occurred_at = ev.occurred_at.clamp(min_occurred, max_occurred);
+        let rtt_ms = ev.rtt_ms.and_then(|v| i32::try_from(v).ok());
+        let jitter_ms = ev.jitter_ms.and_then(|v| i32::try_from(v).ok());
+        let message_e2e_ms = ev.message_e2e_ms.and_then(|v| i32::try_from(v).ok());
+
+        sqlx::query(
+            "INSERT INTO client_telemetry_events \
+             (user_id, kind, occurred_at, rtt_ms, jitter_ms, packet_loss_pct, \
+              message_e2e_ms, error_code, client_version, platform) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(auth.user_id)
+        .bind(ev.kind.as_str())
+        .bind(occurred_at)
+        .bind(rtt_ms)
+        .bind(jitter_ms)
+        .bind(ev.packet_loss_pct)
+        .bind(message_e2e_ms)
+        .bind(ev.error_code.as_deref())
+        .bind(ev.client_version.as_deref())
+        .bind(ev.platform.as_deref())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(Json(TelemetryBatchResponse { accepted }))
+}
+
+/// `GET /api/v1/admin/telemetry` — aggregates client telemetry over the requested window.
+pub async fn admin_telemetry_summary(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<TelemetrySummaryQuery>,
+) -> Result<Json<AdminTelemetrySummaryDto>, AppError> {
+    let window_hours = query
+        .hours
+        .unwrap_or(DEFAULT_TELEMETRY_WINDOW_HOURS)
+        .clamp(MIN_TELEMETRY_WINDOW_HOURS, MAX_TELEMETRY_WINDOW_HOURS);
+    let since = Utc::now() - Duration::hours(i64::from(window_hours));
+
+    let agg_row = sqlx::query(
+        "SELECT \
+             COUNT(*)::BIGINT AS total_events, \
+             COUNT(DISTINCT user_id)::BIGINT AS active_reporters, \
+             COUNT(*) FILTER (WHERE kind = 'call_sample')::BIGINT AS call_samples, \
+             (AVG(rtt_ms) FILTER (WHERE kind = 'call_sample' AND rtt_ms IS NOT NULL))::DOUBLE PRECISION AS avg_rtt_ms, \
+             (percentile_cont(0.95) WITHIN GROUP (ORDER BY rtt_ms) FILTER (WHERE kind = 'call_sample' AND rtt_ms IS NOT NULL))::DOUBLE PRECISION AS p95_rtt_ms, \
+             (AVG(jitter_ms) FILTER (WHERE kind = 'call_sample' AND jitter_ms IS NOT NULL))::DOUBLE PRECISION AS avg_jitter_ms, \
+             (percentile_cont(0.95) WITHIN GROUP (ORDER BY jitter_ms) FILTER (WHERE kind = 'call_sample' AND jitter_ms IS NOT NULL))::DOUBLE PRECISION AS p95_jitter_ms, \
+             (AVG(packet_loss_pct) FILTER (WHERE kind = 'call_sample' AND packet_loss_pct IS NOT NULL))::DOUBLE PRECISION AS avg_packet_loss_pct, \
+             (percentile_cont(0.95) WITHIN GROUP (ORDER BY packet_loss_pct) FILTER (WHERE kind = 'call_sample' AND packet_loss_pct IS NOT NULL))::DOUBLE PRECISION AS p95_packet_loss_pct, \
+             COUNT(*) FILTER (WHERE kind = 'message_e2e')::BIGINT AS message_samples, \
+             (AVG(message_e2e_ms) FILTER (WHERE kind = 'message_e2e' AND message_e2e_ms IS NOT NULL))::DOUBLE PRECISION AS avg_message_e2e_ms, \
+             (percentile_cont(0.95) WITHIN GROUP (ORDER BY message_e2e_ms) FILTER (WHERE kind = 'message_e2e' AND message_e2e_ms IS NOT NULL))::DOUBLE PRECISION AS p95_message_e2e_ms, \
+             COUNT(*) FILTER (WHERE kind = 'ws_error')::BIGINT AS ws_errors, \
+             COUNT(*) FILTER (WHERE kind = 'rtc_error')::BIGINT AS rtc_errors, \
+             COUNT(*) FILTER (WHERE kind = 'upload_error')::BIGINT AS upload_errors \
+         FROM client_telemetry_events \
+         WHERE received_at >= $1",
+    )
+    .bind(since)
+    .fetch_one(&state.pool)
+    .await?;
+
+    let err_rows = sqlx::query(
+        "SELECT e.occurred_at, e.kind, e.error_code, e.platform, e.client_version, \
+                COALESCE(u.username, u.display_name) AS username \
+         FROM client_telemetry_events e \
+         JOIN users u ON u.id = e.user_id \
+         WHERE e.received_at >= $1 \
+           AND e.kind IN ('ws_error', 'rtc_error', 'upload_error') \
+         ORDER BY e.received_at DESC, e.id DESC \
+         LIMIT $2",
+    )
+    .bind(since)
+    .bind(RECENT_ERRORS_LIMIT)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut recent_errors = Vec::with_capacity(err_rows.len());
+    for row in &err_rows {
+        let kind_str: String = row.try_get("kind")?;
+        if let Some(kind) = TelemetryEventKind::from_str_opt(&kind_str) {
+            let occurred_at: DateTime<Utc> = row.try_get("occurred_at")?;
+            recent_errors.push(AdminTelemetryErrorItemDto {
+                occurred_at,
+                kind,
+                error_code: row.try_get("error_code")?,
+                platform: row.try_get("platform")?,
+                client_version: row.try_get("client_version")?,
+                username: row.try_get("username")?,
+            });
+        }
+    }
+
+    Ok(Json(AdminTelemetrySummaryDto {
+        window_hours,
+        total_events: agg_row.try_get("total_events")?,
+        active_reporters: agg_row.try_get("active_reporters")?,
+        call_samples: agg_row.try_get("call_samples")?,
+        avg_rtt_ms: agg_row.try_get("avg_rtt_ms")?,
+        p95_rtt_ms: agg_row.try_get("p95_rtt_ms")?,
+        avg_jitter_ms: agg_row.try_get("avg_jitter_ms")?,
+        p95_jitter_ms: agg_row.try_get("p95_jitter_ms")?,
+        avg_packet_loss_pct: agg_row.try_get("avg_packet_loss_pct")?,
+        p95_packet_loss_pct: agg_row.try_get("p95_packet_loss_pct")?,
+        message_samples: agg_row.try_get("message_samples")?,
+        avg_message_e2e_ms: agg_row.try_get("avg_message_e2e_ms")?,
+        p95_message_e2e_ms: agg_row.try_get("p95_message_e2e_ms")?,
+        ws_errors: agg_row.try_get("ws_errors")?,
+        rtc_errors: agg_row.try_get("rtc_errors")?,
+        upload_errors: agg_row.try_get("upload_errors")?,
+        recent_errors,
+    }))
+}
+
+/// Prunes `client_telemetry_events` older than 30 days by `received_at`.
+pub async fn prune_old_telemetry_events(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        "DELETE FROM client_telemetry_events WHERE received_at < now() - interval '30 days'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}

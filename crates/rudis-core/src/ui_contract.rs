@@ -8,9 +8,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rudis_media::DecodedRgba;
 use rudis_proto::{
-    AdminOverviewDto, AttachmentDto, AttachmentUploadMode, CallKind, CallParticipantState,
-    CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateInviteRequest,
-    InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+    AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentUploadMode, CallKind,
+    CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole,
+    CreateInviteRequest, InviteDto, MessageDto, ServerInfoDto, UpdateAdminSettingsRequest, UserDto,
+    UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -131,10 +132,18 @@ pub struct IncomingCallState {
     pub received_at: DateTime<Utc>,
 }
 
+/// Default lookback window (in hours) for the admin telemetry dashboard.
+pub const DEFAULT_ADMIN_TELEMETRY_HOURS: u32 = 24;
+
+fn default_telemetry_enabled() -> bool {
+    true
+}
+
 /// Live media transport telemetry for the active call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionQuality {
     pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
     pub loss_pct: f32,
     pub transport: String,
 }
@@ -153,6 +162,8 @@ pub struct ClientSettingsView {
     pub selected_camera: Option<DeviceId>,
     #[serde(default)]
     pub peer_volumes: HashMap<Uuid, f32>,
+    #[serde(default = "default_telemetry_enabled")]
+    pub telemetry_enabled: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -168,6 +179,7 @@ impl Default for ClientSettingsView {
             selected_audio_output: None,
             selected_camera: None,
             peer_volumes: HashMap::new(),
+            telemetry_enabled: true,
         }
     }
 }
@@ -229,7 +241,7 @@ pub enum UpdateUiState {
 }
 
 /// Complete immutable snapshot of client state consumed by `rudis-ui`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AppStateSnapshot {
     pub revision: u64,
     pub auth_phase: AuthPhase,
@@ -268,12 +280,70 @@ pub struct AppStateSnapshot {
     pub cameras: Vec<MediaDevice>,
     pub settings: ClientSettingsView,
     pub admin_overview: Option<AdminOverviewDto>,
+    pub admin_telemetry: Option<AdminTelemetrySummaryDto>,
+    pub admin_telemetry_loading: bool,
+    pub admin_telemetry_error: Option<String>,
+    pub admin_telemetry_hours: u32,
     pub admin_invites: Vec<InviteDto>,
     pub admin_users: Vec<UserDto>,
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
     pub update: UpdateUiState,
+}
+
+impl Default for AppStateSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            auth_phase: AuthPhase::default(),
+            restoring_session: false,
+            ws_state: WsConnectionState::default(),
+            server_url: String::new(),
+            server_info: None,
+            auth_error: None,
+            status_banner: None,
+            me: None,
+            directory_users: Vec::new(),
+            chats: Vec::new(),
+            selected_chat_id: None,
+            chat_members: HashMap::new(),
+            messages: Vec::new(),
+            has_older_messages: false,
+            has_newer_messages: false,
+            outbox: Vec::new(),
+            pending_uploads: Vec::new(),
+            search_results: Vec::new(),
+            around_seq: None,
+            decoded_images: HashMap::new(),
+            attachment_states: HashMap::new(),
+            active_calls_by_chat: HashMap::new(),
+            active_call: None,
+            incoming_call: None,
+            local_muted: false,
+            local_deafened: false,
+            local_mic_level: 0.0,
+            connection_quality: ConnectionQuality::default(),
+            livekit_degraded: false,
+            mic_test_active: false,
+            camera_preview_active: false,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            cameras: Vec::new(),
+            settings: ClientSettingsView::default(),
+            admin_overview: None,
+            admin_telemetry: None,
+            admin_telemetry_loading: false,
+            admin_telemetry_error: None,
+            admin_telemetry_hours: DEFAULT_ADMIN_TELEMETRY_HOURS,
+            admin_invites: Vec::new(),
+            admin_users: Vec::new(),
+            last_created_invite_plaintext: None,
+            secret_store_warning: None,
+            online_user_ids: HashSet::new(),
+            update: UpdateUiState::default(),
+        }
+    }
 }
 
 impl AppStateSnapshot {
@@ -455,6 +525,9 @@ pub enum CoreCommand {
 
     // Admin panel
     AdminLoadOverview,
+    AdminLoadTelemetry {
+        hours: u32,
+    },
     AdminUpdateSettings(UpdateAdminSettingsRequest),
     AdminCreateInvite(CreateInviteRequest),
     AdminRevokeInvite {

@@ -13,8 +13,8 @@ use rudis_proto::{
     AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
     CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest,
     MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
-    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest,
-    UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
+    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, TelemetryEventKind,
+    UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -25,12 +25,14 @@ mod runtime_update;
 use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
+use crate::telemetry::{TELEMETRY_FLUSH_INTERVAL, TelemetryCollector};
 use crate::traits::{
     FrameSink, MediaDevice, MediaEngine, MediaEvent, NoopUpdateInstaller, NotificationSink,
     SecretStore, StateStorage, UiWaker, UpdateInstaller, VoiceMode,
 };
 use crate::ui_contract::{
-    AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, CoreCommand, OutboxStatus,
+    AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
+    CoreCommand, OutboxStatus, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -257,12 +259,15 @@ struct CoreWorker {
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
     update: UpdateWorkerState,
+    telemetry: TelemetryCollector,
+    telemetry_flush_deadline: Option<tokio::time::Instant>,
 }
 
 impl CoreWorker {
     fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
+        let telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let call_fsm = CallFsm::with_config(config.call_fsm);
         Self {
             state,
@@ -290,6 +295,8 @@ impl CoreWorker {
             last_published_revision,
             last_unread_badge: None,
             update: UpdateWorkerState::new(),
+            telemetry,
+            telemetry_flush_deadline: None,
         }
     }
 
@@ -315,6 +322,7 @@ impl CoreWorker {
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
             let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
             let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
+            let telemetry_flush_deadline = self.telemetry_flush_deadline;
 
             tokio::select! {
                 biased;
@@ -419,6 +427,14 @@ impl CoreWorker {
                         self.publish_snapshot();
                     }
                 }
+                () = async {
+                    match telemetry_flush_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.flush_telemetry();
+                }
             }
         }
 
@@ -474,6 +490,45 @@ impl CoreWorker {
         if let Ok(bytes) = serde_json::to_vec(&self.state.settings) {
             let _ = self.storage.write_file(SETTINGS_STORAGE_PATH, &bytes);
         }
+    }
+
+    fn schedule_telemetry_flush(&mut self) {
+        if self.http.is_some()
+            && !self.telemetry.is_empty()
+            && self.telemetry_flush_deadline.is_none()
+        {
+            self.telemetry_flush_deadline =
+                Some(tokio::time::Instant::now() + TELEMETRY_FLUSH_INTERVAL);
+        }
+    }
+
+    fn flush_telemetry(&mut self) {
+        self.telemetry_flush_deadline = None;
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        self.flush_telemetry_with(http);
+    }
+
+    fn flush_telemetry_with(&mut self, http: HttpClient) {
+        self.telemetry_flush_deadline = None;
+        let Some(batch) = self.telemetry.take_batch() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(err) = http.send_telemetry_batch(&batch).await {
+                tracing::debug!(error = %err, "failed to send telemetry batch");
+            }
+        });
+    }
+
+    fn record_call_ended_telemetry(&mut self, quality: &ConnectionQuality) {
+        self.telemetry.record_call_ended(
+            quality.rtt_ms,
+            quality.jitter_ms,
+            quality.rtt_ms.map(|_| quality.loss_pct),
+        );
+        self.flush_telemetry();
     }
 
     // -----------------------------------------------------------------------
@@ -535,6 +590,8 @@ impl CoreWorker {
                 self.state.apply_ws_sync_event(WsSyncEvent::Frame(frame));
 
                 if let Some(cf) = call_frame.as_ref() {
+                    let had_active_call = self.state.active_call.is_some();
+                    let last_quality = self.state.connection_quality.clone();
                     let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
                         &self.muted_notifications
                     } else {
@@ -543,6 +600,9 @@ impl CoreWorker {
                     self.call_fsm
                         .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
+                    if had_active_call && self.state.active_call.is_none() {
+                        self.record_call_ended_telemetry(&last_quality);
+                    }
                 }
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
                     self.maybe_notify_message(chat_id, sender_id, &body, has_attachments);
@@ -555,6 +615,32 @@ impl CoreWorker {
                 self.state
                     .apply_ws_sync_event(WsSyncEvent::ChatsReloaded(chats));
                 self.sync_unread_badge();
+            }
+            WsSyncEvent::ResyncError(err) => {
+                self.telemetry
+                    .record_error(TelemetryEventKind::WsError, &err);
+                self.flush_telemetry();
+                self.state
+                    .apply_ws_sync_event(WsSyncEvent::ResyncError(err));
+            }
+            WsSyncEvent::ProtocolError(err) => {
+                self.telemetry
+                    .record_error(TelemetryEventKind::WsError, &err);
+                self.flush_telemetry();
+                self.state
+                    .apply_ws_sync_event(WsSyncEvent::ProtocolError(err));
+            }
+            WsSyncEvent::StateChanged(next_state) => {
+                let unexpected_drop = self.state.auth_phase == AuthPhase::Authenticated
+                    && self.state.ws_state == WsConnectionState::Connected
+                    && next_state == WsConnectionState::Reconnecting;
+                self.state
+                    .apply_ws_sync_event(WsSyncEvent::StateChanged(next_state));
+                if unexpected_drop {
+                    self.telemetry
+                        .record_error(TelemetryEventKind::WsError, "ws_reconnecting");
+                    self.flush_telemetry();
+                }
             }
             other => self.state.apply_ws_sync_event(other),
         }
@@ -604,6 +690,30 @@ impl CoreWorker {
     }
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
+        match &event {
+            MediaEvent::ConnectionQualityChanged {
+                rtt_ms,
+                jitter_ms,
+                loss_pct,
+                ..
+            } => {
+                if self
+                    .telemetry
+                    .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct)
+                {
+                    self.schedule_telemetry_flush();
+                }
+            }
+            MediaEvent::Error(err) => {
+                self.telemetry
+                    .record_error(TelemetryEventKind::RtcError, err);
+                self.flush_telemetry();
+            }
+            _ => {}
+        }
+
+        let had_active_call = self.state.active_call.is_some();
+        let last_quality = self.state.connection_quality.clone();
         let http = self.http.clone();
         let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
             &self.muted_notifications
@@ -619,10 +729,14 @@ impl CoreWorker {
                 &mut self.state,
             )
             .await;
+        if had_active_call && self.state.active_call.is_none() {
+            self.record_call_ended_telemetry(&last_quality);
+        }
         self.publish_snapshot();
     }
 
     async fn handle_session_revoked(&mut self, reason: String) {
+        self.telemetry_flush_deadline = None;
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
         }
@@ -921,8 +1035,12 @@ impl CoreWorker {
         chat_id: Uuid,
         req: &SendMessageRequest,
     ) {
+        let started = std::time::Instant::now();
         match http.send_message(chat_id, req).await {
             Ok(msg) => {
+                let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                self.telemetry.record_message_e2e(elapsed_ms);
+                self.schedule_telemetry_flush();
                 self.state.on_send_message_ack(msg);
                 if !req.attachment_ids.is_empty() {
                     self.state
@@ -1101,11 +1219,14 @@ impl CoreWorker {
                 self.drain_queued_auth_duplicates();
             }
             CoreCommand::Logout => {
+                self.telemetry_flush_deadline = None;
                 if let Some(handle) = self.ws_handle.take() {
                     handle.stop();
                 }
                 self.ws_rx = None;
                 if let Some(http) = self.http.take() {
+                    let had_active_call = self.state.active_call.is_some();
+                    let last_quality = self.state.connection_quality.clone();
                     self.call_fsm
                         .leave_call(
                             &http,
@@ -1114,6 +1235,14 @@ impl CoreWorker {
                             &mut self.state,
                         )
                         .await;
+                    if had_active_call && self.state.active_call.is_none() {
+                        self.telemetry.record_call_ended(
+                            last_quality.rtt_ms,
+                            last_quality.jitter_ms,
+                            last_quality.rtt_ms.map(|_| last_quality.loss_pct),
+                        );
+                        self.flush_telemetry_with(http.clone());
+                    }
                     self.call_fsm
                         .force_reset(
                             self.media.as_ref(),
@@ -1148,6 +1277,10 @@ impl CoreWorker {
                     .set_audio_output(settings.selected_audio_output.clone());
                 for (&peer_id, &gain) in &settings.peer_volumes {
                     let _ = self.media.set_peer_volume(peer_id, gain);
+                }
+                self.telemetry.set_enabled(settings.telemetry_enabled);
+                if !settings.telemetry_enabled {
+                    self.telemetry_flush_deadline = None;
                 }
                 self.state.settings = settings;
                 self.persist_settings();
@@ -1207,6 +1340,8 @@ impl CoreWorker {
             | CoreCommand::SetVadThreshold(_)
             | CoreCommand::SetPttActive(_)
             | CoreCommand::SetPeerVolume { .. }) => {
+                let had_active_call = self.state.active_call.is_some();
+                let last_quality = self.state.connection_quality.clone();
                 let http = self.http.clone();
                 let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
                     &self.muted_notifications
@@ -1223,6 +1358,9 @@ impl CoreWorker {
                         &mut self.state,
                     )
                     .await;
+                if had_active_call && self.state.active_call.is_none() {
+                    self.record_call_ended_telemetry(&last_quality);
+                }
                 if should_persist {
                     self.persist_settings();
                 }
@@ -1605,6 +1743,12 @@ impl CoreWorker {
                     self.commit();
                 }
                 Err(err) => {
+                    if !err.is_session_revoked() {
+                        let code = http_error_telemetry_code(&err);
+                        self.telemetry
+                            .record_error(TelemetryEventKind::UploadError, &code);
+                        self.flush_telemetry();
+                    }
                     self.handle_http_failure("Failed to upload attachment", err)
                         .await;
                 }
@@ -1635,6 +1779,30 @@ impl CoreWorker {
                     self.state.admin_users = users;
                 }
                 self.commit();
+            }
+            CoreCommand::AdminLoadTelemetry { hours } => {
+                let clamped_hours = hours.clamp(1, 720);
+                self.state.admin_telemetry_hours = clamped_hours;
+                self.state.admin_telemetry_loading = true;
+                self.state.admin_telemetry_error = None;
+                self.commit();
+                match http.admin_telemetry(clamped_hours).await {
+                    Ok(summary) => {
+                        self.state.admin_telemetry = Some(summary);
+                        self.state.admin_telemetry_loading = false;
+                        self.state.admin_telemetry_error = None;
+                        self.commit();
+                    }
+                    Err(err) if err.is_session_revoked() => {
+                        self.state.admin_telemetry_loading = false;
+                        self.handle_session_revoked(err.to_string()).await;
+                    }
+                    Err(err) => {
+                        self.state.admin_telemetry_loading = false;
+                        self.state.admin_telemetry_error = Some(err.to_string());
+                        self.commit();
+                    }
+                }
             }
             CoreCommand::AdminUpdateSettings(req) => match http.admin_update_settings(&req).await {
                 Ok(settings) => {
@@ -1730,6 +1898,18 @@ impl CoreWorker {
 
 fn authed_server_url(http: &HttpClient) -> String {
     http.base_url().as_str().trim_end_matches('/').to_string()
+}
+
+fn http_error_telemetry_code(err: &HttpError) -> String {
+    match err {
+        HttpError::Api { status, error } => format!("api_{status}_{:?}", error.code),
+        HttpError::HttpStatus { status, .. } => format!("http_{status}"),
+        HttpError::InvalidJson { status, .. } => format!("invalid_json_{status}"),
+        HttpError::Transport(_) => "transport".to_owned(),
+        HttpError::InvalidUrl(_) => "invalid_url".to_owned(),
+        HttpError::NoSession => "no_session".to_owned(),
+        HttpError::Validation(_) => "validation".to_owned(),
+    }
 }
 
 fn sanitize_settings(settings: &mut ClientSettingsView) {

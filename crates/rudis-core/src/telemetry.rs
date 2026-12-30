@@ -1,0 +1,325 @@
+//! Lightweight client-side telemetry collector with bounded ring buffer and throttling.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rudis_proto::{
+    MAX_TELEMETRY_BATCH_EVENTS, MAX_TELEMETRY_ERROR_CODE_LEN, MAX_TELEMETRY_META_LEN,
+    MAX_TELEMETRY_MS, TelemetryBatchRequest, TelemetryEventInput, TelemetryEventKind,
+};
+
+/// Maximum number of telemetry events buffered in memory before oldest events are dropped.
+pub const MAX_BUFFERED_EVENTS: usize = MAX_TELEMETRY_BATCH_EVENTS;
+/// Minimum interval between consecutive `CallSample` events.
+pub const CALL_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(15);
+/// Periodic background flush interval for buffered telemetry events.
+pub const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(45);
+
+/// Bounded in-memory telemetry collector for `CoreRuntime`.
+#[derive(Clone, Debug)]
+pub struct TelemetryCollector {
+    enabled: bool,
+    events: VecDeque<TelemetryEventInput>,
+    last_call_sample_at: Option<Instant>,
+    client_version: Option<String>,
+    platform: Option<String>,
+}
+
+impl Default for TelemetryCollector {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl TelemetryCollector {
+    /// Creates a new [`TelemetryCollector`] with the given initial `enabled` flag.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            events: VecDeque::with_capacity(MAX_BUFFERED_EVENTS),
+            last_call_sample_at: None,
+            client_version: sanitize_meta(env!("CARGO_PKG_VERSION")),
+            platform: sanitize_meta(std::env::consts::OS),
+        }
+    }
+
+    /// Returns whether telemetry collection is currently enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Enables or disables telemetry collection; disabling clears any buffered events.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.events.clear();
+            self.last_call_sample_at = None;
+        }
+    }
+
+    /// Returns the number of currently buffered events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Returns `true` when there are no buffered events.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Records a throttled `CallSample` event (at most once per [`CALL_SAMPLE_MIN_INTERVAL`]).
+    ///
+    /// Returns `true` if the sample was recorded, or `false` if disabled or throttled.
+    pub fn record_call_sample(&mut self, rtt_ms: u32, jitter_ms: u32, loss_pct: f32) -> bool {
+        self.record_call_sample_at(rtt_ms, jitter_ms, loss_pct, Instant::now())
+    }
+
+    /// Records a throttled `CallSample` using an explicit monotonic timestamp (for testing).
+    pub fn record_call_sample_at(
+        &mut self,
+        rtt_ms: u32,
+        jitter_ms: u32,
+        loss_pct: f32,
+        now: Instant,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(prev) = self.last_call_sample_at
+            && now.saturating_duration_since(prev) < CALL_SAMPLE_MIN_INTERVAL
+        {
+            return false;
+        }
+        self.last_call_sample_at = Some(now);
+        self.push_event(TelemetryEventInput {
+            kind: TelemetryEventKind::CallSample,
+            occurred_at: Utc::now(),
+            rtt_ms: Some(clamp_ms(rtt_ms)),
+            jitter_ms: Some(clamp_ms(jitter_ms)),
+            packet_loss_pct: Some(sanitize_loss_pct(loss_pct)),
+            message_e2e_ms: None,
+            error_code: None,
+            client_version: self.client_version.clone(),
+            platform: self.platform.clone(),
+        });
+        true
+    }
+
+    /// Records a `CallEnded` event with the final call quality metrics.
+    pub fn record_call_ended(
+        &mut self,
+        rtt_ms: Option<u32>,
+        jitter_ms: Option<u32>,
+        loss_pct: Option<f32>,
+    ) {
+        self.last_call_sample_at = None;
+        if !self.enabled {
+            return;
+        }
+        self.push_event(TelemetryEventInput {
+            kind: TelemetryEventKind::CallEnded,
+            occurred_at: Utc::now(),
+            rtt_ms: rtt_ms.map(clamp_ms),
+            jitter_ms: jitter_ms.map(clamp_ms),
+            packet_loss_pct: loss_pct.map(sanitize_loss_pct),
+            message_e2e_ms: None,
+            error_code: None,
+            client_version: self.client_version.clone(),
+            platform: self.platform.clone(),
+        });
+    }
+
+    /// Records a `MessageE2e` send latency sample in milliseconds.
+    pub fn record_message_e2e(&mut self, duration_ms: u32) {
+        if !self.enabled {
+            return;
+        }
+        self.push_event(TelemetryEventInput {
+            kind: TelemetryEventKind::MessageE2e,
+            occurred_at: Utc::now(),
+            rtt_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: None,
+            message_e2e_ms: Some(clamp_ms(duration_ms)),
+            error_code: None,
+            client_version: self.client_version.clone(),
+            platform: self.platform.clone(),
+        });
+    }
+
+    /// Records a client error event (`WsError`, `RtcError`, `UploadError`) with sanitized code.
+    pub fn record_error(&mut self, kind: TelemetryEventKind, error_code: &str) {
+        if !self.enabled {
+            return;
+        }
+        let sanitized = sanitize_error_code(error_code);
+        self.push_event(TelemetryEventInput {
+            kind,
+            occurred_at: Utc::now(),
+            rtt_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: None,
+            message_e2e_ms: None,
+            error_code: Some(sanitized),
+            client_version: self.client_version.clone(),
+            platform: self.platform.clone(),
+        });
+    }
+
+    /// Drains up to [`MAX_BUFFERED_EVENTS`] buffered events into a [`TelemetryBatchRequest`].
+    #[must_use]
+    pub fn take_batch(&mut self) -> Option<TelemetryBatchRequest> {
+        if !self.enabled || self.events.is_empty() {
+            return None;
+        }
+        let take_count = self.events.len().min(MAX_BUFFERED_EVENTS);
+        let events: Vec<TelemetryEventInput> = self.events.drain(..take_count).collect();
+        Some(TelemetryBatchRequest { events })
+    }
+
+    fn push_event(&mut self, event: TelemetryEventInput) {
+        while self.events.len() >= MAX_BUFFERED_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+}
+
+fn clamp_ms(ms: u32) -> u32 {
+    ms.min(MAX_TELEMETRY_MS)
+}
+
+fn sanitize_loss_pct(loss_pct: f32) -> f32 {
+    if loss_pct.is_finite() {
+        loss_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_meta(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(MAX_TELEMETRY_META_LEN)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Sanitizes an error code to at most 64 ASCII-safe, non-control characters.
+#[must_use]
+pub fn sanitize_error_code(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(MAX_TELEMETRY_ERROR_CODE_LEN)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rudis_proto::validate_telemetry_batch;
+
+    use super::*;
+
+    #[test]
+    fn disabled_collector_drops_new_events_and_clears_buffer() {
+        let mut collector = TelemetryCollector::new(true);
+        collector.record_message_e2e(42);
+        assert_eq!(collector.len(), 1);
+
+        collector.set_enabled(false);
+        assert!(collector.is_empty());
+        assert!(!collector.record_call_sample(20, 5, 0.1));
+        collector.record_call_ended(Some(20), Some(5), Some(0.1));
+        collector.record_message_e2e(15);
+        collector.record_error(TelemetryEventKind::WsError, "ws_closed");
+        assert!(collector.is_empty());
+        assert!(collector.take_batch().is_none());
+    }
+
+    #[test]
+    fn buffer_limit_evicts_oldest_events_at_100() {
+        let mut collector = TelemetryCollector::new(true);
+        for i in 0..125_u32 {
+            collector.record_message_e2e(i);
+        }
+        assert_eq!(collector.len(), MAX_BUFFERED_EVENTS);
+
+        let batch = collector.take_batch().expect("expected non-empty batch");
+        assert_eq!(batch.events.len(), MAX_BUFFERED_EVENTS);
+        assert_eq!(
+            batch.events.first().and_then(|e| e.message_e2e_ms),
+            Some(25)
+        );
+        assert_eq!(
+            batch.events.last().and_then(|e| e.message_e2e_ms),
+            Some(124)
+        );
+        assert!(validate_telemetry_batch(&batch).is_ok());
+        assert!(collector.is_empty());
+    }
+
+    #[test]
+    fn call_sample_is_throttled_by_15_seconds() {
+        let mut collector = TelemetryCollector::new(true);
+        let t0 = Instant::now();
+
+        assert!(collector.record_call_sample_at(30, 4, 0.5, t0));
+        assert!(!collector.record_call_sample_at(35, 5, 0.6, t0 + Duration::from_secs(5)));
+        assert!(!collector.record_call_sample_at(40, 6, 0.7, t0 + Duration::from_secs(14)));
+        assert!(collector.record_call_sample_at(45, 7, 0.8, t0 + Duration::from_secs(15)));
+        assert_eq!(collector.len(), 2);
+
+        let batch = collector.take_batch().expect("expected two samples");
+        assert_eq!(batch.events[0].rtt_ms, Some(30));
+        assert_eq!(batch.events[0].jitter_ms, Some(4));
+        assert_eq!(batch.events[1].rtt_ms, Some(45));
+        assert_eq!(batch.events[1].jitter_ms, Some(7));
+        assert!(validate_telemetry_batch(&batch).is_ok());
+    }
+
+    #[test]
+    fn error_code_is_sanitized_and_truncated_to_64_ascii_chars() {
+        let mut collector = TelemetryCollector::new(true);
+        let long_dirty = format!("err\n\r\t\x07_кириллица_{}", "x".repeat(100));
+        collector.record_error(TelemetryEventKind::RtcError, &long_dirty);
+        collector.record_error(TelemetryEventKind::UploadError, "\n\t\x00   ");
+
+        let batch = collector.take_batch().expect("expected two error events");
+        assert_eq!(batch.events.len(), 2);
+
+        let first_code = batch.events[0]
+            .error_code
+            .as_deref()
+            .expect("expected sanitized error code");
+        assert_eq!(first_code.len(), MAX_TELEMETRY_ERROR_CODE_LEN);
+        assert!(first_code.is_ascii());
+        assert!(!first_code.chars().any(char::is_control));
+        assert!(first_code.starts_with("err__xxxx"));
+
+        assert_eq!(batch.events[1].error_code.as_deref(), Some("unknown"));
+        assert!(batch.events[0].client_version.is_some());
+        assert_eq!(
+            batch.events[0].platform.as_deref(),
+            Some(std::env::consts::OS)
+        );
+        assert!(validate_telemetry_batch(&batch).is_ok());
+    }
+}

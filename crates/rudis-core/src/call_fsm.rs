@@ -681,11 +681,13 @@ impl CallFsm {
             }
             MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
+                jitter_ms,
                 loss_pct,
                 transport,
             } => {
                 state.connection_quality = ConnectionQuality {
                     rtt_ms: Some(rtt_ms),
+                    jitter_ms: Some(jitter_ms),
                     loss_pct: if loss_pct.is_finite() {
                         loss_pct.clamp(0.0, 100.0)
                     } else {

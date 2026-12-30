@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::models::TelemetryBatchRequest;
+
 /// Frozen Stage 1 protocol version advertised by `GET /api/v1/server/info`.
 pub const PROTO_VERSION: u32 = 1;
 
@@ -38,6 +40,11 @@ pub const MAX_ATTACHMENT_BYTES_SETTING: i64 = 1_073_741_824;
 pub const MAX_IMAGE_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_UPLOAD_IMAGE_DIM: u32 = 12_000;
 pub const MAX_UPLOAD_IMAGE_PIXELS: u64 = 50_000_000;
+
+pub const MAX_TELEMETRY_BATCH_EVENTS: usize = 100;
+pub const MAX_TELEMETRY_ERROR_CODE_LEN: usize = 64;
+pub const MAX_TELEMETRY_META_LEN: usize = 32;
+pub const MAX_TELEMETRY_MS: u32 = 600_000;
 
 /// Domain input validation error.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -439,4 +446,89 @@ pub fn validate_reaction_emoji(s: &str) -> Result<(), ValidationError> {
     } else {
         Err(ValidationError::InvalidEmoji)
     }
+}
+
+fn validate_telemetry_opt_str(
+    idx: usize,
+    field: &str,
+    value: Option<&str>,
+    max_len: usize,
+) -> Result<(), String> {
+    if let Some(s) = value {
+        if s.chars().any(char::is_control) {
+            return Err(format!("events[{idx}].{field} contains control characters"));
+        }
+        let len = s.chars().count();
+        if len > max_len {
+            return Err(format!(
+                "events[{idx}].{field} length {len} exceeds maximum of {max_len}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a client telemetry batch against protocol size, range, and character limits.
+pub fn validate_telemetry_batch(batch: &TelemetryBatchRequest) -> Result<(), String> {
+    if batch.events.is_empty() {
+        return Err("telemetry batch must not be empty".to_owned());
+    }
+    if batch.events.len() > MAX_TELEMETRY_BATCH_EVENTS {
+        return Err(format!(
+            "telemetry batch size {} exceeds maximum of {MAX_TELEMETRY_BATCH_EVENTS}",
+            batch.events.len()
+        ));
+    }
+
+    for (idx, ev) in batch.events.iter().enumerate() {
+        if let Some(ms) = ev.rtt_ms
+            && ms > MAX_TELEMETRY_MS
+        {
+            return Err(format!(
+                "events[{idx}].rtt_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+            ));
+        }
+        if let Some(ms) = ev.jitter_ms
+            && ms > MAX_TELEMETRY_MS
+        {
+            return Err(format!(
+                "events[{idx}].jitter_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+            ));
+        }
+        if let Some(ms) = ev.message_e2e_ms
+            && ms > MAX_TELEMETRY_MS
+        {
+            return Err(format!(
+                "events[{idx}].message_e2e_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+            ));
+        }
+        if let Some(pct) = ev.packet_loss_pct
+            && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+        {
+            return Err(format!(
+                "events[{idx}].packet_loss_pct must be finite and within 0.0..=100.0"
+            ));
+        }
+
+        validate_telemetry_opt_str(
+            idx,
+            "error_code",
+            ev.error_code.as_deref(),
+            MAX_TELEMETRY_ERROR_CODE_LEN,
+        )?;
+        validate_telemetry_opt_str(
+            idx,
+            "client_version",
+            ev.client_version.as_deref(),
+            MAX_TELEMETRY_META_LEN,
+        )?;
+        validate_telemetry_opt_str(
+            idx,
+            "platform",
+            ev.platform.as_deref(),
+            MAX_TELEMETRY_META_LEN,
+        )?;
+    }
+
+    Ok(())
 }

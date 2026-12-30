@@ -127,6 +127,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
 
     snap.connection_quality = ConnectionQuality {
         rtt_ms: Some(14),
+        jitter_ms: Some(3),
         loss_pct: 0.0,
         transport: "UDP mux".to_string(),
     };
@@ -1232,4 +1233,167 @@ fn admin_users_scroll_uses_positive_delta_for_scroll_down() {
         app.settings_modal().admin_users_scroll.offset_dp(1.0) > 0.0,
         "positive delta_y_dp must scroll admin_users_scroll downward"
     );
+}
+
+#[test]
+fn settings_notifications_telemetry_toggle_emits_update() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.settings.telemetry_enabled = true;
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::NotificationsTray, &snap);
+    let _ = render_once(&mut app);
+
+    let sw_rect = app
+        .settings_modal()
+        .layout()
+        .toggle_telemetry_rect
+        .expect("telemetry toggle switch rect");
+    let (sx, sy) = rect_center(sw_rect);
+    let acts = click_at(&mut app, sx, sy);
+    assert!(
+        acts.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) if !s.telemetry_enabled
+        )),
+        "clicking telemetry switch must invert telemetry_enabled to false, got {acts:?}"
+    );
+
+    // Clicking the row label area with telemetry_enabled=false must invert it back to true.
+    snap.settings.telemetry_enabled = false;
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+    let row_rect = app
+        .settings_modal()
+        .layout()
+        .toggle_telemetry_row_rect
+        .expect("telemetry toggle row rect");
+    let acts = click_at(&mut app, row_rect.x + 24.0, row_rect.y + 14.0);
+    assert!(
+        acts.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) if s.telemetry_enabled
+        )),
+        "clicking telemetry row must invert telemetry_enabled to true, got {acts:?}"
+    );
+}
+
+#[test]
+fn settings_metrics_tab_gating_and_period_refresh_commands() {
+    // 1. Non-admin: Metrics tab is hidden and select_tab(Metrics) forces Profile.
+    let non_admin = base_snapshot(false, UserKind::Registered);
+    let mut app = UiApp::new();
+    app.apply_snapshot(non_admin.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &non_admin);
+    let acts = app
+        .settings_modal_mut()
+        .select_tab(SettingsTab::Metrics, &non_admin);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminLoadTelemetry { .. })))
+    );
+    let _ = render_once(&mut app);
+    assert!(
+        !app.settings_modal()
+            .layout()
+            .nav_tabs
+            .iter()
+            .any(|(t, _)| *t == SettingsTab::Metrics),
+        "Metrics tab must be hidden for non-admin"
+    );
+
+    // 2. Admin: Metrics tab is visible right after Admin and emits AdminLoadTelemetry on open.
+    let mut admin_snap = base_snapshot(true, UserKind::Registered);
+    admin_snap.admin_telemetry_hours = 24;
+    app.apply_snapshot(admin_snap.clone());
+    let _ = render_once(&mut app);
+    let nav_tabs = app.settings_modal().layout().nav_tabs.clone();
+    let admin_idx = nav_tabs
+        .iter()
+        .position(|(t, _)| *t == SettingsTab::Admin)
+        .expect("Admin tab visible");
+    let metrics_idx = nav_tabs
+        .iter()
+        .position(|(t, _)| *t == SettingsTab::Metrics)
+        .expect("Metrics tab visible");
+    assert_eq!(
+        metrics_idx,
+        admin_idx + 1,
+        "Metrics tab must appear right after Admin"
+    );
+
+    let (mx, my) = rect_center(nav_tabs[metrics_idx].1);
+    let acts = click_at(&mut app, mx, my);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Metrics);
+    assert!(
+        acts.contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 24,
+        }))
+    );
+
+    // 3. Period buttons (1h / 24h / 7d) and Refresh emit AdminLoadTelemetry with expected hours.
+    let _ = render_once(&mut app);
+    let r_1h = app
+        .settings_modal()
+        .layout()
+        .metrics_period_1h_rect
+        .expect("1h button rect");
+    let r_24h = app
+        .settings_modal()
+        .layout()
+        .metrics_period_24h_rect
+        .expect("24h button rect");
+    let r_7d = app
+        .settings_modal()
+        .layout()
+        .metrics_period_7d_rect
+        .expect("7d button rect");
+    let r_refresh = app
+        .settings_modal()
+        .layout()
+        .metrics_refresh_rect
+        .expect("refresh button rect");
+
+    let (x, y) = rect_center(r_1h);
+    assert!(
+        click_at(&mut app, x, y).contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 1
+        }))
+    );
+    let (x, y) = rect_center(r_24h);
+    assert!(
+        click_at(&mut app, x, y).contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 24
+        }))
+    );
+    let (x, y) = rect_center(r_7d);
+    assert!(
+        click_at(&mut app, x, y).contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 168
+        }))
+    );
+
+    admin_snap.admin_telemetry_hours = 168;
+    app.apply_snapshot(admin_snap.clone());
+    let _ = render_once(&mut app);
+    let (x, y) = rect_center(r_refresh);
+    assert!(
+        click_at(&mut app, x, y).contains(&UiAction::Core(CoreCommand::AdminLoadTelemetry {
+            hours: 168
+        }))
+    );
+
+    // 4. Losing is_admin while on Metrics immediately switches back to Profile.
+    let mut demoted = admin_snap;
+    if let Some(me) = demoted.me.as_mut() {
+        me.is_admin = false;
+    }
+    app.apply_snapshot(demoted);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
 }
