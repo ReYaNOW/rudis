@@ -18,7 +18,7 @@ pub mod window_state;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use clipboard::normalize_linux_arboard_file_list;
 pub use clipboard::*;
 pub use desktop_request::{
