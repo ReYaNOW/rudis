@@ -9,6 +9,13 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
+pub use crate::updater_os::{
+    check_current_install_target, finalize_and_restart, prepare_update, run_apply_installer_cli,
+    run_apply_update_cli, run_cleanup_update_cli, run_cleanup_update_in, staging_root,
+    swap_linux_binaries_in_dir, validate_apply_installer_paths, validate_apply_update_paths,
+    wait_for_stdin_eof,
+};
+
 pub const MAX_ZIP_ENTRIES: usize = 2048;
 pub const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -557,7 +564,7 @@ fn read_u32(slice: &[u8], big_endian: bool) -> u32 {
     }
 }
 
-fn read_binary_header(path: &Path) -> Result<Vec<u8>, UpdateError> {
+pub(crate) fn read_binary_header(path: &Path) -> Result<Vec<u8>, UpdateError> {
     let meta = fs::symlink_metadata(path).map_err(|error| {
         UpdateError::InvalidBinary(format!("missing binary {}: {error}", path.display()))
     })?;
@@ -733,7 +740,7 @@ pub fn take_last_update_error_in(state_dir: &Path) -> Option<String> {
     }
 }
 
-fn is_rudis_backup_name(name: &str) -> bool {
+pub(crate) fn is_rudis_backup_name(name: &str) -> bool {
     if !name.starts_with(".rudis-") && !name.starts_with(".Rudis.") {
         return false;
     }
