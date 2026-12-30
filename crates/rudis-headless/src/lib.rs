@@ -785,6 +785,121 @@ pub fn scene_call_group_banner() -> UiApp {
     app
 }
 
+/// Builds the Settings -> Audio & Video modal scene with Linux PipeWire/PulseAudio devices.
+fn linux_audio_devices_snapshot(selected_in: Option<&str>, selected_out: Option<&str>) -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.audio_inputs = vec![
+        MediaDevice {
+            id: "pulse:source:alsa_input.usb-Blue_Yeti-00.mono-fallback".to_string(),
+            name: "Yeti Stereo Microphone Mono".to_string(),
+            is_default: true,
+        },
+        MediaDevice {
+            id: "pulse:source:easyeffects_source".to_string(),
+            name: "Easy Effects Source".to_string(),
+            is_default: false,
+        },
+        MediaDevice {
+            id: "pulse:source:alsa_input.pci-0000_00_1f.3.analog-stereo".to_string(),
+            name: "Built-in Audio Analog Stereo".to_string(),
+            is_default: false,
+        },
+    ];
+    snap.audio_outputs = vec![
+        MediaDevice {
+            id: "pulse:sink:alsa_output.pci-0000_01_00.1.hdmi-stereo".to_string(),
+            name: "AD104 High Definition Audio Controller Digital Stereo (HDMI) [Mi Monitor]"
+                .to_string(),
+            is_default: true,
+        },
+        MediaDevice {
+            id: "pulse:sink:easyeffects_sink".to_string(),
+            name: "Easy Effects Sink".to_string(),
+            is_default: false,
+        },
+        MediaDevice {
+            id: "pulse:sink:alsa_output.usb-HyperX_Cloud-00.analog-stereo".to_string(),
+            name: "HyperX Cloud II Analog Stereo".to_string(),
+            is_default: false,
+        },
+    ];
+    snap.cameras = vec![MediaDevice {
+        id: "cam-0".to_string(),
+        name: "HD Pro Webcam C920".to_string(),
+        is_default: true,
+    }];
+    snap.settings.selected_audio_input = selected_in.map(str::to_string);
+    snap.settings.selected_audio_output = selected_out.map(str::to_string);
+    snap.settings.vad_threshold = -38.0;
+    snap.settings.voice_mode = VoiceMode::Vad {
+        threshold_db: -38.0,
+    };
+    snap.local_mic_level = 0.56;
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    app
+}
+
+fn open_audio_dropdown_for_scene(app: &mut UiApp, open_output: bool) {
+    let mut ts = TextSystem::new(
+        Box::new(SystemFallbackFonts::headless()),
+        Box::new(BitmapEmojiRaster::bundled_only()),
+        TextureIds::new(),
+    );
+    let mut icons = IconRasterizer::new(1.333);
+    let mut list = DrawList::new();
+    app.render(
+        &mut list,
+        &mut ts,
+        &mut icons,
+        Viewport::new(2560, 1440, 1.333),
+    );
+    let target = if open_output {
+        app.settings_modal().layout().audio_out_rect
+    } else {
+        app.settings_modal().layout().audio_in_rect
+    };
+    if let Some(r) = target {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let _ = app.handle_event(rudis_ui::UiInputEvent::MouseButton {
+            button: rudis_ui::MouseButtonKind::Left,
+            state: rudis_ui::ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: rudis_ui::Modifiers::default(),
+        });
+    }
+}
+
+/// Settings -> Audio & Video with open input dropdown ("Система" + Linux PipeWire/PulseAudio sources).
+pub fn scene_settings_audio_in_dropdown() -> UiApp {
+    let mut app = linux_audio_devices_snapshot(None, Some("pulse:sink:easyeffects_sink"));
+    open_audio_dropdown_for_scene(&mut app, false);
+    app
+}
+
+/// Settings -> Audio & Video with open output dropdown ("Система" + long HDMI name + Easy Effects Sink).
+pub fn scene_settings_audio_out_dropdown() -> UiApp {
+    let mut app = linux_audio_devices_snapshot(
+        None,
+        Some("pulse:sink:alsa_output.pci-0000_01_00.1.hdmi-stereo"),
+    );
+    open_audio_dropdown_for_scene(&mut app, true);
+    app
+}
+
+/// Settings -> Audio & Video with long HDMI output selected and "Система" input selected.
+pub fn scene_settings_audio_long_selected() -> UiApp {
+    linux_audio_devices_snapshot(
+        None,
+        Some("pulse:sink:alsa_output.pci-0000_01_00.1.hdmi-stereo"),
+    )
+}
+
 /// Builds the Settings -> Audio & Video modal scene (`03-settings-admin.png` left).
 pub fn scene_settings_audio_video() -> UiApp {
     let mut app = scene_chat_filled();
@@ -1019,6 +1134,9 @@ pub const NAMED_SCENES: &[&str] = &[
     "call-incoming",
     "call-group-banner",
     "settings-profile",
+    "settings-audio-in-dropdown",
+    "settings-audio-out-dropdown",
+    "settings-audio-long-selected",
     "settings-notifications",
     "settings-notifications-telemetry",
     "settings-metrics-filled",
@@ -1050,6 +1168,9 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "call-incoming" => Ok(scene_call_incoming_dm()),
         "call-group-banner" => Ok(scene_call_group_banner()),
         "settings-profile" => Ok(scene_settings_profile()),
+        "settings-audio-in-dropdown" => Ok(scene_settings_audio_in_dropdown()),
+        "settings-audio-out-dropdown" => Ok(scene_settings_audio_out_dropdown()),
+        "settings-audio-long-selected" => Ok(scene_settings_audio_long_selected()),
         "settings-notifications" => Ok(scene_settings_notifications()),
         "settings-notifications-telemetry" => Ok(scene_settings_notifications_telemetry()),
         "settings-metrics-filled" => Ok(scene_settings_metrics_filled()),
@@ -2338,5 +2459,82 @@ mod tests {
         assert_ne!(rendered_buffers[0], rendered_buffers[1]);
         assert_ne!(rendered_buffers[1], rendered_buffers[2]);
         assert_ne!(rendered_buffers[0], rendered_buffers[2]);
+    }
+
+    #[test]
+    fn headless_render_linux_audio_settings_scenes_qhd() {
+        let out_dir = std::env::temp_dir().join("rudis-linux-audio-ui");
+        let (w, h, scale) = (2560, 1440, 1.333f32);
+        let scenes: [(&str, UiApp); 3] = [
+            (
+                "01-settings-audio-in-dropdown.png",
+                scene_settings_audio_in_dropdown(),
+            ),
+            (
+                "02-settings-audio-out-dropdown.png",
+                scene_settings_audio_out_dropdown(),
+            ),
+            (
+                "03-settings-audio-long-selected.png",
+                scene_settings_audio_long_selected(),
+            ),
+        ];
+
+        let mut rendered_buffers = Vec::with_capacity(scenes.len());
+        for (filename, mut app) in scenes {
+            let path = out_dir.join(filename);
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {filename}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+            let meta = std::fs::metadata(&path).expect("PNG file metadata");
+            assert!(
+                meta.len() > 10_000,
+                "{filename} unexpectedly small: {}",
+                meta.len()
+            );
+
+            let file = std::fs::File::open(&path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{filename} width");
+            assert_eq!(info.height, h, "{filename} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(info.bit_depth, png::BitDepth::Eight);
+
+            rendered_buffers.push(rgba);
+        }
+
+        assert_ne!(rendered_buffers[0], rendered_buffers[1]);
+        assert_ne!(rendered_buffers[1], rendered_buffers[2]);
+        assert_ne!(rendered_buffers[0], rendered_buffers[2]);
+
+        // Verify clicking "Система" (row 0) in open output dropdown emits audio_out: None.
+        let mut app = scene_settings_audio_out_dropdown();
+        let (mut ts, mut icons) = make_headless_text_and_icons();
+        let mut list = DrawList::new();
+        app.render(&mut list, &mut ts, &mut icons, Viewport::new(w, h, scale));
+        let first_item = app.settings_modal().layout().dropdown_items[0].clone();
+        assert_eq!(first_item.1, None, "first row must be Система (None)");
+        let cx = first_item.2.x + first_item.2.w * 0.5;
+        let cy = first_item.2.y + first_item.2.h * 0.5;
+        let actions = app.handle_event(rudis_ui::UiInputEvent::MouseButton {
+            button: rudis_ui::MouseButtonKind::Left,
+            state: rudis_ui::ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: rudis_ui::Modifiers::default(),
+        });
+        assert!(
+            actions.contains(&rudis_ui::UiAction::Core(
+                rudis_core::CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: None,
+                }
+            )),
+            "expected SelectDevices with audio_out: None, got {actions:?}"
+        );
     }
 }

@@ -874,14 +874,16 @@ impl SettingsModalState {
             .layout
             .audio_in_rect
             .is_some_and(|r| rect_contains(r, x, y))
-            && !snapshot.audio_inputs.is_empty()
+            && (!snapshot.audio_inputs.is_empty()
+                || snapshot.settings.selected_audio_input.is_some())
         {
             self.open_dropdown = Some(DeviceDropdownKind::AudioInput);
         } else if self
             .layout
             .audio_out_rect
             .is_some_and(|r| rect_contains(r, x, y))
-            && !snapshot.audio_outputs.is_empty()
+            && (!snapshot.audio_outputs.is_empty()
+                || snapshot.settings.selected_audio_output.is_some())
         {
             self.open_dropdown = Some(DeviceDropdownKind::AudioOutput);
         } else if self
@@ -1313,25 +1315,39 @@ impl SettingsModalState {
                 layout.camera_rect = Some(r_cam);
 
                 if let Some(kind) = self.open_dropdown {
-                    let (anchor, devices): (Rect, &[MediaDevice]) = match kind {
-                        DeviceDropdownKind::AudioInput => (r_in, &snapshot.audio_inputs),
-                        DeviceDropdownKind::AudioOutput => (r_out, &snapshot.audio_outputs),
-                        DeviceDropdownKind::Camera => (r_cam, &snapshot.cameras),
+                    let (anchor, devices, has_system_row): (Rect, &[MediaDevice], bool) = match kind
+                    {
+                        DeviceDropdownKind::AudioInput => (r_in, &snapshot.audio_inputs, true),
+                        DeviceDropdownKind::AudioOutput => (r_out, &snapshot.audio_outputs, true),
+                        DeviceDropdownKind::Camera => (r_cam, &snapshot.cameras, false),
                     };
-                    for (idx, dev) in devices.iter().enumerate() {
+                    let mut row_idx = 0usize;
+                    if has_system_row {
+                        layout.dropdown_items.push((
+                            kind,
+                            None,
+                            snap_rect(
+                                Rect::new(anchor.x, anchor.bottom() + 4.0, anchor.w, 30.0),
+                                s,
+                            ),
+                        ));
+                        row_idx = 1;
+                    }
+                    for dev in devices {
                         layout.dropdown_items.push((
                             kind,
                             Some(dev.id.clone()),
                             snap_rect(
                                 Rect::new(
                                     anchor.x,
-                                    anchor.bottom() + 4.0 + idx as f32 * 30.0,
+                                    anchor.bottom() + 4.0 + row_idx as f32 * 30.0,
                                     anchor.w,
                                     30.0,
                                 ),
                                 s,
                             ),
                         ));
+                        row_idx += 1;
                     }
                 }
 

@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cpal::SampleFormat;
-use cpal::traits::{DeviceTrait, StreamTrait};
 use futures_util::StreamExt;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::{
@@ -36,9 +34,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use rudis_rtc::audio::{
-    FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, compute_rms_and_db,
-    fill_synthetic_tone_pcm, mix_streams_48k, preferred_stream_config, resample_f32_to_mono_48k,
-    resample_mono_48k_to_f32, resolve_input_device, resolve_output_device,
+    AudioInputStream, AudioOutputStream, FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate,
+    clamp_peer_gain, compute_rms_and_db, fill_synthetic_tone_pcm, mix_streams_48k,
 };
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID,
@@ -53,8 +50,7 @@ use rudis_rtc::video::{
 
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
 const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 15;
-const PLAYOUT_TARGET_MS: usize = 40;
-const PLAYOUT_MAX_MS: usize = 150;
+const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
 const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const SYNTHETIC_TONE_FREQ_HZ: f64 = 440.0;
@@ -63,35 +59,6 @@ const SYNTHETIC_CAMERA_WIDTH: u32 = 320;
 const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-fn push_bounded_drop_oldest<T: Copy>(queue: &mut VecDeque<T>, samples: &[T], max_len: usize) {
-    if max_len == 0 {
-        queue.clear();
-        return;
-    }
-    if samples.len() >= max_len {
-        queue.clear();
-        let start = samples.len() - max_len;
-        queue.extend(samples[start..].iter().copied());
-        return;
-    }
-    let new_len = queue.len().saturating_add(samples.len());
-    if new_len > max_len {
-        let excess = new_len - max_len;
-        queue.drain(..excess);
-    }
-    queue.extend(samples.iter().copied());
-}
-
-fn playout_samples_for_ms(dst_rate: u32, dst_channels: usize, ms: usize) -> usize {
-    let frames = usize::try_from(dst_rate)
-        .unwrap_or(TARGET_SAMPLE_RATE as usize)
-        .saturating_mul(ms)
-        / 1000;
-    frames
-        .saturating_mul(dst_channels.max(1))
-        .max(FRAME_SAMPLES_10MS)
-}
 
 struct SharedAudioState {
     voice_gate: VoiceGate,
@@ -187,43 +154,51 @@ impl ActiveCall {
         }
     }
 
-    fn restart_audio_capture(&mut self, device_id: Option<DeviceId>) {
-        self.audio_in = device_id.clone();
-        self.capture_stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
+    fn restart_audio_capture(&mut self, device_id: Option<DeviceId>) -> Result<(), String> {
+        if self.disconnected {
+            self.audio_in = device_id;
+            return Ok(());
         }
-        if !self.disconnected
-            && let Some(audio_source) = self.audio_source.clone()
-        {
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let rt_handle = tokio::runtime::Handle::current();
-            let thread = spawn_audio_capture_thread(
-                device_id,
-                audio_source,
-                Arc::clone(&self.audio_state),
-                Arc::clone(&stop_flag),
-                rt_handle,
-            );
-            self.capture_stop_flag = stop_flag;
-            self.capture_thread = thread;
-        }
-    }
-
-    fn restart_audio_playout(&mut self, device_id: Option<DeviceId>) {
-        self.audio_out = device_id.clone();
-        self.playout_stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.playout_thread.take() {
-            let _ = handle.join();
-        }
+        let Some(audio_source) = self.audio_source.clone() else {
+            self.audio_in = device_id;
+            return Ok(());
+        };
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let thread = spawn_audio_playout_thread(
-            device_id,
+        let rt_handle = tokio::runtime::Handle::current();
+        let new_thread = spawn_audio_capture_thread(
+            device_id.clone(),
+            audio_source,
             Arc::clone(&self.audio_state),
             Arc::clone(&stop_flag),
-        );
+            rt_handle,
+        )?;
+        // New stream is READY; now tear down the previous capture stream cleanly.
+        self.capture_stop_flag.store(true, Ordering::Release);
+        if let Some(old_handle) = self.capture_thread.take() {
+            let _ = old_handle.join();
+        }
+        self.audio_in = device_id;
+        self.capture_stop_flag = stop_flag;
+        self.capture_thread = Some(new_thread);
+        Ok(())
+    }
+
+    fn restart_audio_playout(&mut self, device_id: Option<DeviceId>) -> Result<(), String> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let new_thread = spawn_audio_playout_thread(
+            device_id.clone(),
+            Arc::clone(&self.audio_state),
+            Arc::clone(&stop_flag),
+        )?;
+        // New stream is READY; now tear down the previous playout stream cleanly.
+        self.playout_stop_flag.store(true, Ordering::Release);
+        if let Some(old_handle) = self.playout_thread.take() {
+            let _ = old_handle.join();
+        }
+        self.audio_out = device_id;
         self.playout_stop_flag = stop_flag;
-        self.playout_thread = thread;
+        self.playout_thread = Some(new_thread);
+        Ok(())
     }
 
     async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
@@ -545,13 +520,19 @@ async fn connect_and_publish(
 
     let capture_stop_flag = Arc::new(AtomicBool::new(false));
     let rt_handle = tokio::runtime::Handle::current();
-    let capture_thread = spawn_audio_capture_thread(
+    let capture_thread = match spawn_audio_capture_thread(
         audio_in,
         audio_source.clone(),
         audio_state,
         Arc::clone(&capture_stop_flag),
         rt_handle,
-    );
+    ) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!("initial audio capture stream unavailable: {err}");
+            None
+        }
+    };
 
     let camera_handle = if camera_enabled {
         match start_camera_publisher(&room, camera_device, shm_writer).await {
@@ -609,11 +590,17 @@ async fn start_call(
     .await?;
 
     let playout_stop_flag = Arc::new(AtomicBool::new(false));
-    let playout_thread = spawn_audio_playout_thread(
+    let playout_thread = match spawn_audio_playout_thread(
         audio_out.clone(),
         Arc::clone(&audio_state),
         Arc::clone(&playout_stop_flag),
-    );
+    ) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!("initial audio playout stream unavailable: {err}");
+            None
+        }
+    };
 
     Ok((
         ActiveCall {
@@ -711,10 +698,18 @@ async fn handle_runtime_command(
             }
         }
         WorkerCommand::SetAudioInput { device_id } => {
-            call.restart_audio_capture(device_id);
+            if let Err(msg) = call.restart_audio_capture(device_id) {
+                emit_event(&WorkerEvent::Error {
+                    message: format!("failed to switch audio input: {msg}"),
+                });
+            }
         }
         WorkerCommand::SetAudioOutput { device_id } => {
-            call.restart_audio_playout(device_id);
+            if let Err(msg) = call.restart_audio_playout(device_id) {
+                emit_event(&WorkerEvent::Error {
+                    message: format!("failed to switch audio output: {msg}"),
+                });
+            }
         }
         WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
     }
@@ -1141,8 +1136,10 @@ fn spawn_audio_capture_thread(
     audio_state: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
     rt_handle: tokio::runtime::Handle,
-) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
+) -> Result<JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let handle = thread::Builder::new()
         .name("rudis-worker-audio-in".to_string())
         .spawn(move || {
             let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
@@ -1151,9 +1148,10 @@ fn spawn_audio_capture_thread(
             let mut peak_rms = 0.0_f32;
 
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
+                let _ = ready_tx.send(Ok(()));
                 let mut phase = 0.0_f64;
                 let mut next_tick = Instant::now();
-                while !stop_flag.load(Ordering::Acquire) {
+                while !stop_for_thread.load(Ordering::Acquire) {
                     fill_synthetic_tone_pcm(
                         &mut phase,
                         SYNTHETIC_TONE_FREQ_HZ,
@@ -1181,76 +1179,23 @@ fn spawn_audio_capture_thread(
                 return;
             }
 
-            let Ok(device) = resolve_input_device(device_id.as_deref()) else {
-                return;
-            };
-            let Ok(supported) = device.default_input_config() else {
-                return;
-            };
-            let (config, sample_format) = preferred_stream_config(supported);
-            let src_rate = config.sample_rate.0;
-            let src_channels = usize::from(config.channels);
             let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
                 MAX_CAPTURE_PENDING_SAMPLES,
             )));
-            let pending_cb = Arc::clone(&pending);
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        &config,
-                        move |data: &[f32], _| {
-                            resample_f32_to_mono_48k(data, src_rate, src_channels, &mut resampled);
-                            if let Ok(mut q) = pending_cb.lock() {
-                                push_bounded_drop_oldest(
-                                    &mut q,
-                                    &resampled,
-                                    MAX_CAPTURE_PENDING_SAMPLES,
-                                );
-                            }
-                        },
-                        |_| {},
-                        None,
-                    )
+            let stream = match AudioInputStream::open(
+                device_id.as_deref(),
+                Arc::clone(&pending),
+                MAX_CAPTURE_PENDING_SAMPLES,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
                 }
-                SampleFormat::I16 => {
-                    let mut f32_buf = Vec::new();
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        &config,
-                        move |data: &[i16], _| {
-                            f32_buf.clear();
-                            f32_buf.extend(data.iter().map(|&s| f32::from(s) / 32_768.0));
-                            resample_f32_to_mono_48k(
-                                &f32_buf,
-                                src_rate,
-                                src_channels,
-                                &mut resampled,
-                            );
-                            if let Ok(mut q) = pending_cb.lock() {
-                                push_bounded_drop_oldest(
-                                    &mut q,
-                                    &resampled,
-                                    MAX_CAPTURE_PENDING_SAMPLES,
-                                );
-                            }
-                        },
-                        |_| {},
-                        None,
-                    )
-                }
-                _ => return,
             };
+            let _ = ready_tx.send(Ok(()));
 
-            let Ok(stream) = stream else {
-                return;
-            };
-            if stream.play().is_err() {
-                return;
-            }
-
-            while !stop_flag.load(Ordering::Acquire) {
+            while !stop_for_thread.load(Ordering::Acquire) {
                 let ready = if let Ok(mut q) = pending.lock() {
                     if q.len() >= FRAME_SAMPLES_10MS {
                         for slot in &mut frame_10ms {
@@ -1281,19 +1226,35 @@ fn spawn_audio_capture_thread(
             }
             drop(stream);
         })
-        .ok()
+        .map_err(|err| format!("failed to spawn audio capture thread: {err}"))?;
+
+    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            stop_flag.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Release);
+            Err("timed out waiting for audio capture stream READY".to_string())
+        }
+    }
 }
 
 fn spawn_audio_playout_thread(
     device_id: Option<DeviceId>,
     audio_state: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
+) -> Result<JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let handle = thread::Builder::new()
         .name("rudis-worker-audio-out".to_string())
         .spawn(move || {
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
-                while !stop_flag.load(Ordering::Acquire) {
+                let _ = ready_tx.send(Ok(()));
+                while !stop_for_thread.load(Ordering::Acquire) {
                     if let Ok(mut state) = audio_state.lock() {
                         for queue in state.peer_queues.values_mut() {
                             let n = queue.len().min(FRAME_SAMPLES_10MS);
@@ -1305,74 +1266,20 @@ fn spawn_audio_playout_thread(
                 return;
             }
 
-            let Ok(device) = resolve_output_device(device_id.as_deref()) else {
-                return;
+            let mut stream = match AudioOutputStream::open(device_id.as_deref()) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
             };
-            let Ok(supported) = device.default_output_config() else {
-                return;
-            };
-            let (config, sample_format) = preferred_stream_config(supported);
-            let dst_rate = config.sample_rate.0;
-            let dst_channels = usize::from(config.channels);
-            let target_playout_samples =
-                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_TARGET_MS);
-            let max_playout_samples =
-                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_MAX_MS);
-            let out_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
-                max_playout_samples,
-            )));
-            let out_cb = Arc::clone(&out_queue);
-
-            let stream = match sample_format {
-                SampleFormat::F32 => device.build_output_stream(
-                    &config,
-                    move |data: &mut [f32], _| {
-                        if let Ok(mut q) = out_cb.lock() {
-                            for slot in data.iter_mut() {
-                                *slot = q.pop_front().unwrap_or(0.0);
-                            }
-                        } else {
-                            data.fill(0.0);
-                        }
-                    },
-                    |_| {},
-                    None,
-                ),
-                SampleFormat::I16 => device.build_output_stream(
-                    &config,
-                    move |data: &mut [i16], _| {
-                        if let Ok(mut q) = out_cb.lock() {
-                            for slot in data.iter_mut() {
-                                let val = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                *slot = (val * 32_767.0).round() as i16;
-                            }
-                        } else {
-                            data.fill(0);
-                        }
-                    },
-                    |_| {},
-                    None,
-                ),
-                _ => return,
-            };
-
-            let Ok(stream) = stream else {
-                return;
-            };
-            if stream.play().is_err() {
-                return;
-            }
+            let _ = ready_tx.send(Ok(()));
 
             let mut peer_chunks: Vec<(Vec<i16>, f32)> = Vec::new();
             let mut mixed_10ms = Vec::with_capacity(FRAME_SAMPLES_10MS);
-            let mut resampled_out = Vec::new();
 
-            while !stop_flag.load(Ordering::Acquire) {
-                let queued = out_queue
-                    .lock()
-                    .map(|q| q.len())
-                    .unwrap_or(max_playout_samples);
-                if queued >= target_playout_samples {
+            while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_queue_full() {
                     thread::sleep(Duration::from_millis(3));
                     continue;
                 }
@@ -1425,19 +1332,30 @@ fn spawn_audio_playout_thread(
                     );
                 }
 
-                resample_mono_48k_to_f32(&mixed_10ms, dst_rate, dst_channels, &mut resampled_out);
-                if let Ok(mut q) = out_queue.lock() {
-                    push_bounded_drop_oldest(&mut q, &resampled_out, max_playout_samples);
-                }
+                stream.push_48k_mono(&mixed_10ms);
             }
             drop(stream);
         })
-        .ok()
+        .map_err(|err| format!("failed to spawn audio playout thread: {err}"))?;
+
+    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            stop_flag.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Release);
+            Err("timed out waiting for audio playout stream READY".to_string())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rudis_rtc::audio::{playout_samples_for_ms, push_bounded_drop_oldest};
 
     #[test]
     fn bounded_audio_queue_drops_oldest_on_overflow() {

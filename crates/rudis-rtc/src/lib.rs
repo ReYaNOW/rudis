@@ -7,6 +7,8 @@
 
 pub mod audio;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod pulse_linux;
 #[cfg(feature = "worker")]
 pub mod stats;
 pub mod video;
@@ -466,6 +468,14 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        if let Ok(mut guard) = self.mic_test.lock()
+            && guard.is_some()
+        {
+            let replacement = MicTestSession::start(device_id.clone(), self.event_tx.clone())?;
+            if let Some(mut previous) = guard.replace(replacement) {
+                previous.stop();
+            }
+        }
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {

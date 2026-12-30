@@ -1451,3 +1451,103 @@ fn settings_metrics_tab_gating_and_period_refresh_commands() {
     app.apply_snapshot(demoted);
     assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
 }
+
+#[test]
+fn settings_audio_dropdowns_include_system_row_and_emit_none() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.audio_inputs = vec![
+        MediaDevice {
+            id: "pulse:source:alsa_input.usb-Yeti".to_string(),
+            name: "Yeti Stereo Microphone Mono".to_string(),
+            is_default: true,
+        },
+        MediaDevice {
+            id: "pulse:source:easyeffects_source".to_string(),
+            name: "Easy Effects Source".to_string(),
+            is_default: false,
+        },
+    ];
+    snap.audio_outputs = vec![
+        MediaDevice {
+            id: "pulse:sink:alsa_output.pci-0000_01_00.1.hdmi-stereo".to_string(),
+            name: "AD104 High Definition Audio Controller Digital Stereo (HDMI) [Mi Monitor]"
+                .to_string(),
+            is_default: true,
+        },
+        MediaDevice {
+            id: "pulse:sink:easyeffects_sink".to_string(),
+            name: "Easy Effects Sink".to_string(),
+            is_default: false,
+        },
+    ];
+    snap.settings.selected_audio_input = Some("pulse:source:easyeffects_source".to_string());
+    snap.settings.selected_audio_output = None;
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    let _ = render_once(&mut app);
+
+    // 1. Open input dropdown -> first row is "Система" (None), followed by the 2 sources.
+    let r_in = app
+        .settings_modal()
+        .layout()
+        .audio_in_rect
+        .expect("audio_in_rect");
+    let (ix, iy) = rect_center(r_in);
+    let _ = click_at(&mut app, ix, iy);
+    let _ = render_once(&mut app);
+
+    let items = &app.settings_modal().layout().dropdown_items;
+    assert_eq!(items.len(), 3, "expected Система + 2 input devices");
+    assert_eq!(items[0].1, None, "first row must represent Система (None)");
+    assert_eq!(
+        items[1].1.as_deref(),
+        Some("pulse:source:alsa_input.usb-Yeti")
+    );
+    assert_eq!(
+        items[2].1.as_deref(),
+        Some("pulse:source:easyeffects_source")
+    );
+
+    // Click "Система" -> emits SelectDevices with audio_in: None and unchanged audio_out.
+    let (sx, sy) = rect_center(items[0].2);
+    let actions = click_at(&mut app, sx, sy);
+    assert!(
+        actions.contains(&UiAction::Core(CoreCommand::SelectDevices {
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        })),
+        "selecting Система must send audio_in: None, got {actions:?}"
+    );
+
+    // 2. Open output dropdown -> select long HDMI device name.
+    snap.settings.selected_audio_input = None;
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+    let r_out = app
+        .settings_modal()
+        .layout()
+        .audio_out_rect
+        .expect("audio_out_rect");
+    let (ox, oy) = rect_center(r_out);
+    let _ = click_at(&mut app, ox, oy);
+    let _ = render_once(&mut app);
+
+    let out_items = &app.settings_modal().layout().dropdown_items;
+    assert_eq!(out_items.len(), 3, "expected Система + 2 output devices");
+    assert_eq!(out_items[0].1, None);
+    let (lx, ly) = rect_center(out_items[1].2);
+    let actions = click_at(&mut app, lx, ly);
+    assert!(
+        actions.contains(&UiAction::Core(CoreCommand::SelectDevices {
+            audio_in: None,
+            audio_out: Some("pulse:sink:alsa_output.pci-0000_01_00.1.hdmi-stereo".to_string()),
+            camera: None,
+        })),
+        "expected long HDMI sink selection, got {actions:?}"
+    );
+}

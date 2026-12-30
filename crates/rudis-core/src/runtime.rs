@@ -881,13 +881,12 @@ impl CoreWorker {
                     jitter_ms,
                     loss_pct,
                     ..
-                } if had_active_call => {
-                    if self
+                } if had_active_call
+                    && self
                         .telemetry
-                        .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct)
-                    {
-                        self.schedule_telemetry_flush();
-                    }
+                        .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct) =>
+                {
+                    self.schedule_telemetry_flush();
                 }
                 MediaEvent::Error(err) => {
                     let code = normalize_rtc_error_code(err);
@@ -1613,12 +1612,16 @@ impl CoreWorker {
             CoreCommand::UpdateClientSettings(mut settings) => {
                 sanitize_settings(&mut settings);
                 let _ = self.media.set_voice_mode(settings.voice_mode);
-                let _ = self
-                    .media
-                    .set_audio_input(settings.selected_audio_input.clone());
-                let _ = self
-                    .media
-                    .set_audio_output(settings.selected_audio_output.clone());
+                if settings.selected_audio_input != self.state.settings.selected_audio_input {
+                    let _ = self
+                        .media
+                        .set_audio_input(settings.selected_audio_input.clone());
+                }
+                if settings.selected_audio_output != self.state.settings.selected_audio_output {
+                    let _ = self
+                        .media
+                        .set_audio_output(settings.selected_audio_output.clone());
+                }
                 for (&peer_id, &gain) in &settings.peer_volumes {
                     let _ = self.media.set_peer_volume(peer_id, gain);
                 }
@@ -1725,8 +1728,12 @@ impl CoreWorker {
                 audio_out,
                 camera,
             } => {
-                let _ = self.media.set_audio_input(audio_in.clone());
-                let _ = self.media.set_audio_output(audio_out.clone());
+                if audio_in != self.state.settings.selected_audio_input {
+                    let _ = self.media.set_audio_input(audio_in.clone());
+                }
+                if audio_out != self.state.settings.selected_audio_output {
+                    let _ = self.media.set_audio_output(audio_out.clone());
+                }
                 self.state.settings.selected_audio_input = audio_in;
                 self.state.settings.selected_audio_output = audio_out;
                 self.state.settings.selected_camera = camera;

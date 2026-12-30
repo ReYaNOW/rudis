@@ -1265,3 +1265,201 @@ fn worker_event_remote_audio_level_serde_and_mapping() {
         })
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pulse_device_filtering_dedup_legacy_migration_and_negative_cases() {
+    use rudis_core::traits::MediaDevice;
+    use rudis_rtc::audio::select_device_list_with_fallback;
+    use rudis_rtc::pulse_linux::{
+        PA_INVALID_INDEX, PULSE_SINK_PREFIX, PULSE_SOURCE_PREFIX, PulseError, RawPulseDevice,
+        ResolvedPulseTarget, build_sink_devices, build_source_devices, resolve_input_target,
+        resolve_output_target,
+    };
+
+    // 1. Sources: exclude monitor_of_sink != PA_INVALID_INDEX, exclude .monitor suffix,
+    //    exclude empty names, preserve virtual devices (Easy Effects Source), fallback empty
+    //    description to name, deduplicate identical descriptions, mark default.
+    let raw_sources = vec![
+        RawPulseDevice {
+            name: "alsa_input.usb-Blue_Yeti-00.mono-fallback".to_string(),
+            description: "Yeti Stereo Microphone Mono".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "alsa_output.pci-0000_01_00.1.hdmi-stereo.monitor".to_string(),
+            description: "Monitor of AD104 HDMI".to_string(),
+            monitor_of_sink: 42,
+        },
+        RawPulseDevice {
+            name: "virtual_sink.monitor".to_string(),
+            description: "Monitor by suffix".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "easyeffects_source".to_string(),
+            description: "Easy Effects Source".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "alsa_input.usb-046d_C920_A.analog-stereo".to_string(),
+            description: "HD Pro Webcam C920".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "alsa_input.usb-046d_C920_B.analog-stereo".to_string(),
+            description: "HD Pro Webcam C920".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "raw_unnamed_source".to_string(),
+            description: "   ".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "   ".to_string(),
+            description: "Should be skipped".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+    ];
+
+    let sources = build_source_devices(&raw_sources, Some("easyeffects_source"));
+    assert_eq!(sources.len(), 5);
+    assert_eq!(
+        sources[0].id,
+        format!("{PULSE_SOURCE_PREFIX}alsa_input.usb-Blue_Yeti-00.mono-fallback")
+    );
+    assert_eq!(sources[0].name, "Yeti Stereo Microphone Mono");
+    assert!(!sources[0].is_default);
+
+    assert_eq!(
+        sources[1].id,
+        format!("{PULSE_SOURCE_PREFIX}easyeffects_source")
+    );
+    assert_eq!(sources[1].name, "Easy Effects Source");
+    assert!(sources[1].is_default);
+
+    assert_ne!(
+        sources[2].name, sources[3].name,
+        "duplicate descriptions must be disambiguated"
+    );
+    assert!(sources[2].name.starts_with("HD Pro Webcam C920 ("));
+    assert!(sources[3].name.starts_with("HD Pro Webcam C920 ("));
+
+    assert_eq!(sources[4].name, "raw_unnamed_source");
+
+    // 2. Sinks: keep virtual sinks, deduplicate descriptions, format pulse:sink: IDs.
+    let raw_sinks = vec![
+        RawPulseDevice {
+            name: "alsa_output.pci-0000_01_00.1.hdmi-stereo".to_string(),
+            description:
+                "AD104 High Definition Audio Controller Digital Stereo (HDMI) [Mi Monitor]"
+                    .to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+        RawPulseDevice {
+            name: "easyeffects_sink".to_string(),
+            description: "Easy Effects Sink".to_string(),
+            monitor_of_sink: PA_INVALID_INDEX,
+        },
+    ];
+    let sinks = build_sink_devices(&raw_sinks, Some("alsa_output.pci-0000_01_00.1.hdmi-stereo"));
+    assert_eq!(sinks.len(), 2);
+    assert_eq!(
+        sinks[0].id,
+        format!("{PULSE_SINK_PREFIX}alsa_output.pci-0000_01_00.1.hdmi-stereo")
+    );
+    assert!(sinks[0].is_default);
+    assert_eq!(sinks[1].id, format!("{PULSE_SINK_PREFIX}easyeffects_sink"));
+    assert_eq!(sinks[1].name, "Easy Effects Sink");
+    assert!(!sinks[1].is_default);
+
+    // 3. Target resolution & legacy migration.
+    assert_eq!(resolve_input_target(None), Ok(ResolvedPulseTarget::Default));
+    assert_eq!(
+        resolve_input_target(Some("default")),
+        Ok(ResolvedPulseTarget::Default)
+    );
+    assert_eq!(
+        resolve_input_target(Some("pipewire")),
+        Ok(ResolvedPulseTarget::Default)
+    );
+    assert_eq!(
+        resolve_input_target(Some("pulse")),
+        Ok(ResolvedPulseTarget::Default)
+    );
+    assert_eq!(
+        resolve_input_target(Some("pulse:source:easyeffects_source")),
+        Ok(ResolvedPulseTarget::Named("easyeffects_source".to_string()))
+    );
+    assert_eq!(
+        resolve_output_target(Some("pulse:sink:easyeffects_sink")),
+        Ok(ResolvedPulseTarget::Named("easyeffects_sink".to_string()))
+    );
+    assert_eq!(
+        resolve_output_target(Some("pipewire")),
+        Ok(ResolvedPulseTarget::Default)
+    );
+
+    // 4. Negative cases: empty ID, empty name after prefix, wrong prefix, unknown prefix -> DeviceNotFound.
+    assert!(matches!(
+        resolve_input_target(Some("")),
+        Err(MediaEngineError::DeviceNotFound(_))
+    ));
+    assert!(matches!(
+        resolve_input_target(Some("pulse:source:")),
+        Err(MediaEngineError::DeviceNotFound(_))
+    ));
+    assert!(matches!(
+        resolve_input_target(Some("pulse:sink:easyeffects_sink")),
+        Err(MediaEngineError::DeviceNotFound(_))
+    ));
+    assert!(matches!(
+        resolve_output_target(Some("pulse:source:easyeffects_source")),
+        Err(MediaEngineError::DeviceNotFound(_))
+    ));
+    assert!(matches!(
+        resolve_output_target(Some("alsa:hw:0,0")),
+        Err(MediaEngineError::DeviceNotFound(_))
+    ));
+
+    // 5. Fallback behavior: Unavailable triggers fallback; empty Ok from responsive server does NOT.
+    let mut fallback_called = false;
+    let empty_ok = select_device_list_with_fallback(
+        Ok::<Vec<MediaDevice>, PulseError>(Vec::new()),
+        |e| matches!(e, PulseError::Unavailable(_)),
+        MediaEngineError::from,
+        || {
+            fallback_called = true;
+            Ok(vec![MediaDevice {
+                id: "alsa_fallback".to_string(),
+                name: "ALSA".to_string(),
+                is_default: true,
+            }])
+        },
+    )
+    .expect("empty Ok must succeed");
+    assert!(empty_ok.is_empty());
+    assert!(
+        !fallback_called,
+        "responsive PulseAudio server with 0 devices must NOT fall back to cpal"
+    );
+
+    let fallback_used = select_device_list_with_fallback(
+        Err(PulseError::Unavailable("daemon not running".to_string())),
+        |e| matches!(e, PulseError::Unavailable(_)),
+        MediaEngineError::from,
+        || {
+            fallback_called = true;
+            Ok(vec![MediaDevice {
+                id: "cpal_dev".to_string(),
+                name: "CPAL Fallback".to_string(),
+                is_default: true,
+            }])
+        },
+    )
+    .expect("Unavailable must fall back");
+    assert!(fallback_called);
+    assert_eq!(fallback_used.len(), 1);
+    assert_eq!(fallback_used[0].id, "cpal_dev");
+}
