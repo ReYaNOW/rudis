@@ -155,7 +155,7 @@ pub fn parse_trusted_proxy_cidrs(raw: &str) -> Result<Vec<IpCidr>, ConfigError> 
 }
 
 /// Runtime configuration loaded from environment variables.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub webhook_bind_addr: SocketAddr,
@@ -168,6 +168,24 @@ pub struct ServerConfig {
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
     pub storage_dir: PathBuf,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("webhook_bind_addr", &self.webhook_bind_addr)
+            .field("database_url", &self.database_url)
+            .field("server_name", &self.server_name)
+            .field("master_secret", &"[REDACTED]")
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("livekit_public_url", &self.livekit_public_url)
+            .field("livekit_internal_url", &self.livekit_internal_url)
+            .field("livekit_api_key", &self.livekit_api_key)
+            .field("livekit_api_secret", &"[REDACTED]")
+            .field("storage_dir", &self.storage_dir)
+            .finish()
+    }
 }
 
 impl ServerConfig {

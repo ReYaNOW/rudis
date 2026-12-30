@@ -8,8 +8,34 @@ umask 077
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_DIR="${COMPOSE_DIR:-${SCRIPT_DIR}}"
 COMPOSE_FILE="${COMPOSE_FILE:-${COMPOSE_DIR}/docker-compose.yml}"
+ENV_FILE="${ENV_FILE:-${COMPOSE_DIR}/.env}"
+
+read_dotenv_var() {
+    local key="$1"
+    local line val found=0 result=""
+    [[ -r "$ENV_FILE" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]] || continue
+        val="${line#*=}"
+        if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        fi
+        result="$val"
+        found=1
+    done < "$ENV_FILE"
+    (( found )) && printf '%s\n' "$result"
+}
 
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/rudis}"
+if [[ -z "${POSTGRES_DB:-}" ]]; then
+    POSTGRES_DB="$(read_dotenv_var POSTGRES_DB || true)"
+fi
+if [[ -z "${POSTGRES_USER:-}" ]]; then
+    POSTGRES_USER="$(read_dotenv_var POSTGRES_USER || true)"
+fi
 POSTGRES_DB="${POSTGRES_DB:-rudis}"
 POSTGRES_USER="${POSTGRES_USER:-rudis}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
@@ -49,7 +75,7 @@ tmp_dump=""
 echo "backup-rudis: wrote ${final_dump}"
 
 if [[ -z "$ATTACHMENTS_SOURCE" ]]; then
-    server_cid="$(docker compose -f "$COMPOSE_FILE" ps -q rudis-server)"
+    server_cid="$(docker compose -f "$COMPOSE_FILE" ps -a -q rudis-server)"
     [[ -n "$server_cid" ]] || die "rudis-server container not found; set ATTACHMENTS_SOURCE explicitly"
     ATTACHMENTS_SOURCE="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/rudis/attachments"}}{{.Source}}{{end}}{{end}}' "$server_cid")"
 fi
@@ -57,10 +83,17 @@ fi
 [[ -n "$ATTACHMENTS_SOURCE" && -d "$ATTACHMENTS_SOURCE" ]] || die "attachments directory not found: ${ATTACHMENTS_SOURCE}"
 
 echo "backup-rudis: syncing attachments from ${ATTACHMENTS_SOURCE}"
-rsync -a --delete -- "${ATTACHMENTS_SOURCE}/" "${ATT_BACKUP_DIR}/"
+rsync_rc=0
+rsync -a --delete -- "${ATTACHMENTS_SOURCE}/" "${ATT_BACKUP_DIR}/" || rsync_rc=$?
+if (( rsync_rc != 0 && rsync_rc != 24 )); then
+    die "rsync failed with exit code ${rsync_rc}"
+elif (( rsync_rc == 24 )); then
+    echo "backup-rudis: WARNING: rsync reported vanished files (exit 24); continuing" >&2
+fi
 
-if (( RETENTION_DAYS > 0 )); then
-    find "$PG_BACKUP_DIR" -maxdepth 1 -type f -name 'rudis-*.dump' -mtime "+${RETENTION_DAYS}" -delete
+retention_days=$((10#$RETENTION_DAYS))
+if (( retention_days > 0 )); then
+    find "$PG_BACKUP_DIR" -maxdepth 1 -type f -name 'rudis-*.dump' -mtime "+${retention_days}" -delete
 fi
 
 echo "backup-rudis: completed successfully"

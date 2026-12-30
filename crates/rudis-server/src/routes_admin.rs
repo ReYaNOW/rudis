@@ -612,6 +612,7 @@ async fn cleanup_live_calls(
          WHERE cp.user_id = $1 \
            AND cp.state IN ('ringing', 'joined') \
            AND c.status IN ('ringing', 'active') \
+         ORDER BY c.id ASC \
          FOR UPDATE OF c",
     )
     .bind(user_id)

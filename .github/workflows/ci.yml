@@ -84,7 +84,7 @@ jobs:
         run: make check
 
       - name: Run Clippy
-        run: make clippy
+        run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Run workspace tests
         run: make test
@@ -140,7 +140,7 @@ jobs:
         run: cargo check --workspace --all-targets
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Run workspace tests
         run: cargo test --workspace

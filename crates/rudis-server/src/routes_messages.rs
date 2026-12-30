@@ -483,6 +483,7 @@ pub async fn send_message(
             "SELECT id, chat_id, uploader_id, message_id \
              FROM attachments \
              WHERE id = ANY($1) \
+             ORDER BY id ASC \
              FOR UPDATE",
         )
         .bind(&req.attachment_ids)

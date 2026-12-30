@@ -43,6 +43,7 @@ LIVEKIT_API_SECRET=<livekit-api-secret>
 ```
 
 Notes:
+- `POSTGRES_PASSWORD` must be URL-safe (avoid `@`, `/`, `?`, `#`, `%`, `:`) because it is interpolated directly into `DATABASE_URL` in `docker-compose.yml`.
 - `RUDIS_BIND_ADDR=0.0.0.0:3000`, `RUDIS_WEBHOOK_BIND_ADDR=0.0.0.0:3001`, and `RUDIS_STORAGE_DIR=/var/lib/rudis/attachments` are set in `docker-compose.yml`.
 - Copy `livekit.yaml.example` to `livekit.yaml` and fill in `<LIVEKIT_API_KEY>`, `<LIVEKIT_API_SECRET>`, `<PUBLIC_STATIC_IP>`, and `turn.<domain>`.
 

@@ -20,7 +20,7 @@ test:
 	cargo test --workspace --manifest-path $(DIR)/Cargo.toml
 
 test-server-db:
-	@test -n "$(DATABASE_URL)" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
+	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
 	cargo test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored
 
 headless-smoke:
