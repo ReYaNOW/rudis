@@ -70,10 +70,19 @@ impl GlyphRun {
         (self.top + self.bottom) * 0.5
     }
 
+    fn as_rect(&self) -> Rect {
+        Rect::new(
+            self.left,
+            self.top,
+            (self.right - self.left).max(0.0),
+            (self.bottom - self.top).max(0.0),
+        )
+    }
+
     fn can_merge(&self, r: Rect, scale: f32) -> bool {
         let r_mid_y = r.y + r.h * 0.5;
-        let same_line = (r_mid_y - self.mid_y()).abs() <= 12.0 * scale;
-        let near_x = r.x >= self.left - 8.0 * scale && r.x <= self.right + 40.0 * scale;
+        let same_line = (r_mid_y - self.mid_y()).abs() <= 8.0 * scale;
+        let near_x = r.x >= self.right - 4.0 * scale && r.x <= self.right + 40.0 * scale;
         same_line && near_x
     }
 
@@ -92,97 +101,227 @@ fn format_resolution(viewport: Viewport) -> String {
     )
 }
 
-fn check_glyph_run(
-    screen: &str,
-    res: &str,
+#[derive(Clone, Copy, Debug)]
+struct RecordedRun {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+fn clip_rect_px(r: Rect, clip: Option<IRect>) -> Option<Rect> {
+    let (left, top, right, bottom) = if let Some(c) = clip {
+        (
+            r.x.max(c.x as f32),
+            r.y.max(c.y as f32),
+            r.right().min((c.x + c.w) as f32),
+            r.bottom().min((c.y + c.h) as f32),
+        )
+    } else {
+        (r.x, r.y, r.right(), r.bottom())
+    };
+    if right > left && bottom > top {
+        Some(Rect::new(left, top, right - left, bottom - top))
+    } else {
+        None
+    }
+}
+
+fn overlap_px(a: Rect, b: RecordedRun) -> (f32, f32) {
+    let ox = a.right().min(b.right) - a.x.max(b.left);
+    let oy = a.bottom().min(b.bottom) - a.y.max(b.top);
+    (ox, oy)
+}
+
+struct DrawListAuditState<'a> {
+    screen: &'a str,
+    res: String,
     viewport: Viewport,
     active_clip: Option<IRect>,
-    containers: &[Rect],
-    run: GlyphRun,
-    violations: &mut Vec<AuditViolation>,
-) {
-    let vw_px = viewport.width_px as f32;
-    let vh_px = viewport.height_px as f32;
-    let tol = 1.5;
+    containers: Vec<Rect>,
+    layer_runs: Vec<RecordedRun>,
+    clip_line_mids: Vec<f32>,
+    clip_multiline_reported: bool,
+}
 
-    if active_clip.is_none() {
-        if run.left < -tol || run.top < -tol || run.right > vw_px + tol || run.bottom > vh_px + tol
-        {
-            violations.push(AuditViolation {
-                screen: screen.to_string(),
-                resolution: res.to_string(),
-                category: "viewport-overflow",
-                label: "unclipped-glyph-run".to_string(),
-                detail: format!(
-                    "glyph run [{:.1}, {:.1}, {:.1}, {:.1}] exceeds viewport [0..{:.1}, 0..{:.1}]",
-                    run.left, run.top, run.right, run.bottom, vw_px, vh_px
-                ),
-            });
+impl<'a> DrawListAuditState<'a> {
+    fn new(screen: &'a str, viewport: Viewport) -> Self {
+        Self {
+            screen,
+            res: format_resolution(viewport),
+            viewport,
+            active_clip: None,
+            containers: Vec::new(),
+            layer_runs: Vec::new(),
+            clip_line_mids: Vec::new(),
+            clip_multiline_reported: false,
+        }
+    }
+
+    fn reset_layer(&mut self) {
+        self.containers.clear();
+        self.layer_runs.clear();
+        self.clip_line_mids.clear();
+        self.clip_multiline_reported = false;
+    }
+
+    fn check_glyph_run(&mut self, run: GlyphRun, violations: &mut Vec<AuditViolation>) {
+        let s = safe_scale(self.viewport.scale);
+        let vw_px = self.viewport.width_px as f32;
+        let vh_px = self.viewport.height_px as f32;
+        let tol = 1.5;
+
+        if let Some(c) = self.active_clip {
+            // Compact single-line clip containers (buttons, inputs, invite code boxes).
+            if (c.h as f32) <= 54.0 * s {
+                let clip_top = c.y as f32;
+                let clip_bottom = (c.y + c.h) as f32;
+                if run.top < clip_top - tol || run.bottom > clip_bottom + tol {
+                    violations.push(AuditViolation {
+                        screen: self.screen.to_string(),
+                        resolution: self.res.clone(),
+                        category: "vertical-clip",
+                        label: "clipped-glyph-run".to_string(),
+                        detail: format!(
+                            "glyph run y=[{:.1}..{:.1}] px exceeds compact clip y=[{:.1}..{:.1}] px (clip_h={:.1} px)",
+                            run.top, run.bottom, clip_top, clip_bottom, c.h as f32
+                        ),
+                    });
+                }
+                let mid_y = run.mid_y();
+                if !self.clip_multiline_reported
+                    && self
+                        .clip_line_mids
+                        .iter()
+                        .any(|&prev_mid| (mid_y - prev_mid).abs() > 10.0 * s)
+                {
+                    self.clip_multiline_reported = true;
+                    violations.push(AuditViolation {
+                        screen: self.screen.to_string(),
+                        resolution: self.res.clone(),
+                        category: "vertical-clip",
+                        label: "multiline-in-compact-clip".to_string(),
+                        detail: format!(
+                            "multiple text lines inside compact clip [{}, {}, {}, {}] px (mid_y={:.1}, prev={:.1})",
+                            c.x,
+                            c.y,
+                            c.w,
+                            c.h,
+                            mid_y,
+                            self.clip_line_mids[0]
+                        ),
+                    });
+                }
+                self.clip_line_mids.push(mid_y);
+            }
+        } else {
+            if run.left < -tol
+                || run.top < -tol
+                || run.right > vw_px + tol
+                || run.bottom > vh_px + tol
+            {
+                violations.push(AuditViolation {
+                    screen: self.screen.to_string(),
+                    resolution: self.res.clone(),
+                    category: "viewport-overflow",
+                    label: "unclipped-glyph-run".to_string(),
+                    detail: format!(
+                        "glyph run [{:.1}, {:.1}, {:.1}, {:.1}] exceeds viewport [0..{:.1}, 0..{:.1}]",
+                        run.left, run.top, run.right, run.bottom, vw_px, vh_px
+                    ),
+                });
+            }
+
+            let start_x = run.left + 1.0;
+            let mid_y = run.mid_y();
+            if let Some(container) = self.containers.iter().rev().find(|c| {
+                start_x >= c.x
+                    && start_x <= c.right()
+                    && mid_y >= c.y
+                    && mid_y <= c.bottom()
+                    && run.top >= c.y - 4.0
+                    && run.bottom <= c.bottom() + 4.0
+            }) && (run.right > container.right() + tol || run.left < container.x - tol)
+            {
+                violations.push(AuditViolation {
+                    screen: self.screen.to_string(),
+                    resolution: self.res.clone(),
+                    category: "container-overflow",
+                    label: "unclipped-glyph-run".to_string(),
+                    detail: format!(
+                        "glyph run x=[{:.1}..{:.1}] y=[{:.1}..{:.1}] overflows container [{:.1}..{:.1}, {:.1}..{:.1}]",
+                        run.left,
+                        run.right,
+                        run.top,
+                        run.bottom,
+                        container.x,
+                        container.right(),
+                        container.y,
+                        container.bottom()
+                    ),
+                });
+            }
         }
 
-        let start_x = run.left + 1.0;
-        let mid_y = run.mid_y();
-        if let Some(container) = containers.iter().rev().find(|c| {
-            start_x >= c.x
-                && start_x <= c.right()
-                && mid_y >= c.y
-                && mid_y <= c.bottom()
-                && run.top >= c.y - 4.0
-                && run.bottom <= c.bottom() + 4.0
-        }) && (run.right > container.right() + tol || run.left < container.x - tol)
-        {
-            violations.push(AuditViolation {
-                screen: screen.to_string(),
-                resolution: res.to_string(),
-                category: "container-overflow",
-                label: "unclipped-glyph-run".to_string(),
-                detail: format!(
-                    "glyph run x=[{:.1}..{:.1}] y=[{:.1}..{:.1}] overflows container [{:.1}..{:.1}, {:.1}..{:.1}]",
-                    run.left,
-                    run.right,
-                    run.top,
-                    run.bottom,
-                    container.x,
-                    container.right(),
-                    container.y,
-                    container.bottom()
-                ),
+        if let Some(vis) = clip_rect_px(run.as_rect(), self.active_clip) {
+            let min_overlap = 2.0 * s;
+            if let Some(prev) = self.layer_runs.iter().find(|&&prev| {
+                let (ox, oy) = overlap_px(vis, prev);
+                ox > min_overlap && oy > min_overlap
+            }) {
+                let (ox, oy) = overlap_px(vis, *prev);
+                violations.push(AuditViolation {
+                    screen: self.screen.to_string(),
+                    resolution: self.res.clone(),
+                    category: "glyph-overlap",
+                    label: "overlapping-glyph-runs".to_string(),
+                    detail: format!(
+                        "glyph run [{:.1}..{:.1}, {:.1}..{:.1}] px overlaps earlier run [{:.1}..{:.1}, {:.1}..{:.1}] px by {:.1}x{:.1} px",
+                        vis.x,
+                        vis.right(),
+                        vis.y,
+                        vis.bottom(),
+                        prev.left,
+                        prev.right,
+                        prev.top,
+                        prev.bottom,
+                        ox,
+                        oy
+                    ),
+                });
+            }
+            self.layer_runs.push(RecordedRun {
+                left: vis.x,
+                top: vis.y,
+                right: vis.right(),
+                bottom: vis.bottom(),
             });
         }
     }
 }
 
-/// Audits every recorded command and glyph quad in `list` for viewport and
-/// enclosing-container overflow.
+/// Audits every recorded command and glyph quad in `list` for viewport overflow,
+/// enclosing-container overflow, pairwise glyph overlap, control-over-text
+/// overlap, and vertical clipping / multi-line wrap inside compact clips.
 pub fn audit_draw_list(
     screen: &str,
     viewport: Viewport,
     list: &DrawList,
     violations: &mut Vec<AuditViolation>,
 ) {
-    let res = format_resolution(viewport);
     let s = safe_scale(viewport.scale);
     let vw_px = viewport.width_px as f32;
     let vh_px = viewport.height_px as f32;
     let quads = list.quads();
 
-    let mut active_clip: Option<IRect> = None;
-    let mut containers: Vec<Rect> = Vec::new();
+    let mut state = DrawListAuditState::new(screen, viewport);
     let mut current_run: Option<GlyphRun> = None;
 
     for cmd in list.cmds() {
         match *cmd {
             DrawCmd::Clip(clip) => {
                 if let Some(run) = current_run.take() {
-                    check_glyph_run(
-                        screen,
-                        &res,
-                        viewport,
-                        active_clip,
-                        &containers,
-                        run,
-                        violations,
-                    );
+                    state.check_glyph_run(run, violations);
                 }
                 if let Some(c) = clip
                     && (c.x < 0
@@ -192,7 +331,7 @@ pub fn audit_draw_list(
                 {
                     violations.push(AuditViolation {
                         screen: screen.to_string(),
-                        resolution: res.clone(),
+                        resolution: state.res.clone(),
                         category: "viewport-overflow",
                         label: "clip-rect".to_string(),
                         detail: format!(
@@ -201,7 +340,9 @@ pub fn audit_draw_list(
                         ),
                     });
                 }
-                active_clip = clip;
+                state.active_clip = clip;
+                state.clip_line_mids.clear();
+                state.clip_multiline_reported = false;
             }
             DrawCmd::Quads { start, end } => {
                 let slice_start = (start as usize).min(quads.len());
@@ -216,15 +357,7 @@ pub fn audit_draw_list(
                                 } else {
                                     let finished = *run;
                                     *run = GlyphRun::new(r);
-                                    check_glyph_run(
-                                        screen,
-                                        &res,
-                                        viewport,
-                                        active_clip,
-                                        &containers,
-                                        finished,
-                                        violations,
-                                    );
+                                    state.check_glyph_run(finished, violations);
                                 }
                             } else {
                                 current_run = Some(GlyphRun::new(r));
@@ -232,39 +365,72 @@ pub fn audit_draw_list(
                         }
                         QuadKind::Solid | QuadKind::Rounded | QuadKind::Gradient => {
                             if let Some(run) = current_run.take() {
-                                check_glyph_run(
-                                    screen,
-                                    &res,
-                                    viewport,
-                                    active_clip,
-                                    &containers,
-                                    run,
-                                    violations,
-                                );
+                                state.check_glyph_run(run, violations);
                             }
                             let is_filled = quad.params[5] == 0.0;
-                            let is_visible = quad.color[3] > 0.0 || quad.color2[3] > 0.0;
-                            let is_full_backdrop = r.w >= vw_px - 4.0 && r.h >= vh_px - 4.0;
-                            if is_filled
-                                && is_visible
-                                && !is_full_backdrop
-                                && r.w >= 48.0 * s
-                                && r.h >= 20.0 * s
+                            let alpha = quad.color[3].max(quad.color2[3]);
+                            let is_visible = alpha > 0.0;
+                            let is_full_backdrop =
+                                is_filled && is_visible && r.w >= vw_px - 4.0 && r.h >= vh_px - 4.0;
+                            if is_full_backdrop {
+                                state.reset_layer();
+                            } else if state.active_clip.is_none()
+                                && is_filled
+                                && alpha >= 0.9
+                                && r.w >= 140.0 * s
+                                && r.h >= 64.0 * s
                             {
-                                containers.push(r);
+                                // An unclipped opaque card/popover legitimately occludes earlier
+                                // text behind it in the same layer.
+                                state.layer_runs.retain(|&prev| {
+                                    let (ox, oy) = overlap_px(r, prev);
+                                    !(ox > 0.0 && oy > 0.0)
+                                });
+                                state.containers.push(r);
+                            } else {
+                                if is_filled
+                                    && alpha > 0.5
+                                    && r.w > 0.0
+                                    && r.h > 0.0
+                                    && r.h <= 56.0 * s
+                                    && r.w <= 320.0 * s
+                                    && let Some(vis_r) = clip_rect_px(r, state.active_clip)
+                                {
+                                    let min_overlap = 2.0 * s;
+                                    if let Some(prev) = state.layer_runs.iter().find(|&&prev| {
+                                        let (ox, oy) = overlap_px(vis_r, prev);
+                                        ox > min_overlap && oy > min_overlap
+                                    }) {
+                                        let (ox, oy) = overlap_px(vis_r, *prev);
+                                        violations.push(AuditViolation {
+                                            screen: screen.to_string(),
+                                            resolution: state.res.clone(),
+                                            category: "element-overlap",
+                                            label: "control-over-text".to_string(),
+                                            detail: format!(
+                                                "filled quad [{:.1}, {:.1}, {:.1}, {:.1}] px overlaps earlier glyph run [{:.1}..{:.1}, {:.1}..{:.1}] px by {:.1}x{:.1} px",
+                                                vis_r.x,
+                                                vis_r.y,
+                                                vis_r.w,
+                                                vis_r.h,
+                                                prev.left,
+                                                prev.right,
+                                                prev.top,
+                                                prev.bottom,
+                                                ox,
+                                                oy
+                                            ),
+                                        });
+                                    }
+                                }
+                                if is_filled && is_visible && r.w >= 48.0 * s && r.h >= 20.0 * s {
+                                    state.containers.push(r);
+                                }
                             }
                         }
                         QuadKind::Image => {
                             if let Some(run) = current_run.take() {
-                                check_glyph_run(
-                                    screen,
-                                    &res,
-                                    viewport,
-                                    active_clip,
-                                    &containers,
-                                    run,
-                                    violations,
-                                );
+                                state.check_glyph_run(run, violations);
                             }
                         }
                     }
@@ -275,15 +441,7 @@ pub fn audit_draw_list(
     }
 
     if let Some(run) = current_run.take() {
-        check_glyph_run(
-            screen,
-            &res,
-            viewport,
-            active_clip,
-            &containers,
-            run,
-            violations,
-        );
+        state.check_glyph_run(run, violations);
     }
 }
 
@@ -302,6 +460,34 @@ pub fn audit_buttons(
     let s = safe_scale(viewport.scale);
     let vw_dp = viewport.width_dp();
     let vh_dp = viewport.height_dp();
+
+    // Pairwise overlap check across all non-empty buttons in this group.
+    for (i, a_btn) in buttons.iter().enumerate() {
+        let a = snap_rect(a_btn.rect, s);
+        if a.w <= 0.0 || a.h <= 0.0 {
+            continue;
+        }
+        for b_btn in &buttons[i + 1..] {
+            let b = snap_rect(b_btn.rect, s);
+            if b.w <= 0.0 || b.h <= 0.0 {
+                continue;
+            }
+            let ox = a.right().min(b.right()) - a.x.max(b.x);
+            let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
+            if ox > 0.5 && oy > 0.5 {
+                violations.push(AuditViolation {
+                    screen: screen.to_string(),
+                    resolution: res.clone(),
+                    category: "element-overlap",
+                    label: format!("{} / {}", a_btn.label, b_btn.label),
+                    detail: format!(
+                        "button rects overlap by {:.1}x{:.1} dp ([{:.1}, {:.1}, {:.1}, {:.1}] vs [{:.1}, {:.1}, {:.1}, {:.1}])",
+                        ox, oy, a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h
+                    ),
+                });
+            }
+        }
+    }
 
     for btn in buttons {
         let snapped = snap_rect(btn.rect, s);
@@ -657,14 +843,77 @@ fn audit_settings_animation(vp: Viewport, ctx: &mut AuditCtx<'_>) {
     }
 }
 
+fn collect_chat_header_buttons(
+    screen: &str,
+    vp: Viewport,
+    app: &UiApp,
+    out: &mut Vec<ButtonCheck<'static>>,
+    violations: &mut Vec<AuditViolation>,
+) {
+    let l = app.chat_feed().layout();
+    let area = l.area_rect;
+    let res = format_resolution(vp);
+    let header_items = [
+        (l.header_voice_rect, "Голос"),
+        (l.header_video_rect, "Видео"),
+        (l.header_search_rect, "Поиск"),
+        (l.header_members_rect, "Участники"),
+    ];
+    // Avatar occupies [area.x + 16..area.x + 48], title starts at area.x + 60 with min 60 dp.
+    let min_title_end = area.x + 120.0;
+    for (rect_opt, label) in header_items {
+        if let Some(r) = rect_opt {
+            if r.x < area.x - 1.5 || r.right() > area.right() + 1.5 {
+                violations.push(AuditViolation {
+                    screen: screen.to_string(),
+                    resolution: res.clone(),
+                    category: "container-overflow",
+                    label: format!("chat-header-{label}"),
+                    detail: format!(
+                        "header button [{:.1}..{:.1}] dp exceeds chat area [{:.1}..{:.1}] dp",
+                        r.x,
+                        r.right(),
+                        area.x,
+                        area.right()
+                    ),
+                });
+            }
+            if r.x < min_title_end {
+                violations.push(AuditViolation {
+                    screen: screen.to_string(),
+                    resolution: res.clone(),
+                    category: "element-overlap",
+                    label: format!("chat-header-{label}"),
+                    detail: format!(
+                        "header button starts at x={:.1} dp, overlapping avatar/title region (< {:.1} dp)",
+                        r.x, min_title_end
+                    ),
+                });
+            }
+            // In text mode (width >= 56 dp) verify full label fit; in icon-only mode still
+            // verify bounds and pairwise non-overlap.
+            let check_label = if r.w >= 56.0 { label } else { "" };
+            out.push(ButtonCheck {
+                label: check_label,
+                rect: r,
+                has_icon: true,
+                is_primary: false,
+            });
+        }
+    }
+}
+
 /// Runs the centralized CPU layout, overflow, button-fit, lightbox-geometry, and
-/// animation audit across QHD (`2560x1440 @ 1.333`), zoomed QHD (`2560x1440 @ 1.533`),
-/// and compact (`1280x720 @ 1.0`) viewports for all Rudis UI screens.
+/// animation audit across narrow (`960x640 @ 1.0`, `1280x720 @ 1.08`), compact
+/// (`1280x720 @ 1.0`), and QHD (`2560x1440 @ 1.333`, `2560x1440 @ 1.44`)
+/// viewports for all Rudis UI screens.
 pub fn run_all_screen_audits() -> Vec<AuditViolation> {
     let viewports = [
-        Viewport::new(2560, 1440, 1.333),
-        Viewport::new(2560, 1440, 1.533),
+        Viewport::new(960, 640, 1.0),
+        Viewport::new(1280, 720, 1.08),
         Viewport::new(1280, 720, 1.0),
+        Viewport::new(2560, 1440, 1.333),
+        Viewport::new(2560, 1440, 1.44),
     ];
     let mut violations = Vec::new();
 
@@ -731,20 +980,76 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
         });
 
         let mut chat_filled = crate::scene_chat_muted_deafened();
-        render_and_audit(
-            "chat-filled-reply-muted",
+        chat_filled.render(ctx.list, ctx.ts, ctx.icons, vp);
+        audit_draw_list("chat-filled-reply-muted", vp, ctx.list, ctx.violations);
+        {
+            let mut btns = vec![ButtonCheck {
+                label: "Отправить",
+                rect: chat_filled.chat_feed().layout().send_btn_rect,
+                has_icon: true,
+                is_primary: true,
+            }];
+            collect_chat_header_buttons(
+                "chat-filled-reply-muted",
+                vp,
+                &chat_filled,
+                &mut btns,
+                ctx.violations,
+            );
+            audit_buttons(
+                "chat-filled-reply-muted",
+                vp,
+                ctx.list,
+                ctx.ts,
+                &btns,
+                ctx.violations,
+            );
+        }
+
+        // Active chat with long title, open members panel, and empty composer placeholder.
+        let mut chat_long_title = crate::scene_chat_filled();
+        {
+            let mut snap = chat_long_title.snapshot().clone();
+            if let Some(sel_id) = snap.selected_chat_id
+                && let Some(chat) = snap.chats.iter_mut().find(|c| c.id == sel_id)
+            {
+                chat.title = "Командный чат разработки и релизов Rudis".to_string();
+                chat.raw_title = Some(chat.title.clone());
+            }
+            chat_long_title.apply_snapshot(snap);
+            chat_long_title.members_search_mut().panel_open = true;
+            chat_long_title.chat_feed_mut().composer.set_value("");
+        }
+        chat_long_title.render(ctx.list, ctx.ts, ctx.icons, vp);
+        audit_draw_list(
+            "chat-long-title-empty-composer",
             vp,
-            &mut chat_filled,
-            &mut ctx,
-            |app| {
-                vec![ButtonCheck {
-                    label: "Отправить",
-                    rect: app.chat_feed().layout().send_btn_rect,
-                    has_icon: true,
-                    is_primary: true,
-                }]
-            },
+            ctx.list,
+            ctx.violations,
         );
+        {
+            let mut btns = vec![ButtonCheck {
+                label: "Отправить",
+                rect: chat_long_title.chat_feed().layout().send_btn_rect,
+                has_icon: true,
+                is_primary: true,
+            }];
+            collect_chat_header_buttons(
+                "chat-long-title-empty-composer",
+                vp,
+                &chat_long_title,
+                &mut btns,
+                ctx.violations,
+            );
+            audit_buttons(
+                "chat-long-title-empty-composer",
+                vp,
+                ctx.list,
+                ctx.ts,
+                &btns,
+                ctx.violations,
+            );
+        }
 
         // 3. Open image lightbox (1600x900 16:9 image, Скачать, ×)
         let mut lightbox = crate::scene_chat_lightbox();
@@ -1051,6 +1356,37 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_draw_list_catches_overlapping_adjacent_text_runs() {
+        let vp = Viewport::new(800, 600, 1.0);
+        let mut ts = TextSystem::new(
+            Box::new(SystemFallbackFonts::headless()),
+            Box::new(BitmapEmojiRaster::bundled_only()),
+            TextureIds::new(),
+        );
+        let mut list = DrawList::new();
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        ts.begin_frame(&mut list);
+
+        let mut p1 = Paragraph::new(Wrap::Words);
+        p1.push("Заголовок чата", TextStyle::sans_bold(14.0, palette::TEXT));
+        p1.layout(&mut ts, 200.0, vp.scale);
+        ts.draw_paragraph(&mut list, &p1, 20.0, 20.0);
+
+        // Second paragraph drawn directly on top of the first without an intervening quad.
+        let mut p2 = Paragraph::new(Wrap::Words);
+        p2.push("Кнопка", TextStyle::sans(14.0, palette::TEXT));
+        p2.layout(&mut ts, 200.0, vp.scale);
+        ts.draw_paragraph(&mut list, &p2, 60.0, 20.0);
+
+        let mut violations = Vec::new();
+        audit_draw_list("synthetic-overlap", vp, &list, &mut violations);
+        assert!(
+            violations.iter().any(|v| v.category == "glyph-overlap"),
+            "expected glyph-overlap violation, got: {violations:?}"
+        );
+    }
 
     #[test]
     fn layout_audit_all_screens_no_text_overflow() {

@@ -23,7 +23,7 @@ const SEARCH_ROW_HEIGHT_DP: f32 = 46.0;
 const SECTION_HEADER_HEIGHT_DP: f32 = 26.0;
 const CHAT_ROW_HEIGHT_DP: f32 = 56.0;
 const MINI_CALL_BAR_HEIGHT_DP: f32 = 56.0;
-const PROFILE_BAR_HEIGHT_DP: f32 = 64.0;
+const PROFILE_BAR_HEIGHT_DP: f32 = 52.0;
 
 /// Side-effect outcomes emitted by [`SidebarState`] for the parent [`crate::UiApp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,14 +263,22 @@ impl SidebarState {
             )
         });
 
-        let pbtn = 36.0;
+        let profile_pad = 10.0;
+        let pbtn = 30.0;
+        let pbtn_gap = 3.0;
         let pbtn_y = snap_dp(profile_y + (PROFILE_BAR_HEIGHT_DP - pbtn) * 0.5, s);
-        let settings_rect = snap_rect(Rect::new(panel.right() - pad - pbtn, pbtn_y, pbtn, pbtn), s);
-        let deafen_rect = snap_rect(
-            Rect::new(settings_rect.x - 4.0 - pbtn, pbtn_y, pbtn, pbtn),
+        let settings_rect = snap_rect(
+            Rect::new(panel.right() - profile_pad - pbtn, pbtn_y, pbtn, pbtn),
             s,
         );
-        let mute_rect = snap_rect(Rect::new(deafen_rect.x - 4.0 - pbtn, pbtn_y, pbtn, pbtn), s);
+        let deafen_rect = snap_rect(
+            Rect::new(settings_rect.x - pbtn_gap - pbtn, pbtn_y, pbtn, pbtn),
+            s,
+        );
+        let mute_rect = snap_rect(
+            Rect::new(deafen_rect.x - pbtn_gap - pbtn, pbtn_y, pbtn, pbtn),
+            s,
+        );
 
         self.layout = SidebarLayout {
             panel_rect: panel,
@@ -920,10 +928,10 @@ impl SidebarState {
 
         let av = snap_rect(
             Rect::new(
-                panel.x + 12.0,
-                bar_y + (PROFILE_BAR_HEIGHT_DP - 36.0) * 0.5,
-                36.0,
-                36.0,
+                panel.x + 10.0,
+                bar_y + (PROFILE_BAR_HEIGHT_DP - 32.0) * 0.5,
+                32.0,
+                32.0,
             ),
             s,
         );
@@ -934,11 +942,8 @@ impl SidebarState {
             WsConnectionState::Connecting | WsConnectionState::Reconnecting => palette::WARNING,
             WsConnectionState::Disconnected => palette::TEXT_MUTED,
         };
-        let dot = snap_rect(
-            Rect::new(av.right() - 10.0, av.bottom() - 10.0, 10.0, 10.0),
-            s,
-        );
-        list.rounded_rect(dot, [5.0; 4], status_color);
+        let dot = snap_rect(Rect::new(av.right() - 9.0, av.bottom() - 9.0, 9.0, 9.0), s);
+        list.rounded_rect(dot, [4.5; 4], status_color);
 
         let text_x = snap_dp(av.right() + 9.0, s);
         let text_w = (layout.mute_rect.x - 8.0 - text_x).max(0.0);
@@ -946,7 +951,7 @@ impl SidebarState {
             let mut name_p = Paragraph::new(Wrap::Words);
             name_p.push(
                 me_name,
-                TextStyle::sans_bold(14.0, palette::TEXT).ellipsis(),
+                TextStyle::sans_bold(13.0, palette::TEXT).ellipsis(),
             );
             name_p.layout(ts, text_w, s);
 
@@ -959,7 +964,7 @@ impl SidebarState {
             let mut st_p = Paragraph::new(Wrap::Words);
             st_p.push(
                 status_label,
-                TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
+                TextStyle::sans(11.0, palette::TEXT_MUTED).ellipsis(),
             );
             st_p.layout(ts, text_w, s);
 
@@ -990,7 +995,7 @@ impl SidebarState {
             } else {
                 palette::ERROR.with_alpha(0.16)
             };
-            list.rounded_rect(layout.mute_rect, [8.0; 4], bg);
+            list.rounded_rect(layout.mute_rect, [7.0; 4], bg);
         }
         draw_icon_pill_sized(
             list,
@@ -998,7 +1003,7 @@ impl SidebarState {
             icons,
             layout.mute_rect,
             if muted { Icon::MicOff } else { Icon::Mic },
-            (21.0, 8.0),
+            (17.0, 7.0),
             IconPillStyle {
                 hovered: !muted && mute_hovered,
                 pressed: !muted && mute_pressed,
@@ -1019,7 +1024,7 @@ impl SidebarState {
             } else {
                 palette::ERROR.with_alpha(0.16)
             };
-            list.rounded_rect(layout.deafen_rect, [8.0; 4], bg);
+            list.rounded_rect(layout.deafen_rect, [7.0; 4], bg);
         }
         draw_icon_pill_sized(
             list,
@@ -1031,7 +1036,7 @@ impl SidebarState {
             } else {
                 Icon::Headphones
             },
-            (21.0, 8.0),
+            (17.0, 7.0),
             IconPillStyle {
                 hovered: !deafened && deafen_hovered,
                 pressed: !deafened && deafen_pressed,
@@ -1050,7 +1055,7 @@ impl SidebarState {
             icons,
             layout.settings_rect,
             Icon::Settings,
-            (21.0, 8.0),
+            (17.0, 7.0),
             IconPillStyle {
                 hovered: settings_hovered,
                 pressed: self.pressed_button == Some(SidebarButton::Settings),

@@ -1261,16 +1261,22 @@ impl ChatFeedState {
         list.push_clip(vp);
         let my_role = chat.and_then(|c| c.my_role);
 
+        let mut cursor_y_content = self.y_offsets.get(first_idx).copied().unwrap_or(16.0);
+        let mut height_delta = 0.0f32;
         for (idx, msg) in snapshot.messages.iter().enumerate().skip(first_idx) {
-            let Some(&msg_y_content) = self.y_offsets.get(idx) else {
-                break;
-            };
-            if msg_y_content > vis_bot {
-                break;
-            }
             let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
             let grouped = is_message_grouped(prev, msg);
-            let draw_y = snap_dp(vp.y + msg_y_content - scroll_off, s);
+            if idx > first_idx {
+                cursor_y_content += if grouped {
+                    MESSAGE_GAP_GROUPED_DP
+                } else {
+                    MESSAGE_GAP_NEW_GROUP_DP
+                };
+            }
+            if cursor_y_content > vis_bot {
+                break;
+            }
+            let draw_y = snap_dp(vp.y + cursor_y_content - scroll_off, s);
             let measured_h = self.render_single_message(
                 list,
                 ts,
@@ -1288,9 +1294,17 @@ impl ChatFeedState {
                 + msg.reactions.len() * 17
                 + usize::from(msg.deleted_at.is_some()) * 7
                 + usize::from(msg.reply_to_id.is_some()) * 13;
-            self.cached_heights
-                .insert((msg.id, width_bucket, grouped, sig), measured_h);
+            let prev_h = self
+                .cached_heights
+                .insert((msg.id, width_bucket, grouped, sig), measured_h)
+                .unwrap_or_else(|| estimate_message_height(msg, grouped));
+            height_delta += measured_h - prev_h;
+            cursor_y_content += measured_h;
             self.last_rendered_messages += 1;
+        }
+        if height_delta.abs() > 0.01 {
+            self.scroll
+                .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
         }
 
         self.scroll.draw_scrollbar(list, vp, s);
@@ -1679,12 +1693,10 @@ impl ChatFeedState {
             let badge_w = (text_w + 12.0).max(32.0).min((rect.w - 16.0).max(20.0));
             let badge_h = (text_h + 6.0).max(20.0);
             let badge_rect = snap_rect(Rect::new(rect.x + 8.0, rect.y + 8.0, badge_w, badge_h), s);
-            list.push_clip(rect);
             list.rounded_rect(badge_rect, [5.0; 4], Color::hex(0x111318).with_alpha(0.80));
             let gx = round_px(badge_rect.x + (badge_rect.w - text_w) * 0.5, s) / s;
             let gy = round_px(badge_rect.y + (badge_rect.h - text_h) * 0.5, s) / s;
             ts.draw_paragraph(list, &gp, gx, gy);
-            list.pop_clip();
         }
 
         // Bottom caption strip.

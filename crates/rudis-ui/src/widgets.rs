@@ -1109,23 +1109,21 @@ impl TextInput {
         let show_placeholder = self.value.is_empty() && self.preedit.is_none();
         if show_placeholder {
             if !self.placeholder.is_empty() {
-                let mut ph = Paragraph::new(Wrap::Words);
-                ph.push(
-                    &self.placeholder,
-                    TextStyle::sans(self.font_size, palette::TEXT_MUTED),
-                );
-                let wrap_w = if self.multiline {
-                    (snapped.w - self.pad_x * 2.0).max(16.0)
-                } else {
-                    100_000.0
-                };
-                ph.layout(ts, wrap_w, s);
-                ts.draw_paragraph(
-                    list,
-                    &ph,
-                    geom.text_origin_px.0 / s,
-                    geom.text_origin_px.1 / s,
-                );
+                let wrap_w = (snapped.w - self.pad_x * 2.0).max(0.0);
+                if wrap_w >= 8.0 {
+                    let mut ph = Paragraph::new(Wrap::Words);
+                    ph.push(
+                        &self.placeholder,
+                        TextStyle::sans(self.font_size, palette::TEXT_MUTED).ellipsis(),
+                    );
+                    ph.layout(ts, wrap_w, s);
+                    ts.draw_paragraph(
+                        list,
+                        &ph,
+                        geom.text_origin_px.0 / s,
+                        geom.text_origin_px.1 / s,
+                    );
+                }
             }
         } else {
             ts.draw_paragraph(

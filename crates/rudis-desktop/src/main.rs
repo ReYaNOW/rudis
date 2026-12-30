@@ -36,7 +36,7 @@ use winit::window::{CursorIcon, UserAttentionType, WindowId};
 
 const DEFAULT_WIDTH: f64 = 1120.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
-const DEFAULT_UI_ZOOM: f32 = 1.15;
+const DEFAULT_UI_ZOOM: f32 = 1.07;
 const MIN_UI_ZOOM: f32 = 0.85;
 const MAX_UI_ZOOM: f32 = 1.50;
 const UI_ZOOM_STEP: f32 = 0.05;
@@ -394,12 +394,15 @@ fn detect_ui_zoom_shortcut(event: &KeyEvent, modifiers: Modifiers) -> Option<UiZ
 }
 
 fn apply_zoom_step(current: f32, action: UiZoomAction) -> f32 {
-    let raw = match action {
-        UiZoomAction::ZoomIn => current + UI_ZOOM_STEP,
-        UiZoomAction::ZoomOut => current - UI_ZOOM_STEP,
-        UiZoomAction::Reset => DEFAULT_UI_ZOOM,
-    };
-    ((raw * 20.0).round() / 20.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+    match action {
+        UiZoomAction::Reset => DEFAULT_UI_ZOOM.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM),
+        UiZoomAction::ZoomIn => {
+            (((current + UI_ZOOM_STEP) * 100.0).round() / 100.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+        }
+        UiZoomAction::ZoomOut => {
+            (((current - UI_ZOOM_STEP) * 100.0).round() / 100.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+        }
+    }
 }
 
 fn extract_printable_text(event: &KeyEvent, raw_modifiers: ModifiersState) -> Option<String> {

@@ -419,26 +419,38 @@ pub(crate) fn render_chat_header(
     draw_avatar(list, ts, av, title, chat_id, is_group, s);
 
     let btn_h = 30.0;
+    let btn_gap = 6.0;
     let btn_y = snap_dp(header.y + (header_h - btn_h) * 0.5, s);
-    let members_w = measure_button_width(ts, "Участники", true, false, 108.0, s);
-    let search_w = measure_button_width(ts, "Поиск", true, false, 82.0, s);
-    let video_w = measure_button_width(ts, "Видео", true, false, 82.0, s);
-    let voice_w = measure_button_width(ts, "Голос", true, false, 80.0, s);
+    let text_x = snap_dp(av.right() + 12.0, s);
+
+    let full_members_w = measure_button_width(ts, "Участники", true, false, 108.0, s);
+    let full_search_w = measure_button_width(ts, "Поиск", true, false, 82.0, s);
+    let full_video_w = measure_button_width(ts, "Видео", true, false, 82.0, s);
+    let full_voice_w = measure_button_width(ts, "Голос", true, false, 80.0, s);
+    let full_btns_w = full_members_w + full_search_w + full_video_w + full_voice_w + btn_gap * 3.0;
+    let full_btns_left = header.right() - 14.0 - full_btns_w;
+    let compact_buttons = (full_btns_left - 10.0 - text_x) < 120.0;
+
+    let (voice_w, video_w, search_w, members_w) = if compact_buttons {
+        (32.0, 32.0, 32.0, 32.0)
+    } else {
+        (full_voice_w, full_video_w, full_search_w, full_members_w)
+    };
 
     let members_r = snap_rect(
         Rect::new(header.right() - 14.0 - members_w, btn_y, members_w, btn_h),
         s,
     );
     let search_r = snap_rect(
-        Rect::new(members_r.x - 6.0 - search_w, btn_y, search_w, btn_h),
+        Rect::new(members_r.x - btn_gap - search_w, btn_y, search_w, btn_h),
         s,
     );
     let video_r = snap_rect(
-        Rect::new(search_r.x - 6.0 - video_w, btn_y, video_w, btn_h),
+        Rect::new(search_r.x - btn_gap - video_w, btn_y, video_w, btn_h),
         s,
     );
     let voice_r = snap_rect(
-        Rect::new(video_r.x - 6.0 - voice_w, btn_y, voice_w, btn_h),
+        Rect::new(video_r.x - btn_gap - voice_w, btn_y, voice_w, btn_h),
         s,
     );
 
@@ -447,44 +459,45 @@ pub(crate) fn render_chat_header(
     layout.header_video_rect = Some(video_r);
     layout.header_voice_rect = Some(voice_r);
 
-    let text_x = snap_dp(av.right() + 12.0, s);
-    let text_w = (voice_r.x - 12.0 - text_x).max(60.0);
-    let mut tp = Paragraph::new(Wrap::Words);
-    tp.push(title, TextStyle::sans_bold(14.5, palette::TEXT).ellipsis());
-    tp.layout(ts, text_w, s);
-    ts.draw_paragraph(list, &tp, text_x, snap_dp(header.y + 9.0, s));
+    let text_w = (voice_r.x - 10.0 - text_x).max(0.0);
+    if text_w >= 8.0 {
+        let mut tp = Paragraph::new(Wrap::Words);
+        tp.push(title, TextStyle::sans_bold(14.5, palette::TEXT).ellipsis());
+        tp.layout(ts, text_w, s);
+        ts.draw_paragraph(list, &tp, text_x, snap_dp(header.y + 9.0, s));
 
-    let subtitle = if let Some(c) = chat {
-        if c.kind == ChatKind::Group {
-            let online_count = snapshot
-                .chat_members
-                .get(&c.id)
-                .map(|ms| {
-                    ms.iter()
-                        .filter(|m| m.online || snapshot.online_user_ids.contains(&m.user_id))
-                        .count()
-                })
-                .unwrap_or(0);
-            format!("{} участн. · {} онлайн", c.member_count, online_count)
-        } else if c.peer_online
-            || c.peer_user_id
-                .is_some_and(|uid| snapshot.online_user_ids.contains(&uid))
-        {
-            "В сети".to_string()
+        let subtitle = if let Some(c) = chat {
+            if c.kind == ChatKind::Group {
+                let online_count = snapshot
+                    .chat_members
+                    .get(&c.id)
+                    .map(|ms| {
+                        ms.iter()
+                            .filter(|m| m.online || snapshot.online_user_ids.contains(&m.user_id))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                format!("{} участн. · {} онлайн", c.member_count, online_count)
+            } else if c.peer_online
+                || c.peer_user_id
+                    .is_some_and(|uid| snapshot.online_user_ids.contains(&uid))
+            {
+                "В сети".to_string()
+            } else {
+                "Не в сети".to_string()
+            }
         } else {
-            "Не в сети".to_string()
+            String::new()
+        };
+        if !subtitle.is_empty() {
+            let mut sp = Paragraph::new(Wrap::Words);
+            sp.push(
+                &subtitle,
+                TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
+            );
+            sp.layout(ts, text_w, s);
+            ts.draw_paragraph(list, &sp, text_x, snap_dp(header.y + 28.0, s));
         }
-    } else {
-        String::new()
-    };
-    if !subtitle.is_empty() {
-        let mut sp = Paragraph::new(Wrap::Words);
-        sp.push(
-            &subtitle,
-            TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
-        );
-        sp.layout(ts, text_w, s);
-        ts.draw_paragraph(list, &sp, text_x, snap_dp(header.y + 28.0, s));
     }
 
     for (rect, btn_id, label, icon) in [
@@ -504,7 +517,7 @@ pub(crate) fn render_chat_header(
             icons,
             rect,
             Button {
-                label,
+                label: if compact_buttons { "" } else { label },
                 icon: Some(icon),
                 style: ButtonStyle::Ghost,
                 state: ButtonState {

@@ -222,3 +222,17 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ui_zoom_steps_and_reset_to_default() {
+    assert!((apply_zoom_step(1.25, UiZoomAction::Reset) - DEFAULT_UI_ZOOM).abs() < 1e-6);
+    assert!((DEFAULT_UI_ZOOM - 1.07).abs() < 1e-6);
+    let zoomed_in = apply_zoom_step(DEFAULT_UI_ZOOM, UiZoomAction::ZoomIn);
+    assert!((zoomed_in - 1.12).abs() < 1e-6);
+    let back = apply_zoom_step(zoomed_in, UiZoomAction::ZoomOut);
+    assert!((back - DEFAULT_UI_ZOOM).abs() < 1e-6);
+    let zoomed_out = apply_zoom_step(DEFAULT_UI_ZOOM, UiZoomAction::ZoomOut);
+    assert!((zoomed_out - 1.02).abs() < 1e-6);
+    assert!((apply_zoom_step(MAX_UI_ZOOM, UiZoomAction::ZoomIn) - MAX_UI_ZOOM).abs() < 1e-6);
+    assert!((apply_zoom_step(MIN_UI_ZOOM, UiZoomAction::ZoomOut) - MIN_UI_ZOOM).abs() < 1e-6);
+}

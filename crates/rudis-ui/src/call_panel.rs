@@ -1061,32 +1061,31 @@ impl CallPanelState {
         list.rounded_rect(dot, [5.0; 4], palette::SUCCESS);
 
         let count = summary.participants.len().max(1);
-        let mut p = Paragraph::new(Wrap::Words);
-        p.push(
-            &format!(
-                "Идёт групповой звонок · {count} {}",
-                plural_participants(count)
-            ),
-            TextStyle::sans_bold(13.5, palette::TEXT),
-        );
-        if snapshot.livekit_degraded {
+        let tx = snap_dp(dot.right() + 10.0, s);
+        let text_w = (self.banner_layout.join_audio_rect.x - 10.0 - tx).max(0.0);
+        if text_w >= 8.0 {
+            let mut p = Paragraph::new(Wrap::Words);
             p.push(
-                " · LiveKit ограничен",
-                TextStyle::sans(12.5, palette::WARNING),
+                &format!(
+                    "Идёт групповой звонок · {count} {}",
+                    plural_participants(count)
+                ),
+                TextStyle::sans_bold(13.5, palette::TEXT).ellipsis(),
+            );
+            if snapshot.livekit_degraded {
+                p.push(
+                    " · LiveKit ограничен",
+                    TextStyle::sans(12.5, palette::WARNING).ellipsis(),
+                );
+            }
+            p.layout(ts, text_w, s);
+            ts.draw_paragraph(
+                list,
+                &p,
+                tx,
+                snap_dp(rect.y + ((rect.h - p.height_dp()) * 0.5).max(4.0), s),
             );
         }
-        let tx = snap_dp(dot.right() + 10.0, s);
-        p.layout(
-            ts,
-            (self.banner_layout.join_audio_rect.x - tx - 12.0).max(80.0),
-            s,
-        );
-        ts.draw_paragraph(
-            list,
-            &p,
-            tx,
-            snap_dp(rect.y + ((rect.h - p.height_dp()) * 0.5).max(4.0), s),
-        );
 
         self.draw_buttons(
             list,
