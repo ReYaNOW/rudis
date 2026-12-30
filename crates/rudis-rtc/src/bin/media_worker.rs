@@ -5,7 +5,7 @@
 //! and OS threads are returned to the OS when idle.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +50,54 @@ use rudis_rtc::video::{
 };
 
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
+const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 15;
+const PLAYOUT_TARGET_MS: usize = 40;
+const PLAYOUT_MAX_MS: usize = 150;
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
+
+struct SpeakerDelta {
+    started: Vec<Uuid>,
+    stopped: Vec<Uuid>,
+}
+
+fn update_active_speakers(
+    active: &mut HashSet<Uuid>,
+    next_speakers: HashSet<Uuid>,
+) -> SpeakerDelta {
+    let started = next_speakers.difference(active).copied().collect();
+    let stopped = active.difference(&next_speakers).copied().collect();
+    *active = next_speakers;
+    SpeakerDelta { started, stopped }
+}
+
+fn push_bounded_drop_oldest<T: Copy>(queue: &mut VecDeque<T>, samples: &[T], max_len: usize) {
+    if max_len == 0 {
+        queue.clear();
+        return;
+    }
+    if samples.len() >= max_len {
+        queue.clear();
+        let start = samples.len() - max_len;
+        queue.extend(samples[start..].iter().copied());
+        return;
+    }
+    let new_len = queue.len().saturating_add(samples.len());
+    if new_len > max_len {
+        let excess = new_len - max_len;
+        queue.drain(..excess);
+    }
+    queue.extend(samples.iter().copied());
+}
+
+fn playout_samples_for_ms(dst_rate: u32, dst_channels: usize, ms: usize) -> usize {
+    let frames = usize::try_from(dst_rate)
+        .unwrap_or(TARGET_SAMPLE_RATE as usize)
+        .saturating_mul(ms)
+        / 1000;
+    frames
+        .saturating_mul(dst_channels.max(1))
+        .max(FRAME_SAMPLES_10MS)
+}
 
 struct SharedAudioState {
     voice_gate: VoiceGate,
@@ -101,10 +148,13 @@ struct ActiveCall {
     url: String,
     latest_token: String,
     audio_in: Option<DeviceId>,
+    audio_out: Option<DeviceId>,
     camera_device: Option<DeviceId>,
     camera_enabled: bool,
     disconnected: bool,
     room: Option<Room>,
+    audio_source: Option<NativeAudioSource>,
+    active_speakers: HashSet<Uuid>,
     audio_state: Arc<Mutex<SharedAudioState>>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
     capture_stop_flag: Arc<AtomicBool>,
@@ -127,12 +177,53 @@ impl ActiveCall {
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
+        self.audio_source = None;
+        self.active_speakers.clear();
         if let Ok(mut state) = self.audio_state.lock() {
             state.peer_queues.clear();
         }
         if let Some(room) = self.room.take() {
             let _ = room.close().await;
         }
+    }
+
+    fn restart_audio_capture(&mut self, device_id: Option<DeviceId>) {
+        self.audio_in = device_id.clone();
+        self.capture_stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.capture_thread.take() {
+            let _ = handle.join();
+        }
+        if !self.disconnected
+            && let Some(audio_source) = self.audio_source.clone()
+        {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let rt_handle = tokio::runtime::Handle::current();
+            let thread = spawn_audio_capture_thread(
+                device_id,
+                audio_source,
+                Arc::clone(&self.audio_state),
+                Arc::clone(&stop_flag),
+                rt_handle,
+            );
+            self.capture_stop_flag = stop_flag;
+            self.capture_thread = thread;
+        }
+    }
+
+    fn restart_audio_playout(&mut self, device_id: Option<DeviceId>) {
+        self.audio_out = device_id.clone();
+        self.playout_stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.playout_thread.take() {
+            let _ = handle.join();
+        }
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread = spawn_audio_playout_thread(
+            device_id,
+            Arc::clone(&self.audio_state),
+            Arc::clone(&stop_flag),
+        );
+        self.playout_stop_flag = stop_flag;
+        self.playout_thread = thread;
     }
 
     async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
@@ -148,6 +239,7 @@ impl ActiveCall {
         )
         .await?;
         self.room = Some(connected.room);
+        self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
         self.capture_thread = connected.capture_thread;
         self.camera_handle = connected.camera_handle;
@@ -335,6 +427,7 @@ struct JoinConfig {
 struct ConnectedStreams {
     room: Room,
     rx: mpsc::UnboundedReceiver<RoomEvent>,
+    audio_source: NativeAudioSource,
     capture_stop_flag: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
     camera_handle: Option<CameraPublisherHandle>,
@@ -376,7 +469,7 @@ async fn connect_and_publish(
     let rt_handle = tokio::runtime::Handle::current();
     let capture_thread = spawn_audio_capture_thread(
         audio_in,
-        audio_source,
+        audio_source.clone(),
         audio_state,
         Arc::clone(&capture_stop_flag),
         rt_handle,
@@ -397,6 +490,7 @@ async fn connect_and_publish(
     Ok(ConnectedStreams {
         room,
         rx,
+        audio_source,
         capture_stop_flag,
         capture_thread,
         camera_handle,
@@ -438,7 +532,7 @@ async fn start_call(
 
     let playout_stop_flag = Arc::new(AtomicBool::new(false));
     let playout_thread = spawn_audio_playout_thread(
-        audio_out,
+        audio_out.clone(),
         Arc::clone(&audio_state),
         Arc::clone(&playout_stop_flag),
     );
@@ -448,10 +542,13 @@ async fn start_call(
             url,
             latest_token: token,
             audio_in,
+            audio_out,
             camera_device: camera,
             camera_enabled: with_video,
             disconnected: false,
             room: Some(connected.room),
+            audio_source: Some(connected.audio_source),
+            active_speakers: HashSet::new(),
             audio_state,
             shm_writer,
             capture_stop_flag: connected.capture_stop_flag,
@@ -532,10 +629,13 @@ async fn handle_runtime_command(
                 }
             }
         }
-        WorkerCommand::SetAudioInput { .. }
-        | WorkerCommand::SetAudioOutput { .. }
-        | WorkerCommand::Join { .. }
-        | WorkerCommand::Leave => {}
+        WorkerCommand::SetAudioInput { device_id } => {
+            call.restart_audio_capture(device_id);
+        }
+        WorkerCommand::SetAudioOutput { device_id } => {
+            call.restart_audio_playout(device_id);
+        }
+        WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
     }
 }
 
@@ -555,12 +655,34 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
             return Some(format!("{reason:?}"));
         }
         RoomEvent::ActiveSpeakersChanged { speakers } => {
-            for participant in speakers {
-                if let Ok(user_id) = Uuid::parse_str(participant.identity().as_str()) {
+            let next_speakers: HashSet<Uuid> = speakers
+                .into_iter()
+                .filter_map(|participant| Uuid::parse_str(participant.identity().as_str()).ok())
+                .collect();
+            let delta = update_active_speakers(&mut call.active_speakers, next_speakers);
+            for user_id in delta.started {
+                emit_event(&WorkerEvent::SpeakingChanged {
+                    user_id,
+                    speaking: true,
+                });
+            }
+            for user_id in delta.stopped {
+                emit_event(&WorkerEvent::SpeakingChanged {
+                    user_id,
+                    speaking: false,
+                });
+            }
+        }
+        RoomEvent::ParticipantDisconnected(participant) => {
+            if let Ok(user_id) = Uuid::parse_str(participant.identity().as_str()) {
+                if call.active_speakers.remove(&user_id) {
                     emit_event(&WorkerEvent::SpeakingChanged {
                         user_id,
-                        speaking: true,
+                        speaking: false,
                     });
+                }
+                if let Ok(mut state) = call.audio_state.lock() {
+                    state.peer_queues.remove(&user_id);
                 }
             }
         }
@@ -814,7 +936,7 @@ fn spawn_audio_capture_thread(
             let src_rate = config.sample_rate.0;
             let src_channels = usize::from(config.channels);
             let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-                FRAME_SAMPLES_10MS * 8,
+                MAX_CAPTURE_PENDING_SAMPLES,
             )));
             let pending_cb = Arc::clone(&pending);
 
@@ -826,7 +948,11 @@ fn spawn_audio_capture_thread(
                         move |data: &[f32], _| {
                             resample_f32_to_mono_48k(data, src_rate, src_channels, &mut resampled);
                             if let Ok(mut q) = pending_cb.lock() {
-                                q.extend(resampled.iter().copied());
+                                push_bounded_drop_oldest(
+                                    &mut q,
+                                    &resampled,
+                                    MAX_CAPTURE_PENDING_SAMPLES,
+                                );
                             }
                         },
                         |_| {},
@@ -848,7 +974,11 @@ fn spawn_audio_capture_thread(
                                 &mut resampled,
                             );
                             if let Ok(mut q) = pending_cb.lock() {
-                                q.extend(resampled.iter().copied());
+                                push_bounded_drop_oldest(
+                                    &mut q,
+                                    &resampled,
+                                    MAX_CAPTURE_PENDING_SAMPLES,
+                                );
                             }
                         },
                         |_| {},
@@ -930,7 +1060,13 @@ fn spawn_audio_playout_thread(
             let (config, sample_format) = preferred_stream_config(supported);
             let dst_rate = config.sample_rate.0;
             let dst_channels = usize::from(config.channels);
-            let out_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(4800)));
+            let target_playout_samples =
+                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_TARGET_MS);
+            let max_playout_samples =
+                playout_samples_for_ms(dst_rate, dst_channels, PLAYOUT_MAX_MS);
+            let out_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+                max_playout_samples,
+            )));
             let out_cb = Arc::clone(&out_queue);
 
             let stream = match sample_format {
@@ -978,6 +1114,15 @@ fn spawn_audio_playout_thread(
             let mut resampled_out = Vec::new();
 
             while !stop_flag.load(Ordering::Acquire) {
+                let queued = out_queue
+                    .lock()
+                    .map(|q| q.len())
+                    .unwrap_or(max_playout_samples);
+                if queued >= target_playout_samples {
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+
                 peer_chunks.clear();
                 let deafened = if let Ok(mut state) = audio_state.lock() {
                     let deaf = state.deafened;
@@ -1003,7 +1148,7 @@ fn spawn_audio_playout_thread(
                 };
 
                 if peer_chunks.is_empty() {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(5));
                     continue;
                 }
 
@@ -1028,11 +1173,78 @@ fn spawn_audio_playout_thread(
 
                 resample_mono_48k_to_f32(&mixed_10ms, dst_rate, dst_channels, &mut resampled_out);
                 if let Ok(mut q) = out_queue.lock() {
-                    q.extend(resampled_out.iter().copied());
+                    push_bounded_drop_oldest(&mut q, &resampled_out, max_playout_samples);
                 }
-                thread::sleep(Duration::from_millis(8));
             }
             drop(stream);
         })
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_speakers_delta_emits_started_and_stopped() {
+        let u1 = Uuid::from_u128(1);
+        let u2 = Uuid::from_u128(2);
+        let u3 = Uuid::from_u128(3);
+        let mut active = HashSet::new();
+
+        let d1 = update_active_speakers(&mut active, HashSet::from([u1, u2]));
+        assert_eq!(
+            d1.started.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([u1, u2])
+        );
+        assert!(d1.stopped.is_empty());
+
+        let d2 = update_active_speakers(&mut active, HashSet::from([u2, u3]));
+        assert_eq!(d2.started, vec![u3]);
+        assert_eq!(d2.stopped, vec![u1]);
+
+        let d3 = update_active_speakers(&mut active, HashSet::new());
+        assert!(d3.started.is_empty());
+        assert_eq!(
+            d3.stopped.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([u2, u3])
+        );
+        assert!(active.is_empty());
+    }
+
+    #[test]
+    fn bounded_audio_queue_drops_oldest_on_overflow() {
+        let mut q = VecDeque::new();
+        push_bounded_drop_oldest(&mut q, &[1_i16, 2, 3, 4, 5, 6], 10);
+        push_bounded_drop_oldest(&mut q, &[7, 8, 9, 10, 11, 12], 10);
+        let items: Vec<i16> = q.iter().copied().collect();
+        assert_eq!(items, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+        push_bounded_drop_oldest(&mut q, &[100, 101, 102, 103, 104], 3);
+        let items: Vec<i16> = q.iter().copied().collect();
+        assert_eq!(items, vec![102, 103, 104]);
+
+        push_bounded_drop_oldest(&mut q, &[1, 2], 0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn playout_samples_for_ms_scales_with_rate_and_channels() {
+        assert_eq!(
+            playout_samples_for_ms(48_000, 1, 40),
+            FRAME_SAMPLES_10MS * 4
+        );
+        assert_eq!(
+            playout_samples_for_ms(48_000, 1, 150),
+            FRAME_SAMPLES_10MS * 15
+        );
+        assert_eq!(
+            playout_samples_for_ms(48_000, 2, 40),
+            FRAME_SAMPLES_10MS * 8
+        );
+        assert_eq!(
+            playout_samples_for_ms(48_000, 2, 150),
+            FRAME_SAMPLES_10MS * 30
+        );
+    }
 }
