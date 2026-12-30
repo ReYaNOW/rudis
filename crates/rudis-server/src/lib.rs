@@ -9,6 +9,7 @@ pub mod routes_attachments;
 pub mod routes_auth;
 pub mod routes_calls;
 pub mod routes_chats;
+pub mod routes_gifs;
 pub mod routes_messages;
 pub mod updates;
 pub mod ws_hub;
@@ -55,6 +56,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
     pub manifest_cache: Arc<updates::ManifestCache>,
+    pub gifs: Arc<routes_gifs::GifState>,
 }
 
 impl AppState {
@@ -67,6 +69,7 @@ impl AppState {
     ) -> Result<Self, ConfigError> {
         let keys = CryptoKeys::derive(&config.master_secret)?;
         let ws_hub = Arc::new(ws_hub::WsHub::new(pool.clone()));
+        let gifs = Arc::new(routes_gifs::GifState::new()?);
         updates::log_releases_dir_status(config.releases_dir.as_deref());
         Ok(Self {
             pool,
@@ -81,6 +84,7 @@ impl AppState {
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
+            gifs,
         })
     }
 
@@ -94,6 +98,7 @@ impl AppState {
     ) -> Result<Self, ConfigError> {
         let keys = CryptoKeys::derive(&config.master_secret)?;
         let events: Arc<dyn EventHub> = ws_hub.clone();
+        let gifs = Arc::new(routes_gifs::GifState::new()?);
         updates::log_releases_dir_status(config.releases_dir.as_deref());
         Ok(Self {
             pool,
@@ -108,6 +113,7 @@ impl AppState {
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
+            gifs,
         })
     }
 }
@@ -203,6 +209,21 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/attachments/{attachment_id}",
             get(routes_attachments::download_attachment),
+        )
+        .route("/api/v1/gifs/trending", get(routes_gifs::trending_gifs))
+        .route("/api/v1/gifs/search", get(routes_gifs::search_gifs))
+        .route("/api/v1/gifs/proxy", get(routes_gifs::proxy_gif))
+        .route(
+            "/api/v1/gifs/favorites",
+            get(routes_gifs::list_favorite_gifs).post(routes_gifs::add_favorite_gif),
+        )
+        .route(
+            "/api/v1/gifs/favorites/{gif_key}",
+            delete(routes_gifs::delete_favorite_gif),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/gifs/import",
+            post(routes_gifs::import_gif),
         )
         .route(
             "/api/v1/chats/{chat_id}/calls",

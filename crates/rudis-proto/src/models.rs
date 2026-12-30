@@ -583,3 +583,64 @@ pub struct UpdateAdminUserRequest {
     #[serde(default)]
     pub disabled: Option<bool>,
 }
+
+// ---------------------------------------------------------------------------
+// GIF catalog, favorites, and chat import
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GifItemDto {
+    pub id: String,
+    pub title: String,
+    pub gif_url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GifSearchResponse {
+    pub configured: bool,
+    pub items: Vec<GifItemDto>,
+    pub has_next: bool,
+    pub next_page: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavoriteGifDto {
+    pub gif_key: String,
+    pub title: String,
+    pub attachment_id: Option<Uuid>,
+    pub gif_url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddFavoriteGifRequest {
+    pub gif_key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub attachment_id: Option<Uuid>,
+    #[serde(default)]
+    pub gif_url: String,
+    #[serde(default)]
+    pub preview_url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportGifRequest {
+    #[serde(default)]
+    pub gif_url: Option<String>,
+    #[serde(default)]
+    pub attachment_id: Option<Uuid>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
