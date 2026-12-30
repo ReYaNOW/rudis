@@ -4,17 +4,18 @@
 //! background ticks (`0%` idle CPU) and wakes the UI via [`UiWaker::wake`] strictly when
 //! state changes or a media event / video frame arrives.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto, CreateDmRequest,
-    CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest, LoginRequest,
-    MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
-    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, UpdateAdminUserRequest,
-    UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
+    AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto, ClientWsFrame,
+    CreateDmRequest, CreateGroupRequest, DependencyStatus, EditMessageRequest, GuestLoginRequest,
+    LinkPreviewDto, LoginRequest, MarkReadRequest, MessagesPageResponse, MessagesQuery,
+    MuteChatRequest, RegisterRequest, SearchMessagesQuery, SendMessageRequest, ServerWsFrame,
+    UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpgradeGuestRequest,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -38,6 +39,9 @@ use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, U
 
 const SETTINGS_STORAGE_PATH: &str = "settings.json";
 const DEFAULT_DEVICE_LABEL: &str = "Rudis Desktop";
+const TYPING_SEND_THROTTLE: Duration = Duration::from_secs(3);
+const MAX_TRACKED_LINK_PREVIEW_URLS: usize = 512;
+const LINK_PREVIEW_BATCH_SIZE: usize = 5;
 
 /// Configuration for [`CoreRuntime`].
 #[derive(Clone, Debug)]
@@ -231,6 +235,8 @@ struct WorkerDeps {
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
 }
 
+type LinkPreviewFetchMsg = (u64, Vec<String>, Result<Vec<LinkPreviewDto>, ()>);
+
 struct CoreWorker {
     state: AppState,
     call_fsm: CallFsm,
@@ -249,6 +255,10 @@ struct CoreWorker {
     ws_rx: Option<mpsc::UnboundedReceiver<WsSyncEvent>>,
     token_refresh_tx: mpsc::UnboundedSender<SessionTokens>,
     token_refresh_rx: mpsc::UnboundedReceiver<SessionTokens>,
+    session_gen: u64,
+    requested_link_preview_urls: HashSet<String>,
+    link_preview_tx: mpsc::UnboundedSender<LinkPreviewFetchMsg>,
+    link_preview_rx: mpsc::UnboundedReceiver<LinkPreviewFetchMsg>,
     audio_inputs: Vec<MediaDevice>,
     audio_outputs: Vec<MediaDevice>,
     cameras: Vec<MediaDevice>,
@@ -256,12 +266,14 @@ struct CoreWorker {
     window_focused: bool,
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
+    last_typing_sent: HashMap<Uuid, Instant>,
     update: UpdateWorkerState,
 }
 
 impl CoreWorker {
     fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
+        let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let call_fsm = CallFsm::with_config(config.call_fsm);
         Self {
@@ -282,6 +294,10 @@ impl CoreWorker {
             ws_rx: None,
             token_refresh_tx,
             token_refresh_rx,
+            session_gen: 0,
+            requested_link_preview_urls: HashSet::new(),
+            link_preview_tx,
+            link_preview_rx,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
             cameras: Vec::new(),
@@ -289,6 +305,7 @@ impl CoreWorker {
             window_focused: true,
             last_published_revision,
             last_unread_badge: None,
+            last_typing_sent: HashMap::new(),
             update: UpdateWorkerState::new(),
         }
     }
@@ -315,6 +332,10 @@ impl CoreWorker {
             let incoming_deadline = self.call_fsm.incoming_ring_deadline();
             let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
             let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
+            let typing_expiry_deadline = self
+                .state
+                .next_typing_expiry()
+                .map(tokio::time::Instant::from_std);
 
             tokio::select! {
                 biased;
@@ -342,6 +363,27 @@ impl CoreWorker {
                         self.state.server_url = authed_server_url(http);
                         self.state.on_tokens_refreshed(&tokens, self.secret_store.as_ref());
                         self.publish_snapshot();
+                    }
+                }
+                maybe_previews = self.link_preview_rx.recv() => {
+                    if let Some((msg_gen, requested_urls, result)) = maybe_previews
+                        && msg_gen == self.session_gen
+                    {
+                        match result {
+                            Ok(previews) => {
+                                if self.http.is_some()
+                                    && !previews.is_empty()
+                                    && self.state.apply_link_previews(previews)
+                                {
+                                    self.publish_snapshot();
+                                }
+                            }
+                            Err(()) => {
+                                for url in requested_urls {
+                                    self.requested_link_preview_urls.remove(&url);
+                                }
+                            }
+                        }
                     }
                 }
                 maybe_ws = async {
@@ -416,6 +458,16 @@ impl CoreWorker {
                     }
                 } => {
                     if self.call_fsm.on_speaking_hold_timeout(&mut self.state) {
+                        self.publish_snapshot();
+                    }
+                }
+                () = async {
+                    match typing_expiry_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if self.state.prune_expired_typing(Instant::now()) {
                         self.publish_snapshot();
                     }
                 }
@@ -637,6 +689,9 @@ impl CoreWorker {
         if let Some(http) = self.http.take() {
             http.clear_tokens().await;
         }
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.last_typing_sent.clear();
+        self.requested_link_preview_urls.clear();
         self.state.clear_local_session(self.secret_store.as_ref());
         self.state.auth_error = Some(reason);
         self.last_unread_badge = Some(0);
@@ -780,6 +835,9 @@ impl CoreWorker {
             handle.stop();
         }
         self.ws_rx = None;
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.last_typing_sent.clear();
+        self.requested_link_preview_urls.clear();
 
         let refresh_tx = self.token_refresh_tx.clone();
         http.set_token_refresh_hook(Some(Arc::new(move |tokens| {
@@ -1105,6 +1163,9 @@ impl CoreWorker {
                     handle.stop();
                 }
                 self.ws_rx = None;
+                self.session_gen = self.session_gen.wrapping_add(1);
+                self.last_typing_sent.clear();
+                self.requested_link_preview_urls.clear();
                 if let Some(http) = self.http.take() {
                     self.call_fsm
                         .leave_call(
@@ -1286,6 +1347,56 @@ impl CoreWorker {
             CoreCommand::CancelUpdateDownload => self.handle_cancel_update_download(),
             CoreCommand::RetryUpdate => self.handle_retry_update(shutdown_rx).await,
             CoreCommand::DismissUpdate => self.handle_dismiss_update(),
+            CoreCommand::RequestLinkPreviews { urls } => {
+                let Some(http) = self.http.clone() else {
+                    return;
+                };
+                if http.tokens().await.is_none() {
+                    return;
+                }
+                let mut to_fetch = Vec::new();
+                let mut batch_seen = HashSet::new();
+                for url in urls {
+                    if self.requested_link_preview_urls.contains(&url)
+                        || self.state.link_previews.contains_key(&url)
+                        || !batch_seen.insert(url.clone())
+                    {
+                        continue;
+                    }
+                    to_fetch.push(url);
+                }
+                if to_fetch.is_empty() {
+                    return;
+                }
+                if self
+                    .requested_link_preview_urls
+                    .len()
+                    .saturating_add(to_fetch.len())
+                    > MAX_TRACKED_LINK_PREVIEW_URLS
+                {
+                    self.requested_link_preview_urls.clear();
+                }
+                for url in &to_fetch {
+                    self.requested_link_preview_urls.insert(url.clone());
+                }
+                let session_gen = self.session_gen;
+                for chunk in to_fetch.chunks(LINK_PREVIEW_BATCH_SIZE) {
+                    let chunk_urls = chunk.to_vec();
+                    let http = http.clone();
+                    let tx = self.link_preview_tx.clone();
+                    tokio::spawn(async move {
+                        match http.fetch_link_previews(chunk_urls.clone()).await {
+                            Ok(previews) => {
+                                let _ = tx.send((session_gen, chunk_urls, Ok(previews)));
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "link preview fetch failed");
+                                let _ = tx.send((session_gen, chunk_urls, Err(())));
+                            }
+                        }
+                    });
+                }
+            }
             authed => {
                 let Some(http) = self.require_http() else {
                     return;
@@ -1450,12 +1561,25 @@ impl CoreWorker {
             CoreCommand::LoadNewerMessages { chat_id } => {
                 self.load_messages_page(&http, chat_id, false).await;
             }
+            CoreCommand::SendTyping { chat_id } => {
+                let now = Instant::now();
+                let should_send = self.last_typing_sent.get(&chat_id).is_none_or(|&last| {
+                    now.saturating_duration_since(last) >= TYPING_SEND_THROTTLE
+                });
+                if should_send
+                    && let Some(ws) = self.ws_handle.as_ref()
+                    && ws.send_frame(ClientWsFrame::Typing { chat_id })
+                {
+                    self.last_typing_sent.insert(chat_id, now);
+                }
+            }
             CoreCommand::SendMessage {
                 chat_id,
                 body,
                 reply_to_id,
                 attachment_ids,
             } => {
+                self.last_typing_sent.remove(&chat_id);
                 let client_msg_id = Uuid::new_v4();
                 self.state.enqueue_outbox(OutboxEntry::new(
                     client_msg_id,

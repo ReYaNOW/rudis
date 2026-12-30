@@ -8,12 +8,15 @@
 pub mod auth_screen;
 pub mod call_panel;
 pub mod chat_feed;
+pub mod chat_mentions;
 pub mod chat_overlays;
+pub mod chat_social;
 pub mod members_search;
 pub mod scroll;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;
+pub mod sidebar_voice;
 pub mod update_modal;
 pub mod widgets;
 
@@ -48,6 +51,7 @@ pub use settings_modal::{
     is_admin_user, synced_settings_with_vad,
 };
 pub use sidebar::{SIDEBAR_WIDTH_DP, SidebarLayout, SidebarOutcome, SidebarState};
+pub use sidebar_voice::{VoiceClickAction, VoiceRowHit};
 pub use update_modal::{
     UpdateModalButtonKind, UpdateModalButtonLayout, UpdateModalLayout, UpdateModalState,
     truncate_path_middle,
@@ -363,6 +367,7 @@ impl UiApp {
         let settings_was_active = self.settings_modal.has_active_animation();
         let _ = self.settings_modal.tick_animation(dt_secs, self.viewport);
         let settings_changed = settings_was_active && dt_secs.is_finite() && dt_secs > 0.0;
+        let profile_scroll_changed = self.settings_modal.profile_scroll.tick(dt_secs);
         let admin_scroll_changed = self.settings_modal.admin_users_scroll.tick(dt_secs);
         let feed_changed = self.chat_feed.tick_animations(dt_secs);
         let sidebar_changed = self.sidebar.scroll.tick(dt_secs);
@@ -371,6 +376,7 @@ impl UiApp {
         let modal_list_changed = self.members_search.modal_list_scroll.tick(dt_secs);
         let update_notes_changed = self.update_modal.tick_animations(dt_secs);
         settings_changed
+            || profile_scroll_changed
             || admin_scroll_changed
             || feed_changed
             || sidebar_changed
@@ -383,6 +389,7 @@ impl UiApp {
     /// Returns `true` when any UI animation is currently in progress.
     pub fn has_active_animations(&self) -> bool {
         self.settings_modal.has_active_animation()
+            || self.settings_modal.profile_scroll.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
             || self.chat_feed.has_active_animations()
             || self.sidebar.scroll.is_animating()
@@ -395,6 +402,7 @@ impl UiApp {
     /// Returns the delay until the next animation tick should be scheduled, or `None` when idle.
     pub fn next_animation_wake(&self) -> Option<std::time::Duration> {
         if self.settings_modal.has_active_animation()
+            || self.settings_modal.profile_scroll.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
             || self.sidebar.scroll.is_animating()
             || self.members_search.members_scroll.is_animating()
@@ -410,6 +418,7 @@ impl UiApp {
     /// Immediately completes all running UI animations to their target state.
     pub fn settle_animations(&mut self) {
         self.settings_modal.settle_animation();
+        self.settings_modal.profile_scroll.settle();
         self.settings_modal.admin_users_scroll.settle();
         self.chat_feed.scroll.settle();
         self.chat_feed.composer.settle_animations();

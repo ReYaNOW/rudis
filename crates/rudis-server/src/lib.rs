@@ -9,6 +9,7 @@ pub mod routes_attachments;
 pub mod routes_auth;
 pub mod routes_calls;
 pub mod routes_chats;
+pub mod routes_link_previews;
 pub mod routes_messages;
 pub mod updates;
 pub mod ws_hub;
@@ -55,6 +56,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub image_transcode_sem: Arc<tokio::sync::Semaphore>,
     pub manifest_cache: Arc<updates::ManifestCache>,
+    pub link_previews: Arc<routes_link_previews::LinkPreviewState>,
 }
 
 impl AppState {
@@ -81,6 +83,7 @@ impl AppState {
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
+            link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
         })
     }
 
@@ -108,6 +111,7 @@ impl AppState {
                 routes_attachments::IMAGE_TRANSCODE_CONCURRENCY,
             )),
             manifest_cache: Arc::new(updates::ManifestCache::new()),
+            link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
         })
     }
 }
@@ -163,6 +167,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes_auth::get_me).patch(routes_auth::patch_me),
         )
         .route("/api/v1/me/upgrade", post(routes_auth::upgrade_me))
+        .route(
+            "/api/v1/link-previews",
+            post(routes_link_previews::fetch_link_previews),
+        )
         .route("/api/v1/users", get(routes_auth::list_users))
         .route("/api/v1/chats", get(routes_chats::list_chats))
         .route("/api/v1/chats/dm", post(routes_chats::create_dm))

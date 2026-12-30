@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::models::{CallSummaryDto, ChatDto, ChatMemberRole, MessageDto};
+use crate::models::{CallSummaryDto, ChatDto, ChatMemberRole, MessageDto, UserSummaryDto};
+
+/// Capability advertised by clients in [`ClientWsFrame::Hello`] that support
+/// [`ServerWsFrame::UserUpdated`] frames.
+pub const WS_CAP_USER_UPDATED: &str = "user_updated";
 
 /// Frames sent by a client over `/api/v1/ws`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +23,8 @@ pub enum ClientWsFrame {
         ticket: String,
         #[serde(default)]
         cursors: BTreeMap<Uuid, i64>,
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     /// Ephemeral typing indicator for a chat.
     Typing { chat_id: Uuid },
@@ -151,6 +157,9 @@ pub enum ServerWsFrame {
     SessionRevoked {
         session_id: Uuid,
     },
+    UserUpdated {
+        user: UserSummaryDto,
+    },
 }
 
 impl ServerWsFrame {
@@ -190,7 +199,8 @@ impl ServerWsFrame {
             | Self::CallRinging { .. }
             | Self::CallUpdated { .. }
             | Self::CallEnded { .. }
-            | Self::SessionRevoked { .. } => None,
+            | Self::SessionRevoked { .. }
+            | Self::UserUpdated { .. } => None,
         }
     }
 }

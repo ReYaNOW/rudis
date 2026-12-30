@@ -22,6 +22,10 @@ use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputE
 const MODAL_MAX_W: f32 = 840.0;
 const MODAL_MAX_H: f32 = 620.0;
 const NAV_RAIL_W: f32 = 200.0;
+pub(crate) const PROFILE_CARD_H: f32 = 118.0;
+pub(crate) const PROFILE_SECOND_CARD_Y: f32 = 128.0;
+pub(crate) const PROFILE_UPGRADE_CARD_H: f32 = 228.0;
+pub(crate) const PROFILE_UPGRADE_CARD_H_ERR: f32 = 246.0;
 pub(crate) const VAD_MIN_DB: f32 = -60.0;
 pub(crate) const VAD_MAX_DB: f32 = -10.0;
 
@@ -58,11 +62,13 @@ pub struct SettingsModalLayout {
     pub close_rect: Rect,
     pub nav_tabs: Vec<(SettingsTab, Rect)>,
 
+    pub profile_viewport_rect: Option<Rect>,
     pub profile_name_rect: Option<Rect>,
     pub profile_save_rect: Option<Rect>,
     pub profile_logout_rect: Option<Rect>,
     pub upgrade_username_rect: Option<Rect>,
     pub upgrade_password_rect: Option<Rect>,
+    pub upgrade_confirm_password_rect: Option<Rect>,
     pub upgrade_display_name_rect: Option<Rect>,
     pub upgrade_submit_rect: Option<Rect>,
 
@@ -120,13 +126,17 @@ pub struct SettingsModalState {
     pub profile_display_name: TextInput,
     pub upgrade_username: TextInput,
     pub upgrade_password: TextInput,
+    pub upgrade_confirm_password: TextInput,
     pub upgrade_display_name: TextInput,
     pub upgrade_error: Option<String>,
+    pub upgrade_success: Option<String>,
     pub open_dropdown: Option<DeviceDropdownKind>,
     pub dragging_vad: bool,
     pub capturing_ptt_key: bool,
+    pub profile_scroll: ScrollArea,
     pub admin_users_scroll: ScrollArea,
     synced_user_id: Option<Uuid>,
+    synced_user_kind: Option<UserKind>,
     pointer_pos: Option<(f32, f32)>,
     pointer_down: bool,
     desired_cursor: UiCursor,
@@ -153,14 +163,20 @@ impl SettingsModalState {
             upgrade_password: TextInput::single_line("Пароль (минимум 8 символов)")
                 .with_masked(true)
                 .with_font_size(14.0),
+            upgrade_confirm_password: TextInput::single_line("Подтвердите пароль")
+                .with_masked(true)
+                .with_font_size(14.0),
             upgrade_display_name: TextInput::single_line("Имя (необязательно)")
                 .with_font_size(14.0),
             upgrade_error: None,
+            upgrade_success: None,
             open_dropdown: None,
             dragging_vad: false,
             capturing_ptt_key: false,
+            profile_scroll: ScrollArea::new(),
             admin_users_scroll: ScrollArea::new(),
             synced_user_id: None,
+            synced_user_kind: None,
             pointer_pos: None,
             pointer_down: false,
             desired_cursor: UiCursor::Default,
@@ -264,6 +280,7 @@ impl SettingsModalState {
             && (self.profile_display_name.is_focused()
                 || self.upgrade_username.is_focused()
                 || self.upgrade_password.is_focused()
+                || self.upgrade_confirm_password.is_focused()
                 || self.upgrade_display_name.is_focused())
     }
 
@@ -281,6 +298,8 @@ impl SettingsModalState {
         self.dragging_vad = false;
         self.capturing_ptt_key = false;
         self.upgrade_error = None;
+        self.upgrade_success = None;
+        self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
     }
@@ -304,6 +323,8 @@ impl SettingsModalState {
         self.dragging_vad = false;
         self.capturing_ptt_key = false;
         self.upgrade_error = None;
+        self.upgrade_success = None;
+        self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
     }
@@ -379,15 +400,15 @@ impl SettingsModalState {
         self.desired_cursor = UiCursor::Default;
         self.active_tab = SettingsTab::Profile;
         self.profile_display_name.set_value("");
-        self.upgrade_username.set_value("");
-        self.upgrade_password.set_value("");
-        self.upgrade_display_name.set_value("");
-        self.upgrade_error = None;
+        self.clear_upgrade_fields();
+        self.upgrade_success = None;
         self.open_dropdown = None;
         self.dragging_vad = false;
         self.capturing_ptt_key = false;
+        self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.admin_users_scroll.set_offset_dp(0.0, 1.0);
         self.synced_user_id = None;
+        self.synced_user_kind = None;
         self.unfocus_all_inputs();
     }
 
@@ -404,25 +425,47 @@ impl SettingsModalState {
         self.sync_profile_fields(snapshot);
     }
 
+    fn clear_upgrade_fields(&mut self) {
+        self.upgrade_username.set_value("");
+        self.upgrade_password.set_value("");
+        self.upgrade_confirm_password.set_value("");
+        self.upgrade_display_name.set_value("");
+        self.upgrade_username.set_focused(false);
+        self.upgrade_password.set_focused(false);
+        self.upgrade_confirm_password.set_focused(false);
+        self.upgrade_display_name.set_focused(false);
+        self.upgrade_error = None;
+    }
+
     fn sync_profile_fields(&mut self, snapshot: &AppStateSnapshot) {
-        if let Some(me) = snapshot.me.as_ref()
-            && self.synced_user_id != Some(me.id)
-        {
+        let Some(me) = snapshot.me.as_ref() else {
+            return;
+        };
+        let user_changed = self.synced_user_id != Some(me.id);
+        let upgraded_from_guest = self.synced_user_id == Some(me.id)
+            && self.synced_user_kind == Some(UserKind::Guest)
+            && me.kind == UserKind::Registered;
+
+        if user_changed {
             if self.synced_user_id.is_some() {
-                self.upgrade_username.set_value("");
-                self.upgrade_password.set_value("");
-                self.upgrade_display_name.set_value("");
-                self.upgrade_error = None;
+                self.clear_upgrade_fields();
+                self.upgrade_success = None;
             }
             self.synced_user_id = Some(me.id);
             self.profile_display_name.set_value(&me.display_name);
+        } else if upgraded_from_guest {
+            self.clear_upgrade_fields();
+            self.upgrade_success = Some("Аккаунт зарегистрирован".to_string());
+            self.profile_display_name.set_value(&me.display_name);
         }
+        self.synced_user_kind = Some(me.kind);
     }
 
     fn unfocus_all_inputs(&mut self) {
         self.profile_display_name.set_focused(false);
         self.upgrade_username.set_focused(false);
         self.upgrade_password.set_focused(false);
+        self.upgrade_confirm_password.set_focused(false);
         self.upgrade_display_name.set_focused(false);
     }
 
@@ -453,11 +496,13 @@ impl SettingsModalState {
                 }
                 self.pointer_down = *state == ElementState::Pressed;
                 if *state == ElementState::Released {
+                    self.profile_scroll.handle_mouse_up();
                     self.admin_users_scroll.handle_mouse_up();
                 }
             }
             UiInputEvent::FocusChanged(false) => {
                 self.pointer_down = false;
+                self.profile_scroll.handle_mouse_up();
                 self.admin_users_scroll.handle_mouse_up();
             }
             _ => {}
@@ -514,6 +559,30 @@ impl SettingsModalState {
                 }
                 _ => {}
             }
+        }
+
+        if self.active_tab == SettingsTab::Profile
+            && let Some(vp) = self.layout.profile_viewport_rect
+            && let UiInputEvent::MouseMove { x_dp, y_dp } = event
+            && self.profile_scroll.handle_mouse_move(*x_dp, *y_dp, vp, s)
+        {
+            return actions;
+        }
+
+        if let UiInputEvent::Scroll {
+            delta_y_dp,
+            x_dp,
+            y_dp,
+            ..
+        } = event
+            && self.active_tab == SettingsTab::Profile
+            && self
+                .layout
+                .profile_viewport_rect
+                .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+        {
+            self.profile_scroll.scroll_by(*delta_y_dp, s);
+            return actions;
         }
 
         if self.active_tab == SettingsTab::Admin
@@ -589,6 +658,11 @@ impl SettingsModalState {
             }
             match self.active_tab {
                 SettingsTab::Profile => {
+                    if self.layout.profile_viewport_rect.is_some_and(|vp| {
+                        self.profile_scroll.handle_mouse_down(*x_dp, *y_dp, vp, s)
+                    }) {
+                        return actions;
+                    }
                     self.handle_profile_click(event, snapshot, ts, s, &mut actions)
                 }
                 SettingsTab::AudioVideo => {
@@ -628,6 +702,14 @@ impl SettingsModalState {
         let UiInputEvent::MouseButton { x_dp, y_dp, .. } = *event else {
             return;
         };
+        if self
+            .layout
+            .profile_viewport_rect
+            .is_some_and(|vp| !rect_contains(vp, x_dp, y_dp))
+        {
+            self.unfocus_all_inputs();
+            return;
+        }
         if let Some(r) = self.layout.profile_name_rect {
             self.profile_display_name.handle_event(event, r, ts, scale);
         }
@@ -636,6 +718,10 @@ impl SettingsModalState {
         }
         if let Some(r) = self.layout.upgrade_password_rect {
             self.upgrade_password.handle_event(event, r, ts, scale);
+        }
+        if let Some(r) = self.layout.upgrade_confirm_password_rect {
+            self.upgrade_confirm_password
+                .handle_event(event, r, ts, scale);
         }
         if let Some(r) = self.layout.upgrade_display_name_rect {
             self.upgrade_display_name.handle_event(event, r, ts, scale);
@@ -709,13 +795,15 @@ impl SettingsModalState {
         let inputs = [
             (self.layout.upgrade_username_rect, 0usize),
             (self.layout.upgrade_password_rect, 1usize),
-            (self.layout.upgrade_display_name_rect, 2usize),
+            (self.layout.upgrade_confirm_password_rect, 2usize),
+            (self.layout.upgrade_display_name_rect, 3usize),
         ];
         for (rect_opt, idx) in inputs {
             let Some(r) = rect_opt else { continue };
             let input = match idx {
                 0 => &mut self.upgrade_username,
                 1 => &mut self.upgrade_password,
+                2 => &mut self.upgrade_confirm_password,
                 _ => &mut self.upgrade_display_name,
             };
             if !input.is_focused() {
@@ -734,12 +822,9 @@ impl SettingsModalState {
     fn submit_guest_upgrade(&mut self, actions: &mut Vec<UiAction>) {
         let username = self.upgrade_username.value().trim().to_string();
         let password = self.upgrade_password.value().to_string();
-        if username.is_empty() {
-            self.upgrade_error = Some("Введите логин".to_string());
-            return;
-        }
-        if password.len() < 8 {
-            self.upgrade_error = Some("Пароль должен быть не короче 8 символов".to_string());
+        let confirm_password = self.upgrade_confirm_password.value();
+        if let Err(msg) = validate_guest_upgrade(&username, &password, confirm_password) {
+            self.upgrade_error = Some(msg.to_string());
             return;
         }
         self.upgrade_error = None;
@@ -1199,6 +1284,22 @@ impl SettingsModalState {
 
         match self.active_tab {
             SettingsTab::Profile => {
+                let body_h = (card.h - 76.0).max(160.0);
+                let vp = snap_rect(Rect::new(cx, cy, cw, body_h), s);
+                layout.profile_viewport_rect = Some(vp);
+
+                let is_guest = snapshot
+                    .me
+                    .as_ref()
+                    .is_some_and(|u| u.kind == UserKind::Guest);
+                let content_h = profile_content_height(
+                    is_guest,
+                    self.upgrade_error.is_some(),
+                    self.upgrade_success.is_some(),
+                );
+                self.profile_scroll.set_bounds(vp.h, content_h, s);
+                let top_y = cy - self.profile_scroll.offset_dp(s);
+
                 let save_w = btn_w(ts, "Сохранить", Some(Icon::Check), ButtonStyle::Primary, s)
                     .max(116.0)
                     .min((cw - 196.0).max(108.0));
@@ -1206,23 +1307,24 @@ impl SettingsModalState {
                     .max(156.0)
                     .min((cw - 120.0).max(140.0));
                 layout.profile_name_rect = Some(snap_rect(
-                    Rect::new(cx + 16.0, cy + 92.0, (cw - 40.0 - save_w).max(160.0), 36.0),
+                    Rect::new(
+                        cx + 16.0,
+                        top_y + 76.0,
+                        (cw - 40.0 - save_w).max(160.0),
+                        32.0,
+                    ),
                     s,
                 ));
                 layout.profile_save_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 16.0 - save_w, cy + 92.0, save_w, 36.0),
+                    Rect::new(cx + cw - 16.0 - save_w, top_y + 76.0, save_w, 32.0),
                     s,
                 ));
                 layout.profile_logout_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 16.0 - logout_w, cy + 20.0, logout_w, 32.0),
+                    Rect::new(cx + cw - 16.0 - logout_w, top_y + 16.0, logout_w, 30.0),
                     s,
                 ));
-                if snapshot
-                    .me
-                    .as_ref()
-                    .is_some_and(|u| u.kind == UserKind::Guest)
-                {
-                    let (uy, fw) = (cy + 164.0, (cw - 32.0).max(160.0));
+                if is_guest {
+                    let (uy, fw) = (top_y + PROFILE_SECOND_CARD_Y, (cw - 32.0).max(160.0));
                     let submit_w = btn_w(
                         ts,
                         "Создать постоянный аккаунт",
@@ -1233,13 +1335,15 @@ impl SettingsModalState {
                     .max(224.0)
                     .min(fw);
                     layout.upgrade_username_rect =
-                        Some(snap_rect(Rect::new(cx + 16.0, uy + 62.0, fw, 36.0), s));
+                        Some(snap_rect(Rect::new(cx + 16.0, uy + 46.0, fw, 30.0), s));
                     layout.upgrade_password_rect =
-                        Some(snap_rect(Rect::new(cx + 16.0, uy + 108.0, fw, 36.0), s));
+                        Some(snap_rect(Rect::new(cx + 16.0, uy + 82.0, fw, 30.0), s));
+                    layout.upgrade_confirm_password_rect =
+                        Some(snap_rect(Rect::new(cx + 16.0, uy + 118.0, fw, 30.0), s));
                     layout.upgrade_display_name_rect =
-                        Some(snap_rect(Rect::new(cx + 16.0, uy + 154.0, fw, 36.0), s));
+                        Some(snap_rect(Rect::new(cx + 16.0, uy + 154.0, fw, 30.0), s));
                     layout.upgrade_submit_rect = Some(snap_rect(
-                        Rect::new(cx + 16.0, uy + 204.0, submit_w, 36.0),
+                        Rect::new(cx + 16.0, uy + 190.0, submit_w, 32.0),
                         s,
                     ));
                 }
@@ -1515,5 +1619,74 @@ fn key_code_to_binding(key: KeyCode) -> Option<String> {
         KeyCode::Space => Some("Space".to_string()),
         KeyCode::Other(code) => Some(format!("Key({code})")),
         _ => None,
+    }
+}
+
+fn profile_content_height(is_guest: bool, has_error: bool, has_success: bool) -> f32 {
+    if is_guest {
+        PROFILE_SECOND_CARD_Y
+            + if has_error {
+                PROFILE_UPGRADE_CARD_H_ERR
+            } else {
+                PROFILE_UPGRADE_CARD_H
+            }
+    } else if has_success {
+        PROFILE_SECOND_CARD_Y + 48.0
+    } else {
+        PROFILE_CARD_H
+    }
+}
+
+pub(crate) fn validate_guest_upgrade(
+    username: &str,
+    password: &str,
+    confirm_password: &str,
+) -> Result<(), &'static str> {
+    let char_count = username.chars().count();
+    if !(3..=32).contains(&char_count) {
+        return Err("Логин: от 3 до 32 символов (a-z, 0-9, _, ., -)");
+    }
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err("Логин: только строчные латинские буквы, цифры и _ . -");
+    }
+    if password.len() < 8 {
+        return Err("Пароль должен быть не короче 8 байт");
+    }
+    if password.len() > 128 {
+        return Err("Пароль должен быть не длиннее 128 байт");
+    }
+    if password != confirm_password {
+        return Err("Пароли не совпадают");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_guest_upgrade_rules() {
+        assert!(validate_guest_upgrade("alice_1.2-3", "secret123", "secret123").is_ok());
+        assert!(validate_guest_upgrade("ab", "secret123", "secret123").is_err());
+        assert!(validate_guest_upgrade(&"a".repeat(33), "secret123", "secret123").is_err());
+        assert!(validate_guest_upgrade("Alice", "secret123", "secret123").is_err());
+        assert!(validate_guest_upgrade("алиса", "secret123", "secret123").is_err());
+        assert!(validate_guest_upgrade("alice", "short", "short").is_err());
+        let too_long = "p".repeat(129);
+        assert!(validate_guest_upgrade("alice", &too_long, &too_long).is_err());
+        assert!(validate_guest_upgrade("alice", "secret123", "secret124").is_err());
+    }
+
+    #[test]
+    fn guest_upgrade_fits_inside_modal_at_500dp_height() {
+        let vh = 500.0f32;
+        let card_h = MODAL_MAX_H.min((vh - 48.0).max(440.0));
+        let body_h = (card_h - 76.0).max(160.0);
+        assert!(profile_content_height(true, false, false) <= body_h);
+        assert!(profile_content_height(true, true, false) <= body_h);
     }
 }

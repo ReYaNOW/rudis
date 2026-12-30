@@ -546,6 +546,11 @@ pub trait EventHub: Send + Sync {
     /// Publishes a frame to all active connections of `user_id`.
     fn publish_user_event(&self, user_id: Uuid, frame: ServerWsFrame) -> BoxFuture<'_, ()>;
 
+    /// Publishes an ephemeral frame to all currently connected online users.
+    fn publish_global(&self, _frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Registers `user_id` as a live subscriber of `chat_id`.
     fn add_chat_member(&self, chat_id: Uuid, user_id: Uuid) -> BoxFuture<'_, ()>;
 

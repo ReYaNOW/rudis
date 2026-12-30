@@ -13,7 +13,8 @@ pub use models::{
     CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
     ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
     CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
-    GuestLoginRequest, HealthResponse, InviteDto, LoginRequest, LogoutRequest, MarkReadRequest,
+    GuestLoginRequest, HealthResponse, InviteDto, LinkPreviewBatchRequest,
+    LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest, MarkReadRequest,
     MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
     ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
@@ -39,7 +40,9 @@ pub use validation::{
     validate_max_attachment_bytes, validate_message_body, validate_password,
     validate_reaction_emoji,
 };
-pub use ws::{ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame};
+pub use ws::{
+    ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame, WS_CAP_USER_UPDATED,
+};
 
 #[cfg(test)]
 mod tests {
@@ -116,6 +119,7 @@ mod tests {
             ClientWsFrame::Hello {
                 ticket: "ticket-abc".to_owned(),
                 cursors,
+                capabilities: vec![WS_CAP_USER_UPDATED.to_owned()],
             },
             ClientWsFrame::Typing { chat_id },
             ClientWsFrame::Ping { seq: 7 },
@@ -125,6 +129,18 @@ mod tests {
             let back: ClientWsFrame = serde_json::from_str(&json).unwrap();
             assert_eq!(back, frame);
         }
+
+        // Legacy Hello without `capabilities` deserializes with empty capabilities.
+        let legacy_hello: ClientWsFrame =
+            serde_json::from_str(r#"{"type":"hello","ticket":"old-ticket"}"#).unwrap();
+        assert_eq!(
+            legacy_hello,
+            ClientWsFrame::Hello {
+                ticket: "old-ticket".to_owned(),
+                cursors: BTreeMap::new(),
+                capabilities: Vec::new(),
+            }
+        );
 
         let call_summary = CallSummaryDto {
             id: call_id,

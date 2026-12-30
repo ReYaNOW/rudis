@@ -1,15 +1,17 @@
 //! Client state store, outbox deduplication, scoped attachment LRU cache, and keyring fallback.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rudis_media::{DecodedRgba, MediaError};
 use rudis_proto::{
     AdminOverviewDto, AttachmentDto, AttachmentKind, AuthResponse, CallSummaryDto, ChatDto,
-    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, MessageDto,
-    MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, UserDto, UserSummaryDto,
+    ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole, InviteDto, LinkPreviewDto,
+    MessageDto, MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, UserDto,
+    UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,8 +32,12 @@ pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of simultaneously cached decoded images.
 pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
+/// Maximum number of cached link previews retained in memory.
+pub const MAX_LINK_PREVIEW_CACHE_ENTRIES: usize = 256;
 /// Key under which the serialized session refresh token is stored in [`SecretStore`].
 pub const SESSION_SECRET_KEY: &str = "rudis_session_v1";
+/// Time-to-live for incoming typing indicators before they expire automatically.
+pub const TYPING_TTL: Duration = Duration::from_secs(5);
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
 pub const SECRET_STORE_WARNING: &str =
     "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска";
@@ -379,6 +385,8 @@ pub struct AppState {
     pub around_seq: Option<i64>,
     decoded_images: DecodedImageLru,
     pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
+    pub link_previews: HashMap<String, LinkPreviewDto>,
+    link_preview_order: VecDeque<String>,
     pub attachment_cache: Option<AttachmentCache>,
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
     pub active_call: Option<ActiveCallState>,
@@ -397,6 +405,7 @@ pub struct AppState {
     pub last_created_invite_plaintext: Option<String>,
     pub secret_store_warning: Option<String>,
     pub online_user_ids: HashSet<Uuid>,
+    pub typing_by_chat: HashMap<Uuid, HashMap<Uuid, Instant>>,
     pub update: UpdateUiState,
 }
 
@@ -437,6 +446,8 @@ impl AppState {
             around_seq: None,
             decoded_images: DecodedImageLru::default(),
             attachment_states: HashMap::new(),
+            link_previews: HashMap::new(),
+            link_preview_order: VecDeque::new(),
             attachment_cache: None,
             active_calls_by_chat: HashMap::new(),
             active_call: None,
@@ -455,6 +466,7 @@ impl AppState {
             last_created_invite_plaintext: None,
             secret_store_warning: None,
             online_user_ids: HashSet::new(),
+            typing_by_chat: HashMap::new(),
             update: UpdateUiState::Idle,
         }
     }
@@ -566,6 +578,8 @@ impl AppState {
         self.around_seq = None;
         self.decoded_images.clear();
         self.attachment_states.clear();
+        self.link_previews.clear();
+        self.link_preview_order.clear();
         self.active_calls_by_chat.clear();
         self.active_call = None;
         self.incoming_call = None;
@@ -577,6 +591,7 @@ impl AppState {
         self.last_created_invite_plaintext = None;
         self.secret_store_warning = None;
         self.online_user_ids.clear();
+        self.typing_by_chat.clear();
         self.bump_revision();
     }
 
@@ -594,6 +609,7 @@ impl AppState {
             .retain(|id| server_ids.contains(id));
         self.active_calls_by_chat
             .retain(|id, _| server_ids.contains(id));
+        self.typing_by_chat.retain(|id, _| server_ids.contains(id));
         if let Some(selected) = self.selected_chat_id
             && !server_ids.contains(&selected)
         {
@@ -631,6 +647,7 @@ impl AppState {
         self.has_older_by_chat.remove(&chat_id);
         self.has_newer_by_chat.remove(&chat_id);
         self.active_calls_by_chat.remove(&chat_id);
+        self.typing_by_chat.remove(&chat_id);
         self.outbox.retain(|entry| entry.chat_id != chat_id);
         if self.selected_chat_id == Some(chat_id) {
             self.selected_chat_id = None;
@@ -814,6 +831,12 @@ impl AppState {
                 event_seq,
                 message,
             } => {
+                if let Some(users) = self.typing_by_chat.get_mut(&chat_id) {
+                    users.remove(&message.sender_id);
+                    if users.is_empty() {
+                        self.typing_by_chat.remove(&chat_id);
+                    }
+                }
                 self.upsert_message(chat_id, Some(event_seq), *message);
             }
             ServerWsFrame::MessageEdited {
@@ -1024,11 +1047,126 @@ impl AppState {
                 self.status_banner = Some(error.to_string());
                 self.bump_revision();
             }
+            ServerWsFrame::Typing { chat_id, user_id } => {
+                self.record_typing_at(chat_id, user_id, Instant::now());
+            }
+            ServerWsFrame::UserUpdated { user } => {
+                if let Some(existing) = self.directory_users.iter_mut().find(|u| u.id == user.id) {
+                    *existing = user.clone();
+                } else {
+                    self.directory_users.push(user.clone());
+                }
+                for members in self.chat_members.values_mut() {
+                    for member in members {
+                        if member.user_id == user.id {
+                            member.username = user.username.clone();
+                            member.display_name = user.display_name.clone();
+                            member.kind = user.kind;
+                        }
+                    }
+                }
+                for chat in self.chats.values_mut() {
+                    if chat.kind == ChatKind::Dm && chat.peer_user_id == Some(user.id) {
+                        chat.title = user.display_name.clone();
+                    }
+                }
+                if let Some(me) = self.me.as_mut()
+                    && me.id == user.id
+                {
+                    me.username = user.username.clone();
+                    me.display_name = user.display_name.clone();
+                    me.kind = user.kind;
+                }
+                self.bump_revision();
+            }
             ServerWsFrame::HelloAck { .. }
             | ServerWsFrame::Pong { .. }
-            | ServerWsFrame::Typing { .. }
             | ServerWsFrame::SessionRevoked { .. } => {}
         }
+    }
+
+    /// Merges resolved link previews into the bounded in-memory cache with FIFO eviction.
+    /// Returns `true` if at least one preview was inserted or updated.
+    pub fn apply_link_previews(&mut self, previews: Vec<LinkPreviewDto>) -> bool {
+        let mut changed = false;
+        for preview in previews {
+            if self.link_previews.get(&preview.url) == Some(&preview) {
+                continue;
+            }
+            if !self.link_previews.contains_key(&preview.url) {
+                while self.link_previews.len() >= MAX_LINK_PREVIEW_CACHE_ENTRIES {
+                    if let Some(oldest_url) = self.link_preview_order.pop_front() {
+                        self.link_previews.remove(&oldest_url);
+                    } else {
+                        self.link_previews.clear();
+                        break;
+                    }
+                }
+                self.link_preview_order.push_back(preview.url.clone());
+            }
+            self.link_previews.insert(preview.url.clone(), preview);
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Records a typing indicator for `user_id` in `chat_id` at `now` (ignoring own user).
+    pub fn record_typing_at(&mut self, chat_id: Uuid, user_id: Uuid, now: Instant) {
+        if self.me.as_ref().is_some_and(|u| u.id == user_id) {
+            return;
+        }
+        self.typing_by_chat
+            .entry(chat_id)
+            .or_default()
+            .insert(user_id, now);
+        self.bump_revision();
+    }
+
+    /// Removes typing indicators older than [`TYPING_TTL`].
+    /// Returns `true` if any entries were removed.
+    pub fn prune_expired_typing(&mut self, now: Instant) -> bool {
+        let mut removed = false;
+        self.typing_by_chat.retain(|_, users| {
+            let before = users.len();
+            users.retain(|_, &mut started_at| {
+                now.saturating_duration_since(started_at) < TYPING_TTL
+            });
+            if users.len() != before {
+                removed = true;
+            }
+            !users.is_empty()
+        });
+        if removed {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    /// Returns the earliest [`Instant`] at which an active typing indicator will expire.
+    #[must_use]
+    pub fn next_typing_expiry(&self) -> Option<Instant> {
+        self.typing_by_chat
+            .values()
+            .flat_map(|users| users.values().copied())
+            .min()
+            .and_then(|earliest| earliest.checked_add(TYPING_TTL))
+    }
+
+    fn resolve_typing_display_name(&self, chat_id: Uuid, user_id: Uuid) -> String {
+        self.chat_members
+            .get(&chat_id)
+            .and_then(|members| members.iter().find(|m| m.user_id == user_id))
+            .map(|m| m.display_name.clone())
+            .or_else(|| {
+                self.directory_users
+                    .iter()
+                    .find(|u| u.id == user_id)
+                    .map(|u| u.display_name.clone())
+            })
+            .unwrap_or_else(|| "Пользователь".to_string())
     }
 
     /// Builds an immutable [`AppStateSnapshot`] for `rudis-ui`.
@@ -1057,6 +1195,22 @@ impl AppState {
             .filter(|o| self.selected_chat_id.is_none_or(|id| o.chat_id == id))
             .map(OutboxEntry::to_view)
             .collect();
+        let now = Instant::now();
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let mut typing_users: HashMap<Uuid, Vec<String>> = HashMap::new();
+        for (&chat_id, users) in &self.typing_by_chat {
+            let mut names: Vec<String> = users
+                .iter()
+                .filter(|&(&uid, &started_at)| {
+                    my_id != Some(uid) && now.saturating_duration_since(started_at) < TYPING_TTL
+                })
+                .map(|(&uid, _)| self.resolve_typing_display_name(chat_id, uid))
+                .collect();
+            if !names.is_empty() {
+                names.sort();
+                typing_users.insert(chat_id, names);
+            }
+        }
 
         AppStateSnapshot {
             revision: self.revision,
@@ -1081,6 +1235,7 @@ impl AppState {
             around_seq: self.around_seq,
             decoded_images: self.decoded_images.as_map(),
             attachment_states: self.attachment_states.clone(),
+            link_previews: self.link_previews.clone(),
             active_calls_by_chat: self.active_calls_by_chat.clone(),
             active_call: self.active_call.clone(),
             incoming_call: self.incoming_call.clone(),
@@ -1101,6 +1256,7 @@ impl AppState {
             last_created_invite_plaintext: self.last_created_invite_plaintext.clone(),
             secret_store_warning: self.secret_store_warning.clone(),
             online_user_ids: self.online_user_ids.clone(),
+            typing_users,
             update: self.update.clone(),
         }
     }
@@ -1311,5 +1467,326 @@ fn format_last_message_preview(
         format!("{name}: {content}")
     } else {
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use rudis_proto::UserKind;
+
+    fn make_user(id: Uuid, display_name: &str) -> UserDto {
+        UserDto {
+            id,
+            username: Some(display_name.to_lowercase()),
+            display_name: display_name.to_string(),
+            kind: UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: Utc::now(),
+            last_seen_at: None,
+        }
+    }
+
+    fn make_member(user_id: Uuid, display_name: &str) -> ChatMemberDto {
+        ChatMemberDto {
+            user_id,
+            username: Some(display_name.to_lowercase()),
+            display_name: display_name.to_string(),
+            kind: UserKind::Registered,
+            role: ChatMemberRole::Member,
+            online: true,
+            joined_at: Utc::now(),
+            last_seen_at: None,
+        }
+    }
+
+    #[test]
+    fn typing_records_other_users_and_sorts_names() {
+        let mut state = AppState::new();
+        let me_id = Uuid::new_v4();
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+
+        state.me = Some(make_user(me_id, "Me"));
+        state.chat_members.insert(
+            chat_id,
+            vec![
+                make_member(me_id, "Me"),
+                make_member(bob_id, "Боб"),
+                make_member(alice_id, "Алиса"),
+            ],
+        );
+
+        state.apply_server_ws_frame(ServerWsFrame::Typing {
+            chat_id,
+            user_id: bob_id,
+        });
+        state.apply_server_ws_frame(ServerWsFrame::Typing {
+            chat_id,
+            user_id: alice_id,
+        });
+
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.typing_users.get(&chat_id),
+            Some(&vec!["Алиса".to_string(), "Боб".to_string()])
+        );
+    }
+
+    #[test]
+    fn typing_ignores_own_user_id() {
+        let mut state = AppState::new();
+        let me_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+
+        state.me = Some(make_user(me_id, "Me"));
+        state
+            .chat_members
+            .insert(chat_id, vec![make_member(me_id, "Me")]);
+
+        let rev_before = state.revision;
+        state.apply_server_ws_frame(ServerWsFrame::Typing {
+            chat_id,
+            user_id: me_id,
+        });
+
+        assert_eq!(state.revision, rev_before);
+        assert!(state.typing_by_chat.is_empty());
+        assert!(state.snapshot().typing_users.is_empty());
+    }
+
+    #[test]
+    fn typing_cleared_when_message_created() {
+        let mut state = AppState::new();
+        let me_id = Uuid::new_v4();
+        let alice_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+
+        state.me = Some(make_user(me_id, "Me"));
+        state.chat_members.insert(
+            chat_id,
+            vec![make_member(me_id, "Me"), make_member(alice_id, "Алиса")],
+        );
+
+        state.apply_server_ws_frame(ServerWsFrame::Typing {
+            chat_id,
+            user_id: alice_id,
+        });
+        assert!(state.snapshot().typing_users.contains_key(&chat_id));
+
+        let msg = MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq: 1,
+            sender_id: alice_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: "Привет!".to_string(),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: Utc::now(),
+            edited_at: None,
+            deleted_at: None,
+        };
+        state.apply_server_ws_frame(ServerWsFrame::MessageCreated {
+            chat_id,
+            event_seq: 1,
+            message: Box::new(msg),
+        });
+
+        assert!(!state.typing_by_chat.contains_key(&chat_id));
+        assert!(!state.snapshot().typing_users.contains_key(&chat_id));
+    }
+
+    #[test]
+    fn typing_expires_after_ttl() {
+        let mut state = AppState::new();
+        let alice_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        state.record_typing_at(chat_id, alice_id, t0);
+        assert!(state.next_typing_expiry().is_some());
+        assert!(!state.prune_expired_typing(t0 + Duration::from_secs(4)));
+        assert!(state.typing_by_chat.contains_key(&chat_id));
+
+        assert!(state.prune_expired_typing(t0 + TYPING_TTL));
+        assert!(state.typing_by_chat.is_empty());
+        assert!(state.next_typing_expiry().is_none());
+    }
+
+    #[test]
+    fn user_updated_refreshes_directory_members_dm_and_me() {
+        let mut state = AppState::new();
+        let me_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let dm_id = Uuid::new_v4();
+
+        state.me = Some(UserDto {
+            id: me_id,
+            username: None,
+            display_name: "Гость".to_string(),
+            kind: UserKind::Guest,
+            is_admin: false,
+            disabled_at: None,
+            created_at: Utc::now(),
+            last_seen_at: None,
+        });
+        state.directory_users = vec![
+            UserSummaryDto {
+                id: me_id,
+                username: None,
+                display_name: "Гость".to_string(),
+                kind: UserKind::Guest,
+                online: true,
+                last_seen_at: None,
+            },
+            UserSummaryDto {
+                id: peer_id,
+                username: None,
+                display_name: "Гость 2".to_string(),
+                kind: UserKind::Guest,
+                online: true,
+                last_seen_at: None,
+            },
+        ];
+        state.chat_members.insert(
+            dm_id,
+            vec![
+                ChatMemberDto {
+                    user_id: me_id,
+                    username: None,
+                    display_name: "Гость".to_string(),
+                    kind: UserKind::Guest,
+                    role: ChatMemberRole::Member,
+                    online: true,
+                    joined_at: Utc::now(),
+                    last_seen_at: None,
+                },
+                ChatMemberDto {
+                    user_id: peer_id,
+                    username: None,
+                    display_name: "Гость 2".to_string(),
+                    kind: UserKind::Guest,
+                    role: ChatMemberRole::Member,
+                    online: true,
+                    joined_at: Utc::now(),
+                    last_seen_at: None,
+                },
+            ],
+        );
+        state.chats.insert(
+            dm_id,
+            ChatSummaryView {
+                id: dm_id,
+                kind: ChatKind::Dm,
+                title: "Гость 2".to_string(),
+                raw_title: None,
+                peer_user_id: Some(peer_id),
+                peer_online: true,
+                member_count: 2,
+                my_role: Some(ChatMemberRole::Member),
+                last_msg_seq: 0,
+                last_read_seq: 0,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            },
+        );
+        state.chat_order.push(dm_id);
+
+        state.apply_server_ws_frame(ServerWsFrame::UserUpdated {
+            user: UserSummaryDto {
+                id: me_id,
+                username: Some("sergey".to_string()),
+                display_name: "Сергей".to_string(),
+                kind: UserKind::Registered,
+                online: true,
+                last_seen_at: None,
+            },
+        });
+        state.apply_server_ws_frame(ServerWsFrame::UserUpdated {
+            user: UserSummaryDto {
+                id: peer_id,
+                username: Some("alice".to_string()),
+                display_name: "Алиса".to_string(),
+                kind: UserKind::Registered,
+                online: true,
+                last_seen_at: None,
+            },
+        });
+
+        let me = state.me.as_ref().expect("me must remain set");
+        assert_eq!(me.kind, UserKind::Registered);
+        assert_eq!(me.username.as_deref(), Some("sergey"));
+        assert_eq!(me.display_name, "Сергей");
+
+        let dir_me = state
+            .directory_users
+            .iter()
+            .find(|u| u.id == me_id)
+            .expect("me in directory");
+        assert_eq!(dir_me.kind, UserKind::Registered);
+        assert_eq!(dir_me.username.as_deref(), Some("sergey"));
+
+        let members = state.chat_members.get(&dm_id).expect("dm members");
+        let me_member = members
+            .iter()
+            .find(|m| m.user_id == me_id)
+            .expect("me member");
+        assert_eq!(me_member.kind, UserKind::Registered);
+        assert_eq!(me_member.username.as_deref(), Some("sergey"));
+        assert_eq!(me_member.display_name, "Сергей");
+
+        let dm = state.chats.get(&dm_id).expect("dm summary");
+        assert_eq!(dm.title, "Алиса");
+    }
+
+    #[test]
+    fn apply_link_previews_stores_and_exposes_in_snapshot() {
+        let mut state = AppState::new();
+        let preview = LinkPreviewDto {
+            url: "https://example.com/article".to_string(),
+            site_name: Some("Example".to_string()),
+            title: Some("Example Title".to_string()),
+            description: Some("Short description".to_string()),
+        };
+
+        assert!(state.apply_link_previews(vec![preview.clone()]));
+        assert!(!state.apply_link_previews(vec![preview.clone()]));
+
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.link_previews.get("https://example.com/article"),
+            Some(&preview)
+        );
+    }
+
+    #[test]
+    fn apply_link_previews_evicts_oldest_entries_fifo() {
+        let mut state = AppState::new();
+        let batch: Vec<LinkPreviewDto> = (0..(MAX_LINK_PREVIEW_CACHE_ENTRIES + 2))
+            .map(|i| LinkPreviewDto {
+                url: format!("https://example.com/{i}"),
+                site_name: None,
+                title: Some(format!("Title {i}")),
+                description: None,
+            })
+            .collect();
+
+        assert!(state.apply_link_previews(batch));
+        assert_eq!(state.link_previews.len(), MAX_LINK_PREVIEW_CACHE_ENTRIES);
+        assert!(!state.link_previews.contains_key("https://example.com/0"));
+        assert!(!state.link_previews.contains_key("https://example.com/1"));
+        assert!(state.link_previews.contains_key("https://example.com/2"));
+        assert!(state.link_previews.contains_key(&format!(
+            "https://example.com/{}",
+            MAX_LINK_PREVIEW_CACHE_ENTRIES + 1
+        )));
     }
 }

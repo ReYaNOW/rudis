@@ -239,3 +239,164 @@ async fn upgrade_me_rejects_user_disabled_during_password_hash(pool: PgPool) {
         .expect("fetch kind");
     assert_eq!(kind, "guest");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn upgrade_me_rejects_already_registered_user_with_conflict(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+
+    let guest_resp = srv
+        .client
+        .post(format!("{}/api/v1/auth/guest", srv.base_url))
+        .json(&GuestLoginRequest {
+            display_name: "Guest Repeat".to_owned(),
+            device_label: "linux-desktop".to_owned(),
+            invite_code: Some(srv.static_invite.clone()),
+        })
+        .send()
+        .await
+        .expect("guest login");
+    assert_eq!(guest_resp.status(), StatusCode::CREATED);
+    let guest: AuthResponse = guest_resp.json().await.expect("parse guest");
+
+    let first = srv
+        .client
+        .post(format!("{}/api/v1/me/upgrade", srv.base_url))
+        .bearer_auth(&guest.tokens.access_token)
+        .json(&UpgradeGuestRequest {
+            username: "upgraded_once".to_owned(),
+            password: "valid-password-123".to_owned(),
+            display_name: Some("Upgraded Once".to_owned()),
+        })
+        .send()
+        .await
+        .expect("first upgrade");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = srv
+        .client
+        .post(format!("{}/api/v1/me/upgrade", srv.base_url))
+        .bearer_auth(&guest.tokens.access_token)
+        .json(&UpgradeGuestRequest {
+            username: "upgraded_twice".to_owned(),
+            password: "valid-password-123".to_owned(),
+            display_name: None,
+        })
+        .send()
+        .await
+        .expect("second upgrade");
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let err: ApiError = second.json().await.expect("parse error");
+    assert_eq!(err.code, ErrorCode::Conflict);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn upgrade_me_rejects_session_revoked_during_password_hash(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+
+    let guest_resp = srv
+        .client
+        .post(format!("{}/api/v1/auth/guest", srv.base_url))
+        .json(&GuestLoginRequest {
+            display_name: "Guest Revoked".to_owned(),
+            device_label: "linux-desktop".to_owned(),
+            invite_code: Some(srv.static_invite.clone()),
+        })
+        .send()
+        .await
+        .expect("guest login");
+    assert_eq!(guest_resp.status(), StatusCode::CREATED);
+    let guest: AuthResponse = guest_resp.json().await.expect("parse guest");
+
+    // Hold FOR UPDATE on the user row and revoke the session in the same transaction.
+    let mut admin_tx = pool.begin().await.expect("begin admin tx");
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(guest.user.id)
+        .fetch_one(&mut *admin_tx)
+        .await
+        .expect("lock user");
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1")
+        .bind(guest.tokens.session_id)
+        .execute(&mut *admin_tx)
+        .await
+        .expect("revoke session in tx");
+
+    let client = srv.client.clone();
+    let url = format!("{}/api/v1/me/upgrade", srv.base_url);
+    let access_token = guest.tokens.access_token.clone();
+    let upgrade_task = tokio::spawn(async move {
+        client
+            .post(&url)
+            .bearer_auth(&access_token)
+            .json(&UpgradeGuestRequest {
+                username: "upgraded_revoked".to_owned(),
+                password: "valid-password-123".to_owned(),
+                display_name: None,
+            })
+            .send()
+            .await
+            .expect("send upgrade")
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    admin_tx.commit().await.expect("commit session revoke");
+
+    let resp = upgrade_task.await.expect("join upgrade");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let err: ApiError = resp.json().await.expect("parse error");
+    assert_eq!(err.code, ErrorCode::Unauthorized);
+
+    let kind: String = sqlx::query_scalar("SELECT kind FROM users WHERE id = $1")
+        .bind(guest.user.id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch kind");
+    assert_eq!(kind, "guest");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn upgrade_me_enforces_auth_ip_rate_limit(pool: PgPool) {
+    let srv = spawn_server(pool.clone()).await;
+
+    let guest_resp = srv
+        .client
+        .post(format!("{}/api/v1/auth/guest", srv.base_url))
+        .json(&GuestLoginRequest {
+            display_name: "Guest RL".to_owned(),
+            device_label: "linux-desktop".to_owned(),
+            invite_code: Some(srv.static_invite.clone()),
+        })
+        .send()
+        .await
+        .expect("guest login");
+    assert_eq!(guest_resp.status(), StatusCode::CREATED);
+    let guest: AuthResponse = guest_resp.json().await.expect("parse guest");
+
+    let mut hit_rate_limit = false;
+    for _ in 0..12 {
+        let resp = srv
+            .client
+            .post(format!("{}/api/v1/me/upgrade", srv.base_url))
+            .bearer_auth(&guest.tokens.access_token)
+            .json(&UpgradeGuestRequest {
+                username: "rl_user".to_owned(),
+                password: "short".to_owned(),
+                display_name: None,
+            })
+            .send()
+            .await
+            .expect("send upgrade");
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            let err: ApiError = resp.json().await.expect("parse error");
+            assert_eq!(err.code, ErrorCode::RateLimited);
+            hit_rate_limit = true;
+            break;
+        }
+    }
+    assert!(
+        hit_rate_limit,
+        "expected upgrade_me to enforce IP rate limit"
+    );
+}

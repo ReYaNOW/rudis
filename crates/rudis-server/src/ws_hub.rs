@@ -17,7 +17,8 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use rudis_proto::{
     ApiError, CallKind, CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto,
-    ChatSyncSummary, ClientWsFrame, ErrorCode, ServerWsFrame, WsTicketResponse,
+    ChatSyncSummary, ClientWsFrame, ErrorCode, ServerWsFrame, WS_CAP_USER_UPDATED,
+    WsTicketResponse,
 };
 use sqlx::{PgConnection, PgPool, Row};
 use tokio::sync::{mpsc, watch};
@@ -113,6 +114,7 @@ struct TicketEntry {
 struct ConnEntry {
     user_id: Uuid,
     session_id: Uuid,
+    supports_user_updated: bool,
     tx: mpsc::Sender<ServerWsFrame>,
     close_tx: watch::Sender<Option<CloseReason>>,
     chats: HashSet<Uuid>,
@@ -223,7 +225,12 @@ impl WsHub {
     /// Registers a new connection in `user_conns` and updates presence refcount.
     ///
     /// Returns `(conn_id, rx, close_rx, became_online)`.
-    fn register_connection(&self, user_id: Uuid, session_id: Uuid) -> Option<RegisteredConn> {
+    fn register_connection(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        supports_user_updated: bool,
+    ) -> Option<RegisteredConn> {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
         let (close_tx, close_rx) = watch::channel(None);
@@ -235,6 +242,7 @@ impl WsHub {
                 ConnEntry {
                     user_id,
                     session_id,
+                    supports_user_updated,
                     tx,
                     close_tx,
                     chats: HashSet::new(),
@@ -312,6 +320,29 @@ impl WsHub {
                 .collect()
         };
         send_targets(targets, frame);
+    }
+
+    /// Publishes an ephemeral frame to all currently connected online users.
+    ///
+    /// `ServerWsFrame::UserUpdated` is gated on the `user_updated` capability so
+    /// older clients that do not recognize this variant are not disconnected.
+    pub async fn publish_global(&self, frame: ServerWsFrame) {
+        if matches!(frame, ServerWsFrame::UserUpdated { .. }) {
+            let targets: Vec<ConnTarget> = {
+                let Ok(guard) = self.inner.lock() else {
+                    return;
+                };
+                guard
+                    .connections
+                    .values()
+                    .filter(|c| c.supports_user_updated)
+                    .map(|c| (c.tx.clone(), c.close_tx.clone()))
+                    .collect()
+            };
+            send_targets(targets, frame);
+        } else {
+            self.broadcast_all(frame);
+        }
     }
 
     /// Publishes a chat frame to all subscribers of `chat_id`, optionally skipping one user.
@@ -476,6 +507,12 @@ impl EventHub for WsHub {
                     .collect()
             };
             send_targets(targets, frame);
+        })
+    }
+
+    fn publish_global(&self, frame: ServerWsFrame) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            WsHub::publish_global(self, frame).await;
         })
     }
 
@@ -714,10 +751,16 @@ async fn handle_close_reason(socket: &mut WebSocket, reason: CloseReason) {
     }
 }
 
+struct HelloPayload {
+    ticket: String,
+    cursors: BTreeMap<Uuid, i64>,
+    supports_user_updated: bool,
+}
+
 async fn recv_hello_frame(
     socket: &mut WebSocket,
     timeout: Duration,
-) -> Result<(String, BTreeMap<Uuid, i64>), (ErrorCode, &'static str)> {
+) -> Result<HelloPayload, (ErrorCode, &'static str)> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -738,7 +781,19 @@ async fn recv_hello_frame(
                 let parsed: ClientWsFrame = serde_json::from_str(&text)
                     .map_err(|_| (ErrorCode::BadRequest, "invalid JSON in hello frame"))?;
                 match parsed {
-                    ClientWsFrame::Hello { ticket, cursors } => return Ok((ticket, cursors)),
+                    ClientWsFrame::Hello {
+                        ticket,
+                        cursors,
+                        capabilities,
+                    } => {
+                        let supports_user_updated =
+                            capabilities.iter().any(|c| c == WS_CAP_USER_UPDATED);
+                        return Ok(HelloPayload {
+                            ticket,
+                            cursors,
+                            supports_user_updated,
+                        });
+                    }
                     _ => return Err((ErrorCode::BadRequest, "first frame must be hello")),
                 }
             }
@@ -1022,14 +1077,19 @@ fn parse_participant_state(raw: &str) -> CallParticipantState {
 async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     let hub = Arc::clone(&state.ws_hub);
 
-    // 1. Wait for Hello { ticket, cursors } within hello_timeout (5s).
-    let (ticket, cursors) = match recv_hello_frame(&mut socket, hub.config.hello_timeout).await {
+    // 1. Wait for Hello { ticket, cursors, capabilities } within hello_timeout (5s).
+    let hello = match recv_hello_frame(&mut socket, hub.config.hello_timeout).await {
         Ok(v) => v,
         Err((code, msg)) => {
             send_ws_error_and_close(&mut socket, code, msg).await;
             return;
         }
     };
+    let HelloPayload {
+        ticket,
+        cursors,
+        supports_user_updated,
+    } = hello;
 
     // 2. Consume single-use ticket & verify active session/user in Postgres.
     let Some((user_id, session_id)) = hub.consume_ticket(&ticket) else {
@@ -1049,7 +1109,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
 
     // 3. STRICT ORDERING: subscribe(buffer) BEFORE DB snapshot!
     let Some((conn_id, mut rx, mut close_rx, became_online)) =
-        hub.register_connection(user_id, session_id)
+        hub.register_connection(user_id, session_id, supports_user_updated)
     else {
         send_ws_error_and_close(&mut socket, ErrorCode::InternalError, "ws hub unavailable").await;
         return;
@@ -1398,7 +1458,8 @@ mod tests {
             .unwrap();
         let hub = Arc::new(WsHub::new(pool));
         let (user_id, session_id, chat_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let (conn_id, _rx, mut close_rx, _) = hub.register_connection(user_id, session_id).unwrap();
+        let (conn_id, _rx, mut close_rx, _) =
+            hub.register_connection(user_id, session_id, false).unwrap();
         hub.subscribe_conn_chats(conn_id, &[chat_id]);
 
         for seq in 1..=CONN_CHANNEL_CAPACITY {
@@ -1462,14 +1523,20 @@ mod tests {
         };
         let hub = Arc::new(WsHub::with_config(pool, cfg));
         let (user_a, user_b) = (Uuid::new_v4(), Uuid::new_v4());
-        let (_, mut obs_rx, _, _) = hub.register_connection(user_b, Uuid::new_v4()).unwrap();
-        let (conn_a1, _, _, _) = hub.register_connection(user_a, Uuid::new_v4()).unwrap();
+        let (_, mut obs_rx, _, _) = hub
+            .register_connection(user_b, Uuid::new_v4(), false)
+            .unwrap();
+        let (conn_a1, _, _, _) = hub
+            .register_connection(user_a, Uuid::new_v4(), false)
+            .unwrap();
 
         hub.unregister_connection(conn_a1);
         tokio::time::timeout(Duration::from_secs(2), sql_started.notified())
             .await
             .unwrap();
-        let (_, _, _, became_online) = hub.register_connection(user_a, Uuid::new_v4()).unwrap();
+        let (_, _, _, became_online) = hub
+            .register_connection(user_a, Uuid::new_v4(), false)
+            .unwrap();
         assert!(became_online);
         release_sql.notify_one();
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1479,5 +1546,38 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert!(hub.online_user_ids_sync().contains(&user_a));
+    }
+
+    #[tokio::test]
+    async fn publish_global_user_updated_only_targets_capable_connections() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = Arc::new(WsHub::new(pool));
+        let (_, mut legacy_rx, _, _) = hub
+            .register_connection(Uuid::new_v4(), Uuid::new_v4(), false)
+            .unwrap();
+        let (_, mut capable_rx, _, _) = hub
+            .register_connection(Uuid::new_v4(), Uuid::new_v4(), true)
+            .unwrap();
+
+        let updated = ServerWsFrame::UserUpdated {
+            user: rudis_proto::UserSummaryDto {
+                id: Uuid::new_v4(),
+                username: Some("alice".to_owned()),
+                display_name: "Alice".to_owned(),
+                kind: rudis_proto::UserKind::Registered,
+                online: true,
+                last_seen_at: None,
+            },
+        };
+        let hub_trait: Arc<dyn EventHub> = hub.clone();
+        hub_trait.publish_global(updated.clone()).await;
+
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(capable_rx.try_recv().ok(), Some(updated));
     }
 }

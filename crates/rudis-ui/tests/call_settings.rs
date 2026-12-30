@@ -460,14 +460,18 @@ fn settings_profile_guest_upgrade_form() {
     let submit = layout
         .upgrade_submit_rect
         .expect("guest upgrade submit button");
+    assert!(
+        layout.upgrade_confirm_password_rect.is_some(),
+        "confirm password input must be laid out for Guest"
+    );
 
-    // Negative case: empty username / short password must not emit UpgradeGuest.
+    // Negative case 1: empty username / short password must not emit UpgradeGuest.
     let (sx, sy) = rect_center(submit);
     let acts = click_at(&mut app, sx, sy);
     assert!(acts.is_empty());
     assert!(app.settings_modal().upgrade_error.is_some());
 
-    // Valid guest upgrade emits CoreCommand::UpgradeGuest.
+    // Negative case 2: missing or mismatched confirm password must not emit UpgradeGuest.
     app.settings_modal_mut()
         .upgrade_username
         .set_value("maks_new");
@@ -478,6 +482,33 @@ fn settings_profile_guest_upgrade_form() {
         .upgrade_display_name
         .set_value("Максим");
     let acts = click_at(&mut app, sx, sy);
+    assert!(
+        acts.is_empty(),
+        "empty confirm password must not emit UpgradeGuest"
+    );
+    assert_eq!(
+        app.settings_modal().upgrade_error.as_deref(),
+        Some("Пароли не совпадают")
+    );
+
+    app.settings_modal_mut()
+        .upgrade_confirm_password
+        .set_value("wrongpass999");
+    let acts = click_at(&mut app, sx, sy);
+    assert!(
+        acts.is_empty(),
+        "mismatched confirm password must not emit UpgradeGuest"
+    );
+    assert_eq!(
+        app.settings_modal().upgrade_error.as_deref(),
+        Some("Пароли не совпадают")
+    );
+
+    // Positive case: matching confirm password emits CoreCommand::UpgradeGuest.
+    app.settings_modal_mut()
+        .upgrade_confirm_password
+        .set_value("strongpass123");
+    let acts = click_at(&mut app, sx, sy);
     assert_eq!(
         acts,
         vec![UiAction::Core(CoreCommand::UpgradeGuest {
@@ -486,12 +517,24 @@ fn settings_profile_guest_upgrade_form() {
             display_name: Some("Максим".to_string()),
         })]
     );
+    assert!(app.settings_modal().upgrade_error.is_none());
 
-    // Negative case: registered user does NOT see the guest upgrade form.
+    // Transition to Registered clears all upgrade fields, hides form, and shows success banner.
     let reg_snap = base_snapshot(false, UserKind::Registered);
     app.apply_snapshot(reg_snap);
     let _ = render_once(&mut app);
-    assert!(app.settings_modal().layout().upgrade_submit_rect.is_none());
+    let modal = app.settings_modal();
+    assert!(modal.layout().upgrade_submit_rect.is_none());
+    assert!(modal.layout().upgrade_confirm_password_rect.is_none());
+    assert!(modal.upgrade_username.value().is_empty());
+    assert!(modal.upgrade_password.value().is_empty());
+    assert!(modal.upgrade_confirm_password.value().is_empty());
+    assert!(modal.upgrade_display_name.value().is_empty());
+    assert!(modal.upgrade_error.is_none());
+    assert_eq!(
+        modal.upgrade_success.as_deref(),
+        Some("Аккаунт зарегистрирован")
+    );
 }
 
 #[test]
