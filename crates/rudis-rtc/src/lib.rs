@@ -1,1 +1,612 @@
-//! LiveKit voice and video engine for Rudis.
+//! Dormant LiveKit voice and video engine for Rudis (Fallback O2: `rudis-media-worker` child
+//! process via `rudis-platform::ManagedChild`).
+//!
+//! Constructing [`LiveKitMediaEngine`] and calling `list_audio_inputs`, `list_audio_outputs`, or
+//! `list_cameras` never spawns `rudis-media-worker`, never initializes `LkRuntime`, and starts no
+//! WebRTC threads.
+
+pub mod audio;
+pub mod ipc;
+pub mod video;
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rudis_core::traits::{
+    BoxFuture, DeviceId, FrameSink, JoinParams, MediaDevice, MediaEngine, MediaEngineError,
+    MediaEvent, VoiceMode,
+};
+use rudis_platform::process::ManagedChild;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::audio::{MicTestSession, clamp_peer_gain};
+use crate::ipc::{
+    DEFAULT_SHM_SLOT_CAPACITY, DEFAULT_SHM_SLOT_COUNT, ShmVideoRing, WorkerCommand, WorkerEvent,
+    decode_json_line, encode_json_line,
+};
+use crate::video::{CameraPreviewSession, VideoFrameDoubleBuffer};
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const WORKER_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const SHM_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+#[derive(Clone, Debug, Default)]
+struct EngineConfig {
+    audio_in: Option<DeviceId>,
+    audio_out: Option<DeviceId>,
+    camera: Option<DeviceId>,
+    voice_mode: VoiceMode,
+    mic_muted: bool,
+    deafened: bool,
+    peer_volumes: HashMap<Uuid, f32>,
+    latest_token: Option<String>,
+}
+
+struct WorkerSession {
+    child: ManagedChild,
+    stdin: Option<ChildStdin>,
+    stop_flag: Arc<AtomicBool>,
+    stdout_thread: Option<JoinHandle<()>>,
+    shm_thread: Option<JoinHandle<()>>,
+    shm_path: PathBuf,
+}
+
+impl WorkerSession {
+    fn send_command(&mut self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(MediaEngineError::NotInRoom);
+        };
+        let line = encode_json_line(cmd)
+            .map_err(|err| MediaEngineError::OperationFailed(format!("IPC encode error: {err}")))?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|err| MediaEngineError::OperationFailed(format!("IPC write error: {err}")))
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.send_command(&WorkerCommand::Leave);
+        // Dropping stdin signals EOF to the worker's command loop.
+        let _ = self.stdin.take();
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = self.child.terminate(WORKER_GRACE_PERIOD);
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.shm_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.shm_path);
+    }
+}
+
+/// Dormant-by-default [`MediaEngine`] implementation backed by an isolated `rudis-media-worker`
+/// child process (Fallback O2).
+pub struct LiveKitMediaEngine {
+    event_tx: broadcast::Sender<MediaEvent>,
+    video_buffer: Arc<VideoFrameDoubleBuffer>,
+    config: Arc<Mutex<EngineConfig>>,
+    worker: Mutex<Option<WorkerSession>>,
+    mic_test: Mutex<Option<MicTestSession>>,
+    camera_preview: Mutex<Option<CameraPreviewSession>>,
+    worker_binary_override: Option<PathBuf>,
+}
+
+impl Default for LiveKitMediaEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveKitMediaEngine {
+    /// Construct a dormant media engine. Does not spawn any child process or WebRTC threads.
+    #[must_use]
+    pub fn new() -> Self {
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            event_tx,
+            video_buffer: Arc::new(VideoFrameDoubleBuffer::new()),
+            config: Arc::new(Mutex::new(EngineConfig::default())),
+            worker: Mutex::new(None),
+            mic_test: Mutex::new(None),
+            camera_preview: Mutex::new(None),
+            worker_binary_override: None,
+        }
+    }
+
+    /// Construct a dormant media engine with an explicit path to the `rudis-media-worker` binary.
+    #[must_use]
+    pub fn with_worker_binary(worker_binary: PathBuf) -> Self {
+        let mut engine = Self::new();
+        engine.worker_binary_override = Some(worker_binary);
+        engine
+    }
+
+    /// Returns `true` if the `rudis-media-worker` child process is currently active.
+    #[must_use]
+    pub fn is_worker_running(&self) -> bool {
+        self.worker.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Access the underlying zero-allocation video double buffer (for tests and integration).
+    #[must_use]
+    pub fn video_buffer(&self) -> Arc<VideoFrameDoubleBuffer> {
+        Arc::clone(&self.video_buffer)
+    }
+
+    /// Return the last clamped per-peer gain configured for `user_id` (defaults to `1.0`).
+    #[must_use]
+    pub fn peer_volume(&self, user_id: Uuid) -> f32 {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.peer_volumes.get(&user_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Return the latest Room JWT known to the engine (set by `join_room`, `refresh_token`, or
+    /// `RoomEvent::TokenRefreshed`).
+    #[must_use]
+    pub fn latest_token(&self) -> Option<String> {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.latest_token.clone())
+    }
+
+    fn resolve_worker_binary(&self) -> Result<PathBuf, MediaEngineError> {
+        if let Some(path) = &self.worker_binary_override {
+            if path.is_file() {
+                return Ok(path.clone());
+            }
+            return Err(MediaEngineError::Unavailable(format!(
+                "configured rudis-media-worker binary not found: {}",
+                path.display()
+            )));
+        }
+
+        let worker_name = if cfg!(windows) {
+            "rudis-media-worker.exe"
+        } else {
+            "rudis-media-worker"
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(worker_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+            // Cargo test binaries live under `<target>/debug/deps/`; the worker binary is one
+            // directory up in `<target>/debug/`.
+            if let Some(parent) = dir.parent() {
+                let parent_sibling = parent.join(worker_name);
+                if parent_sibling.is_file() {
+                    return Ok(parent_sibling);
+                }
+            }
+        }
+        Err(MediaEngineError::Unavailable(format!(
+            "{worker_name} binary not found next to executable"
+        )))
+    }
+
+    fn stop_local_previews(&self) {
+        if let Ok(mut guard) = self.mic_test.lock()
+            && let Some(mut session) = guard.take()
+        {
+            session.stop();
+        }
+        if let Ok(mut guard) = self.camera_preview.lock()
+            && let Some(mut session) = guard.take()
+        {
+            session.stop();
+        }
+    }
+
+    fn teardown_worker_and_buffers(&self) {
+        self.stop_local_previews();
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(session) = guard.take()
+        {
+            session.shutdown();
+        }
+        self.video_buffer.clear();
+    }
+
+    fn forward_to_worker(&self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
+        let Ok(mut guard) = self.worker.lock() else {
+            return Err(MediaEngineError::OperationFailed(
+                "worker mutex poisoned".to_string(),
+            ));
+        };
+        if let Some(session) = guard.as_mut() {
+            session.send_command(cmd)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LiveKitMediaEngine {
+    fn drop(&mut self) {
+        self.teardown_worker_and_buffers();
+    }
+}
+
+/// Validate [`JoinParams`] before allocating shared memory or spawning `rudis-media-worker`.
+pub fn validate_join_params(params: &JoinParams) -> Result<(), MediaEngineError> {
+    let url = params.url.trim();
+    if url.is_empty() {
+        return Err(MediaEngineError::InvalidArgument(
+            "LiveKit URL must not be empty".to_string(),
+        ));
+    }
+    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(MediaEngineError::InvalidArgument(
+            "LiveKit URL contains invalid whitespace or control characters".to_string(),
+        ));
+    }
+    let rest = if let Some(stripped) = url.strip_prefix("wss://") {
+        stripped
+    } else if let Some(stripped) = url.strip_prefix("ws://") {
+        stripped
+    } else {
+        return Err(MediaEngineError::InvalidArgument(format!(
+            "LiveKit URL must start with ws:// or wss://, got '{url}'"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(MediaEngineError::InvalidArgument(format!(
+            "LiveKit URL is missing host: '{url}'"
+        )));
+    }
+    if params.token.trim().is_empty() {
+        return Err(MediaEngineError::InvalidArgument(
+            "LiveKit token must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl MediaEngine for LiveKitMediaEngine {
+    fn list_audio_inputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+        audio::list_audio_inputs()
+    }
+
+    fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+        audio::list_audio_outputs()
+    }
+
+    fn list_cameras(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+        video::list_cameras()
+    }
+
+    fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.audio_in = device_id.clone();
+        }
+        self.forward_to_worker(&WorkerCommand::SetAudioInput { device_id })
+    }
+
+    fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.audio_out = device_id.clone();
+        }
+        self.forward_to_worker(&WorkerCommand::SetAudioOutput { device_id })
+    }
+
+    fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        let mut guard = self.mic_test.lock().map_err(|_| {
+            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+        })?;
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        let session = MicTestSession::start(device_id, self.event_tx.clone())?;
+        *guard = Some(session);
+        Ok(())
+    }
+
+    fn stop_mic_test(&self) -> Result<(), MediaEngineError> {
+        let mut guard = self.mic_test.lock().map_err(|_| {
+            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+        })?;
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        Ok(())
+    }
+
+    fn start_camera_preview(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        let mut guard = self.camera_preview.lock().map_err(|_| {
+            MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
+        })?;
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        let session = CameraPreviewSession::start(device_id, Arc::clone(&self.video_buffer))?;
+        *guard = Some(session);
+        Ok(())
+    }
+
+    fn stop_camera_preview(&self) -> Result<(), MediaEngineError> {
+        let mut guard = self.camera_preview.lock().map_err(|_| {
+            MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
+        })?;
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        self.video_buffer.clear();
+        Ok(())
+    }
+
+    fn join_room(&self, params: JoinParams) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+        Box::pin(async move {
+            validate_join_params(&params)?;
+            self.teardown_worker_and_buffers();
+
+            let worker_bin = self.resolve_worker_binary()?;
+            let shm_path = next_shm_path();
+            let shm_ring = ShmVideoRing::create(
+                shm_path.clone(),
+                DEFAULT_SHM_SLOT_COUNT,
+                DEFAULT_SHM_SLOT_CAPACITY,
+            )
+            .map_err(|err| {
+                MediaEngineError::OperationFailed(format!("failed to create video shm ring: {err}"))
+            })?;
+
+            let mut cmd = Command::new(&worker_bin);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            let mut child = ManagedChild::spawn(&mut cmd).map_err(|err| {
+                MediaEngineError::Unavailable(format!(
+                    "failed to spawn rudis-media-worker ({}): {err}",
+                    worker_bin.display()
+                ))
+            })?;
+
+            let stdin = child.take_stdin().ok_or_else(|| {
+                MediaEngineError::OperationFailed("worker stdin unavailable".to_string())
+            })?;
+            let stdout = child.take_stdout().ok_or_else(|| {
+                MediaEngineError::OperationFailed("worker stdout unavailable".to_string())
+            })?;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stdout_thread = spawn_stdout_reader(
+                stdout,
+                self.event_tx.clone(),
+                Arc::clone(&self.config),
+                Arc::clone(&stop_flag),
+            )?;
+            let shm_thread = spawn_shm_reader(
+                shm_ring,
+                Arc::clone(&self.video_buffer),
+                Arc::clone(&stop_flag),
+            )?;
+
+            let (voice_mode, mic_muted, deafened, peer_volumes) = {
+                let mut cfg = self.config.lock().map_err(|_| {
+                    MediaEngineError::OperationFailed("config mutex poisoned".to_string())
+                })?;
+                cfg.latest_token = Some(params.token.clone());
+                if params.audio_in.is_some() {
+                    cfg.audio_in = params.audio_in.clone();
+                }
+                if params.audio_out.is_some() {
+                    cfg.audio_out = params.audio_out.clone();
+                }
+                if params.camera.is_some() {
+                    cfg.camera = params.camera.clone();
+                }
+                (
+                    cfg.voice_mode,
+                    cfg.mic_muted,
+                    cfg.deafened,
+                    cfg.peer_volumes.clone(),
+                )
+            };
+
+            let mut session = WorkerSession {
+                child,
+                stdin: Some(stdin),
+                stop_flag,
+                stdout_thread: Some(stdout_thread),
+                shm_thread: Some(shm_thread),
+                shm_path: shm_path.clone(),
+            };
+
+            let join_cmd = WorkerCommand::Join {
+                url: params.url,
+                token: params.token,
+                local_user_id: params.local_user_id,
+                with_video: params.with_video,
+                audio_in: params.audio_in,
+                audio_out: params.audio_out,
+                camera: params.camera,
+                shm_path: shm_path.to_string_lossy().into_owned(),
+                voice_mode,
+                mic_muted,
+                deafened,
+            };
+            if let Err(err) = session.send_command(&join_cmd) {
+                session.shutdown();
+                return Err(err);
+            }
+
+            for (user_id, gain) in peer_volumes {
+                let _ = session.send_command(&WorkerCommand::SetPeerVolume { user_id, gain });
+            }
+
+            let mut guard = self.worker.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+            })?;
+            *guard = Some(session);
+            Ok(())
+        })
+    }
+
+    fn refresh_token(&self, token: String) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+        Box::pin(async move {
+            if token.trim().is_empty() {
+                return Err(MediaEngineError::InvalidArgument(
+                    "refreshed LiveKit token must not be empty".to_string(),
+                ));
+            }
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.latest_token = Some(token.clone());
+            }
+            self.forward_to_worker(&WorkerCommand::RefreshToken { token })
+        })
+    }
+
+    fn leave_room(&self) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+        Box::pin(async move {
+            self.teardown_worker_and_buffers();
+            Ok(())
+        })
+    }
+
+    fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.mic_muted = muted;
+        }
+        self.forward_to_worker(&WorkerCommand::SetMicMuted { muted })
+    }
+
+    fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.deafened = deafened;
+        }
+        self.forward_to_worker(&WorkerCommand::SetDeafened { deafened })
+    }
+
+    fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.voice_mode = mode;
+        }
+        self.forward_to_worker(&WorkerCommand::SetVoiceMode { mode })
+    }
+
+    fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
+        let clamped = clamp_peer_gain(gain);
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.peer_volumes.insert(user_id, clamped);
+        }
+        self.forward_to_worker(&WorkerCommand::SetPeerVolume {
+            user_id,
+            gain: clamped,
+        })
+    }
+
+    fn set_camera_enabled(
+        &self,
+        enabled: bool,
+        device_id: Option<DeviceId>,
+    ) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock()
+            && device_id.is_some()
+        {
+            cfg.camera = device_id.clone();
+        }
+        self.forward_to_worker(&WorkerCommand::SetCameraEnabled { enabled, device_id })
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn poll_video_frames(&self, sink: &mut dyn FrameSink) {
+        self.video_buffer.poll(sink);
+    }
+}
+
+fn next_shm_path() -> PathBuf {
+    let dir = rudis_platform::dirs::cache_dir().join("rtc-shm");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        return dir.join(format!("rudis-rtc-{}.shm", Uuid::new_v4()));
+    }
+    std::env::temp_dir().join(format!("rudis-rtc-{}.shm", Uuid::new_v4()))
+}
+
+fn spawn_stdout_reader(
+    stdout: std::process::ChildStdout,
+    event_tx: broadcast::Sender<MediaEvent>,
+    config: Arc<Mutex<EngineConfig>>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, MediaEngineError> {
+    thread::Builder::new()
+        .name("rudis-rtc-ipc-reader".to_string())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while !stop_flag.load(Ordering::Acquire) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => match decode_json_line::<WorkerEvent>(&line) {
+                        Ok(WorkerEvent::TokenRefreshed { token }) => {
+                            if let Ok(mut cfg) = config.lock() {
+                                cfg.latest_token = Some(token);
+                            }
+                        }
+                        Ok(ev) => {
+                            if let Some(media_event) = ev.into_media_event() {
+                                let _ = event_tx.send(media_event);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!("ignoring malformed worker IPC line: {err}");
+                        }
+                    },
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|err| {
+            MediaEngineError::OperationFailed(format!("failed to spawn IPC reader thread: {err}"))
+        })
+}
+
+fn spawn_shm_reader(
+    mut shm_ring: ShmVideoRing,
+    video_buffer: Arc<VideoFrameDoubleBuffer>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, MediaEngineError> {
+    thread::Builder::new()
+        .name("rudis-rtc-shm-reader".to_string())
+        .spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                if let Err(err) = shm_ring.read_new_frames(|meta, payload| {
+                    let _ =
+                        video_buffer.write_premul_rgba(meta.slot, meta.width, meta.height, payload);
+                }) {
+                    tracing::debug!("shm video ring read warning: {err}");
+                }
+                thread::sleep(SHM_POLL_INTERVAL);
+            }
+        })
+        .map_err(|err| {
+            MediaEngineError::OperationFailed(format!("failed to spawn shm reader thread: {err}"))
+        })
+}

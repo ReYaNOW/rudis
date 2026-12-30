@@ -1,0 +1,372 @@
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
+
+use rudis_core::traits::{
+    FrameSink, JoinParams, MediaEngine, MediaEngineError, UiVideoFrame, VideoSlot, VoiceMode,
+};
+use rudis_rtc::LiveKitMediaEngine;
+use rudis_rtc::audio::{
+    PTT_HOLD_MS, VAD_HOLD_MS, VoiceGate, apply_peer_gain_i16, clamp_peer_gain, mix_streams_48k,
+    soft_clip,
+};
+use rudis_rtc::ipc::{IpcError, SHM_HEADER_SIZE, ShmVideoRing, WorkerCommand, decode_json_line};
+use rudis_rtc::video::{
+    DropOldestFrameQueue, I420Planes, MAX_FRAME_QUEUE_DEPTH, VideoFrameDoubleBuffer,
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+struct RecordingSink {
+    frames: Vec<(VideoSlot, u64, u32, u32, usize, [u8; 4])>,
+}
+
+impl FrameSink for RecordingSink {
+    fn on_frame(&mut self, frame: &UiVideoFrame) {
+        let first_pixel = [
+            frame.premul_rgba[0],
+            frame.premul_rgba[1],
+            frame.premul_rgba[2],
+            frame.premul_rgba[3],
+        ];
+        self.frames.push((
+            frame.slot,
+            frame.version,
+            frame.width,
+            frame.height,
+            frame.premul_rgba.as_ptr() as usize,
+            first_pixel,
+        ));
+    }
+}
+
+#[test]
+fn dormant_construction_and_device_enum_never_init_runtime() {
+    let engine = LiveKitMediaEngine::new();
+    assert!(
+        !engine.is_worker_running(),
+        "new engine must remain dormant without spawning worker"
+    );
+
+    let inputs = engine.list_audio_inputs();
+    let outputs = engine.list_audio_outputs();
+    let cameras = engine.list_cameras();
+    assert!(inputs.is_ok(), "list_audio_inputs failed: {inputs:?}");
+    assert!(outputs.is_ok(), "list_audio_outputs failed: {outputs:?}");
+    assert!(cameras.is_ok(), "list_cameras failed: {cameras:?}");
+    assert!(
+        !engine.is_worker_running(),
+        "device enumeration must not spawn rudis-media-worker"
+    );
+}
+
+#[test]
+fn vad_threshold_and_ptt_hold_state_machine() {
+    let loud = vec![16_000_i16; 480];
+    let quiet = vec![10_i16; 480];
+
+    let mut vad = VoiceGate::new(VoiceMode::Vad {
+        threshold_db: -30.0,
+    });
+    assert!(!vad.evaluate_at_ms(&quiet, 0).transmitting);
+
+    let active = vad.evaluate_at_ms(&loud, 100);
+    assert!(active.transmitting);
+    assert!(active.db > -30.0);
+
+    // Within 250 ms hold window -> stays open.
+    assert!(
+        vad.evaluate_at_ms(&quiet, 100 + VAD_HOLD_MS - 1)
+            .transmitting
+    );
+    // At exact 250 ms hold expiry -> closes.
+    assert!(!vad.evaluate_at_ms(&quiet, 100 + VAD_HOLD_MS).transmitting);
+
+    let mut ptt = VoiceGate::new(VoiceMode::PushToTalk { active: false });
+    assert!(!ptt.evaluate_at_ms(&loud, 0).transmitting);
+
+    ptt.set_mode(VoiceMode::PushToTalk { active: true });
+    assert!(ptt.evaluate_at_ms(&quiet, 500).transmitting);
+
+    ptt.set_mode(VoiceMode::PushToTalk { active: false });
+    // Within 150 ms PTT hold -> stays open.
+    assert!(
+        ptt.evaluate_at_ms(&quiet, 500 + PTT_HOLD_MS - 1)
+            .transmitting
+    );
+    // At exact 150 ms PTT hold expiry -> closes.
+    assert!(!ptt.evaluate_at_ms(&quiet, 500 + PTT_HOLD_MS).transmitting);
+}
+
+#[test]
+fn peer_volume_clamps_0_to_2_with_soft_clip() {
+    assert_eq!(clamp_peer_gain(-1.0), 0.0);
+    assert_eq!(clamp_peer_gain(0.0), 0.0);
+    assert_eq!(clamp_peer_gain(1.5), 1.5);
+    assert_eq!(clamp_peer_gain(5.0), 2.0);
+    assert_eq!(clamp_peer_gain(f32::NAN), 1.0);
+
+    // Soft clip is transparent below knee and monotonically bounded below 1.0 above knee.
+    assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
+    let c1 = soft_clip(1.2);
+    let c2 = soft_clip(1.8);
+    assert!(c1 > 0.85 && c1 < 1.0);
+    assert!(c2 > c1 && c2 <= 1.0);
+
+    let mut out_muted = Vec::new();
+    apply_peer_gain_i16(&[20_000, -20_000], -0.5, &mut out_muted);
+    assert_eq!(out_muted, vec![0, 0]);
+
+    let mut out_boost = Vec::new();
+    let mut out_over = Vec::new();
+    apply_peer_gain_i16(&[24_000, -24_000], 2.0, &mut out_boost);
+    apply_peer_gain_i16(&[24_000, -24_000], 9.0, &mut out_over);
+    assert_eq!(out_boost, out_over, "gain > 2.0 must clamp to 2.0");
+    assert!(out_boost[0] > 28_000 && out_boost[0] < i16::MAX);
+    assert!(out_boost[1] < -28_000 && out_boost[1] > i16::MIN);
+
+    let mut mixed = Vec::new();
+    mix_streams_48k(&[(&[20_000], 2.0), (&[20_000], 2.0)], &mut mixed);
+    assert_eq!(mixed.len(), 1);
+    assert!(mixed[0] > 30_000);
+
+    let engine = LiveKitMediaEngine::new();
+    let peer = Uuid::new_v4();
+    engine.set_peer_volume(peer, 3.5).expect("set_peer_volume");
+    assert_eq!(engine.peer_volume(peer), 2.0);
+}
+
+#[test]
+fn i420_to_premul_rgba_double_buffer_zero_alloc_poll() {
+    let db = VideoFrameDoubleBuffer::new();
+    let slot = VideoSlot::Remote(Uuid::new_v4());
+    let (w, h) = (4_u32, 4_u32);
+
+    // Frame 1: Y=235, U=128, V=128 -> near-white opaque RGBA (255, 255, 255, 255).
+    let y1 = vec![235_u8; (w * h) as usize];
+    let u1 = vec![128_u8; ((w / 2) * (h / 2)) as usize];
+    let v1 = vec![128_u8; ((w / 2) * (h / 2)) as usize];
+    let planes1 = I420Planes {
+        width: w,
+        height: h,
+        y: &y1,
+        stride_y: w as usize,
+        u: &u1,
+        stride_u: (w / 2) as usize,
+        v: &v1,
+        stride_v: (w / 2) as usize,
+    };
+    let ver1 = db.write_i420(slot, &planes1).expect("write frame 1");
+    assert_eq!(ver1, 1);
+
+    let mut sink = RecordingSink::default();
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(sink.frames[0].1, 1);
+    assert_eq!(sink.frames[0].5, [255, 255, 255, 255]);
+    let ptr1 = sink.frames[0].4;
+
+    // Polling again with no new frame delivers nothing.
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 1);
+
+    // Frame 2: Y=16, U=128, V=128 -> pure black opaque RGBA (0, 0, 0, 255).
+    let y2 = vec![16_u8; (w * h) as usize];
+    let planes2 = I420Planes {
+        width: w,
+        height: h,
+        y: &y2,
+        stride_y: w as usize,
+        u: &u1,
+        stride_u: (w / 2) as usize,
+        v: &v1,
+        stride_v: (w / 2) as usize,
+    };
+    let ver2 = db.write_i420(slot, &planes2).expect("write frame 2");
+    assert_eq!(ver2, 2);
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(sink.frames[1].1, 2);
+    assert_eq!(sink.frames[1].5, [0, 0, 0, 255]);
+    let ptr2 = sink.frames[1].4;
+
+    // Frame 3: reuses the swapped-back first Arc<[u8]> buffer with zero reallocation!
+    let ver3 = db.write_i420(slot, &planes1).expect("write frame 3");
+    assert_eq!(ver3, 3);
+    db.poll(&mut sink);
+    assert_eq!(sink.frames.len(), 3);
+    assert_eq!(sink.frames[2].1, 3);
+    assert_eq!(
+        sink.frames[2].4, ptr1,
+        "third frame must reuse first buffer pointer without reallocating"
+    );
+    assert_ne!(
+        ptr1, ptr2,
+        "double buffer must alternate two backing buffers"
+    );
+
+    // Verify bounded drop-oldest 2-frame queue semantics.
+    let mut queue = DropOldestFrameQueue::new(MAX_FRAME_QUEUE_DEPTH);
+    assert!(!queue.push(1_u32));
+    assert!(!queue.push(2_u32));
+    assert!(queue.push(3_u32));
+    assert_eq!(queue.dropped_count(), 1);
+    assert_eq!(queue.pop(), Some(2));
+    assert_eq!(queue.pop(), Some(3));
+    assert_eq!(queue.pop(), None);
+}
+
+#[tokio::test]
+async fn leave_room_when_idle_is_idempotent_and_clears_buffers() {
+    let engine = LiveKitMediaEngine::new();
+    let buf: Arc<VideoFrameDoubleBuffer> = engine.video_buffer();
+    let rgba = vec![255_u8; 4 * 4 * 4];
+    assert!(
+        buf.write_premul_rgba(VideoSlot::LocalPreview, 4, 4, &rgba)
+            .is_some()
+    );
+    assert_eq!(buf.slot_count(), 1);
+
+    engine.leave_room().await.expect("first idle leave_room");
+    assert_eq!(buf.slot_count(), 0, "leave_room must clear video buffers");
+    assert!(!engine.is_worker_running());
+
+    // Second call while still idle is idempotent.
+    engine.leave_room().await.expect("second idle leave_room");
+    assert_eq!(buf.slot_count(), 0);
+}
+
+#[tokio::test]
+async fn invalid_join_url_returns_clean_error() {
+    let engine = LiveKitMediaEngine::new();
+    let bad_urls = [
+        "",
+        "http://example.com",
+        "https://livekit.example.com",
+        "ws://",
+        "wss://bad host/path",
+    ];
+
+    for bad in bad_urls {
+        let params = JoinParams {
+            url: bad.to_string(),
+            token: "test-jwt-token".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: None,
+            audio_out: None,
+            camera: None,
+        };
+        let err = engine
+            .join_room(params)
+            .await
+            .expect_err(&format!("URL '{bad}' must be rejected"));
+        assert!(
+            matches!(err, MediaEngineError::InvalidArgument(_)),
+            "expected InvalidArgument for '{bad}', got {err:?}"
+        );
+        assert!(
+            !engine.is_worker_running(),
+            "invalid URL must be rejected before spawning worker"
+        );
+    }
+
+    // Empty token must also be rejected cleanly.
+    let empty_token = JoinParams {
+        url: "wss://livekit.example.com".to_string(),
+        token: "   ".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+    };
+    let err = engine
+        .join_room(empty_token)
+        .await
+        .expect_err("empty token must be rejected");
+    assert!(matches!(err, MediaEngineError::InvalidArgument(_)));
+    assert!(!engine.is_worker_running());
+}
+
+#[test]
+fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
+    let path = std::env::temp_dir().join(format!("rudis-rtc-test-{}.shm", Uuid::new_v4()));
+    let mut owner = ShmVideoRing::create(path.clone(), 2, 64).expect("create shm ring");
+    let mut writer = ShmVideoRing::open(&path).expect("open shm ring");
+
+    let peer = Uuid::new_v4();
+    let payload: Vec<u8> = (0..16_u8).collect();
+    writer
+        .write_frame(VideoSlot::Remote(peer), 2, 2, &payload)
+        .expect("write 2x2 frame");
+
+    let mut seen = Vec::new();
+    let count = owner
+        .read_new_frames(|meta, bytes| {
+            seen.push((meta, bytes.to_vec()));
+        })
+        .expect("read valid frame");
+    assert_eq!(count, 1);
+    assert_eq!(seen[0].0.slot, VideoSlot::Remote(peer));
+    assert_eq!(seen[0].0.width, 2);
+    assert_eq!(seen[0].0.height, 2);
+    assert_eq!(seen[0].1, payload);
+
+    // Oversized frame exceeding slot capacity (64 bytes) is rejected cleanly.
+    let big = vec![0_u8; 8 * 8 * 4];
+    let err = writer
+        .write_frame(VideoSlot::LocalPreview, 8, 8, &big)
+        .expect_err("oversized frame must fail");
+    assert!(matches!(err, IpcError::FrameTooLarge { .. }));
+
+    // Corrupt slot 1 header directly with impossible dimensions (u32::MAX x u32::MAX) and commit.
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open shm for corruption test");
+        let slot1_offset = (SHM_HEADER_SIZE + (48 + 64)) as u64;
+        f.seek(SeekFrom::Start(slot1_offset)).expect("seek slot 1");
+        let mut bad_hdr = [0_u8; 48];
+        bad_hdr[0..8].copy_from_slice(&3_u64.to_le_bytes()); // seq_before (odd)
+        bad_hdr[8..12].copy_from_slice(&0_u32.to_le_bytes()); // LocalPreview
+        bad_hdr[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow width
+        bad_hdr[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow height
+        bad_hdr[20..24].copy_from_slice(&64_u32.to_le_bytes()); // payload_len
+        bad_hdr[40..48].copy_from_slice(&4_u64.to_le_bytes()); // seq_after (even)
+        f.write_all(&bad_hdr).expect("write corrupt slot header");
+        f.flush().expect("flush");
+    }
+    let err = owner
+        .read_new_frames(|_, _| {})
+        .expect_err("corrupt frame dimensions must be rejected");
+    assert!(matches!(err, IpcError::CorruptFrame(_)));
+
+    // Corrupt global magic and verify open() rejects it.
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open shm for magic corruption");
+        f.seek(SeekFrom::Start(0)).expect("seek 0");
+        f.write_all(b"BAD!").expect("write bad magic");
+        f.flush().expect("flush");
+    }
+    assert!(matches!(
+        ShmVideoRing::open(&path),
+        Err(IpcError::CorruptHeader(_))
+    ));
+
+    // Dropping owner removes the shm file from disk.
+    drop(owner);
+    drop(writer);
+    assert!(!path.exists(), "owner drop must delete shm file");
+
+    // Oversized IPC JSON line is rejected.
+    let huge_line = "x".repeat(70 * 1024);
+    assert!(matches!(
+        decode_json_line::<WorkerCommand>(&huge_line),
+        Err(IpcError::LineTooLarge(_))
+    ));
+}
