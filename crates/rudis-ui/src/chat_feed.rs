@@ -154,7 +154,9 @@ pub struct ChatFeedState {
     visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
     requested_attachments: HashSet<Uuid>,
-    in_flight_uploads: HashMap<Uuid, usize>,
+    in_flight_uploads: usize,
+    last_seen_pending_uploads: usize,
+    last_status_banner: Option<String>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -195,7 +197,9 @@ impl ChatFeedState {
             visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
             requested_attachments: HashSet::new(),
-            in_flight_uploads: HashMap::new(),
+            in_flight_uploads: 0,
+            last_seen_pending_uploads: 0,
+            last_status_banner: None,
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
@@ -217,7 +221,7 @@ impl ChatFeedState {
         let composer_active = self.composer.tick_animations(dt_secs);
         let mut gif_frame_changed = false;
         if dt_secs.is_finite() && dt_secs > 0.0 && !self.visible_animated_gifs.is_empty() {
-            let dt_ms = (dt_secs * 1000.0).min(500.0);
+            let dt_ms = (dt_secs * 1000.0).min(1000.0);
             const MAX_STEPS_PER_TICK: usize = 8;
             for att_id in &self.visible_animated_gifs {
                 let Some(anim) = self.gif_anims.get_mut(att_id) else {
@@ -365,8 +369,16 @@ impl ChatFeedState {
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
-        self.in_flight_uploads.clear();
-        if self.last_chat_id != snapshot.selected_chat_id {
+        let pending_len = snapshot.selected_chat_id.map_or(0, |chat_id| {
+            snapshot
+                .pending_uploads
+                .iter()
+                .filter(|a| a.chat_id == chat_id)
+                .count()
+        });
+        let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
+        if chat_changed {
+            self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
             self.last_load_older_seq = None;
             self.reply_to = None;
@@ -382,8 +394,18 @@ impl ChatFeedState {
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
         } else {
+            let error_arrived = snapshot.status_banner.is_some()
+                && snapshot.status_banner != self.last_status_banner;
+            if error_arrived || (pending_len == 0 && self.last_seen_pending_uploads > 0) {
+                self.in_flight_uploads = 0;
+            } else if pending_len > self.last_seen_pending_uploads {
+                let delta = pending_len - self.last_seen_pending_uploads;
+                self.in_flight_uploads = self.in_flight_uploads.saturating_sub(delta);
+            }
             self.prune_evicted_decoded_textures(snapshot);
         }
+        self.last_seen_pending_uploads = pending_len;
+        self.last_status_banner = snapshot.status_banner.clone();
         let Some(chat_id) = snapshot.selected_chat_id else {
             return;
         };
@@ -433,7 +455,9 @@ impl ChatFeedState {
         self.hovered_file_id = None;
         self.last_chat_id = None;
         self.last_load_older_seq = None;
-        self.in_flight_uploads.clear();
+        self.in_flight_uploads = 0;
+        self.last_seen_pending_uploads = 0;
+        self.last_status_banner = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
         self.gif_anims.clear();
@@ -555,15 +579,14 @@ impl ChatFeedState {
                 .iter()
                 .filter(|a| a.chat_id == chat_id)
                 .count();
-            let in_flight = self.in_flight_uploads.get(&chat_id).copied().unwrap_or(0);
-            if pending_count.saturating_add(in_flight) >= MAX_ATTACHMENTS_PER_MSG {
+            if pending_count.saturating_add(self.in_flight_uploads) >= MAX_ATTACHMENTS_PER_MSG {
                 self.local_error = Some(format!(
                     "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
                 ));
                 return (actions, outcome);
             }
             self.local_error = None;
-            *self.in_flight_uploads.entry(chat_id).or_insert(0) += 1;
+            self.in_flight_uploads = self.in_flight_uploads.saturating_add(1);
             actions.push(UiAction::Core(CoreCommand::UploadAttachment {
                 chat_id,
                 filename: filename.clone(),
@@ -1074,7 +1097,7 @@ impl ChatFeedState {
         if body.is_empty() && att_ids.is_empty() {
             return;
         }
-        self.in_flight_uploads.remove(&chat_id);
+        self.in_flight_uploads = 0;
         actions.push(UiAction::Core(CoreCommand::SendMessage {
             chat_id,
             body,
@@ -2146,5 +2169,109 @@ mod tests {
             "expected local error mentioning limit 10, got {:?}",
             feed.local_error
         );
+    }
+
+    #[test]
+    fn in_flight_uploads_decrements_by_delta_and_still_blocks_eleventh() {
+        let chat_id = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+
+        feed.sync_from_snapshot(&snapshot);
+
+        // Queue MAX_ATTACHMENTS_PER_MSG (10) uploads before any complete.
+        for i in 0..MAX_ATTACHMENTS_PER_MSG {
+            let (actions, _) = feed.handle_event(
+                &UiInputEvent::FilePicked {
+                    target_chat_id: Some(chat_id),
+                    mode: FilePickMode::File,
+                    filename: format!("f{i}.txt"),
+                    mime_type: "text/plain".to_string(),
+                    bytes: vec![1],
+                },
+                &snapshot,
+                &mut ts,
+                area,
+                viewport,
+            );
+            assert_eq!(actions.len(), 1, "upload {i} should be accepted");
+        }
+        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG);
+
+        // 1st upload finishes: pending_uploads becomes 1, so in_flight must drop from 10 to 9.
+        snapshot.pending_uploads.push(AttachmentDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            uploader_id,
+            kind: AttachmentKind::File,
+            original_filename: "f0.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 1,
+            width: None,
+            height: None,
+            thumbhash: None,
+            created_at: chrono::Utc::now(),
+        });
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG - 1);
+        assert_eq!(feed.last_seen_pending_uploads, 1);
+
+        // 11th attachment must still be rejected (1 pending + 9 in-flight == 10).
+        let (actions_over, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_id),
+                mode: FilePickMode::File,
+                filename: "eleventh.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                bytes: vec![2],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions_over.is_empty(),
+            "11th attachment must still be rejected while 9 remain in flight"
+        );
+
+        // An upload error banner resets in_flight_uploads so the user isn't stuck.
+        snapshot.status_banner = Some("Failed to upload attachment".to_string());
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads, 0);
+    }
+
+    #[test]
+    fn tick_animations_advances_1000ms_gif_in_single_tick() {
+        let mut feed = ChatFeedState::new();
+        let att_id = Uuid::new_v4();
+        feed.gif_anims.insert(
+            att_id,
+            GifAnimState {
+                frame_idx: 0,
+                elapsed_ms: 0.0,
+                uploaded_frame_idx: Some(0),
+                frame_delays: vec![1000, 1000],
+            },
+        );
+        feed.visible_animated_gifs.insert(att_id);
+
+        assert_eq!(
+            feed.next_animation_wake(),
+            Some(std::time::Duration::from_millis(1000))
+        );
+        assert!(
+            feed.tick_animations(1.0),
+            "1.0s tick must advance a 1000ms GIF frame in a single step"
+        );
+        let anim = feed.gif_anims.get(&att_id).expect("gif anim must exist");
+        assert_eq!(anim.frame_idx, 1);
     }
 }

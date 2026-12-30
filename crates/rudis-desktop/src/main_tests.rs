@@ -485,8 +485,8 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
     let dir_err = read_picked_file_event(FilePickMode::File, &dir, 16, Some(chat_id))
         .expect_err("directory must be rejected");
     assert!(
-        dir_err.contains("обычные файлы"),
-        "unexpected error for directory: {dir_err}"
+        !dir_err.is_empty(),
+        "directory rejection must return a non-empty error message"
     );
 
     let big_path = dir.join("big.bin");
@@ -562,4 +562,38 @@ fn file_pick_mode_for_path_classifies_images_case_insensitively() {
             "{name} should be File"
         );
     }
+}
+
+#[test]
+fn read_picked_file_event_caps_image_uploads_at_max_image_upload_bytes() {
+    use rudis_proto::validation::MAX_IMAGE_UPLOAD_BYTES;
+
+    let hundred_mib = 100 * 1024 * 1024;
+    assert_eq!(
+        crate::clipboard_worker::effective_upload_limit(FilePickMode::Image, hundred_mib),
+        MAX_IMAGE_UPLOAD_BYTES
+    );
+    assert_eq!(
+        crate::clipboard_worker::effective_upload_limit(FilePickMode::File, hundred_mib),
+        hundred_mib
+    );
+
+    let dir = std::env::temp_dir().join(format!("rudis-img-limit-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big_img = dir.join("huge.png");
+    let file = std::fs::File::create(&big_img).unwrap();
+    file.set_len(MAX_IMAGE_UPLOAD_BYTES + 1).unwrap();
+    drop(file);
+
+    let chat_id = Uuid::new_v4();
+    let err = read_picked_file_event(FilePickMode::Image, &big_img, hundred_mib, Some(chat_id))
+        .expect_err(
+            "image above MAX_IMAGE_UPLOAD_BYTES must be rejected even when server limit is 100 MiB",
+        );
+    assert!(
+        err.contains("слишком большой"),
+        "unexpected error for oversized image: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

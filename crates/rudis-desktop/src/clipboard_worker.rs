@@ -72,12 +72,25 @@ pub(crate) fn format_attachment_limit(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn effective_upload_limit(mode: FilePickMode, max_attachment_bytes: u64) -> u64 {
+    match mode {
+        FilePickMode::Image => max_attachment_bytes.min(MAX_IMAGE_UPLOAD_BYTES),
+        FilePickMode::File => max_attachment_bytes,
+    }
+}
+
 pub(crate) fn read_picked_file_event(
     mode: FilePickMode,
     path: &Path,
     max_attachment_bytes: u64,
     target_chat_id: Option<Uuid>,
 ) -> Result<DesktopUserEvent, String> {
+    let pre_meta =
+        std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
+    if !pre_meta.is_file() {
+        return Err("Можно прикреплять только обычные файлы".to_string());
+    }
+    let effective_limit = effective_upload_limit(mode, max_attachment_bytes);
     let file =
         std::fs::File::open(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
     let meta = file
@@ -87,23 +100,22 @@ pub(crate) fn read_picked_file_event(
         return Err("Можно прикреплять только обычные файлы".to_string());
     }
     let size = meta.len();
-    if size > max_attachment_bytes {
+    if size > effective_limit {
         return Err(format!(
             "Файл слишком большой ({} байт; лимит сервера — {})",
             size,
-            format_attachment_limit(max_attachment_bytes)
+            format_attachment_limit(effective_limit)
         ));
     }
-    let mut bytes =
-        Vec::with_capacity(usize::try_from(size.min(max_attachment_bytes)).unwrap_or(0));
-    file.take(max_attachment_bytes.saturating_add(1))
+    let mut bytes = Vec::with_capacity(usize::try_from(size.min(effective_limit)).unwrap_or(0));
+    file.take(effective_limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
-    if bytes.len() as u64 > max_attachment_bytes {
+    if bytes.len() as u64 > effective_limit {
         return Err(format!(
             "Файл слишком большой ({} байт; лимит сервера — {})",
             bytes.len(),
-            format_attachment_limit(max_attachment_bytes)
+            format_attachment_limit(effective_limit)
         ));
     }
     let filename = path
@@ -146,7 +158,7 @@ pub(crate) fn encode_clipboard_image_event(
     }
     let bytes = rudis_platform::encode_rgba_to_png(width, height, rgba)
         .map_err(|err| format!("Не удалось закодировать изображение: {err}"))?;
-    let image_limit = max_attachment_bytes.min(MAX_IMAGE_UPLOAD_BYTES);
+    let image_limit = effective_upload_limit(FilePickMode::Image, max_attachment_bytes);
     if bytes.len() as u64 > image_limit {
         return Err(format!(
             "Изображение из буфера слишком большое ({} байт; лимит сервера — {})",
