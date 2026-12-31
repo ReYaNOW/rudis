@@ -150,6 +150,7 @@ mod tests {
                 audio_in: Some("mic-1".to_string()),
                 audio_out: Some("spk-1".to_string()),
                 camera: Some("cam-1".to_string()),
+                ai_noise_suppression: true,
             })
             .await
             .unwrap();

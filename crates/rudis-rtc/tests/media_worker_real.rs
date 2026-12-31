@@ -199,6 +199,7 @@ fn real_media_worker_join_shm_validation_idle_screen_share_and_clean_leave() {
         deafened: false,
         input_gain: 1.0,
         master_output_volume: 1.0,
+        ai_noise_suppression: true,
     });
     match worker.recv_event(EVENT_TIMEOUT) {
         WorkerEvent::Error { message } => {
@@ -229,6 +230,7 @@ fn real_media_worker_join_shm_validation_idle_screen_share_and_clean_leave() {
         deafened: false,
         input_gain: 1.0,
         master_output_volume: 1.0,
+        ai_noise_suppression: true,
     });
     match worker.recv_event(EVENT_TIMEOUT) {
         WorkerEvent::Error { message } => {

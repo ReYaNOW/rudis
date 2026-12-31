@@ -1036,17 +1036,17 @@ pub(crate) fn flat_btn(
     }
 }
 
-struct ToggleRowView<'a> {
-    label_x: f32,
-    sw: Rect,
-    label: &'a str,
-    enabled: bool,
-    hovered: bool,
-    pressed: bool,
-    scale: f32,
+pub(crate) struct ToggleRowView<'a> {
+    pub(crate) label_x: f32,
+    pub(crate) sw: Rect,
+    pub(crate) label: &'a str,
+    pub(crate) enabled: bool,
+    pub(crate) hovered: bool,
+    pub(crate) pressed: bool,
+    pub(crate) scale: f32,
 }
 
-fn draw_toggle_row(list: &mut DrawList, ts: &mut TextSystem, view: ToggleRowView<'_>) {
+pub(crate) fn draw_toggle_row(list: &mut DrawList, ts: &mut TextSystem, view: ToggleRowView<'_>) {
     let ToggleRowView {
         label_x,
         sw,

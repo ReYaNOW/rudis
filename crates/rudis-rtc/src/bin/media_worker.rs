@@ -299,6 +299,7 @@ async fn run_worker() {
                         deafened,
                         input_gain,
                         master_output_volume,
+                        ai_noise_suppression,
                     }) => {
                         room_events = None;
                         if let Some(prev) = active_call.take() {
@@ -317,6 +318,7 @@ async fn run_worker() {
                             deafened,
                             input_gain,
                             master_output_volume,
+                            ai_noise_suppression,
                         };
                         match start_call(cfg).await {
                             Ok((call, rx)) => {
@@ -591,6 +593,7 @@ struct JoinConfig {
     deafened: bool,
     input_gain: f32,
     master_output_volume: f32,
+    ai_noise_suppression: bool,
 }
 
 struct ConnectConfig<'a> {
@@ -722,6 +725,7 @@ async fn start_call(
         deafened,
         input_gain,
         master_output_volume,
+        ai_noise_suppression,
     } = cfg;
     let shm_ring = ShmVideoRing::open(Path::new(&shm_path))
         .map_err(|err| format!("failed to open shm video ring '{shm_path}': {err}"))?;
@@ -733,6 +737,7 @@ async fn start_call(
         deafened,
         input_gain,
         master_output_volume,
+        ai_noise_suppression,
     ));
     let audio_metrics = Arc::new(AudioIoMetrics::new());
     let connected = connect_and_publish(ConnectConfig {
@@ -834,6 +839,9 @@ async fn handle_runtime_command(
         }
         WorkerCommand::SetMasterOutputVolume { gain } => {
             call.audio_state.set_master_output_volume(gain);
+        }
+        WorkerCommand::SetAiNoiseSuppression { enabled } => {
+            call.audio_state.set_ai_noise_suppression(enabled);
         }
         WorkerCommand::SetPeerVolume { user_id, gain } => {
             if let Ok(mut mixer) = call.audio_state.rx_mixer.lock() {
@@ -1510,6 +1518,7 @@ mod tests {
                     false,
                     1.0,
                     1.0,
+                    true,
                 )),
                 audio_metrics: Arc::new(AudioIoMetrics::new()),
                 shm_writer: Arc::new(Mutex::new(shm_ring)),

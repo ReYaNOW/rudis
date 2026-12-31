@@ -232,6 +232,7 @@ pub struct LiveKitMediaEngine {
     shm_high_fps: Arc<AtomicBool>,
     input_gain: Arc<AtomicU32>,
     master_output_volume: Arc<AtomicU32>,
+    ai_noise_suppression: Arc<AtomicBool>,
     lifecycle: tokio::sync::Mutex<()>,
     worker: Mutex<Option<WorkerSession>>,
     #[cfg(feature = "local-media")]
@@ -260,6 +261,7 @@ impl LiveKitMediaEngine {
             shm_high_fps: Arc::new(AtomicBool::new(false)),
             input_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             master_output_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            ai_noise_suppression: Arc::new(AtomicBool::new(true)),
             lifecycle: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
             #[cfg(feature = "local-media")]
@@ -535,6 +537,8 @@ impl LiveKitMediaEngine {
             )
         };
 
+        self.ai_noise_suppression
+            .store(params.ai_noise_suppression, Ordering::Relaxed);
         let join_cmd = WorkerCommand::Join {
             url: params.url,
             token: params.token,
@@ -549,6 +553,7 @@ impl LiveKitMediaEngine {
             deafened,
             input_gain: self.input_gain(),
             master_output_volume: self.master_output_volume(),
+            ai_noise_suppression: params.ai_noise_suppression,
         };
         if let Err(err) = session.send_command(&join_cmd) {
             session.shutdown();
@@ -981,6 +986,11 @@ impl MediaEngine for LiveKitMediaEngine {
         self.master_output_volume
             .store(validated.to_bits(), Ordering::Relaxed);
         self.forward_to_worker(&WorkerCommand::SetMasterOutputVolume { gain: validated })
+    }
+
+    fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
+        self.ai_noise_suppression.store(enabled, Ordering::Relaxed);
+        self.forward_to_worker(&WorkerCommand::SetAiNoiseSuppression { enabled })
     }
 
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
@@ -1553,6 +1563,7 @@ fn main() {
                 audio_in: None,
                 audio_out: None,
                 camera: None,
+                ai_noise_suppression: true,
             })
             .await
             .expect("join mock worker");
@@ -1738,6 +1749,7 @@ fn main() {
                 audio_in: None,
                 audio_out: None,
                 camera: None,
+                ai_noise_suppression: true,
             })
             .await
             .expect("join mock worker");
@@ -1787,6 +1799,7 @@ fn main() {
                 audio_in: None,
                 audio_out: None,
                 camera: None,
+                ai_noise_suppression: true,
             })
             .await
             .expect("second join mock worker");

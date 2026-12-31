@@ -11,7 +11,7 @@ use crate::settings_modal::{
     DeviceDropdownKind, SettingsModalLayout, SettingsModalState, VAD_MAX_DB, VAD_MIN_DB,
     synced_settings_with_vad,
 };
-use crate::settings_tabs::flat_btn;
+use crate::settings_tabs::{ToggleRowView, draw_toggle_row, flat_btn};
 use crate::sidebar::{IconPillStyle, draw_icon_pill};
 use crate::widgets::{
     ButtonState, ButtonStyle, apply_button_cursor, apply_pointer_cursor, draw_button,
@@ -23,8 +23,8 @@ use crate::{ElementState, MouseButtonKind, UiAction, UiCursor, UiInputEvent};
 const AUDIO_LIVEKIT_WARN_H: f32 = 40.0;
 const AUDIO_DEV_CARD_H: f32 = 204.0;
 const AUDIO_VOL_CARD_H: f32 = 74.0;
-const AUDIO_VOICE_CARD_H: f32 = 194.0;
-const AUDIO_VOICE_CARD_PREVIEW_H: f32 = 312.0;
+const AUDIO_VOICE_CARD_H: f32 = 244.0;
+const AUDIO_VOICE_CARD_PREVIEW_H: f32 = 362.0;
 const AUDIO_PTT_DUP_WARN_H: f32 = 42.0;
 const AUDIO_CARD_GAP: f32 = 10.0;
 
@@ -182,7 +182,15 @@ pub(crate) fn compute_audio_video_layout(
     } else {
         0.0
     };
-    let btn_y = voice_y + 126.0 + dup_warn_offset;
+    let ai_ns_y = voice_y + 124.0 + dup_warn_offset;
+    let sw_x = cx + cw - 58.0;
+    layout.toggle_ai_noise_suppression_rect =
+        Some(snap_rect(Rect::new(sw_x, ai_ns_y, 42.0, 22.0), s));
+    layout.toggle_ai_noise_suppression_row_rect = Some(snap_rect(
+        Rect::new(cx + 12.0, ai_ns_y - 4.0, (cw - 24.0).max(120.0), 44.0),
+        s,
+    ));
+    let btn_y = voice_y + 176.0 + dup_warn_offset;
     let mut mic_w = measure_button_width(
         ts,
         "Проверить микрофон",
@@ -226,7 +234,7 @@ pub(crate) fn compute_audio_video_layout(
     ));
     if snapshot.camera_preview_active {
         layout.camera_preview_frame_rect = Some(snap_rect(
-            Rect::new(cx + 16.0, voice_y + 190.0 + dup_warn_offset, 192.0, 108.0),
+            Rect::new(cx + 16.0, voice_y + 240.0 + dup_warn_offset, 192.0, 108.0),
             s,
         ));
     }
@@ -406,6 +414,20 @@ impl SettingsModalState {
             } else {
                 self.start_hotkey_capture(GlobalHotkeyAction::PushToTalk, actions);
             }
+        } else if self
+            .layout
+            .toggle_ai_noise_suppression_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            || self
+                .layout
+                .toggle_ai_noise_suppression_row_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            let mut next = snapshot.settings.clone();
+            next.ai_noise_suppression = !next.ai_noise_suppression;
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+                next,
+            ))));
         } else if self
             .layout
             .mic_test_rect
@@ -805,6 +827,53 @@ impl SettingsModalState {
             }
         }
 
+        list.rect(
+            snap_rect(
+                Rect::new(
+                    voice_card.x + 16.0,
+                    voice_y + 116.0 + dup_warn_offset,
+                    (voice_card.w - 32.0).max(80.0),
+                    1.0,
+                ),
+                s,
+            ),
+            palette::BORDER.with_alpha(0.6),
+        );
+        if let Some(sw) = self.layout.toggle_ai_noise_suppression_rect {
+            let hit = self
+                .layout
+                .toggle_ai_noise_suppression_row_rect
+                .unwrap_or(sw);
+            let hovered =
+                vp_pointer.is_some() && self.open && (self.is_hovered(sw) || self.is_hovered(hit));
+            let pressed = hovered && (self.is_pressed(sw) || self.is_pressed(hit));
+            if hovered {
+                apply_pointer_cursor(hit, vp_pointer, false, cursor);
+            }
+            draw_toggle_row(
+                list,
+                ts,
+                ToggleRowView {
+                    label_x: voice_card.x + 16.0,
+                    sw,
+                    label: "ИИ-шумоподавление (FastEnhancer)",
+                    enabled: snapshot.settings.ai_noise_suppression,
+                    hovered,
+                    pressed,
+                    scale: s,
+                },
+            );
+            draw_text(
+                list,
+                ts,
+                (snap_dp(voice_card.x + 16.0, s), snap_dp(sw.y + 24.0, s)),
+                (sw.x - (voice_card.x + 16.0) - 12.0).max(80.0),
+                "Нейросетевое подавление шума (при выкл. — WebRTC Clean, 0 мс)",
+                TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
+                s,
+            );
+        }
+
         if let Some(r) = self.layout.mic_test_rect {
             let (lbl, st) = if snapshot.mic_test_active {
                 ("Остановить тест", ButtonStyle::Danger)
@@ -847,7 +916,7 @@ impl SettingsModalState {
             ts,
             (
                 snap_dp(voice_card.x + 16.0, s),
-                snap_dp(voice_y + 166.0 + dup_warn_offset, s),
+                snap_dp(voice_y + 216.0 + dup_warn_offset, s),
             ),
             (voice_card.w - 32.0).max(80.0),
             "Самопрослушивание: ваш голос воспроизводится в выбранное устройство вывода",

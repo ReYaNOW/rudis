@@ -74,6 +74,10 @@ fn default_unit_gain() -> f32 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Control commands sent from `LiveKitMediaEngine` to `rudis-media-worker` (JSON-lines on stdin).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -94,6 +98,8 @@ pub enum WorkerCommand {
         input_gain: f32,
         #[serde(default = "default_unit_gain")]
         master_output_volume: f32,
+        #[serde(default = "default_true")]
+        ai_noise_suppression: bool,
     },
     RefreshToken {
         token: String,
@@ -119,6 +125,9 @@ pub enum WorkerCommand {
     },
     SetMasterOutputVolume {
         gain: f32,
+    },
+    SetAiNoiseSuppression {
+        enabled: bool,
     },
     SetPeerVolume {
         user_id: Uuid,
@@ -1282,6 +1291,8 @@ mod tests {
                 user_id: peer_id,
                 gain: 1.5,
             },
+            WorkerCommand::SetAiNoiseSuppression { enabled: false },
+            WorkerCommand::SetAiNoiseSuppression { enabled: true },
             WorkerCommand::ForcePttRelease,
         ];
         for cmd in &commands {

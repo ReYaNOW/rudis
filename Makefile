@@ -39,6 +39,7 @@ clippy:
 clippy-windows:
 	@if rustup target list --installed 2>/dev/null | grep -qx 'x86_64-pc-windows-gnu'; then \
 		$(CARGO_RUN) clippy --manifest-path $(DIR)/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -p rudis-platform -p rudis-text -p rudis-core -p rudis-ui -p rudis-desktop --no-default-features -- -D clippy::all; \
+		$(CARGO_RUN) clippy --manifest-path $(DIR)/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -p rudis-rtc --no-default-features --features screen-capture -- -D clippy::all -D warnings; \
 	else \
 		echo "WARN: x86_64-pc-windows-gnu target is not installed (run: rustup target add x86_64-pc-windows-gnu); skipped clippy-windows" >&2; \
 	fi

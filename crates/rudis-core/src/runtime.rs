@@ -337,6 +337,7 @@ impl CoreRuntime {
         let _ = media.set_input_gain(initial_state.settings.mic_gain);
         let _ = media.set_master_output_volume(initial_state.settings.master_output_volume);
         let _ = media.set_voice_mode(initial_state.settings.voice_mode);
+        let _ = media.set_ai_noise_suppression(initial_state.settings.ai_noise_suppression);
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
         } else if let Some(default_url) = config.default_server_url.as_ref() {
@@ -2808,6 +2809,9 @@ impl CoreWorker {
                 let _ = self
                     .media
                     .set_master_output_volume(settings.master_output_volume);
+                let _ = self
+                    .media
+                    .set_ai_noise_suppression(settings.ai_noise_suppression);
                 let mut audio_devices_changed = false;
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {
                     match self

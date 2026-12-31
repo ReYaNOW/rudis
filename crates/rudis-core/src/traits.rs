@@ -87,6 +87,7 @@ pub struct JoinParams {
     pub audio_in: Option<DeviceId>,
     pub audio_out: Option<DeviceId>,
     pub camera: Option<DeviceId>,
+    pub ai_noise_suppression: bool,
 }
 
 /// Target bounding resolution for screen sharing (aspect-preserving, even dimensions).
@@ -899,6 +900,9 @@ pub trait MediaEngine: Send + Sync + 'static {
     fn set_master_output_volume(&self, _gain: f32) -> Result<(), MediaEngineError> {
         Ok(())
     }
+    fn set_ai_noise_suppression(&self, _enabled: bool) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError>;
     fn set_camera_enabled(
         &self,
@@ -1129,6 +1133,7 @@ struct MockMediaState {
     voice_mode: VoiceMode,
     input_gain: f32,
     master_output_volume: f32,
+    ai_noise_suppression: bool,
     peer_volumes: HashMap<Uuid, f32>,
     camera_enabled: bool,
     selected_camera: Option<DeviceId>,
@@ -1155,6 +1160,7 @@ impl Default for MockMediaState {
             voice_mode: VoiceMode::default(),
             input_gain: 1.0,
             master_output_volume: 1.0,
+            ai_noise_suppression: true,
             peer_volumes: HashMap::new(),
             camera_enabled: false,
             selected_camera: None,
@@ -1181,6 +1187,7 @@ pub struct MockMediaSnapshot {
     pub voice_mode: VoiceMode,
     pub input_gain: f32,
     pub master_output_volume: f32,
+    pub ai_noise_suppression: bool,
     pub peer_volumes: HashMap<Uuid, f32>,
     pub camera_enabled: bool,
 }
@@ -1250,6 +1257,7 @@ impl MockMediaEngine {
             voice_mode: st.voice_mode,
             input_gain: st.input_gain,
             master_output_volume: st.master_output_volume,
+            ai_noise_suppression: st.ai_noise_suppression,
             peer_volumes: st.peer_volumes.clone(),
             camera_enabled: st.camera_enabled,
         }
@@ -1338,6 +1346,7 @@ impl MediaEngine for MockMediaEngine {
             st.selected_audio_input = params.audio_in.clone();
             st.selected_audio_output = params.audio_out.clone();
             st.selected_camera = params.camera.clone();
+            st.ai_noise_suppression = params.ai_noise_suppression;
             st.active_room = Some(params);
             drop(st);
             let _ = self.events_tx.send(MediaEvent::Connected);
@@ -1410,6 +1419,12 @@ impl MediaEngine for MockMediaEngine {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.master_output_volume = gain;
+        Ok(())
+    }
+
+    fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ai_noise_suppression = enabled;
         Ok(())
     }
 

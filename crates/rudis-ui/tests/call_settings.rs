@@ -1908,6 +1908,50 @@ fn settings_audio_mic_gain_and_master_output_sliders_emit_commands() {
 }
 
 #[test]
+fn settings_audio_ai_noise_suppression_toggle_emits_update_settings() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    assert!(snap.settings.ai_noise_suppression);
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    let _ = render_once(&mut app);
+
+    let sw = app
+        .settings_modal()
+        .layout()
+        .toggle_ai_noise_suppression_rect
+        .expect("ai noise suppression toggle rect");
+
+    // 1. Click toggle when ON -> emits UpdateClientSettings(ai_noise_suppression = false).
+    let off_acts = click_at(&mut app, sw.x + sw.w * 0.5, sw.y + sw.h * 0.5);
+    let updated_off = off_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("clicking ai_noise_suppression toggle must emit UpdateClientSettings");
+    assert!(!updated_off.ai_noise_suppression);
+
+    // 2. Apply updated snapshot and click again -> emits ai_noise_suppression = true.
+    snap.settings = *updated_off;
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+    let on_acts = click_at(&mut app, sw.x + sw.w * 0.5, sw.y + sw.h * 0.5);
+    let updated_on = on_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("second click must emit UpdateClientSettings");
+    assert!(updated_on.ai_noise_suppression);
+}
+
+#[test]
 fn call_panel_right_click_context_menu_ping_volume_and_admin_controls() {
     assert_eq!(route_ping_ms(Some(24), Some(38)), Some(62));
     assert_eq!(route_ping_ms(Some(24), None), None);

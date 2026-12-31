@@ -591,6 +591,16 @@ impl MediaEngine for RecordingMediaEngine {
             .push("set_master_output_volume");
         self.inner.set_master_output_volume(gain)
     }
+    fn set_ai_noise_suppression(
+        &self,
+        enabled: bool,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log
+            .lock()
+            .unwrap()
+            .push("set_ai_noise_suppression");
+        self.inner.set_ai_noise_suppression(enabled)
+    }
     fn set_peer_volume(
         &self,
         user_id: Uuid,
@@ -1752,6 +1762,7 @@ async fn enter_call_room_applies_ptt_voice_mode_before_join_room() {
         "set_voice_mode",
         "set_input_gain",
         "set_master_output_volume",
+        "set_ai_noise_suppression",
     ] {
         let idx = calls
             .iter()
@@ -1881,5 +1892,48 @@ async fn pipeline_telemetry_preserves_video_render_ms_and_clears_on_leave() {
     assert_eq!(
         snap_after.client_log_path.as_deref(),
         Some("/tmp/rudis-client.log")
+    );
+}
+
+#[tokio::test]
+async fn ai_noise_suppression_defaults_true_and_propagates_to_join_params() {
+    use crate::ui_contract::ClientSettingsView;
+
+    assert!(ClientSettingsView::default().ai_noise_suppression);
+
+    // Legacy config JSON without `ai_noise_suppression` must deserialize as `true`.
+    let mut legacy_json =
+        serde_json::to_value(ClientSettingsView::default()).expect("serialize default settings");
+    legacy_json
+        .as_object_mut()
+        .expect("settings json object")
+        .remove("ai_noise_suppression");
+    let decoded: ClientSettingsView =
+        serde_json::from_value(legacy_json).expect("legacy settings deserialize");
+    assert!(decoded.ai_noise_suppression);
+
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut state = make_state_with_me(me_id);
+    state.settings.ai_noise_suppression = false;
+
+    let mut fsm = CallFsm::new();
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    let snap = media.inner.snapshot();
+    assert!(!snap.ai_noise_suppression);
+    assert_eq!(
+        snap.active_room.as_ref().map(|p| p.ai_noise_suppression),
+        Some(false)
     );
 }

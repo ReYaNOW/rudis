@@ -187,6 +187,69 @@ fn stage2_01_settings_audio_controls() {
 }
 
 #[test]
+fn stage2_settings_audio_ai_noise_suppression_toggle_and_png() {
+    let mut app = scene_settings_audio_controls();
+    assert!(app.snapshot().settings.ai_noise_suppression);
+
+    render_and_audit("settings-audio-ai-ns-on", &mut app);
+
+    let layout = app.settings_modal().layout().clone();
+    let vp = layout.audio_viewport_rect.expect("audio_viewport_rect");
+    let vad_slider = layout.vad_slider_rect.expect("vad_slider_rect");
+    let sw = layout
+        .toggle_ai_noise_suppression_rect
+        .expect("toggle_ai_noise_suppression_rect");
+    let row = layout
+        .toggle_ai_noise_suppression_row_rect
+        .expect("toggle_ai_noise_suppression_row_rect");
+    let mic_test = layout.mic_test_rect.expect("mic_test_rect");
+
+    assert_rect_inside(sw, vp, "ai_noise_suppression toggle in audio viewport");
+    assert_rect_inside(row, vp, "ai_noise_suppression row in audio viewport");
+    assert_no_overlap(vad_slider, row, "vad_slider vs ai_noise_suppression row");
+    assert_no_overlap(row, mic_test, "ai_noise_suppression row vs mic_test");
+
+    let stage2_1_dir = PathBuf::from("/tmp/rudis-stage2-1-ui");
+    std::fs::create_dir_all(&stage2_1_dir).expect("create /tmp/rudis-stage2-1-ui");
+    let on_png = stage2_1_dir.join("settings-audio.png");
+    let on_rgba = render_ui_scene_png(&on_png, WIDTH, HEIGHT, SCALE, &mut app)
+        .expect("render settings-audio.png");
+    verify_png(&on_png, &on_rgba);
+
+    // Click toggle -> emits UpdateClientSettings(ai_noise_suppression = false).
+    let off_acts = click_at(&mut app, sw.x + sw.w * 0.5, sw.y + sw.h * 0.5);
+    let updated_off = off_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("clicking ai_noise_suppression toggle must emit UpdateClientSettings");
+    assert!(!updated_off.ai_noise_suppression);
+
+    // Apply off state, audit, and render settings-audio-off.png.
+    let mut snap = app.snapshot().clone();
+    snap.settings = *updated_off;
+    app.apply_snapshot(snap);
+    render_and_audit("settings-audio-ai-ns-off", &mut app);
+    let off_png = stage2_1_dir.join("settings-audio-off.png");
+    let off_rgba = render_ui_scene_png(&off_png, WIDTH, HEIGHT, SCALE, &mut app)
+        .expect("render settings-audio-off.png");
+    verify_png(&off_png, &off_rgba);
+
+    // Click toggle again -> emits UpdateClientSettings(ai_noise_suppression = true).
+    let on_acts = click_at(&mut app, sw.x + sw.w * 0.5, sw.y + sw.h * 0.5);
+    let updated_on = on_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::UpdateClientSettings(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("re-enabling ai_noise_suppression must emit UpdateClientSettings");
+    assert!(updated_on.ai_noise_suppression);
+}
+
+#[test]
 fn stage2_02_call_left_filtered_self_mic() {
     let me_id = Uuid::from_u128(0x01);
     let oleg_id = Uuid::from_u128(0x02);

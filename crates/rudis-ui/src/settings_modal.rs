@@ -106,6 +106,8 @@ pub struct SettingsModalLayout {
     pub ptt_mode_rect: Option<Rect>,
     pub vad_slider_rect: Option<Rect>,
     pub ptt_capture_rect: Option<Rect>,
+    pub toggle_ai_noise_suppression_rect: Option<Rect>,
+    pub toggle_ai_noise_suppression_row_rect: Option<Rect>,
     pub mic_test_rect: Option<Rect>,
     pub camera_preview_rect: Option<Rect>,
     pub camera_preview_frame_rect: Option<Rect>,

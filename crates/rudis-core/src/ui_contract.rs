@@ -188,6 +188,10 @@ pub struct IncomingCallState {
 /// Default lookback window (in hours) for the admin telemetry dashboard.
 pub const DEFAULT_ADMIN_TELEMETRY_HOURS: u32 = 24;
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_telemetry_enabled() -> bool {
     true
 }
@@ -251,6 +255,8 @@ pub struct ClientSettingsView {
     pub show_gif_metadata: bool,
     #[serde(default)]
     pub autoscroll_on_typing: bool,
+    #[serde(default = "default_true")]
+    pub ai_noise_suppression: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -278,6 +284,7 @@ impl Default for ClientSettingsView {
             master_output_volume: 1.0,
             show_gif_metadata: false,
             autoscroll_on_typing: false,
+            ai_noise_suppression: true,
         }
     }
 }

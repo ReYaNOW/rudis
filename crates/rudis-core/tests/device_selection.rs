@@ -110,6 +110,10 @@ impl MediaEngine for RecordingMediaEngine {
         self.inner.set_voice_mode(mode)
     }
 
+    fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
+        self.inner.set_ai_noise_suppression(enabled)
+    }
+
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
         self.inner.set_peer_volume(user_id, gain)
     }

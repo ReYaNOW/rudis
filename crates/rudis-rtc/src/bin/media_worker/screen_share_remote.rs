@@ -908,6 +908,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let mut reg = RemoteTrackRegistry::default();
         assert_eq!(parse_peer_uuid("not-a-uuid"), None);
@@ -1066,6 +1067,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let mut reg = RemoteTrackRegistry::default();
 

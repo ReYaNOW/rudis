@@ -113,13 +113,22 @@ impl SharedAudioState {
         deafened: bool,
         input_gain: f32,
         master_output_volume: f32,
+        ai_noise_suppression: bool,
     ) -> Self {
-        let vp = VoiceProcessingConfig::default();
+        let default_vp = VoiceProcessingConfig::default();
+        let vp = VoiceProcessingConfig {
+            noise_mode: if ai_noise_suppression {
+                rudis_rtc::audio::NoiseSuppressionMode::FastEnhancer
+            } else {
+                rudis_rtc::audio::NoiseSuppressionMode::WebRtcClean
+            },
+            ..default_vp
+        };
         let mut apm = AudioProcessingModule::new(
             true,
-            vp.agc_enabled,
-            vp.apm_high_pass_filter(),
-            vp.effective_apm_noise_suppression(),
+            default_vp.agc_enabled,
+            default_vp.apm_high_pass_filter(),
+            default_vp.effective_apm_noise_suppression(),
         );
         let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
         Self {
@@ -191,6 +200,18 @@ impl SharedAudioState {
     #[inline]
     pub(super) fn voice_processing(&self) -> VoiceProcessingConfig {
         VoiceProcessingConfig::unpack_u32(self.voice_processing_packed.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_ai_noise_suppression(&self, enabled: bool) {
+        let mut vp = self.voice_processing();
+        vp.noise_mode = if enabled {
+            rudis_rtc::audio::NoiseSuppressionMode::FastEnhancer
+        } else {
+            rudis_rtc::audio::NoiseSuppressionMode::WebRtcClean
+        };
+        self.voice_processing_packed
+            .store(vp.pack_u32(), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1309,6 +1330,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         assert_eq!(NATIVE_AUDIO_SOURCE_QUEUE_MS, 0);
@@ -1395,6 +1417,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         let peer_id = Uuid::new_v4();
@@ -1482,6 +1505,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         let peer_id = Uuid::new_v4();
@@ -1592,6 +1616,7 @@ mod tests {
             false,
             1.0,
             1.0,
+            true,
         ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         let audio_source = NativeAudioSource::new(
@@ -1706,6 +1731,7 @@ mod tests {
             false,
             2.0,
             1.0,
+            true,
         ));
         state_quiet.set_voice_processing(VoiceProcessingConfig {
             noise_mode: NoiseSuppressionMode::Off,
@@ -1744,6 +1770,7 @@ mod tests {
             false,
             0.25,
             1.0,
+            true,
         ));
         state_loud.set_voice_processing(VoiceProcessingConfig {
             noise_mode: NoiseSuppressionMode::Off,
@@ -1780,6 +1807,7 @@ mod tests {
             false,
             1.0,
             0.5,
+            true,
         ));
         let peer_a = Uuid::new_v4();
         let peer_b = Uuid::new_v4();
@@ -1870,6 +1898,35 @@ mod tests {
                 && (tracker.applied_delay_ms() - AEC_DELAY_MIN_MS) < AEC_DELAY_HYSTERESIS_MS,
             "expected lower clamp within hysteresis of {AEC_DELAY_MIN_MS} ms, got {}",
             tracker.applied_delay_ms()
+        );
+    }
+
+    #[test]
+    fn shared_audio_state_ai_noise_suppression_initial_and_live_toggle() {
+        use rudis_rtc::audio::NoiseSuppressionMode;
+
+        let state_on = SharedAudioState::new(VoiceMode::default(), false, false, 1.0, 1.0, true);
+        assert_eq!(
+            state_on.voice_processing().noise_mode,
+            NoiseSuppressionMode::FastEnhancer
+        );
+
+        let state_off = SharedAudioState::new(VoiceMode::default(), false, false, 1.0, 1.0, false);
+        assert_eq!(
+            state_off.voice_processing().noise_mode,
+            NoiseSuppressionMode::WebRtcClean
+        );
+
+        state_on.set_ai_noise_suppression(false);
+        assert_eq!(
+            state_on.voice_processing().noise_mode,
+            NoiseSuppressionMode::WebRtcClean
+        );
+
+        state_on.set_ai_noise_suppression(true);
+        assert_eq!(
+            state_on.voice_processing().noise_mode,
+            NoiseSuppressionMode::FastEnhancer
         );
     }
 }

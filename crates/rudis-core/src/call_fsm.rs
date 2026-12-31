@@ -1284,6 +1284,7 @@ impl CallFsm {
             audio_in: state.settings.selected_audio_input.clone(),
             audio_out: state.settings.selected_audio_output.clone(),
             camera: state.settings.selected_camera.clone(),
+            ai_noise_suppression: state.settings.ai_noise_suppression,
         };
 
         // Apply persistent user mute/deafen preferences, voice mode, and gains BEFORE joining
@@ -1296,6 +1297,7 @@ impl CallFsm {
         let _ = media.set_input_gain(sanitize_audio_gain(state.settings.mic_gain));
         let _ = media
             .set_master_output_volume(sanitize_audio_gain(state.settings.master_output_volume));
+        let _ = media.set_ai_noise_suppression(state.settings.ai_noise_suppression);
 
         if let Err(err) = media.join_room(join_params).await {
             let _ = http.leave_call(resp.call.id).await;
