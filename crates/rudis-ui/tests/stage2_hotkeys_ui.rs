@@ -840,3 +840,209 @@ fn settings_tab_hotkeys_persists_canonical_hotkey_key_not_winit_other() {
     assert_eq!(updated.ptt_key, "Ctrl+F8");
     assert!(!updated.ptt_key.contains("Key("));
 }
+
+#[test]
+fn hotkey_capture_cancels_on_focus_lost() {
+    let mut snap = base_snapshot();
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet::default(),
+        }),
+        toggle_mute: None,
+        toggle_deafen: None,
+    });
+    snap.settings.ptt_key = "V".to_string();
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Hotkeys, &snap);
+    let _ = render_once(&mut app);
+
+    // 1. Start capture on ToggleMute via SettingsModal.
+    let mute_row = *app
+        .settings_modal()
+        .layout()
+        .hotkeys
+        .row(GlobalHotkeyAction::ToggleMute)
+        .expect("ToggleMute row must exist");
+    let (bx, by) = rect_center(mute_row.bind_rect);
+    let _ = click_at(&mut app, bx, by);
+    assert!(app.is_capturing_hotkey());
+
+    // 2. Window loses focus -> capture must be cancelled immediately.
+    let _ = app.handle_event(UiInputEvent::FocusChanged(false));
+    assert!(
+        !app.is_capturing_hotkey(),
+        "FocusChanged(false) must cancel active hotkey capture"
+    );
+
+    // 3. Window regains focus and user presses a key -> must NOT overwrite binding.
+    let _ = app.handle_event(UiInputEvent::FocusChanged(true));
+    let after_refocus = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyM),
+    });
+    assert!(
+        extract_updated_settings(&after_refocus).is_none(),
+        "key press after focus loss and regain must not overwrite binding"
+    );
+
+    // 4. Direct SettingsModalState::handle_event(FocusChanged(false)) also cancels capture.
+    let _ = click_at(&mut app, bx, by);
+    assert!(app.is_capturing_hotkey());
+    let mut ts = TextSystem::without_fallback();
+    let _ = app.settings_modal_mut().handle_event(
+        &UiInputEvent::FocusChanged(false),
+        &snap,
+        &mut ts,
+        test_viewport(),
+    );
+    assert!(
+        !app.settings_modal().is_capturing_hotkey(),
+        "SettingsModalState::handle_event(FocusChanged(false)) must cancel hotkey capture"
+    );
+}
+
+#[test]
+fn in_focus_hotkeys_exact_match_takes_precedence_over_subset_ptt() {
+    let mut snap = base_snapshot();
+    snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    snap.global_hotkey_status = GlobalHotkeyBackendStatus::Unavailable;
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet::default(),
+        }),
+        toggle_mute: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet {
+                ctrl: true,
+                ..ModifierSet::default()
+            },
+        }),
+        toggle_deafen: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet {
+                alt: true,
+                ..ModifierSet::default()
+            },
+        }),
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // 1. Outside text input: Ctrl+V matches exact ToggleMute instead of subset PTT=V.
+    let ctrl_v = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert_eq!(
+        ctrl_v,
+        vec![UiAction::Core(CoreCommand::SetMuted(true))],
+        "exact ToggleMute (Ctrl+V) must take precedence over subset PTT (V)"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+
+    // Alt+V matches exact ToggleDeafen instead of subset PTT=V.
+    let alt_v = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert_eq!(
+        alt_v,
+        vec![UiAction::Core(CoreCommand::SetDeafened(true))],
+        "exact ToggleDeafen (Alt+V) must take precedence over subset PTT (V)"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+
+    // Plain V (and Shift+V, which does not match exact Mute/Deafen) still triggers subset PTT.
+    let shift_v = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert_eq!(
+        shift_v,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))],
+        "unmatched modifier combo (Shift+V) must still trigger subset PTT (V)"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+
+    // 2. Inside text input: Ctrl+V still triggers ToggleMute (not blocked by suppressed PTT=V).
+    app.chat_feed_mut().composer.set_focused(true);
+    assert!(app.is_any_text_input_focused());
+
+    let ctrl_v_in_text = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert_eq!(
+        ctrl_v_in_text,
+        vec![UiAction::Core(CoreCommand::SetMuted(true))],
+        "exact modified ToggleMute (Ctrl+V) must still fire in text input even when PTT=V is suppressed"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+
+    // Plain V in text input remains suppressed.
+    let plain_v_in_text = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert!(
+        !plain_v_in_text.contains(&UiAction::Core(CoreCommand::SetPttActive(true))),
+        "unmodified printable PTT (V) must stay suppressed in text input"
+    );
+}

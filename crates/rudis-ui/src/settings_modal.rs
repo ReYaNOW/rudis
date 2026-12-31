@@ -293,6 +293,10 @@ impl SettingsModalState {
         self.open && self.capturing_hotkey.is_some()
     }
 
+    pub fn cancel_hotkey_capture(&mut self) {
+        self.capturing_hotkey = None;
+    }
+
     pub fn is_capturing_ptt_key(&self) -> bool {
         self.open && self.capturing_hotkey == Some(GlobalHotkeyAction::PushToTalk)
     }
@@ -530,6 +534,7 @@ impl SettingsModalState {
             }
             UiInputEvent::FocusChanged(false) => {
                 self.pointer_down = false;
+                self.cancel_hotkey_capture();
                 self.profile_scroll.handle_mouse_up();
                 self.admin_users_scroll.handle_mouse_up();
             }

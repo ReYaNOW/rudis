@@ -433,24 +433,8 @@ pub fn dispatch_in_focus_hotkeys(
         text_input_focused && binding.modifiers.is_empty() && is_printable_or_space_key(binding.key)
     };
 
-    // 1. Push-to-Talk: subset modifier matching, active only in PushToTalk mode.
-    if !status.handles_action(GlobalHotkeyAction::PushToTalk)
-        && matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
-        && let Some(binding) = cfg.push_to_talk.as_ref()
-        && binding.key == hk
-        && binding.modifiers.is_subset_of(mods)
-    {
-        if suppressed_for_text(binding) {
-            return false;
-        }
-        if state.ptt_held.is_none() {
-            state.ptt_held = Some(binding.clone());
-            actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
-        }
-        return true;
-    }
-
-    // 2. Toggle Mute: exact modifier matching; preserves local `M` fallback when toggle_mute == None.
+    // 1. Toggle Mute: exact modifier matching; preserves local `M` fallback when toggle_mute == None.
+    // Checked before subset-match PushToTalk so exact bindings (e.g. Ctrl+V) are not shadowed by PTT (V).
     if !status.handles_action(GlobalHotkeyAction::ToggleMute) {
         let local_m = HotkeyBinding {
             key: HotkeyKey::KeyM,
@@ -465,10 +449,8 @@ pub fn dispatch_in_focus_hotkeys(
         if let Some(binding) = mute_binding
             && binding.key == hk
             && binding.modifiers == mods
+            && !suppressed_for_text(binding)
         {
-            if suppressed_for_text(binding) {
-                return false;
-            }
             if state.mute_held != Some(hk) {
                 state.mute_held = Some(hk);
                 let muted = snapshot.is_muted();
@@ -478,19 +460,32 @@ pub fn dispatch_in_focus_hotkeys(
         }
     }
 
-    // 3. Toggle Deafen: exact modifier matching (no legacy fallback when None).
+    // 2. Toggle Deafen: exact modifier matching (no legacy fallback when None).
     if !status.handles_action(GlobalHotkeyAction::ToggleDeafen)
         && let Some(binding) = cfg.toggle_deafen.as_ref()
         && binding.key == hk
         && binding.modifiers == mods
+        && !suppressed_for_text(binding)
     {
-        if suppressed_for_text(binding) {
-            return false;
-        }
         if state.deafen_held != Some(hk) {
             state.deafen_held = Some(hk);
             let deafened = snapshot.is_deafened();
             actions.push(UiAction::Core(CoreCommand::SetDeafened(!deafened)));
+        }
+        return true;
+    }
+
+    // 3. Push-to-Talk: subset modifier matching, active only in PushToTalk mode.
+    if !status.handles_action(GlobalHotkeyAction::PushToTalk)
+        && matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
+        && let Some(binding) = cfg.push_to_talk.as_ref()
+        && binding.key == hk
+        && binding.modifiers.is_subset_of(mods)
+        && !suppressed_for_text(binding)
+    {
+        if state.ptt_held.is_none() {
+            state.ptt_held = Some(binding.clone());
+            actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
         }
         return true;
     }

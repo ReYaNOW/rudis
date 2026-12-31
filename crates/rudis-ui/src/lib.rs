@@ -697,6 +697,7 @@ impl UiApp {
             actions.push(UiAction::Core(CoreCommand::SetWindowFocused(focused)));
             if !focused {
                 self.in_focus_hotkeys.on_focus_lost(&mut actions);
+                self.settings_modal.cancel_hotkey_capture();
                 self.finish_panel_resize(&mut actions);
                 self.hover_resize_left = false;
                 self.hover_resize_right = false;
