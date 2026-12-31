@@ -5,7 +5,7 @@
 //! - Notifications & Tray tab (minimize-to-tray, notifications, sounds)
 //! - Admin tab (strictly gated on `me.is_admin == true`)
 
-use rudis_core::traits::{DeviceId, MediaDevice, VoiceMode};
+use rudis_core::traits::{DeviceId, GlobalHotkeyAction, MediaDevice, VoiceMode};
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ClientSettingsView, CoreCommand};
 use rudis_draw::{Color, Rect, palette};
 use rudis_proto::UserKind;
@@ -13,6 +13,7 @@ use rudis_text::{Icon, TextStyle, TextSystem};
 use uuid::Uuid;
 
 use crate::call_panel::{CallRenderCtx, draw_text};
+use crate::settings_hotkeys_tab::HotkeysTabLayout;
 use crate::widgets::{
     ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome, apply_pointer_cursor,
     draw_card_with_fill, measure_button_width, rect_contains, safe_scale, snap_dp, snap_rect,
@@ -35,6 +36,7 @@ pub enum SettingsTab {
     #[default]
     Profile,
     AudioVideo,
+    Hotkeys,
     NotificationsTray,
     Admin,
     Metrics,
@@ -109,6 +111,8 @@ pub struct SettingsModalLayout {
     pub metrics_period_24h_rect: Option<Rect>,
     pub metrics_period_7d_rect: Option<Rect>,
     pub metrics_refresh_rect: Option<Rect>,
+
+    pub hotkeys: HotkeysTabLayout,
 }
 
 /// Returns `true` iff the signed-in user in `snapshot` has admin privileges.
@@ -144,7 +148,8 @@ pub struct SettingsModalState {
     pub upgrade_success: Option<String>,
     pub open_dropdown: Option<DeviceDropdownKind>,
     pub dragging_vad: bool,
-    pub capturing_ptt_key: bool,
+    pub capturing_hotkey: Option<GlobalHotkeyAction>,
+    pub hotkey_duplicate_warning: Option<String>,
     pub profile_scroll: ScrollArea,
     pub admin_users_scroll: ScrollArea,
     synced_user_id: Option<Uuid>,
@@ -184,7 +189,8 @@ impl SettingsModalState {
             upgrade_success: None,
             open_dropdown: None,
             dragging_vad: false,
-            capturing_ptt_key: false,
+            capturing_hotkey: None,
+            hotkey_duplicate_warning: None,
             profile_scroll: ScrollArea::new(),
             admin_users_scroll: ScrollArea::new(),
             synced_user_id: None,
@@ -283,8 +289,12 @@ impl SettingsModalState {
         self.active_tab
     }
 
+    pub fn is_capturing_hotkey(&self) -> bool {
+        self.open && self.capturing_hotkey.is_some()
+    }
+
     pub fn is_capturing_ptt_key(&self) -> bool {
-        self.open && self.capturing_ptt_key
+        self.open && self.capturing_hotkey == Some(GlobalHotkeyAction::PushToTalk)
     }
 
     pub fn is_any_text_input_focused(&self) -> bool {
@@ -308,7 +318,8 @@ impl SettingsModalState {
         self.pointer_down = false;
         self.open_dropdown = None;
         self.dragging_vad = false;
-        self.capturing_ptt_key = false;
+        self.capturing_hotkey = None;
+        self.hotkey_duplicate_warning = None;
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
@@ -333,7 +344,8 @@ impl SettingsModalState {
         self.pointer_down = false;
         self.open_dropdown = None;
         self.dragging_vad = false;
-        self.capturing_ptt_key = false;
+        self.capturing_hotkey = None;
+        self.hotkey_duplicate_warning = None;
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
@@ -353,7 +365,8 @@ impl SettingsModalState {
             self.pointer_down = false;
             self.open_dropdown = None;
             self.dragging_vad = false;
-            self.capturing_ptt_key = false;
+            self.capturing_hotkey = None;
+            self.hotkey_duplicate_warning = None;
             self.unfocus_all_inputs();
             if snapshot.mic_test_active {
                 actions.push(UiAction::Core(CoreCommand::SetMicTest(false)));
@@ -386,7 +399,8 @@ impl SettingsModalState {
         self.active_tab = target;
         self.open_dropdown = None;
         self.dragging_vad = false;
-        self.capturing_ptt_key = false;
+        self.capturing_hotkey = None;
+        self.hotkey_duplicate_warning = None;
         self.unfocus_all_inputs();
 
         match target {
@@ -417,7 +431,8 @@ impl SettingsModalState {
         self.upgrade_success = None;
         self.open_dropdown = None;
         self.dragging_vad = false;
-        self.capturing_ptt_key = false;
+        self.capturing_hotkey = None;
+        self.hotkey_duplicate_warning = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.admin_users_scroll.set_offset_dp(0.0, 1.0);
         self.synced_user_id = None;
@@ -527,19 +542,7 @@ impl SettingsModalState {
         let s = safe_scale(viewport.scale);
         let mut actions = Vec::new();
 
-        if self.capturing_ptt_key
-            && let UiInputEvent::KeyDown { key, .. } = event
-        {
-            self.capturing_ptt_key = false;
-            if *key != KeyCode::Escape
-                && let Some(binding) = key_code_to_binding(*key)
-            {
-                let mut next = snapshot.settings.clone();
-                next.ptt_key = binding;
-                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
-                    next,
-                ))));
-            }
+        if self.handle_hotkey_capture_event(event, snapshot, &mut actions) {
             return actions;
         }
 
@@ -682,6 +685,9 @@ impl SettingsModalState {
                 }
                 SettingsTab::AudioVideo => {
                     self.handle_audio_video_click(*x_dp, *y_dp, snapshot, &mut actions)
+                }
+                SettingsTab::Hotkeys => {
+                    self.handle_hotkeys_click(*x_dp, *y_dp, snapshot, &mut actions)
                 }
                 SettingsTab::NotificationsTray => {
                     self.handle_notifications_click(*x_dp, *y_dp, snapshot, &mut actions)
@@ -945,7 +951,12 @@ impl SettingsModalState {
             .ptt_capture_rect
             .is_some_and(|r| rect_contains(r, x, y))
         {
-            self.capturing_ptt_key = !self.capturing_ptt_key;
+            if self.capturing_hotkey == Some(GlobalHotkeyAction::PushToTalk) {
+                self.capturing_hotkey = None;
+                self.hotkey_duplicate_warning = None;
+            } else {
+                self.start_hotkey_capture(GlobalHotkeyAction::PushToTalk, actions);
+            }
         } else if self
             .layout
             .mic_test_rect
@@ -1082,6 +1093,7 @@ impl SettingsModalState {
             let (label, icon) = match tab {
                 SettingsTab::Profile => ("Профиль", None),
                 SettingsTab::AudioVideo => ("Аудио и видео", None),
+                SettingsTab::Hotkeys => ("Горячие клавиши", None),
                 SettingsTab::NotificationsTray => ("Уведомления и трей", None),
                 SettingsTab::Admin => ("Админ", Some(Icon::Shield)),
                 SettingsTab::Metrics => ("Метрики", None),
@@ -1123,6 +1135,7 @@ impl SettingsModalState {
         let title_str = match self.active_tab {
             SettingsTab::Profile => "Профиль",
             SettingsTab::AudioVideo => "Аудио и видео",
+            SettingsTab::Hotkeys => "Горячие клавиши",
             SettingsTab::NotificationsTray => "Уведомления и трей",
             SettingsTab::Admin => "Управление сервером",
             SettingsTab::Metrics => "Метрики",
@@ -1173,6 +1186,7 @@ impl SettingsModalState {
             SettingsTab::AudioVideo => {
                 self.render_audio_video_tab(ctx, snapshot, body, s, &mut cursor)
             }
+            SettingsTab::Hotkeys => self.render_hotkeys_tab(ctx, snapshot, body, s, &mut cursor),
             SettingsTab::NotificationsTray => {
                 self.render_notifications_tab(list, ts, snapshot, body, s, &mut cursor)
             }
@@ -1215,6 +1229,7 @@ impl SettingsModalState {
         let mut tabs = vec![
             SettingsTab::Profile,
             SettingsTab::AudioVideo,
+            SettingsTab::Hotkeys,
             SettingsTab::NotificationsTray,
         ];
         if is_admin_user(snapshot) {
@@ -1434,6 +1449,15 @@ impl SettingsModalState {
                     ));
                 }
             }
+            SettingsTab::Hotkeys => {
+                self.compute_hotkeys_layout(
+                    &mut layout,
+                    snapshot,
+                    Rect::new(cx, cy, cw, (card.h - 76.0).max(160.0)),
+                    ts,
+                    s,
+                );
+            }
             SettingsTab::NotificationsTray => {
                 let sw_x = cx + cw - 58.0;
                 layout.toggle_tray_rect =
@@ -1588,19 +1612,6 @@ fn slider_x_to_vad_db(x_dp: f32, slider: Rect) -> f32 {
     }
     let frac = ((x_dp - slider.x) / slider.w).clamp(0.0, 1.0);
     (VAD_MIN_DB + frac * (VAD_MAX_DB - VAD_MIN_DB)).round()
-}
-
-fn key_code_to_binding(key: KeyCode) -> Option<String> {
-    match key {
-        KeyCode::V => Some("KeyV".to_string()),
-        KeyCode::M => Some("KeyM".to_string()),
-        KeyCode::A => Some("KeyA".to_string()),
-        KeyCode::C => Some("KeyC".to_string()),
-        KeyCode::X => Some("KeyX".to_string()),
-        KeyCode::Space => Some("Space".to_string()),
-        KeyCode::Other(code) => Some(format!("Key({code})")),
-        _ => None,
-    }
 }
 
 fn profile_content_height(is_guest: bool, has_error: bool, has_success: bool) -> f32 {

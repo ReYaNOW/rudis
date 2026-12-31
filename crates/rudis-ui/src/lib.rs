@@ -19,6 +19,7 @@ pub mod members_search;
 pub mod screen_share_picker;
 mod screen_share_picker_render;
 pub mod scroll;
+pub mod settings_hotkeys_tab;
 mod settings_metrics_tab;
 pub mod settings_modal;
 mod settings_tabs;
@@ -65,6 +66,10 @@ pub use screen_share_picker::{
     ScreenSharePickerMode, ScreenSourceTab,
 };
 pub use scroll::{ScrollState, ScrollbarGeometry, ScrollbarThumb};
+pub use settings_hotkeys_tab::{
+    HotkeyActionRowLayout, HotkeysTabLayout, InFocusHotkeysState, dispatch_in_focus_hotkey_release,
+    dispatch_in_focus_hotkeys,
+};
 pub use settings_modal::{
     AdminUserAction, DeviceDropdownKind, SettingsModalLayout, SettingsModalState, SettingsTab,
     is_admin_user, synced_settings_with_vad,
@@ -285,8 +290,7 @@ pub struct UiApp {
     video_textures: VideoTexturePool,
     viewport: Viewport,
     window_focused: bool,
-    ptt_key_held: Option<KeyCode>,
-    mute_key_held: bool,
+    in_focus_hotkeys: InFocusHotkeysState,
     desired_cursor: UiCursor,
     pointer_pos: Option<(f32, f32)>,
     sidebar_width_dp: f32,
@@ -327,8 +331,7 @@ impl UiApp {
             video_textures: VideoTexturePool::new(),
             viewport: Viewport::new(1280, 720, 1.0),
             window_focused: true,
-            ptt_key_held: None,
-            mute_key_held: false,
+            in_focus_hotkeys: InFocusHotkeysState::default(),
             desired_cursor: UiCursor::Default,
             pointer_pos: None,
             sidebar_width_dp: SIDEBAR_WIDTH_DP,
@@ -570,6 +573,11 @@ impl UiApp {
         self.chat_feed.local_error.as_deref()
     }
 
+    /// Returns `true` while the Settings modal is actively capturing a hotkey binding.
+    pub fn is_capturing_hotkey(&self) -> bool {
+        self.settings_modal.is_capturing_hotkey()
+    }
+
     /// Returns `true` when any editable `TextInput` currently holds keyboard focus.
     pub fn is_any_text_input_focused(&self) -> bool {
         if UpdateModalState::is_visible(&self.snapshot.update) {
@@ -643,13 +651,10 @@ impl UiApp {
                 .retain(|slot, _| active_slots.contains(slot));
         }
 
-        if snapshot.auth_phase != AuthPhase::Authenticated
-            || !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
-        {
-            self.ptt_key_held = None;
-        }
         if snapshot.auth_phase != AuthPhase::Authenticated {
-            self.mute_key_held = false;
+            self.in_focus_hotkeys.clear_all();
+        } else if !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. }) {
+            self.in_focus_hotkeys.clear_ptt();
         }
         self.snapshot = snapshot;
     }
@@ -691,10 +696,7 @@ impl UiApp {
             self.window_focused = focused;
             actions.push(UiAction::Core(CoreCommand::SetWindowFocused(focused)));
             if !focused {
-                if self.ptt_key_held.take().is_some() {
-                    actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
-                }
-                self.mute_key_held = false;
+                self.in_focus_hotkeys.on_focus_lost(&mut actions);
                 self.finish_panel_resize(&mut actions);
                 self.hover_resize_left = false;
                 self.hover_resize_right = false;
@@ -803,6 +805,12 @@ impl UiApp {
                 &mut self.scratch_text,
                 self.viewport,
             );
+            if modal_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::ForcePttRelease)))
+            {
+                self.in_focus_hotkeys.clear_ptt();
+            }
             actions.extend(modal_actions);
             return actions;
         }
@@ -1162,20 +1170,7 @@ impl UiApp {
     }
 
     fn handle_hotkey_key_up(&mut self, event: &UiInputEvent, actions: &mut Vec<UiAction>) -> bool {
-        let UiInputEvent::KeyUp { key, .. } = event else {
-            return false;
-        };
-        let mut consumed = false;
-        if self.ptt_key_held == Some(*key) {
-            self.ptt_key_held = None;
-            actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
-            consumed = true;
-        }
-        if self.mute_key_held && *key == KeyCode::M {
-            self.mute_key_held = false;
-            consumed = true;
-        }
-        consumed
+        dispatch_in_focus_hotkey_release(&mut self.in_focus_hotkeys, event, actions)
     }
 
     fn handle_in_focus_hotkeys(
@@ -1183,38 +1178,18 @@ impl UiApp {
         event: &UiInputEvent,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let UiInputEvent::KeyDown { key, modifiers, .. } = event else {
-            return false;
-        };
-        if !self.window_focused
-            || self.is_any_text_input_focused()
-            || self.members_search.has_open_modal()
-            || self.chat_feed.has_blocking_overlay()
-        {
-            return false;
-        }
-        if matches!(
-            self.snapshot.settings.voice_mode,
-            VoiceMode::PushToTalk { .. }
-        ) && key_matches_binding(*key, &self.snapshot.settings.ptt_key)
-            && !modifiers.primary()
-            && !modifiers.alt
-        {
-            if self.ptt_key_held.is_none() {
-                self.ptt_key_held = Some(*key);
-                actions.push(UiAction::Core(CoreCommand::SetPttActive(true)));
-            }
-            return true;
-        }
-        if *key == KeyCode::M && !modifiers.primary() && !modifiers.alt {
-            if !self.mute_key_held {
-                self.mute_key_held = true;
-                let muted = self.snapshot.is_muted();
-                actions.push(UiAction::Core(CoreCommand::SetMuted(!muted)));
-            }
-            return true;
-        }
-        false
+        let text_input_focused = self.is_any_text_input_focused();
+        let modal_or_overlay_open =
+            self.members_search.has_open_modal() || self.chat_feed.has_blocking_overlay();
+        dispatch_in_focus_hotkeys(
+            &mut self.in_focus_hotkeys,
+            event,
+            &self.snapshot,
+            self.window_focused,
+            text_input_focused,
+            modal_or_overlay_open,
+            actions,
+        )
     }
 
     fn split_center_column(&self, center_rect: Rect) -> (Rect, Rect, Rect) {
