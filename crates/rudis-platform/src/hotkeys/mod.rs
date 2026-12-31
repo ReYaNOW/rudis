@@ -4,7 +4,13 @@
 //! `rudis-platform` compiles and tests independently without depending on `rudis-core`.
 
 pub mod headless;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
 pub mod matcher;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod windows;
 
 pub use headless::HeadlessHotkeyBackend;
 pub use matcher::{HotkeyMatcher, ModifierKey};
@@ -228,4 +234,57 @@ pub trait GlobalHotkeyBackend: Send + Sync {
     fn configure_shortcuts(&mut self, window: Option<&WindowHost>);
     fn request_permission(&mut self);
     fn status(&self) -> PlatformHotkeyBackendStatus;
+}
+
+/// Fallback backend used when the OS hotkey subsystem is unavailable.
+#[derive(Debug, Default)]
+pub(crate) struct UnavailableHotkeyBackend;
+
+impl GlobalHotkeyBackend for UnavailableHotkeyBackend {
+    fn update_config(&mut self, _cfg: PlatformHotkeysConfig) {}
+
+    fn set_paused(&mut self, _paused: bool) {}
+
+    fn poll_events(&mut self) -> Vec<PlatformHotkeyEvent> {
+        Vec::new()
+    }
+
+    fn configure_shortcuts(&mut self, _window: Option<&WindowHost>) {}
+
+    fn request_permission(&mut self) {}
+
+    fn status(&self) -> PlatformHotkeyBackendStatus {
+        PlatformHotkeyBackendStatus::Unavailable
+    }
+}
+
+/// Creates the platform-appropriate global hotkey backend initialized with `config`.
+///
+/// When headless mode is active (`crate::is_headless()`), returns a [`HeadlessHotkeyBackend`].
+/// Otherwise selects the native OS backend and degrades cleanly to
+/// [`PlatformHotkeyBackendStatus::Unavailable`] if the display server, portal, or OS hook
+/// subsystem cannot be initialized.
+#[must_use]
+pub fn create_global_hotkey_backend(config: PlatformHotkeysConfig) -> Box<dyn GlobalHotkeyBackend> {
+    if crate::is_headless() {
+        return Box::new(HeadlessHotkeyBackend::new(config));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::create_backend(config)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_backend(config)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::create_backend(config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = config;
+        Box::new(UnavailableHotkeyBackend)
+    }
 }
