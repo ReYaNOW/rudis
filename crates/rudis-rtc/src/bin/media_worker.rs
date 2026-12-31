@@ -975,7 +975,13 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                         pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, false)
                             .await;
                     });
-                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                    call.remote_tracks.register(
+                        sid,
+                        peer_id,
+                        kind,
+                        Arc::new(AtomicBool::new(false)),
+                        Some(task),
+                    );
                 }
                 (RemoteTrack::Audio(audio_track), RemoteTrackKind::ScreenAudio) => {
                     emit_event(&WorkerEvent::RemoteScreenAudioChanged {
@@ -993,11 +999,19 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                         pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, true)
                             .await;
                     });
-                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                    call.remote_tracks.register(
+                        sid,
+                        peer_id,
+                        kind,
+                        Arc::new(AtomicBool::new(false)),
+                        Some(task),
+                    );
                 }
                 (RemoteTrack::Video(video_track), RemoteTrackKind::CameraVideo) => {
                     let stream = NativeVideoStream::new(video_track.rtc_track());
                     let shm_writer = Arc::clone(&call.shm_writer);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_for_task = Arc::clone(&cancelled);
                     let task = tokio::spawn(async move {
                         pump_remote_video_stream(
                             peer_id,
@@ -1005,10 +1019,12 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                             None,
                             stream,
                             shm_writer,
+                            cancelled_for_task,
                         )
                         .await;
                     });
-                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                    call.remote_tracks
+                        .register(sid, peer_id, kind, cancelled, Some(task));
                 }
                 (RemoteTrack::Video(video_track), RemoteTrackKind::ScreenVideo) => {
                     publication.set_fec_protection(FecProtection::adaptive());
@@ -1022,6 +1038,8 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                     });
                     let stream = NativeVideoStream::new(video_track.rtc_track());
                     let shm_writer = Arc::clone(&call.shm_writer);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_for_task = Arc::clone(&cancelled);
                     let task = tokio::spawn(async move {
                         pump_remote_video_stream(
                             peer_id,
@@ -1029,10 +1047,12 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                             Some(nominal_fps),
                             stream,
                             shm_writer,
+                            cancelled_for_task,
                         )
                         .await;
                     });
-                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                    call.remote_tracks
+                        .register(sid, peer_id, kind, cancelled, Some(task));
                 }
                 _ => {}
             }
@@ -1074,6 +1094,7 @@ async fn pump_remote_video_stream(
     screen_nominal_fps: Option<Option<u32>>,
     mut stream: NativeVideoStream,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
+    cancelled: Arc<AtomicBool>,
 ) {
     let mut queue: DropOldestFrameQueue<I420Buffer> =
         DropOldestFrameQueue::new(MAX_FRAME_QUEUE_DEPTH);
@@ -1083,10 +1104,16 @@ async fn pump_remote_video_stream(
         screen_nominal_fps.map(|nominal| RemoteScreenMetaTracker::new(nominal, Instant::now()));
 
     while let Some(frame) = stream.next().await {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let i420 = frame.buffer.to_i420();
         let _ = queue.push(i420);
 
         while let Some(buf) = queue.pop() {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
             let width = buf.width();
             let height = buf.height();
             let (stride_y, stride_u, stride_v) = buf.strides();
@@ -1104,15 +1131,22 @@ async fn pump_remote_video_stream(
             if let Some((out_w, out_h, used_scaled)) =
                 prepare_remote_rgba_for_shm(&planes, &mut decode_scratch, &mut scaled_scratch)
             {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let pixels = if used_scaled {
                     scaled_scratch.as_slice()
                 } else {
                     decode_scratch.as_slice()
                 };
                 if let Ok(mut writer) = shm_writer.lock() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
                     let _ = writer.write_frame(slot, out_w, out_h, pixels);
                 }
-                if let Some(tracker) = meta_tracker.as_mut()
+                if !cancelled.load(Ordering::Acquire)
+                    && let Some(tracker) = meta_tracker.as_mut()
                     && let Some((w, h, fps)) = tracker.on_frame(out_w, out_h, Instant::now())
                 {
                     emit_event(&WorkerEvent::RemoteScreenShareChanged {

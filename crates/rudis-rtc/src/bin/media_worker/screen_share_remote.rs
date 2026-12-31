@@ -2,6 +2,7 @@
 //! and RGBA downscaling for SHM output in `rudis-media-worker`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,17 @@ pub(super) enum RemoteTrackKind {
 struct RemoteTrackEntry {
     peer_id: Uuid,
     kind: RemoteTrackKind,
+    cancelled: Arc<AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RemoteTrackEntry {
+    fn cancel(self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.task {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +94,7 @@ impl RemoteTrackRegistry {
         sid: TrackSid,
         peer_id: Uuid,
         kind: RemoteTrackKind,
+        cancelled: Arc<AtomicBool>,
         task: Option<tokio::task::JoinHandle<()>>,
     ) {
         if let Some(prev) = self.entries.insert(
@@ -90,11 +102,11 @@ impl RemoteTrackRegistry {
             RemoteTrackEntry {
                 peer_id,
                 kind,
+                cancelled,
                 task,
             },
-        ) && let Some(handle) = prev.task
-        {
-            handle.abort();
+        ) {
+            prev.cancel();
         }
     }
 
@@ -106,32 +118,31 @@ impl RemoteTrackRegistry {
         let Some(entry) = self.entries.remove(sid) else {
             return Vec::new();
         };
-        if let Some(handle) = entry.task {
-            handle.abort();
-        }
+        let (peer_id, kind) = (entry.peer_id, entry.kind);
+        entry.cancel();
         let mut events = Vec::new();
-        match entry.kind {
+        match kind {
             RemoteTrackKind::VoiceAudio => {
                 if let Ok(mut st) = audio_state.lock() {
-                    st.voice_queues.remove(&(entry.peer_id, sid.clone()));
+                    st.voice_queues.remove(&(peer_id, sid.clone()));
                 }
             }
             RemoteTrackKind::ScreenAudio => {
                 if let Ok(mut st) = audio_state.lock() {
-                    st.screen_audio_queues.remove(&(entry.peer_id, sid.clone()));
+                    st.screen_audio_queues.remove(&(peer_id, sid.clone()));
                 }
-                if !self.has_active_kind(entry.peer_id, RemoteTrackKind::ScreenAudio) {
+                if !self.has_active_kind(peer_id, RemoteTrackKind::ScreenAudio) {
                     events.push(WorkerEvent::RemoteScreenAudioChanged {
-                        user_id: entry.peer_id,
+                        user_id: peer_id,
                         active: false,
                     });
                 }
             }
             RemoteTrackKind::ScreenVideo
-                if !self.has_active_kind(entry.peer_id, RemoteTrackKind::ScreenVideo) =>
+                if !self.has_active_kind(peer_id, RemoteTrackKind::ScreenVideo) =>
             {
                 events.push(WorkerEvent::RemoteScreenShareChanged {
-                    user_id: entry.peer_id,
+                    user_id: peer_id,
                     active: false,
                     width: 0,
                     height: 0,
@@ -157,11 +168,9 @@ impl RemoteTrackRegistry {
         let (mut had_screen_video, mut had_screen_audio) = (false, false);
         for sid in sids {
             if let Some(entry) = self.entries.remove(&sid) {
-                if let Some(handle) = entry.task {
-                    handle.abort();
-                }
                 had_screen_video |= entry.kind == RemoteTrackKind::ScreenVideo;
                 had_screen_audio |= entry.kind == RemoteTrackKind::ScreenAudio;
+                entry.cancel();
             }
         }
         if let Ok(mut st) = audio_state.lock() {
@@ -189,9 +198,7 @@ impl RemoteTrackRegistry {
 
     pub(super) fn clear_all(&mut self, audio_state: &Arc<Mutex<SharedAudioState>>) {
         for (_, entry) in self.entries.drain() {
-            if let Some(handle) = entry.task {
-                handle.abort();
-            }
+            entry.cancel();
         }
         if let Ok(mut st) = audio_state.lock() {
             st.voice_queues.clear();
@@ -317,12 +324,43 @@ mod tests {
             sid("TR_SVID1"),
             sid("TR_SVID2"),
         );
-        reg.register(cam.clone(), peer_id, RemoteTrackKind::CameraVideo, None);
+        let new_flag = || Arc::new(AtomicBool::new(false));
+        reg.register(
+            cam.clone(),
+            peer_id,
+            RemoteTrackKind::CameraVideo,
+            new_flag(),
+            None,
+        );
         assert_eq!(reg.classify(peer_id, TrackSource::Unknown, true), None);
-        reg.register(vox.clone(), peer_id, RemoteTrackKind::VoiceAudio, None);
-        reg.register(saud.clone(), peer_id, RemoteTrackKind::ScreenAudio, None);
-        reg.register(sv1.clone(), peer_id, RemoteTrackKind::ScreenVideo, None);
-        reg.register(sv2.clone(), peer_id, RemoteTrackKind::ScreenVideo, None);
+        reg.register(
+            vox.clone(),
+            peer_id,
+            RemoteTrackKind::VoiceAudio,
+            new_flag(),
+            None,
+        );
+        reg.register(
+            saud.clone(),
+            peer_id,
+            RemoteTrackKind::ScreenAudio,
+            new_flag(),
+            None,
+        );
+        reg.register(
+            sv1.clone(),
+            peer_id,
+            RemoteTrackKind::ScreenVideo,
+            new_flag(),
+            None,
+        );
+        reg.register(
+            sv2.clone(),
+            peer_id,
+            RemoteTrackKind::ScreenVideo,
+            new_flag(),
+            None,
+        );
         {
             let mut st = audio_state.lock().unwrap();
             st.voice_queues
@@ -398,5 +436,75 @@ mod tests {
             .expect("2560x1440 downscale");
         assert_eq!((ow, oh, used_scaled), (1920, 1080, true));
         assert_eq!(scaled.len(), 1920 * 1080 * 4);
+    }
+
+    #[test]
+    fn remote_track_registry_sets_cancelled_on_replace_remove_participant_and_clear() {
+        let peer_a = Uuid::new_v4();
+        let peer_b = Uuid::new_v4();
+        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+            VoiceMode::default(),
+            false,
+            false,
+        )));
+        let mut reg = RemoteTrackRegistry::default();
+
+        // 1. Replacement in register() cancels previous entry, leaves new active.
+        let c_replaced = Arc::new(AtomicBool::new(false));
+        let c_replacement = Arc::new(AtomicBool::new(false));
+        reg.register(
+            sid("TR_DUP"),
+            peer_a,
+            RemoteTrackKind::ScreenVideo,
+            Arc::clone(&c_replaced),
+            None,
+        );
+        reg.register(
+            sid("TR_DUP"),
+            peer_a,
+            RemoteTrackKind::ScreenVideo,
+            Arc::clone(&c_replacement),
+            None,
+        );
+        assert!(c_replaced.load(Ordering::Acquire));
+        assert!(!c_replacement.load(Ordering::Acquire));
+
+        // 2. remove_track() cancels the removed entry.
+        let _ = reg.remove_track(&sid("TR_DUP"), &audio_state);
+        assert!(c_replacement.load(Ordering::Acquire));
+
+        // 3. remove_participant() cancels all entries for that peer, leaves others active.
+        let c_peer_a_vid = Arc::new(AtomicBool::new(false));
+        let c_peer_a_aud = Arc::new(AtomicBool::new(false));
+        let c_peer_b_vid = Arc::new(AtomicBool::new(false));
+        reg.register(
+            sid("TR_A_VID"),
+            peer_a,
+            RemoteTrackKind::ScreenVideo,
+            Arc::clone(&c_peer_a_vid),
+            None,
+        );
+        reg.register(
+            sid("TR_A_AUD"),
+            peer_a,
+            RemoteTrackKind::ScreenAudio,
+            Arc::clone(&c_peer_a_aud),
+            None,
+        );
+        reg.register(
+            sid("TR_B_VID"),
+            peer_b,
+            RemoteTrackKind::ScreenVideo,
+            Arc::clone(&c_peer_b_vid),
+            None,
+        );
+        let _ = reg.remove_participant(peer_a, &audio_state);
+        assert!(c_peer_a_vid.load(Ordering::Acquire));
+        assert!(c_peer_a_aud.load(Ordering::Acquire));
+        assert!(!c_peer_b_vid.load(Ordering::Acquire));
+
+        // 4. clear_all() cancels remaining entries.
+        reg.clear_all(&audio_state);
+        assert!(c_peer_b_vid.load(Ordering::Acquire));
     }
 }

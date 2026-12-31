@@ -319,7 +319,7 @@ impl CaptureSession {
                         );
                     }
 
-                    if session.is_audio_active()
+                    if audio_tx_t.lock().ok().is_some_and(|g| g.is_some())
                         && !drain_capture_audio(
                             &mut *session,
                             generation,
@@ -1159,58 +1159,43 @@ mod tests {
 
     #[test]
     fn screen_publish_options_match_spec_presets_and_flexfec() {
+        use DegradationPreference::{MaintainFramerate, MaintainResolution};
+        use ScreenContentType::{Clarity, Smoothness};
+        use ScreenFrameRate::{Fps30, Fps60};
+        use ScreenResolution::{P720, P1080};
+        use VideoCodec::{H264, VP8};
+        use VideoEncoderBackend::{Auto, Hardware};
         let cases = [
             (
-                ScreenResolution::P720,
-                ScreenFrameRate::Fps30,
-                ScreenContentType::Smoothness,
+                P720,
+                Fps30,
+                Smoothness,
                 true,
                 "screen:720p30",
                 2_500_000_u64,
                 30.0_f64,
-                VideoCodec::H264,
-                VideoEncoderBackend::Hardware,
-                DegradationPreference::MaintainFramerate,
             ),
+            (P720, Fps60, Clarity, true, "screen:720p60", 4_000_000, 60.0),
             (
-                ScreenResolution::P720,
-                ScreenFrameRate::Fps60,
-                ScreenContentType::Clarity,
-                true,
-                "screen:720p60",
-                4_000_000_u64,
-                60.0_f64,
-                VideoCodec::H264,
-                VideoEncoderBackend::Hardware,
-                DegradationPreference::MaintainResolution,
-            ),
-            (
-                ScreenResolution::P1080,
-                ScreenFrameRate::Fps30,
-                ScreenContentType::Clarity,
+                P1080,
+                Fps30,
+                Clarity,
                 false,
                 "screen:1080p30",
-                4_500_000_u64,
-                30.0_f64,
-                VideoCodec::VP8,
-                VideoEncoderBackend::Auto,
-                DegradationPreference::MaintainResolution,
+                4_500_000,
+                30.0,
             ),
             (
-                ScreenResolution::P1080,
-                ScreenFrameRate::Fps60,
-                ScreenContentType::Smoothness,
+                P1080,
+                Fps60,
+                Smoothness,
                 false,
                 "screen:1080p60",
-                7_500_000_u64,
-                60.0_f64,
-                VideoCodec::VP8,
-                VideoEncoderBackend::Auto,
-                DegradationPreference::MaintainFramerate,
+                7_500_000,
+                60.0,
             ),
         ];
-
-        for (res, fps, content, hw, name_exp, br, fr, codec, backend, deg) in cases {
+        for (res, fps, content, hw, name_exp, br, fr) in cases {
             let name = screen_track_name(res, fps);
             assert_eq!(name, name_exp);
             assert_eq!(
@@ -1220,50 +1205,64 @@ mod tests {
             let opts = build_screen_video_publish_options(res, fps, content, hw);
             assert_eq!(opts.source, TrackSource::Screenshare);
             assert!(!opts.simulcast && opts.fec == FecProtection::adaptive());
-            assert_eq!((opts.video_codec, opts.video_encoder), (codec, backend));
-            assert_eq!(opts.degradation_preference, Some(deg));
+            let exp_enc = if hw { (H264, Hardware) } else { (VP8, Auto) };
+            let exp_deg = if content == Clarity {
+                MaintainResolution
+            } else {
+                MaintainFramerate
+            };
+            assert_eq!((opts.video_codec, opts.video_encoder), exp_enc);
+            assert_eq!(opts.degradation_preference, Some(exp_deg));
             let enc = opts.video_encoding.expect("video_encoding");
             assert_eq!(enc.max_bitrate, br);
             assert!((enc.max_framerate - fr).abs() < 1e-6);
         }
-
-        assert_eq!(parse_screen_track_nominal_fps("camera"), None);
-        assert_eq!(parse_screen_track_nominal_fps("screen:720p0"), None);
-        assert_eq!(parse_screen_track_nominal_fps("screen:720p999"), None);
+        for bad in ["camera", "screen:720p0", "screen:720p999"] {
+            assert_eq!(parse_screen_track_nominal_fps(bad), None);
+        }
         let audio = build_screen_audio_publish_options();
         assert_eq!(audio.source, TrackSource::ScreenshareAudio);
         assert!(!audio.dtx && audio.red);
         assert_eq!(audio.audio_encoding.unwrap().max_bitrate, 96_000);
     }
 
+    fn run_async<F: std::future::Future<Output = ()>>(f: F) {
+        test_rt().block_on(f);
+    }
+
+    async fn start_mgr(
+        mgr: &mut ScreenShareManager,
+        room: &MockRoomOps,
+        generation: u64,
+        config: ScreenShareConfig,
+        session: Box<dyn ScreenCaptureSession>,
+        shm: Arc<Mutex<ShmVideoRing>>,
+        tx: mpsc::UnboundedSender<ScreenInternalEvent>,
+    ) -> Vec<WorkerEvent> {
+        let outcome = ScreenStartOutcome {
+            generation,
+            config,
+            result: Ok(session),
+        };
+        mgr.complete_start(outcome, Some(room), false, shm, tx, false)
+            .await
+    }
+
     #[test]
     fn update_screen_share_publish_error_tears_down_video_and_audio() {
-        test_rt().block_on(async {
-            let (shm_path, shm_writer) = temp_shm();
-            let (internal_tx, _rx) = mpsc::unbounded_channel();
-            let room = MockRoomOps::new(Some(1));
-            let mut mgr = ScreenShareManager::default();
-            let config = test_cfg(
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (room, mut mgr) = (MockRoomOps::new(Some(1)), ScreenShareManager::default());
+            let cfg = test_cfg(
                 SYNTHETIC_SCREEN_ID,
                 ScreenSourceKind::Monitor,
                 ScreenAudioMode::System,
             );
-            let generation = mgr.gen_tracker.next_gen();
-            let session = open_capture_session(&config).expect("open synthetic");
-            let started = mgr
-                .complete_start(
-                    ScreenStartOutcome {
-                        generation,
-                        config,
-                        result: Ok(session),
-                    },
-                    Some(&room),
-                    false,
-                    Arc::clone(&shm_writer),
-                    internal_tx,
-                    false,
-                )
-                .await;
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = open_capture_session(&cfg).expect("open synthetic");
+            let started =
+                start_mgr(&mut mgr, &room, gen_id, cfg, session, Arc::clone(&shm), tx).await;
             assert!(matches!(
                 started.last(),
                 Some(WorkerEvent::ScreenShareStarted {
@@ -1271,17 +1270,11 @@ mod tests {
                     ..
                 })
             ));
-            let old_vid = mgr.active.as_ref().unwrap().video.sid.clone();
-            let old_aud = mgr
-                .active
-                .as_ref()
-                .unwrap()
-                .audio
-                .as_ref()
-                .unwrap()
-                .sid
-                .clone();
-
+            let active = mgr.active.as_ref().unwrap();
+            let (old_vid, old_aud) = (
+                active.video.sid.clone(),
+                active.audio.as_ref().unwrap().sid.clone(),
+            );
             let events = mgr
                 .update_active(
                     &room,
@@ -1305,96 +1298,78 @@ mod tests {
 
     #[test]
     fn local_track_republished_filters_by_source_and_checks_video_audio_sid_independently() {
+        use RepublishAction::{Ignore, UnpublishStale, UpdatedSid};
+        use TrackSource::{Camera, Microphone, Screenshare, ScreenshareAudio};
         let (mut vid, mut aud) = (Some(sid("TR_VID1")), Some(sid("TR_AUD1")));
-        for (src, prev, next) in [
-            (TrackSource::Camera, "TR_CAM1", "TR_CAM2"),
-            (TrackSource::Microphone, "TR_MIC1", "TR_MIC2"),
+        for (src, prev, next, exp, ev, ea) in [
+            (Camera, "TR_CAM1", "TR_CAM2", Ignore, "TR_VID1", "TR_AUD1"),
+            (
+                Microphone, "TR_MIC1", "TR_MIC2", Ignore, "TR_VID1", "TR_AUD1",
+            ),
+            (
+                ScreenshareAudio,
+                "TR_AUD1",
+                "TR_AUD2",
+                UpdatedSid,
+                "TR_VID1",
+                "TR_AUD2",
+            ),
+            (
+                Screenshare,
+                "TR_VID1",
+                "TR_VID2",
+                UpdatedSid,
+                "TR_VID2",
+                "TR_AUD2",
+            ),
         ] {
+            let act =
+                reconcile_local_track_republished(src, &sid(prev), sid(next), &mut vid, &mut aud);
             assert_eq!(
-                reconcile_local_track_republished(src, &sid(prev), sid(next), &mut vid, &mut aud),
-                RepublishAction::Ignore
+                (act, vid.clone(), aud.clone()),
+                (exp, Some(sid(ev)), Some(sid(ea)))
             );
         }
+        let s1 = sid("TR_VID_STALE");
         assert_eq!(
             reconcile_local_track_republished(
-                TrackSource::ScreenshareAudio,
-                &sid("TR_AUD1"),
-                sid("TR_AUD2"),
-                &mut vid,
-                &mut aud
-            ),
-            RepublishAction::UpdatedSid
-        );
-        assert_eq!(
-            (vid.clone(), aud.clone()),
-            (Some(sid("TR_VID1")), Some(sid("TR_AUD2")))
-        );
-        assert_eq!(
-            reconcile_local_track_republished(
-                TrackSource::Screenshare,
+                Screenshare,
                 &sid("TR_VID1"),
-                sid("TR_VID2"),
+                s1.clone(),
                 &mut vid,
                 &mut aud
             ),
-            RepublishAction::UpdatedSid
-        );
-        assert_eq!(
-            (vid.clone(), aud.clone()),
-            (Some(sid("TR_VID2")), Some(sid("TR_AUD2")))
-        );
-        assert_eq!(
-            reconcile_local_track_republished(
-                TrackSource::Screenshare,
-                &sid("TR_VID1"),
-                sid("TR_VID_STALE"),
-                &mut vid,
-                &mut aud
-            ),
-            RepublishAction::UnpublishStale(sid("TR_VID_STALE"))
+            UnpublishStale(s1)
         );
         aud = None;
+        let s2 = sid("TR_AUD_STALE");
         assert_eq!(
             reconcile_local_track_republished(
-                TrackSource::ScreenshareAudio,
+                ScreenshareAudio,
                 &sid("TR_AUD2"),
-                sid("TR_AUD_STALE"),
+                s2.clone(),
                 &mut vid,
                 &mut aud
             ),
-            RepublishAction::UnpublishStale(sid("TR_AUD_STALE"))
+            UnpublishStale(s2)
         );
     }
 
     #[test]
     fn screen_gen_stale_async_outcome_drops_without_publishing() {
-        test_rt().block_on(async {
-            let (shm_path, shm_writer) = temp_shm();
-            let (internal_tx, _rx) = mpsc::unbounded_channel();
-            let room = MockRoomOps::new(None);
-            let mut mgr = ScreenShareManager::default();
-            let config = test_cfg(
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (room, mut mgr) = (MockRoomOps::new(None), ScreenShareManager::default());
+            let cfg = test_cfg(
                 SYNTHETIC_SCREEN_ID,
                 ScreenSourceKind::Monitor,
                 ScreenAudioMode::None,
             );
             let stale_gen = mgr.gen_tracker.next_gen();
             mgr.gen_tracker.invalidate();
-            let session = open_capture_session(&config).expect("open synthetic");
-            let events = mgr
-                .complete_start(
-                    ScreenStartOutcome {
-                        generation: stale_gen,
-                        config,
-                        result: Ok(session),
-                    },
-                    Some(&room),
-                    false,
-                    shm_writer,
-                    internal_tx,
-                    false,
-                )
-                .await;
+            let sess = open_capture_session(&cfg).expect("open synthetic");
+            let events = start_mgr(&mut mgr, &room, stale_gen, cfg, sess, shm, tx).await;
             assert!(events.is_empty() && !mgr.has_active_share());
             assert!(room.published_videos.lock().unwrap().is_empty());
             assert!(room.published_audios.lock().unwrap().is_empty());
@@ -1404,51 +1379,117 @@ mod tests {
 
     #[test]
     fn screen_audio_unavailable_keeps_video_active_without_system_fallback() {
-        test_rt().block_on(async {
-            let (shm_path, shm_writer) = temp_shm();
-            let (internal_tx, _rx) = mpsc::unbounded_channel();
-            let room = MockRoomOps::new(None);
-            let mut mgr = ScreenShareManager::default();
-            let config = test_cfg(
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (room, mut mgr) = (MockRoomOps::new(None), ScreenShareManager::default());
+            let mode = ScreenAudioMode::Application {
+                pid: Some(42),
+                stream_id: None,
+                label: Some("Game".into()),
+            };
+            let cfg = test_cfg(
                 SYNTHETIC_SCREEN_AUDIO_FAIL_ID,
                 ScreenSourceKind::Window,
-                ScreenAudioMode::Application {
-                    pid: Some(42),
-                    stream_id: None,
-                    label: Some("Game".to_string()),
-                },
+                mode,
             );
-            let generation = mgr.gen_tracker.next_gen();
-            let session = open_capture_session(&config).expect("open audio-fail synthetic");
-            let events = mgr
-                .complete_start(
-                    ScreenStartOutcome {
-                        generation,
-                        config,
-                        result: Ok(session),
-                    },
-                    Some(&room),
-                    false,
-                    shm_writer,
-                    internal_tx,
-                    false,
-                )
-                .await;
+            let g = mgr.gen_tracker.next_gen();
+            let sess = open_capture_session(&cfg).expect("open audio-fail synthetic");
+            let events = start_mgr(&mut mgr, &room, g, cfg, sess, shm, tx).await;
             assert!(mgr.has_active_share() && mgr.active.as_ref().unwrap().audio.is_none());
             assert_eq!(room.published_videos.lock().unwrap().len(), 1);
             assert!(room.published_audios.lock().unwrap().is_empty());
-            assert!(
-                events
-                    .iter()
-                    .any(|e| matches!(e, WorkerEvent::ScreenAudioUnavailable { .. }))
-            );
-            assert!(events.iter().any(|e| matches!(
-                e,
-                WorkerEvent::ScreenShareStarted {
-                    audio_active: false,
-                    ..
-                }
-            )));
+            let has_unavail = events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::ScreenAudioUnavailable { .. }));
+            let has_started = events.iter().any(|e| {
+                matches!(
+                    e,
+                    WorkerEvent::ScreenShareStarted {
+                        audio_active: false,
+                        ..
+                    }
+                )
+            });
+            assert!(has_unavail && has_started);
+            let _ = mgr.stop_active(Some(&room)).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    struct RuntimeAudioDropSession(Arc<AtomicBool>, Arc<AtomicUsize>);
+    impl ScreenCaptureSession for RuntimeAudioDropSession {
+        fn source_id(&self) -> &str {
+            "mock-drop"
+        }
+        fn next_video_frame(
+            &mut self,
+            t: Duration,
+        ) -> Result<Option<CapturedVideoFrame>, ScreenCaptureError> {
+            thread::sleep(t);
+            Ok(None)
+        }
+        fn next_audio_packet(
+            &mut self,
+            _: Duration,
+        ) -> Result<Option<ScreenAudioPacket>, ScreenCaptureError> {
+            self.1.fetch_add(1, Ordering::AcqRel);
+            if self.0.swap(false, Ordering::AcqRel) {
+                Ok(None)
+            } else {
+                Err(ScreenCaptureError::AudioUnavailable("app exited".into()))
+            }
+        }
+        fn is_audio_active(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn take_audio_unavailable_reason(&mut self) -> Option<String> {
+            None
+        }
+        fn update_video_params(
+            &mut self,
+            _: ScreenResolution,
+            _: ScreenFrameRate,
+            _: ScreenContentType,
+        ) -> Result<(), rudis_core::traits::MediaEngineError> {
+            Ok(())
+        }
+        fn update_audio_mode(
+            &mut self,
+            _: ScreenAudioMode,
+        ) -> Result<bool, rudis_core::traits::MediaEngineError> {
+            Ok(false)
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn runtime_audio_drop_delivers_audio_unavailable_when_inactive() {
+        test_rt().block_on(async {
+            let (shm_path, shm_writer) = temp_shm();
+            let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
+            let room = MockRoomOps::new(None);
+            let mut mgr = ScreenShareManager::default();
+            let cfg = test_cfg("mock-drop", ScreenSourceKind::Window, ScreenAudioMode::System);
+            let gen_id = mgr.gen_tracker.next_gen();
+            let (active, polls) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+            let session = Box::new(RuntimeAudioDropSession(Arc::clone(&active), Arc::clone(&polls)));
+            let started = start_mgr(&mut mgr, &room, gen_id, cfg, session, shm_writer, internal_tx).await;
+            assert!(started.iter().any(|e| matches!(e, WorkerEvent::ScreenShareStarted { audio_active: true, .. })));
+            let ev = tokio::time::timeout(Duration::from_secs(2), internal_rx.recv())
+                .await
+                .expect("timed out waiting for AudioUnavailable")
+                .expect("internal channel closed");
+            assert!(matches!(ev, ScreenInternalEvent::AudioUnavailable { generation, ref reason } if generation == gen_id && reason == "app exited"));
+            assert!(!active.load(Ordering::Acquire));
+            assert!(mgr.active.as_ref().unwrap().capture.audio_tx_slot.lock().unwrap().is_none());
+            let polls_at_err = polls.load(Ordering::Acquire);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(polls.load(Ordering::Acquire), polls_at_err);
+            let handled = mgr.handle_internal_event(Some(&room), ev).await;
+            assert!(handled.iter().any(|e| matches!(e, WorkerEvent::ScreenAudioUnavailable { reason } if reason == "app exited")));
+            assert!(handled.iter().any(|e| matches!(e, WorkerEvent::ScreenShareUpdated { audio_active: false, .. })));
+            assert_eq!(room.unpublished.lock().unwrap().len(), 1);
             let _ = mgr.stop_active(Some(&room)).await;
             let _ = std::fs::remove_file(&shm_path);
         });
