@@ -1,0 +1,1141 @@
+//! Linux Wayland screen capture backend (`ashpd` ScreenCast portal + `pipewire`).
+//!
+//! Pure capability selection helpers are compiled on all platforms so unit tests run
+//! everywhere; the live D-Bus/PipeWire backend is gated behind `#[cfg(target_os = "linux")]`.
+
+use rudis_core::traits::ScreenSourceKind;
+
+/// Cursor modes advertised by `org.freedesktop.portal.ScreenCast.AvailableCursorModes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaylandCursorCapabilities {
+    pub hidden: bool,
+    pub embedded: bool,
+    pub metadata: bool,
+}
+
+/// Selected cursor mode for `SelectSources`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaylandCursorMode {
+    Hidden,
+    Embedded,
+    Metadata,
+}
+
+/// Source types advertised by `org.freedesktop.portal.ScreenCast.AvailableSourceTypes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaylandSourceCapabilities {
+    pub monitor: bool,
+    pub window: bool,
+    pub virtual_display: bool,
+}
+
+/// Choose the best supported cursor mode for `SelectSources` without passing an unsupported
+/// flag that would cause the portal to close the session.
+///
+/// Preference order: `Embedded` -> `Metadata` -> `Hidden` -> `None` (omit option).
+#[must_use]
+pub const fn select_wayland_cursor_mode(
+    available: WaylandCursorCapabilities,
+) -> Option<WaylandCursorMode> {
+    if available.embedded {
+        Some(WaylandCursorMode::Embedded)
+    } else if available.metadata {
+        Some(WaylandCursorMode::Metadata)
+    } else if available.hidden {
+        Some(WaylandCursorMode::Hidden)
+    } else {
+        None
+    }
+}
+
+/// Filter requested source types against `AvailableSourceTypes` so `SelectSources` never
+/// requests an unsupported bit.
+#[must_use]
+pub const fn select_wayland_source_types(
+    available: WaylandSourceCapabilities,
+    requested: ScreenSourceKind,
+) -> WaylandSourceCapabilities {
+    match requested {
+        ScreenSourceKind::Monitor if available.monitor => WaylandSourceCapabilities {
+            monitor: true,
+            window: false,
+            virtual_display: false,
+        },
+        ScreenSourceKind::Window if available.window => WaylandSourceCapabilities {
+            monitor: false,
+            window: true,
+            virtual_display: false,
+        },
+        _ => WaylandSourceCapabilities {
+            monitor: available.monitor,
+            window: available.window,
+            virtual_display: false,
+        },
+    }
+}
+
+/// Validated byte range inside a PipeWire `MemFd` file for safe `mmap` slicing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemFdSliceRange {
+    /// Total bytes to map from offset 0 of the memfd (`map_offset + chunk_offset + chunk_size`).
+    pub map_len: usize,
+    /// Start offset of the chunk inside the mapping (`map_offset + chunk_offset`).
+    pub start: usize,
+    /// Exclusive end offset of the chunk inside the mapping (`== map_len`).
+    pub end: usize,
+}
+
+/// Compute and validate the `mmap` length and slice range for a PipeWire `MemFd` plane.
+///
+/// Returns `None` if `chunk_size == 0`, any offset/size addition overflows, or the
+/// backing file is shorter than the required end offset (`file_len < map_end`).
+#[must_use]
+pub fn validate_memfd_slice_range(
+    map_offset: usize,
+    chunk_offset: usize,
+    chunk_size: usize,
+    file_len: u64,
+) -> Option<MemFdSliceRange> {
+    if chunk_size == 0 {
+        return None;
+    }
+    let start = map_offset.checked_add(chunk_offset)?;
+    let end = start.checked_add(chunk_size)?;
+    let end_u64 = u64::try_from(end).ok()?;
+    if file_len < end_u64 {
+        return None;
+    }
+    Some(MemFdSliceRange {
+        map_len: end,
+        start,
+        end,
+    })
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use ashpd::desktop::screencast::{
+        CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+        StartCastOptions,
+    };
+    use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError};
+    use futures_util::StreamExt;
+    use memmap2::MmapOptions;
+    use pipewire as pw;
+    use pw::properties::properties;
+    use pw::spa;
+    use pw::spa::buffer::DataType;
+    use pw::spa::param::ParamType;
+    use pw::spa::param::format::{MediaSubtype, MediaType};
+    use pw::spa::param::format_utils;
+    use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
+    use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
+    use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
+    use rudis_core::traits::{
+        MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
+        ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind,
+    };
+    use tokio::sync::oneshot;
+
+    use super::{
+        WaylandCursorCapabilities, WaylandCursorMode, WaylandSourceCapabilities,
+        select_wayland_cursor_mode, select_wayland_source_types, validate_memfd_slice_range,
+    };
+    use crate::screen_capture::{
+        CapturedVideoFrame, LinuxScreenAudio, PORTAL_CANCELLED_ERR, ScreenAudioPacket,
+        ScreenCaptureError, ScreenCaptureSession, scale_rgba_fit, target_bounding_box,
+    };
+
+    /// Stable synthetic-like source ID representing the interactive Wayland portal picker.
+    pub const WAYLAND_PORTAL_SOURCE_ID: &str = "wayland:portal";
+
+    /// Enumerate Wayland screen-share sources (portal picker entry).
+    pub fn list_video_sources() -> Result<Vec<ScreenSourceInfo>, MediaEngineError> {
+        Ok(vec![ScreenSourceInfo {
+            id: WAYLAND_PORTAL_SOURCE_ID.to_string(),
+            kind: ScreenSourceKind::Portal,
+            title: "Выбрать экран или окно (Wayland)".to_string(),
+            app_name: None,
+            pid: None,
+            width: 0,
+            height: 0,
+            is_primary: true,
+        }])
+    }
+
+    enum PwCommand {
+        Quit,
+    }
+
+    struct VideoSlot {
+        latest: Option<CapturedVideoFrame>,
+        closed_reason: Option<String>,
+    }
+
+    struct SharedVideoState {
+        slot: Mutex<VideoSlot>,
+        cond: Condvar,
+        max_w: AtomicU32,
+        max_h: AtomicU32,
+        stopped: AtomicBool,
+    }
+
+    impl SharedVideoState {
+        fn new(max_w: u32, max_h: u32) -> Self {
+            Self {
+                slot: Mutex::new(VideoSlot {
+                    latest: None,
+                    closed_reason: None,
+                }),
+                cond: Condvar::new(),
+                max_w: AtomicU32::new(max_w),
+                max_h: AtomicU32::new(max_h),
+                stopped: AtomicBool::new(false),
+            }
+        }
+
+        fn push_frame(&self, frame: CapturedVideoFrame) {
+            if let Ok(mut guard) = self.slot.lock() {
+                guard.latest = Some(frame);
+                self.cond.notify_one();
+            }
+        }
+
+        fn mark_closed(&self, reason: String) {
+            self.stopped.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.slot.lock() {
+                if guard.closed_reason.is_none() {
+                    guard.closed_reason = Some(reason);
+                }
+                self.cond.notify_all();
+            }
+        }
+    }
+
+    struct PortalSetupResult {
+        pw_fd: OwnedFd,
+        node_id: u32,
+        pipewire_serial: Option<u64>,
+        close_tx: oneshot::Sender<()>,
+        portal_thread: JoinHandle<()>,
+    }
+
+    fn map_cursor_caps(flags: CursorMode) -> WaylandCursorCapabilities {
+        WaylandCursorCapabilities {
+            hidden: flags.contains(CursorMode::HIDDEN),
+            embedded: flags.contains(CursorMode::EMBEDDED),
+            metadata: flags.contains(CursorMode::METADATA),
+        }
+    }
+
+    fn map_cursor_mode(mode: WaylandCursorMode) -> CursorMode {
+        match mode {
+            WaylandCursorMode::Hidden => CursorMode::HIDDEN,
+            WaylandCursorMode::Embedded => CursorMode::EMBEDDED,
+            WaylandCursorMode::Metadata => CursorMode::METADATA,
+        }
+    }
+
+    fn map_source_caps(flags: SourceType) -> WaylandSourceCapabilities {
+        WaylandSourceCapabilities {
+            monitor: flags.contains(SourceType::MONITOR),
+            window: flags.contains(SourceType::WINDOW),
+            virtual_display: flags.contains(SourceType::VIRTUAL),
+        }
+    }
+
+    fn caps_to_source_type(caps: WaylandSourceCapabilities) -> Option<SourceType> {
+        let mut out = SourceType::empty();
+        if caps.monitor {
+            out |= SourceType::MONITOR;
+        }
+        if caps.window {
+            out |= SourceType::WINDOW;
+        }
+        if caps.virtual_display {
+            out |= SourceType::VIRTUAL;
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn start_portal_session(
+        requested_kind: ScreenSourceKind,
+        video_state: Arc<SharedVideoState>,
+        pw_quit_tx: Arc<Mutex<Option<pw::channel::Sender<PwCommand>>>>,
+    ) -> Result<PortalSetupResult, MediaEngineError> {
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
+            Result<(OwnedFd, u32, Option<u64>, oneshot::Sender<()>), MediaEngineError>,
+        >(1);
+
+        let portal_thread = thread::Builder::new()
+            .name("rudis-wayland-portal".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                            "failed to create Wayland portal runtime: {err}"
+                        ))));
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let proxy = match Screencast::new().await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(MediaEngineError::Unavailable(format!(
+                                "Wayland ScreenCast portal unavailable: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+
+                    // Query supported source types and cursor modes BEFORE select_sources so we
+                    // never pass unsupported flags that cause the portal to close the session.
+                    let avail_sources = match proxy.available_source_types().await {
+                        Ok(flags) => map_source_caps(flags),
+                        Err(_) => WaylandSourceCapabilities {
+                            monitor: true,
+                            window: true,
+                            virtual_display: false,
+                        },
+                    };
+                    let avail_cursors = match proxy.available_cursor_modes().await {
+                        Ok(flags) => map_cursor_caps(flags),
+                        Err(_) => WaylandCursorCapabilities::default(),
+                    };
+
+                    let session = match proxy.create_session(CreateSessionOptions::default()).await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                                "ScreenCast CreateSession failed: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+
+                    let closed_stream = session.receive_closed().await.ok();
+
+                    let mut select_opts = SelectSourcesOptions::default()
+                        .set_multiple(false)
+                        .set_persist_mode(PersistMode::DoNot);
+
+                    let chosen_sources = select_wayland_source_types(avail_sources, requested_kind);
+                    if let Some(src_flags) = caps_to_source_type(chosen_sources) {
+                        select_opts = select_opts.set_sources(src_flags);
+                    }
+                    if let Some(cursor_mode) = select_wayland_cursor_mode(avail_cursors) {
+                        select_opts = select_opts.set_cursor_mode(map_cursor_mode(cursor_mode));
+                    }
+
+                    let select_res = match proxy.select_sources(&session, select_opts).await {
+                        Ok(req) => req.response(),
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = select_res {
+                        let _ = session.close().await;
+                        let mapped = match err {
+                            ashpd::Error::Response(ResponseError::Cancelled) => {
+                                MediaEngineError::OperationFailed(PORTAL_CANCELLED_ERR.to_string())
+                            }
+                            other => MediaEngineError::OperationFailed(format!(
+                                "ScreenCast SelectSources failed: {other}"
+                            )),
+                        };
+                        let _ = init_tx.send(Err(mapped));
+                        return;
+                    }
+
+                    let start_res = match proxy
+                        .start(&session, None, StartCastOptions::default())
+                        .await
+                    {
+                        Ok(req) => req.response(),
+                        Err(err) => Err(err),
+                    };
+                    let streams = match start_res {
+                        Ok(s) => s,
+                        Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+                            let _ = session.close().await;
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                                PORTAL_CANCELLED_ERR.to_string(),
+                            )));
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = session.close().await;
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                                "ScreenCast Start failed: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+
+                    let Some(first_stream) = streams.streams().first() else {
+                        let _ = session.close().await;
+                        let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                            "ScreenCast portal returned no PipeWire streams".to_string(),
+                        )));
+                        return;
+                    };
+                    let node_id = first_stream.pipe_wire_node_id();
+                    let pipewire_serial = first_stream.pipewire_serial();
+
+                    let pw_fd = match proxy
+                        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                        .await
+                    {
+                        Ok(fd) => fd,
+                        Err(err) => {
+                            let _ = session.close().await;
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                                "OpenPipeWireRemote failed: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+
+                    let (close_tx, close_rx) = oneshot::channel::<()>();
+                    if init_tx
+                        .send(Ok((pw_fd, node_id, pipewire_serial, close_tx)))
+                        .is_err()
+                    {
+                        let _ = session.close().await;
+                        return;
+                    }
+
+                    // Keep the portal `Session` alive until either the user stops sharing or
+                    // the compositor emits the `Closed` signal.
+                    if let Some(mut closed_stream) = closed_stream {
+                        tokio::select! {
+                            _ = close_rx => {}
+                            _ = closed_stream.next() => {
+                                video_state.mark_closed("Демонстрация экрана остановлена порталом".to_string());
+                                if let Ok(guard) = pw_quit_tx.lock()
+                                    && let Some(tx) = guard.as_ref()
+                                {
+                                    let _ = tx.send(PwCommand::Quit);
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = close_rx.await;
+                    }
+
+                    let _ = session.close().await;
+                });
+            })
+            .map_err(|err| {
+                MediaEngineError::OperationFailed(format!(
+                    "failed to spawn Wayland portal thread: {err}"
+                ))
+            })?;
+
+        let (pw_fd, node_id, pipewire_serial, close_tx) = init_rx.recv().map_err(|_| {
+            MediaEngineError::OperationFailed(
+                "Wayland portal thread terminated before setup completed".to_string(),
+            )
+        })??;
+
+        Ok(PortalSetupResult {
+            pw_fd,
+            node_id,
+            pipewire_serial,
+            close_tx,
+            portal_thread,
+        })
+    }
+
+    fn build_enum_format_pod() -> Option<Vec<u8>> {
+        let obj = Object {
+            type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::EnumFormat.as_raw(),
+            properties: vec![
+                Property {
+                    key: spa::sys::SPA_FORMAT_mediaType,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Id(Id(MediaType::Video.as_raw())),
+                },
+                Property {
+                    key: spa::sys::SPA_FORMAT_mediaSubtype,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Id(Id(MediaSubtype::Raw.as_raw())),
+                },
+                Property {
+                    key: spa::sys::SPA_FORMAT_VIDEO_format,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Choice(ChoiceValue::Id(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Enum {
+                            default: Id(VideoFormat::BGRx.as_raw()),
+                            alternatives: vec![
+                                Id(VideoFormat::BGRx.as_raw()),
+                                Id(VideoFormat::BGRA.as_raw()),
+                                Id(VideoFormat::RGBx.as_raw()),
+                                Id(VideoFormat::RGBA.as_raw()),
+                            ],
+                        },
+                    ))),
+                },
+                Property {
+                    key: spa::sys::SPA_FORMAT_VIDEO_size,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Rectangle {
+                                width: 1280,
+                                height: 720,
+                            },
+                            min: Rectangle {
+                                width: 1,
+                                height: 1,
+                            },
+                            max: Rectangle {
+                                width: 16_384,
+                                height: 16_384,
+                            },
+                        },
+                    ))),
+                },
+                Property {
+                    key: spa::sys::SPA_FORMAT_VIDEO_framerate,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Choice(ChoiceValue::Fraction(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Fraction { num: 30, denom: 1 },
+                            min: Fraction { num: 0, denom: 1 },
+                            max: Fraction { num: 60, denom: 1 },
+                        },
+                    ))),
+                },
+            ],
+        };
+
+        spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &Value::Object(obj),
+        )
+        .ok()
+        .map(|(cursor, _)| cursor.into_inner())
+    }
+
+    fn build_buffers_param_pod() -> Option<Vec<u8>> {
+        let data_types_mask =
+            (1_i32 << DataType::MemFd.as_raw()) | (1_i32 << DataType::MemPtr.as_raw());
+        let obj = Object {
+            type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+            id: ParamType::Buffers.as_raw(),
+            properties: vec![Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(data_types_mask),
+            }],
+        };
+
+        spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &Value::Object(obj),
+        )
+        .ok()
+        .map(|(cursor, _)| cursor.into_inner())
+    }
+
+    fn convert_video_bytes_to_rgba(
+        src: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: VideoFormat,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = match w.checked_mul(4) {
+            Some(v) if v > 0 => v,
+            _ => return false,
+        };
+        let effective_stride = if stride >= row_bytes {
+            stride
+        } else {
+            row_bytes
+        };
+        let needed = match effective_stride.checked_mul(h) {
+            Some(v) => v,
+            None => return false,
+        };
+        if src.len() < needed {
+            return false;
+        }
+
+        let Some(out_len) = row_bytes.checked_mul(h) else {
+            return false;
+        };
+        out.resize(out_len, 255);
+
+        let is_bgr = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
+        let force_opaque = matches!(format, VideoFormat::BGRx | VideoFormat::RGBx);
+
+        for row in 0..h {
+            let src_row = &src[row * effective_stride..row * effective_stride + row_bytes];
+            let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
+            if !is_bgr && !force_opaque {
+                dst_row.copy_from_slice(src_row);
+            } else {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    if is_bgr {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                    } else {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                    }
+                    d[3] = if force_opaque { 255 } else { s[3] };
+                }
+            }
+        }
+        true
+    }
+
+    struct StreamProcessState {
+        format: VideoInfoRaw,
+        has_format: bool,
+        rgba_scratch: Vec<u8>,
+        scaled_scratch: Vec<u8>,
+        started_at: Instant,
+    }
+
+    fn spawn_pipewire_thread(
+        pw_fd: OwnedFd,
+        node_id: u32,
+        pipewire_serial: Option<u64>,
+        video_state: Arc<SharedVideoState>,
+        pw_quit_tx_slot: Arc<Mutex<Option<pw::channel::Sender<PwCommand>>>>,
+    ) -> Result<JoinHandle<()>, MediaEngineError> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), MediaEngineError>>(1);
+
+        let handle = thread::Builder::new()
+            .name("rudis-wayland-pipewire".to_string())
+            .spawn(move || {
+                pw::init();
+
+                let mainloop = match pw::main_loop::MainLoopBox::new(None) {
+                    Ok(ml) => ml,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                            "PipeWire MainLoopBox::new failed: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
+                    Ok(ctx) => ctx,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                            "PipeWire ContextBox::new failed: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                let core = match context.connect_fd(pw_fd, None) {
+                    Ok(core) => core,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                            "PipeWire Context::connect_fd failed: {err}"
+                        ))));
+                        return;
+                    }
+                };
+
+                let mut props = properties! {
+                    *pw::keys::MEDIA_TYPE => "Video",
+                    *pw::keys::MEDIA_CATEGORY => "Capture",
+                    *pw::keys::MEDIA_ROLE => "Screen",
+                };
+                // Portal v6 provides a stable 64-bit `pipewire-serial`; bind via `target.object`.
+                if let Some(serial) = pipewire_serial {
+                    props.insert("target.object", serial.to_string());
+                }
+
+                let stream = match pw::stream::StreamBox::new(&core, "rudis-screen-capture", props)
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                            "PipeWire StreamBox::new failed: {err}"
+                        ))));
+                        return;
+                    }
+                };
+
+                let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCommand>();
+
+                let mainloop_weak = Rc::new(RefCell::new(false));
+                let quit_flag = Rc::clone(&mainloop_weak);
+                let _cmd_attached = cmd_rx.attach(mainloop.loop_(), {
+                    let ml_ptr = mainloop.as_raw_ptr();
+                    move |cmd| match cmd {
+                        PwCommand::Quit => {
+                            *quit_flag.borrow_mut() = true;
+                            // SAFETY: `ml_ptr` is owned by this thread's `mainloop` which is
+                            // currently executing `mainloop.run()`.
+                            unsafe {
+                                pw::sys::pw_main_loop_quit(ml_ptr);
+                            }
+                        }
+                    }
+                });
+
+                if let Ok(mut guard) = pw_quit_tx_slot.lock() {
+                    *guard = Some(cmd_tx);
+                }
+
+                let process_state = StreamProcessState {
+                    format: VideoInfoRaw::default(),
+                    has_format: false,
+                    rgba_scratch: Vec::new(),
+                    scaled_scratch: Vec::new(),
+                    started_at: Instant::now(),
+                };
+
+                let vs_state = Arc::clone(&video_state);
+                let vs_process = Arc::clone(&video_state);
+                let ml_ptr_state = mainloop.as_raw_ptr();
+
+                let _listener = stream
+                    .add_local_listener_with_user_data(process_state)
+                    .state_changed(move |_stream, _data, old, new| {
+                        match new {
+                            pw::stream::StreamState::Error(msg) => {
+                                vs_state.mark_closed(format!("PipeWire stream error: {msg}"));
+                                // SAFETY: `ml_ptr_state` is alive on this thread.
+                                unsafe {
+                                    pw::sys::pw_main_loop_quit(ml_ptr_state);
+                                }
+                            }
+                            pw::stream::StreamState::Unconnected
+                                if matches!(
+                                    old,
+                                    pw::stream::StreamState::Streaming
+                                        | pw::stream::StreamState::Paused
+                                ) =>
+                            {
+                                vs_state
+                                    .mark_closed("Поток демонстрации экрана закрыт".to_string());
+                                // SAFETY: `ml_ptr_state` is alive on this thread.
+                                unsafe {
+                                    pw::sys::pw_main_loop_quit(ml_ptr_state);
+                                }
+                            }
+                            _ => {}
+                        }
+                    })
+                    .param_changed(|stream, data, id, param| {
+                        let Some(param) = param else {
+                            return;
+                        };
+                        if id != ParamType::Format.as_raw() {
+                            return;
+                        }
+                        let Ok((media_type, media_subtype)) = format_utils::parse_format(param)
+                        else {
+                            return;
+                        };
+                        if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                            return;
+                        }
+                        if data.format.parse(param).is_ok() {
+                            data.has_format = true;
+                            if let Some(buf_bytes) = build_buffers_param_pod()
+                                && let Some(pod) = Pod::from_bytes(&buf_bytes)
+                            {
+                                let mut params = [pod];
+                                let _ = stream.update_params(&mut params);
+                            }
+                        }
+                    })
+                    .process(move |stream, data| {
+                        if !data.has_format || vs_process.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(mut buffer) = stream.dequeue_buffer() else {
+                            return;
+                        };
+                        let datas = buffer.datas_mut();
+                        if datas.is_empty() {
+                            return;
+                        }
+                        let plane = &mut datas[0];
+                        let data_type = plane.type_();
+                        let map_offset = plane.as_raw().mapoffset as usize;
+                        let chunk_offset = plane.chunk().offset() as usize;
+                        let chunk_size = plane.chunk().size() as usize;
+                        let stride = usize::try_from(plane.chunk().stride()).unwrap_or(0);
+                        if chunk_size == 0 {
+                            return;
+                        }
+
+                        let size = data.format.size();
+                        let width = size.width;
+                        let height = size.height;
+                        let fmt = data.format.format();
+                        if width == 0 || height == 0 {
+                            return;
+                        }
+
+                        let converted = if let Some(mapped) = plane.data() {
+                            if let Some(slice) = chunk_offset
+                                .checked_add(chunk_size)
+                                .and_then(|end| mapped.get(chunk_offset..end))
+                            {
+                                convert_video_bytes_to_rgba(
+                                    slice,
+                                    width,
+                                    height,
+                                    stride,
+                                    fmt,
+                                    &mut data.rgba_scratch,
+                                )
+                            } else {
+                                false
+                            }
+                        } else if data_type == DataType::MemFd {
+                            let raw_fd = plane.fd();
+                            if raw_fd >= 0 {
+                                // SAFETY: `raw_fd` is owned by the PipeWire buffer for the
+                                // duration of this `process` callback; we borrow it via
+                                // `try_clone_to_owned` so closing the `File` does not close PW's fd.
+                                let dup_file = unsafe { BorrowedFd::borrow_raw(raw_fd) }
+                                    .try_clone_to_owned()
+                                    .ok()
+                                    .map(File::from);
+                                if let Some(file) = dup_file
+                                    && let Ok(meta) = file.metadata()
+                                    && let Some(range) = validate_memfd_slice_range(
+                                        map_offset,
+                                        chunk_offset,
+                                        chunk_size,
+                                        meta.len(),
+                                    )
+                                {
+                                    // SAFETY: Read-only mapping of PipeWire MemFd buffer within
+                                    // callback; `range.map_len` was validated against `meta.len()`.
+                                    let mmap =
+                                        unsafe { MmapOptions::new().len(range.map_len).map(&file) };
+                                    if let Ok(mmap) = mmap
+                                        && mmap.len() >= range.end
+                                        && let Some(slice) = mmap.get(range.start..range.end)
+                                    {
+                                        convert_video_bytes_to_rgba(
+                                            slice,
+                                            width,
+                                            height,
+                                            stride,
+                                            fmt,
+                                            &mut data.rgba_scratch,
+                                        )
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                        if !converted {
+                            return;
+                        }
+
+                        let max_w = vs_process.max_w.load(Ordering::Acquire);
+                        let max_h = vs_process.max_h.load(Ordering::Acquire);
+                        let Some((out_w, out_h)) = scale_rgba_fit(
+                            &data.rgba_scratch,
+                            width,
+                            height,
+                            max_w,
+                            max_h,
+                            &mut data.scaled_scratch,
+                        ) else {
+                            return;
+                        };
+                        let timestamp_us = i64::try_from(data.started_at.elapsed().as_micros())
+                            .unwrap_or(i64::MAX);
+                        vs_process.push_frame(CapturedVideoFrame {
+                            width: out_w,
+                            height: out_h,
+                            rgba: data.scaled_scratch.clone(),
+                            timestamp_us,
+                        });
+                    })
+                    .register();
+
+                let Some(fmt_bytes) = build_enum_format_pod() else {
+                    let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(
+                        "failed to serialize PipeWire EnumFormat pod".to_string(),
+                    )));
+                    return;
+                };
+                let Some(fmt_pod) = Pod::from_bytes(&fmt_bytes) else {
+                    let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(
+                        "invalid PipeWire EnumFormat pod bytes".to_string(),
+                    )));
+                    return;
+                };
+
+                let mut params = [fmt_pod];
+                let connect_target = if pipewire_serial.is_some() {
+                    None
+                } else {
+                    Some(node_id)
+                };
+                if let Err(err) = stream.connect(
+                    Direction::Input,
+                    connect_target,
+                    pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                    &mut params,
+                ) {
+                    let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
+                        "PipeWire stream.connect failed: {err}"
+                    ))));
+                    return;
+                }
+
+                let _ = ready_tx.send(Ok(()));
+                if !video_state.stopped.load(Ordering::Acquire) {
+                    mainloop.run();
+                }
+            })
+            .map_err(|err| {
+                MediaEngineError::OperationFailed(format!("failed to spawn PipeWire thread: {err}"))
+            })?;
+
+        ready_rx.recv().map_err(|_| {
+            MediaEngineError::OperationFailed(
+                "PipeWire thread terminated before stream initialization".to_string(),
+            )
+        })??;
+
+        Ok(handle)
+    }
+
+    /// Live Wayland screen-capture session holding Portal `Session` + PipeWire `Core`/`Stream`
+    /// + optional PulseAudio screen-audio monitor.
+    pub struct WaylandScreenCapture {
+        source_id: String,
+        video_state: Arc<SharedVideoState>,
+        pw_quit_tx: Arc<Mutex<Option<pw::channel::Sender<PwCommand>>>>,
+        portal_close_tx: Option<oneshot::Sender<()>>,
+        pw_thread: Option<JoinHandle<()>>,
+        portal_thread: Option<JoinHandle<()>>,
+        audio: LinuxScreenAudio,
+    }
+
+    impl WaylandScreenCapture {
+        /// Open a Wayland portal screencast session and connect PipeWire.
+        pub fn open(config: &ScreenShareConfig) -> Result<Self, MediaEngineError> {
+            let (max_w, max_h) = target_bounding_box(config.resolution);
+            let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
+            let pw_quit_tx = Arc::new(Mutex::new(None));
+
+            let portal = start_portal_session(
+                config.source_kind,
+                Arc::clone(&video_state),
+                Arc::clone(&pw_quit_tx),
+            )?;
+
+            let pw_thread = match spawn_pipewire_thread(
+                portal.pw_fd,
+                portal.node_id,
+                portal.pipewire_serial,
+                Arc::clone(&video_state),
+                Arc::clone(&pw_quit_tx),
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = portal.close_tx.send(());
+                    let _ = portal.portal_thread.join();
+                    return Err(err);
+                }
+            };
+
+            let mut audio = LinuxScreenAudio::new();
+            audio.apply_mode(config.audio_mode.clone());
+
+            Ok(Self {
+                source_id: config.source_id.clone(),
+                video_state,
+                pw_quit_tx,
+                portal_close_tx: Some(portal.close_tx),
+                pw_thread: Some(pw_thread),
+                portal_thread: Some(portal.portal_thread),
+                audio,
+            })
+        }
+    }
+
+    impl Drop for WaylandScreenCapture {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    impl ScreenCaptureSession for WaylandScreenCapture {
+        fn source_id(&self) -> &str {
+            &self.source_id
+        }
+
+        fn next_video_frame(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<CapturedVideoFrame>, ScreenCaptureError> {
+            let Ok(mut guard) = self.video_state.slot.lock() else {
+                return Err(ScreenCaptureError::Failed(
+                    "Wayland video slot mutex poisoned".to_string(),
+                ));
+            };
+            if let Some(frame) = guard.latest.take() {
+                return Ok(Some(frame));
+            }
+            if let Some(reason) = &guard.closed_reason {
+                return Err(ScreenCaptureError::SourceClosed(reason.clone()));
+            }
+            let Ok((mut guard, _)) = self.video_state.cond.wait_timeout(guard, timeout) else {
+                return Err(ScreenCaptureError::Failed(
+                    "Wayland video condvar wait failed".to_string(),
+                ));
+            };
+            if let Some(frame) = guard.latest.take() {
+                return Ok(Some(frame));
+            }
+            if let Some(reason) = &guard.closed_reason {
+                return Err(ScreenCaptureError::SourceClosed(reason.clone()));
+            }
+            Ok(None)
+        }
+
+        fn next_audio_packet(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<ScreenAudioPacket>, ScreenCaptureError> {
+            self.audio.next_audio_packet(timeout)
+        }
+
+        fn is_audio_active(&self) -> bool {
+            self.audio.is_audio_active()
+        }
+
+        fn take_audio_unavailable_reason(&mut self) -> Option<String> {
+            self.audio.take_audio_unavailable_reason()
+        }
+
+        fn update_video_params(
+            &mut self,
+            resolution: ScreenResolution,
+            _fps: ScreenFrameRate,
+            _content_type: ScreenContentType,
+        ) -> Result<(), MediaEngineError> {
+            let (max_w, max_h) = target_bounding_box(resolution);
+            self.video_state.max_w.store(max_w, Ordering::Release);
+            self.video_state.max_h.store(max_h, Ordering::Release);
+            Ok(())
+        }
+
+        fn update_audio_mode(
+            &mut self,
+            audio_mode: ScreenAudioMode,
+        ) -> Result<bool, MediaEngineError> {
+            Ok(self.audio.apply_mode(audio_mode))
+        }
+
+        fn stop(&mut self) {
+            self.video_state
+                .mark_closed("Wayland screen capture stopped".to_string());
+            self.audio.stop();
+            if let Ok(mut guard) = self.pw_quit_tx.lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(PwCommand::Quit);
+            }
+            if let Some(tx) = self.portal_close_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.pw_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.portal_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::{WAYLAND_PORTAL_SOURCE_ID, WaylandScreenCapture, list_video_sources};
+
+#[cfg(test)]
+mod tests {
+    use super::{MemFdSliceRange, validate_memfd_slice_range};
+
+    #[test]
+    fn validate_memfd_slice_range_accepts_valid_and_boundary_ranges() {
+        assert_eq!(
+            validate_memfd_slice_range(0, 64, 1024, 2048),
+            Some(MemFdSliceRange {
+                map_len: 1088,
+                start: 64,
+                end: 1088,
+            })
+        );
+        assert_eq!(
+            validate_memfd_slice_range(4096, 128, 512, 4736),
+            Some(MemFdSliceRange {
+                map_len: 4736,
+                start: 4224,
+                end: 4736,
+            })
+        );
+    }
+
+    #[test]
+    fn validate_memfd_slice_range_rejects_overflow_oob_and_empty() {
+        // Empty chunk.
+        assert_eq!(validate_memfd_slice_range(0, 0, 0, 4096), None);
+        // `map_offset + chunk_offset` overflow.
+        assert_eq!(
+            validate_memfd_slice_range(usize::MAX, 1, 16, u64::MAX),
+            None
+        );
+        // `start + chunk_size` overflow.
+        assert_eq!(
+            validate_memfd_slice_range(0, usize::MAX - 8, 16, u64::MAX),
+            None
+        );
+        // `mapoffset` itself exceeds file length.
+        assert_eq!(validate_memfd_slice_range(8192, 0, 64, 4096), None);
+        // `file_len < map_end` by 1 byte.
+        assert_eq!(validate_memfd_slice_range(4096, 128, 512, 4735), None);
+    }
+}

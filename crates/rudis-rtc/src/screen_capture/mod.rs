@@ -2,7 +2,11 @@
 //! RGBA8 scaling, SIMD YUV (`libwebrtc::native::yuv_helper`) conversions, and stereo-to-mono
 //! PCM downmixing.
 
+pub mod linux_wayland;
+pub mod linux_x11;
+pub mod macos;
 pub mod synthetic;
+pub mod windows;
 
 use std::time::Duration;
 
@@ -19,6 +23,281 @@ pub use self::synthetic::{SYNTHETIC_SCREEN_AUDIO_FAIL_ID, SyntheticScreenCapture
 
 /// Prefix identifying synthetic screen-share capture sources.
 pub const SYNTHETIC_SOURCE_PREFIX: &str = "rudis:synthetic:";
+
+/// Sentinel error text returned when a user cancels the Wayland portal picker
+/// (callers map this to `ScreenShareStopped { reason: None }`).
+pub const PORTAL_CANCELLED_ERR: &str = "screen capture cancelled by user";
+
+/// Returns `true` if `err` represents a user cancellation of the OS screen-capture picker.
+#[must_use]
+pub fn is_portal_cancelled_error(err: &MediaEngineError) -> bool {
+    matches!(err, MediaEngineError::OperationFailed(msg) if msg == PORTAL_CANCELLED_ERR)
+}
+
+/// Detected Linux display server backend for screen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxDisplayBackend {
+    Wayland,
+    X11,
+    None,
+}
+
+/// Pure Linux display backend selection matching spec §4.3:
+/// `WAYLAND_DISPLAY` or `XDG_SESSION_TYPE == "wayland"` -> `Wayland`;
+/// otherwise non-empty `DISPLAY` -> `X11`; otherwise `None`.
+#[must_use]
+pub fn select_linux_backend(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    x11_display: Option<&str>,
+) -> LinuxDisplayBackend {
+    let has_wayland_display = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let is_wayland_session =
+        xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    if has_wayland_display || is_wayland_session {
+        return LinuxDisplayBackend::Wayland;
+    }
+    if x11_display.is_some_and(|v| !v.trim().is_empty()) {
+        return LinuxDisplayBackend::X11;
+    }
+    LinuxDisplayBackend::None
+}
+
+/// Detect the active Linux display backend from process environment variables.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn detect_linux_backend() -> LinuxDisplayBackend {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    select_linux_backend(wayland.as_deref(), session.as_deref(), x11.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxScreenAudio {
+    mode: ScreenAudioMode,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    unavailable_reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    audio_rx: Option<std::sync::mpsc::Receiver<ScreenAudioPacket>>,
+    stream: Option<crate::pulse_linux::screen_audio::PulseScreenAudioStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxScreenAudio {
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: ScreenAudioMode::None,
+            active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unavailable_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            audio_rx: None,
+            stream: None,
+        }
+    }
+
+    fn reset_for_mode(&mut self, mode: ScreenAudioMode) {
+        // Tear down any previous monitor stream and drop queued packets first.
+        self.stream = None;
+        self.audio_rx = None;
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.mode = mode;
+
+        if let Ok(mut g) = self.unavailable_reason.lock() {
+            *g = None;
+        }
+    }
+
+    fn activate_stream<F>(&mut self, error_prefix: &str, start: F) -> bool
+    where
+        F: FnOnce(
+            std::sync::mpsc::SyncSender<ScreenAudioPacket>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        ) -> Result<
+            Option<crate::pulse_linux::screen_audio::PulseScreenAudioStream>,
+            String,
+        >,
+    {
+        use std::sync::atomic::Ordering;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        // Mark active before starting the backend so an early `on_unavailable` callback
+        // firing during stream setup is never overwritten back to `true`.
+        self.active.store(true, Ordering::Release);
+        let active_flag = std::sync::Arc::clone(&self.active);
+        let reason_slot = std::sync::Arc::clone(&self.unavailable_reason);
+
+        match start(tx, active_flag, reason_slot) {
+            Ok(stream) => {
+                if self.active.load(Ordering::Acquire) {
+                    self.stream = stream;
+                    self.audio_rx = Some(rx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                self.active.store(false, Ordering::Release);
+                if let Ok(mut g) = self.unavailable_reason.lock() {
+                    *g = Some(format!("{error_prefix}: {err}"));
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn apply_mode(&mut self, mode: ScreenAudioMode) -> bool {
+        self.reset_for_mode(mode.clone());
+
+        match mode {
+            ScreenAudioMode::None => false,
+            ScreenAudioMode::Application { pid, stream_id, .. } => {
+                let sink_input_index =
+                    crate::pulse_linux::screen_audio::parse_sink_input_index(stream_id.as_deref())
+                        .or_else(|| {
+                            let target_pid = pid?;
+                            let list = crate::pulse_linux::screen_audio::list_sink_inputs().ok()?;
+                            list.into_iter().find_map(|entry| {
+                                (entry.pid == Some(target_pid)).then(|| {
+                                    crate::pulse_linux::screen_audio::parse_sink_input_index(
+                                        entry.stream_id.as_deref(),
+                                    )
+                                })?
+                            })
+                        });
+
+                let Some(idx) = sink_input_index else {
+                    // Privacy invariant: NEVER fall back to System `.monitor` on Application failure.
+                    if let Ok(mut g) = self.unavailable_reason.lock() {
+                        *g =
+                            Some("Не найден активный аудиопоток выбранного приложения".to_string());
+                    }
+                    return false;
+                };
+
+                // Privacy invariant: NEVER fall back to System `.monitor` on Application failure.
+                self.activate_stream(
+                    "Изоляция звука приложения недоступна",
+                    |tx, active_flag, reason_slot| {
+                        use std::sync::atomic::Ordering;
+
+                        let mut accum =
+                            Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
+                        crate::pulse_linux::screen_audio::start_sink_input_monitor(
+                            idx,
+                            move |mono| {
+                                accum.extend_from_slice(mono);
+                                while accum.len() >= crate::audio::FRAME_SAMPLES_10MS {
+                                    let samples: Vec<i16> =
+                                        accum.drain(..crate::audio::FRAME_SAMPLES_10MS).collect();
+                                    let _ = tx.try_send(ScreenAudioPacket {
+                                        samples,
+                                        sample_rate: crate::audio::TARGET_SAMPLE_RATE,
+                                    });
+                                }
+                            },
+                            move |reason| {
+                                active_flag.store(false, Ordering::Release);
+                                if let Ok(mut g) = reason_slot.lock() {
+                                    *g = Some(reason);
+                                }
+                            },
+                        )
+                        .map(Some)
+                        .map_err(|err| err.to_string())
+                    },
+                )
+            }
+            ScreenAudioMode::System => self.activate_stream(
+                "Захват системного звука недоступен",
+                |tx, _active_flag, _reason_slot| {
+                    let mut accum = Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
+                    crate::pulse_linux::screen_audio::start_default_sink_monitor(move |mono| {
+                        accum.extend_from_slice(mono);
+                        while accum.len() >= crate::audio::FRAME_SAMPLES_10MS {
+                            let samples: Vec<i16> =
+                                accum.drain(..crate::audio::FRAME_SAMPLES_10MS).collect();
+                            let _ = tx.try_send(ScreenAudioPacket {
+                                samples,
+                                sample_rate: crate::audio::TARGET_SAMPLE_RATE,
+                            });
+                        }
+                    })
+                    .map(Some)
+                    .map_err(|err| err.to_string())
+                },
+            ),
+        }
+    }
+
+    pub(crate) fn next_audio_packet(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<ScreenAudioPacket>, ScreenCaptureError> {
+        use std::sync::atomic::Ordering;
+
+        if matches!(self.mode, ScreenAudioMode::None) {
+            return Ok(None);
+        }
+        if !self.active.load(Ordering::Acquire) {
+            let reason = self
+                .unavailable_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Звук экрана недоступен".to_string());
+            return Err(ScreenCaptureError::AudioUnavailable(reason));
+        }
+        let Some(rx) = self.audio_rx.as_ref() else {
+            self.active.store(false, Ordering::Release);
+            let reason = self
+                .unavailable_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Поток захвата звука экрана закрыт".to_string());
+            return Err(ScreenCaptureError::AudioUnavailable(reason));
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(pkt) => Ok(Some(pkt)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.active.store(false, Ordering::Release);
+                self.audio_rx = None;
+                let reason = self
+                    .unavailable_reason
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Поток захвата звука экрана закрыт".to_string());
+                Err(ScreenCaptureError::AudioUnavailable(reason))
+            }
+        }
+    }
+
+    pub(crate) fn is_audio_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn take_audio_unavailable_reason(&mut self) -> Option<String> {
+        self.unavailable_reason.lock().ok()?.take()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.stream = None;
+        self.audio_rx = None;
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxScreenAudio {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 /// Generous upper bound for raw desktop/ultrawide capture dimensions prior to downscaling.
 const MAX_CAPTURE_DIM: u32 = 16_384;
@@ -115,7 +394,26 @@ pub fn list_video_sources() -> Result<Vec<ScreenSourceInfo>, MediaEngineError> {
     if synthetic_env_enabled() {
         return Ok(synthetic::list_synthetic_video_sources());
     }
-    Ok(Vec::new())
+    #[cfg(target_os = "linux")]
+    {
+        match detect_linux_backend() {
+            LinuxDisplayBackend::Wayland => linux_wayland::list_video_sources(),
+            LinuxDisplayBackend::X11 => linux_x11::list_video_sources(),
+            LinuxDisplayBackend::None => Ok(Vec::new()),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_video_sources()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_video_sources()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Ok(Vec::new())
+    }
 }
 
 /// Enumerate available application audio sources for screen sharing.
@@ -131,7 +429,15 @@ pub fn list_audio_app_sources() -> Result<Vec<AudioAppSourceInfo>, MediaEngineEr
             Err(err) => Err(MediaEngineError::from(err)),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_audio_app_sources()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_audio_app_sources()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Ok(Vec::new())
     }
@@ -139,8 +445,9 @@ pub fn list_audio_app_sources() -> Result<Vec<AudioAppSourceInfo>, MediaEngineEr
 
 /// Open a [`ScreenCaptureSession`] for `config`.
 ///
-/// Routes `rudis:synthetic:*` sources (or `RUDIS_SYNTHETIC_MEDIA=1`) to [`SyntheticScreenCapture`].
-/// Real OS capture backends are wired in platform modules.
+/// Routes `rudis:synthetic:*` sources (or `RUDIS_SYNTHETIC_MEDIA=1`) to [`SyntheticScreenCapture`],
+/// and dispatches real sources to the active OS backend (Linux Wayland/X11, Windows WGC/WASAPI,
+/// or macOS ScreenCaptureKit).
 pub fn open_capture_session(
     config: &ScreenShareConfig,
 ) -> Result<Box<dyn ScreenCaptureSession>, MediaEngineError> {
@@ -148,10 +455,54 @@ pub fn open_capture_session(
         let session = SyntheticScreenCapture::open(config)?;
         return Ok(Box::new(session));
     }
-    Err(MediaEngineError::Unavailable(format!(
-        "screen capture backend is not available for source '{}'",
-        config.source_id
-    )))
+    #[cfg(target_os = "linux")]
+    {
+        use rudis_core::traits::ScreenSourceKind;
+
+        if config.source_id.starts_with("wayland:")
+            || config.source_kind == ScreenSourceKind::Portal
+        {
+            let session = linux_wayland::WaylandScreenCapture::open(config)?;
+            return Ok(Box::new(session));
+        }
+        if config.source_id.starts_with(linux_x11::X11_MONITOR_PREFIX)
+            || config.source_id.starts_with(linux_x11::X11_WINDOW_PREFIX)
+        {
+            let session = linux_x11::X11ScreenCapture::open(config)?;
+            return Ok(Box::new(session));
+        }
+        match detect_linux_backend() {
+            LinuxDisplayBackend::Wayland => {
+                let session = linux_wayland::WaylandScreenCapture::open(config)?;
+                Ok(Box::new(session))
+            }
+            LinuxDisplayBackend::X11 => {
+                let session = linux_x11::X11ScreenCapture::open(config)?;
+                Ok(Box::new(session))
+            }
+            LinuxDisplayBackend::None => Err(MediaEngineError::Unavailable(format!(
+                "no Wayland or X11 display available for source '{}'",
+                config.source_id
+            ))),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let session = windows::WindowsScreenCapture::open(config)?;
+        Ok(Box::new(session))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let session = macos::MacOsScreenCapture::open(config)?;
+        Ok(Box::new(session))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err(MediaEngineError::Unavailable(format!(
+            "screen capture backend is not available for source '{}'",
+            config.source_id
+        )))
+    }
 }
 
 fn checked_capture_rgba_len(width: u32, height: u32) -> Option<usize> {
@@ -633,5 +984,448 @@ mod tests {
         assert!(mono.is_empty());
         downmix_stereo_to_mono_i16(&[1000, 3000, 9999], &mut mono);
         assert_eq!(mono, vec![2000]);
+    }
+
+    #[test]
+    fn linux_wayland_cursor_mode_selection() {
+        use self::linux_wayland::{
+            WaylandCursorCapabilities, WaylandCursorMode, select_wayland_cursor_mode,
+        };
+
+        // Prefers Embedded when supported alongside other modes.
+        assert_eq!(
+            select_wayland_cursor_mode(WaylandCursorCapabilities {
+                hidden: true,
+                embedded: true,
+                metadata: true,
+            }),
+            Some(WaylandCursorMode::Embedded)
+        );
+        // Falls back to Metadata when Embedded is not supported.
+        assert_eq!(
+            select_wayland_cursor_mode(WaylandCursorCapabilities {
+                hidden: true,
+                embedded: false,
+                metadata: true,
+            }),
+            Some(WaylandCursorMode::Metadata)
+        );
+        // Falls back to Hidden when only Hidden is supported.
+        assert_eq!(
+            select_wayland_cursor_mode(WaylandCursorCapabilities {
+                hidden: true,
+                embedded: false,
+                metadata: false,
+            }),
+            Some(WaylandCursorMode::Hidden)
+        );
+        // Returns None when portal advertises no cursor modes (prevents portal closing session).
+        assert_eq!(
+            select_wayland_cursor_mode(WaylandCursorCapabilities {
+                hidden: false,
+                embedded: false,
+                metadata: false,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_backend_selector_wayland_vs_x11() {
+        assert_eq!(
+            select_linux_backend(Some("wayland-0"), Some("x11"), Some(":0")),
+            LinuxDisplayBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_backend(None, Some("wayland"), Some(":0")),
+            LinuxDisplayBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_backend(Some(""), Some("WAYLAND"), None),
+            LinuxDisplayBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_backend(None, Some("x11"), Some(":0")),
+            LinuxDisplayBackend::X11
+        );
+        assert_eq!(
+            select_linux_backend(Some("   "), None, Some(":1")),
+            LinuxDisplayBackend::X11
+        );
+        assert_eq!(
+            select_linux_backend(None, Some("tty"), None),
+            LinuxDisplayBackend::None
+        );
+        assert_eq!(
+            select_linux_backend(Some(""), Some(""), Some("")),
+            LinuxDisplayBackend::None
+        );
+    }
+
+    #[test]
+    fn windows_audio_mode_never_falls_back_to_system_on_app_failure() {
+        use self::windows::{WindowsAudioPlan, resolve_windows_audio_plan};
+
+        let app_mode = ScreenAudioMode::Application {
+            pid: Some(4242),
+            stream_id: None,
+            label: Some("Game".to_string()),
+        };
+
+        // Windows 11 / Server 2022+ (build >= 20348) with successful activation -> ApplicationLoopback.
+        assert_eq!(
+            resolve_windows_audio_plan(&app_mode, 22621, true, true, 100),
+            WindowsAudioPlan::ApplicationLoopback { pid: 4242 }
+        );
+
+        // Activation error on modern Windows -> Unavailable, NEVER System!
+        assert!(matches!(
+            resolve_windows_audio_plan(&app_mode, 22621, false, true, 100),
+            WindowsAudioPlan::Unavailable { .. }
+        ));
+
+        // Older Windows (< 20348) -> Unavailable, NEVER System!
+        assert!(matches!(
+            resolve_windows_audio_plan(&app_mode, 19045, false, false, 100),
+            WindowsAudioPlan::Unavailable { .. }
+        ));
+
+        // Missing PID in Application mode -> Unavailable, NEVER System!
+        let app_no_pid = ScreenAudioMode::Application {
+            pid: None,
+            stream_id: None,
+            label: None,
+        };
+        assert!(matches!(
+            resolve_windows_audio_plan(&app_no_pid, 22621, true, true, 100),
+            WindowsAudioPlan::Unavailable { .. }
+        ));
+
+        // Explicit System on build >= 20348 -> exclude-self-PID process loopback.
+        assert_eq!(
+            resolve_windows_audio_plan(&ScreenAudioMode::System, 22621, true, true, 100),
+            WindowsAudioPlan::SystemExcludeSelfPid { self_pid: 100 }
+        );
+
+        // Explicit System on build < 20348 -> render-device loopback with echo warning.
+        assert!(matches!(
+            resolve_windows_audio_plan(&ScreenAudioMode::System, 19045, false, false, 100),
+            WindowsAudioPlan::SystemRenderLoopback {
+                echo_warning: Some(_)
+            }
+        ));
+
+        // None -> Disabled.
+        assert_eq!(
+            resolve_windows_audio_plan(&ScreenAudioMode::None, 22621, true, true, 100),
+            WindowsAudioPlan::Disabled
+        );
+    }
+
+    #[test]
+    fn macos_scstream_topology_matrix() {
+        use self::macos::{MacOsVersion, ScStreamFilterKind, plan_scstream_topology};
+
+        let macos_13 = MacOsVersion::new(13, 0, 0);
+        let macos_12_5 = MacOsVersion::new(12, 5, 0);
+        let macos_12_2 = MacOsVersion::new(12, 2, 0);
+
+        let app_mode = ScreenAudioMode::Application {
+            pid: Some(777),
+            stream_id: None,
+            label: Some("App".to_string()),
+        };
+
+        // 1. (Window, None) on macOS 13+: 1 stream, DesktopIndependentWindow, captures_audio = false.
+        let t = plan_scstream_topology(
+            ScreenSourceKind::Window,
+            &ScreenAudioMode::None,
+            macos_13,
+            true,
+        )
+        .expect("Window + None");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DesktopIndependentWindow
+        );
+        assert!(!t.video_stream.captures_audio);
+        assert!(t.audio_stream.is_none());
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // 2. (Window, Application) on macOS 13+: 2 streams (window video + 2x2 DisplayIncludingApp audio).
+        let t = plan_scstream_topology(ScreenSourceKind::Window, &app_mode, macos_13, true)
+            .expect("Window + Application");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DesktopIndependentWindow
+        );
+        assert!(!t.video_stream.captures_audio);
+        let audio = t.audio_stream.expect("separate audio stream");
+        assert_eq!(
+            audio.filter,
+            ScStreamFilterKind::DisplayIncludingApp { pid: 777 }
+        );
+        assert!(audio.captures_audio);
+        assert!(audio.excludes_current_process_audio);
+        assert!(audio.minimal_video_2x2);
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // 3. (Window, System) on macOS 13+: 2 streams (window video + 2x2 DisplayExcludingRudis audio).
+        let t = plan_scstream_topology(
+            ScreenSourceKind::Window,
+            &ScreenAudioMode::System,
+            macos_13,
+            true,
+        )
+        .expect("Window + System");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DesktopIndependentWindow
+        );
+        assert!(!t.video_stream.captures_audio);
+        let audio = t.audio_stream.expect("separate system audio stream");
+        assert_eq!(audio.filter, ScStreamFilterKind::DisplayExcludingRudis);
+        assert!(audio.captures_audio);
+        assert!(audio.excludes_current_process_audio);
+        assert!(audio.minimal_video_2x2);
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // 4. (Monitor, None) on macOS 13+: 1 stream, DisplayExcludingRudis, captures_audio = false.
+        let t = plan_scstream_topology(
+            ScreenSourceKind::Monitor,
+            &ScreenAudioMode::None,
+            macos_13,
+            true,
+        )
+        .expect("Monitor + None");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DisplayExcludingRudis
+        );
+        assert!(!t.video_stream.captures_audio);
+        assert!(t.audio_stream.is_none());
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // 5. (Monitor, System) on macOS 13+: 1 stream, DisplayExcludingRudis, captures_audio = true.
+        let t = plan_scstream_topology(
+            ScreenSourceKind::Monitor,
+            &ScreenAudioMode::System,
+            macos_13,
+            true,
+        )
+        .expect("Monitor + System");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DisplayExcludingRudis
+        );
+        assert!(t.video_stream.captures_audio);
+        assert!(t.video_stream.excludes_current_process_audio);
+        assert!(!t.video_stream.minimal_video_2x2);
+        assert!(t.audio_stream.is_none());
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // 6. (Monitor, Application) on macOS 13+: 2 streams (monitor video + 2x2 DisplayIncludingApp audio).
+        let t = plan_scstream_topology(ScreenSourceKind::Monitor, &app_mode, macos_13, true)
+            .expect("Monitor + Application");
+        assert_eq!(
+            t.video_stream.filter,
+            ScStreamFilterKind::DisplayExcludingRudis
+        );
+        assert!(!t.video_stream.captures_audio);
+        let audio = t.audio_stream.expect("separate app audio stream");
+        assert_eq!(
+            audio.filter,
+            ScStreamFilterKind::DisplayIncludingApp { pid: 777 }
+        );
+        assert!(audio.captures_audio);
+        assert!(audio.excludes_current_process_audio);
+        assert!(audio.minimal_video_2x2);
+        assert!(t.audio_unavailable_reason.is_none());
+
+        // macOS 12.3..12.7: video works (1 stream, no audio), audio requests yield audio_unavailable_reason.
+        for kind in [ScreenSourceKind::Window, ScreenSourceKind::Monitor] {
+            let t_none = plan_scstream_topology(kind, &ScreenAudioMode::None, macos_12_5, false)
+                .expect("macOS 12.5 None");
+            assert!(!t_none.video_stream.captures_audio);
+            assert!(t_none.audio_stream.is_none());
+            assert!(t_none.audio_unavailable_reason.is_none());
+
+            for mode in [&app_mode, &ScreenAudioMode::System] {
+                let t_aud = plan_scstream_topology(kind, mode, macos_12_5, false)
+                    .expect("macOS 12.5 audio requested");
+                assert!(!t_aud.video_stream.captures_audio);
+                assert!(t_aud.audio_stream.is_none());
+                assert!(t_aud.audio_unavailable_reason.is_some());
+            }
+        }
+
+        // Application without PID never falls back to System.
+        let app_no_pid = ScreenAudioMode::Application {
+            pid: None,
+            stream_id: None,
+            label: None,
+        };
+        let t_no_pid =
+            plan_scstream_topology(ScreenSourceKind::Monitor, &app_no_pid, macos_13, true)
+                .expect("Monitor + Application(no pid)");
+        assert!(!t_no_pid.video_stream.captures_audio);
+        assert!(t_no_pid.audio_stream.is_none());
+        assert!(t_no_pid.audio_unavailable_reason.is_some());
+
+        // macOS < 12.3 is unsupported.
+        assert!(
+            plan_scstream_topology(
+                ScreenSourceKind::Monitor,
+                &ScreenAudioMode::None,
+                macos_12_2,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn screen_capture_drop_stops_session_cleanly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct DropTrackedSession {
+            inner: Box<dyn ScreenCaptureSession>,
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl Drop for DropTrackedSession {
+            fn drop(&mut self) {
+                self.inner.stop();
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+
+        let cfg = ScreenShareConfig {
+            source_id: SYNTHETIC_SCREEN_ID.to_string(),
+            source_kind: ScreenSourceKind::Monitor,
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Smoothness,
+            audio_mode: ScreenAudioMode::System,
+        };
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        {
+            let mut session = open_capture_session(&cfg).expect("open synthetic");
+            assert!(
+                session
+                    .next_video_frame(Duration::from_millis(10))
+                    .expect("video frame")
+                    .is_some()
+            );
+            let tracked = DropTrackedSession {
+                inner: session,
+                stopped: Arc::clone(&stopped),
+            };
+            drop(tracked);
+        }
+        assert!(stopped.load(Ordering::Acquire));
+
+        // Direct stop() followed by next_video_frame returns SourceClosed and disables audio.
+        let mut session = open_capture_session(&cfg).expect("open synthetic 2");
+        assert!(session.is_audio_active());
+        session.stop();
+        assert!(!session.is_audio_active());
+        assert!(matches!(
+            session.next_video_frame(Duration::from_millis(10)),
+            Err(ScreenCaptureError::SourceClosed(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_screen_audio_mode_switch_clears_queue_and_preserves_early_unavailable() {
+        use std::sync::atomic::Ordering;
+
+        let mut audio = LinuxScreenAudio::new();
+
+        // 1. Enqueue stale System packets, then switch to Application: old queue must be dropped.
+        let mut sys_tx_hold = None;
+        audio.reset_for_mode(ScreenAudioMode::System);
+        assert!(audio.activate_stream("sys", |tx, _, _| {
+            tx.try_send(ScreenAudioPacket {
+                samples: vec![111; 4],
+                sample_rate: 48_000,
+            })
+            .expect("send system packet");
+            sys_tx_hold = Some(tx);
+            Ok(None)
+        }));
+
+        let mut app_tx_hold = None;
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:7".to_string()),
+            label: None,
+        });
+        assert!(audio.activate_stream("app", |tx, _, _| {
+            tx.try_send(ScreenAudioPacket {
+                samples: vec![222; 4],
+                sample_rate: 48_000,
+            })
+            .expect("send app packet");
+            app_tx_hold = Some(tx);
+            Ok(None)
+        }));
+        drop(sys_tx_hold);
+
+        let pkt = audio
+            .next_audio_packet(Duration::from_millis(10))
+            .expect("app packet ok")
+            .expect("app packet some");
+        assert_eq!(pkt.samples, vec![222; 4]);
+
+        // 2. Dropping the callback sender makes `next_audio_packet` observe `Disconnected`.
+        drop(app_tx_hold);
+        assert!(matches!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(_))
+        ));
+        assert!(!audio.is_audio_active());
+
+        // 3. Early `on_unavailable` during stream setup must not be overwritten by `active = true`.
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:8".to_string()),
+            label: None,
+        });
+        let started = audio.activate_stream("app", |_tx, active_flag, reason_slot| {
+            active_flag.store(false, Ordering::Release);
+            *reason_slot.lock().expect("reason lock") =
+                Some("Поток приложения завершился при старте".to_string());
+            Ok(None)
+        });
+        assert!(!started);
+        assert!(!audio.is_audio_active());
+        assert_eq!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(
+                "Поток приложения завершился при старте".to_string()
+            ))
+        );
+
+        // 4. Backend `Err` resets `active` back to `false` and records the error reason.
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:9".to_string()),
+            label: None,
+        });
+        let failed = audio.activate_stream("app", |_tx, _, _| Err("denied".to_string()));
+        assert!(!failed);
+        assert!(!audio.is_audio_active());
+        assert_eq!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(
+                "app: denied".to_string()
+            ))
+        );
     }
 }
