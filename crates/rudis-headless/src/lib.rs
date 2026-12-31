@@ -647,6 +647,7 @@ pub fn scene_call_active_grid() -> UiApp {
         jitter_ms: Some(3),
         loss_pct: 0.0,
         transport: "UDP mux".to_string(),
+        ..ConnectionQuality::default()
     };
     snap.active_call = Some(ActiveCallState {
         call_id: Uuid::from_u128(0x900),
@@ -659,6 +660,7 @@ pub fn scene_call_active_grid() -> UiApp {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: oleg_id,
@@ -669,6 +671,12 @@ pub fn scene_call_active_grid() -> UiApp {
                 camera_on: true,
                 speaking: true,
                 local_volume: 1.3,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: alex_id,
@@ -679,6 +687,12 @@ pub fn scene_call_active_grid() -> UiApp {
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: me_id,
@@ -689,6 +703,12 @@ pub fn scene_call_active_grid() -> UiApp {
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });

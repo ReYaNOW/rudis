@@ -130,6 +130,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
         jitter_ms: Some(3),
         loss_pct: 0.0,
         transport: "UDP mux".to_string(),
+        ..ConnectionQuality::default()
     };
     snap.active_call = Some(ActiveCallState {
         call_id: Uuid::from_u128(99),
@@ -142,6 +143,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: oleg_id,
@@ -152,6 +154,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: true,
                 speaking: true,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: alex_id,
@@ -162,6 +170,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: true, // muted -> must NOT show speaking border
                 local_volume: 0.8,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: me_id,
@@ -172,6 +186,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });
@@ -365,6 +385,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![],
     });
 
@@ -698,6 +719,7 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![CallParticipantView {
             user_id: oleg_id,
             display_name: "Олег".to_string(),
@@ -707,6 +729,12 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
             camera_on: true,
             speaking: false,
             local_volume: 1.0,
+            screen_sharing: false,
+            screen_width: 0,
+            screen_height: 0,
+            screen_fps: 0,
+            screen_audio_active: false,
+            screen_local_volume: 1.0,
         }],
     });
 
@@ -792,6 +820,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![],
     });
 
@@ -936,6 +965,7 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: oleg_id,
@@ -946,6 +976,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: anna_id,
@@ -956,6 +992,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: ivan_id,
@@ -966,6 +1008,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });

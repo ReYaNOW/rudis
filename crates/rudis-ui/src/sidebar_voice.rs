@@ -765,6 +765,7 @@ mod tests {
             muted: false,
             deafened: false,
             camera_on: false,
+            local_screen_share: None,
             participants: Vec::new(),
         });
         assert_eq!(

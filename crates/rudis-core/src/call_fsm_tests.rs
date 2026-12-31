@@ -208,6 +208,7 @@ async fn instant_vad_local_and_remote_levels_with_hold_mute_and_server_fallback(
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: me_id,
@@ -218,6 +219,12 @@ async fn instant_vad_local_and_remote_levels_with_hold_mute_and_server_fallback(
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: peer_id,
@@ -228,6 +235,12 @@ async fn instant_vad_local_and_remote_levels_with_hold_mute_and_server_fallback(
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });

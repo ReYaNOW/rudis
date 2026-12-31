@@ -16,7 +16,11 @@ use rudis_proto::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::traits::{DeviceId, MediaDevice, VoiceMode};
+use crate::traits::{
+    AudioAppSourceInfo, DeviceId, GlobalHotkeyBackendStatus, GlobalHotkeysConfig,
+    LocalScreenShareState, MediaDevice, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+    ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo, VoiceMode,
+};
 
 /// High-level authentication lifecycle phase rendered by the UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,12 @@ pub struct CallParticipantView {
     pub camera_on: bool,
     pub speaking: bool,
     pub local_volume: f32,
+    pub screen_sharing: bool,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub screen_fps: u32,
+    pub screen_audio_active: bool,
+    pub screen_local_volume: f32,
 }
 
 /// State of the single active voice/video call joined by this client.
@@ -128,6 +138,7 @@ pub struct ActiveCallState {
     pub muted: bool,
     pub deafened: bool,
     pub camera_on: bool,
+    pub local_screen_share: Option<LocalScreenShareState>,
     pub participants: Vec<CallParticipantView>,
 }
 
@@ -149,6 +160,10 @@ fn default_telemetry_enabled() -> bool {
     true
 }
 
+fn default_ptt_key() -> String {
+    "KeyV".to_string()
+}
+
 /// Live media transport telemetry for the active call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionQuality {
@@ -156,6 +171,9 @@ pub struct ConnectionQuality {
     pub jitter_ms: Option<u32>,
     pub loss_pct: f32,
     pub transport: String,
+    pub screen_codec: Option<String>,
+    pub screen_hw_encoder: Option<bool>,
+    pub screen_bitrate_kbps: Option<u32>,
 }
 
 /// Local client preferences persisted in `StateStorage`.
@@ -166,6 +184,7 @@ pub struct ClientSettingsView {
     pub sounds_enabled: bool,
     pub voice_mode: VoiceMode,
     pub vad_threshold: f32,
+    #[serde(default = "default_ptt_key")]
     pub ptt_key: String,
     pub selected_audio_input: Option<DeviceId>,
     pub selected_audio_output: Option<DeviceId>,
@@ -180,6 +199,14 @@ pub struct ClientSettingsView {
     pub recent_emojis: Vec<String>,
     #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub hotkeys: Option<GlobalHotkeysConfig>,
+    #[serde(default)]
+    pub call_panel_height_dp: Option<f32>,
+    #[serde(default)]
+    pub screen_volumes: HashMap<Uuid, f32>,
+    #[serde(default)]
+    pub screen_share_defaults: ScreenShareDefaults,
 }
 
 impl Default for ClientSettingsView {
@@ -190,7 +217,7 @@ impl Default for ClientSettingsView {
             sounds_enabled: true,
             voice_mode: VoiceMode::default(),
             vad_threshold: -42.0,
-            ptt_key: "KeyV".to_string(),
+            ptt_key: default_ptt_key(),
             selected_audio_input: None,
             selected_audio_output: None,
             selected_camera: None,
@@ -199,6 +226,10 @@ impl Default for ClientSettingsView {
             members_width_dp: None,
             recent_emojis: Vec::new(),
             telemetry_enabled: true,
+            hotkeys: None,
+            call_panel_height_dp: None,
+            screen_volumes: HashMap::new(),
+            screen_share_defaults: ScreenShareDefaults::default(),
         }
     }
 }
@@ -298,6 +329,9 @@ pub struct AppStateSnapshot {
     pub audio_inputs: Vec<MediaDevice>,
     pub audio_outputs: Vec<MediaDevice>,
     pub cameras: Vec<MediaDevice>,
+    pub screen_sources: Vec<ScreenSourceInfo>,
+    pub screen_audio_sources: Vec<AudioAppSourceInfo>,
+    pub global_hotkey_status: GlobalHotkeyBackendStatus,
     pub settings: ClientSettingsView,
     pub admin_overview: Option<AdminOverviewDto>,
     pub admin_telemetry: Option<AdminTelemetrySummaryDto>,
@@ -359,6 +393,9 @@ impl Default for AppStateSnapshot {
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
             cameras: Vec::new(),
+            screen_sources: Vec::new(),
+            screen_audio_sources: Vec::new(),
+            global_hotkey_status: GlobalHotkeyBackendStatus::Unavailable,
             settings: ClientSettingsView::default(),
             admin_overview: None,
             admin_telemetry: None,
@@ -589,6 +626,24 @@ pub enum CoreCommand {
     },
     SetMicTest(bool),
     SetCameraPreview(bool),
+
+    // Screen sharing & global hotkeys
+    RefreshScreenSources,
+    StartScreenShare(ScreenShareConfig),
+    UpdateScreenShare {
+        resolution: ScreenResolution,
+        fps: ScreenFrameRate,
+        content_type: ScreenContentType,
+        audio_mode: ScreenAudioMode,
+    },
+    StopScreenShare,
+    DismissScreenAudioWarning,
+    SetScreenShareVolume {
+        user_id: Uuid,
+        gain: f32,
+    },
+    ForcePttRelease,
+    UpdateGlobalHotkeyStatus(GlobalHotkeyBackendStatus),
 
     // Profile & client settings
     UpdateProfile {

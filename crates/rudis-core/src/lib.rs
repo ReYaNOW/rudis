@@ -48,12 +48,15 @@ pub use telemetry::{
     CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
 };
 pub use traits::{
-    BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess,
-    CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage, JoinParams,
-    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine, MockMediaSnapshot,
-    NoopNotificationSink, NoopUpdateInstaller, NotificationSink, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot,
-    VoiceMode,
+    AudioAppSourceInfo, BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError,
+    CoreUpdateTargetAccess, CountingUiWaker, DeviceId, FrameSink, GlobalHotkeyAction,
+    GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding, HotkeyKey, InMemorySecretStore,
+    InMemoryStorage, JoinParams, LocalScreenShareState, MediaDevice, MediaEngine, MediaEngineError,
+    MediaEvent, MockMediaEngine, MockMediaSnapshot, ModifierSet, NoopNotificationSink,
+    NoopUpdateInstaller, NotificationSink, RemoteScreenState, ScreenAudioMode, ScreenContentType,
+    ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo,
+    ScreenSourceKind, SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry,
+    UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot, VoiceMode, parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
@@ -253,5 +256,186 @@ mod tests {
         let waker = CountingUiWaker::new();
         waker.wake();
         assert_eq!(waker.wake_count(), 1);
+    }
+
+    #[test]
+    fn parse_legacy_ptt_key_accepts_valid_and_rejects_invalid() {
+        assert_eq!(
+            parse_legacy_ptt_key("V"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::KeyV,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("KeyV"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::KeyV,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Space"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::Space,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("F1"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::F1,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Backquote"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::Backquote,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Mouse4"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::Mouse4,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Mouse5"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::Mouse5,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Digit0"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::Digit0,
+                modifiers: ModifierSet::default(),
+            })
+        );
+        assert_eq!(
+            parse_legacy_ptt_key("Ctrl+Shift+M"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::KeyM,
+                modifiers: ModifierSet {
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                    super_key: false,
+                },
+            })
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "garbage",
+            "UnknownKey",
+            "KeyZZ",
+            "F0",
+            "F25",
+            "Mouse6",
+            "Ctrl+",
+            "+V",
+            "Ctrl++V",
+            "NotAMod+V",
+        ] {
+            assert_eq!(parse_legacy_ptt_key(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn hotkey_binding_display_label_formats_modifiers_and_keys() {
+        let plain = HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet::default(),
+        };
+        assert_eq!(plain.display_label(), "V");
+
+        let chord = HotkeyBinding {
+            key: HotkeyKey::Mouse4,
+            modifiers: ModifierSet {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                super_key: true,
+            },
+        };
+        assert_eq!(chord.display_label(), "Ctrl+Alt+Super+Mouse4");
+    }
+
+    #[test]
+    fn client_settings_view_serde_backward_compatibility() {
+        let legacy_json = r#"{
+            "minimize_to_tray": true,
+            "notifications_enabled": true,
+            "sounds_enabled": false,
+            "voice_mode": { "mode": "vad", "threshold_db": -40.0 },
+            "vad_threshold": -40.0,
+            "ptt_key": "Space",
+            "selected_audio_input": null,
+            "selected_audio_output": null,
+            "selected_camera": null
+        }"#;
+        let legacy: ClientSettingsView =
+            serde_json::from_str(legacy_json).expect("legacy settings must deserialize");
+        assert_eq!(legacy.ptt_key, "Space");
+        assert_eq!(legacy.hotkeys, None);
+        assert_eq!(legacy.call_panel_height_dp, None);
+        assert!(legacy.screen_volumes.is_empty());
+        assert_eq!(legacy.screen_share_defaults, ScreenShareDefaults::default());
+
+        let new_json = r#"{
+            "minimize_to_tray": true,
+            "notifications_enabled": true,
+            "sounds_enabled": true,
+            "voice_mode": { "mode": "vad", "threshold_db": -42.0 },
+            "vad_threshold": -42.0,
+            "selected_audio_input": null,
+            "selected_audio_output": null,
+            "selected_camera": null,
+            "hotkeys": {
+                "push_to_talk": null,
+                "toggle_mute": { "key": "KeyM", "modifiers": { "ctrl": true } }
+            }
+        }"#;
+        let new_cfg: ClientSettingsView =
+            serde_json::from_str(new_json).expect("new settings without ptt_key must deserialize");
+        assert_eq!(new_cfg.ptt_key, "KeyV");
+        let hotkeys = new_cfg.hotkeys.expect("hotkeys must be Some");
+        assert_eq!(hotkeys.push_to_talk, None);
+        assert_eq!(
+            hotkeys.toggle_mute,
+            Some(HotkeyBinding {
+                key: HotkeyKey::KeyM,
+                modifiers: ModifierSet {
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    super_key: false,
+                },
+            })
+        );
+        assert_eq!(hotkeys.toggle_deafen, None);
+    }
+
+    #[test]
+    fn global_hotkey_backend_status_handles_action() {
+        assert!(
+            !GlobalHotkeyBackendStatus::Unavailable.handles_action(GlobalHotkeyAction::PushToTalk)
+        );
+        let active = GlobalHotkeyBackendStatus::Active {
+            backend: "x11".to_string(),
+            bound_actions: vec![
+                GlobalHotkeyAction::PushToTalk,
+                GlobalHotkeyAction::ToggleMute,
+            ],
+        };
+        assert!(active.handles_action(GlobalHotkeyAction::PushToTalk));
+        assert!(active.handles_action(GlobalHotkeyAction::ToggleMute));
+        assert!(!active.handles_action(GlobalHotkeyAction::ToggleDeafen));
     }
 }

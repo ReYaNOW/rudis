@@ -41,6 +41,8 @@ pub const MAX_SHM_SLOT_CAPACITY: usize =
 
 const SLOT_KIND_LOCAL: u32 = 0;
 const SLOT_KIND_REMOTE: u32 = 1;
+const SLOT_KIND_LOCAL_SCREEN: u32 = 2;
+const SLOT_KIND_REMOTE_SCREEN: u32 = 3;
 
 /// Errors returned by control IPC or shared-memory ring buffer operations.
 #[derive(Debug, Error)]
@@ -173,6 +175,9 @@ impl WorkerEvent {
                 jitter_ms,
                 loss_pct,
                 transport,
+                screen_codec: None,
+                screen_hw_encoder: None,
+                screen_bitrate_kbps: None,
             }),
             Self::AudioInputSwitched { device_id } => {
                 Some(MediaEvent::AudioInputSwitched(device_id))
@@ -409,6 +414,8 @@ impl ShmVideoRing {
         let (kind, uuid_bytes) = match slot {
             VideoSlot::LocalPreview => (SLOT_KIND_LOCAL, [0_u8; 16]),
             VideoSlot::Remote(id) => (SLOT_KIND_REMOTE, *id.as_bytes()),
+            VideoSlot::LocalScreen => (SLOT_KIND_LOCAL_SCREEN, [0_u8; 16]),
+            VideoSlot::RemoteScreen(id) => (SLOT_KIND_REMOTE_SCREEN, *id.as_bytes()),
         };
         let payload_start = base + SHM_SLOT_HEADER_SIZE;
 

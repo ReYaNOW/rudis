@@ -684,6 +684,9 @@ impl CallFsm {
                 jitter_ms,
                 loss_pct,
                 transport,
+                screen_codec,
+                screen_hw_encoder,
+                screen_bitrate_kbps,
             } => {
                 state.connection_quality = ConnectionQuality {
                     rtt_ms: Some(rtt_ms),
@@ -694,10 +697,21 @@ impl CallFsm {
                         0.0
                     },
                     transport,
+                    screen_codec,
+                    screen_hw_encoder,
+                    screen_bitrate_kbps,
                 };
                 state.bump_revision();
             }
-            MediaEvent::AudioInputSwitched(_) | MediaEvent::AudioOutputSwitched(_) => {}
+            MediaEvent::AudioInputSwitched(_)
+            | MediaEvent::AudioOutputSwitched(_)
+            | MediaEvent::ScreenSourcesUpdated { .. }
+            | MediaEvent::ScreenShareStarted { .. }
+            | MediaEvent::ScreenShareUpdated { .. }
+            | MediaEvent::ScreenShareStopped { .. }
+            | MediaEvent::ScreenAudioUnavailable { .. }
+            | MediaEvent::RemoteScreenShareChanged { .. }
+            | MediaEvent::RemoteScreenAudioChanged { .. } => {}
             MediaEvent::Error(err) => {
                 state.status_banner = Some(err);
                 state.bump_revision();
@@ -1149,6 +1163,7 @@ impl CallFsm {
             muted: initial_muted,
             deafened: initial_deafened,
             camera_on: with_video,
+            local_screen_share: None,
             participants,
         };
 
@@ -1392,6 +1407,12 @@ fn build_participant_views(
                 camera_on: p.camera_on,
                 speaking,
                 local_volume,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: DEFAULT_PEER_VOLUME,
             }
         })
         .collect()

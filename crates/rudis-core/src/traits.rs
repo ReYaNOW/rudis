@@ -89,6 +89,608 @@ pub struct JoinParams {
     pub camera: Option<DeviceId>,
 }
 
+/// Target bounding resolution for screen sharing (aspect-preserving, even dimensions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenResolution {
+    #[default]
+    P720,
+    P1080,
+}
+
+/// Target capture and encode frame rate for screen sharing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenFrameRate {
+    #[default]
+    Fps30,
+    Fps60,
+}
+
+/// Content priority hint controlling WebRTC degradation preference and screencast mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenContentType {
+    #[default]
+    Smoothness,
+    Clarity,
+}
+
+/// Kind of screen-share capture source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenSourceKind {
+    Window,
+    Monitor,
+    Portal,
+}
+
+/// Audio capture mode accompanying a screen share.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ScreenAudioMode {
+    #[default]
+    None,
+    Application {
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        stream_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    System,
+}
+
+/// Metadata describing an available screen-share video source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSourceInfo {
+    pub id: String,
+    pub kind: ScreenSourceKind,
+    pub title: String,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub is_primary: bool,
+}
+
+/// Metadata describing an available application audio source for screen sharing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAppSourceInfo {
+    pub id: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub stream_id: Option<String>,
+    pub label: String,
+}
+
+/// Full configuration for starting a screen share session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareConfig {
+    pub source_id: String,
+    pub source_kind: ScreenSourceKind,
+    pub resolution: ScreenResolution,
+    pub fps: ScreenFrameRate,
+    pub content_type: ScreenContentType,
+    pub audio_mode: ScreenAudioMode,
+}
+
+/// Persisted default screen-share preferences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareDefaults {
+    #[serde(default)]
+    pub resolution: ScreenResolution,
+    #[serde(default)]
+    pub fps: ScreenFrameRate,
+    #[serde(default)]
+    pub content_type: ScreenContentType,
+    #[serde(default)]
+    pub prefer_audio: bool,
+}
+
+/// Active local screen-share state exposed to the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalScreenShareState {
+    pub config: ScreenShareConfig,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio_active: bool,
+    pub audio_warning: Option<String>,
+    pub starting: bool,
+}
+
+/// Active remote participant screen-share state tracked by `rudis-core`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteScreenState {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio_active: bool,
+}
+
+/// Actions bindable to global hotkeys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalHotkeyAction {
+    PushToTalk,
+    ToggleMute,
+    ToggleDeafen,
+}
+
+/// Platform-independent keyboard modifier bitset (left/right unified).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModifierSet {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub super_key: bool,
+}
+
+impl ModifierSet {
+    /// Returns `true` when no modifier keys are active.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.ctrl && !self.alt && !self.shift && !self.super_key
+    }
+
+    /// Returns `true` if every modifier active in `self` is also active in `other`.
+    #[must_use]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (!self.ctrl || other.ctrl)
+            && (!self.alt || other.alt)
+            && (!self.shift || other.shift)
+            && (!self.super_key || other.super_key)
+    }
+}
+
+/// Closed set of physical W3C keyboard keys and side mouse buttons supported for hotkeys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyKey {
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    Space,
+    Tab,
+    Backquote,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    CapsLock,
+    Pause,
+    Mouse4,
+    Mouse5,
+}
+
+impl HotkeyKey {
+    /// Returns a compact human-readable label for this key.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::KeyA => "A",
+            Self::KeyB => "B",
+            Self::KeyC => "C",
+            Self::KeyD => "D",
+            Self::KeyE => "E",
+            Self::KeyF => "F",
+            Self::KeyG => "G",
+            Self::KeyH => "H",
+            Self::KeyI => "I",
+            Self::KeyJ => "J",
+            Self::KeyK => "K",
+            Self::KeyL => "L",
+            Self::KeyM => "M",
+            Self::KeyN => "N",
+            Self::KeyO => "O",
+            Self::KeyP => "P",
+            Self::KeyQ => "Q",
+            Self::KeyR => "R",
+            Self::KeyS => "S",
+            Self::KeyT => "T",
+            Self::KeyU => "U",
+            Self::KeyV => "V",
+            Self::KeyW => "W",
+            Self::KeyX => "X",
+            Self::KeyY => "Y",
+            Self::KeyZ => "Z",
+            Self::Digit0 => "0",
+            Self::Digit1 => "1",
+            Self::Digit2 => "2",
+            Self::Digit3 => "3",
+            Self::Digit4 => "4",
+            Self::Digit5 => "5",
+            Self::Digit6 => "6",
+            Self::Digit7 => "7",
+            Self::Digit8 => "8",
+            Self::Digit9 => "9",
+            Self::F1 => "F1",
+            Self::F2 => "F2",
+            Self::F3 => "F3",
+            Self::F4 => "F4",
+            Self::F5 => "F5",
+            Self::F6 => "F6",
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+            Self::F12 => "F12",
+            Self::F13 => "F13",
+            Self::F14 => "F14",
+            Self::F15 => "F15",
+            Self::F16 => "F16",
+            Self::F17 => "F17",
+            Self::F18 => "F18",
+            Self::F19 => "F19",
+            Self::F20 => "F20",
+            Self::F21 => "F21",
+            Self::F22 => "F22",
+            Self::F23 => "F23",
+            Self::F24 => "F24",
+            Self::Space => "Space",
+            Self::Tab => "Tab",
+            Self::Backquote => "`",
+            Self::Minus => "-",
+            Self::Equal => "=",
+            Self::BracketLeft => "[",
+            Self::BracketRight => "]",
+            Self::Backslash => "\\",
+            Self::Semicolon => ";",
+            Self::Quote => "'",
+            Self::Comma => ",",
+            Self::Period => ".",
+            Self::Slash => "/",
+            Self::ArrowUp => "Up",
+            Self::ArrowDown => "Down",
+            Self::ArrowLeft => "Left",
+            Self::ArrowRight => "Right",
+            Self::Insert => "Insert",
+            Self::Delete => "Delete",
+            Self::Home => "Home",
+            Self::End => "End",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::Numpad0 => "Num0",
+            Self::Numpad1 => "Num1",
+            Self::Numpad2 => "Num2",
+            Self::Numpad3 => "Num3",
+            Self::Numpad4 => "Num4",
+            Self::Numpad5 => "Num5",
+            Self::Numpad6 => "Num6",
+            Self::Numpad7 => "Num7",
+            Self::Numpad8 => "Num8",
+            Self::Numpad9 => "Num9",
+            Self::CapsLock => "CapsLock",
+            Self::Pause => "Pause",
+            Self::Mouse4 => "Mouse4",
+            Self::Mouse5 => "Mouse5",
+        }
+    }
+
+    fn parse_token(token: &str) -> Option<Self> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed {
+            "`" | "~" => return Some(Self::Backquote),
+            "-" => return Some(Self::Minus),
+            "=" => return Some(Self::Equal),
+            "[" => return Some(Self::BracketLeft),
+            "]" => return Some(Self::BracketRight),
+            "\\" => return Some(Self::Backslash),
+            ";" => return Some(Self::Semicolon),
+            "'" => return Some(Self::Quote),
+            "," => return Some(Self::Comma),
+            "." => return Some(Self::Period),
+            "/" => return Some(Self::Slash),
+            _ => {}
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let key = match lower.as_str() {
+            "a" | "keya" => Self::KeyA,
+            "b" | "keyb" => Self::KeyB,
+            "c" | "keyc" => Self::KeyC,
+            "d" | "keyd" => Self::KeyD,
+            "e" | "keye" => Self::KeyE,
+            "f" | "keyf" => Self::KeyF,
+            "g" | "keyg" => Self::KeyG,
+            "h" | "keyh" => Self::KeyH,
+            "i" | "keyi" => Self::KeyI,
+            "j" | "keyj" => Self::KeyJ,
+            "k" | "keyk" => Self::KeyK,
+            "l" | "keyl" => Self::KeyL,
+            "m" | "keym" => Self::KeyM,
+            "n" | "keyn" => Self::KeyN,
+            "o" | "keyo" => Self::KeyO,
+            "p" | "keyp" => Self::KeyP,
+            "q" | "keyq" => Self::KeyQ,
+            "r" | "keyr" => Self::KeyR,
+            "s" | "keys" => Self::KeyS,
+            "t" | "keyt" => Self::KeyT,
+            "u" | "keyu" => Self::KeyU,
+            "v" | "keyv" => Self::KeyV,
+            "w" | "keyw" => Self::KeyW,
+            "x" | "keyx" => Self::KeyX,
+            "y" | "keyy" => Self::KeyY,
+            "z" | "keyz" => Self::KeyZ,
+            "0" | "digit0" => Self::Digit0,
+            "1" | "digit1" => Self::Digit1,
+            "2" | "digit2" => Self::Digit2,
+            "3" | "digit3" => Self::Digit3,
+            "4" | "digit4" => Self::Digit4,
+            "5" | "digit5" => Self::Digit5,
+            "6" | "digit6" => Self::Digit6,
+            "7" | "digit7" => Self::Digit7,
+            "8" | "digit8" => Self::Digit8,
+            "9" | "digit9" => Self::Digit9,
+            "f1" => Self::F1,
+            "f2" => Self::F2,
+            "f3" => Self::F3,
+            "f4" => Self::F4,
+            "f5" => Self::F5,
+            "f6" => Self::F6,
+            "f7" => Self::F7,
+            "f8" => Self::F8,
+            "f9" => Self::F9,
+            "f10" => Self::F10,
+            "f11" => Self::F11,
+            "f12" => Self::F12,
+            "f13" => Self::F13,
+            "f14" => Self::F14,
+            "f15" => Self::F15,
+            "f16" => Self::F16,
+            "f17" => Self::F17,
+            "f18" => Self::F18,
+            "f19" => Self::F19,
+            "f20" => Self::F20,
+            "f21" => Self::F21,
+            "f22" => Self::F22,
+            "f23" => Self::F23,
+            "f24" => Self::F24,
+            "space" => Self::Space,
+            "tab" => Self::Tab,
+            "backquote" | "grave" => Self::Backquote,
+            "minus" => Self::Minus,
+            "equal" => Self::Equal,
+            "bracketleft" => Self::BracketLeft,
+            "bracketright" => Self::BracketRight,
+            "backslash" => Self::Backslash,
+            "semicolon" => Self::Semicolon,
+            "quote" => Self::Quote,
+            "comma" => Self::Comma,
+            "period" => Self::Period,
+            "slash" => Self::Slash,
+            "arrowup" | "up" => Self::ArrowUp,
+            "arrowdown" | "down" => Self::ArrowDown,
+            "arrowleft" | "left" => Self::ArrowLeft,
+            "arrowright" | "right" => Self::ArrowRight,
+            "insert" => Self::Insert,
+            "delete" => Self::Delete,
+            "home" => Self::Home,
+            "end" => Self::End,
+            "pageup" => Self::PageUp,
+            "pagedown" => Self::PageDown,
+            "numpad0" | "num0" => Self::Numpad0,
+            "numpad1" | "num1" => Self::Numpad1,
+            "numpad2" | "num2" => Self::Numpad2,
+            "numpad3" | "num3" => Self::Numpad3,
+            "numpad4" | "num4" => Self::Numpad4,
+            "numpad5" | "num5" => Self::Numpad5,
+            "numpad6" | "num6" => Self::Numpad6,
+            "numpad7" | "num7" => Self::Numpad7,
+            "numpad8" | "num8" => Self::Numpad8,
+            "numpad9" | "num9" => Self::Numpad9,
+            "capslock" => Self::CapsLock,
+            "pause" => Self::Pause,
+            "mouse4" | "mouse 4" | "back" => Self::Mouse4,
+            "mouse5" | "mouse 5" | "forward" => Self::Mouse5,
+            _ => return None,
+        };
+        Some(key)
+    }
+}
+
+/// Key + optional modifier chord bound to a global hotkey action.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub key: HotkeyKey,
+    #[serde(default)]
+    pub modifiers: ModifierSet,
+}
+
+impl HotkeyBinding {
+    /// Formats this binding as a human-readable shortcut label (e.g. `Ctrl+Shift+M`, `V`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        if self.modifiers.super_key {
+            parts.push("Super");
+        }
+        parts.push(self.key.display_label());
+        parts.join("+")
+    }
+}
+
+/// Parses a legacy `settings.json` `ptt_key` string (e.g. `"V"`, `"KeyV"`, `"Space"`, `"Ctrl+V"`)
+/// into a canonical [`HotkeyBinding`]. Returns `None` for empty or unrecognized values.
+#[must_use]
+pub fn parse_legacy_ptt_key(raw: &str) -> Option<HotkeyBinding> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        return None;
+    }
+
+    let mut modifiers = ModifierSet::default();
+    let (mod_parts, key_part) = parts.split_at(parts.len().saturating_sub(1));
+    for part in mod_parts {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.ctrl = true,
+            "alt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "super" | "meta" | "cmd" | "command" | "win" => modifiers.super_key = true,
+            _ => return None,
+        }
+    }
+
+    let key = HotkeyKey::parse_token(key_part.first().copied()?)?;
+    Some(HotkeyBinding { key, modifiers })
+}
+
+/// Persisted global hotkey bindings for the three Stage 2 voice actions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalHotkeysConfig {
+    #[serde(default)]
+    pub push_to_talk: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_mute: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_deafen: Option<HotkeyBinding>,
+}
+
+/// Runtime status of the OS global hotkey backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GlobalHotkeyBackendStatus {
+    Active {
+        backend: String,
+        #[serde(default)]
+        bound_actions: Vec<GlobalHotkeyAction>,
+    },
+    WaylandPortal {
+        #[serde(default)]
+        bound_actions: Vec<GlobalHotkeyAction>,
+        #[serde(default)]
+        needs_configuration: bool,
+    },
+    PermissionRequired {
+        reason: String,
+    },
+    #[default]
+    Unavailable,
+}
+
+impl GlobalHotkeyBackendStatus {
+    /// Returns `true` when `action` is currently handled by the OS global hotkey backend.
+    #[must_use]
+    pub fn handles_action(&self, action: GlobalHotkeyAction) -> bool {
+        match self {
+            Self::Active { bound_actions, .. } | Self::WaylandPortal { bound_actions, .. } => {
+                bound_actions.contains(&action)
+            }
+            Self::PermissionRequired { .. } | Self::Unavailable => false,
+        }
+    }
+}
+
 /// Events emitted asynchronously by [`MediaEngine`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaEvent {
@@ -111,9 +713,45 @@ pub enum MediaEvent {
         jitter_ms: u32,
         loss_pct: f32,
         transport: String,
+        screen_codec: Option<String>,
+        screen_hw_encoder: Option<bool>,
+        screen_bitrate_kbps: Option<u32>,
     },
     AudioInputSwitched(Option<DeviceId>),
     AudioOutputSwitched(Option<DeviceId>),
+    ScreenSourcesUpdated {
+        video: Vec<ScreenSourceInfo>,
+        audio: Vec<AudioAppSourceInfo>,
+    },
+    ScreenShareStarted {
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio_active: bool,
+    },
+    ScreenShareUpdated {
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio_active: bool,
+    },
+    ScreenShareStopped {
+        reason: Option<String>,
+    },
+    ScreenAudioUnavailable {
+        reason: String,
+    },
+    RemoteScreenShareChanged {
+        user_id: Uuid,
+        active: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    RemoteScreenAudioChanged {
+        user_id: Uuid,
+        active: bool,
+    },
     Error(String),
 }
 
@@ -122,6 +760,8 @@ pub enum MediaEvent {
 pub enum VideoSlot {
     LocalPreview,
     Remote(Uuid),
+    LocalScreen,
+    RemoteScreen(Uuid),
 }
 
 /// Premultiplied RGBA8 video frame delivered to the UI without per-frame copies.
@@ -169,6 +809,31 @@ pub trait MediaEngine: Send + Sync + 'static {
         enabled: bool,
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError>;
+
+    fn refresh_screen_sources(&self) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn start_screen_share(&self, _config: ScreenShareConfig) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn update_screen_share(
+        &self,
+        _resolution: ScreenResolution,
+        _fps: ScreenFrameRate,
+        _content_type: ScreenContentType,
+        _audio_mode: ScreenAudioMode,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn stop_screen_share(&self) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_screen_share_volume(&self, _user_id: Uuid, _gain: f32) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
 
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent>;
     fn poll_video_frames(&self, sink: &mut dyn FrameSink);
