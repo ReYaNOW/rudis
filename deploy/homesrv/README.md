@@ -137,3 +137,40 @@ Useful maintenance commands:
 docker compose exec rudis-server rudis-server admin show-invite
 docker compose exec rudis-server rudis-server admin rotate-invite
 ```
+
+## 9. Logging & Log Rotation
+
+- **Docker log rotation:** all 4 Compose services (`postgres`, `rudis-server`, `openresty`, `livekit`) use the `json-file` driver capped at `max-size: 20m` and `max-file: 5`.
+- **`rudis-server`:** emits structured JSON logs by default via `RUDIS_LOG_FORMAT=${RUDIS_LOG_FORMAT:-json}`.
+- **OpenResty:** writes structured JSON access logs (`log_format rudis_json escape=json`) to `/dev/stdout` and error logs (`warn`) to `/dev/stderr` in both `server` blocks. The log format records `$uri` (never `$request_uri` or `$args`) so query parameters/tokens are never written to logs, and forwards `X-Request-Id: $request_id` to `rudis_backend`.
+- **LiveKit:** `livekit.yaml.example` configures `logging: { json: true, level: info, pion_level: warn }`.
+
+## 10. Operations CLI, `Makefile` Targets & Credentials Template
+
+Copy `deploy/homesrv/homesrv.env.example` to `~/.config/rudis-ops/homesrv.env` and restrict permissions before filling in credentials:
+
+```bash
+mkdir -p ~/.config/rudis-ops
+cp deploy/homesrv/homesrv.env.example ~/.config/rudis-ops/homesrv.env
+chmod 600 ~/.config/rudis-ops/homesrv.env
+```
+
+`scripts/homesrv_deploy.py` automates common operations against the `rudis` Incus container on `homesrv` (`reyan@192.168.0.231`, `/opt/rudis/deploy/homesrv`, `https://rudis.wexy-dev.ru`). Every subcommand supports `--dry-run` to print exact commands without running SSH or Docker:
+
+- `status` — inspect `docker compose ps` and probe `<base-url>/healthz` and `<base-url>/readyz`.
+- `deploy` — `git fetch`/`pull --ff-only`, `docker compose config -q`, `docker compose up -d --build`, `docker compose ps`, and health check.
+- `restart [services...]` — restart all or selected services (`postgres`, `rudis-server`, `openresty`, `livekit`).
+- `publish-release --dir <local_dir>` — validate `manifest.json` and local artifacts (existence, size, SHA-256), stream them into a temporary staging directory, move artifacts first, and atomically replace `releases/manifest.json` last.
+- `backup` — run `backup-rudis.sh` inside the container.
+- `config` — validate `deploy/homesrv/docker-compose.yml` locally with safe placeholder values for required `:?` variables (or remotely with `--remote`).
+
+Convenient `Makefile` wrappers (pass `DRY_RUN=1` and/or `ARGS="..."`):
+
+```bash
+make homesrv-status DRY_RUN=1
+make homesrv-deploy DRY_RUN=1 ARGS="--ref main"
+make homesrv-restart DRY_RUN=1 ARGS="rudis-server"
+make homesrv-publish-release DRY_RUN=1 ARGS="--dir /path/to/releases"
+make homesrv-backup DRY_RUN=1
+make homesrv-config DRY_RUN=1
+```

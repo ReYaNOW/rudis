@@ -596,10 +596,10 @@ impl CallFsm {
                 vad_threshold_db_tenths,
                 mic_gain_permille,
             } => {
-                if !state
+                if state
                     .active_call
                     .as_ref()
-                    .is_some_and(|act| act.call_id == *call_id)
+                    .is_none_or(|act| act.call_id != *call_id)
                 {
                     return;
                 }

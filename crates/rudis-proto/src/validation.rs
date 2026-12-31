@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::models::TelemetryBatchRequest;
+use crate::models::{DiagnosticReportRequest, TelemetryBatchRequest, TelemetryEventInput};
 
 /// Frozen Stage 1 protocol version advertised by `GET /api/v1/server/info`.
 pub const PROTO_VERSION: u32 = 1;
@@ -45,6 +45,15 @@ pub const MAX_TELEMETRY_BATCH_EVENTS: usize = 100;
 pub const MAX_TELEMETRY_ERROR_CODE_LEN: usize = 64;
 pub const MAX_TELEMETRY_META_LEN: usize = 32;
 pub const MAX_TELEMETRY_MS: u32 = 600_000;
+pub const MAX_TELEMETRY_SESSION_ID_LEN: usize = 64;
+pub const MAX_TELEMETRY_OS_VERSION_LEN: usize = 64;
+pub const MAX_TELEMETRY_DETAIL_LEN: usize = 512;
+pub const MAX_TELEMETRY_METRICS_JSON_BYTES: usize = 2048;
+pub const MAX_TELEMETRY_METRICS_JSON_KEYS: usize = 32;
+
+pub const MAX_DIAGNOSTIC_SUMMARY_LEN: usize = 256;
+pub const MAX_DIAGNOSTIC_LOG_EXCERPT_BYTES: usize = 131_072;
+pub const MAX_DIAGNOSTIC_METADATA_JSON_BYTES: usize = 4096;
 
 /// Domain input validation error.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -84,6 +93,12 @@ pub enum ValidationError {
         min: i64,
         max: i64,
         actual: i64,
+    },
+
+    #[error("{field} is invalid JSON: {detail}")]
+    InvalidJson {
+        field: &'static str,
+        detail: &'static str,
     },
 }
 
@@ -448,24 +463,200 @@ pub fn validate_reaction_emoji(s: &str) -> Result<(), ValidationError> {
     }
 }
 
+fn is_json_primitive(value: &serde_json::Value) -> bool {
+    matches!(
+        value,
+        serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_)
+    )
+}
+
+fn json_value_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_value_contains_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_value_contains_nul(v)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
+fn validate_shallow_json_object(
+    field: &'static str,
+    value: &serde_json::Value,
+    max_keys: usize,
+    max_bytes: usize,
+) -> Result<(), ValidationError> {
+    let Some(map) = value.as_object() else {
+        return Err(ValidationError::InvalidJson {
+            field,
+            detail: "must be a JSON object",
+        });
+    };
+    if map.len() > max_keys {
+        return Err(ValidationError::InvalidLength {
+            field,
+            min: 0,
+            max: max_keys,
+            actual: map.len(),
+        });
+    }
+    for v in map.values() {
+        let valid_depth = match v {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => true,
+            serde_json::Value::Array(items) => items.iter().all(is_json_primitive),
+            serde_json::Value::Object(nested) => nested.values().all(is_json_primitive),
+        };
+        if !valid_depth {
+            return Err(ValidationError::InvalidJson {
+                field,
+                detail: "nesting depth exceeds maximum of 2",
+            });
+        }
+    }
+    if json_value_contains_nul(value) {
+        return Err(ValidationError::InvalidCharacters {
+            field,
+            detail: "NUL byte is not allowed",
+        });
+    }
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| ValidationError::InvalidJson {
+            field,
+            detail: "failed to serialize JSON",
+        })?
+        .len();
+    if bytes > max_bytes {
+        return Err(ValidationError::InvalidLength {
+            field,
+            min: 0,
+            max: max_bytes,
+            actual: bytes,
+        });
+    }
+    Ok(())
+}
+
 fn validate_telemetry_opt_str(
-    idx: usize,
+    prefix: &str,
     field: &str,
     value: Option<&str>,
     max_len: usize,
 ) -> Result<(), String> {
     if let Some(s) = value {
         if s.chars().any(char::is_control) {
-            return Err(format!("events[{idx}].{field} contains control characters"));
+            return Err(format!("{prefix}{field} contains control characters"));
         }
         let len = s.chars().count();
         if len > max_len {
             return Err(format!(
-                "events[{idx}].{field} length {len} exceeds maximum of {max_len}"
+                "{prefix}{field} length {len} exceeds maximum of {max_len}"
             ));
         }
     }
     Ok(())
+}
+
+fn validate_telemetry_event_with_prefix(
+    prefix: &str,
+    ev: &TelemetryEventInput,
+) -> Result<(), String> {
+    if let Some(ms) = ev.rtt_ms
+        && ms > MAX_TELEMETRY_MS
+    {
+        return Err(format!(
+            "{prefix}rtt_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+        ));
+    }
+    if let Some(ms) = ev.jitter_ms
+        && ms > MAX_TELEMETRY_MS
+    {
+        return Err(format!(
+            "{prefix}jitter_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+        ));
+    }
+    if let Some(ms) = ev.message_e2e_ms
+        && ms > MAX_TELEMETRY_MS
+    {
+        return Err(format!(
+            "{prefix}message_e2e_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
+        ));
+    }
+    if let Some(pct) = ev.packet_loss_pct
+        && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+    {
+        return Err(format!(
+            "{prefix}packet_loss_pct must be finite and within 0.0..=100.0"
+        ));
+    }
+
+    validate_telemetry_opt_str(
+        prefix,
+        "error_code",
+        ev.error_code.as_deref(),
+        MAX_TELEMETRY_ERROR_CODE_LEN,
+    )?;
+    validate_telemetry_opt_str(
+        prefix,
+        "client_version",
+        ev.client_version.as_deref(),
+        MAX_TELEMETRY_META_LEN,
+    )?;
+    validate_telemetry_opt_str(
+        prefix,
+        "platform",
+        ev.platform.as_deref(),
+        MAX_TELEMETRY_META_LEN,
+    )?;
+    validate_telemetry_opt_str(
+        prefix,
+        "session_id",
+        ev.session_id.as_deref(),
+        MAX_TELEMETRY_SESSION_ID_LEN,
+    )?;
+    validate_telemetry_opt_str(
+        prefix,
+        "os_version",
+        ev.os_version.as_deref(),
+        MAX_TELEMETRY_OS_VERSION_LEN,
+    )?;
+
+    if let Some(detail) = ev.detail.as_deref() {
+        if detail.contains('\0') {
+            return Err(format!("{prefix}detail contains NUL byte"));
+        }
+        let len = detail.chars().count();
+        if len > MAX_TELEMETRY_DETAIL_LEN {
+            return Err(format!(
+                "{prefix}detail length {len} exceeds maximum of {MAX_TELEMETRY_DETAIL_LEN}"
+            ));
+        }
+    }
+
+    if let Some(metrics) = ev.metrics_json.as_ref() {
+        validate_shallow_json_object(
+            "metrics_json",
+            metrics,
+            MAX_TELEMETRY_METRICS_JSON_KEYS,
+            MAX_TELEMETRY_METRICS_JSON_BYTES,
+        )
+        .map_err(|err| format!("{prefix}{err}"))?;
+    }
+
+    Ok(())
+}
+
+/// Validates a single client telemetry event against protocol size, range, and character limits.
+pub fn validate_telemetry_event(ev: &TelemetryEventInput) -> Result<(), String> {
+    validate_telemetry_event_with_prefix("", ev)
 }
 
 /// Validates a client telemetry batch against protocol size, range, and character limits.
@@ -481,52 +672,93 @@ pub fn validate_telemetry_batch(batch: &TelemetryBatchRequest) -> Result<(), Str
     }
 
     for (idx, ev) in batch.events.iter().enumerate() {
-        if let Some(ms) = ev.rtt_ms
-            && ms > MAX_TELEMETRY_MS
-        {
-            return Err(format!(
-                "events[{idx}].rtt_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
-            ));
-        }
-        if let Some(ms) = ev.jitter_ms
-            && ms > MAX_TELEMETRY_MS
-        {
-            return Err(format!(
-                "events[{idx}].jitter_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
-            ));
-        }
-        if let Some(ms) = ev.message_e2e_ms
-            && ms > MAX_TELEMETRY_MS
-        {
-            return Err(format!(
-                "events[{idx}].message_e2e_ms {ms} exceeds maximum of {MAX_TELEMETRY_MS}"
-            ));
-        }
-        if let Some(pct) = ev.packet_loss_pct
-            && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
-        {
-            return Err(format!(
-                "events[{idx}].packet_loss_pct must be finite and within 0.0..=100.0"
-            ));
-        }
+        let prefix = format!("events[{idx}].");
+        validate_telemetry_event_with_prefix(&prefix, ev)?;
+    }
 
-        validate_telemetry_opt_str(
-            idx,
-            "error_code",
-            ev.error_code.as_deref(),
-            MAX_TELEMETRY_ERROR_CODE_LEN,
-        )?;
-        validate_telemetry_opt_str(
-            idx,
-            "client_version",
-            ev.client_version.as_deref(),
-            MAX_TELEMETRY_META_LEN,
-        )?;
-        validate_telemetry_opt_str(
-            idx,
-            "platform",
-            ev.platform.as_deref(),
-            MAX_TELEMETRY_META_LEN,
+    Ok(())
+}
+
+fn validate_opt_meta_str(
+    field: &'static str,
+    value: Option<&str>,
+    max_len: usize,
+) -> Result<(), ValidationError> {
+    if let Some(s) = value {
+        if s.chars().any(char::is_control) {
+            return Err(ValidationError::InvalidCharacters {
+                field,
+                detail: "control characters are not allowed",
+            });
+        }
+        let len = s.chars().count();
+        if len > max_len {
+            return Err(ValidationError::InvalidLength {
+                field,
+                min: 0,
+                max: max_len,
+                actual: len,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates a client diagnostic report request against protocol limits.
+pub fn validate_diagnostic_report(req: &DiagnosticReportRequest) -> Result<(), ValidationError> {
+    if req.summary.contains('\0') {
+        return Err(ValidationError::InvalidCharacters {
+            field: "summary",
+            detail: "NUL byte is not allowed",
+        });
+    }
+    if req.summary.trim().is_empty() {
+        return Err(ValidationError::EmptyField("summary"));
+    }
+    let summary_len = req.summary.chars().count();
+    if summary_len > MAX_DIAGNOSTIC_SUMMARY_LEN {
+        return Err(ValidationError::InvalidLength {
+            field: "summary",
+            min: 1,
+            max: MAX_DIAGNOSTIC_SUMMARY_LEN,
+            actual: summary_len,
+        });
+    }
+
+    if req.log_excerpt.contains('\0') {
+        return Err(ValidationError::InvalidCharacters {
+            field: "log_excerpt",
+            detail: "NUL byte is not allowed",
+        });
+    }
+    let log_bytes = req.log_excerpt.len();
+    if log_bytes > MAX_DIAGNOSTIC_LOG_EXCERPT_BYTES {
+        return Err(ValidationError::InvalidLength {
+            field: "log_excerpt",
+            min: 0,
+            max: MAX_DIAGNOSTIC_LOG_EXCERPT_BYTES,
+            actual: log_bytes,
+        });
+    }
+
+    validate_opt_meta_str(
+        "client_version",
+        req.client_version.as_deref(),
+        MAX_TELEMETRY_META_LEN,
+    )?;
+    validate_opt_meta_str("platform", req.platform.as_deref(), MAX_TELEMETRY_META_LEN)?;
+    validate_opt_meta_str(
+        "os_version",
+        req.os_version.as_deref(),
+        MAX_TELEMETRY_OS_VERSION_LEN,
+    )?;
+
+    if let Some(metadata) = req.metadata_json.as_ref() {
+        validate_shallow_json_object(
+            "metadata_json",
+            metadata,
+            MAX_TELEMETRY_METRICS_JSON_KEYS,
+            MAX_DIAGNOSTIC_METADATA_JSON_BYTES,
         )?;
     }
 

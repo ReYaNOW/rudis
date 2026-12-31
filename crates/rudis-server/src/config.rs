@@ -173,6 +173,7 @@ pub struct ServerConfig {
     pub klipy_base_url: String,
     pub klipy_allowed_hosts: Vec<String>,
     pub klipy_allow_insecure_http: bool,
+    pub log_format: crate::logging::LogFormat,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -197,6 +198,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("klipy_base_url", &self.klipy_base_url)
             .field("klipy_allowed_hosts", &self.klipy_allowed_hosts)
             .field("klipy_allow_insecure_http", &self.klipy_allow_insecure_http)
+            .field("log_format", &self.log_format)
             .finish()
     }
 }
@@ -297,6 +299,7 @@ impl ServerConfig {
 
         let klipy_allowed_hosts = vec!["klipy.com".to_owned()];
         let klipy_allow_insecure_http = false;
+        let log_format = crate::logging::LogFormat::from_env();
 
         Ok(Self {
             bind_addr,
@@ -315,6 +318,7 @@ impl ServerConfig {
             klipy_base_url,
             klipy_allowed_hosts,
             klipy_allow_insecure_http,
+            log_format,
         })
     }
 
@@ -339,6 +343,7 @@ impl ServerConfig {
             klipy_base_url: "https://api.klipy.com".to_owned(),
             klipy_allowed_hosts: vec!["klipy.com".to_owned()],
             klipy_allow_insecure_http: false,
+            log_format: crate::logging::LogFormat::Text,
         }
     }
 }

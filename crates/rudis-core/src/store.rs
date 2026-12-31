@@ -23,8 +23,8 @@ use crate::traits::{CallPipelineTelemetry, SecretStore, StateStorage, StorageErr
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS,
-    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, UpdateUiState,
-    WsConnectionState,
+    DiagnosticReportStatus, GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus,
+    UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -488,6 +488,7 @@ pub struct AppState {
     pub connection_quality: ConnectionQuality,
     pub call_pipeline_telemetry: CallPipelineTelemetry,
     pub client_log_path: Option<String>,
+    pub diagnostic_report_status: DiagnosticReportStatus,
     pub peer_telemetry: HashMap<Uuid, PeerTelemetryEntry>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
@@ -584,6 +585,7 @@ impl AppState {
             connection_quality: ConnectionQuality::default(),
             call_pipeline_telemetry: CallPipelineTelemetry::default(),
             client_log_path: None,
+            diagnostic_report_status: DiagnosticReportStatus::Idle,
             peer_telemetry: HashMap::new(),
             livekit_degraded: false,
             mic_test_active: false,
@@ -686,6 +688,7 @@ impl AppState {
         self.auth_phase = AuthPhase::Authenticated;
         self.restoring_session = false;
         self.auth_error = None;
+        self.diagnostic_report_status = DiagnosticReportStatus::Idle;
         self.attachment_cache = Some(AttachmentCache::new(storage, &server_url, user_id));
 
         self.persist_session_secret(&stored, secret_store);
@@ -756,6 +759,7 @@ impl AppState {
         self.local_muted = false;
         self.local_deafened = false;
         self.call_pipeline_telemetry = CallPipelineTelemetry::default();
+        self.diagnostic_report_status = DiagnosticReportStatus::Idle;
         self.peer_telemetry.clear();
         self.admin_overview = None;
         self.admin_telemetry = None;
@@ -1689,6 +1693,7 @@ impl AppState {
             connection_quality: self.connection_quality.clone(),
             call_pipeline_telemetry: self.call_pipeline_telemetry.clone(),
             client_log_path: self.client_log_path.clone(),
+            diagnostic_report_status: self.diagnostic_report_status.clone(),
             livekit_degraded: self.livekit_degraded,
             mic_test_active: self.mic_test_active,
             camera_preview_active: self.camera_preview_active,

@@ -118,6 +118,7 @@ pub struct SettingsModalLayout {
     pub toggle_telemetry_row_rect: Option<Rect>,
     pub toggle_gif_metadata_rect: Option<Rect>,
     pub toggle_gif_metadata_row_rect: Option<Rect>,
+    pub send_diag_log_button: Option<Rect>,
 
     pub admin_copy_static_rect: Option<Rect>,
     pub admin_rotate_static_rect: Option<Rect>,
@@ -1187,7 +1188,7 @@ impl SettingsModalState {
             }
             SettingsTab::Hotkeys => self.render_hotkeys_tab(ctx, snapshot, body, s, &mut cursor),
             SettingsTab::NotificationsTray => {
-                self.render_notifications_tab(list, ts, snapshot, body, s, &mut cursor)
+                self.render_notifications_tab(ctx, snapshot, body, s, &mut cursor)
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 self.render_admin_tab(ctx, snapshot, body, s, &mut cursor);
@@ -1402,6 +1403,20 @@ impl SettingsModalState {
                     Some(snap_rect(Rect::new(sw_x, cy + 276.0, 42.0, 22.0), s));
                 layout.toggle_gif_metadata_row_rect = Some(snap_rect(
                     Rect::new(cx + 12.0, cy + 272.0, cw - 24.0, 48.0),
+                    s,
+                ));
+                let diag_card_y = cy + 352.0;
+                let diag_btn_w = btn_w(
+                    ts,
+                    "Отправить диагностический лог",
+                    None,
+                    ButtonStyle::Secondary,
+                    s,
+                )
+                .max(220.0)
+                .min((cw - 32.0).max(160.0));
+                layout.send_diag_log_button = Some(snap_rect(
+                    Rect::new(cx + 16.0, diag_card_y + 40.0, diag_btn_w, 32.0),
                     s,
                 ));
             }

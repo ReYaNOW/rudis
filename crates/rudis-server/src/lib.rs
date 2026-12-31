@@ -4,12 +4,14 @@ pub mod auth;
 pub mod calls_reconciler;
 pub mod config;
 pub mod livekit;
+pub mod logging;
 pub mod routes_admin;
 pub mod routes_attachments;
 pub mod routes_auth;
 pub mod routes_avatars;
 pub mod routes_calls;
 pub mod routes_chats;
+pub mod routes_diagnostics;
 pub mod routes_gifs;
 pub mod routes_link_previews;
 pub mod routes_messages;
@@ -21,9 +23,14 @@ pub mod ws_hub;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
+use axum::http::header::HeaderName;
+use axum::http::{Request, Response};
+use axum::middleware::{self, Next};
 use axum::routing::{delete, get, patch, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -33,6 +40,7 @@ use rand::rngs::OsRng;
 use rudis_proto::{canonicalize_username, validate_display_name, validate_password};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -302,6 +310,18 @@ pub fn build_router(state: AppState) -> Router {
             get(routes_telemetry::admin_telemetry_summary),
         )
         .route(
+            "/api/v1/admin/telemetry/events",
+            get(routes_telemetry::admin_telemetry_events),
+        )
+        .route(
+            "/api/v1/admin/diagnostics",
+            get(routes_diagnostics::list_admin_diagnostic_reports),
+        )
+        .route(
+            "/api/v1/admin/diagnostics/{id}",
+            get(routes_diagnostics::get_admin_diagnostic_report),
+        )
+        .route(
             "/api/v1/admin/invite/rotate",
             post(routes_admin::rotate_static_invite),
         )
@@ -340,6 +360,15 @@ pub fn build_router(state: AppState) -> Router {
             ),
     );
 
+    let diagnostics_routes = Router::new()
+        .route(
+            "/api/v1/diagnostics/report",
+            post(routes_diagnostics::submit_diagnostic_report),
+        )
+        .layer(DefaultBodyLimit::max(
+            routes_diagnostics::MAX_DIAGNOSTIC_REPORT_BODY_BYTES,
+        ));
+
     // Disable static Axum body limit on streaming multipart attachment upload routes so
     // dynamic `server_settings.max_attachment_bytes` (up to 1 GiB) is enforced on-the-fly.
     let upload_routes = Router::new()
@@ -349,24 +378,88 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::disable());
 
-    json_routes
+    let router = json_routes
+        .merge(diagnostics_routes)
         .merge(avatar_routes)
         .merge(upload_routes)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    apply_http_observability(router)
 }
 
 /// Builds the internal-only HTTP router (bound to `webhook_bind_addr`, default `:3001`)
 /// for LiveKit webhook delivery; never exposed through the public reverse proxy.
 pub fn build_internal_router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(
             "/internal/livekit/webhook",
             post(routes_calls::livekit_webhook),
         )
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    apply_http_observability(router)
+}
+
+const MAX_REQUEST_ID_LEN: usize = 128;
+
+fn is_valid_request_id(bytes: &[u8]) -> bool {
+    (1..=MAX_REQUEST_ID_LEN).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+async fn sanitize_incoming_request_id(mut req: Request<Body>, next: Next) -> Response<Body> {
+    let header_name = HeaderName::from_static("x-request-id");
+    let mut values = req.headers().get_all(&header_name).iter();
+    let should_remove = match (values.next(), values.next()) {
+        (None, _) => false,
+        (Some(val), None) => !is_valid_request_id(val.as_bytes()),
+        (Some(_), Some(_)) => true,
+    };
+    if should_remove {
+        req.headers_mut().remove(&header_name);
+    }
+    next.run(req).await
+}
+
+fn apply_http_observability(router: Router) -> Router {
+    let request_id_header = HeaderName::from_static("x-request-id");
+    let trace_layer = TraceLayer::new_for_http()
+        .make_span_with(|req: &Request<Body>| {
+            let req_id = req
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-");
+            tracing::info_span!(
+                "http_request",
+                request_id = %req_id,
+                method = %req.method(),
+                path = %req.uri().path(),
+            )
+        })
+        .on_response(
+            |res: &Response<Body>, latency: Duration, _span: &tracing::Span| {
+                let req_id = res
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    request_id = %req_id,
+                    status = res.status().as_u16(),
+                    latency_ms,
+                    "http response"
+                );
+            },
+        );
+
+    router
+        .layer(PropagateRequestIdLayer::new(request_id_header.clone()))
+        .layer(trace_layer)
+        .layer(SetRequestIdLayer::new(request_id_header, MakeRequestUuid))
+        .layer(middleware::from_fn(sanitize_incoming_request_id))
 }
 
 #[derive(Parser, Debug)]
@@ -409,12 +502,7 @@ enum AdminCommand {
 /// Entry point for the `rudis-server` CLI.
 pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     config::init_crypto_provider();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    logging::init_tracing();
 
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -568,6 +656,20 @@ mod tests {
         "call_participants",
         "chat_events",
     ];
+
+    #[test]
+    fn request_id_validation_enforces_charset_and_length() {
+        assert!(super::is_valid_request_id(b"req-test-123"));
+        assert!(super::is_valid_request_id(b"abc.DEF_012:345-678"));
+        assert!(super::is_valid_request_id(&[b'a'; 128]));
+
+        assert!(!super::is_valid_request_id(b""));
+        assert!(!super::is_valid_request_id(&[b'a'; 129]));
+        assert!(!super::is_valid_request_id(b"x call_id=abc"));
+        assert!(!super::is_valid_request_id(b"req/slash"));
+        assert!(!super::is_valid_request_id(b"req\nid"));
+        assert!(!super::is_valid_request_id("req-юникод".as_bytes()));
+    }
 
     #[test]
     fn initial_migration_defines_all_13_tables_and_invariants() {

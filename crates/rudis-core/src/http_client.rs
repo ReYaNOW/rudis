@@ -8,17 +8,17 @@ use rudis_proto::{
     AddChatMemberRequest, AddFavoriteGifRequest, AdminOverviewDto, AdminSettingsDto,
     AdminTelemetrySummaryDto, ApiError, AttachmentDto, AttachmentUploadMode, AuthResponse,
     AuthTokensDto, CallTokenResponse, ChatDto, CreateDmRequest, CreateGroupRequest,
-    CreateInviteRequest, CreateInviteResponse, EditMessageRequest, ErrorCode, FavoriteGifDto,
-    GifCategoriesResponse, GifSearchResponse, GuestLoginRequest, HealthResponse, ImportGifRequest,
-    ImportStickerRequest, InviteDto, LinkPreviewBatchRequest, LinkPreviewBatchResponse,
-    LinkPreviewDto, LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
-    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest,
-    RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse,
-    SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse, StickerSearchResponse,
-    TelemetryBatchRequest, TelemetryBatchResponse, UpdateAdminSettingsRequest,
-    UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest,
-    UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest, UserDto,
-    UserSummaryDto, WsTicketResponse,
+    CreateInviteRequest, CreateInviteResponse, DiagnosticReportRequest, DiagnosticReportResponse,
+    EditMessageRequest, ErrorCode, FavoriteGifDto, GifCategoriesResponse, GifSearchResponse,
+    GuestLoginRequest, HealthResponse, ImportGifRequest, ImportStickerRequest, InviteDto,
+    LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
+    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery,
+    MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
+    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
+    StartCallRequest, StartCallResponse, StickerSearchResponse, TelemetryBatchRequest,
+    TelemetryBatchResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
+    UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest,
+    UpdateRemoteAudioResponse, UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -967,6 +967,14 @@ impl HttpClient {
         req: &TelemetryBatchRequest,
     ) -> Result<TelemetryBatchResponse, HttpError> {
         let url = self.endpoint(&["api", "v1", "telemetry"])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
+    }
+
+    pub async fn send_diagnostic_report(
+        &self,
+        req: &DiagnosticReportRequest,
+    ) -> Result<DiagnosticReportResponse, HttpError> {
+        let url = self.endpoint(&["api", "v1", "diagnostics", "report"])?;
         self.send_authed_json(Method::POST, url, Some(req)).await
     }
 

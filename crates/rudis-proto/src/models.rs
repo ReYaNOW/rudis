@@ -803,6 +803,11 @@ pub enum TelemetryEventKind {
     WsError,
     RtcError,
     UploadError,
+    AuthError,
+    UpdateError,
+    AudioGlitch,
+    ScreenShareEvent,
+    AppLifecycle,
 }
 
 impl TelemetryEventKind {
@@ -815,6 +820,11 @@ impl TelemetryEventKind {
             Self::WsError => "ws_error",
             Self::RtcError => "rtc_error",
             Self::UploadError => "upload_error",
+            Self::AuthError => "auth_error",
+            Self::UpdateError => "update_error",
+            Self::AudioGlitch => "audio_glitch",
+            Self::ScreenShareEvent => "screen_share_event",
+            Self::AppLifecycle => "app_lifecycle",
         }
     }
 
@@ -827,8 +837,25 @@ impl TelemetryEventKind {
             "ws_error" => Some(Self::WsError),
             "rtc_error" => Some(Self::RtcError),
             "upload_error" => Some(Self::UploadError),
+            "auth_error" => Some(Self::AuthError),
+            "update_error" => Some(Self::UpdateError),
+            "audio_glitch" => Some(Self::AudioGlitch),
+            "screen_share_event" => Some(Self::ScreenShareEvent),
+            "app_lifecycle" => Some(Self::AppLifecycle),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub const fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::WsError
+                | Self::RtcError
+                | Self::UploadError
+                | Self::AuthError
+                | Self::UpdateError
+        )
     }
 }
 
@@ -850,6 +877,16 @@ pub struct TelemetryEventInput {
     pub client_version: Option<String>,
     #[serde(default)]
     pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_json: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -891,6 +928,150 @@ pub struct AdminTelemetrySummaryDto {
     pub rtc_errors: i64,
     pub upload_errors: i64,
     pub recent_errors: Vec<AdminTelemetryErrorItemDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdminTelemetryEventDto {
+    pub id: i64,
+    pub user_id: Uuid,
+    pub username: String,
+    pub kind: String,
+    pub occurred_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    #[serde(default)]
+    pub rtt_ms: Option<i32>,
+    #[serde(default)]
+    pub jitter_ms: Option<i32>,
+    #[serde(default)]
+    pub packet_loss_pct: Option<f32>,
+    #[serde(default)]
+    pub message_e2e_ms: Option<i32>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<Uuid>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub metrics_json: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdminTelemetryEventsResponse {
+    pub events: Vec<AdminTelemetryEventDto>,
+    pub next_cursor: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic reports
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticReportKind {
+    Crash,
+    ManualBundle,
+}
+
+impl DiagnosticReportKind {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Crash => "crash",
+            Self::ManualBundle => "manual_bundle",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "crash" => Some(Self::Crash),
+            "manual_bundle" => Some(Self::ManualBundle),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticReportRequest {
+    pub kind: DiagnosticReportKind,
+    pub occurred_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<Uuid>,
+    pub summary: String,
+    pub log_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticReportResponse {
+    pub id: i64,
+    pub received_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDiagnosticReportSummaryDto {
+    pub id: i64,
+    pub user_id: Uuid,
+    pub username: String,
+    pub kind: DiagnosticReportKind,
+    pub occurred_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<Uuid>,
+    pub summary: String,
+    pub log_excerpt_bytes: usize,
+    #[serde(default)]
+    pub metadata_json: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDiagnosticReportsResponse {
+    pub reports: Vec<AdminDiagnosticReportSummaryDto>,
+    pub next_cursor: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDiagnosticReportDetailDto {
+    pub id: i64,
+    pub user_id: Uuid,
+    pub username: String,
+    pub kind: DiagnosticReportKind,
+    pub occurred_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<Uuid>,
+    pub summary: String,
+    pub log_excerpt: String,
+    #[serde(default)]
+    pub metadata_json: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------

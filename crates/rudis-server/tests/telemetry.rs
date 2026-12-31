@@ -146,6 +146,11 @@ async fn telemetry_ingest_and_admin_summary(pool: PgPool) {
                 error_code: None,
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
             TelemetryEventInput {
                 kind: TelemetryEventKind::CallSample,
@@ -157,6 +162,11 @@ async fn telemetry_ingest_and_admin_summary(pool: PgPool) {
                 error_code: None,
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
             TelemetryEventInput {
                 kind: TelemetryEventKind::MessageE2e,
@@ -168,6 +178,11 @@ async fn telemetry_ingest_and_admin_summary(pool: PgPool) {
                 error_code: None,
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
             TelemetryEventInput {
                 kind: TelemetryEventKind::WsError,
@@ -179,6 +194,11 @@ async fn telemetry_ingest_and_admin_summary(pool: PgPool) {
                 error_code: Some("ws_disconnect".to_owned()),
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
         ],
     };
@@ -258,6 +278,11 @@ async fn telemetry_rejects_invalid_batches(pool: PgPool) {
         error_code: None,
         client_version: Some("0.1.0".to_owned()),
         platform: Some("linux".to_owned()),
+        call_id: None,
+        session_id: None,
+        os_version: None,
+        detail: None,
+        metrics_json: None,
     };
 
     // 1. Empty batch.
@@ -457,6 +482,11 @@ async fn telemetry_requires_authorization(pool: PgPool) {
                 error_code: Some("no_auth".to_owned()),
                 client_version: None,
                 platform: None,
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             }],
         })
         .send()
@@ -494,6 +524,11 @@ async fn telemetry_clamps_occurred_at_into_window(pool: PgPool) {
                 error_code: Some("too_old".to_owned()),
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
             TelemetryEventInput {
                 kind: TelemetryEventKind::WsError,
@@ -505,6 +540,11 @@ async fn telemetry_clamps_occurred_at_into_window(pool: PgPool) {
                 error_code: Some("too_future".to_owned()),
                 client_version: Some("0.1.0".to_owned()),
                 platform: Some("linux".to_owned()),
+                call_id: None,
+                session_id: None,
+                os_version: None,
+                detail: None,
+                metrics_json: None,
             },
         ],
     };
@@ -617,6 +657,11 @@ async fn telemetry_ingest_enforces_rate_limit(pool: PgPool) {
             error_code: None,
             client_version: Some("0.1.0".to_owned()),
             platform: Some("linux".to_owned()),
+            call_id: None,
+            session_id: None,
+            os_version: None,
+            detail: None,
+            metrics_json: None,
         }],
     };
 

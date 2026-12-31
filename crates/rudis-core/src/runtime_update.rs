@@ -225,6 +225,16 @@ impl CoreWorker {
     }
 
     fn set_update_state(&mut self, next: UpdateUiState) {
+        if let UpdateUiState::Failed { info, message } = &next {
+            self.record_update_error(
+                "update_failed",
+                message,
+                Some(serde_json::json!({
+                    "latest_version": info.latest_version,
+                    "mandatory": info.mandatory,
+                })),
+            );
+        }
         self.state.update = next;
         if self.should_mute_ringtone() {
             self.notifications.stop_ringtone();
@@ -358,6 +368,7 @@ impl CoreWorker {
                     reason = %reason,
                     "startup update manifest check failed open"
                 );
+                self.record_update_error("update_manifest_failed", &reason, None);
             }
         }
 
@@ -551,6 +562,7 @@ impl CoreWorker {
                     reason = %reason,
                     "pre-login update manifest check failed open"
                 );
+                self.record_update_error("update_manifest_failed", &reason, None);
                 self.update.pending_last_update_error = None;
                 self.update.active_offer = None;
                 self.set_update_state(UpdateUiState::Idle);
@@ -632,6 +644,7 @@ impl CoreWorker {
                             reason = %reason,
                             "background startup update check failed open"
                         );
+                        self.record_update_error("update_manifest_failed", &reason, None);
                     }
                 }
             }
