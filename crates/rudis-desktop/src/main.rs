@@ -974,7 +974,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 self.minimize_to_tray_or_exit(event_loop);
             }
             WindowEvent::Moved(pos) => {
-                if let Some(runtime) = self.runtime.as_ref()
+                if !self.last_fullscreen
+                    && let Some(runtime) = self.runtime.as_ref()
                     && let Some(native) = runtime.window.native()
                     && !native.is_minimized().unwrap_or(false)
                 {
@@ -988,7 +989,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(runtime) = self.runtime.as_ref() {
-                    if let Some(native) = runtime.window.native()
+                    if !self.last_fullscreen
+                        && let Some(native) = runtime.window.native()
                         && !native.is_minimized().unwrap_or(false)
                     {
                         let maximized = native.is_maximized();

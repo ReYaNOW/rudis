@@ -543,6 +543,7 @@ impl UiApp {
             && !self.screen_share_picker.is_open()
             && !self.members_search.has_open_modal()
             && !self.chat_feed.has_blocking_overlay()
+            && !self.call_panel.is_fullscreen()
             && self.snapshot.selected_chat_id.is_some()
     }
 
@@ -609,6 +610,7 @@ impl UiApp {
             self.resizing_right = false;
             self.hover_resize_left = false;
             self.hover_resize_right = false;
+            self.call_panel.exit_fullscreen();
             self.call_panel.splitter_mut().reset_interaction();
         } else if prev_chat_id != snapshot.selected_chat_id {
             self.members_search.on_chat_changed();
@@ -1560,8 +1562,10 @@ fn call_panel_top_cursor(
         for (_, rect) in &call_layout.target_volume_btn_rects {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
-        for (_, rect) in &call_layout.call_tile_rects {
-            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        for (tile, rect) in &call_layout.call_tile_rects {
+            let is_focused_stage =
+                matches!(panel.view_mode(), CallViewMode::Focus(focused) if focused == *tile);
+            apply_pointer_cursor(*rect, pointer, is_focused_stage, &mut cursor);
         }
     } else if active_group_banner_summary(snapshot).is_some()
         && panel.banner_layout().banner_rect.w > 0.0

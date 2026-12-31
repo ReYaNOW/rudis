@@ -925,6 +925,9 @@ impl CallSplitterState {
     pub fn reset_interaction(&mut self) {
         self.dragging = false;
         self.hovered = false;
+        self.custom_height_dp = None;
+        self.drag_start_height_dp = 0.0;
+        self.drag_start_y_dp = 0.0;
         self.drag_moved = false;
         self.last_click_at = None;
     }

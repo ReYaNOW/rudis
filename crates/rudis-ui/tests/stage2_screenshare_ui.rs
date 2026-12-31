@@ -12,12 +12,12 @@ use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
     ConnectionQuality, CoreCommand, WsConnectionState,
 };
-use rudis_draw::{DrawList, QuadKind, Rect, palette};
+use rudis_draw::{DrawCmd, DrawList, Quad, QuadKind, Rect, palette};
 use rudis_proto::{
     CallKind, CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, ChatKind,
     ChatMemberRole, UserDto, UserKind,
 };
-use rudis_text::{IconRasterizer, TextSystem};
+use rudis_text::{Icon, IconRasterizer, TextSystem, rasterize};
 use rudis_ui::call_panel_screen::{
     CALL_SPLITTER_HEIGHT_DP, clamp_call_panel_height_dp, contain_rect, format_screen_hud_stats,
     format_screen_quality_badge,
@@ -413,7 +413,47 @@ fn sidebar_voice_renders_live_badge_for_local_and_remote_sharers() {
         scale: 1.0,
     };
 
-    let render_case = |local: bool, remote: bool| -> (usize, usize) {
+    let err = [
+        palette::ERROR.r,
+        palette::ERROR.g,
+        palette::ERROR.b,
+        palette::ERROR.a,
+    ];
+    let text_col = [
+        palette::TEXT.r,
+        palette::TEXT.g,
+        palette::TEXT.b,
+        palette::TEXT.a,
+    ];
+    let succ = [
+        palette::SUCCESS.r,
+        palette::SUCCESS.g,
+        palette::SUCCESS.b,
+        palette::SUCCESS.a,
+    ];
+
+    let find_icon_upload = |list: &DrawList, icon: Icon| -> Option<(u32, u32, u32, u32)> {
+        let raster = rasterize(icon, 12);
+        list.uploads().iter().find_map(|u| {
+            let end = u.offset + (u.w * u.h) as usize;
+            (u.w == raster.width
+                && u.h == raster.height
+                && list.upload_pixels().get(u.offset..end) == Some(raster.mask.as_slice()))
+            .then_some((u.x, u.y, u.w, u.h))
+        })
+    };
+    let quad_matches_upload = |q: &Quad, upload: (u32, u32, u32, u32)| -> bool {
+        let (du, dv) = (q.uv[2] - q.uv[0], q.uv[3] - q.uv[1]);
+        if du <= 0.0 || dv <= 0.0 {
+            return false;
+        }
+        let atlas_w = (upload.2 as f32 / du).round();
+        let atlas_h = (upload.3 as f32 / dv).round();
+        (q.uv[0] * atlas_w - upload.0 as f32).abs() < 0.5
+            && (q.uv[1] * atlas_h - upload.1 as f32).abs() < 0.5
+    };
+
+    let render_case = |local: bool, remote: bool| -> (usize, usize, usize) {
         let snap = make_snapshot_with_call(local, remote);
         let mut list = DrawList::new();
         let mut ts = TextSystem::without_fallback();
@@ -423,40 +463,137 @@ fn sidebar_voice_renders_live_badge_for_local_and_remote_sharers() {
         let h = render_voice_section(&mut list, &mut ts, &mut icons, &snap, args, false);
         assert!(h > 0.0);
 
-        let mut error_pills = 0usize;
-        let total_quads = list.quads().len();
-        let err = [
-            palette::ERROR.r,
-            palette::ERROR.g,
-            palette::ERROR.b,
-            palette::ERROR.a,
-        ];
-        let rounded = QuadKind::Rounded as u32 as f32;
-        for q in list.quads() {
-            if (q.params[0] - rounded).abs() < 0.01
-                && q.color == err
-                && q.rect[2] >= 24.0
-                && q.rect[3] >= 12.0
-                && q.rect[3] <= 18.0
-            {
-                error_pills += 1;
-            }
+        let pills: Vec<&Quad> = list
+            .quads()
+            .iter()
+            .filter(|q| {
+                q.kind() == QuadKind::Rounded
+                    && q.color == err
+                    && q.rect[2] >= 24.0
+                    && q.rect[3] >= 12.0
+                    && q.rect[3] <= 18.0
+            })
+            .collect();
+
+        // Each LIVE pill must contain the 4 glyphs of "LIVE" in palette::TEXT.
+        for pill in &pills {
+            let live_glyphs = list
+                .quads()
+                .iter()
+                .filter(|q| {
+                    q.kind() == QuadKind::Glyph
+                        && q.color == text_col
+                        && q.rect[0] >= pill.rect[0] - 1.0
+                        && q.rect[1] >= pill.rect[1] - 1.0
+                        && q.rect[0] + q.rect[2] <= pill.rect[0] + pill.rect[2] + 1.0
+                        && q.rect[1] + q.rect[3] <= pill.rect[1] + pill.rect[3] + 1.0
+                })
+                .count();
+            assert_eq!(
+                live_glyphs, 4,
+                "expected 4 glyphs ('L', 'I', 'V', 'E') inside LIVE pill"
+            );
         }
-        (error_pills, total_quads)
+
+        let monitor_upload = find_icon_upload(&list, Icon::Monitor);
+        let monitor_quads = if let Some(upload) = monitor_upload {
+            list.quads()
+                .iter()
+                .filter(|q| {
+                    q.kind() == QuadKind::Glyph
+                        && q.color == err
+                        && (q.rect[2] - 12.0).abs() < 0.5
+                        && (q.rect[3] - 12.0).abs() < 0.5
+                        && quad_matches_upload(q, upload)
+                })
+                .count()
+        } else {
+            0
+        };
+
+        (pills.len(), monitor_quads, list.quads().len())
     };
 
-    let (pills_none, quads_none) = render_case(false, false);
-    let (pills_local, quads_local) = render_case(true, false);
-    let (pills_both, quads_both) = render_case(true, true);
+    let (pills_none, monitors_none, quads_none) = render_case(false, false);
+    let (pills_local, monitors_local, quads_local) = render_case(true, false);
+    let (pills_both, monitors_both, quads_both) = render_case(true, true);
 
     assert_eq!(pills_none, 0, "no LIVE pills when nobody is screen sharing");
+    assert_eq!(
+        monitors_none, 0,
+        "no Monitor icon when nobody is screen sharing"
+    );
     assert_eq!(pills_local, 1, "expected 1 LIVE pill for local sharer");
+    assert_eq!(
+        monitors_local, 1,
+        "expected 1 Monitor icon for local sharer"
+    );
     assert_eq!(
         pills_both, 2,
         "expected 2 LIVE pills for local + remote sharers"
     );
+    assert_eq!(
+        monitors_both, 2,
+        "expected 2 Monitor icons for local + remote sharers"
+    );
     assert!(quads_local > quads_none);
     assert!(quads_both > quads_local);
+
+    // Verify right-to-left icon order on a row with all indicators active:
+    // MicOff < HeadphonesOff < Video < Monitor < LIVE pill.
+    let mut snap = make_snapshot_with_call(true, false);
+    if let Some(call) = snap.active_call.as_mut()
+        && let Some(p) = call.participants.first_mut()
+    {
+        p.camera_on = true;
+        p.deafened = true;
+        p.muted = true;
+    }
+    let mut list = DrawList::new();
+    let mut ts = TextSystem::without_fallback();
+    let mut icons = IconRasterizer::new(1.0);
+    list.begin(240, 600, 1.0, Some(palette::BG));
+    ts.begin_frame(&mut list);
+    render_voice_section(&mut list, &mut ts, &mut icons, &snap, args, false);
+
+    let pill = list
+        .quads()
+        .iter()
+        .find(|q| {
+            q.kind() == QuadKind::Rounded
+                && q.color == err
+                && q.rect[2] >= 24.0
+                && q.rect[3] >= 12.0
+                && q.rect[3] <= 18.0
+        })
+        .expect("expected LIVE pill for participant with all indicators");
+
+    let icon_x = |icon: Icon, expected_color: [f32; 4]| -> f32 {
+        let upload = find_icon_upload(&list, icon)
+            .unwrap_or_else(|| panic!("expected atlas upload for {icon:?}"));
+        list.quads()
+            .iter()
+            .find(|q| {
+                q.kind() == QuadKind::Glyph
+                    && q.color == expected_color
+                    && (q.rect[2] - 12.0).abs() < 0.5
+                    && (q.rect[3] - 12.0).abs() < 0.5
+                    && (q.rect[1] - pill.rect[1]).abs() <= 4.0
+                    && quad_matches_upload(q, upload)
+            })
+            .unwrap_or_else(|| panic!("expected {icon:?} quad on participant row"))
+            .rect[0]
+    };
+
+    let mic_x = icon_x(Icon::MicOff, err);
+    let deaf_x = icon_x(Icon::HeadphonesOff, err);
+    let cam_x = icon_x(Icon::Video, succ);
+    let mon_x = icon_x(Icon::Monitor, err);
+    assert!(
+        mic_x < deaf_x && deaf_x < cam_x && cam_x < mon_x && mon_x + 12.0 < pill.rect[0],
+        "expected icon order MicOff ({mic_x}) < HeadphonesOff ({deaf_x}) < Video ({cam_x}) < Monitor ({mon_x}) < LIVE ({})",
+        pill.rect[0]
+    );
 }
 
 #[test]
@@ -486,7 +623,53 @@ fn call_panel_hud_formats_active_screen_codec_hw_and_bitrate() {
     assert!(formatted_sw.contains("SW"), "got: {formatted_sw}");
     assert!(formatted_sw.contains("2500"), "got: {formatted_sw}");
 
-    // Render active call panel with active screen stats and verify it renders cleanly.
+    let accent = [
+        palette::ACCENT.r,
+        palette::ACCENT.g,
+        palette::ACCENT.b,
+        palette::ACCENT.a,
+    ];
+    let count_header_hud_glyphs = |list: &DrawList, panel_rect: Rect| -> usize {
+        let mut count = 0usize;
+        for cmd in list.cmds() {
+            if let DrawCmd::Quads { start, end } = *cmd {
+                for q in &list.quads()[start as usize..end as usize] {
+                    if q.kind() == QuadKind::Glyph
+                        && q.color == accent
+                        && q.rect[0] >= panel_rect.x
+                        && q.rect[0] + q.rect[2] <= panel_rect.right()
+                        && q.rect[1] >= panel_rect.y
+                        && q.rect[1] + q.rect[3] <= panel_rect.y + 38.0
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    };
+
+    // Baseline: without screen HUD metrics, no accent HUD glyphs are emitted in the call header.
+    let mut snap_no_hud = make_snapshot_with_call(true, false);
+    snap_no_hud.connection_quality = ConnectionQuality {
+        rtt_ms: Some(22),
+        jitter_ms: Some(4),
+        loss_pct: 0.0,
+        transport: "UDP".to_string(),
+        ..ConnectionQuality::default()
+    };
+    let mut app_no_hud = UiApp::new();
+    app_no_hud.apply_snapshot(snap_no_hud);
+    let list_no_hud = render_vp(&mut app_no_hud, Viewport::new(1600, 960, 1.0));
+    let panel_rect_no_hud = app_no_hud.call_panel().call_layout().panel_rect;
+    assert_eq!(
+        count_header_hud_glyphs(&list_no_hud, panel_rect_no_hud),
+        0,
+        "no screen HUD glyphs expected when screen telemetry is absent"
+    );
+
+    // Render active call panel with active screen stats and verify the formatted HUD glyphs
+    // are emitted in the call panel header draw commands.
     let mut snap = make_snapshot_with_call(true, false);
     snap.connection_quality = ConnectionQuality {
         rtt_ms: Some(22),
@@ -500,7 +683,13 @@ fn call_panel_hud_formats_active_screen_codec_hw_and_bitrate() {
     let mut app = UiApp::new();
     app.apply_snapshot(snap);
     let list = render_vp(&mut app, Viewport::new(1600, 960, 1.0));
-    assert!(!list.cmds().is_empty());
+    let panel_rect = app.call_panel().call_layout().panel_rect;
+    let expected_glyphs = formatted_hw.chars().filter(|c| !c.is_whitespace()).count();
+    let actual_glyphs = count_header_hud_glyphs(&list, panel_rect);
+    assert_eq!(
+        actual_glyphs, expected_glyphs,
+        "expected call panel header draw commands to contain all glyphs of '{formatted_hw}'"
+    );
 }
 
 fn rect_center(r: Rect) -> (f32, f32) {

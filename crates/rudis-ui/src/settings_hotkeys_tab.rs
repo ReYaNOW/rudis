@@ -661,7 +661,7 @@ impl SettingsModalState {
                 }
                 true
             }
-            UiInputEvent::Text(_) => true,
+            UiInputEvent::Text(_) | UiInputEvent::ImeCommit(_) => true,
             _ => false,
         }
     }

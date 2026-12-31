@@ -294,6 +294,7 @@ impl CallPanelState {
 
     pub fn next_debounce_wake(&self) -> Option<Duration> {
         self.focus_lost_remaining
+            .map(|rem| rem.min(Duration::from_millis(500)))
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {

@@ -85,6 +85,7 @@ pub struct ScreenSharePickerLayout {
     pub echo_warning_rect: Rect,
     pub cancel_rect: Rect,
     pub submit_rect: Rect,
+    pub submit_disabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,15 +323,19 @@ impl ScreenSharePickerModal {
             && self.is_open()
             && let Some(target) = self.hit_test(x, y)
         {
-            let disabled = matches!(target, PickerTarget::AudioMenuItem(idx) if self
-                .layout
-                .audio_menu_items
-                .get(idx)
-                .is_some_and(|i| i.disabled));
+            let disabled = match target {
+                PickerTarget::AudioMenuItem(idx) => self
+                    .layout
+                    .audio_menu_items
+                    .get(idx)
+                    .is_some_and(|i| i.disabled),
+                PickerTarget::Submit => self.layout.submit_disabled,
+                _ => false,
+            };
             apply_pointer_cursor(
                 Rect::new(x - 1.0, y - 1.0, 2.0, 2.0),
                 Some((x, y)),
-                !disabled,
+                disabled,
                 &mut cursor,
             );
         }
@@ -829,6 +834,7 @@ impl ScreenSharePickerModal {
             36.0,
             s,
         );
+        l.submit_disabled = !self.can_submit(snapshot);
         l.cancel_rect = srect(l.submit_rect.x - 110.0, btn_y, 100.0, 36.0, s);
         self.layout = l;
     }
