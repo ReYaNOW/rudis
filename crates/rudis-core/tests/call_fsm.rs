@@ -1217,7 +1217,15 @@ async fn mute_deafen_vad_ptt_and_peer_volume_clamp() {
     })
     .await;
 
-    // PTT active/inactive
+    // PTT active/inactive (SetPttActive is a no-op while in VAD mode, so switch to PTT first)
+    runtime.send_command(CoreCommand::SetVoiceMode(VoiceMode::PushToTalk {
+        active: false,
+    }));
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.settings.voice_mode == VoiceMode::PushToTalk { active: false }
+    })
+    .await;
+
     runtime.send_command(CoreCommand::SetPttActive(true));
     wait_for(&runtime, Duration::from_secs(3), |s| {
         s.settings.voice_mode == VoiceMode::PushToTalk { active: true }

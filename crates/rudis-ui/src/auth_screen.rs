@@ -374,6 +374,7 @@ impl AuthScreenState {
             UiInputEvent::KeyDown {
                 key: KeyCode::Tab,
                 modifiers,
+                ..
             } => {
                 self.cycle_focus(snapshot, modifiers.shift);
                 return actions;

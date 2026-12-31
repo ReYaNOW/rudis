@@ -6,7 +6,7 @@ description = "Cross-platform desktop OS abstraction for Rudis"
 
 [features]
 default = ["window"]
-window = ["dep:winit"]
+window = ["dep:winit", "dep:ashpd", "dep:x11rb", "dep:tokio"]
 
 [dependencies]
 notify-rust = { workspace = true }
@@ -19,8 +19,11 @@ url = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, optional = true, features = ["global_shortcuts"] }
+tokio = { workspace = true, optional = true }
 tray-icon = { workspace = true, features = ["ksni"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "x11"], optional = true }
+x11rb = { workspace = true, optional = true, features = ["xinput"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { workspace = true }
@@ -57,6 +60,7 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

@@ -51,6 +51,7 @@ png = "0.18"
 image = "0.25.10"
 image-webp = "0.2.5"
 livekit = { version = "0.15.0", features = ["rustls-tls-webpki-roots"] }
+libwebrtc = "0.5.2"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 tray-icon = { version = "0.29.0", default-features = false }
 notify-rust = "4.19.1"
@@ -58,6 +59,17 @@ rodio = { version = "0.20.1", default-features = false, features = ["wav"] }
 cpal = "0.15"
 memmap2 = "0.9"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+windows-capture = "=2.0.1"
+wasapi = "0.29.0"
+ashpd = { version = "0.14", default-features = false, features = ["tokio"] }
+pipewire = "0.10"
+x11rb = { version = "0.13", default-features = false }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-media = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-screen-capture-kit = "0.3"
 
 [profile.release]
 opt-level = 3

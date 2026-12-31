@@ -432,6 +432,9 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
                         assert_eq!((meta.width, meta.height), (32, 32));
                         assert_eq!(payload.len(), 32 * 32 * 4);
                     }
+                    VideoSlot::LocalScreen | VideoSlot::RemoteScreen(_) => {
+                        panic!("unexpected screen share slot in camera ring test");
+                    }
                 }
                 let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
                 assert_ne!(expected_pixel[0], 0, "uninitialized pixel");

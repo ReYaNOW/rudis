@@ -18,7 +18,14 @@ pub(super) const PA_CONTEXT_NOAUTOSPAWN: c_int = 0x0001;
 pub(super) const PA_STREAM_READY: c_int = 2;
 pub(super) const PA_STREAM_FAILED: c_int = 3;
 pub(super) const PA_STREAM_TERMINATED: c_int = 4;
+pub(super) const PA_STREAM_DONT_MOVE: c_int = 0x0200;
 pub(super) const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
+
+pub(super) const PA_SUBSCRIPTION_MASK_SINK_INPUT: u32 = 0x0004;
+pub(super) const PA_SUBSCRIPTION_EVENT_SINK_INPUT: u32 = 0x0002;
+pub(super) const PA_SUBSCRIPTION_EVENT_FACILITY_MASK: u32 = 0x000F;
+pub(super) const PA_SUBSCRIPTION_EVENT_REMOVE: u32 = 0x0020;
+pub(super) const PA_SUBSCRIPTION_EVENT_TYPE_MASK: u32 = 0x0030;
 
 pub(super) const PA_SEEK_RELATIVE: c_int = 0;
 
@@ -32,6 +39,8 @@ pub(super) struct PaContext([u8; 0]);
 pub(super) struct PaOperation([u8; 0]);
 #[repr(C)]
 pub(super) struct PaStream([u8; 0]);
+#[repr(C)]
+pub(super) struct PaProplist([u8; 0]);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,16 +108,106 @@ pub(super) struct PaSinkInfo {
     pub description: *const c_char,
 }
 
+/// C ABI layout of `pa_sink_input_info` from `/usr/include/pulse/introspect.h`.
+#[repr(C)]
+pub(super) struct PaSinkInputInfo {
+    pub index: u32,
+    pub name: *const c_char,
+    pub owner_module: u32,
+    pub client: u32,
+    pub sink: u32,
+    pub sample_spec: PaSampleSpec,
+    pub channel_map: PaChannelMap,
+    pub volume: PaCVolume,
+    pub buffer_usec: u64,
+    pub sink_usec: u64,
+    pub resample_method: *const c_char,
+    pub driver: *const c_char,
+    pub mute: c_int,
+    pub proplist: *const PaProplist,
+    pub corked: c_int,
+    pub has_volume: c_int,
+    pub volume_writable: c_int,
+    pub format: *const c_void,
+}
+
 pub(super) type PaContextNotifyCb = Option<unsafe extern "C" fn(*mut PaContext, *mut c_void)>;
+pub(super) type PaContextSuccessCb =
+    Option<unsafe extern "C" fn(*mut PaContext, c_int, *mut c_void)>;
+pub(super) type PaContextSubscribeCb =
+    Option<unsafe extern "C" fn(*mut PaContext, u32, u32, *mut c_void)>;
 pub(super) type PaServerInfoCb =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void)>;
 pub(super) type PaSourceInfoCb =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaSourceInfo, c_int, *mut c_void)>;
 pub(super) type PaSinkInfoCb =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaSinkInfo, c_int, *mut c_void)>;
+pub(super) type PaSinkInputInfoCb =
+    Option<unsafe extern "C" fn(*mut PaContext, *const PaSinkInputInfo, c_int, *mut c_void)>;
 pub(super) type PaStreamNotifyCb = Option<unsafe extern "C" fn(*mut PaStream, *mut c_void)>;
 pub(super) type PaStreamRequestCb = Option<unsafe extern "C" fn(*mut PaStream, usize, *mut c_void)>;
 pub(super) type PaFreeCb = Option<unsafe extern "C" fn(*mut c_void)>;
+
+pub(super) type FnContextGetSinkInputInfoList =
+    unsafe extern "C" fn(*mut PaContext, PaSinkInputInfoCb, *mut c_void) -> *mut PaOperation;
+pub(super) type FnProplistGets =
+    unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char;
+pub(super) type FnStreamSetMonitorStream = unsafe extern "C" fn(*mut PaStream, u32) -> c_int;
+pub(super) type FnContextSubscribe =
+    unsafe extern "C" fn(*mut PaContext, u32, PaContextSuccessCb, *mut c_void) -> *mut PaOperation;
+pub(super) type FnContextSetSubscribeCallback =
+    unsafe extern "C" fn(*mut PaContext, PaContextSubscribeCb, *mut c_void);
+
+/// Resolved optional `libpulse.so.0` symbols used solely for per-application screen-share audio.
+///
+/// Missing symbols leave all fields `None` so voice calls keep working on older `libpulse` builds.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OptionalScreenAudioSyms {
+    pub context_get_sink_input_info_list: Option<FnContextGetSinkInputInfoList>,
+    pub proplist_gets: Option<FnProplistGets>,
+    pub stream_set_monitor_stream: Option<FnStreamSetMonitorStream>,
+    pub context_subscribe: Option<FnContextSubscribe>,
+    pub context_set_subscribe_callback: Option<FnContextSetSubscribeCallback>,
+}
+
+/// Non-optional view of the 3 symbols required to isolate a single PulseAudio sink-input.
+#[derive(Clone, Copy)]
+pub(super) struct SinkInputMonitorSyms {
+    pub stream_set_monitor_stream: FnStreamSetMonitorStream,
+    pub context_subscribe: FnContextSubscribe,
+    pub context_set_subscribe_callback: FnContextSetSubscribeCallback,
+}
+
+impl OptionalScreenAudioSyms {
+    pub(super) fn require_list_fn(&self) -> Result<FnContextGetSinkInputInfoList, PulseError> {
+        self.context_get_sink_input_info_list.ok_or_else(|| {
+            PulseError::Unavailable(
+                "libpulse.so.0 is missing pa_context_get_sink_input_info_list".to_string(),
+            )
+        })
+    }
+
+    pub(super) fn require_monitor_syms(&self) -> Result<SinkInputMonitorSyms, PulseError> {
+        match (
+            self.stream_set_monitor_stream,
+            self.context_subscribe,
+            self.context_set_subscribe_callback,
+        ) {
+            (
+                Some(stream_set_monitor_stream),
+                Some(context_subscribe),
+                Some(context_set_subscribe_callback),
+            ) => Ok(SinkInputMonitorSyms {
+                stream_set_monitor_stream,
+                context_subscribe,
+                context_set_subscribe_callback,
+            }),
+            _ => Err(PulseError::Unavailable(
+                "libpulse.so.0 is missing sink-input isolation symbols".to_string(),
+            )),
+        }
+    }
+}
 
 pub(super) struct PulseApi {
     _lib: Library,
@@ -167,6 +266,7 @@ pub(super) struct PulseApi {
     pub stream_write:
         unsafe extern "C" fn(*mut PaStream, *const c_void, usize, PaFreeCb, i64, c_int) -> c_int,
     pub strerror: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub screen_audio: OptionalScreenAudioSyms,
 }
 
 // SAFETY: `PulseApi` holds only the loaded `Library` handle and immutable C function pointers.
@@ -187,6 +287,25 @@ pub(super) fn load_api() -> Result<&'static PulseApi, PulseError> {
                         .map_err(|err| format!("missing symbol {:?}: {err}", $name))?
                 }};
             }
+            macro_rules! opt_sym {
+                ($name:literal, $ty:ty) => {{ lib.get::<$ty>($name).ok().map(|s| *s) }};
+            }
+            let screen_audio = OptionalScreenAudioSyms {
+                context_get_sink_input_info_list: opt_sym!(
+                    b"pa_context_get_sink_input_info_list\0",
+                    FnContextGetSinkInputInfoList
+                ),
+                proplist_gets: opt_sym!(b"pa_proplist_gets\0", FnProplistGets),
+                stream_set_monitor_stream: opt_sym!(
+                    b"pa_stream_set_monitor_stream\0",
+                    FnStreamSetMonitorStream
+                ),
+                context_subscribe: opt_sym!(b"pa_context_subscribe\0", FnContextSubscribe),
+                context_set_subscribe_callback: opt_sym!(
+                    b"pa_context_set_subscribe_callback\0",
+                    FnContextSetSubscribeCallback
+                ),
+            };
             Ok(PulseApi {
                 threaded_mainloop_new: sym!(
                     b"pa_threaded_mainloop_new\0",
@@ -351,6 +470,7 @@ pub(super) fn load_api() -> Result<&'static PulseApi, PulseError> {
                     b"pa_strerror\0",
                     unsafe extern "C" fn(c_int) -> *const c_char
                 ),
+                screen_audio,
                 _lib: lib,
             })
         }

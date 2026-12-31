@@ -32,8 +32,10 @@ use crate::telemetry::{
     TELEMETRY_FLUSH_INTERVAL, TelemetryCollector, normalize_rtc_error_code, normalize_ws_error_code,
 };
 use crate::traits::{
-    FrameSink, MediaDevice, MediaEngine, MediaEvent, NoopUpdateInstaller, NotificationSink,
-    SecretStore, StateStorage, UiWaker, UpdateInstaller, VoiceMode,
+    AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
+    HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
+    NotificationSink, ScreenSourceInfo, SecretStore, StateStorage, UiWaker, UpdateInstaller,
+    VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
@@ -53,6 +55,8 @@ const MAX_CONCURRENT_GIF_PREVIEWS: usize = 4;
 const TYPING_SEND_THROTTLE: Duration = Duration::from_secs(3);
 const MAX_TRACKED_LINK_PREVIEW_URLS: usize = 512;
 const LINK_PREVIEW_BATCH_SIZE: usize = 5;
+const MIN_CALL_PANEL_HEIGHT_DP: f32 = 80.0;
+const MAX_CALL_PANEL_HEIGHT_DP: f32 = 2000.0;
 
 struct GifBgEnvelope {
     session_epoch: u64,
@@ -167,11 +171,11 @@ impl CoreRuntime {
     ) -> Result<Self, String> {
         let mut initial_state = AppState::new();
         if let Ok(Some(raw)) = storage.read_file(SETTINGS_STORAGE_PATH)
-            && let Ok(mut settings) = serde_json::from_slice::<ClientSettingsView>(&raw)
+            && let Ok(settings) = serde_json::from_slice::<ClientSettingsView>(&raw)
         {
-            sanitize_settings(&mut settings);
             initial_state.settings = settings;
         }
+        sanitize_settings(&mut initial_state.settings);
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
         } else if let Some(default_url) = config.default_server_url.as_ref() {
@@ -305,6 +309,9 @@ struct CoreWorker {
     audio_inputs: Vec<MediaDevice>,
     audio_outputs: Vec<MediaDevice>,
     cameras: Vec<MediaDevice>,
+    screen_sources: Vec<ScreenSourceInfo>,
+    screen_audio_sources: Vec<AudioAppSourceInfo>,
+    global_hotkey_status: GlobalHotkeyBackendStatus,
     pending_audio_input_rollback: Option<Option<String>>,
     pending_audio_output_rollback: Option<Option<String>>,
     devices_dirty: bool,
@@ -357,6 +364,9 @@ impl CoreWorker {
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
             cameras: Vec::new(),
+            screen_sources: Vec::new(),
+            screen_audio_sources: Vec::new(),
+            global_hotkey_status: GlobalHotkeyBackendStatus::Unavailable,
             pending_audio_input_rollback: None,
             pending_audio_output_rollback: None,
             devices_dirty: false,
@@ -624,6 +634,9 @@ impl CoreWorker {
         snap.audio_inputs = self.audio_inputs.clone();
         snap.audio_outputs = self.audio_outputs.clone();
         snap.cameras = self.cameras.clone();
+        snap.screen_sources = self.screen_sources.clone();
+        snap.screen_audio_sources = self.screen_audio_sources.clone();
+        snap.global_hotkey_status = self.global_hotkey_status.clone();
         self.last_published_revision = snap.revision;
         self.devices_dirty = false;
         let _ = self.snapshot_tx.send(snap);
@@ -647,7 +660,11 @@ impl CoreWorker {
     }
 
     fn persist_settings(&self) {
-        if let Ok(bytes) = serde_json::to_vec(&self.state.settings) {
+        let mut settings = self.state.settings.clone();
+        if matches!(settings.voice_mode, VoiceMode::PushToTalk { active: true }) {
+            settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        }
+        if let Ok(bytes) = serde_json::to_vec(&settings) {
             let _ = self.storage.write_file(SETTINGS_STORAGE_PATH, &bytes);
         }
     }
@@ -698,6 +715,8 @@ impl CoreWorker {
         if let Some(old_id) = prev_call_id
             && current_call_id != Some(old_id)
         {
+            self.screen_sources.clear();
+            self.screen_audio_sources.clear();
             self.record_call_ended_telemetry(last_quality);
         }
     }
@@ -876,6 +895,14 @@ impl CoreWorker {
     }
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
+        if let MediaEvent::ScreenSourcesUpdated { video, audio } = event {
+            if self.state.active_call.is_some() {
+                self.screen_sources = video;
+                self.screen_audio_sources = audio;
+                self.commit();
+            }
+            return;
+        }
         match &event {
             MediaEvent::Error(err) => {
                 if err.starts_with("failed to switch audio input:")
@@ -907,6 +934,8 @@ impl CoreWorker {
             MediaEvent::Disconnected { .. } => {
                 self.pending_audio_input_rollback = None;
                 self.pending_audio_output_rollback = None;
+                self.screen_sources.clear();
+                self.screen_audio_sources.clear();
             }
             _ => {}
         }
@@ -978,6 +1007,8 @@ impl CoreWorker {
         }
         self.session_gen = self.session_gen.wrapping_add(1);
         self.last_typing_sent.clear();
+        self.screen_sources.clear();
+        self.screen_audio_sources.clear();
         self.requested_link_preview_urls.clear();
         self.state.clear_local_session(self.secret_store.as_ref());
         self.state.auth_error = Some(reason);
@@ -1127,6 +1158,8 @@ impl CoreWorker {
         self.ws_rx = None;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.last_typing_sent.clear();
+        self.screen_sources.clear();
+        self.screen_audio_sources.clear();
         self.requested_link_preview_urls.clear();
 
         let refresh_tx = self.token_refresh_tx.clone();
@@ -1584,6 +1617,8 @@ impl CoreWorker {
                 self.session_gen = self.session_gen.wrapping_add(1);
                 self.last_typing_sent.clear();
                 self.requested_link_preview_urls.clear();
+                self.screen_sources.clear();
+                self.screen_audio_sources.clear();
                 if let Some(http) = self.http.take() {
                     let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                     self.call_fsm
@@ -1651,8 +1686,20 @@ impl CoreWorker {
                 self.publish_snapshot();
             }
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
-            CoreCommand::UpdateClientSettings(mut settings) => {
+            CoreCommand::UpdateClientSettings(settings) => {
+                let mut settings = *settings;
                 sanitize_settings(&mut settings);
+                if let (
+                    VoiceMode::PushToTalk {
+                        active: live_active,
+                    },
+                    VoiceMode::PushToTalk { .. },
+                ) = (self.state.settings.voice_mode, settings.voice_mode)
+                {
+                    settings.voice_mode = VoiceMode::PushToTalk {
+                        active: live_active,
+                    };
+                }
                 let _ = self.media.set_voice_mode(settings.voice_mode);
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {
                     match self
@@ -1696,6 +1743,19 @@ impl CoreWorker {
                 }
                 for (&peer_id, &gain) in &settings.peer_volumes {
                     let _ = self.media.set_peer_volume(peer_id, gain);
+                }
+                for (&peer_id, &gain) in &settings.screen_volumes {
+                    let _ = self.media.set_screen_share_volume(peer_id, gain);
+                }
+                if let Some(active) = self.state.active_call.as_mut() {
+                    for participant in &mut active.participants {
+                        if let Some(&gain) = settings.peer_volumes.get(&participant.user_id) {
+                            participant.local_volume = gain;
+                        }
+                        if let Some(&gain) = settings.screen_volumes.get(&participant.user_id) {
+                            participant.screen_local_volume = gain;
+                        }
+                    }
                 }
                 self.telemetry.set_enabled(settings.telemetry_enabled);
                 if !settings.telemetry_enabled {
@@ -1758,7 +1818,13 @@ impl CoreWorker {
             | CoreCommand::SetVoiceMode(_)
             | CoreCommand::SetVadThreshold(_)
             | CoreCommand::SetPttActive(_)
-            | CoreCommand::SetPeerVolume { .. }) => {
+            | CoreCommand::SetPeerVolume { .. }
+            | CoreCommand::StartScreenShare(_)
+            | CoreCommand::UpdateScreenShare { .. }
+            | CoreCommand::StopScreenShare
+            | CoreCommand::DismissScreenAudioWarning
+            | CoreCommand::SetScreenShareVolume { .. }
+            | CoreCommand::ForcePttRelease) => {
                 let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                 let http = self.http.clone();
                 let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
@@ -1769,6 +1835,8 @@ impl CoreWorker {
                 if matches!(cmd, CoreCommand::LeaveCall) {
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
+                    self.screen_sources.clear();
+                    self.screen_audio_sources.clear();
                 }
                 let should_persist = self
                     .call_fsm
@@ -1785,6 +1853,25 @@ impl CoreWorker {
                     self.persist_settings();
                 }
                 self.publish_snapshot();
+            }
+            CoreCommand::RefreshScreenSources => {
+                if self.state.active_call.is_some() {
+                    if let Err(err) = self.media.refresh_screen_sources() {
+                        self.state.status_banner =
+                            Some(format!("Failed to refresh screen sources: {err}"));
+                        self.commit();
+                    }
+                } else {
+                    self.screen_sources.clear();
+                    self.screen_audio_sources.clear();
+                    self.commit();
+                }
+            }
+            CoreCommand::UpdateGlobalHotkeyStatus(status) => {
+                if self.global_hotkey_status != status {
+                    self.global_hotkey_status = status;
+                    self.commit();
+                }
             }
             CoreCommand::RefreshDevices => {
                 if let Ok(inputs) = self.media.list_audio_inputs() {
@@ -2612,12 +2699,20 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
 fn sanitize_settings(settings: &mut ClientSettingsView) {
     let vad = sanitize_vad_threshold(settings.vad_threshold);
     settings.vad_threshold = vad;
-    if let VoiceMode::Vad { threshold_db } = settings.voice_mode {
-        let db = sanitize_vad_threshold(threshold_db);
-        settings.vad_threshold = db;
-        settings.voice_mode = VoiceMode::Vad { threshold_db: db };
+    match settings.voice_mode {
+        VoiceMode::Vad { threshold_db } => {
+            let db = sanitize_vad_threshold(threshold_db);
+            settings.vad_threshold = db;
+            settings.voice_mode = VoiceMode::Vad { threshold_db: db };
+        }
+        VoiceMode::PushToTalk { .. } => {
+            settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        }
     }
     for gain in settings.peer_volumes.values_mut() {
+        *gain = clamp_peer_volume(*gain);
+    }
+    for gain in settings.screen_volumes.values_mut() {
         *gain = clamp_peer_volume(*gain);
     }
     if settings
@@ -2631,6 +2726,42 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
         .is_some_and(|w| !w.is_finite() || w <= 0.0)
     {
         settings.members_width_dp = None;
+    }
+    settings.call_panel_height_dp = settings
+        .call_panel_height_dp
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map(|h| h.clamp(MIN_CALL_PANEL_HEIGHT_DP, MAX_CALL_PANEL_HEIGHT_DP));
+    if settings.hotkeys.is_none() {
+        let push_to_talk = parse_legacy_ptt_key(&settings.ptt_key).unwrap_or(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet::default(),
+        });
+        settings.hotkeys = Some(GlobalHotkeysConfig {
+            push_to_talk: Some(push_to_talk),
+            toggle_mute: None,
+            toggle_deafen: None,
+        });
+    }
+    if let Some(hotkeys) = settings.hotkeys.as_mut() {
+        let mut seen_bindings = HashSet::new();
+        if let Some(binding) = hotkeys.push_to_talk.as_ref() {
+            seen_bindings.insert(binding.clone());
+        }
+        if let Some(binding) = hotkeys.toggle_mute.as_ref()
+            && !seen_bindings.insert(binding.clone())
+        {
+            hotkeys.toggle_mute = None;
+        }
+        if let Some(binding) = hotkeys.toggle_deafen.as_ref()
+            && !seen_bindings.insert(binding.clone())
+        {
+            hotkeys.toggle_deafen = None;
+        }
+        settings.ptt_key = hotkeys
+            .push_to_talk
+            .as_ref()
+            .map(HotkeyBinding::display_label)
+            .unwrap_or_default();
     }
     let mut seen = HashSet::new();
     let mut cleaned = Vec::with_capacity(settings.recent_emojis.len().min(MAX_RECENT_EMOJIS));
@@ -2698,5 +2829,582 @@ mod tests {
             serde_json::from_value(value).expect("legacy settings json without recent_emojis");
         assert!(parsed.recent_emojis.is_empty());
         assert!(!parsed.notifications_enabled);
+    }
+
+    fn make_test_worker() -> (CoreWorker, watch::Receiver<AppStateSnapshot>) {
+        let state = AppState::new();
+        let initial_snapshot = state.snapshot();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let _keep_tx = cmd_tx;
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let worker = CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::new(crate::traits::MockMediaEngine::new()),
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+            },
+            CoreRuntimeConfig::default(),
+        );
+        (worker, snapshot_rx)
+    }
+
+    #[test]
+    fn settings_migration_legacy_ptt_key_to_hotkeys() {
+        let mut value = serde_json::to_value(ClientSettingsView {
+            ptt_key: "Space".to_string(),
+            hotkeys: None,
+            ..ClientSettingsView::default()
+        })
+        .expect("serialize legacy settings");
+        let obj = value.as_object_mut().expect("settings object");
+        obj.remove("hotkeys");
+
+        let mut parsed: ClientSettingsView =
+            serde_json::from_value(value).expect("deserialize legacy settings");
+        assert!(parsed.hotkeys.is_none());
+
+        sanitize_settings(&mut parsed);
+        let hotkeys = parsed.hotkeys.as_ref().expect("migrated hotkeys");
+        assert_eq!(
+            hotkeys.push_to_talk,
+            Some(crate::traits::HotkeyBinding {
+                key: crate::traits::HotkeyKey::Space,
+                modifiers: crate::traits::ModifierSet::default(),
+            })
+        );
+        assert_eq!(hotkeys.toggle_mute, None);
+        assert_eq!(hotkeys.toggle_deafen, None);
+        assert_eq!(parsed.ptt_key, "Space");
+
+        // Empty or garbage legacy ptt_key falls back to KeyV when hotkeys is None.
+        for bad in ["", "   ", "???", "InvalidKeyName"] {
+            let mut bad_settings = ClientSettingsView {
+                ptt_key: bad.to_string(),
+                hotkeys: None,
+                ..ClientSettingsView::default()
+            };
+            sanitize_settings(&mut bad_settings);
+            assert_eq!(
+                bad_settings
+                    .hotkeys
+                    .as_ref()
+                    .and_then(|h| h.push_to_talk.as_ref()),
+                Some(&crate::traits::HotkeyBinding {
+                    key: crate::traits::HotkeyKey::KeyV,
+                    modifiers: crate::traits::ModifierSet::default(),
+                }),
+                "bad ptt_key {bad:?} should fall back to KeyV"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_migration_respects_explicit_none_ptt_without_legacy_field() {
+        let mut value = serde_json::to_value(ClientSettingsView {
+            hotkeys: Some(crate::traits::GlobalHotkeysConfig {
+                push_to_talk: None,
+                toggle_mute: Some(crate::traits::HotkeyBinding {
+                    key: crate::traits::HotkeyKey::KeyM,
+                    modifiers: crate::traits::ModifierSet {
+                        ctrl: true,
+                        ..crate::traits::ModifierSet::default()
+                    },
+                }),
+                toggle_deafen: None,
+            }),
+            ..ClientSettingsView::default()
+        })
+        .expect("serialize new settings");
+        let obj = value.as_object_mut().expect("settings object");
+        obj.remove("ptt_key");
+        assert!(!obj.contains_key("ptt_key"));
+
+        let mut parsed: ClientSettingsView =
+            serde_json::from_value(value).expect("deserialize new settings without ptt_key");
+        sanitize_settings(&mut parsed);
+
+        let hotkeys = parsed.hotkeys.as_ref().expect("hotkeys preserved");
+        assert_eq!(hotkeys.push_to_talk, None);
+        assert_eq!(
+            hotkeys.toggle_mute,
+            Some(crate::traits::HotkeyBinding {
+                key: crate::traits::HotkeyKey::KeyM,
+                modifiers: crate::traits::ModifierSet {
+                    ctrl: true,
+                    ..crate::traits::ModifierSet::default()
+                },
+            })
+        );
+        assert_eq!(parsed.ptt_key, "");
+    }
+
+    #[test]
+    fn sanitize_settings_clamps_screen_volumes_and_panel_height_and_dedups_hotkeys() {
+        let u_neg = Uuid::new_v4();
+        let u_high = Uuid::new_v4();
+        let u_nan = Uuid::new_v4();
+        let u_inf = Uuid::new_v4();
+        let u_ninf = Uuid::new_v4();
+        let u_ok = Uuid::new_v4();
+
+        let shared_binding = crate::traits::HotkeyBinding {
+            key: crate::traits::HotkeyKey::KeyV,
+            modifiers: crate::traits::ModifierSet::default(),
+        };
+        let second_binding = crate::traits::HotkeyBinding {
+            key: crate::traits::HotkeyKey::KeyM,
+            modifiers: crate::traits::ModifierSet {
+                ctrl: true,
+                ..crate::traits::ModifierSet::default()
+            },
+        };
+
+        let mut settings = ClientSettingsView {
+            screen_volumes: HashMap::from([
+                (u_neg, -0.5),
+                (u_high, 4.2),
+                (u_nan, f32::NAN),
+                (u_inf, f32::INFINITY),
+                (u_ninf, f32::NEG_INFINITY),
+                (u_ok, 1.35),
+            ]),
+            call_panel_height_dp: Some(f32::NAN),
+            hotkeys: Some(crate::traits::GlobalHotkeysConfig {
+                push_to_talk: Some(shared_binding.clone()),
+                toggle_mute: Some(shared_binding.clone()),
+                toggle_deafen: Some(shared_binding.clone()),
+            }),
+            ..ClientSettingsView::default()
+        };
+
+        sanitize_settings(&mut settings);
+
+        assert_eq!(settings.screen_volumes.get(&u_neg), Some(&0.0));
+        assert_eq!(settings.screen_volumes.get(&u_high), Some(&2.0));
+        assert_eq!(settings.screen_volumes.get(&u_nan), Some(&1.0));
+        assert_eq!(settings.screen_volumes.get(&u_inf), Some(&2.0));
+        assert_eq!(settings.screen_volumes.get(&u_ninf), Some(&0.0));
+        assert_eq!(settings.screen_volumes.get(&u_ok), Some(&1.35));
+        assert_eq!(settings.call_panel_height_dp, None);
+
+        // Dedup priority: push_to_talk > toggle_mute > toggle_deafen.
+        let hk = settings.hotkeys.as_ref().expect("hotkeys present");
+        assert_eq!(hk.push_to_talk, Some(shared_binding.clone()));
+        assert_eq!(hk.toggle_mute, None);
+        assert_eq!(hk.toggle_deafen, None);
+
+        // Dedup priority between toggle_mute and toggle_deafen.
+        settings.hotkeys = Some(crate::traits::GlobalHotkeysConfig {
+            push_to_talk: Some(shared_binding.clone()),
+            toggle_mute: Some(second_binding.clone()),
+            toggle_deafen: Some(second_binding.clone()),
+        });
+        sanitize_settings(&mut settings);
+        let hk2 = settings.hotkeys.as_ref().expect("hotkeys present");
+        assert_eq!(hk2.push_to_talk, Some(shared_binding));
+        assert_eq!(hk2.toggle_mute, Some(second_binding));
+        assert_eq!(hk2.toggle_deafen, None);
+
+        // call_panel_height_dp edge cases.
+        for bad_h in [f32::INFINITY, f32::NEG_INFINITY, 0.0, -50.0] {
+            settings.call_panel_height_dp = Some(bad_h);
+            sanitize_settings(&mut settings);
+            assert_eq!(settings.call_panel_height_dp, None);
+        }
+        settings.call_panel_height_dp = Some(15.0);
+        sanitize_settings(&mut settings);
+        assert_eq!(settings.call_panel_height_dp, Some(80.0));
+
+        settings.call_panel_height_dp = Some(9999.0);
+        sanitize_settings(&mut settings);
+        assert_eq!(settings.call_panel_height_dp, Some(2000.0));
+
+        settings.call_panel_height_dp = Some(340.0);
+        sanitize_settings(&mut settings);
+        assert_eq!(settings.call_panel_height_dp, Some(340.0));
+    }
+
+    #[tokio::test]
+    async fn runtime_screen_audio_warning_set_and_dismissed() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Dm,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        let cfg = crate::traits::ScreenShareConfig {
+            source_id: "monitor:0".to_string(),
+            source_kind: crate::traits::ScreenSourceKind::Monitor,
+            resolution: crate::traits::ScreenResolution::P720,
+            fps: crate::traits::ScreenFrameRate::Fps60,
+            content_type: crate::traits::ScreenContentType::Smoothness,
+            audio_mode: crate::traits::ScreenAudioMode::Application {
+                pid: Some(1234),
+                stream_id: None,
+                label: Some("Game".to_string()),
+            },
+        };
+
+        worker
+            .handle_command(CoreCommand::StartScreenShare(cfg), &mut shutdown_rx)
+            .await;
+        worker
+            .handle_media_event(MediaEvent::ScreenShareStarted {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                audio_active: true,
+            })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            let local = snap
+                .active_call
+                .as_ref()
+                .and_then(|c| c.local_screen_share.as_ref())
+                .expect("local_screen_share started");
+            assert!(!local.starting);
+            assert!(local.audio_active);
+            assert_eq!(local.audio_warning, None);
+        }
+
+        worker
+            .handle_media_event(MediaEvent::ScreenAudioUnavailable {
+                reason: "Application audio isolation failed".to_string(),
+            })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            let local = snap
+                .active_call
+                .as_ref()
+                .and_then(|c| c.local_screen_share.as_ref())
+                .expect("local_screen_share still active");
+            assert!(!local.audio_active);
+            assert_eq!(
+                local.audio_warning.as_deref(),
+                Some("Application audio isolation failed")
+            );
+        }
+
+        worker
+            .handle_command(CoreCommand::DismissScreenAudioWarning, &mut shutdown_rx)
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            let local = snap
+                .active_call
+                .as_ref()
+                .and_then(|c| c.local_screen_share.as_ref())
+                .expect("local_screen_share remains active after dismiss");
+            assert_eq!(local.audio_warning, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_connection_quality_carries_optional_screen_stats() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        worker
+            .handle_media_event(MediaEvent::ConnectionQualityChanged {
+                rtt_ms: 28,
+                jitter_ms: 5,
+                loss_pct: 0.4,
+                transport: "udp".to_string(),
+                screen_codec: Some("H264".to_string()),
+                screen_hw_encoder: Some(true),
+                screen_bitrate_kbps: Some(4200),
+            })
+            .await;
+
+        {
+            let snap = snapshot_rx.borrow();
+            assert_eq!(snap.connection_quality.rtt_ms, Some(28));
+            assert_eq!(
+                snap.connection_quality.screen_codec.as_deref(),
+                Some("H264")
+            );
+            assert_eq!(snap.connection_quality.screen_hw_encoder, Some(true));
+            assert_eq!(snap.connection_quality.screen_bitrate_kbps, Some(4200));
+        }
+
+        // Stopping screen share clears optional screen stats from connection_quality.
+        worker
+            .handle_media_event(MediaEvent::ScreenShareStopped { reason: None })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert_eq!(snap.connection_quality.screen_codec, None);
+            assert_eq!(snap.connection_quality.screen_hw_encoder, None);
+            assert_eq!(snap.connection_quality.screen_bitrate_kbps, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_clears_screen_sources_on_ws_call_ended_and_ignores_late_update() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let call_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id,
+            chat_id,
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        let video = vec![crate::traits::ScreenSourceInfo {
+            id: "monitor:0".to_string(),
+            kind: crate::traits::ScreenSourceKind::Monitor,
+            title: "Display 1".to_string(),
+            app_name: None,
+            pid: None,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }];
+        let audio = vec![crate::traits::AudioAppSourceInfo {
+            id: "app:1".to_string(),
+            pid: Some(4242),
+            stream_id: None,
+            label: "Game".to_string(),
+        }];
+
+        worker
+            .handle_media_event(MediaEvent::ScreenSourcesUpdated {
+                video: video.clone(),
+                audio: audio.clone(),
+            })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert_eq!(snap.screen_sources.len(), 1);
+            assert_eq!(snap.screen_audio_sources.len(), 1);
+        }
+
+        // Ending the call via WS CallEnded must clear cached screen sources.
+        worker
+            .handle_ws_event(WsSyncEvent::Frame(ServerWsFrame::CallEnded {
+                call_id,
+                chat_id,
+                end_reason: Some("ended".to_string()),
+            }))
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert!(snap.active_call.is_none());
+            assert!(snap.screen_sources.is_empty());
+            assert!(snap.screen_audio_sources.is_empty());
+        }
+
+        // Late ScreenSourcesUpdated after the call ended must be ignored.
+        worker
+            .handle_media_event(MediaEvent::ScreenSourcesUpdated { video, audio })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert!(snap.screen_sources.is_empty());
+            assert!(snap.screen_audio_sources.is_empty());
+        }
+    }
+
+    #[test]
+    fn persist_settings_strips_transient_ptt_active() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        worker.state.settings.voice_mode = VoiceMode::PushToTalk { active: true };
+
+        worker.persist_settings();
+
+        let raw = worker
+            .storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read persisted settings")
+            .expect("settings.json written");
+        let persisted: ClientSettingsView =
+            serde_json::from_slice(&raw).expect("deserialize persisted settings");
+        assert_eq!(
+            persisted.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        // Persisting must not clobber the live in-memory PTT state.
+        assert_eq!(
+            worker.state.settings.voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+    }
+
+    #[test]
+    fn with_config_clears_transient_ptt_active_loaded_from_storage() {
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let bad_settings = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: true },
+            ..ClientSettingsView::default()
+        };
+        let bytes = serde_json::to_vec(&bad_settings).expect("serialize bad settings");
+        storage
+            .write_file(SETTINGS_STORAGE_PATH, &bytes)
+            .expect("write settings.json");
+
+        let runtime = CoreRuntime::with_config(
+            storage,
+            Arc::new(crate::traits::InMemorySecretStore::new()),
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+
+        assert_eq!(
+            runtime.snapshot().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn update_client_settings_preserves_live_ptt_active_and_resets_from_vad() {
+        let media = Arc::new(crate::traits::MockMediaEngine::new());
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let state = AppState::new();
+        let initial_snapshot = state.snapshot();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let _keep_tx = cmd_tx;
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let mut worker = CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::clone(&storage) as Arc<dyn StateStorage>,
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Stale UI snapshot with active: true after SetPttActive(false) must not re-activate PTT.
+        worker.state.settings.voice_mode = VoiceMode::PushToTalk { active: true };
+        let stale_active = worker.state.settings.clone();
+        worker
+            .handle_command(CoreCommand::SetPttActive(false), &mut shutdown_rx)
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(stale_active)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        // Stale UI snapshot with active: false while PTT is held must preserve live active: true,
+        // while persisting active: false to storage.
+        worker
+            .handle_command(CoreCommand::SetPttActive(true), &mut shutdown_rx)
+            .await;
+        let stale_inactive = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: false },
+            call_panel_height_dp: Some(320.0),
+            ..ClientSettingsView::default()
+        };
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(stale_inactive)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+        let raw = storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read settings.json")
+            .expect("settings.json exists");
+        let persisted: ClientSettingsView =
+            serde_json::from_slice(&raw).expect("parse persisted settings");
+        assert_eq!(
+            persisted.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        // Switching from Vad to PushToTalk { active: true } must force active: false.
+        worker.state.settings.voice_mode = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        let from_vad = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: true },
+            ..ClientSettingsView::default()
+        };
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(from_vad)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
     }
 }

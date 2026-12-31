@@ -521,12 +521,15 @@ impl SettingsModalState {
                 ts,
                 (snap_dp(voice_card.x + 16.0, s), snap_dp(voice_y + 94.0, s)),
                 voice_card.w - 160.0,
-                &format!("Клавиша PTT: {}", snapshot.settings.ptt_key),
+                &format!(
+                    "Клавиша PTT: {}",
+                    crate::settings_hotkeys_tab::ptt_binding_label(&snapshot.settings)
+                ),
                 TextStyle::sans(13.0, palette::TEXT),
                 s,
             );
             if let Some(r) = self.layout.ptt_capture_rect {
-                let (lbl, st) = if self.capturing_ptt_key {
+                let (lbl, st) = if self.is_capturing_ptt_key() {
                     ("Нажмите...", ButtonStyle::Primary)
                 } else {
                     ("Назначить", ButtonStyle::Secondary)

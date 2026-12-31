@@ -6,6 +6,7 @@
 //! without compile-time `libpulse-dev` dependencies or external CLI tools.
 
 mod ffi;
+pub mod screen_audio;
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};

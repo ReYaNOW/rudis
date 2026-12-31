@@ -659,6 +659,7 @@ fn search_modal_jumps_to_around_seq() {
     let search_actions = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Enter,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         search_actions,
@@ -776,6 +777,7 @@ fn group_modals_recheck_owner_rbac_on_submit_and_selection() {
     let actions = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Enter,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !actions
@@ -817,6 +819,7 @@ fn group_modals_recheck_owner_rbac_on_submit_and_selection() {
     let actions = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Enter,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !actions
@@ -1410,6 +1413,7 @@ fn ctrl_v_in_auth_and_sidebar_search_disallows_attachments_while_composer_allows
     let paste_key = UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: ctrl,
+        physical_key: None,
     };
 
     // 1. Auth screen: Ctrl+V in focused input must set allow_attachments = false.
@@ -1904,10 +1908,12 @@ fn ctrl_c_in_sidebar_search_does_not_overwrite_with_chat_selection() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::A,
         modifiers: ctrl,
+        physical_key: None,
     });
     let copy_actions = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::C,
         modifiers: ctrl,
+        physical_key: None,
     });
     let copied: Vec<&str> = copy_actions
         .iter()

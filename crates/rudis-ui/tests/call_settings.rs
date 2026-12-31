@@ -130,6 +130,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
         jitter_ms: Some(3),
         loss_pct: 0.0,
         transport: "UDP mux".to_string(),
+        ..ConnectionQuality::default()
     };
     snap.active_call = Some(ActiveCallState {
         call_id: Uuid::from_u128(99),
@@ -142,6 +143,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: oleg_id,
@@ -152,6 +154,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: true,
                 speaking: true,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: alex_id,
@@ -162,6 +170,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: true, // muted -> must NOT show speaking border
                 local_volume: 0.8,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: me_id,
@@ -172,6 +186,12 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });
@@ -242,6 +262,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(app.call_panel().volume_popover.is_none());
     let collapse = app.call_panel().call_layout().collapse_btn_rect;
@@ -365,6 +386,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![],
     });
 
@@ -376,16 +398,19 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let a1 = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(a1, vec![UiAction::Core(CoreCommand::SetPttActive(true))]);
     let a_repeat = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(a_repeat.is_empty(), "repeated KeyDown must not re-emit PTT");
     let a2 = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(a2, vec![UiAction::Core(CoreCommand::SetPttActive(false))]);
 
@@ -393,16 +418,19 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let m1 = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(m1, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
     let m_rep = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(m_rep.is_empty(), "repeated KeyDown M must be suppressed");
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 3. Negative case: when composer TextInput has focus, V and M do NOT fire hotkeys.
@@ -410,6 +438,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let blocked_v = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !blocked_v
@@ -420,6 +449,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let blocked_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !blocked_m
@@ -433,6 +463,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     let blur = app.handle_event(UiInputEvent::FocusChanged(false));
     assert!(blur.contains(&UiAction::Core(CoreCommand::SetWindowFocused(false))));
@@ -440,6 +471,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let unfocused_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         unfocused_m.is_empty(),
@@ -698,6 +730,7 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![CallParticipantView {
             user_id: oleg_id,
             display_name: "Олег".to_string(),
@@ -707,6 +740,12 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
             camera_on: true,
             speaking: false,
             local_volume: 1.0,
+            screen_sharing: false,
+            screen_width: 0,
+            screen_height: 0,
+            screen_fps: 0,
+            screen_audio_active: false,
+            screen_local_volume: 1.0,
         }],
     });
 
@@ -792,6 +831,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![],
     });
 
@@ -803,6 +843,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let down_v = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v,
@@ -817,6 +858,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let up_v = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         up_v,
@@ -828,12 +870,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(!app.settings_modal().is_open());
 
     let down_v_again = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_again,
@@ -843,12 +887,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 2. KeyDown M -> open Settings modal -> KeyUp M must clear mute_key_held.
     let down_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(down_m, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
 
@@ -858,16 +904,19 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(!app.settings_modal().is_open());
 
     let down_m_again = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_m_again,
@@ -877,12 +926,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 3. KeyDown V -> open Search modal -> KeyUp V releases PTT.
     let down_v_search = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_search,
@@ -894,6 +945,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let up_v_search = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         up_v_search,
@@ -906,6 +958,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let down_v_blur = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_blur,
@@ -936,6 +989,7 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         muted: false,
         deafened: false,
         camera_on: false,
+        local_screen_share: None,
         participants: vec![
             CallParticipantView {
                 user_id: oleg_id,
@@ -946,6 +1000,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: anna_id,
@@ -956,6 +1016,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
             CallParticipantView {
                 user_id: ivan_id,
@@ -966,6 +1032,12 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                screen_sharing: false,
+                screen_width: 0,
+                screen_height: 0,
+                screen_fps: 0,
+                screen_audio_active: false,
+                screen_local_volume: 1.0,
             },
         ],
     });

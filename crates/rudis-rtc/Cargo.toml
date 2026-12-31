@@ -7,7 +7,22 @@ description = "LiveKit voice and webcam video integration for Rudis"
 
 [features]
 default = ["worker"]
-worker = ["dep:livekit"]
+worker = [
+    "dep:livekit",
+    "dep:libwebrtc",
+    "dep:windows-capture",
+    "dep:wasapi",
+    "dep:windows-sys",
+    "dep:ashpd",
+    "dep:pipewire",
+    "dep:x11rb",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-core-media",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2-screen-capture-kit",
+]
 
 [[bin]]
 name = "rudis-media-worker"
@@ -17,11 +32,12 @@ required-features = ["worker"]
 [dependencies]
 cpal = { workspace = true }
 futures-util = { workspace = true }
+libwebrtc = { workspace = true, optional = true }
 livekit = { workspace = true, optional = true }
 memmap2 = { workspace = true }
 nokhwa = { workspace = true }
 rudis-core = { path = "../rudis-core" }
-rudis-platform = { path = "../rudis-platform" }
+rudis-platform = { path = "../rudis-platform", default-features = false }
 rudis-proto = { path = "../rudis-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,5 +46,26 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+wasapi = { workspace = true, optional = true }
+windows-capture = { workspace = true, optional = true }
+windows-sys = { version = "0.60.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, optional = true, features = ["screencast"] }
 libloading = "0.8"
+pipewire = { workspace = true, optional = true }
+x11rb = { workspace = true, optional = true, features = ["shm", "composite", "randr"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-core-media = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+objc2-screen-capture-kit = { workspace = true, optional = true }

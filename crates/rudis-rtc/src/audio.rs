@@ -379,6 +379,17 @@ impl VoiceGate {
         self.last_active_ms = None;
         self.was_transmitting = false;
     }
+
+    /// Immediately release Push-to-Talk transmission, bypassing [`PTT_HOLD_MS`].
+    ///
+    /// Strictly a no-op when the gate is in [`VoiceMode::Vad`].
+    pub fn force_release(&mut self) {
+        if let VoiceMode::PushToTalk { active } = &mut self.mode {
+            *active = false;
+            self.last_active_ms = None;
+            self.was_transmitting = false;
+        }
+    }
 }
 
 /// Downmix interleaved `f32` audio and linearly resample to 48 kHz mono `i16`.
@@ -1047,4 +1058,52 @@ fn rms_u16(samples: &[u16]) -> f32 {
         sum_sq += norm * norm;
     }
     (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_gate_force_release_bypasses_150ms_hold() {
+        let loud = vec![10_000_i16; FRAME_SAMPLES_10MS];
+        let silence = vec![0_i16; FRAME_SAMPLES_10MS];
+
+        // 1. Active PushToTalk: force_release clears last_active_ms and closes immediately.
+        let mut ptt = VoiceGate::new(VoiceMode::PushToTalk { active: true });
+        assert!(ptt.evaluate_at_ms(&silence, 100).transmitting);
+        assert_eq!(ptt.last_active_ms, Some(100));
+
+        ptt.force_release();
+        assert_eq!(ptt.mode(), VoiceMode::PushToTalk { active: false });
+        assert_eq!(ptt.last_active_ms, None);
+        // 10 ms later (well within 150 ms PTT_HOLD_MS): must already be closed.
+        assert!(!ptt.evaluate_at_ms(&silence, 110).transmitting);
+
+        // 2. PushToTalk already in the 150 ms hold tail: force_release cuts hold immediately.
+        ptt.set_mode(VoiceMode::PushToTalk { active: true });
+        assert!(ptt.evaluate_at_ms(&silence, 200).transmitting);
+        ptt.set_mode(VoiceMode::PushToTalk { active: false });
+        assert!(ptt.evaluate_at_ms(&silence, 250).transmitting);
+        ptt.force_release();
+        assert_eq!(ptt.last_active_ms, None);
+        assert!(!ptt.evaluate_at_ms(&silence, 260).transmitting);
+
+        // 3. VAD mode: force_release is strictly a no-op and preserves VAD hold.
+        let mut vad = VoiceGate::new(VoiceMode::Vad {
+            threshold_db: -40.0,
+        });
+        assert!(vad.evaluate_at_ms(&loud, 100).transmitting);
+        assert_eq!(vad.last_active_ms, Some(100));
+
+        vad.force_release();
+        assert_eq!(
+            vad.mode(),
+            VoiceMode::Vad {
+                threshold_db: -40.0
+            }
+        );
+        assert_eq!(vad.last_active_ms, Some(100));
+        assert!(vad.evaluate_at_ms(&silence, 110).transmitting);
+    }
 }

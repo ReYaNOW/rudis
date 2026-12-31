@@ -3,6 +3,8 @@
 pub mod clipboard;
 pub mod desktop_request;
 pub mod dirs;
+#[cfg(feature = "window")]
+pub mod hotkeys;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod notify;

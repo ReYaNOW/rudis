@@ -50,6 +50,7 @@ ICON_PNG = ROOT / "assets" / "icon.png"
 DIST_DIR = ROOT / "dist" / "macos"
 TARGET_ARM64 = "aarch64-apple-darwin"
 TARGET_X86_64 = "x86_64-apple-darwin"
+DEFAULT_MINIMUM_SYSTEM = "12.3"
 MACOS_MANIFEST_TARGET_MAP: dict[str, str] = {
     TARGET_ARM64: "macos-aarch64",
     TARGET_X86_64: "macos-x86_64",
@@ -174,9 +175,77 @@ def targets_for_architecture(
 def validate_minimum_system(value: str) -> str:
     if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
         raise BuildError(
-            "--minimum-system must be a numeric macOS version such as 12.0 or 14.5"
+            "--minimum-system must be a numeric macOS version such as 12.3 or 14.5"
         )
     return value
+
+
+def _parse_macos_version(value: str) -> tuple[int, int, int]:
+    parts = [int(part) for part in validate_minimum_system(value).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def verify_macos_macho_links(
+    desktop_otool_l: str,
+    worker_otool_l_load_cmds: str,
+    *,
+    minimum_system: str = DEFAULT_MINIMUM_SYSTEM,
+) -> None:
+    linked_dylibs = [
+        line.strip()
+        for line in desktop_otool_l.splitlines()
+        if line[:1] in ("\t", " ") and line.strip()
+    ]
+    if not linked_dylibs:
+        raise BuildError("rudis-desktop otool -L output contained no linked libraries")
+    for dylib_line in linked_dylibs:
+        if "screencapturekit" in dylib_line.lower():
+            raise BuildError("rudis-desktop must not link against ScreenCaptureKit")
+
+    required = _parse_macos_version(minimum_system)
+    found_versions: list[str] = []
+    current_cmd = ""
+    for line in worker_otool_l_load_cmds.splitlines():
+        cmd_match = re.match(r"^\s*cmd\s+(\S+)\s*$", line)
+        if cmd_match:
+            current_cmd = cmd_match.group(1)
+            continue
+        minos_match = re.match(r"^\s*minos\s+(\d+\.\d+(?:\.\d+)?)\s*$", line)
+        if minos_match:
+            found_versions.append(minos_match.group(1))
+            continue
+        if current_cmd == "LC_VERSION_MIN_MACOSX":
+            ver_match = re.match(r"^\s*version\s+(\d+\.\d+(?:\.\d+)?)\s*$", line)
+            if ver_match:
+                found_versions.append(ver_match.group(1))
+
+    if not found_versions:
+        raise BuildError(
+            "rudis-media-worker Mach-O load commands missing minos version"
+        )
+    for found in found_versions:
+        if _parse_macos_version(found) < required:
+            raise BuildError(
+                f"rudis-media-worker minos {found} is below required {minimum_system}"
+            )
+
+
+def verify_bundle_macho_links(
+    executable: Path,
+    media_worker: Path,
+    *,
+    minimum_system: str = DEFAULT_MINIMUM_SYSTEM,
+) -> None:
+    require_commands(["otool"])
+    desktop_links = run(["otool", "-arch", "all", "-L", executable], capture=True).stdout
+    worker_load_cmds = run(["otool", "-arch", "all", "-l", media_worker], capture=True).stdout
+    verify_macos_macho_links(
+        desktop_links,
+        worker_load_cmds,
+        minimum_system=minimum_system,
+    )
 
 
 def cargo_environment(minimum_system: str) -> dict[str, str]:
@@ -343,6 +412,7 @@ def info_plist(version: str, minimum_system: str) -> dict[str, object]:
         "NSHumanReadableCopyright": "Copyright Rudis contributors",
         "NSMicrophoneUsageDescription": "Rudis uses the microphone for voice and video calls.",
         "NSPrincipalClass": "NSApplication",
+        "NSScreenCaptureUsageDescription": "Rudis uses screen recording to share your screen or windows in calls.",
     }
 
 
@@ -638,17 +708,26 @@ def package_bundle(
 
 def self_test() -> None:
     version = cargo_version() if (ROOT / "Cargo.toml").is_file() else "0.1.0"
-    value = info_plist(version, "12.0")
+    if parse_args([]).minimum_system != DEFAULT_MINIMUM_SYSTEM:
+        raise BuildError(
+            f"default --minimum-system expected {DEFAULT_MINIMUM_SYSTEM}, got {parse_args([]).minimum_system!r}"
+        )
+    value = info_plist(version, DEFAULT_MINIMUM_SYSTEM)
     required = {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleExecutable": APP_NAME,
+        "LSMinimumSystemVersion": DEFAULT_MINIMUM_SYSTEM,
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
     }
     for key, expected in required.items():
         if value.get(key) != expected:
             raise BuildError(f"Info.plist self-test failed for {key}")
-    for tcc_key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription"):
+    for tcc_key in (
+        "NSMicrophoneUsageDescription",
+        "NSCameraUsageDescription",
+        "NSScreenCaptureUsageDescription",
+    ):
         tcc_value = value.get(tcc_key)
         if not isinstance(tcc_value, str) or not tcc_value.strip():
             raise BuildError(f"Info.plist self-test missing TCC key {tcc_key}")
@@ -700,7 +779,10 @@ def self_test() -> None:
         "--release",
     ]:
         raise BuildError("release media worker cargo command self-test failed")
-    if cargo_environment("12.0").get("MACOSX_DEPLOYMENT_TARGET") != "12.0":
+    if (
+        cargo_environment(DEFAULT_MINIMUM_SYSTEM).get("MACOSX_DEPLOYMENT_TARGET")
+        != DEFAULT_MINIMUM_SYSTEM
+    ):
         raise BuildError("deployment target was not applied to Cargo")
     try:
         validate_minimum_system("latest")
@@ -708,15 +790,102 @@ def self_test() -> None:
         pass
     else:
         raise BuildError("invalid deployment targets must be rejected")
+
+    good_desktop_otool = (
+        "rudis-desktop:\n"
+        "\t/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa\n"
+        "\t/usr/lib/libSystem.B.dylib\n"
+    )
+    good_worker_otool = (
+        "Load command 10\n"
+        "      cmd LC_BUILD_VERSION\n"
+        "  cmdsize 32\n"
+        " platform 1\n"
+        "    minos 12.3\n"
+        "      sdk 14.5\n"
+    )
+    verify_macos_macho_links(good_desktop_otool, good_worker_otool)
+    header_path_desktop_otool = (
+        "/tmp/ScreenCaptureKit-build/rudis-desktop:\n"
+        "\t/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa\n"
+    )
+    verify_macos_macho_links(header_path_desktop_otool, good_worker_otool)
+    try:
+        verify_macos_macho_links("", good_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("empty desktop otool -L output must be rejected")
+    bad_desktop_otool = (
+        good_desktop_otool
+        + "\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit\n"
+    )
+    try:
+        verify_macos_macho_links(bad_desktop_otool, good_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("desktop linking ScreenCaptureKit must be rejected")
+    bad_worker_otool = good_worker_otool.replace("minos 12.3", "minos 12.0")
+    try:
+        verify_macos_macho_links(good_desktop_otool, bad_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("worker minos < 12.3 must be rejected")
+    legacy_good_worker_otool = (
+        "Load command 8\n"
+        "      cmd LC_VERSION_MIN_MACOSX\n"
+        "  cmdsize 16\n"
+        "  version 12.3\n"
+        "      sdk 14.5\n"
+    )
+    verify_macos_macho_links(good_desktop_otool, legacy_good_worker_otool)
+    legacy_bad_worker_otool = legacy_good_worker_otool.replace(
+        "version 12.3", "version 12.0"
+    )
+    try:
+        verify_macos_macho_links(good_desktop_otool, legacy_bad_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("worker LC_VERSION_MIN_MACOSX < 12.3 must be rejected")
+    try:
+        verify_macos_macho_links(good_desktop_otool, "Load command 0\n  cmd LC_SEGMENT_64\n")
+    except BuildError:
+        pass
+    else:
+        raise BuildError("worker without minos must be rejected")
+    mixed_universal_worker_otool = (
+        "rudis-media-worker (architecture arm64):\n"
+        + good_worker_otool
+        + "rudis-media-worker (architecture x86_64):\n"
+        + bad_worker_otool
+    )
+    try:
+        verify_macos_macho_links(good_desktop_otool, mixed_universal_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("universal worker with any slice minos < 12.3 must be rejected")
+
     with tempfile.TemporaryDirectory(prefix="rudis-macos-selftest-") as directory:
         root = Path(directory)
         plist = root / "Info.plist"
-        write_info_plist(plist, version, "12.0")
+        write_info_plist(plist, version, DEFAULT_MINIMUM_SYSTEM)
         with plist.open("rb") as source:
             decoded = plistlib.load(source)
         if decoded["CFBundleShortVersionString"] != version:
             raise BuildError("Info.plist version roundtrip failed")
-        for tcc_key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription"):
+        if decoded.get("LSMinimumSystemVersion") != DEFAULT_MINIMUM_SYSTEM:
+            raise BuildError(
+                f"Info.plist LSMinimumSystemVersion roundtrip expected {DEFAULT_MINIMUM_SYSTEM}, got {decoded.get('LSMinimumSystemVersion')!r}"
+            )
+        for tcc_key in (
+            "NSMicrophoneUsageDescription",
+            "NSCameraUsageDescription",
+            "NSScreenCaptureUsageDescription",
+        ):
             tcc_value = decoded.get(tcc_key)
             if not isinstance(tcc_value, str) or not tcc_value.strip():
                 raise BuildError(f"Info.plist roundtrip missing TCC key {tcc_key}")
@@ -798,7 +967,9 @@ def self_test() -> None:
                     f"target_binary_path (worker) self-test failed for {label}"
                 )
 
-        write_info_plist(fake_app / "Contents" / "Info.plist", version, "12.0")
+        write_info_plist(
+            fake_app / "Contents" / "Info.plist", version, DEFAULT_MINIMUM_SYSTEM
+        )
         dist_root = root / "dist"
         update_zip = create_update_zip(
             fake_app, version, TARGET_ARM64, output_dir=dist_root
@@ -850,7 +1021,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--tests-only", action="store_true", help="Run tests and stop")
     parser.add_argument("--build-only", action="store_true", help="Build without tests")
     parser.add_argument("--install-targets", action="store_true")
-    parser.add_argument("--minimum-system", default="12.0")
+    parser.add_argument("--minimum-system", default=DEFAULT_MINIMUM_SYSTEM)
     parser.add_argument(
         "--sign-identity",
         default="-",
@@ -953,7 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log("tests completed; no build requested")
         return 0
 
-    require_commands(["xcrun", "codesign", "sips", "iconutil"])
+    require_commands(["xcrun", "codesign", "sips", "iconutil", "otool"])
     version = cargo_version()
     executable, architecture_label = build_executable(
         args.arch,
@@ -966,6 +1137,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.arch,
         release=plan.release,
         install_targets=args.install_targets,
+        minimum_system=minimum_system,
+    )
+    verify_bundle_macho_links(
+        executable,
+        media_worker,
         minimum_system=minimum_system,
     )
     app = create_bundle(

@@ -1277,10 +1277,12 @@ pub fn run_all_screen_audits() -> Vec<AuditViolation> {
                 has_icon: false,
                 is_primary: false,
             });
-            push_opt_btn(&mut btns, l.mute_btn_rect, "Микрофон", true, false);
-            push_opt_btn(&mut btns, l.deafen_btn_rect, "Звук", true, false);
-            push_opt_btn(&mut btns, l.camera_btn_rect, "Камера", true, false);
-            push_opt_btn(&mut btns, l.leave_btn_rect, "Выйти", true, false);
+            if !l.control_bar_compact {
+                push_opt_btn(&mut btns, l.mute_btn_rect, "Микрофон", true, false);
+                push_opt_btn(&mut btns, l.deafen_btn_rect, "Звук", true, false);
+                push_opt_btn(&mut btns, l.camera_btn_rect, "Камера", true, false);
+                push_opt_btn(&mut btns, l.leave_btn_rect, "Выйти", true, false);
+            }
             btns
         });
 

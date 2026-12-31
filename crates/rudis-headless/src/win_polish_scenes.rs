@@ -148,6 +148,7 @@ mod tests {
                 ctrl: true,
                 ..Modifiers::default()
             },
+            physical_key: None,
         });
         let copied = copy_actions.iter().find_map(|action| match action {
             UiAction::CopyToClipboard(text) => Some(text.as_str()),

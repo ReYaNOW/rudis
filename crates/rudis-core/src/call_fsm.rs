@@ -8,19 +8,23 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
+#[cfg(test)]
+use rudis_proto::CallParticipantDto;
 use rudis_proto::{
-    ApiError, CallDto, CallKind, CallParticipantDto, CallStatus, CallSummaryDto, ErrorCode,
-    ServerWsFrame, StartCallRequest, StartCallResponse, UpdateCallStateRequest,
+    ApiError, CallDto, CallKind, CallStatus, CallSummaryDto, ErrorCode, ServerWsFrame,
+    StartCallRequest, StartCallResponse, UpdateCallStateRequest,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::http_client::{HttpClient, HttpError};
 use crate::store::AppState;
-use crate::traits::{JoinParams, MediaEngine, MediaEvent, NotificationSink, VoiceMode};
-use crate::ui_contract::{
-    ActiveCallState, CallParticipantView, ConnectionQuality, CoreCommand, IncomingCallState,
+use crate::traits::{
+    JoinParams, MediaEngine, MediaEvent, NotificationSink, RemoteScreenState, VoiceMode,
 };
+#[cfg(test)]
+use crate::ui_contract::CallParticipantView;
+use crate::ui_contract::{ActiveCallState, ConnectionQuality, CoreCommand, IncomingCallState};
 
 /// Default incoming DM ringtone timeout (45 seconds, matching server reconciler §4.3.11).
 pub const DEFAULT_RINGING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -101,6 +105,8 @@ pub struct CallFsm {
     token_refresh_deadline: Option<Instant>,
     worker_exit_recoveries: u32,
     vad_by_user: HashMap<Uuid, LevelVadState>,
+    remote_screens: HashMap<Uuid, RemoteScreenState>,
+    remote_screen_audio: HashSet<Uuid>,
 }
 
 impl Default for CallFsm {
@@ -125,6 +131,8 @@ impl CallFsm {
             token_refresh_deadline: None,
             worker_exit_recoveries: 0,
             vad_by_user: HashMap::new(),
+            remote_screens: HashMap::new(),
+            remote_screen_audio: HashSet::new(),
         }
     }
 
@@ -395,7 +403,7 @@ impl CallFsm {
                 let msg = self.record_http_error("Call token refresh failed", err, state);
                 if is_gone {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(notifications, state);
+                    self.clear_active_call_local(media, notifications, state);
                 } else {
                     if let Some(active) = state.active_call.as_mut() {
                         active.reconnecting = true;
@@ -443,7 +451,7 @@ impl CallFsm {
                 self.sync_active_call_from_summary(summary, state);
             } else {
                 let _ = media.leave_room().await;
-                self.clear_active_call_local(notifications, state);
+                self.clear_active_call_local(media, notifications, state);
             }
         }
 
@@ -522,7 +530,7 @@ impl CallFsm {
                 {
                     if call.status == CallStatus::Ended {
                         let _ = media.leave_room().await;
-                        self.clear_active_call_local(notifications, state);
+                        self.clear_active_call_local(media, notifications, state);
                     } else {
                         self.sync_active_call_from_summary(call, state);
                     }
@@ -536,7 +544,7 @@ impl CallFsm {
                     .is_some_and(|act| act.call_id == *call_id)
                 {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(notifications, state);
+                    self.clear_active_call_local(media, notifications, state);
                 }
             }
             _ => {}
@@ -577,6 +585,7 @@ impl CallFsm {
                 }
             }
             MediaEvent::Disconnected { reason } => {
+                self.clear_screen_share_state(state);
                 if state.active_call.is_some() {
                     if reason == "local_leave" {
                         if let Some(active) = state.active_call.as_mut() {
@@ -593,7 +602,7 @@ impl CallFsm {
                                     .await;
                             } else {
                                 let _ = media.leave_room().await;
-                                self.clear_active_call_local(notifications, state);
+                                self.clear_active_call_local(media, notifications, state);
                             }
                             state.status_banner =
                                 Some("Media worker crashed repeatedly; call ended".to_string());
@@ -684,6 +693,9 @@ impl CallFsm {
                 jitter_ms,
                 loss_pct,
                 transport,
+                screen_codec,
+                screen_hw_encoder,
+                screen_bitrate_kbps,
             } => {
                 state.connection_quality = ConnectionQuality {
                     rtt_ms: Some(rtt_ms),
@@ -694,10 +706,23 @@ impl CallFsm {
                         0.0
                     },
                     transport,
+                    screen_codec,
+                    screen_hw_encoder,
+                    screen_bitrate_kbps,
                 };
                 state.bump_revision();
             }
-            MediaEvent::AudioInputSwitched(_) | MediaEvent::AudioOutputSwitched(_) => {}
+            MediaEvent::AudioInputSwitched(_)
+            | MediaEvent::AudioOutputSwitched(_)
+            | MediaEvent::ScreenSourcesUpdated { .. } => {}
+            event @ (MediaEvent::ScreenShareStarted { .. }
+            | MediaEvent::ScreenShareUpdated { .. }
+            | MediaEvent::ScreenShareStopped { .. }
+            | MediaEvent::ScreenAudioUnavailable { .. }
+            | MediaEvent::RemoteScreenShareChanged { .. }
+            | MediaEvent::RemoteScreenAudioChanged { .. }) => {
+                self.on_screen_media_event(event, state);
+            }
             MediaEvent::Error(err) => {
                 state.status_banner = Some(err);
                 state.bump_revision();
@@ -876,8 +901,13 @@ impl CallFsm {
         state.bump_revision();
     }
 
-    /// Updates Push-To-Talk active state.
+    /// Updates Push-To-Talk active state when in [`VoiceMode::PushToTalk`].
+    ///
+    /// Strictly a no-op when the user is in [`VoiceMode::Vad`].
     pub fn set_ptt_active(&mut self, active: bool, media: &dyn MediaEngine, state: &mut AppState) {
+        if !matches!(state.settings.voice_mode, VoiceMode::PushToTalk { .. }) {
+            return;
+        }
         let mode = VoiceMode::PushToTalk { active };
         state.settings.voice_mode = mode;
         if let Err(err) = media.set_voice_mode(mode) {
@@ -921,6 +951,8 @@ impl CallFsm {
         self.token_refresh_deadline = None;
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
+        self.remote_screens.clear();
+        self.remote_screen_audio.clear();
 
         if state.incoming_call.take().is_some() {
             notifications.stop_ringtone();
@@ -928,6 +960,7 @@ impl CallFsm {
         if state.active_call.take().is_some() {
             let _ = media.leave_room().await;
         }
+        reset_ptt_if_active(state, media);
         let _ = media.stop_mic_test();
         let _ = media.stop_camera_preview();
         state.mic_test_active = false;
@@ -1040,6 +1073,12 @@ impl CallFsm {
                 self.set_peer_volume(user_id, gain, media, state);
                 true
             }
+            CoreCommand::StartScreenShare(_)
+            | CoreCommand::UpdateScreenShare { .. }
+            | CoreCommand::StopScreenShare
+            | CoreCommand::DismissScreenAudioWarning
+            | CoreCommand::SetScreenShareVolume { .. }
+            | CoreCommand::ForcePttRelease => self.dispatch_screen_command(command, media, state),
             _ => false,
         }
     }
@@ -1057,13 +1096,17 @@ impl CallFsm {
     ) {
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
+        self.remote_screens.clear();
+        self.remote_screen_audio.clear();
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
+            reset_ptt_if_active(state, media);
             return;
         };
         self.token_refresh_deadline = None;
-        let _ = http.leave_call(active.call_id).await;
         let _ = media.leave_room().await;
+        reset_ptt_if_active(state, media);
+        let _ = http.leave_call(active.call_id).await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         if state.settings.sounds_enabled {
@@ -1102,6 +1145,7 @@ impl CallFsm {
 
         if let Err(err) = media.join_room(join_params).await {
             let _ = http.leave_call(resp.call.id).await;
+            reset_ptt_if_active(state, media);
             let msg = format!("Failed to connect to media room: {err}");
             state.status_banner = Some(msg.clone());
             state.bump_revision();
@@ -1118,6 +1162,9 @@ impl CallFsm {
         for (&peer_id, &gain) in &state.settings.peer_volumes {
             let _ = media.set_peer_volume(peer_id, clamp_peer_volume(gain));
         }
+        for (&peer_id, &gain) in &state.settings.screen_volumes {
+            let _ = media.set_screen_share_volume(peer_id, clamp_peer_volume(gain));
+        }
         if initial_muted || initial_deafened {
             let req = UpdateCallStateRequest {
                 muted: Some(initial_muted),
@@ -1129,9 +1176,11 @@ impl CallFsm {
 
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
+        self.remote_screens.clear();
+        self.remote_screen_audio.clear();
 
         let mut participants =
-            build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
+            self.build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
         for p in &mut participants {
             if p.user_id == local_user_id {
                 p.muted = initial_muted;
@@ -1149,6 +1198,7 @@ impl CallFsm {
             muted: initial_muted,
             deafened: initial_deafened,
             camera_on: with_video,
+            local_screen_share: None,
             participants,
         };
 
@@ -1216,13 +1266,17 @@ impl CallFsm {
 
     fn clear_active_call_local(
         &mut self,
+        media: &dyn MediaEngine,
         notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
         self.token_refresh_deadline = None;
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
+        self.remote_screens.clear();
+        self.remote_screen_audio.clear();
         let had_active = state.active_call.take().is_some();
+        reset_ptt_if_active(state, media);
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         if had_active && state.settings.sounds_enabled {
@@ -1279,7 +1333,7 @@ impl CallFsm {
         };
         let active_ids: HashSet<Uuid> = summary.participants.iter().map(|p| p.user_id).collect();
         self.vad_by_user.retain(|uid, _| active_ids.contains(uid));
-        let participants = build_participant_views(
+        let participants = self.build_participant_views(
             &summary.participants,
             &prev_participants,
             state,
@@ -1315,6 +1369,18 @@ impl CallFsm {
         state.status_banner = Some(msg.clone());
         state.bump_revision();
         msg
+    }
+}
+
+fn reset_ptt_if_active(state: &mut AppState, media: &dyn MediaEngine) {
+    if matches!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    ) {
+        let mode = VoiceMode::PushToTalk { active: false };
+        state.settings.voice_mode = mode;
+        let _ = media.set_voice_mode(mode);
+        state.bump_revision();
     }
 }
 
@@ -1365,37 +1431,8 @@ fn set_participant_speaking(state: &mut AppState, user_id: Uuid, speaking: bool)
     changed
 }
 
-fn build_participant_views(
-    dtos: &[CallParticipantDto],
-    previous: &[CallParticipantView],
-    state: &AppState,
-    chat_id: Uuid,
-) -> Vec<CallParticipantView> {
-    dtos.iter()
-        .map(|p| {
-            let speaking = previous
-                .iter()
-                .find(|prev| prev.user_id == p.user_id)
-                .is_some_and(|prev| prev.speaking);
-            let local_volume = state
-                .settings
-                .peer_volumes
-                .get(&p.user_id)
-                .copied()
-                .map_or(DEFAULT_PEER_VOLUME, clamp_peer_volume);
-            CallParticipantView {
-                user_id: p.user_id,
-                display_name: resolve_user_display_name(p.user_id, chat_id, state),
-                state: p.state,
-                muted: p.muted,
-                deafened: p.deafened,
-                camera_on: p.camera_on,
-                speaking,
-                local_volume,
-            }
-        })
-        .collect()
-}
+#[path = "call_fsm_screen.rs"]
+mod screen;
 
 #[cfg(test)]
 #[path = "call_fsm_tests.rs"]
