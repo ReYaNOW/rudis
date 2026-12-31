@@ -15,7 +15,7 @@ use glutin::surface::GlSurface;
 use hotkeys_bridge::{
     DEFAULT_UI_ZOOM, DesktopHotkeyController, UiZoomAction, apply_zoom_step,
     detect_ui_zoom_shortcut, extract_printable_text, translate_key, translate_modifiers,
-    winit_physical_key_to_hotkey_key,
+    update_hotkey_poll_deadline, winit_physical_key_to_hotkey_key,
 };
 #[cfg(test)]
 use hotkeys_bridge::{MAX_UI_ZOOM, MIN_UI_ZOOM};
@@ -1257,17 +1257,12 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.redraw_needed = false;
         }
 
-        if let Some(interval) = self
-            .hotkeys
-            .poll_interval(self.ui.snapshot().active_call.is_some())
-        {
-            let due = self.next_hotkey_tick.get_or_insert(now + interval);
-            if now >= *due {
-                *due = now + interval;
-            }
-        } else {
-            self.next_hotkey_tick = None;
-        }
+        update_hotkey_poll_deadline(
+            &mut self.next_hotkey_tick,
+            now,
+            self.hotkeys
+                .poll_interval(self.ui.snapshot().active_call.is_some()),
+        );
 
         let mut inputs = control_flow_inputs_for_state(
             self.hidden_to_tray,

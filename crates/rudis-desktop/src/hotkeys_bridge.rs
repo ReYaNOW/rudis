@@ -1,7 +1,7 @@
 //! Bridge between `rudis-platform`'s OS global hotkey backend, `winit` physical keys,
 //! and `rudis-core`'s canonical hotkey/command types.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rudis_core::traits::{
     GlobalHotkeyAction, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding, HotkeyKey,
@@ -26,6 +26,7 @@ pub const UI_ZOOM_STEP: f32 = 0.05;
 
 const ACTIVE_CALL_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const IDLE_TOGGLE_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(32);
+const WAYLAND_PORTAL_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// UI zoom keyboard shortcut action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,8 +559,7 @@ impl DesktopHotkeyController {
     #[must_use]
     pub fn poll_interval(&self, active_call: bool) -> Option<Duration> {
         match &self.last_status {
-            GlobalHotkeyBackendStatus::Active { bound_actions, .. }
-            | GlobalHotkeyBackendStatus::WaylandPortal { bound_actions, .. } => {
+            GlobalHotkeyBackendStatus::Active { bound_actions, .. } => {
                 if bound_actions.is_empty() {
                     return None;
                 }
@@ -573,9 +573,38 @@ impl DesktopHotkeyController {
                     None
                 }
             }
+            GlobalHotkeyBackendStatus::WaylandPortal { bound_actions, .. } => {
+                if active_call && !bound_actions.is_empty() {
+                    Some(ACTIVE_CALL_HOTKEY_POLL_INTERVAL)
+                } else if bound_actions.contains(&GlobalHotkeyAction::ToggleMute)
+                    || bound_actions.contains(&GlobalHotkeyAction::ToggleDeafen)
+                {
+                    Some(IDLE_TOGGLE_HOTKEY_POLL_INTERVAL)
+                } else {
+                    Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL)
+                }
+            }
             GlobalHotkeyBackendStatus::PermissionRequired { .. }
             | GlobalHotkeyBackendStatus::Unavailable => None,
         }
+    }
+}
+
+/// Updates a scheduled hotkey poll deadline for `interval`, clamping `*slot` earlier
+/// whenever the poll interval shrinks (for example `250ms -> 16ms`).
+pub fn update_hotkey_poll_deadline(
+    slot: &mut Option<Instant>,
+    now: Instant,
+    interval: Option<Duration>,
+) {
+    if let Some(interval) = interval {
+        let next_due = now + interval;
+        let due = slot.get_or_insert(next_due);
+        if now >= *due || *due > next_due {
+            *due = next_due;
+        }
+    } else {
+        *slot = None;
     }
 }
 
@@ -1003,5 +1032,84 @@ mod tests {
             controller.poll_commands(in_call.is_muted(), in_call.is_deafened(), false),
             vec![CoreCommand::SetDeafened(false)]
         );
+    }
+
+    #[test]
+    fn poll_interval_keeps_polling_wayland_portal_when_unbound() {
+        let cfg = GlobalHotkeysConfig::default();
+        let backend = HeadlessHotkeyBackend::new(to_platform_config(&cfg));
+        backend.set_status(PlatformHotkeyBackendStatus::WaylandPortal {
+            bound_actions: Vec::new(),
+            needs_configuration: true,
+        });
+        let mut controller = DesktopHotkeyController::with_backend(Box::new(backend.clone()), cfg);
+
+        assert_eq!(
+            controller.poll_interval(false),
+            Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL)
+        );
+        assert_eq!(
+            controller.poll_interval(true),
+            Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL)
+        );
+
+        backend.set_status(PlatformHotkeyBackendStatus::WaylandPortal {
+            bound_actions: vec![PlatformHotkeyAction::PushToTalk],
+            needs_configuration: false,
+        });
+        let _ = controller.poll_commands(false, false, false);
+        assert_eq!(
+            controller.poll_interval(false),
+            Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL)
+        );
+        assert_eq!(
+            controller.poll_interval(true),
+            Some(ACTIVE_CALL_HOTKEY_POLL_INTERVAL)
+        );
+
+        backend.set_status(PlatformHotkeyBackendStatus::WaylandPortal {
+            bound_actions: vec![PlatformHotkeyAction::ToggleMute],
+            needs_configuration: false,
+        });
+        let _ = controller.poll_commands(false, false, false);
+        assert_eq!(
+            controller.poll_interval(false),
+            Some(IDLE_TOGGLE_HOTKEY_POLL_INTERVAL)
+        );
+
+        backend.set_status(PlatformHotkeyBackendStatus::PermissionRequired {
+            reason: "needs input monitoring".to_string(),
+        });
+        let _ = controller.poll_commands(false, false, false);
+        assert_eq!(controller.poll_interval(false), None);
+        assert_eq!(controller.poll_interval(true), None);
+    }
+
+    #[test]
+    fn update_hotkey_poll_deadline_clamps_when_interval_shrinks() {
+        let start = Instant::now();
+        let mut slot = None;
+
+        update_hotkey_poll_deadline(&mut slot, start, Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL));
+        assert_eq!(slot, Some(start + WAYLAND_PORTAL_STATUS_POLL_INTERVAL));
+
+        // 10ms later the interval shrinks (250ms -> 16ms): deadline must clamp to now + 16ms.
+        let later = start + Duration::from_millis(10);
+        update_hotkey_poll_deadline(&mut slot, later, Some(ACTIVE_CALL_HOTKEY_POLL_INTERVAL));
+        assert_eq!(slot, Some(later + ACTIVE_CALL_HOTKEY_POLL_INTERVAL));
+
+        // Before expiry with a longer interval, the existing earlier deadline is preserved.
+        let mid = later + Duration::from_millis(5);
+        update_hotkey_poll_deadline(&mut slot, mid, Some(WAYLAND_PORTAL_STATUS_POLL_INTERVAL));
+        assert_eq!(slot, Some(later + ACTIVE_CALL_HOTKEY_POLL_INTERVAL));
+
+        // Once expired, deadline advances by the new interval.
+        let expired = later + ACTIVE_CALL_HOTKEY_POLL_INTERVAL;
+        update_hotkey_poll_deadline(&mut slot, expired, Some(IDLE_TOGGLE_HOTKEY_POLL_INTERVAL));
+        assert_eq!(slot, Some(expired + IDLE_TOGGLE_HOTKEY_POLL_INTERVAL));
+
+        // Passing None clears the scheduled deadline.
+        update_hotkey_poll_deadline(&mut slot, expired, None);
+        assert_eq!(slot, None);
     }
 }
