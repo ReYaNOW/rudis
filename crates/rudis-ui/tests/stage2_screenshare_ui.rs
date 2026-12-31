@@ -1071,6 +1071,11 @@ fn call_button_screenshare_compact_bar_and_active_menu() {
     let upd_actions = click_at(&mut app, ux, uy);
     assert!(!app.call_panel().is_screen_menu_open());
     assert!(upd_actions.contains(&UiAction::Core(CoreCommand::RefreshScreenSources)));
+    assert!(app.screen_share_picker().is_open());
+
+    // Close the Update picker modal before clicking ScreenShare again.
+    press_esc(&mut app);
+    assert!(!app.screen_share_picker().is_open());
 
     // Re-open menu and click "Остановить эфир".
     click_at(&mut app, sx, sy);

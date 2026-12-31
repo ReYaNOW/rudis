@@ -17,6 +17,7 @@ pub mod emoji_catalog;
 pub mod gif_emoji_picker;
 pub mod members_search;
 pub mod screen_share_picker;
+mod screen_share_picker_render;
 pub mod scroll;
 mod settings_metrics_tab;
 pub mod settings_modal;
