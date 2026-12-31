@@ -327,11 +327,10 @@ impl WsHub {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
-        if guard
+        guard
             .call_telemetry_last_at
-            .get(&session_id)
-            .is_some_and(|prev| now.saturating_duration_since(*prev) < CALL_TELEMETRY_MIN_INTERVAL)
-        {
+            .retain(|_, prev| now.saturating_duration_since(*prev) < CALL_TELEMETRY_MIN_INTERVAL);
+        if guard.call_telemetry_last_at.contains_key(&session_id) {
             return false;
         }
         guard.call_telemetry_last_at.insert(session_id, now);
@@ -461,7 +460,6 @@ impl WsHub {
                 set.remove(&conn_id);
                 if set.is_empty() {
                     guard.session_conns.remove(&conn.session_id);
-                    guard.call_telemetry_last_at.remove(&conn.session_id);
                 }
             }
 
@@ -1928,7 +1926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_peer_telemetry_throttle_is_shared_per_session_and_cleaned_on_last_disconnect() {
+    async fn call_peer_telemetry_throttle_persists_across_reconnect_and_prunes_expired() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://127.0.0.1:1/unused")
             .unwrap();
@@ -1971,22 +1969,33 @@ mod tests {
         );
         assert!(!hub.allow_call_peer_telemetry(session_id, t1 + Duration::from_millis(100)));
 
-        // Closing the second (last) connection removes the throttle entry for session_id.
+        // Closing the second (last) connection does NOT reset the throttle window.
         hub.unregister_connection(conn_2);
-        assert!(
-            !hub.inner
-                .lock()
-                .unwrap()
-                .call_telemetry_last_at
-                .contains_key(&session_id)
-        );
         assert!(
             hub.inner
                 .lock()
                 .unwrap()
                 .call_telemetry_last_at
-                .contains_key(&other_session_id)
+                .contains_key(&session_id)
         );
+
+        // Reconnecting with the same session_id within CALL_TELEMETRY_MIN_INTERVAL is still throttled.
+        let (conn_reconnected, _rx4, _close4, _) = hub
+            .register_connection(user_id, session_id, false, true)
+            .unwrap();
+        assert!(!hub.allow_call_peer_telemetry(session_id, t1 + Duration::from_millis(200)));
+
+        // Once CALL_TELEMETRY_MIN_INTERVAL elapses, expired entries (including other_session_id)
+        // are pruned and the reconnected session is allowed again.
+        let t2 = t1 + CALL_TELEMETRY_MIN_INTERVAL;
+        assert!(hub.allow_call_peer_telemetry(session_id, t2));
+        {
+            let guard = hub.inner.lock().unwrap();
+            assert!(guard.call_telemetry_last_at.contains_key(&session_id));
+            assert!(!guard.call_telemetry_last_at.contains_key(&other_session_id));
+        }
+
+        hub.unregister_connection(conn_reconnected);
         hub.unregister_connection(other_conn);
     }
 }

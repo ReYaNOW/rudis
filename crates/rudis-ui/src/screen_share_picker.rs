@@ -217,7 +217,8 @@ impl ScreenSharePickerModal {
             Some(ScreenSharePickerMode::Update) => snapshot
                 .active_call
                 .as_ref()
-                .is_some_and(|c| c.local_screen_share.is_some()),
+                .and_then(|c| c.local_screen_share.as_ref())
+                .is_some_and(|s| !s.starting),
             Some(ScreenSharePickerMode::Start) => {
                 if find_portal_source(snapshot).is_some() {
                     return true;
@@ -258,6 +259,7 @@ impl ScreenSharePickerModal {
             .active_call
             .as_ref()
             .and_then(|c| c.local_screen_share.as_ref())
+            .filter(|local| !local.starting)
         else {
             return;
         };
@@ -290,7 +292,11 @@ impl ScreenSharePickerModal {
             return;
         };
         if (mode == ScreenSharePickerMode::Start && call.local_screen_share.is_some())
-            || (mode == ScreenSharePickerMode::Update && call.local_screen_share.is_none())
+            || (mode == ScreenSharePickerMode::Update
+                && call
+                    .local_screen_share
+                    .as_ref()
+                    .is_none_or(|local| local.starting))
         {
             self.close();
             return;

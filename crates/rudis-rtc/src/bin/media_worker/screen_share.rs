@@ -514,6 +514,13 @@ impl ScreenShareManager {
         hw_h264_available: bool,
         update_tx: mpsc::UnboundedSender<ScreenUpdateOutcome>,
     ) -> Option<u64> {
+        if self.active.is_none() {
+            return None;
+        }
+        self.cancel_pending_task();
+        let generation = self.gen_tracker.next_gen();
+        let gen_atomic = self.gen_tracker.shared();
+
         let active = self.active.as_ref()?;
         let ScreenUpdateParams {
             resolution,
@@ -534,10 +541,6 @@ impl ScreenShareManager {
         let audio_tx_slot = active.capture.audio_tx_handle();
         let old_video_sid = active.video.sid.clone();
         let mut old_audio_sid = active.audio.as_ref().map(|a| a.sid.clone());
-
-        self.cancel_pending_task();
-        let generation = self.gen_tracker.next_gen();
-        let gen_atomic = self.gen_tracker.shared();
         let pending_audio_torn_down = Arc::clone(&self.pending_audio_torn_down);
         self.pending_update_video_dirty = video_changed;
         self.pending_update_audio_dirty = audio_changed;
@@ -845,6 +848,15 @@ impl ScreenShareManager {
             } else if audio_torn_down {
                 active.capture.set_audio_sink(None);
                 active.audio = None;
+                active.config.audio_mode = ScreenAudioMode::None;
+                let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+                let _ = active
+                    .capture
+                    .ctrl_sender()
+                    .send(CaptureControlMsg::UpdateAudio {
+                        audio_mode: ScreenAudioMode::None,
+                        reply: reply_tx,
+                    });
             }
 
             let (width, height) = target_bounding_box(active.config.resolution);
@@ -1950,6 +1962,91 @@ mod tests {
             let new_aud = &active.audio.as_ref().unwrap().sid;
             assert_ne!(new_aud, &old_aud);
             assert!(active.capture.audio_tx_slot.lock().unwrap().is_some());
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn complete_update_audio_torn_down_safeguard_resets_mode_and_notifies_capture() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let room = Arc::new(OrderedRoomOps::new(Arc::clone(&log), None, None));
+            let mut mgr = ScreenShareManager::default();
+            let cfg = test_cfg(
+                "mock-ordered-update",
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = Box::new(OrderedUpdateSession {
+                events: Arc::clone(&log),
+                audio_active: true,
+            });
+            let start_outcome = ScreenStartOutcome {
+                generation: gen_id,
+                config: cfg,
+                result: Ok(session),
+            };
+            let started = mgr
+                .complete_start(start_outcome, Some(room.as_ref()), false, shm, tx, false)
+                .await;
+            assert!(started.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareStarted {
+                    audio_active: true,
+                    ..
+                }
+            )));
+            log.lock().unwrap().clear();
+
+            // Simulate a late teardown flag from a cancelled predecessor while the current
+            // outcome has audio_changed == false.
+            let update_gen = mgr.gen_tracker.next_gen();
+            mgr.pending_audio_torn_down.store(true, Ordering::Release);
+            let outcome = ScreenUpdateOutcome {
+                generation: update_gen,
+                resolution: ScreenResolution::P1080,
+                fps: ScreenFrameRate::Fps30,
+                content_type: ScreenContentType::Smoothness,
+                audio_mode: ScreenAudioMode::System,
+                video_changed: false,
+                audio_changed: false,
+                video_error: None,
+                new_video: None,
+                unpublished_video_sid: None,
+                unpublished_audio_sid: None,
+                new_audio: None,
+                audio_unavailable_reasons: Vec::new(),
+            };
+            let events = mgr.complete_update(outcome, Some(Arc::clone(&room)), false);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: false,
+                    ..
+                }
+            )));
+            let active = mgr.active.as_ref().unwrap();
+            assert!(active.audio.is_none());
+            assert!(active.capture.audio_tx_slot.lock().unwrap().is_none());
+            assert_eq!(active.config.audio_mode, ScreenAudioMode::None);
+
+            // Wait for the capture thread to process the best-effort UpdateAudio(None).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if log.lock().unwrap().contains(&"capture:update_audio_none") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                log.lock().unwrap().contains(&"capture:update_audio_none"),
+                "capture thread must receive best-effort UpdateAudio(None) in audio_torn_down safeguard"
+            );
 
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);

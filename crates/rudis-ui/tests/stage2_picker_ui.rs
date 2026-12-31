@@ -906,3 +906,26 @@ fn picker_empty_sources_renders_status_banner_error_message() {
         "all error glyphs added by status_banner in picker card must stay within source_list_rect"
     );
 }
+
+#[test]
+fn update_picker_blocked_while_local_screen_share_starting() {
+    let mut snap = make_call_snapshot(true, vec![], vec![]);
+    if let Some(local) = snap
+        .active_call
+        .as_mut()
+        .and_then(|c| c.local_screen_share.as_mut())
+    {
+        local.starting = true;
+    }
+
+    let mut app = UiApp::new();
+    app.screen_share_picker_mut().open_update(&snap);
+    assert!(
+        !app.screen_share_picker().is_open(),
+        "open_update must be ignored while local_screen_share.starting is true"
+    );
+    assert!(
+        !app.screen_share_picker().can_submit(&snap),
+        "can_submit must be false while local_screen_share.starting is true"
+    );
+}

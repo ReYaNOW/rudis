@@ -463,6 +463,7 @@ struct RecordingMediaEngine {
     force_ptt_release_calls: std::sync::atomic::AtomicUsize,
     screen_volumes: Mutex<HashMap<Uuid, f32>>,
     order_log: Option<std::sync::Arc<Mutex<Vec<&'static str>>>>,
+    call_log: Mutex<Vec<&'static str>>,
 }
 
 impl RecordingMediaEngine {
@@ -472,6 +473,7 @@ impl RecordingMediaEngine {
             force_ptt_release_calls: std::sync::atomic::AtomicUsize::new(0),
             screen_volumes: Mutex::new(HashMap::new()),
             order_log: None,
+            call_log: Mutex::new(Vec::new()),
         }
     }
 
@@ -481,7 +483,12 @@ impl RecordingMediaEngine {
             force_ptt_release_calls: std::sync::atomic::AtomicUsize::new(0),
             screen_volumes: Mutex::new(HashMap::new()),
             order_log: Some(order_log),
+            call_log: Mutex::new(Vec::new()),
         }
+    }
+
+    fn call_log(&self) -> Vec<&'static str> {
+        self.call_log.lock().unwrap().clone()
     }
 
     fn force_ptt_release_count(&self) -> usize {
@@ -544,6 +551,7 @@ impl MediaEngine for RecordingMediaEngine {
         &self,
         params: JoinParams,
     ) -> crate::traits::BoxFuture<'_, Result<(), crate::traits::MediaEngineError>> {
+        self.call_log.lock().unwrap().push("join_room");
         self.inner.join_room(params)
     }
     fn refresh_token(
@@ -561,13 +569,27 @@ impl MediaEngine for RecordingMediaEngine {
         self.inner.leave_room()
     }
     fn set_mic_muted(&self, muted: bool) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log.lock().unwrap().push("set_mic_muted");
         self.inner.set_mic_muted(muted)
     }
     fn set_deafened(&self, deafened: bool) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log.lock().unwrap().push("set_deafened");
         self.inner.set_deafened(deafened)
     }
     fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log.lock().unwrap().push("set_voice_mode");
         self.inner.set_voice_mode(mode)
+    }
+    fn set_input_gain(&self, gain: f32) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log.lock().unwrap().push("set_input_gain");
+        self.inner.set_input_gain(gain)
+    }
+    fn set_master_output_volume(&self, gain: f32) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log
+            .lock()
+            .unwrap()
+            .push("set_master_output_volume");
+        self.inner.set_master_output_volume(gain)
     }
     fn set_peer_volume(
         &self,
@@ -582,6 +604,16 @@ impl MediaEngine for RecordingMediaEngine {
         device_id: Option<crate::traits::DeviceId>,
     ) -> Result<(), crate::traits::MediaEngineError> {
         self.inner.set_camera_enabled(enabled, device_id)
+    }
+    fn update_screen_share(
+        &self,
+        _resolution: crate::traits::ScreenResolution,
+        _fps: crate::traits::ScreenFrameRate,
+        _content_type: crate::traits::ScreenContentType,
+        _audio_mode: crate::traits::ScreenAudioMode,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.call_log.lock().unwrap().push("update_screen_share");
+        Ok(())
     }
     fn set_screen_share_volume(
         &self,
@@ -1685,6 +1717,114 @@ async fn update_screen_share_is_noop_when_local_screen_share_not_active() {
             .and_then(|c| c.local_screen_share.as_ref())
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn enter_call_room_applies_ptt_voice_mode_before_join_room() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    state.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    state.settings.mic_gain = 1.25;
+    state.settings.master_output_volume = 0.85;
+
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    let calls = media.call_log();
+    let join_idx = calls
+        .iter()
+        .position(|&c| c == "join_room")
+        .expect("join_room must be called");
+    for expected in [
+        "set_deafened",
+        "set_mic_muted",
+        "set_voice_mode",
+        "set_input_gain",
+        "set_master_output_volume",
+    ] {
+        let idx = calls
+            .iter()
+            .position(|&c| c == expected)
+            .unwrap_or_else(|| panic!("{expected} must be called"));
+        assert!(
+            idx < join_idx,
+            "{expected} (at {idx}) must be called before join_room (at {join_idx}): {calls:?}"
+        );
+    }
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+}
+
+#[tokio::test]
+async fn update_screen_share_is_noop_while_local_screen_share_starting() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    let initial_cfg = crate::traits::ScreenShareConfig {
+        source_id: "screen:0".to_string(),
+        source_kind: crate::traits::ScreenSourceKind::Monitor,
+        resolution: crate::traits::ScreenResolution::P720,
+        fps: crate::traits::ScreenFrameRate::Fps30,
+        content_type: crate::traits::ScreenContentType::Smoothness,
+        audio_mode: crate::traits::ScreenAudioMode::None,
+    };
+    fsm.start_screen_share(initial_cfg.clone(), &media, &mut state);
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_some_and(|local| local.starting)
+    );
+
+    let rev_before = state.revision;
+    fsm.update_screen_share(
+        crate::traits::ScreenResolution::P1080,
+        crate::traits::ScreenFrameRate::Fps60,
+        crate::traits::ScreenContentType::Clarity,
+        crate::traits::ScreenAudioMode::System,
+        &media,
+        &mut state,
+    );
+    assert_eq!(state.revision, rev_before);
+    assert!(state.status_banner.is_none());
+    assert!(
+        !media.call_log().contains(&"update_screen_share"),
+        "update_screen_share must not be forwarded to media engine while starting"
+    );
+    let local = state
+        .active_call
+        .as_ref()
+        .and_then(|c| c.local_screen_share.as_ref())
+        .expect("local_screen_share should remain present");
+    assert!(local.starting);
+    assert_eq!(local.config, initial_cfg);
 }
 
 #[tokio::test]

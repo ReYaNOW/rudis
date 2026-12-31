@@ -24,8 +24,6 @@ pub const PIPELINE_LOG_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
 pub const SCREEN_LOW_BITRATE_THRESHOLD_KBPS: u32 = 150;
 /// Consecutive low-bitrate telemetry ticks required to report screen-share degradation.
 pub const SCREEN_LOW_BITRATE_TICKS_THRESHOLD: u8 = 3;
-/// Single-tick delta of dropped video frames while sharing that reports screen-share degradation.
-pub const SCREEN_VIDEO_DROP_DELTA_THRESHOLD: u64 = 30;
 
 macro_rules! platform_screen_code {
     ($suffix:literal) => {{
@@ -64,12 +62,6 @@ pub const fn screen_audio_fallback_code() -> &'static str {
 #[must_use]
 pub const fn screen_degraded_bitrate_code() -> &'static str {
     platform_screen_code!("screen_degraded_bitrate")
-}
-
-/// Platform-prefixed telemetry code for a spike in dropped video frames while screen sharing.
-#[must_use]
-pub const fn screen_degraded_drops_code() -> &'static str {
-    platform_screen_code!("screen_degraded_drops")
 }
 
 /// Classifies a `ScreenShareStopped` reason into a platform-prefixed ASCII telemetry code.
@@ -194,25 +186,6 @@ impl ScreenShareTelemetryTracker {
                 self.low_bitrate_streak = 0;
             }
             None => {}
-        }
-        None
-    }
-
-    /// Observes `video_dropped_frames` delta from `PipelineTelemetry` (2s tick).
-    ///
-    /// Returns a classified degradation code once per session when local screen sharing is
-    /// active and the single-tick drop delta reaches [`SCREEN_VIDEO_DROP_DELTA_THRESHOLD`].
-    pub fn observe_video_drops(
-        &mut self,
-        screen_active: bool,
-        dropped_frames_delta: u64,
-    ) -> Option<&'static str> {
-        if !screen_active || self.degraded_reported {
-            return None;
-        }
-        if dropped_frames_delta >= SCREEN_VIDEO_DROP_DELTA_THRESHOLD {
-            self.degraded_reported = true;
-            return Some(screen_degraded_drops_code());
         }
         None
     }
@@ -896,7 +869,6 @@ mod tests {
             screen_share_failed_code(),
             screen_audio_fallback_code(),
             screen_degraded_bitrate_code(),
-            screen_degraded_drops_code(),
         ] {
             assert!(extra_code.len() <= MAX_TELEMETRY_ERROR_CODE_LEN);
             assert!(extra_code.is_ascii());
@@ -917,7 +889,6 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(tracker.observe_bitrate(false, Some(80)), None);
         }
-        assert_eq!(tracker.observe_video_drops(false, 100), None);
 
         // Two low ticks followed by healthy tick resets streak.
         assert_eq!(tracker.observe_bitrate(true, Some(100)), None);
@@ -934,20 +905,17 @@ mod tests {
             tracker.observe_bitrate(true, Some(75)),
             Some(screen_degraded_bitrate_code())
         );
-        // Deduplicated within the same session (both bitrate and drops).
+        // Deduplicated within the same session.
         assert_eq!(tracker.observe_bitrate(true, Some(50)), None);
-        assert_eq!(tracker.observe_video_drops(true, 100), None);
 
         // Resetting for a new screen-share session allows a fresh report.
         tracker.reset();
+        assert_eq!(tracker.observe_bitrate(true, Some(100)), None);
+        assert_eq!(tracker.observe_bitrate(true, Some(100)), None);
         assert_eq!(
-            tracker.observe_video_drops(true, SCREEN_VIDEO_DROP_DELTA_THRESHOLD - 1),
-            None
+            tracker.observe_bitrate(true, Some(100)),
+            Some(screen_degraded_bitrate_code())
         );
-        assert_eq!(
-            tracker.observe_video_drops(true, SCREEN_VIDEO_DROP_DELTA_THRESHOLD),
-            Some(screen_degraded_drops_code())
-        );
-        assert_eq!(tracker.observe_video_drops(true, 200), None);
+        assert_eq!(tracker.observe_bitrate(true, Some(50)), None);
     }
 }

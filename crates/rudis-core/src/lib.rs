@@ -54,9 +54,9 @@ pub use store::{
 pub use telemetry::{
     CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, PIPELINE_LOG_SUMMARY_INTERVAL,
     PipelineCounterDeltas, PipelineTelemetryTracker, SCREEN_LOW_BITRATE_THRESHOLD_KBPS,
-    SCREEN_LOW_BITRATE_TICKS_THRESHOLD, SCREEN_VIDEO_DROP_DELTA_THRESHOLD,
-    ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
-    classify_screen_share_stop_reason, screen_audio_fallback_code, screen_share_failed_code,
+    SCREEN_LOW_BITRATE_TICKS_THRESHOLD, ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL,
+    TelemetryCollector, classify_screen_share_stop_reason, screen_audio_fallback_code,
+    screen_share_failed_code,
 };
 pub use traits::{
     AudioAppSourceInfo, BoxFuture, CallPipelineTelemetry, CorePreparedUpdate,

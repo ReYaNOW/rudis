@@ -38,9 +38,9 @@ mod overlay;
 
 pub use overlay::VideoTexturePool;
 use overlay::{
-    ActiveCallBodyInfo, GroupBannerRenderInfo, IncomingOverlayRenderInfo, VolumePopoverView,
-    handle_screen_menu_event, handle_volume_popover_event, render_active_call_body,
-    render_group_banner, render_incoming_overlay, render_volume_popover,
+    ActiveCallBodyInfo, GroupBannerRenderInfo, IncomingOverlayRenderInfo, ScreenMenuUiState,
+    VolumePopoverView, handle_screen_menu_event, handle_volume_popover_event,
+    render_active_call_body, render_group_banner, render_incoming_overlay, render_volume_popover,
 };
 pub(crate) use overlay::{call_panel_overlay_cursor, call_panel_top_cursor};
 
@@ -635,11 +635,18 @@ impl CallPanelState {
             && let Some(call) = snapshot.active_call.as_ref()
         {
             self.compute_call_layout(snapshot, call, top_rect, viewport);
+            let update_disabled = call
+                .local_screen_share
+                .as_ref()
+                .is_none_or(|local| local.starting);
             if handle_screen_menu_event(
-                &mut self.screen_menu_open,
-                &mut self.hovered_button,
-                &mut self.pressed_button,
+                ScreenMenuUiState {
+                    open: &mut self.screen_menu_open,
+                    hovered: &mut self.hovered_button,
+                    pressed: &mut self.pressed_button,
+                },
                 &self.call_layout,
+                update_disabled,
                 event,
                 &mut actions,
                 &mut outcome,
@@ -826,7 +833,9 @@ impl CallPanelState {
                     self.strip_collapsed = !self.strip_collapsed;
                 }
                 CallButton::AudioWarningEnable => {
-                    if let Some(local) = call.local_screen_share.as_ref() {
+                    if let Some(local) = call.local_screen_share.as_ref()
+                        && !local.starting
+                    {
                         actions.push(UiAction::Core(CoreCommand::UpdateScreenShare {
                             resolution: local.config.resolution,
                             fps: local.config.fps,

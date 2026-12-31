@@ -1255,3 +1255,373 @@ async fn stickers_trending_search_proxy_and_import(pool: PgPool) {
         (&b"RIFF"[..], &b"WEBP"[..], &b"VP8L"[..])
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn migration_0005_preserves_distinct_gifs_with_same_title_and_dimensions(pool: PgPool) {
+    let srv = spawn_server(
+        pool.clone(),
+        None,
+        None,
+        vec!["klipy.com".to_owned()],
+        false,
+    )
+    .await;
+    let alice = srv.register("alice_mig0005", "Alice").await;
+    let bob = srv.register("bob_mig0005", "Bob").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    let att1 = Uuid::new_v4();
+    let att2 = Uuid::new_v4();
+    let att_dup = Uuid::new_v4();
+    let sha1 = [0x11u8; 32];
+    let sha2 = [0x22u8; 32];
+    let sha_dup = [0x33u8; 32];
+    let sha1_hex = "11".repeat(32);
+    let sha2_hex = "22".repeat(32);
+    let sha_dup_hex = "33".repeat(32);
+
+    for (att_id, filename, sha) in [
+        (att1, "dance1.gif", sha1.as_slice()),
+        (att2, "dance2.gif", sha2.as_slice()),
+        (att_dup, "dup.gif", sha_dup.as_slice()),
+    ] {
+        sqlx::query(
+            "INSERT INTO attachments \
+                (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+                 size_bytes, storage_rel_path, sha256, orphan_since) \
+             VALUES ($1, $2, $3, NULL, 'image', $4, 'image/gif', 35, $5, $6, now())",
+        )
+        .bind(att_id)
+        .bind(dm.id)
+        .bind(alice.user.id)
+        .bind(filename)
+        .bind(format!("dummy/{filename}"))
+        .bind(sha)
+        .execute(&pool)
+        .await
+        .expect("insert test attachment");
+    }
+
+    // Two distinct attachment-backed favorites + one catalog favorite all sharing the same
+    // title/width/height must NOT be merged or deleted by migration 0005.
+    let att1_key = format!("att:{att1}");
+    let att2_key = format!("att:{att2}");
+    let att_dup_key = format!("att:{att_dup}");
+
+    sqlx::query(
+        "INSERT INTO user_favorite_gifs \
+            (user_id, gif_key, title, attachment_id, gif_url, preview_url, width, height, content_sha256) \
+         VALUES \
+            ($1, 'klipy:same-meta', 'Dance', NULL, 'https://klipy.com/dance.gif', 'https://klipy.com/dance.gif', 200, 200, NULL), \
+            ($1, $2, 'Dance.gif', $3, '', '', 200, 200, NULL), \
+            ($1, $4, 'Dance.gif', $5, '', '', 200, 200, NULL), \
+            ($1, 'klipy:true-dup', 'Dup', NULL, 'https://klipy.com/dup.gif', 'https://klipy.com/dup.gif', 100, 100, $8), \
+            ($1, $6, 'Dup.gif', $7, '', '', 100, 100, NULL)",
+    )
+    .bind(alice.user.id)
+    .bind(&att1_key)
+    .bind(att1)
+    .bind(&att2_key)
+    .bind(att2)
+    .bind(&att_dup_key)
+    .bind(att_dup)
+    .bind(&sha_dup_hex)
+    .execute(&pool)
+    .await
+    .expect("seed user_favorite_gifs");
+
+    sqlx::raw_sql(include_str!("../migrations/0005_avatars_and_gif_dedup.sql"))
+        .execute(&pool)
+        .await
+        .expect("re-run migration 0005");
+
+    let rows = sqlx::query(
+        "SELECT gif_key, content_sha256 \
+         FROM user_favorite_gifs \
+         WHERE user_id = $1 \
+         ORDER BY gif_key ASC",
+    )
+    .bind(alice.user.id)
+    .fetch_all(&pool)
+    .await
+    .expect("fetch remaining favorites");
+
+    let by_key: std::collections::HashMap<String, Option<String>> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<String, _>("gif_key"),
+                row.get::<Option<String>, _>("content_sha256"),
+            )
+        })
+        .collect();
+
+    assert_eq!(by_key.len(), 4);
+    assert_eq!(by_key.get("klipy:same-meta"), Some(&None));
+    assert_eq!(by_key.get(&att1_key), Some(&Some(sha1_hex)));
+    assert_eq!(by_key.get(&att2_key), Some(&Some(sha2_hex)));
+    // Exact (user_id, content_sha256) duplicate is collapsed, preferring the non-empty gif_url row.
+    assert_eq!(by_key.get("klipy:true-dup"), Some(&Some(sha_dup_hex)));
+    assert!(!by_key.contains_key(&att_dup_key));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn add_favorite_gif_scopes_source_gif_url_sha256_lookup_to_accessible_attachments(
+    pool: PgPool,
+) {
+    let mock = spawn_mock_klipy().await;
+    let srv = spawn_server(
+        pool,
+        Some("test-key".to_owned()),
+        Some(mock.base_url.clone()),
+        vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
+        true,
+    )
+    .await;
+
+    let alice = srv.register("alice_fr9", "Alice").await;
+    let bob = srv.register("bob_fr9", "Bob").await;
+    let charlie = srv.register("charlie_fr9", "Charlie").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    let cat_url = format!("{}/media/cat.gif", mock.base_url);
+    let blue_url = format!("{}/media/blue.gif", mock.base_url);
+
+    // Alice imports cat.gif and sends it in her private DM with Bob.
+    let cat_att: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(cat_url.clone()),
+                attachment_id: None,
+                title: Some("Cat".to_owned()),
+                gif_key: None,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("import cat");
+    let send_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/messages", dm.id),
+            &SendMessageRequest {
+                client_msg_id: Uuid::new_v4(),
+                body: String::new(),
+                reply_to_id: None,
+                attachment_ids: vec![cat_att.id],
+            },
+        )
+        .await;
+    assert_eq!(send_resp.status(), StatusCode::CREATED);
+
+    // Alice also imports blue.gif as an orphan attachment (not yet sent in a message).
+    let blue_att: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(blue_url.clone()),
+                attachment_id: None,
+                title: Some("Blue".to_owned()),
+                gif_key: None,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("import blue");
+
+    // Charlie is NOT a member of Alice+Bob's DM -> must NOT observe cat_att's sha256.
+    let charlie_fav: FavoriteGifDto = srv
+        .post_json(
+            &charlie.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:charlie-cat".to_owned(),
+                title: "Cat".to_owned(),
+                attachment_id: None,
+                gif_url: cat_url.clone(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("charlie fav");
+    assert_eq!(charlie_fav.content_sha256, None);
+
+    // Bob IS an active member of the DM with a non-deleted message -> observes cat_att's sha256.
+    let bob_cat_fav: FavoriteGifDto = srv
+        .post_json(
+            &bob.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:bob-cat".to_owned(),
+                title: "Cat".to_owned(),
+                attachment_id: None,
+                gif_url: cat_url,
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("bob cat fav");
+    assert_eq!(bob_cat_fav.content_sha256, cat_att.sha256);
+
+    // Bob must NOT observe Alice's unsent orphan blue_att sha256, whereas Alice can.
+    let bob_blue_fav: FavoriteGifDto = srv
+        .post_json(
+            &bob.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:bob-blue".to_owned(),
+                title: "Blue".to_owned(),
+                attachment_id: None,
+                gif_url: blue_url.clone(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("bob blue fav");
+    assert_eq!(bob_blue_fav.content_sha256, None);
+
+    let alice_blue_fav: FavoriteGifDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:alice-blue".to_owned(),
+                title: "Blue".to_owned(),
+                attachment_id: None,
+                gif_url: blue_url,
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("alice blue fav");
+    assert_eq!(alice_blue_fav.content_sha256, blue_att.sha256);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn import_gif_ignores_spoofed_gif_key_on_url_and_attachment_reimport(pool: PgPool) {
+    let mock = spawn_mock_klipy().await;
+    let srv = spawn_server(
+        pool.clone(),
+        Some("test-key".to_owned()),
+        Some(mock.base_url.clone()),
+        vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
+        true,
+    )
+    .await;
+
+    let alice = srv.register("alice_fr8", "Alice").await;
+    let bob = srv.register("bob_fr8", "Bob").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    // Populate the server's verified Klipy catalog mapping for cat.gif -> klipy:cat-1.
+    let tr_resp = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/trending?page=1&per_page=24&locale=ru_RU",
+        )
+        .await;
+    assert_eq!(tr_resp.status(), StatusCode::OK);
+
+    let cat_url = format!("{}/media/cat.gif", mock.base_url);
+    let blue_url = format!("{}/media/blue.gif", mock.base_url);
+
+    // 1. Importing a catalog URL with a spoofed gif_key records the verified catalog key, not the spoofed one.
+    let spoof_cat: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(cat_url),
+                attachment_id: None,
+                title: Some("Cat".to_owned()),
+                gif_key: Some("klipy:victims-fav".to_owned()),
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("import cat with spoofed key");
+    assert_eq!(spoof_cat.source_gif_key.as_deref(), Some("klipy:cat-1"));
+
+    // 2. Importing a URL not seen in Klipy catalog with a spoofed gif_key records source_gif_key = None.
+    let spoof_blue: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(blue_url),
+                attachment_id: None,
+                title: Some("Blue".to_owned()),
+                gif_key: Some("klipy:victims-fav".to_owned()),
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("import blue with spoofed key");
+    assert_eq!(spoof_blue.source_gif_key, None);
+
+    // 3. Re-importing a local GIF attachment (source_gif_key = NULL) with a spoofed gif_key
+    //    must keep source_gif_key = None.
+    let local_att_id = Uuid::new_v4();
+    let local_rel = format!("test/local-{local_att_id}.gif");
+    let local_path = srv.storage_dir.join(&local_rel);
+    std::fs::create_dir_all(local_path.parent().expect("parent dir")).expect("mkdir");
+    std::fs::write(&local_path, MINIMAL_GIF_BLUE).expect("write local gif");
+    sqlx::query(
+        "INSERT INTO attachments \
+            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+             size_bytes, storage_rel_path, sha256, orphan_since) \
+         VALUES ($1, $2, $3, NULL, 'image', 'local.gif', 'image/gif', $4, $5, $6, now())",
+    )
+    .bind(local_att_id)
+    .bind(dm.id)
+    .bind(alice.user.id)
+    .bind(MINIMAL_GIF_BLUE.len() as i64)
+    .bind(&local_rel)
+    .bind([0x44u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .expect("insert local gif attachment");
+
+    let reimp_local: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: None,
+                attachment_id: Some(local_att_id),
+                title: None,
+                gif_key: Some("klipy:victims-fav".to_owned()),
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("reimport local with spoofed key");
+    assert_eq!(reimp_local.source_gif_key, None);
+}

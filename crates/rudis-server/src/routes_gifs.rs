@@ -42,9 +42,11 @@ pub use crate::routes_stickers::{normalize_klipy_url, validate_klipy_url};
 const KLIPY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const TRENDING_CACHE_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
+const VERIFIED_GIF_KEY_TTL: Duration = Duration::from_secs(3600);
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_CATEGORIES_CACHE_ENTRIES: usize = 64;
 const MAX_PROXY_CACHE_ENTRIES: usize = 64;
+const MAX_VERIFIED_GIF_KEY_ENTRIES: usize = 4096;
 const MAX_PROXY_CACHE_ITEM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FAVORITE_GIFS_PER_USER: i64 = 200;
 const MAX_GIF_KEY_LEN: usize = 128;
@@ -110,6 +112,7 @@ pub struct GifState {
     search_cache: TtlCache<GifSearchResponse>,
     categories_cache: TtlCache<GifCategoriesResponse>,
     sticker_cache: TtlCache<StickerSearchResponse>,
+    verified_gif_keys: TtlCache<String>,
     proxy_cache: RwLock<HashMap<String, CachedProxyBytes>>,
 }
 
@@ -131,8 +134,32 @@ impl GifState {
             search_cache: TtlCache::new(MAX_SEARCH_CACHE_ENTRIES),
             categories_cache: TtlCache::new(MAX_CATEGORIES_CACHE_ENTRIES),
             sticker_cache: TtlCache::new(MAX_SEARCH_CACHE_ENTRIES),
+            verified_gif_keys: TtlCache::new(MAX_VERIFIED_GIF_KEY_ENTRIES),
             proxy_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn record_catalog_gif_keys(
+        &self,
+        items: &[GifItemDto],
+        allowed_hosts: &[String],
+        allow_insecure_http: bool,
+    ) {
+        for item in items {
+            if let Ok(norm_url) =
+                normalize_klipy_url(&item.gif_url, allowed_hosts, allow_insecure_http)
+            {
+                let key = canonical_klipy_gif_key(item);
+                if validate_gif_key(&key).is_ok() {
+                    self.verified_gif_keys
+                        .put(norm_url, key, VERIFIED_GIF_KEY_TTL);
+                }
+            }
+        }
+    }
+
+    fn lookup_verified_gif_key(&self, normalized_url: &str) -> Option<String> {
+        self.verified_gif_keys.get(normalized_url)
     }
 
     pub(crate) fn get_cached_categories(&self, locale: &str) -> Option<GifCategoriesResponse> {
@@ -215,6 +242,32 @@ pub struct SearchGifsQuery {
 #[derive(Debug, Deserialize)]
 pub struct ProxyGifQuery {
     pub url: String,
+}
+
+fn canonical_klipy_gif_key(item: &GifItemDto) -> String {
+    let trimmed = item.id.trim();
+    let valid_id = !trimmed.is_empty()
+        && trimmed.len() <= 58
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+    if valid_id {
+        format!("klipy:{trimmed}")
+    } else {
+        let source = if !trimmed.is_empty() {
+            trimmed
+        } else {
+            item.gif_url.trim()
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in source.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("klipy:url_{hash:016x}")
+    }
 }
 
 fn validate_gif_key(raw: &str) -> Result<String, AppError> {
@@ -433,6 +486,11 @@ async fn fetch_klipy_catalog(
 
     let payload = fetch_klipy_json(state, url, params.endpoint).await?;
     let parsed = parse_klipy_gif_response(&payload, params.page);
+    state.gifs.record_catalog_gif_keys(
+        &parsed.items,
+        &state.config.klipy_allowed_hosts,
+        state.config.klipy_allow_insecure_http,
+    );
     state
         .gifs
         .search_cache
@@ -764,12 +822,25 @@ pub async fn add_favorite_gif(
 
     if content_sha256.is_none() && !norm_gif_url.is_empty() {
         content_sha256 = sqlx::query_scalar::<_, String>(
-            "SELECT encode(sha256, 'hex') \
-             FROM attachments \
-             WHERE source_gif_url = $1 \
+            "SELECT encode(a.sha256, 'hex') \
+             FROM attachments a \
+             LEFT JOIN messages m ON m.id = a.message_id \
+             WHERE a.source_gif_url = $1 \
+               AND EXISTS ( \
+                   SELECT 1 FROM chat_members cm \
+                   WHERE cm.chat_id = a.chat_id \
+                     AND cm.user_id = $2 \
+                     AND cm.left_at IS NULL \
+               ) \
+               AND ( \
+                   (a.message_id IS NULL AND a.uploader_id = $2) \
+                   OR (a.message_id IS NOT NULL AND m.id IS NOT NULL AND m.deleted_at IS NULL) \
+               ) \
+             ORDER BY a.created_at DESC \
              LIMIT 1",
         )
         .bind(&norm_gif_url)
+        .bind(auth.user_id)
         .fetch_optional(&state.pool)
         .await?;
     }
@@ -942,10 +1013,14 @@ pub async fn import_gif(
         .rate_limiter
         .check_user(auth.user_id, UserRateScope::AttachmentUpload)?;
 
-    let req_gif_key = match req.gif_key.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(validate_gif_key(s)?),
-        _ => None,
-    };
+    if let Some(raw_gif_key) = req
+        .gif_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = validate_gif_key(raw_gif_key)?;
+    }
 
     {
         let mut conn = state.pool.acquire().await?;
@@ -1037,7 +1112,7 @@ pub async fn import_gif(
         (
             bytes,
             filename,
-            src_info.source_gif_key.or(req_gif_key),
+            src_info.source_gif_key,
             src_info.source_gif_url,
         )
     } else if let Some(gif_url) = req
@@ -1116,7 +1191,8 @@ pub async fn import_gif(
         drop(tmp_file);
 
         let filename = build_gif_filename(req.title.as_deref(), "klipy.gif");
-        (bytes, filename, req_gif_key, Some(normalized_url))
+        let verified_gif_key = state.gifs.lookup_verified_gif_key(&normalized_url);
+        (bytes, filename, verified_gif_key, Some(normalized_url))
     } else {
         tmp_guard.cleanup().await;
         return Err(AppError::new(

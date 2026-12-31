@@ -1574,6 +1574,124 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_join_ptt_and_mute_state_are_sent_in_join_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempFilesGuard(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for TempFilesGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+
+        let id = Uuid::new_v4();
+        let log_path = std::env::temp_dir().join(format!("rudis-fr2-join-{id}.log"));
+        let script_path = std::env::temp_dir().join(format!("rudis-fr2-worker-{id}.sh"));
+        let _cleanup_guard = TempFilesGuard(script_path.clone(), log_path.clone());
+        let body = format!(
+            "#!/bin/sh\necho '{{\"event\":\"ready\"}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in *'\"cmd\":\"leave\"'*) exit 0 ;; esac\ndone\n",
+            log_path.display()
+        );
+        std::fs::write(&script_path, body).expect("write mock worker script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod mock worker");
+
+        let engine = LiveKitMediaEngine::with_worker_binary(script_path);
+        engine
+            .set_voice_mode(VoiceMode::PushToTalk { active: false })
+            .expect("cache pre-join ptt");
+        engine.set_mic_muted(true).expect("cache pre-join mute");
+
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "test-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+            })
+            .await
+            .expect("join mock worker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let log = loop {
+            if let Ok(content) = std::fs::read_to_string(&log_path)
+                && !content.trim().is_empty()
+            {
+                break content;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for first join command log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        engine.leave_room().await.expect("leave mock worker");
+
+        let first_line = log.lines().next().expect("join command logged");
+        let first_cmd =
+            decode_json_line::<WorkerCommand>(first_line).expect("decode first worker command");
+        match first_cmd {
+            WorkerCommand::Join {
+                voice_mode,
+                mic_muted,
+                deafened,
+                ..
+            } => {
+                assert_eq!(voice_mode, VoiceMode::PushToTalk { active: false });
+                assert!(mic_muted);
+                assert!(!deafened);
+            }
+            other => panic!("expected first worker command to be Join, got {other:?}"),
+        }
+
+        // Also verify a stale PushToTalk { active: true } before join is reset to active: false.
+        let _ = std::fs::write(&log_path, "");
+        engine
+            .set_voice_mode(VoiceMode::PushToTalk { active: true })
+            .expect("cache active ptt before join");
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "test-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+            })
+            .await
+            .expect("second join mock worker");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let log2 = loop {
+            if let Ok(content) = std::fs::read_to_string(&log_path)
+                && !content.trim().is_empty()
+            {
+                break content;
+            }
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "timed out waiting for second join command log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        engine.leave_room().await.expect("second leave mock worker");
+
+        let second_first_line = log2.lines().next().expect("second join command logged");
+        let second_first_cmd = decode_json_line::<WorkerCommand>(second_first_line)
+            .expect("decode second join command");
+        match second_first_cmd {
+            WorkerCommand::Join { voice_mode, .. } => {
+                assert_eq!(voice_mode, VoiceMode::PushToTalk { active: false });
+            }
+            other => panic!("expected Join command, got {other:?}"),
+        }
+    }
+
     use std::cell::RefCell;
 
     #[derive(Debug)]

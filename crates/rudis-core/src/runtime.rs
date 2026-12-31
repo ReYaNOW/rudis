@@ -324,6 +324,7 @@ impl CoreRuntime {
         sanitize_settings(&mut initial_state.settings);
         let _ = media.set_input_gain(initial_state.settings.mic_gain);
         let _ = media.set_master_output_volume(initial_state.settings.master_output_volume);
+        let _ = media.set_voice_mode(initial_state.settings.voice_mode);
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
         } else if let Some(default_url) = config.default_server_url.as_ref() {
@@ -1328,7 +1329,6 @@ impl CoreWorker {
             }
             return;
         }
-        let mut pipeline_drop_degrade_code: Option<&'static str> = None;
         let peer_telemetry_trigger = match &mut event {
             MediaEvent::Connected => PeerTelemetryTrigger::Immediate,
             MediaEvent::ConnectionQualityChanged { .. } => PeerTelemetryTrigger::Throttled,
@@ -1339,24 +1339,7 @@ impl CoreWorker {
                     stats.video_render_ms = self.state.call_pipeline_telemetry.video_render_ms;
                 }
                 let call_id = self.state.active_call.as_ref().map(|c| c.call_id);
-                let (deltas, _) = self.pipeline_tracker.observe(call_id, stats);
-                let local_screen_active = self
-                    .state
-                    .active_call
-                    .as_ref()
-                    .is_some_and(|c| c.local_screen_share.is_some());
-                if let Some(code) = self
-                    .screen_telemetry
-                    .observe_video_drops(local_screen_active, deltas.video_dropped_frames)
-                {
-                    tracing::warn!(
-                        call_id = ?call_id,
-                        dropped_frames_delta = deltas.video_dropped_frames,
-                        code,
-                        "local screen share degraded: high video frame drops"
-                    );
-                    pipeline_drop_degrade_code = Some(code);
-                }
+                let _ = self.pipeline_tracker.observe(call_id, stats);
                 PeerTelemetryTrigger::Throttled
             }
             _ => PeerTelemetryTrigger::None,
@@ -1409,11 +1392,6 @@ impl CoreWorker {
             .as_ref()
             .is_some_and(|c| c.local_screen_share.is_some());
         let can_record_telemetry = self.state.auth_phase == AuthPhase::Authenticated;
-        if let Some(code) = pipeline_drop_degrade_code
-            && can_record_telemetry
-        {
-            self.record_rtc_error(code);
-        }
         match &event {
             MediaEvent::ScreenShareStarted {
                 width,

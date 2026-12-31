@@ -1286,6 +1286,17 @@ impl CallFsm {
             camera: state.settings.selected_camera.clone(),
         };
 
+        // Apply persistent user mute/deafen preferences, voice mode, and gains BEFORE joining
+        // so the media worker knows the active VoiceMode (e.g. PushToTalk) prior to mic capture.
+        let initial_deafened = state.local_deafened;
+        let initial_muted = state.local_muted || initial_deafened;
+        let _ = media.set_deafened(initial_deafened);
+        let _ = media.set_mic_muted(initial_muted);
+        let _ = media.set_voice_mode(state.settings.voice_mode);
+        let _ = media.set_input_gain(sanitize_audio_gain(state.settings.mic_gain));
+        let _ = media
+            .set_master_output_volume(sanitize_audio_gain(state.settings.master_output_volume));
+
         if let Err(err) = media.join_room(join_params).await {
             let _ = http.leave_call(resp.call.id).await;
             reset_ptt_if_active(state, media);
@@ -1294,18 +1305,10 @@ impl CallFsm {
             return Err(msg);
         }
 
-        // Apply persistent user mute/deafen preferences, voice mode, gains, and per-peer volumes.
+        // Apply persistent user mute/deafen state and per-peer volumes.
         state.peer_telemetry.clear();
         state.call_pipeline_telemetry = CallPipelineTelemetry::default();
-        let initial_deafened = state.local_deafened;
-        let initial_muted = state.local_muted || initial_deafened;
         state.local_muted = initial_muted;
-        let _ = media.set_deafened(initial_deafened);
-        let _ = media.set_mic_muted(initial_muted);
-        let _ = media.set_voice_mode(state.settings.voice_mode);
-        let _ = media.set_input_gain(sanitize_audio_gain(state.settings.mic_gain));
-        let _ = media
-            .set_master_output_volume(sanitize_audio_gain(state.settings.master_output_volume));
         for (&peer_id, &gain) in &state.settings.peer_volumes {
             if peer_id != local_user_id {
                 let _ = media.set_peer_volume(peer_id, clamp_peer_volume(gain));

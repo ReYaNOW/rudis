@@ -673,19 +673,30 @@ pub(super) fn handle_volume_popover_event(
     }
 }
 
+pub(super) struct ScreenMenuUiState<'a> {
+    pub(super) open: &'a mut bool,
+    pub(super) hovered: &'a mut Option<CallButton>,
+    pub(super) pressed: &'a mut Option<CallButton>,
+}
+
 pub(super) fn handle_screen_menu_event(
-    screen_menu_open: &mut bool,
-    hovered_button: &mut Option<CallButton>,
-    pressed_button: &mut Option<CallButton>,
+    menu: ScreenMenuUiState<'_>,
     layout: &CallPanelLayout,
+    update_disabled: bool,
     event: &UiInputEvent,
     actions: &mut Vec<UiAction>,
     outcome: &mut CallPanelOutcome,
 ) -> bool {
+    let ScreenMenuUiState {
+        open: screen_menu_open,
+        hovered: hovered_button,
+        pressed: pressed_button,
+    } = menu;
     let hit_item = |x: f32, y: f32| -> Option<CallButton> {
-        if layout
-            .screen_menu_update_rect
-            .is_some_and(|r| rect_contains(r, x, y))
+        if !update_disabled
+            && layout
+                .screen_menu_update_rect
+                .is_some_and(|r| rect_contains(r, x, y))
         {
             Some(CallButton::ScreenMenuUpdate)
         } else if layout
@@ -747,13 +758,14 @@ pub(super) fn handle_screen_menu_event(
                 *pressed_button = None;
                 let clicked = hit_item(*x_dp, *y_dp).filter(|h| Some(*h) == was);
                 if let Some(btn) = clicked {
-                    *screen_menu_open = false;
                     match btn {
-                        CallButton::ScreenMenuUpdate => {
+                        CallButton::ScreenMenuUpdate if !update_disabled => {
+                            *screen_menu_open = false;
                             *outcome = CallPanelOutcome::OpenScreenSharePickerUpdate;
                             actions.push(UiAction::Core(CoreCommand::RefreshScreenSources));
                         }
                         CallButton::ScreenMenuStop => {
+                            *screen_menu_open = false;
                             actions.push(UiAction::Core(CoreCommand::StopScreenShare));
                         }
                         _ => {}

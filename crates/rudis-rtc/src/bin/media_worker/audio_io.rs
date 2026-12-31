@@ -1084,4 +1084,80 @@ mod tests {
             "deafened=true must mute both voice and screen audio"
         );
     }
+
+    #[test]
+    fn capture_starts_gated_when_joined_in_push_to_talk_mode() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+            VoiceMode::PushToTalk { active: false },
+            false,
+            false,
+            1.0,
+            1.0,
+        )));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source =
+            NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 30);
+        let mut loop_state = CaptureLoopState {
+            last_level_emit: None,
+            last_emitted_zero: false,
+            peak_rms: 0.0,
+            current_input_gain: 1.0,
+        };
+
+        // Loud 440 Hz tone on the very first capture frame must be zeroed while PTT is inactive.
+        let mut phase = 0.0_f64;
+        let mut frame = vec![0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            SYNTHETIC_TONE_AMPLITUDE,
+            &mut frame,
+        );
+        assert!(frame.iter().any(|&s| s != 0));
+        process_and_publish_capture_frame(
+            &mut frame,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(
+            frame.iter().all(|&s| s == 0),
+            "initial capture frame must be gated silent in PushToTalk(active: false)"
+        );
+
+        // Once PTT becomes active, loud capture audio is transmitted.
+        audio_state
+            .lock()
+            .unwrap()
+            .voice_gate
+            .set_mode(VoiceMode::PushToTalk { active: true });
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            SYNTHETIC_TONE_AMPLITUDE,
+            &mut frame,
+        );
+        process_and_publish_capture_frame(
+            &mut frame,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(
+            frame.iter().any(|&s| s != 0),
+            "capture frame must transmit once PushToTalk becomes active"
+        );
+    }
 }
