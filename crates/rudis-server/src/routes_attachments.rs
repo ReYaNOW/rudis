@@ -775,6 +775,15 @@ pub fn spawn_background_maintenance(
                     tracing::warn!(error = ?err, "client_telemetry_events pruning failed");
                 }
             }
+            match crate::routes_diagnostics::prune_old_diagnostic_reports(&pool).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(pruned = n, "pruned expired client_diagnostic_reports");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "client_diagnostic_reports pruning failed");
+                }
+            }
             match prune_expired_link_previews_once(&pool).await {
                 Ok(n) if n > 0 => {
                     tracing::info!(pruned = n, "pruned expired link_previews");

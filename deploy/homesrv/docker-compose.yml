@@ -20,6 +20,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   rudis-server:
     build:
@@ -49,12 +54,18 @@ services:
       RUDIS_STORAGE_DIR: /var/lib/rudis/attachments
       RUDIS_RELEASES_DIR: /var/lib/rudis/releases
       RUDIS_KLIPY_API_KEY: ${RUDIS_KLIPY_API_KEY:-}
+      RUDIS_LOG_FORMAT: ${RUDIS_LOG_FORMAT:-json}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - attachments:/var/lib/rudis/attachments
       - ${RELEASES_DIR:-./releases}:/var/lib/rudis/releases:ro
     networks:
       - rudis
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   openresty:
     image: openresty/openresty:alpine
@@ -72,6 +83,11 @@ services:
       - ${CHAT_CERTS_DIR:-./certs/chat}:/etc/openresty/certs:ro
     networks:
       - rudis
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   livekit:
     image: livekit/livekit-server:v1.14.1
@@ -81,6 +97,11 @@ services:
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
       - ${TURN_CERTS_DIR:-./certs/turn}:/etc/livekit:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
 volumes:
   pgdata:

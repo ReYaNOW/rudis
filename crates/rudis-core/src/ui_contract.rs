@@ -338,6 +338,18 @@ pub enum UpdateUiState {
     },
 }
 
+/// Delivery status of a manually triggered diagnostic log upload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DiagnosticReportStatus {
+    #[default]
+    Idle,
+    Sending,
+    Sent {
+        report_id: i64,
+    },
+    Failed(String),
+}
+
 /// Complete immutable snapshot of client state consumed by `rudis-ui`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppStateSnapshot {
@@ -374,6 +386,7 @@ pub struct AppStateSnapshot {
     pub connection_quality: ConnectionQuality,
     pub call_pipeline_telemetry: CallPipelineTelemetry,
     pub client_log_path: Option<String>,
+    pub diagnostic_report_status: DiagnosticReportStatus,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
     pub camera_preview_active: bool,
@@ -460,6 +473,7 @@ impl Default for AppStateSnapshot {
             connection_quality: ConnectionQuality::default(),
             call_pipeline_telemetry: CallPipelineTelemetry::default(),
             client_log_path: None,
+            diagnostic_report_status: DiagnosticReportStatus::default(),
             livekit_degraded: false,
             mic_test_active: false,
             camera_preview_active: false,
@@ -814,4 +828,10 @@ pub enum CoreCommand {
     CancelUpdateDownload,
     RetryUpdate,
     DismissUpdate,
+
+    // Diagnostics
+    SendDiagnosticLog {
+        summary: Option<String>,
+        log_excerpt: Option<String>,
+    },
 }

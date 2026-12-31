@@ -1,6 +1,7 @@
 //! Platform-independent client core for Rudis.
 
 pub mod call_fsm;
+pub mod diagnostics;
 pub mod format;
 pub mod http_client;
 pub mod picker_cache;
@@ -40,6 +41,15 @@ pub use call_fsm::{
     SPEAKING_HOLD_DURATION, SPEAKING_LEVEL_THRESHOLD, clamp_peer_volume, sanitize_audio_gain,
     sanitize_vad_threshold,
 };
+pub use diagnostics::{
+    DEFAULT_DIAGNOSTIC_LOG_BYTES, DEFAULT_DIAGNOSTIC_LOG_LINES, DiagnosticContext,
+    PENDING_CRASH_DIR, PENDING_CRASH_STORAGE_PATH, PendingCrashMarker,
+    TELEMETRY_QUEUE_STORAGE_PATH, build_pending_crash_marker, current_diagnostic_context,
+    decode_pending_crash_marker, detect_os_version, encode_pending_crash_marker,
+    is_pending_crash_path, normalize_diagnostic_server_url, pending_crash_storage_path,
+    read_tail_sanitized_log, sanitize_diagnostic_text, set_active_diagnostic_context,
+    telemetry_queue_storage_path,
+};
 pub use format::format_human_bytes;
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
@@ -52,11 +62,12 @@ pub use store::{
     dedup_favorite_gifs, normalize_gif_url_key,
 };
 pub use telemetry::{
-    CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, PIPELINE_LOG_SUMMARY_INTERVAL,
+    CALL_SAMPLE_MIN_INTERVAL, DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_BUFFERED_EVENTS,
+    MAX_PERSISTED_TELEMETRY_EVENTS, MAX_TELEMETRY_BATCH_SIZE, PIPELINE_LOG_SUMMARY_INTERVAL,
     PipelineCounterDeltas, PipelineTelemetryTracker, SCREEN_LOW_BITRATE_THRESHOLD_KBPS,
-    SCREEN_LOW_BITRATE_TICKS_THRESHOLD, ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL,
-    TelemetryCollector, classify_screen_share_stop_reason, screen_audio_fallback_code,
-    screen_share_failed_code,
+    SCREEN_LOW_BITRATE_TICKS_THRESHOLD, ScreenShareTelemetryTracker, TELEMETRY_EVENT_TTL_DAYS,
+    TELEMETRY_FLUSH_INTERVAL, TelemetryCollector, classify_screen_share_stop_reason,
+    screen_audio_fallback_code, screen_share_failed_code,
 };
 pub use traits::{
     AudioAppSourceInfo, BoxFuture, CallPipelineTelemetry, CorePreparedUpdate,
@@ -72,9 +83,9 @@ pub use traits::{
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
-    ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, GifPreviewState,
-    IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState,
-    WsConnectionState,
+    ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, DiagnosticReportStatus,
+    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView,
+    UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,

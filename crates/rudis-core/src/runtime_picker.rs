@@ -1235,6 +1235,9 @@ mod tests {
             cmd_rx,
             render_telemetry: Arc::new(SharedRenderTelemetry::default()),
             client_log_path: Arc::new(Mutex::new(None)),
+            telemetry_retry_base_delay: Arc::new(Mutex::new(
+                crate::telemetry::DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+            )),
             meta_notify_rx,
         };
         let mut worker = CoreWorker::new(state, deps, CoreRuntimeConfig::default());

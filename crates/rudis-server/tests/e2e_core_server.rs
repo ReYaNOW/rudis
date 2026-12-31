@@ -4,25 +4,44 @@
 //! Run with:
 //! `DATABASE_URL=postgres://... cargo test -p rudis-server --test e2e_core_server -- --ignored --test-threads=4`
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode as AxumStatusCode};
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
 use futures_util::future::BoxFuture;
+use reqwest::{Client, StatusCode};
+use rudis_core::diagnostics::{
+    build_pending_crash_marker, encode_pending_crash_marker, normalize_diagnostic_server_url,
+    pending_crash_storage_path, telemetry_queue_storage_path,
+};
 use rudis_core::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, BackoffPolicy, CallFsmConfig, CoreCommand,
-    CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore, InMemoryStorage,
-    MockMediaEngine, NoopNotificationSink, SESSION_SECRET_KEY, SecretStore, StateStorage,
-    WsConnectionState,
+    CorePreparedUpdate, CoreRuntime, CoreRuntimeConfig, CoreStagedArtifactKind, CoreUpdateError,
+    CoreUpdateTargetAccess, CountingUiWaker, DiagnosticReportStatus, InMemorySecretStore,
+    InMemoryStorage, MediaEvent, MockMediaEngine, NoopNotificationSink, SESSION_SECRET_KEY,
+    ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
+    ScreenSourceKind, SecretStore, StateStorage, StorageError, StoredFileEntry, StoredSession,
+    UpdateInstaller, UpdateUiState, WsConnectionState, current_target_platform,
 };
 use rudis_media::{ImageFormat, decode_image_premul, detect_image_format};
-use rudis_proto::{AttachmentUploadMode, CallStatus, ChatKind, CreateInviteRequest, UserKind};
+use rudis_proto::{
+    AdminDiagnosticReportDetailDto, AdminDiagnosticReportsResponse, AdminTelemetryEventsResponse,
+    ApiError, AppVersion, AttachmentUploadMode, AuthResponse, AuthTokensDto, CallStatus, ChatKind,
+    CreateInviteRequest, DiagnosticReportKind, ErrorCode, LoginRequest, RefreshRequest,
+    UpdateManifestDto, UpdateTargetDto, UserKind,
+};
 use rudis_server::auth::hash_password;
 use rudis_server::config::{LiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::ws_hub::{WsHub, WsHubConfig};
 use rudis_server::{AppState, bootstrap_db, build_router};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
@@ -75,6 +94,7 @@ struct E2eServer {
     base_url: String,
     static_invite: String,
     storage_dir: PathBuf,
+    fail_telemetry: Arc<AtomicBool>,
 }
 
 impl Drop for E2eServer {
@@ -85,12 +105,17 @@ impl Drop for E2eServer {
 
 impl E2eServer {
     async fn start(pool: PgPool) -> Self {
+        Self::start_with_releases(pool, None).await
+    }
+
+    async fn start_with_releases(pool: PgPool, releases_dir: Option<PathBuf>) -> Self {
         init_crypto_provider();
         let storage_dir = std::env::temp_dir().join(format!("rudis-e2e-server-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&storage_dir).expect("create storage dir");
 
         let mut cfg = ServerConfig::for_test([0x4Du8; 32], Vec::new());
         cfg.storage_dir = storage_dir.clone();
+        cfg.releases_dir = releases_dir;
         cfg.livekit_public_url = "wss://livekit.e2e.local".to_owned();
         cfg.livekit_api_key = "e2e-lk-key".to_owned();
         cfg.livekit_api_secret = "e2e-lk-secret-32-bytes-minimum!!".to_owned();
@@ -117,7 +142,22 @@ impl E2eServer {
             .decrypt_invite(&ct, &nonce)
             .expect("decrypt static invite");
 
-        let app = build_router(state);
+        let fail_telemetry = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_telemetry);
+        let app = build_router(state).layer(middleware::from_fn(
+            move |req: Request<Body>, next: Next| {
+                let fail_flag = Arc::clone(&fail_flag);
+                async move {
+                    if fail_flag.load(Ordering::SeqCst)
+                        && req.method() == Method::POST
+                        && req.uri().path() == "/api/v1/telemetry"
+                    {
+                        return AxumStatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind e2e server");
@@ -135,6 +175,7 @@ impl E2eServer {
             base_url: format!("http://{addr}"),
             static_invite,
             storage_dir,
+            fail_telemetry,
         }
     }
 }
@@ -225,7 +266,7 @@ impl ControllableProxy {
 struct TestClient {
     runtime: CoreRuntime,
     snapshots: watch::Receiver<AppStateSnapshot>,
-    storage: Arc<InMemoryStorage>,
+    storage: Arc<dyn StateStorage>,
     secrets: Arc<InMemorySecretStore>,
     media: Arc<MockMediaEngine>,
     waker: Arc<CountingUiWaker>,
@@ -233,11 +274,6 @@ struct TestClient {
 
 impl TestClient {
     fn spawn(label: &str) -> Self {
-        let storage = Arc::new(InMemoryStorage::new());
-        let secrets = Arc::new(InMemorySecretStore::new());
-        let media = Arc::new(MockMediaEngine::new());
-        let notifications = Arc::new(NoopNotificationSink);
-        let waker = Arc::new(CountingUiWaker::new());
         let config = CoreRuntimeConfig {
             call_fsm: CallFsmConfig::default(),
             ws_backoff: BackoffPolicy {
@@ -248,8 +284,16 @@ impl TestClient {
             device_label: label.to_owned(),
             ..CoreRuntimeConfig::default()
         };
+        Self::spawn_with(Arc::new(InMemoryStorage::new()), config)
+    }
+
+    fn spawn_with(storage: Arc<dyn StateStorage>, config: CoreRuntimeConfig) -> Self {
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let media = Arc::new(MockMediaEngine::new());
+        let notifications = Arc::new(NoopNotificationSink);
+        let waker = Arc::new(CountingUiWaker::new());
         let runtime = CoreRuntime::with_config(
-            storage.clone(),
+            Arc::clone(&storage),
             secrets.clone(),
             media.clone(),
             notifications,
@@ -1012,4 +1056,745 @@ async fn e2e_ws_reconnect_sync_and_negative_access(pool: PgPool) {
             .iter()
             .any(|m| m.body == "unauthorized-intrusion")
     );
+}
+
+// ---------------------------------------------------------------------------
+// File-backed StateStorage & UpdateInstaller test helpers for Stage 2 E2E
+// ---------------------------------------------------------------------------
+
+struct TempFileStorage {
+    root: PathBuf,
+}
+
+impl TempFileStorage {
+    fn new(prefix: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("rudis-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp storage dir");
+        Self { root }
+    }
+
+    fn resolve(&self, rel_path: &str) -> Result<PathBuf, StorageError> {
+        let p = Path::new(rel_path);
+        if p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(StorageError::InvalidPath(rel_path.to_owned()));
+        }
+        Ok(self.root.join(p))
+    }
+}
+
+impl Drop for TempFileStorage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl StateStorage for TempFileStorage {
+    fn read_file(&self, rel_path: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let path = self.resolve(rel_path)?;
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn write_file(&self, rel_path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let path = self.resolve(rel_path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+        std::fs::write(&tmp, bytes).map_err(|e| StorageError::Io(e.to_string()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| StorageError::Io(e.to_string()))
+    }
+
+    fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+        let path = self.resolve(rel_path)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn list_files(&self, rel_dir: &str) -> Result<Vec<StoredFileEntry>, StorageError> {
+        let base = self.resolve(rel_dir)?;
+        if !base.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| StorageError::Io(e.to_string()))?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let meta = entry
+                        .metadata()
+                        .map_err(|e| StorageError::Io(e.to_string()))?;
+                    let modified_unix_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let rel = path
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push(StoredFileEntry {
+                        rel_path: rel,
+                        size_bytes: meta.len(),
+                        modified_unix_ms,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn remove_dir_all(&self, rel_dir: &str) -> Result<(), StorageError> {
+        let path = self.resolve(rel_dir)?;
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TestUpdateInstaller {
+    staging_root: PathBuf,
+    prepared_bytes: Mutex<Option<Vec<u8>>>,
+    prepared_version: Mutex<Option<String>>,
+    restart_notified: AtomicBool,
+}
+
+impl TestUpdateInstaller {
+    fn new(staging_root: PathBuf) -> Self {
+        std::fs::create_dir_all(&staging_root).expect("create staging root");
+        Self {
+            staging_root,
+            prepared_bytes: Mutex::new(None),
+            prepared_version: Mutex::new(None),
+            restart_notified: AtomicBool::new(false),
+        }
+    }
+}
+
+impl UpdateInstaller for TestUpdateInstaller {
+    fn check_install_target(&self) -> CoreUpdateTargetAccess {
+        CoreUpdateTargetAccess::Writable
+    }
+
+    fn staging_root(&self) -> Result<PathBuf, CoreUpdateError> {
+        Ok(self.staging_root.clone())
+    }
+
+    fn prepare_update(
+        &self,
+        staged_archive: &Path,
+        _kind: CoreStagedArtifactKind,
+        version: &str,
+    ) -> Result<CorePreparedUpdate, CoreUpdateError> {
+        let bytes = std::fs::read(staged_archive)
+            .map_err(|e| CoreUpdateError::new(format!("read staged archive: {e}")))?;
+        *self.prepared_bytes.lock().expect("lock bytes") = Some(bytes);
+        *self.prepared_version.lock().expect("lock version") = Some(version.to_owned());
+        Ok(CorePreparedUpdate(Arc::new(staged_archive.to_path_buf())))
+    }
+
+    fn take_last_update_error(&self) -> Option<String> {
+        None
+    }
+
+    fn cleanup_stale_staging(&self) {}
+
+    fn notify_restart_ready(&self, _prepared: CorePreparedUpdate) {
+        self.restart_notified.store(true, Ordering::SeqCst);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 3: Refresh token reuse revocation & WS SessionRevoked handling
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn e2e_auth_refresh_reuse_revocation_and_ws_session_revoked(pool: PgPool) {
+    let server = E2eServer::start(pool).await;
+    let http = Client::builder().no_proxy().build().expect("http client");
+
+    let mut alice = TestClient::spawn("alice-reuse");
+    alice.send(CoreCommand::Register {
+        server_url: server.base_url.clone(),
+        username: "alice_reuse_e2e".to_owned(),
+        display_name: "Alice Reuse".to_owned(),
+        password: "AliceReusePassword123!".to_owned(),
+        invite_code: Some(server.static_invite.clone()),
+    });
+    alice
+        .wait_for("alice authenticated + WS connected", |s| {
+            s.auth_phase == AuthPhase::Authenticated && s.ws_state == WsConnectionState::Connected
+        })
+        .await;
+
+    let raw_secret = alice
+        .secrets
+        .load_secret(SESSION_SECRET_KEY)
+        .expect("load session secret")
+        .expect("stored session present");
+    let stored: StoredSession =
+        serde_json::from_slice(&raw_secret).expect("deserialize StoredSession");
+    let stolen_refresh = stored.refresh_token.clone();
+
+    // Rotate refresh token once, then use the new access token so `new_token_used = TRUE`.
+    let rotate_resp = http
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .json(&RefreshRequest {
+            refresh_token: stolen_refresh.clone(),
+        })
+        .send()
+        .await
+        .expect("rotate refresh");
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    let rotated: AuthTokensDto = rotate_resp.json().await.expect("rotated tokens");
+
+    let me_resp = http
+        .get(format!("{}/api/v1/me", server.base_url))
+        .bearer_auth(&rotated.access_token)
+        .send()
+        .await
+        .expect("use rotated access token");
+    assert_eq!(me_resp.status(), StatusCode::OK);
+
+    // Replaying the old refresh token triggers reuse detection -> 401 SESSION_REVOKED + WS push.
+    let reuse_resp = http
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .json(&RefreshRequest {
+            refresh_token: stolen_refresh,
+        })
+        .send()
+        .await
+        .expect("replay stolen refresh");
+    assert_eq!(reuse_resp.status(), StatusCode::UNAUTHORIZED);
+    let err: ApiError = reuse_resp.json().await.expect("reuse err json");
+    assert_eq!(err.code, ErrorCode::SessionRevoked);
+
+    // CoreRuntime receives `SessionRevoked`, drops stored credentials, and transitions to LoggedOut.
+    let revoked_snap = alice
+        .wait_for("alice logged out after SessionRevoked", |s| {
+            s.auth_phase == AuthPhase::LoggedOut
+                && s.ws_state == WsConnectionState::Disconnected
+                && s.auth_error
+                    .as_deref()
+                    .is_some_and(|msg| msg.to_ascii_lowercase().contains("revoked"))
+        })
+        .await;
+    assert!(revoked_snap.me.is_none());
+    assert!(
+        alice
+            .secrets
+            .load_secret(SESSION_SECRET_KEY)
+            .expect("read secret after revoke")
+            .is_none(),
+        "revoked session must be cleared from SecretStore"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 4: Stage 2 remote audio, avatars, reliable telemetry & diagnostics
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn e2e_stage2_remote_audio_avatars_reliable_telemetry_and_diagnostics(pool: PgPool) {
+    let admin_id = seed_admin(&pool, "e2e_s2_admin", "AdminS2Pass123!").await;
+    let server = E2eServer::start(pool).await;
+    let http = Client::builder().no_proxy().build().expect("http client");
+
+    let admin_storage = Arc::new(TempFileStorage::new("e2e-s2-admin"));
+    let bob_storage = Arc::new(TempFileStorage::new("e2e-s2-bob"));
+
+    // Seed a pending crash marker for THIS server AND a foreign-server crash marker on Bob's
+    // file-backed StateStorage BEFORE login. Only the matching server's marker must be uploaded.
+    let mut crash_marker = build_pending_crash_marker(
+        "Prior crash with Bearer crash_secret_tok",
+        None,
+        None,
+        Some("panic at call_fsm.rs:99"),
+    );
+    crash_marker.server_url = Some(normalize_diagnostic_server_url(&server.base_url));
+    crash_marker.user_id = None;
+    let crash_path = pending_crash_storage_path(Uuid::new_v4());
+    let crash_bytes = encode_pending_crash_marker(&crash_marker).expect("encode crash marker");
+    bob_storage
+        .write_file(&crash_path, &crash_bytes)
+        .expect("write pending crash marker");
+
+    let mut foreign_marker = build_pending_crash_marker(
+        "Foreign server crash must stay local",
+        None,
+        None,
+        Some("other server"),
+    );
+    foreign_marker.server_url = Some("https://other-server.example".to_owned());
+    foreign_marker.user_id = None;
+    let foreign_crash_path = pending_crash_storage_path(Uuid::new_v4());
+    let foreign_bytes = encode_pending_crash_marker(&foreign_marker).expect("encode foreign");
+    bob_storage
+        .write_file(&foreign_crash_path, &foreign_bytes)
+        .expect("write foreign pending crash marker");
+
+    let fast_cfg = |label: &str| CoreRuntimeConfig {
+        call_fsm: CallFsmConfig::default(),
+        ws_backoff: BackoffPolicy {
+            base_ms: 40,
+            max_ms: 150,
+            jitter_ratio: 0.1,
+        },
+        device_label: label.to_owned(),
+        ..CoreRuntimeConfig::default()
+    };
+
+    let mut admin = TestClient::spawn_with(admin_storage, fast_cfg("admin-s2"));
+    admin.send(CoreCommand::Login {
+        server_url: server.base_url.clone(),
+        username: "e2e_s2_admin".to_owned(),
+        password: "AdminS2Pass123!".to_owned(),
+    });
+    admin
+        .wait_for("admin connected", |s| {
+            s.auth_phase == AuthPhase::Authenticated
+                && s.ws_state == WsConnectionState::Connected
+                && s.me
+                    .as_ref()
+                    .is_some_and(|u| u.id == admin_id && u.is_admin)
+        })
+        .await;
+
+    let mut bob = TestClient::spawn_with(
+        Arc::clone(&bob_storage) as Arc<dyn StateStorage>,
+        fast_cfg("bob-s2"),
+    );
+    bob.runtime
+        .set_telemetry_retry_base_delay(Duration::from_millis(120));
+    bob.send(CoreCommand::Register {
+        server_url: server.base_url.clone(),
+        username: "bob_s2_e2e".to_owned(),
+        display_name: "Bob S2".to_owned(),
+        password: "BobS2Password123!".to_owned(),
+        invite_code: Some(server.static_invite.clone()),
+    });
+    let bob_snap = bob
+        .wait_for("bob connected", |s| {
+            s.auth_phase == AuthPhase::Authenticated && s.ws_state == WsConnectionState::Connected
+        })
+        .await;
+    let bob_id = bob_snap.me.as_ref().expect("bob me").id;
+
+    // 1. Pending crash marker for this server is uploaded automatically after auth and removed,
+    //    while the foreign-server crash marker remains untouched on disk.
+    let crash_deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        if bob_storage
+            .read_file(&crash_path)
+            .expect("read pending crash")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < crash_deadline,
+            "timed out waiting for pending crash marker upload and deletion"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        bob_storage
+            .read_file(&foreign_crash_path)
+            .expect("read foreign pending crash")
+            .is_some(),
+        "crash marker from another server must never be uploaded or deleted"
+    );
+
+    // 2. Avatar upload & decode by peer.
+    let avatar_png = make_minimal_png(24, 24, false, [60, 140, 230, 255]);
+    bob.send(CoreCommand::UploadMyAvatar {
+        bytes: avatar_png,
+        filename: "bob-avatar.png".to_owned(),
+    });
+    let bob_av_snap = bob
+        .wait_for("bob avatar uploaded", |s| {
+            !s.avatar_uploading && s.me.as_ref().and_then(|u| u.avatar_hash.as_ref()).is_some()
+        })
+        .await;
+    let avatar_hash = bob_av_snap
+        .me
+        .as_ref()
+        .and_then(|u| u.avatar_hash.clone())
+        .expect("bob avatar hash");
+
+    admin.send(CoreCommand::RequestUserAvatar {
+        user_id: bob_id,
+        avatar_hash: avatar_hash.clone(),
+    });
+    let admin_av_snap = admin
+        .wait_for("admin decoded bob avatar", |s| {
+            s.avatar_images.contains_key(&(bob_id, avatar_hash.clone()))
+        })
+        .await;
+    let decoded_av = admin_av_snap
+        .avatar_images
+        .get(&(bob_id, avatar_hash))
+        .expect("decoded avatar");
+    assert!(decoded_av.w > 0 && decoded_av.h > 0);
+
+    // 3. Active DM call + AdminSetRemoteMic + local ScreenShare.
+    admin.send(CoreCommand::CreateDm {
+        peer_user_id: bob_id,
+    });
+    let dm_id = admin
+        .wait_for("DM created", |s| {
+            s.chats.iter().any(|c| c.kind == ChatKind::Dm)
+        })
+        .await
+        .chats
+        .iter()
+        .find(|c| c.kind == ChatKind::Dm)
+        .expect("dm")
+        .id;
+
+    admin.send(CoreCommand::StartCall {
+        chat_id: dm_id,
+        with_video: false,
+    });
+    let call_id = admin
+        .wait_for("admin call started", |s| {
+            s.active_call
+                .as_ref()
+                .is_some_and(|c| c.chat_id == dm_id && c.connected)
+        })
+        .await
+        .active_call
+        .expect("admin active call")
+        .call_id;
+
+    bob.wait_for("bob incoming call", |s| {
+        s.incoming_call
+            .as_ref()
+            .is_some_and(|ic| ic.call_id == call_id)
+    })
+    .await;
+    bob.send(CoreCommand::AcceptCall {
+        call_id,
+        with_video: false,
+    });
+    bob.wait_for("bob call active", |s| {
+        s.active_call
+            .as_ref()
+            .is_some_and(|c| c.call_id == call_id && c.connected && c.status == CallStatus::Active)
+    })
+    .await;
+    admin
+        .wait_for("admin call active", |s| {
+            s.active_call
+                .as_ref()
+                .is_some_and(|c| c.call_id == call_id && c.status == CallStatus::Active)
+        })
+        .await;
+
+    admin.send(CoreCommand::AdminSetRemoteMic {
+        call_id,
+        target_user_id: bob_id,
+        vad_threshold_db: Some(-36.0),
+        mic_gain: Some(1.4),
+    });
+    bob.wait_for("bob applied remote mic override", |s| {
+        (s.settings.vad_threshold - (-36.0)).abs() < 0.2 && (s.settings.mic_gain - 1.4).abs() < 0.05
+    })
+    .await;
+    assert!((bob.media.snapshot().input_gain - 1.4).abs() < 0.05);
+
+    bob.send(CoreCommand::StartScreenShare(ScreenShareConfig {
+        source_id: "monitor-1".to_owned(),
+        source_kind: ScreenSourceKind::Monitor,
+        resolution: ScreenResolution::P720,
+        fps: ScreenFrameRate::Fps30,
+        content_type: ScreenContentType::Smoothness,
+        audio_mode: ScreenAudioMode::None,
+    }));
+    bob.media.emit_event(MediaEvent::ScreenShareStarted {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        audio_active: false,
+    });
+    bob.wait_for("bob screen sharing active", |s| {
+        s.active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_some()
+    })
+    .await;
+
+    // 4. Reliable telemetry: inject 503 on `/api/v1/telemetry`, verify disk queue persistence,
+    //    restore server, wait for real backoff retry / LeaveCall flush, and verify events in admin API.
+    let bob_queue_path = telemetry_queue_storage_path(&server.base_url, bob_id);
+    server.fail_telemetry.store(true, Ordering::SeqCst);
+    bob.media
+        .emit_event(MediaEvent::Error("ice_timeout".to_owned()));
+
+    let queue_deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let persisted_queue = loop {
+        if let Some(bytes) = bob_storage
+            .read_file(&bob_queue_path)
+            .expect("read telemetry queue")
+            && !bytes.is_empty()
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains(&call_id.to_string()) {
+                break text.into_owned();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < queue_deadline,
+            "timed out waiting for failed telemetry batch to persist to {bob_queue_path}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(persisted_queue.contains("rtc_error"));
+
+    // Restore `/api/v1/telemetry`, wait past short test backoff, and leave call.
+    server.fail_telemetry.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bob.send(CoreCommand::LeaveCall);
+    bob.wait_for("bob left call", |s| s.active_call.is_none())
+        .await;
+    admin.send(CoreCommand::LeaveCall);
+    admin
+        .wait_for("admin left call", |s| s.active_call.is_none())
+        .await;
+
+    // 5. Manual diagnostic report via `CoreCommand::SendDiagnosticLog`.
+    bob.send(CoreCommand::SendDiagnosticLog {
+        summary: Some("E2E manual diagnostic bundle".to_owned()),
+        log_excerpt: Some("diagnostic line with Bearer secret_e2e_tok".to_owned()),
+    });
+    let diag_snap = bob
+        .wait_for("manual diagnostic report sent", |s| {
+            matches!(
+                s.diagnostic_report_status,
+                DiagnosticReportStatus::Sent { .. }
+            )
+        })
+        .await;
+    let manual_report_id = match diag_snap.diagnostic_report_status {
+        DiagnosticReportStatus::Sent { report_id } => report_id,
+        other => panic!("expected DiagnosticReportStatus::Sent, got {other:?}"),
+    };
+
+    // Verify telemetry events and both diagnostic reports through admin HTTP endpoints.
+    let admin_auth: AuthResponse = http
+        .post(format!("{}/api/v1/auth/login", server.base_url))
+        .json(&LoginRequest {
+            username: "e2e_s2_admin".to_owned(),
+            password: "AdminS2Pass123!".to_owned(),
+            device_label: "admin-verifier".to_owned(),
+        })
+        .send()
+        .await
+        .expect("admin http login")
+        .json()
+        .await
+        .expect("admin http login json");
+
+    let tel_deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let tel_events = loop {
+        let resp: AdminTelemetryEventsResponse = http
+            .get(format!(
+                "{}/api/v1/admin/telemetry/events?call_id={call_id}",
+                server.base_url
+            ))
+            .bearer_auth(&admin_auth.tokens.access_token)
+            .send()
+            .await
+            .expect("admin telemetry events")
+            .json()
+            .await
+            .expect("admin telemetry events json");
+        if resp.events.iter().any(|e| e.kind == "rtc_error")
+            && resp.events.iter().any(|e| e.kind == "call_ended")
+        {
+            break resp.events;
+        }
+        assert!(
+            tokio::time::Instant::now() < tel_deadline,
+            "timed out waiting for recovered telemetry batch to reach server; got {:?}",
+            resp.events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(tel_events.iter().all(|e| e.call_id == Some(call_id)));
+
+    let diag_list: AdminDiagnosticReportsResponse = http
+        .get(format!("{}/api/v1/admin/diagnostics", server.base_url))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("admin diagnostics list")
+        .json()
+        .await
+        .expect("admin diagnostics list json");
+    assert!(
+        diag_list
+            .reports
+            .iter()
+            .any(|r| r.kind == DiagnosticReportKind::Crash && r.user_id == bob_id),
+        "auto-uploaded crash report should appear in admin diagnostics"
+    );
+    assert!(
+        diag_list
+            .reports
+            .iter()
+            .any(|r| r.id == manual_report_id && r.kind == DiagnosticReportKind::ManualBundle),
+        "manual diagnostic report should appear in admin diagnostics"
+    );
+
+    let detail: AdminDiagnosticReportDetailDto = http
+        .get(format!(
+            "{}/api/v1/admin/diagnostics/{manual_report_id}",
+            server.base_url
+        ))
+        .bearer_auth(&admin_auth.tokens.access_token)
+        .send()
+        .await
+        .expect("admin diagnostic detail")
+        .json()
+        .await
+        .expect("admin diagnostic detail json");
+    assert!(!detail.log_excerpt.contains("secret_e2e_tok"));
+    assert!(detail.log_excerpt.contains("[REDACTED]"));
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 5: Auto-update end-to-end (`CoreRuntime` -> real `rudis-server`)
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn e2e_auto_update_core_to_server(pool: PgPool) {
+    let releases_dir = std::env::temp_dir().join(format!("rudis-e2e-releases-{}", Uuid::new_v4()));
+    let staging_dir = std::env::temp_dir().join(format!("rudis-e2e-staging-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&releases_dir).expect("create releases_dir");
+
+    let target_platform = current_target_platform();
+    let artifact_name = format!("Rudis-9.9.9-{target_platform}.zip");
+    let artifact_bytes = b"rudis-e2e-update-archive-payload-9.9.9";
+    std::fs::write(releases_dir.join(&artifact_name), artifact_bytes).expect("write artifact");
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        target_platform.clone(),
+        UpdateTargetDto {
+            url: format!("/api/v1/updates/artifacts/{artifact_name}"),
+            sha256: sha256_hex(artifact_bytes),
+            size_bytes: artifact_bytes.len() as u64,
+            installer_url: None,
+            installer_sha256: None,
+            installer_size_bytes: None,
+        },
+    );
+    let manifest = UpdateManifestDto {
+        schema_version: 1,
+        version: AppVersion::new(9, 9, 9),
+        min_supported_version: Some(AppVersion::new(0, 1, 0)),
+        published_at: None,
+        release_notes: Some("E2E Release 9.9.9".to_owned()),
+        targets,
+    };
+    std::fs::write(
+        releases_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest.json");
+
+    let server = E2eServer::start_with_releases(pool, Some(releases_dir.clone())).await;
+    let installer = Arc::new(TestUpdateInstaller::new(staging_dir.clone()));
+
+    let config = CoreRuntimeConfig {
+        call_fsm: CallFsmConfig::default(),
+        ws_backoff: BackoffPolicy {
+            base_ms: 40,
+            max_ms: 150,
+            jitter_ratio: 0.1,
+        },
+        device_label: "updater-e2e".to_owned(),
+        default_server_url: Some(server.base_url.clone()),
+        current_version: AppVersion::new(0, 1, 0),
+        target_platform,
+        update_installer: Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+    };
+    let mut client = TestClient::spawn_with(Arc::new(InMemoryStorage::new()), config);
+
+    client
+        .wait_for("update 9.9.9 offered from real server", |s| {
+            matches!(
+                &s.update,
+                UpdateUiState::Available { info, dismissed: false } if info.latest_version == "9.9.9"
+            )
+        })
+        .await;
+
+    client.send(CoreCommand::StartUpdateDownload);
+    client
+        .wait_for(
+            "update 9.9.9 downloaded, verified, and ready to restart",
+            |s| {
+                matches!(
+                    &s.update,
+                    UpdateUiState::ReadyToRestart { info } if info.latest_version == "9.9.9"
+                )
+            },
+        )
+        .await;
+
+    assert!(installer.restart_notified.load(Ordering::SeqCst));
+    assert_eq!(
+        installer
+            .prepared_version
+            .lock()
+            .expect("lock version")
+            .as_deref(),
+        Some("9.9.9")
+    );
+    assert_eq!(
+        installer
+            .prepared_bytes
+            .lock()
+            .expect("lock bytes")
+            .as_deref(),
+        Some(artifact_bytes.as_slice())
+    );
+
+    let _ = std::fs::remove_dir_all(&releases_dir);
+    let _ = std::fs::remove_dir_all(&staging_dir);
 }

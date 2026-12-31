@@ -3,6 +3,11 @@
 
 port: 7880
 
+logging:
+  json: true
+  level: info
+  pion_level: warn
+
 # Leave bind_addresses unset (default 0.0.0.0) under network_mode: host so LiveKit
 # accepts HAProxy TURN traffic (10.10.10.16:5349) and Incus RTC proxy traffic
 # (10.10.10.16:7881/7882) and starts even before the Docker bridge is up.

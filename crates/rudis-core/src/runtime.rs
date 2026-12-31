@@ -5,6 +5,7 @@
 //! state changes or a media event / video frame arrives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,12 +15,13 @@ use chrono::Utc;
 use rudis_proto::{
     AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, CALL_TELEMETRY_MAX_RTT_MS,
     ChatDto, ClientWsFrame, CreateDmRequest, CreateGroupRequest, DependencyStatus,
-    EditMessageRequest, GuestLoginRequest, LinkPreviewDto, LoginRequest, MIC_GAIN_MAX,
-    MIC_GAIN_MIN, MarkReadRequest, MessageDto, MessagesPageResponse, MessagesQuery,
-    MuteChatRequest, RegisterRequest, SearchMessagesQuery, SendMessageRequest, ServerWsFrame,
-    TelemetryEventKind, UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest,
-    UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB,
-    VAD_THRESHOLD_MIN_DB, mic_gain_to_permille, vad_db_to_tenths,
+    DiagnosticReportKind, DiagnosticReportRequest, EditMessageRequest, GuestLoginRequest,
+    LinkPreviewDto, LoginRequest, MIC_GAIN_MAX, MIC_GAIN_MIN, MarkReadRequest, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest, SearchMessagesQuery,
+    SendMessageRequest, ServerWsFrame, TelemetryBatchRequest, TelemetryEventKind,
+    UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest,
+    UpdateRemoteAudioResponse, UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB,
+    mic_gain_to_permille, vad_db_to_tenths,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -33,12 +35,21 @@ use crate::call_fsm::{
     CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, sanitize_audio_gain,
     sanitize_vad_threshold,
 };
+use crate::diagnostics::{
+    DEFAULT_DIAGNOSTIC_LOG_BYTES, DEFAULT_DIAGNOSTIC_LOG_LINES, PENDING_CRASH_DIR,
+    build_pending_crash_marker, decode_pending_crash_marker, detect_os_version,
+    encode_pending_crash_marker, is_pending_crash_path, normalize_diagnostic_server_url,
+    pending_crash_storage_path, pending_crash_to_report_request, read_tail_sanitized_log,
+    sanitize_diagnostic_summary, sanitize_diagnostic_text, set_active_diagnostic_context,
+    truncate_utf8_tail,
+};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::telemetry::{
-    PipelineTelemetryTracker, ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL,
-    TelemetryCollector, classify_screen_share_stop_reason, normalize_rtc_error_code,
-    normalize_ws_error_code, screen_audio_fallback_code, screen_share_failed_code,
+    DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_TELEMETRY_BATCH_SIZE, PipelineTelemetryTracker,
+    ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
+    classify_screen_share_stop_reason, normalize_rtc_error_code, normalize_ws_error_code,
+    screen_audio_fallback_code, screen_share_failed_code,
 };
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
@@ -48,7 +59,7 @@ use crate::traits::{
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, OutboxStatus, WsConnectionState,
+    CoreCommand, DiagnosticReportStatus, OutboxStatus, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -283,6 +294,7 @@ pub struct CoreRuntime {
     waker: Arc<dyn UiWaker>,
     render_telemetry: Arc<SharedRenderTelemetry>,
     client_log_path: Arc<Mutex<Option<String>>>,
+    telemetry_retry_base_delay: Arc<Mutex<Duration>>,
     meta_notify_tx: mpsc::UnboundedSender<()>,
     worker_thread: Option<thread::JoinHandle<()>>,
 }
@@ -338,11 +350,13 @@ impl CoreRuntime {
         let (meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
         let render_telemetry = Arc::new(SharedRenderTelemetry::default());
         let client_log_path = Arc::new(Mutex::new(None));
+        let telemetry_retry_base_delay = Arc::new(Mutex::new(DEFAULT_TELEMETRY_RETRY_BASE_DELAY));
 
         let worker_media = Arc::clone(&media);
         let worker_waker = Arc::clone(&waker);
         let worker_render_telemetry = Arc::clone(&render_telemetry);
         let worker_client_log_path = Arc::clone(&client_log_path);
+        let worker_telemetry_retry_base_delay = Arc::clone(&telemetry_retry_base_delay);
 
         let handle = thread::Builder::new()
             .name("rudis-core".to_string())
@@ -367,6 +381,7 @@ impl CoreRuntime {
                             cmd_rx,
                             render_telemetry: worker_render_telemetry,
                             client_log_path: worker_client_log_path,
+                            telemetry_retry_base_delay: worker_telemetry_retry_base_delay,
                             meta_notify_rx,
                         },
                         config,
@@ -384,6 +399,7 @@ impl CoreRuntime {
             waker,
             render_telemetry,
             client_log_path,
+            telemetry_retry_base_delay,
             meta_notify_tx,
             worker_thread: Some(handle),
         })
@@ -400,6 +416,15 @@ impl CoreRuntime {
             .client_log_path
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = path;
+        let _ = self.meta_notify_tx.send(());
+    }
+
+    /// Overrides the base exponential retry backoff delay for failed telemetry batches.
+    pub fn set_telemetry_retry_base_delay(&self, delay: Duration) {
+        *self
+            .telemetry_retry_base_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delay;
         let _ = self.meta_notify_tx.send(());
     }
 
@@ -465,10 +490,23 @@ struct WorkerDeps {
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
     render_telemetry: Arc<SharedRenderTelemetry>,
     client_log_path: Arc<Mutex<Option<String>>>,
+    telemetry_retry_base_delay: Arc<Mutex<Duration>>,
     meta_notify_rx: mpsc::UnboundedReceiver<()>,
 }
 
 type LinkPreviewFetchMsg = (u64, Vec<String>, Result<Vec<LinkPreviewDto>, ()>);
+
+struct TelemetryFlushOutcome {
+    session_epoch: u64,
+    generation: u64,
+    batch_len: usize,
+    result: Result<(), (String, bool)>,
+}
+
+struct DiagnosticReportOutcome {
+    session_epoch: u64,
+    result: Result<i64, String>,
+}
 
 struct CoreWorker {
     state: AppState,
@@ -508,8 +546,15 @@ struct CoreWorker {
     update: UpdateWorkerState,
     picker: PickerWorkerState,
     session_epoch: u64,
+    active_telemetry_scope: Option<(String, Uuid)>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
+    telemetry_flush_tx: mpsc::UnboundedSender<TelemetryFlushOutcome>,
+    telemetry_flush_rx: mpsc::UnboundedReceiver<TelemetryFlushOutcome>,
+    telemetry_retry_base_delay: Arc<Mutex<Duration>>,
+    in_flight_crash_markers: Arc<Mutex<HashSet<String>>>,
+    diag_report_tx: mpsc::UnboundedSender<DiagnosticReportOutcome>,
+    diag_report_rx: mpsc::UnboundedReceiver<DiagnosticReportOutcome>,
     render_telemetry: Arc<SharedRenderTelemetry>,
     client_log_path: Arc<Mutex<Option<String>>>,
     meta_notify_rx: mpsc::UnboundedReceiver<()>,
@@ -528,8 +573,15 @@ impl CoreWorker {
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
         let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
         let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
+        let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
+        let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
-        let telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
+        let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
+        let retry_base_delay = *deps
+            .telemetry_retry_base_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        telemetry.set_retry_base_delay(retry_base_delay);
         let call_fsm = CallFsm::with_config(config.call_fsm);
         Self {
             state,
@@ -569,8 +621,15 @@ impl CoreWorker {
             update: UpdateWorkerState::new(),
             picker: PickerWorkerState::new(),
             session_epoch: 0,
+            active_telemetry_scope: None,
             telemetry,
             telemetry_flush_deadline: None,
+            telemetry_flush_tx,
+            telemetry_flush_rx,
+            telemetry_retry_base_delay: deps.telemetry_retry_base_delay,
+            in_flight_crash_markers: Arc::new(Mutex::new(HashSet::new())),
+            diag_report_tx,
+            diag_report_rx,
             render_telemetry: deps.render_telemetry,
             client_log_path: deps.client_log_path,
             meta_notify_rx: deps.meta_notify_rx,
@@ -591,11 +650,27 @@ impl CoreWorker {
         self.remote_audio_queue.clear();
     }
 
+    fn save_telemetry_for_active_scope(&self) {
+        if let Some((server_url, user_id)) = self.active_telemetry_scope.as_ref() {
+            self.telemetry
+                .save_persisted_for(self.storage.as_ref(), server_url, *user_id);
+        }
+    }
+
+    fn reset_telemetry_for_session_change(&mut self) {
+        self.save_telemetry_for_active_scope();
+        self.telemetry.reset_for_session_change();
+        self.active_telemetry_scope = None;
+        self.telemetry_flush_deadline = None;
+        set_active_diagnostic_context(None, None);
+    }
+
     async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
 
         if !self.run_startup_sequence(&mut shutdown_rx).await {
+            self.reset_telemetry_for_session_change();
             self.update.shutdown();
             return;
         }
@@ -645,6 +720,11 @@ impl CoreWorker {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
+                        let next_delay = *self
+                            .telemetry_retry_base_delay
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        self.telemetry.set_retry_base_delay(next_delay);
                         self.commit();
                     }
                 }
@@ -653,6 +733,22 @@ impl CoreWorker {
                         && ev.session_epoch == self.session_epoch
                     {
                         self.handle_remote_audio_result(ev);
+                    }
+                }
+                maybe_telemetry_outcome = self.telemetry_flush_rx.recv() => {
+                    if let Some(outcome) = maybe_telemetry_outcome {
+                        self.handle_telemetry_flush_outcome(outcome);
+                    }
+                }
+                maybe_diag_outcome = self.diag_report_rx.recv() => {
+                    if let Some(outcome) = maybe_diag_outcome
+                        && outcome.session_epoch == self.session_epoch
+                    {
+                        self.state.diagnostic_report_status = match outcome.result {
+                            Ok(report_id) => DiagnosticReportStatus::Sent { report_id },
+                            Err(err) => DiagnosticReportStatus::Failed(err),
+                        };
+                        self.commit();
                     }
                 }
                 maybe_update_ev = self.update.bg_event_rx.recv() => {
@@ -818,35 +914,44 @@ impl CoreWorker {
         if self.state.auth_phase == AuthPhase::Authenticated
             && let Some(http) = self.http.clone()
         {
-            if self.state.active_call.is_some() {
+            if let Some(active) = self.state.active_call.as_ref() {
                 let quality = &self.state.connection_quality;
-                self.telemetry.record_call_ended(
+                self.telemetry.record_call_ended_with_context(
                     quality.rtt_ms,
                     quality.jitter_ms,
                     quality.rtt_ms.map(|_| quality.loss_pct),
+                    Some(active.call_id),
+                    None,
                 );
             }
-            if let Some(batch) = self.telemetry.take_batch() {
+            if let Some((generation, events)) = self.telemetry.take_batch() {
+                let batch = TelemetryBatchRequest { events };
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(800),
                     http.send_telemetry_batch(&batch),
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => {
+                        let _ = self.telemetry.on_batch_sent(generation);
+                    }
                     Ok(Err(err)) => {
                         tracing::debug!(
                             error = %err,
                             "failed to flush telemetry batch on shutdown"
                         );
+                        let _ = self
+                            .telemetry
+                            .requeue_failed_batch(generation, !is_permanent_ingest_error(&err));
                     }
                     Err(_) => {
                         tracing::debug!("timed out flushing telemetry batch on shutdown");
+                        let _ = self.telemetry.requeue_failed_batch(generation, true);
                     }
                 }
             }
         }
-        self.telemetry.clear();
+        self.reset_telemetry_for_session_change();
         self.remote_audio_queue.clear();
 
         self.update.shutdown();
@@ -921,31 +1026,114 @@ impl CoreWorker {
     fn schedule_telemetry_flush(&mut self) {
         if self.http.is_some()
             && !self.telemetry.is_empty()
+            && !self.telemetry.is_in_flight()
             && self.telemetry_flush_deadline.is_none()
         {
-            self.telemetry_flush_deadline =
-                Some(tokio::time::Instant::now() + TELEMETRY_FLUSH_INTERVAL);
+            let now = Instant::now();
+            let target = match self.telemetry.next_retry_at() {
+                Some(retry_at) if retry_at > now => tokio::time::Instant::from_std(retry_at),
+                _ => tokio::time::Instant::now() + TELEMETRY_FLUSH_INTERVAL,
+            };
+            self.telemetry_flush_deadline = Some(target);
         }
     }
 
     fn flush_telemetry(&mut self) {
-        self.telemetry_flush_deadline = None;
         let Some(http) = self.http.clone() else {
+            self.telemetry_flush_deadline = None;
             return;
         };
         self.flush_telemetry_with(http);
     }
 
     fn flush_telemetry_with(&mut self, http: HttpClient) {
+        if let Some(retry_at) = self.telemetry.next_retry_at()
+            && retry_at > Instant::now()
+        {
+            self.telemetry_flush_deadline = Some(tokio::time::Instant::from_std(retry_at));
+            return;
+        }
         self.telemetry_flush_deadline = None;
-        let Some(batch) = self.telemetry.take_batch() else {
+        let Some((generation, events)) = self.telemetry.take_batch() else {
             return;
         };
+        let batch_len = events.len();
+        let batch = TelemetryBatchRequest { events };
+        let tx = self.telemetry_flush_tx.clone();
+        let session_epoch = self.session_epoch;
         tokio::spawn(async move {
-            if let Err(err) = http.send_telemetry_batch(&batch).await {
-                tracing::debug!(error = %err, "failed to send telemetry batch");
-            }
+            let result = http
+                .send_telemetry_batch(&batch)
+                .await
+                .map(|_| ())
+                .map_err(|err| (err.to_string(), !is_permanent_ingest_error(&err)));
+            let _ = tx.send(TelemetryFlushOutcome {
+                session_epoch,
+                generation,
+                batch_len,
+                result,
+            });
         });
+    }
+
+    fn handle_telemetry_flush_outcome(&mut self, outcome: TelemetryFlushOutcome) {
+        if outcome.session_epoch != self.session_epoch
+            || !self.telemetry.is_in_flight_generation(outcome.generation)
+        {
+            return;
+        }
+        match outcome.result {
+            Ok(()) => {
+                if !self.telemetry.on_batch_sent(outcome.generation) {
+                    return;
+                }
+                self.save_telemetry_for_active_scope();
+                if !self.telemetry.is_empty() && self.http.is_some() {
+                    if self.telemetry.len() >= MAX_TELEMETRY_BATCH_SIZE {
+                        self.flush_telemetry();
+                    } else {
+                        self.schedule_telemetry_flush();
+                    }
+                }
+            }
+            Err((err, retryable)) => {
+                if retryable {
+                    tracing::debug!(
+                        error = %err,
+                        count = outcome.batch_len,
+                        generation = outcome.generation,
+                        "failed to send telemetry batch; requeueing with backoff"
+                    );
+                } else {
+                    tracing::warn!(
+                        error = %err,
+                        count = outcome.batch_len,
+                        generation = outcome.generation,
+                        "server permanently rejected telemetry batch; dropping"
+                    );
+                }
+                let backoff = self
+                    .telemetry
+                    .requeue_failed_batch(outcome.generation, retryable);
+                self.save_telemetry_for_active_scope();
+                if self.http.is_some() && !self.telemetry.is_empty() {
+                    if let Some(delay) = backoff {
+                        let deadline = self
+                            .telemetry
+                            .next_retry_at()
+                            .map(tokio::time::Instant::from_std)
+                            .unwrap_or_else(|| tokio::time::Instant::now() + delay);
+                        self.telemetry_flush_deadline = Some(deadline);
+                    } else if !retryable {
+                        if self.telemetry.len() >= MAX_TELEMETRY_BATCH_SIZE {
+                            self.flush_telemetry();
+                        } else {
+                            self.schedule_telemetry_flush();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn capture_call_telemetry_state(&self) -> (Option<Uuid>, ConnectionQuality) {
@@ -1133,29 +1321,316 @@ impl CoreWorker {
                 self.devices_dirty = true;
             }
             self.reset_call_telemetry_runtime_state();
-            self.record_call_ended_telemetry(last_quality);
+            self.record_call_ended_telemetry(Some(old_id), last_quality);
         }
     }
 
-    fn record_call_ended_telemetry(&mut self, quality: &ConnectionQuality) {
-        self.telemetry.record_call_ended(
+    fn record_call_ended_telemetry(&mut self, call_id: Option<Uuid>, quality: &ConnectionQuality) {
+        self.telemetry.record_call_ended_with_context(
             quality.rtt_ms,
             quality.jitter_ms,
             quality.rtt_ms.map(|_| quality.loss_pct),
+            call_id,
+            None,
         );
         self.flush_telemetry();
     }
 
-    fn record_ws_error(&mut self, code: &str) {
-        self.telemetry
-            .record_error(TelemetryEventKind::WsError, code);
+    fn record_ws_error(&mut self, code: &str, detail: Option<&str>) {
+        self.telemetry.record_error_with_context(
+            TelemetryEventKind::WsError,
+            code,
+            self.state.active_call.as_ref().map(|c| c.call_id),
+            detail,
+            None,
+        );
         self.flush_telemetry();
     }
 
-    fn record_rtc_error(&mut self, code: &str) {
-        self.telemetry
-            .record_error(TelemetryEventKind::RtcError, code);
+    fn record_rtc_error(
+        &mut self,
+        code: &str,
+        call_id: Option<Uuid>,
+        detail: Option<&str>,
+        metrics_json: Option<serde_json::Value>,
+    ) {
+        self.telemetry.record_error_with_context(
+            TelemetryEventKind::RtcError,
+            code,
+            call_id,
+            detail,
+            metrics_json,
+        );
         self.flush_telemetry();
+    }
+
+    pub(super) fn record_update_error(
+        &mut self,
+        code: &str,
+        detail: &str,
+        metrics_json: Option<serde_json::Value>,
+    ) {
+        self.telemetry.record_error_with_context(
+            TelemetryEventKind::UpdateError,
+            code,
+            None,
+            Some(detail),
+            metrics_json,
+        );
+        if self.http.is_some() && self.state.auth_phase == AuthPhase::Authenticated {
+            self.flush_telemetry();
+        } else {
+            self.save_telemetry_for_active_scope();
+        }
+    }
+
+    fn maybe_dispatch_pending_crash_report(&self, http: HttpClient) {
+        if !self.state.settings.telemetry_enabled {
+            return;
+        }
+        let Some(current_user_id) = self.state.me.as_ref().map(|u| u.id) else {
+            return;
+        };
+        let current_server_url = normalize_diagnostic_server_url(&authed_server_url(&http));
+        if current_server_url.is_empty() {
+            return;
+        }
+
+        let entries = match self.storage.list_files(PENDING_CRASH_DIR) {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to list pending crash markers");
+                return;
+            }
+        };
+        let mut paths: Vec<String> = entries
+            .into_iter()
+            .map(|e| e.rel_path)
+            .filter(|p| is_pending_crash_path(p))
+            .collect();
+        paths.sort();
+        paths.dedup();
+
+        for rel_path in paths {
+            let Ok(Some(bytes)) = self.storage.read_file(&rel_path) else {
+                continue;
+            };
+            let Some(marker) = decode_pending_crash_marker(&bytes) else {
+                tracing::warn!(path = %rel_path, "removing corrupt pending crash marker");
+                let _ = self.storage.delete_file(&rel_path);
+                continue;
+            };
+            let Some(marker_server_url) = marker
+                .server_url
+                .as_deref()
+                .map(normalize_diagnostic_server_url)
+                .filter(|s| !s.is_empty())
+            else {
+                tracing::debug!(
+                    path = %rel_path,
+                    "skipping pending crash marker without confirmed server_url"
+                );
+                continue;
+            };
+            if marker_server_url != current_server_url {
+                continue;
+            }
+            if let Some(marker_user_id) = marker.user_id
+                && marker_user_id != current_user_id
+            {
+                continue;
+            }
+
+            {
+                let mut in_flight = self
+                    .in_flight_crash_markers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !in_flight.insert(rel_path.clone()) {
+                    continue;
+                }
+            }
+
+            let req = pending_crash_to_report_request(marker);
+            let storage = Arc::clone(&self.storage);
+            let http = http.clone();
+            let in_flight = Arc::clone(&self.in_flight_crash_markers);
+            tokio::spawn(async move {
+                match http.send_diagnostic_report(&req).await {
+                    Ok(resp) => {
+                        tracing::info!(
+                            report_id = resp.id,
+                            path = %rel_path,
+                            "uploaded pending crash report"
+                        );
+                        let _ = storage.delete_file(&rel_path);
+                    }
+                    Err(err) if is_permanent_ingest_error(&err) => {
+                        tracing::warn!(
+                            error = %err,
+                            path = %rel_path,
+                            "dropping malformed pending crash marker rejected by server"
+                        );
+                        let _ = storage.delete_file(&rel_path);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            path = %rel_path,
+                            "failed to upload pending crash report; keeping marker for next login"
+                        );
+                    }
+                }
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&rel_path);
+            });
+        }
+    }
+
+    fn dispatch_media_worker_crash_report(&self, reason: &str, call_id: Option<Uuid>) {
+        if !self.state.settings.telemetry_enabled {
+            return;
+        }
+        let log_path = self
+            .client_log_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(PathBuf::from);
+        let summary = format!("Media worker crash: {reason}");
+        let storage = Arc::clone(&self.storage);
+        let authed_http = (self.state.auth_phase == AuthPhase::Authenticated)
+            .then(|| self.http.clone())
+            .flatten();
+        let (scope_server_url, scope_user_id) = match self.active_telemetry_scope.as_ref() {
+            Some((url, uid)) => (Some(url.clone()), Some(*uid)),
+            None => (None, None),
+        };
+
+        tokio::spawn(async move {
+            let mut marker = tokio::task::spawn_blocking(move || {
+                build_pending_crash_marker(&summary, log_path.as_deref(), call_id, None)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                build_pending_crash_marker("Media worker crash", None, call_id, None)
+            });
+            marker.server_url = scope_server_url;
+            marker.user_id = scope_user_id;
+
+            if let Some(http) = authed_http {
+                let req = pending_crash_to_report_request(marker.clone());
+                match http.send_diagnostic_report(&req).await {
+                    Ok(resp) => {
+                        tracing::info!(report_id = resp.id, "uploaded media worker crash report");
+                        return;
+                    }
+                    Err(err) if is_permanent_ingest_error(&err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "dropping media worker crash report permanently rejected by server"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to upload media worker crash report; persisting pending marker"
+                        );
+                    }
+                }
+            }
+
+            if marker.server_url.is_some()
+                && let Ok(bytes) = encode_pending_crash_marker(&marker)
+            {
+                let path = pending_crash_storage_path(Uuid::new_v4());
+                let _ = storage.write_file(&path, &bytes);
+            }
+        });
+    }
+
+    fn handle_send_diagnostic_log(&mut self, summary: Option<String>, log_excerpt: Option<String>) {
+        if matches!(
+            self.state.diagnostic_report_status,
+            DiagnosticReportStatus::Sending
+        ) {
+            return;
+        }
+        let Some(http) = self
+            .http
+            .clone()
+            .filter(|_| self.state.auth_phase == AuthPhase::Authenticated)
+        else {
+            self.state.diagnostic_report_status =
+                DiagnosticReportStatus::Failed("Требуется авторизация".to_owned());
+            self.commit();
+            return;
+        };
+
+        self.state.diagnostic_report_status = DiagnosticReportStatus::Sending;
+        self.commit();
+
+        let session_epoch = self.session_epoch;
+        let call_id = self.state.active_call.as_ref().map(|c| c.call_id);
+        let log_path = self
+            .client_log_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(PathBuf::from);
+        let tx = self.diag_report_tx.clone();
+        let ws_state_str = format!("{:?}", self.state.ws_state);
+
+        tokio::spawn(async move {
+            let excerpt = match log_excerpt {
+                Some(raw) => {
+                    let sanitized = sanitize_diagnostic_text(&raw);
+                    truncate_utf8_tail(&sanitized, DEFAULT_DIAGNOSTIC_LOG_BYTES).to_owned()
+                }
+                None => match log_path {
+                    Some(path) => tokio::task::spawn_blocking(move || {
+                        read_tail_sanitized_log(
+                            &path,
+                            DEFAULT_DIAGNOSTIC_LOG_LINES,
+                            DEFAULT_DIAGNOSTIC_LOG_BYTES,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default(),
+                    None => String::new(),
+                },
+            };
+            let clean_summary = sanitize_diagnostic_summary(
+                summary.as_deref().unwrap_or(""),
+                "Ручная отправка диагностического лога",
+            );
+            let req = DiagnosticReportRequest {
+                kind: DiagnosticReportKind::ManualBundle,
+                occurred_at: Utc::now(),
+                client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                platform: Some(std::env::consts::OS.to_owned()),
+                os_version: Some(detect_os_version()),
+                call_id,
+                summary: clean_summary,
+                log_excerpt: excerpt,
+                metadata_json: Some(serde_json::json!({
+                    "arch": std::env::consts::ARCH,
+                    "ws_state": ws_state_str,
+                })),
+            };
+            let result = http
+                .send_diagnostic_report(&req)
+                .await
+                .map(|resp| resp.id)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(DiagnosticReportOutcome {
+                session_epoch,
+                result,
+            });
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1253,13 +1728,13 @@ impl CoreWorker {
                 self.sync_unread_badge();
             }
             WsSyncEvent::ResyncError(err) => {
-                self.record_ws_error("ws_resync_failed");
+                self.record_ws_error("ws_resync_failed", Some(&err));
                 self.state
                     .apply_ws_sync_event(WsSyncEvent::ResyncError(err));
             }
             WsSyncEvent::ProtocolError(err) => {
                 let code = normalize_ws_error_code(&err);
-                self.record_ws_error(code);
+                self.record_ws_error(code, Some(&err));
                 self.state
                     .apply_ws_sync_event(WsSyncEvent::ProtocolError(err));
             }
@@ -1270,7 +1745,7 @@ impl CoreWorker {
                 self.state
                     .apply_ws_sync_event(WsSyncEvent::StateChanged(next_state));
                 if unexpected_drop {
-                    self.record_ws_error("ws_reconnecting");
+                    self.record_ws_error("ws_reconnecting", None);
                 }
             }
             other => self.state.apply_ws_sync_event(other),
@@ -1408,6 +1883,21 @@ impl CoreWorker {
                     audio_active,
                     "local screen share started"
                 );
+                if can_record_telemetry {
+                    self.telemetry.record_screen_share_event(
+                        prev_call_id,
+                        None,
+                        Some("started"),
+                        Some(serde_json::json!({
+                            "event": "started",
+                            "width": width,
+                            "height": height,
+                            "fps": fps,
+                            "audio_active": audio_active,
+                        })),
+                    );
+                    self.schedule_telemetry_flush();
+                }
             }
             MediaEvent::ScreenShareUpdated {
                 width,
@@ -1433,7 +1923,13 @@ impl CoreWorker {
                     "local screen share audio fallback"
                 );
                 if can_record_telemetry {
-                    self.record_rtc_error(code);
+                    self.telemetry.record_screen_share_event(
+                        prev_call_id,
+                        Some(code),
+                        Some(reason.as_str()),
+                        Some(serde_json::json!({ "event": "audio_unavailable" })),
+                    );
+                    self.flush_telemetry();
                 }
             }
             MediaEvent::ScreenShareStopped { reason } => {
@@ -1446,7 +1942,16 @@ impl CoreWorker {
                         "local screen share ended abnormally"
                     );
                     if can_record_telemetry {
-                        self.record_rtc_error(code);
+                        self.telemetry.record_screen_share_event(
+                            prev_call_id,
+                            Some(code),
+                            reason.as_deref(),
+                            Some(serde_json::json!({
+                                "event": "stopped",
+                                "abnormal": true,
+                            })),
+                        );
+                        self.flush_telemetry();
                     }
                 } else {
                     tracing::info!(
@@ -1454,22 +1959,70 @@ impl CoreWorker {
                         reason = ?reason,
                         "local screen share ended"
                     );
+                    if can_record_telemetry {
+                        self.telemetry.record_screen_share_event(
+                            prev_call_id,
+                            None,
+                            reason.as_deref().or(Some("stopped")),
+                            Some(serde_json::json!({
+                                "event": "stopped",
+                                "abnormal": false,
+                            })),
+                        );
+                        self.schedule_telemetry_flush();
+                    }
                 }
+            }
+            MediaEvent::AudioInputSwitched(applied) if can_record_telemetry => {
+                self.telemetry.record_app_lifecycle(
+                    prev_call_id,
+                    Some("audio_input_switched"),
+                    Some(serde_json::json!({
+                        "direction": "input",
+                        "backend": device_backend_label(applied.as_deref()),
+                        "is_default": applied.is_none(),
+                    })),
+                );
+                self.schedule_telemetry_flush();
+            }
+            MediaEvent::AudioOutputSwitched(applied) if can_record_telemetry => {
+                self.telemetry.record_app_lifecycle(
+                    prev_call_id,
+                    Some("audio_output_switched"),
+                    Some(serde_json::json!({
+                        "direction": "output",
+                        "backend": device_backend_label(applied.as_deref()),
+                        "is_default": applied.is_none(),
+                    })),
+                );
+                self.schedule_telemetry_flush();
             }
             MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
                 jitter_ms,
                 loss_pct,
+                transport,
+                screen_codec,
+                screen_hw_encoder,
                 screen_bitrate_kbps,
-                ..
             } => {
-                if can_record_telemetry
-                    && had_active_call
-                    && self
-                        .telemetry
-                        .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct)
-                {
-                    self.schedule_telemetry_flush();
+                if can_record_telemetry && had_active_call {
+                    let metrics = build_call_sample_metrics(
+                        transport,
+                        screen_codec.as_deref(),
+                        *screen_hw_encoder,
+                        *screen_bitrate_kbps,
+                        &self.state.call_pipeline_telemetry,
+                    );
+                    if self.telemetry.record_call_sample_with_context(
+                        *rtt_ms,
+                        *jitter_ms,
+                        *loss_pct,
+                        prev_call_id,
+                        metrics,
+                    ) {
+                        self.schedule_telemetry_flush();
+                    }
                 }
                 if let Some(code) = self
                     .screen_telemetry
@@ -1482,18 +2035,43 @@ impl CoreWorker {
                         "local screen share degraded: sustained low bitrate"
                     );
                     if can_record_telemetry {
-                        self.record_rtc_error(code);
+                        self.record_rtc_error(
+                            code,
+                            prev_call_id,
+                            Some("sustained low screen share bitrate"),
+                            screen_bitrate_kbps
+                                .map(|kbps| serde_json::json!({ "screen_bitrate_kbps": kbps })),
+                        );
                     }
                 }
             }
             MediaEvent::Error(err) if can_record_telemetry => {
                 let code = normalize_rtc_error_code(err);
-                self.record_rtc_error(code);
+                self.record_rtc_error(code, prev_call_id, Some(err.as_str()), None);
             }
-            MediaEvent::Disconnected { reason }
-                if can_record_telemetry && had_active_call && reason != "local_leave" =>
-            {
-                self.record_rtc_error("rtc_worker_disconnected");
+            MediaEvent::Disconnected { reason } => {
+                if is_media_worker_crash_reason(reason) {
+                    self.telemetry.record_error_with_context(
+                        TelemetryEventKind::RtcError,
+                        "rtc_worker_exited",
+                        prev_call_id,
+                        Some(reason.as_str()),
+                        None,
+                    );
+                    if can_record_telemetry {
+                        self.flush_telemetry();
+                    } else {
+                        self.save_telemetry_for_active_scope();
+                    }
+                    self.dispatch_media_worker_crash_report(reason, prev_call_id);
+                } else if can_record_telemetry && had_active_call && reason != "local_leave" {
+                    self.record_rtc_error(
+                        "rtc_worker_disconnected",
+                        prev_call_id,
+                        Some(reason.as_str()),
+                        None,
+                    );
+                }
             }
             _ => {}
         }
@@ -1524,8 +2102,15 @@ impl CoreWorker {
 
     async fn handle_session_revoked(&mut self, reason: String) {
         self.bump_session_epoch();
-        self.telemetry.clear();
         self.telemetry_flush_deadline = None;
+        self.telemetry.record_error_with_context(
+            TelemetryEventKind::AuthError,
+            "session_revoked",
+            None,
+            Some(&reason),
+            None,
+        );
+        self.reset_telemetry_for_session_change();
         self.reset_call_telemetry_runtime_state();
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
@@ -1594,6 +2179,12 @@ impl CoreWorker {
     }
 
     fn begin_auth(&mut self, server_url: &str) -> Option<HttpClient> {
+        let normalized_next = normalize_diagnostic_server_url(server_url);
+        if let Some((old_server, _)) = self.active_telemetry_scope.as_ref()
+            && *old_server != normalized_next
+        {
+            self.reset_telemetry_for_session_change();
+        }
         self.state.auth_phase = AuthPhase::Authenticating;
         self.state.auth_error = None;
         self.state.server_url = server_url.to_string();
@@ -1608,9 +2199,19 @@ impl CoreWorker {
     }
 
     fn fail_auth(&mut self, err: HttpError) {
+        let code = http_error_telemetry_code(&err);
+        let detail = err.to_string();
+        self.telemetry.record_error_with_context(
+            TelemetryEventKind::AuthError,
+            &code,
+            None,
+            Some(&detail),
+            None,
+        );
+        self.save_telemetry_for_active_scope();
         self.state.auth_phase = AuthPhase::LoggedOut;
         self.state.restoring_session = false;
-        self.state.auth_error = Some(err.to_string());
+        self.state.auth_error = Some(detail);
         self.commit();
     }
 
@@ -1686,7 +2287,6 @@ impl CoreWorker {
 
     async fn complete_auth(&mut self, http: HttpClient, auth: AuthResponse) {
         self.bump_session_epoch();
-        self.telemetry.clear();
         self.telemetry_flush_deadline = None;
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
@@ -1704,14 +2304,33 @@ impl CoreWorker {
         })))
         .await;
 
+        let new_user_id = auth.user.id;
+        let new_server_url_raw = authed_server_url(&http);
+        let new_server_url = normalize_diagnostic_server_url(&new_server_url_raw);
+
         self.state.on_authenticated(
-            authed_server_url(&http),
+            new_server_url_raw,
             auth,
             self.secret_store.as_ref(),
             Arc::clone(&self.storage),
         );
         self.http = Some(http.clone());
         self.publish_snapshot();
+
+        let new_scope = (new_server_url.clone(), new_user_id);
+        if self.active_telemetry_scope.as_ref() != Some(&new_scope) {
+            self.save_telemetry_for_active_scope();
+            self.telemetry.reset_for_session_change();
+            self.active_telemetry_scope = Some(new_scope);
+            self.telemetry
+                .load_persisted_for(self.storage.as_ref(), &new_server_url, new_user_id);
+        }
+        set_active_diagnostic_context(Some(new_server_url), Some(new_user_id));
+
+        self.maybe_dispatch_pending_crash_report(http.clone());
+        if !self.telemetry.is_empty() {
+            self.flush_telemetry();
+        }
 
         if let Ok(users) = http.list_users().await {
             self.state.directory_users = users;
@@ -2085,34 +2704,45 @@ impl CoreWorker {
                             &mut self.state,
                         )
                         .await;
-                    if prev_call_id.is_some() && self.state.active_call.is_none() {
-                        self.telemetry.record_call_ended(
+                    if let Some(old_call_id) = prev_call_id
+                        && self.state.active_call.is_none()
+                    {
+                        self.telemetry.record_call_ended_with_context(
                             last_quality.rtt_ms,
                             last_quality.jitter_ms,
                             last_quality.rtt_ms.map(|_| last_quality.loss_pct),
+                            Some(old_call_id),
+                            None,
                         );
                     }
-                    if let Some(batch) = self.telemetry.take_batch() {
+                    if let Some((generation, events)) = self.telemetry.take_batch() {
+                        let batch = TelemetryBatchRequest { events };
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             http.send_telemetry_batch(&batch),
                         )
                         .await
                         {
-                            Ok(Ok(_)) => {}
+                            Ok(Ok(_)) => {
+                                let _ = self.telemetry.on_batch_sent(generation);
+                            }
                             Ok(Err(err)) => {
                                 tracing::debug!(
                                     error = %err,
                                     "failed to flush telemetry batch on logout"
                                 );
+                                let _ = self.telemetry.requeue_failed_batch(
+                                    generation,
+                                    !is_permanent_ingest_error(&err),
+                                );
                             }
                             Err(_) => {
                                 tracing::debug!("timed out flushing telemetry batch on logout");
+                                let _ = self.telemetry.requeue_failed_batch(generation, true);
                             }
                         }
                     }
-                    self.telemetry.clear();
-                    self.telemetry_flush_deadline = None;
+                    self.reset_telemetry_for_session_change();
                     self.reset_call_telemetry_runtime_state();
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
@@ -2125,8 +2755,7 @@ impl CoreWorker {
                         .await;
                     self.state.logout(&http, self.secret_store.as_ref()).await;
                 } else {
-                    self.telemetry.clear();
-                    self.telemetry_flush_deadline = None;
+                    self.reset_telemetry_for_session_change();
                     self.reset_call_telemetry_runtime_state();
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
@@ -2257,11 +2886,30 @@ impl CoreWorker {
                         }
                     }
                 }
+                let prev_telemetry_enabled = self.state.settings.telemetry_enabled;
                 self.telemetry.set_enabled(settings.telemetry_enabled);
                 if !settings.telemetry_enabled {
                     self.telemetry_flush_deadline = None;
+                    self.save_telemetry_for_active_scope();
                 }
                 self.state.settings = settings;
+                if !prev_telemetry_enabled
+                    && self.state.settings.telemetry_enabled
+                    && self.state.auth_phase == AuthPhase::Authenticated
+                    && let Some(http) = self.http.clone()
+                {
+                    if let Some((server_url, user_id)) = self.active_telemetry_scope.clone() {
+                        self.telemetry.load_persisted_for(
+                            self.storage.as_ref(),
+                            &server_url,
+                            user_id,
+                        );
+                    }
+                    self.maybe_dispatch_pending_crash_report(http);
+                    if !self.telemetry.is_empty() {
+                        self.flush_telemetry();
+                    }
+                }
                 self.state
                     .refresh_active_call_participant_telemetry(Instant::now());
                 if audio_devices_changed && self.state.mic_test_active {
@@ -2390,7 +3038,12 @@ impl CoreWorker {
                         "local screen share failed to start"
                     );
                     if self.state.auth_phase == AuthPhase::Authenticated && self.http.is_some() {
-                        self.record_rtc_error(code);
+                        self.record_rtc_error(
+                            code,
+                            prev_call_id,
+                            Some("screen share start failed"),
+                            None,
+                        );
                     }
                 }
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
@@ -2526,6 +3179,10 @@ impl CoreWorker {
             CoreCommand::CancelUpdateDownload => self.handle_cancel_update_download(),
             CoreCommand::RetryUpdate => self.handle_retry_update(shutdown_rx).await,
             CoreCommand::DismissUpdate => self.handle_dismiss_update(),
+            CoreCommand::SendDiagnosticLog {
+                summary,
+                log_excerpt,
+            } => self.handle_send_diagnostic_log(summary, log_excerpt),
             CoreCommand::RequestLinkPreviews { urls } => {
                 let Some(http) = self.http.clone() else {
                     return;
@@ -3276,6 +3933,10 @@ fn authed_server_url(http: &HttpClient) -> String {
     http.base_url().as_str().trim_end_matches('/').to_string()
 }
 
+fn is_permanent_ingest_error(err: &HttpError) -> bool {
+    matches!(err.status(), Some(400 | 413 | 422)) || matches!(err, HttpError::Validation(_))
+}
+
 fn http_error_telemetry_code(err: &HttpError) -> String {
     match err {
         HttpError::Api { status, error } => format!("api_{status}_{:?}", error.code),
@@ -3286,6 +3947,87 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
         HttpError::NoSession => "no_session".to_owned(),
         HttpError::Validation(_) => "validation".to_owned(),
     }
+}
+
+fn is_media_worker_crash_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("worker_exited")
+        || lower.contains("worker exited")
+        || lower.contains("worker_crashed")
+        || lower.contains("worker crash")
+        || (lower.contains("worker") && lower.contains("crash"))
+}
+
+fn device_backend_label(device_id: Option<&str>) -> String {
+    let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "default".to_owned();
+    };
+    let prefix = id.split(':').next().unwrap_or(id);
+    let cleaned: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "system".to_owned()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+fn build_call_sample_metrics(
+    transport: &str,
+    screen_codec: Option<&str>,
+    screen_hw_encoder: Option<bool>,
+    screen_bitrate_kbps: Option<u32>,
+    pipeline: &crate::traits::CallPipelineTelemetry,
+) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    let trimmed_transport = transport.trim();
+    if !trimmed_transport.is_empty() {
+        map.insert(
+            "transport".to_owned(),
+            serde_json::Value::String(trimmed_transport.to_owned()),
+        );
+    }
+    if let Some(codec) = screen_codec.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert(
+            "screen_codec".to_owned(),
+            serde_json::Value::String(codec.to_owned()),
+        );
+    }
+    if let Some(hw) = screen_hw_encoder {
+        map.insert("screen_hw_encoder".to_owned(), serde_json::Value::Bool(hw));
+    }
+    if let Some(kbps) = screen_bitrate_kbps {
+        map.insert(
+            "screen_bitrate_kbps".to_owned(),
+            serde_json::Value::from(kbps),
+        );
+    }
+    if let Some(ms) = pipeline.audio_capture_ms.filter(|v| v.is_finite()) {
+        map.insert(
+            "audio_capture_ms".to_owned(),
+            serde_json::Value::from(f64::from((ms * 10.0).round() / 10.0)),
+        );
+    }
+    if let Some(ms) = pipeline.audio_encode_ms.filter(|v| v.is_finite()) {
+        map.insert(
+            "audio_encode_ms".to_owned(),
+            serde_json::Value::from(f64::from((ms * 10.0).round() / 10.0)),
+        );
+    }
+    map.insert(
+        "playout_underruns".to_owned(),
+        serde_json::Value::from(pipeline.playout_underrun_events),
+    );
+    let soft_drops = pipeline
+        .capture_overflow_events
+        .saturating_add(pipeline.mixer_overflow_events)
+        .saturating_add(pipeline.playout_overflow_events)
+        .saturating_add(pipeline.video_dropped_frames);
+    map.insert("soft_drops".to_owned(), serde_json::Value::from(soft_drops));
+    Some(serde_json::Value::Object(map))
 }
 
 fn sanitize_settings(settings: &mut ClientSettingsView) {
@@ -3655,6 +4397,9 @@ mod tests {
                 cmd_rx,
                 render_telemetry: Arc::new(SharedRenderTelemetry::default()),
                 client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
                 meta_notify_rx,
             },
             CoreRuntimeConfig::default(),
@@ -4130,6 +4875,9 @@ mod tests {
                 cmd_rx,
                 render_telemetry: Arc::new(SharedRenderTelemetry::default()),
                 client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
                 meta_notify_rx,
             },
             CoreRuntimeConfig::default(),
@@ -4460,13 +5208,19 @@ mod tests {
             participants: Vec::new(),
         });
 
-        // Normal stop emits no RTC error telemetry.
+        let call_id = worker
+            .state
+            .active_call
+            .as_ref()
+            .expect("active call")
+            .call_id;
+
+        // Normal stop records a non-error ScreenShareEvent (no error_code).
         worker
             .handle_media_event(MediaEvent::ScreenShareStopped { reason: None })
             .await;
-        assert!(worker.telemetry.is_empty());
 
-        // Audio fallback and abnormal stop both emit validated RTC error telemetry.
+        // Audio fallback and abnormal stop emit ScreenShareEvent telemetry with error codes.
         worker
             .handle_media_event(MediaEvent::ScreenAudioUnavailable {
                 reason: "PipeWire app capture unavailable".to_owned(),
@@ -4478,21 +5232,101 @@ mod tests {
             })
             .await;
 
-        let batch = worker
+        let (_, events) = worker
             .telemetry
             .take_batch()
             .expect("expected screen share telemetry events");
-        assert!(rudis_proto::validate_telemetry_batch(&batch).is_ok());
-        assert_eq!(batch.events.len(), 2);
+        assert!(
+            rudis_proto::validate_telemetry_batch(&TelemetryBatchRequest {
+                events: events.clone(),
+            })
+            .is_ok()
+        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, TelemetryEventKind::ScreenShareEvent);
+        assert_eq!(events[0].error_code, None);
+        assert_eq!(events[0].call_id, Some(call_id));
+        assert_eq!(events[1].kind, TelemetryEventKind::ScreenShareEvent);
         assert_eq!(
-            batch.events[0].error_code.as_deref(),
+            events[1].error_code.as_deref(),
             Some(screen_audio_fallback_code())
         );
+        assert_eq!(events[1].call_id, Some(call_id));
+        assert_eq!(events[2].kind, TelemetryEventKind::ScreenShareEvent);
         assert!(
-            batch.events[1]
+            events[2]
                 .error_code
                 .as_deref()
                 .is_some_and(|c| c.ends_with("screen_window_closed"))
         );
+        assert_eq!(events[2].call_id, Some(call_id));
+    }
+
+    #[test]
+    fn permanent_ingest_error_distinguishes_poison_pill_from_retryable() {
+        assert!(is_permanent_ingest_error(&HttpError::HttpStatus {
+            status: 400,
+            body: "bad request".to_owned(),
+        }));
+        assert!(is_permanent_ingest_error(&HttpError::HttpStatus {
+            status: 413,
+            body: "too large".to_owned(),
+        }));
+        assert!(is_permanent_ingest_error(&HttpError::HttpStatus {
+            status: 422,
+            body: "unprocessable".to_owned(),
+        }));
+        assert!(is_permanent_ingest_error(&HttpError::Validation(
+            "invalid".to_owned()
+        )));
+        assert!(!is_permanent_ingest_error(&HttpError::HttpStatus {
+            status: 429,
+            body: "rate limited".to_owned(),
+        }));
+        assert!(!is_permanent_ingest_error(&HttpError::HttpStatus {
+            status: 503,
+            body: "unavailable".to_owned(),
+        }));
+        assert!(!is_permanent_ingest_error(&HttpError::Transport(
+            "timeout".to_owned()
+        )));
+    }
+
+    #[tokio::test]
+    async fn crash_report_auto_dispatch_respects_telemetry_consent_and_scope() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        worker.state.settings.telemetry_enabled = false;
+        worker.state.auth_phase = AuthPhase::Authenticated;
+        worker.active_telemetry_scope = Some(("https://rudis.test".to_owned(), Uuid::new_v4()));
+
+        // With telemetry_enabled = false, media worker crash must not persist or auto-upload.
+        worker.dispatch_media_worker_crash_report("worker_exited", None);
+        tokio::task::yield_now().await;
+        assert!(
+            worker
+                .storage
+                .list_files(PENDING_CRASH_DIR)
+                .expect("list crash dir")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_send_diagnostic_log_without_auth_reports_failed_status() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker
+            .handle_command(
+                CoreCommand::SendDiagnosticLog {
+                    summary: None,
+                    log_excerpt: None,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert!(matches!(
+            snapshot_rx.borrow().diagnostic_report_status,
+            DiagnosticReportStatus::Failed(_)
+        ));
     }
 }

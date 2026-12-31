@@ -1,7 +1,7 @@
 //! Tab rendering helpers for [`SettingsModalState`]:
 //! Profile, Notifications & Tray, and Admin tabs.
 
-use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
+use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand, DiagnosticReportStatus};
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserDto, UserKind};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
@@ -350,6 +350,22 @@ impl SettingsModalState {
         snapshot: &AppStateSnapshot,
         actions: &mut Vec<UiAction>,
     ) {
+        if self
+            .layout
+            .send_diag_log_button
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            if !matches!(
+                snapshot.diagnostic_report_status,
+                DiagnosticReportStatus::Sending
+            ) {
+                actions.push(UiAction::Core(CoreCommand::SendDiagnosticLog {
+                    summary: None,
+                    log_excerpt: None,
+                }));
+            }
+            return;
+        }
         let mut next = snapshot.settings.clone();
         if self
             .layout
@@ -405,13 +421,15 @@ impl SettingsModalState {
 
     pub(crate) fn render_notifications_tab(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
+        ctx: &mut CallRenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         rect: Rect,
         scale: f32,
         cursor: &mut UiCursor,
     ) {
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
         let s = safe_scale(scale);
         let pointer = self.pointer_pos();
         let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 340.0), s);
@@ -529,6 +547,78 @@ impl SettingsModalState {
                 s,
             );
         }
+
+        let diag_card = snap_rect(Rect::new(rect.x, rect.y + 352.0, rect.w, 114.0), s);
+        draw_card_with_fill(list, diag_card, 10.0, palette::BG, palette::BORDER, s);
+        draw_text(
+            list,
+            ts,
+            (
+                snap_dp(diag_card.x + 16.0, s),
+                snap_dp(diag_card.y + 14.0, s),
+            ),
+            diag_card.w - 32.0,
+            "ДИАГНОСТИКА И ЛОГИ",
+            TextStyle::sans_bold(11.0, palette::TEXT_MUTED),
+            s,
+        );
+        let sending = matches!(
+            snapshot.diagnostic_report_status,
+            DiagnosticReportStatus::Sending
+        );
+        if let Some(btn_r) = self.layout.send_diag_log_button {
+            let st = if self.open {
+                self.button_state(btn_r, sending)
+            } else {
+                ButtonState {
+                    hovered: false,
+                    pressed: false,
+                    disabled: sending,
+                }
+            };
+            apply_button_cursor(st, cursor);
+            draw_button(
+                list,
+                ts,
+                icons,
+                btn_r,
+                flat_btn(
+                    "Отправить диагностический лог",
+                    None,
+                    ButtonStyle::Secondary,
+                    st,
+                ),
+                s,
+            );
+        }
+        let (status_text, status_color) = match &snapshot.diagnostic_report_status {
+            DiagnosticReportStatus::Idle => (
+                "Последние ~150 строк очищенного лога (без токенов и сообщений)".to_owned(),
+                palette::TEXT_MUTED,
+            ),
+            DiagnosticReportStatus::Sending => (
+                "Отправка диагностического лога...".to_owned(),
+                palette::TEXT_SECONDARY,
+            ),
+            DiagnosticReportStatus::Sent { report_id } => {
+                (format!("Лог отправлен (#{report_id})"), palette::SUCCESS)
+            }
+            DiagnosticReportStatus::Failed(err) => {
+                (format!("Ошибка отправки: {err}"), palette::ERROR)
+            }
+        };
+        draw_text(
+            list,
+            ts,
+            (
+                snap_dp(diag_card.x + 16.0, s),
+                snap_dp(diag_card.y + 84.0, s),
+            ),
+            (diag_card.w - 32.0).max(80.0),
+            &status_text,
+            TextStyle::sans(11.5, status_color).ellipsis(),
+            s,
+        );
     }
 
     pub(crate) fn handle_admin_click(

@@ -1,12 +1,22 @@
 //! Dual-layer logging (`stderr` + rotating log file) and panic hook setup for `rudis-desktop`.
 
-use rudis_platform::{RotatingLogConfig, RotatingLogWriter, ensure_logs_dir, install_panic_hook};
+use rudis_core::diagnostics::{
+    build_pending_crash_marker, encode_pending_crash_marker, pending_crash_storage_path,
+};
+use rudis_platform::{
+    RotatingLogConfig, RotatingLogWriter, app_paths, atomic_write_secret, ensure_logs_dir,
+    install_panic_hook,
+};
+use std::backtrace::Backtrace;
 use std::io;
-use std::path::PathBuf;
+use std::panic::{AssertUnwindSafe, PanicHookInfo};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt, registry};
+use uuid::Uuid;
 
 const DESKTOP_LOG_PREFIX: &str = "rudis-desktop";
 const FILE_LOG_ENV_VAR: &str = "RUDIS_FILE_LOG";
@@ -77,6 +87,75 @@ fn init_stderr_only_tracing() {
         .try_init();
 }
 
+fn format_panic_summary(info: &PanicHookInfo<'_>) -> String {
+    let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    };
+    match info.location() {
+        Some(loc) => format!(
+            "panic at {}:{}:{}: {msg}",
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ),
+        None => format!("panic: {msg}"),
+    }
+}
+
+static IN_CRASH_MARKER_HOOK: AtomicBool = AtomicBool::new(false);
+
+struct CrashHookGuard;
+
+impl CrashHookGuard {
+    fn try_enter() -> Option<Self> {
+        IN_CRASH_MARKER_HOOK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for CrashHookGuard {
+    fn drop(&mut self) {
+        IN_CRASH_MARKER_HOOK.store(false, Ordering::Release);
+    }
+}
+
+fn persist_panic_crash_marker(
+    state_dir: &Path,
+    log_path: Option<&Path>,
+    panic_summary: &str,
+    backtrace_text: &str,
+) -> io::Result<PathBuf> {
+    let marker = build_pending_crash_marker(panic_summary, log_path, None, Some(backtrace_text));
+    let bytes =
+        encode_pending_crash_marker(&marker).map_err(|err| io::Error::other(err.to_string()))?;
+    let target = state_dir.join(pending_crash_storage_path(Uuid::new_v4()));
+    atomic_write_secret(&target, &bytes)?;
+    Ok(target)
+}
+
+fn install_crash_marker_panic_hook(log_path: Option<PathBuf>) {
+    let state_dir = app_paths().state;
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(_guard) = CrashHookGuard::try_enter() {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let summary = format_panic_summary(info);
+                let backtrace = Backtrace::force_capture();
+                let extra = format!("{summary}\nbacktrace:\n{backtrace}");
+                let _ =
+                    persist_panic_crash_marker(&state_dir, log_path.as_deref(), &summary, &extra);
+            }));
+        }
+        prev_hook(info);
+    }));
+}
+
 /// Initializes desktop tracing with stderr + rotating file logging and panic reporting.
 ///
 /// Falls back cleanly to stderr-only logging without panicking if the log file cannot be opened.
@@ -85,6 +164,7 @@ pub fn init_desktop_logging() -> Option<PathBuf> {
         Ok(writer) => {
             install_panic_hook(writer.clone(), DESKTOP_LOG_PREFIX);
             let log_path = writer.current_log_path();
+            install_crash_marker_panic_hook(Some(log_path.clone()));
             let _ =
                 build_dual_subscriber(writer, stderr_env_filter(), file_env_filter()).try_init();
             tracing::info!(
@@ -95,6 +175,7 @@ pub fn init_desktop_logging() -> Option<PathBuf> {
         }
         Err(error) => {
             init_stderr_only_tracing();
+            install_crash_marker_panic_hook(None);
             eprintln!("Rudis file logging unavailable, falling back to stderr: {error}");
             None
         }
@@ -105,8 +186,6 @@ pub fn init_desktop_logging() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
-    use uuid::Uuid;
 
     struct TempLogDir(PathBuf);
 
@@ -200,5 +279,65 @@ mod tests {
                 "expected UTC timestamp in log line: {line}"
             );
         }
+    }
+
+    #[test]
+    fn persist_panic_crash_marker_writes_sanitized_atomic_marker() {
+        let temp_dir = TempLogDir::new("crash-marker");
+        let log_path = temp_dir.path().join("rudis-desktop.log");
+        fs::write(
+            &log_path,
+            "2026-12-31T00:00:00Z INFO startup\n2026-12-31T00:00:01Z WARN Authorization: Bearer secret_tok_99\n",
+        )
+        .expect("write log file");
+
+        let state_dir = temp_dir.path().join("state");
+        let written_path = persist_panic_crash_marker(
+            &state_dir,
+            Some(&log_path),
+            "panic at main.rs:10:5: boom password=hidden",
+            "0: rudis_desktop::main\n1: std::rt::lang_start",
+        )
+        .expect("persist crash marker");
+        let second_path = persist_panic_crash_marker(
+            &state_dir,
+            Some(&log_path),
+            "panic at main.rs:20:5: second boom",
+            "0: rudis_desktop::main",
+        )
+        .expect("persist second crash marker");
+
+        assert_ne!(written_path, second_path);
+        let rel = written_path
+            .strip_prefix(&state_dir)
+            .expect("marker inside state_dir")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(rudis_core::diagnostics::is_pending_crash_path(&rel));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&written_path)
+                .expect("stat marker")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = fs::metadata(written_path.parent().expect("marker parent"))
+                .expect("stat marker dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let raw = fs::read(&written_path).expect("read written crash marker");
+        let decoded = rudis_core::diagnostics::decode_pending_crash_marker(&raw)
+            .expect("decode written crash marker");
+        assert!(decoded.summary.contains("panic at main.rs:10:5"));
+        assert!(!decoded.summary.contains("hidden"));
+        assert!(!decoded.log_excerpt.contains("secret_tok_99"));
+        assert!(decoded.log_excerpt.contains("rudis_desktop::main"));
     }
 }
