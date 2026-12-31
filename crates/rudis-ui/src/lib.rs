@@ -16,6 +16,8 @@ pub mod chat_social;
 pub mod emoji_catalog;
 pub mod gif_emoji_picker;
 pub mod members_search;
+pub mod screen_share_picker;
+mod screen_share_picker_render;
 pub mod scroll;
 mod settings_metrics_tab;
 pub mod settings_modal;
@@ -38,8 +40,9 @@ use call_panel_screen::{CALL_SPLITTER_HEIGHT_DP, render_call_splitter};
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
 pub use call_panel::{
-    CallPanelLayout, CallPanelOutcome, CallPanelState, CallRenderCtx, GroupCallBannerLayout,
-    IncomingCallLayout, VideoTexturePool, VolumePopoverState, active_group_banner_summary,
+    CallPanelLayout, CallPanelOutcome, CallPanelState, CallRenderCtx, CallTile, CallViewMode,
+    GroupCallBannerLayout, IncomingCallLayout, VideoTexturePool, VolumePopoverState, VolumeTarget,
+    active_group_banner_summary,
 };
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
@@ -57,6 +60,10 @@ pub use members_search::{
     ModalLayout, can_kick_member, can_leave_group, can_manage_group,
 };
 pub use rudis_core::traits::{FrameSink, UiVideoFrame, VideoSlot};
+pub use screen_share_picker::{
+    AudioMenuItemLayout, AudioMenuOption, ScreenSharePickerLayout, ScreenSharePickerModal,
+    ScreenSharePickerMode, ScreenSourceTab,
+};
 pub use scroll::{ScrollState, ScrollbarGeometry, ScrollbarThumb};
 pub use settings_modal::{
     AdminUserAction, DeviceDropdownKind, SettingsModalLayout, SettingsModalState, SettingsTab,
@@ -271,6 +278,7 @@ pub struct UiApp {
     chat_feed: ChatFeedState,
     members_search: MembersSearchState,
     call_panel: CallPanelState,
+    screen_share_picker: ScreenSharePickerModal,
     settings_modal: SettingsModalState,
     update_modal: UpdateModalState,
     video_frames: HashMap<VideoSlot, UiVideoFrame>,
@@ -312,6 +320,7 @@ impl UiApp {
             chat_feed: ChatFeedState::new(),
             members_search: MembersSearchState::new(),
             call_panel: CallPanelState::new(),
+            screen_share_picker: ScreenSharePickerModal::new(),
             settings_modal: SettingsModalState::new(),
             update_modal: UpdateModalState::new(),
             video_frames: HashMap::new(),
@@ -375,6 +384,22 @@ impl UiApp {
 
     pub fn call_panel_mut(&mut self) -> &mut CallPanelState {
         &mut self.call_panel
+    }
+
+    pub fn is_call_fullscreen(&self) -> bool {
+        self.call_panel.is_fullscreen()
+    }
+
+    pub fn exit_call_fullscreen(&mut self) {
+        self.call_panel.exit_fullscreen();
+    }
+
+    pub fn screen_share_picker(&self) -> &ScreenSharePickerModal {
+        &self.screen_share_picker
+    }
+
+    pub fn screen_share_picker_mut(&mut self) -> &mut ScreenSharePickerModal {
+        &mut self.screen_share_picker
     }
 
     pub fn settings_modal(&self) -> &SettingsModalState {
@@ -442,6 +467,8 @@ impl UiApp {
         let search_changed = self.members_search.search_scroll.tick(dt_secs);
         let modal_list_changed = self.members_search.modal_list_scroll.tick(dt_secs);
         let update_notes_changed = self.update_modal.tick_animations(dt_secs);
+        let picker_scroll_changed = self.screen_share_picker.tick_animations(dt_secs);
+        let call_debounce_changed = self.call_panel.tick_focus_debounce(dt_secs);
         settings_changed
             || auth_changed
             || profile_scroll_changed
@@ -452,6 +479,8 @@ impl UiApp {
             || search_changed
             || modal_list_changed
             || update_notes_changed
+            || picker_scroll_changed
+            || call_debounce_changed
     }
 
     /// Returns `true` when any UI animation is currently in progress.
@@ -472,6 +501,7 @@ impl UiApp {
             || self.members_search.search_scroll.is_animating()
             || self.members_search.modal_list_scroll.is_animating()
             || self.update_modal.has_active_animations()
+            || self.screen_share_picker.has_active_animations()
     }
 
     /// Advances the live search debounce/pending timers and emits a server
@@ -494,12 +524,11 @@ impl UiApp {
             .members_search
             .next_search_wake_ms()
             .map(std::time::Duration::from_millis);
-        match (feed_wake, search_wake) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let call_wake = self.call_panel.next_debounce_wake();
+        [feed_wake, search_wake, call_wake]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Returns `true` when the authenticated main chat is active with a selected chat
@@ -508,6 +537,7 @@ impl UiApp {
         !UpdateModalState::is_visible(&self.snapshot.update)
             && self.snapshot.auth_phase == AuthPhase::Authenticated
             && !self.settings_modal.is_open()
+            && !self.screen_share_picker.is_open()
             && !self.members_search.has_open_modal()
             && !self.chat_feed.has_blocking_overlay()
             && self.snapshot.selected_chat_id.is_some()
@@ -527,6 +557,7 @@ impl UiApp {
         self.members_search.search_scroll.settle();
         self.members_search.modal_list_scroll.settle();
         self.update_modal.settle_animations();
+        self.screen_share_picker.settle_animations();
     }
 
     /// Sets a dismissible local error message displayed in the active chat banner.
@@ -565,6 +596,7 @@ impl UiApp {
             self.members_search.close_modal();
             self.chat_feed.reset_session();
             self.settings_modal.reset_session_state();
+            self.screen_share_picker.close();
             self.resizing_left = false;
             self.resizing_right = false;
             self.hover_resize_left = false;
@@ -598,6 +630,7 @@ impl UiApp {
         self.auth.sync_from_snapshot(&snapshot);
         self.chat_feed.sync_from_snapshot(&snapshot);
         self.call_panel.sync_from_snapshot(&snapshot);
+        self.screen_share_picker.sync_from_snapshot(&snapshot);
         self.settings_modal.sync_from_snapshot(&snapshot);
 
         if snapshot.auth_phase != AuthPhase::Authenticated
@@ -732,6 +765,24 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(auth_actions);
+            return actions;
+        }
+
+        // Screen-share picker modal captures all input while open (Esc beats Fullscreen).
+        if self.screen_share_picker.is_open() {
+            if self.resizing_left || self.resizing_right {
+                self.finish_panel_resize(&mut actions);
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
+            }
+            self.call_panel
+                .splitter_mut()
+                .finish_drag(&mut self.snapshot.settings, &mut actions);
+            self.call_panel.splitter_mut().clear_hover();
+            let modal_actions =
+                self.screen_share_picker
+                    .handle_event(&event, &self.snapshot, self.viewport);
+            actions.extend(modal_actions);
             return actions;
         }
 
@@ -912,6 +963,49 @@ impl UiApp {
             return actions;
         }
 
+        // Fullscreen call stage takes the entire viewport (sidebar/chat/members are hidden).
+        if self.call_panel.is_fullscreen() {
+            let full_rect = Rect::new(
+                0.0,
+                0.0,
+                self.viewport.width_dp(),
+                self.viewport.height_dp(),
+            );
+            let (_, call_actions, call_outcome) = self.call_panel.handle_panel_event(
+                &event,
+                &self.snapshot,
+                full_rect,
+                self.viewport,
+            );
+            actions.extend(call_actions);
+            match call_outcome {
+                CallPanelOutcome::OpenAudioSettings => {
+                    self.settings_modal.set_pointer_pos(self.pointer_pos);
+                    let open_actions = self.settings_modal.open_on_tab_animated(
+                        SettingsTab::AudioVideo,
+                        &self.snapshot,
+                        self.viewport,
+                    );
+                    actions.extend(open_actions);
+                }
+                CallPanelOutcome::OpenScreenSharePickerStart => {
+                    self.screen_share_picker.open_start(&self.snapshot);
+                }
+                CallPanelOutcome::OpenScreenSharePickerUpdate => {
+                    self.screen_share_picker.open_update(&self.snapshot);
+                }
+                CallPanelOutcome::None => {}
+            }
+            if actions
+                .iter()
+                .any(|a| matches!(a, UiAction::MinimizeToTray))
+                && self.call_panel.exit_fullscreen()
+            {
+                actions.push(UiAction::SetWindowFullscreen(false));
+            }
+            return actions;
+        }
+
         // Panel divider hover & drag initiation (±4dp around sidebar/members borders).
         match event {
             UiInputEvent::MouseMove { x_dp, .. } if x_dp.is_finite() => {
@@ -966,15 +1060,26 @@ impl UiApp {
             self.viewport,
         );
         actions.extend(call_actions);
-        if call_outcome == CallPanelOutcome::OpenAudioSettings {
-            self.settings_modal.set_pointer_pos(self.pointer_pos);
-            let open_actions = self.settings_modal.open_on_tab_animated(
-                SettingsTab::AudioVideo,
-                &self.snapshot,
-                self.viewport,
-            );
-            actions.extend(open_actions);
-            return actions;
+        match call_outcome {
+            CallPanelOutcome::OpenAudioSettings => {
+                self.settings_modal.set_pointer_pos(self.pointer_pos);
+                let open_actions = self.settings_modal.open_on_tab_animated(
+                    SettingsTab::AudioVideo,
+                    &self.snapshot,
+                    self.viewport,
+                );
+                actions.extend(open_actions);
+                return actions;
+            }
+            CallPanelOutcome::OpenScreenSharePickerStart => {
+                self.screen_share_picker.open_start(&self.snapshot);
+                return actions;
+            }
+            CallPanelOutcome::OpenScreenSharePickerUpdate => {
+                self.screen_share_picker.open_update(&self.snapshot);
+                return actions;
+            }
+            CallPanelOutcome::None => {}
         }
         if call_consumed {
             return actions;
@@ -1045,6 +1150,13 @@ impl UiApp {
             self.viewport.scale,
         );
         actions.extend(panel_actions);
+        if actions
+            .iter()
+            .any(|a| matches!(a, UiAction::MinimizeToTray))
+            && self.call_panel.exit_fullscreen()
+        {
+            actions.push(UiAction::SetWindowFullscreen(false));
+        }
 
         actions
     }
@@ -1247,6 +1359,55 @@ impl UiApp {
                 self.auth.render(list, ts, icons, &self.snapshot, vp);
                 self.set_cursor(self.auth.desired_cursor(&self.snapshot, self.pointer_pos));
             }
+        } else if self.call_panel.is_fullscreen() {
+            let full_rect = Rect::new(0.0, 0.0, vp.width_dp(), vp.height_dp());
+            self.call_panel.splitter_mut().set_rect(Rect::default());
+            self.hover_resize_left = false;
+            self.hover_resize_right = false;
+            {
+                let mut ctx = CallRenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    video_frames: &self.video_frames,
+                    video_textures: &mut self.video_textures,
+                };
+                self.call_panel
+                    .render_top_zone(&mut ctx, &self.snapshot, full_rect, vp);
+            }
+            self.call_panel
+                .render_overlays(list, ts, icons, &self.snapshot, vp);
+            self.members_search
+                .render_modal(list, ts, icons, &self.snapshot, vp);
+            self.screen_share_picker
+                .render(list, ts, icons, &self.snapshot, vp);
+            {
+                let mut ctx = CallRenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    video_frames: &self.video_frames,
+                    video_textures: &mut self.video_textures,
+                };
+                self.settings_modal.render(&mut ctx, &self.snapshot, vp);
+            }
+            if self.settings_modal.is_visible() {
+                self.set_cursor(self.settings_modal.desired_cursor());
+            } else if self.screen_share_picker.is_open() {
+                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
+            } else if self.members_search.has_open_modal() {
+                self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
+            } else if let Some(call_overlay_cursor) =
+                call_panel_overlay_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(call_overlay_cursor);
+            } else {
+                self.set_cursor(call_panel_top_cursor(
+                    &self.call_panel,
+                    &self.snapshot,
+                    self.pointer_pos,
+                ));
+            }
         } else {
             let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
             let (call_top_rect, splitter_rect, feed_rect) = self.split_center_column(center_rect);
@@ -1276,6 +1437,7 @@ impl UiApp {
             );
 
             let dividers_interactive = !self.settings_modal.is_visible()
+                && !self.screen_share_picker.is_open()
                 && !self.members_search.has_open_modal()
                 && !self.chat_feed.has_blocking_overlay();
             if dividers_interactive {
@@ -1329,6 +1491,8 @@ impl UiApp {
                 .render_overlays(list, ts, icons, &self.snapshot, vp);
             self.members_search
                 .render_modal(list, ts, icons, &self.snapshot, vp);
+            self.screen_share_picker
+                .render(list, ts, icons, &self.snapshot, vp);
             {
                 let mut ctx = CallRenderCtx {
                     list,
@@ -1341,6 +1505,8 @@ impl UiApp {
             }
             if self.settings_modal.is_visible() {
                 self.set_cursor(self.settings_modal.desired_cursor());
+            } else if self.screen_share_picker.is_open() {
+                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
             } else if self.members_search.has_open_modal() {
                 self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
             } else if let Some(call_overlay_cursor) =
@@ -1395,8 +1561,14 @@ fn call_panel_top_cursor(
     {
         apply_pointer_cursor(call_layout.collapse_btn_rect, pointer, false, &mut cursor);
         for rect in [
+            call_layout.focus_grid_btn_rect,
+            call_layout.focus_fullscreen_btn_rect,
+            call_layout.focus_strip_toggle_btn_rect,
+            call_layout.audio_warning_enable_btn_rect,
+            call_layout.audio_warning_dismiss_btn_rect,
             call_layout.mute_btn_rect,
             call_layout.deafen_btn_rect,
+            call_layout.screen_share_btn_rect,
             call_layout.settings_btn_rect,
             call_layout.leave_btn_rect,
         ]
@@ -1409,7 +1581,10 @@ fn call_panel_top_cursor(
             let disabled = snapshot.cameras.is_empty() && !call.camera_on;
             apply_pointer_cursor(rect, pointer, disabled, &mut cursor);
         }
-        for (_, rect) in &call_layout.volume_btn_rects {
+        for (_, rect) in &call_layout.target_volume_btn_rects {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (_, rect) in &call_layout.call_tile_rects {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
     } else if active_group_banner_summary(snapshot).is_some()
@@ -1469,6 +1644,24 @@ fn call_panel_overlay_cursor(
         let mut cursor = UiCursor::Default;
         if let Some(slider) = call_layout.popover_slider_rect {
             apply_pointer_cursor(slider, pointer, false, &mut cursor);
+        }
+        return Some(cursor);
+    }
+    if snapshot.active_call.is_some()
+        && panel.is_screen_menu_open()
+        && call_layout
+            .screen_menu_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+    {
+        let mut cursor = UiCursor::Default;
+        for rect in [
+            call_layout.screen_menu_update_rect,
+            call_layout.screen_menu_stop_rect,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
         }
         return Some(cursor);
     }
