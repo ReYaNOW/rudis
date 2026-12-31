@@ -2391,6 +2391,7 @@ mod tests {
         let enter_actions = app.handle_event(UiInputEvent::KeyDown {
             key: KeyCode::Enter,
             modifiers: Modifiers::default(),
+            physical_key: None,
         });
         let _ = app.tick_animations(0.5);
         let drained = app.drain_pending_commands();

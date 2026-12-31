@@ -517,6 +517,7 @@ fn headless_social_and_guest_upgrade_scenes_qhd() {
     let tab_actions = app_mentions.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Tab,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         tab_actions.contains(&UiAction::Core(CoreCommand::SendTyping {
@@ -537,6 +538,7 @@ fn headless_social_and_guest_upgrade_scenes_qhd() {
     let _ = app_mentions.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Enter,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(!app_mentions.chat_feed().mention_popup.is_open());
     assert!(

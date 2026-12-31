@@ -121,6 +121,7 @@ fn text_input_ime_and_multiline_keys() {
                 shift: true,
                 ..Modifiers::default()
             },
+            physical_key: None,
         },
         rect,
         &mut ts,
@@ -134,6 +135,7 @@ fn text_input_ime_and_multiline_keys() {
         &UiInputEvent::KeyDown {
             key: KeyCode::Enter,
             modifiers: Modifiers::default(),
+            physical_key: None,
         },
         rect,
         &mut ts,
@@ -149,6 +151,7 @@ fn text_input_ime_and_multiline_keys() {
                 ctrl: true,
                 ..Modifiers::default()
             },
+            physical_key: None,
         },
         rect,
         &mut ts,
@@ -163,6 +166,7 @@ fn text_input_ime_and_multiline_keys() {
                 ctrl: true,
                 ..Modifiers::default()
             },
+            physical_key: None,
         },
         rect,
         &mut ts,
@@ -180,6 +184,7 @@ fn text_input_ime_and_multiline_keys() {
                 ctrl: true,
                 ..Modifiers::default()
             },
+            physical_key: None,
         },
         rect,
         &mut ts,

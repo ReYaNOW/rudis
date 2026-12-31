@@ -649,7 +649,7 @@ pub enum CoreCommand {
     UpdateProfile {
         display_name: String,
     },
-    UpdateClientSettings(ClientSettingsView),
+    UpdateClientSettings(Box<ClientSettingsView>),
 
     // Admin panel
     AdminLoadOverview,

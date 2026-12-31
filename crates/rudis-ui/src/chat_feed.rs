@@ -844,7 +844,7 @@ impl ChatFeedState {
                             self.composer.set_value(val);
                             self.composer.set_focused(true);
                             actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
-                                next_settings,
+                                Box::new(next_settings),
                             )));
                         }
                         EmojiPickerTarget::Reaction {
@@ -857,7 +857,7 @@ impl ChatFeedState {
                                 emoji: emoji.to_string(),
                             }));
                             actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
-                                next_settings,
+                                Box::new(next_settings),
                             )));
                         }
                     }
@@ -1310,6 +1310,7 @@ impl ChatFeedState {
             UiInputEvent::KeyDown {
                 key: KeyCode::C,
                 modifiers,
+                ..
             } if modifiers.primary()
                 && (!self.composer.is_focused() || self.composer.selection_range().is_none()) =>
             {

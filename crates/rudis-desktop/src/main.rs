@@ -396,6 +396,7 @@ fn map_ui_cursor(cursor: UiCursor) -> CursorIcon {
         UiCursor::Pointer => CursorIcon::Pointer,
         UiCursor::Text => CursorIcon::Text,
         UiCursor::EwResize => CursorIcon::EwResize,
+        UiCursor::NsResize => CursorIcon::NsResize,
     }
 }
 
@@ -645,6 +646,11 @@ impl RudisDesktopApp {
                 UiAction::Quit => {
                     self.persist_window_state();
                     event_loop.exit();
+                }
+                UiAction::SetWindowFullscreen(_)
+                | UiAction::ConfigureSystemHotkeys
+                | UiAction::RequestHotkeyPermission => {
+                    // Wired in desktop host integration (Task 15).
                 }
             }
         }
@@ -1169,6 +1175,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                                 UiInputEvent::KeyDown {
                                     key,
                                     modifiers: self.modifiers,
+                                    physical_key: None,
                                 },
                             );
                         }
@@ -1183,6 +1190,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                                 UiInputEvent::KeyUp {
                                     key,
                                     modifiers: self.modifiers,
+                                    physical_key: None,
                                 },
                             );
                         }
