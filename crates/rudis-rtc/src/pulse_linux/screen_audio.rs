@@ -348,7 +348,7 @@ unsafe extern "C" fn stereo_downmix_read_cb(
                 // SAFETY: `data_ptr` is valid for `nbytes` bytes until `pa_stream_drop`.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data_ptr as *const u8, frame_count * 4) };
-                for frame in bytes.chunks_exact(4) {
+                for frame in bytes.as_chunks::<4>().0 {
                     let left = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
                     let right = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
                     scratch.push(((left + right) / 2) as i16);

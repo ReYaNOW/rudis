@@ -745,7 +745,7 @@ pub fn i420_to_abgr(planes: &I420Planes<'_>, rgba_out: &mut Vec<u8>) -> bool {
 pub fn downmix_stereo_to_mono_i16(stereo: &[i16], mono_out: &mut Vec<i16>) {
     mono_out.clear();
     mono_out.reserve(stereo.len() / 2);
-    for pair in stereo.chunks_exact(2) {
+    for pair in stereo.as_chunks::<2>().0 {
         let sum = i32::from(pair[0]) + i32::from(pair[1]);
         mono_out.push((sum / 2) as i16);
     }

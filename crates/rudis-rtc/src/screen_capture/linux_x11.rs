@@ -416,7 +416,12 @@ mod imp {
             return false;
         }
         out.resize(expected, 255);
-        for (s, d) in src[..expected].chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (s, d) in src[..expected]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];

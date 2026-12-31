@@ -596,7 +596,12 @@ mod imp {
             if !is_bgr && !force_opaque {
                 dst_row.copy_from_slice(src_row);
             } else {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
                     if is_bgr {
                         d[0] = s[2];
                         d[1] = s[1];

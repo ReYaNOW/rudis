@@ -580,7 +580,12 @@ mod imp {
             let src_row =
                 unsafe { std::slice::from_raw_parts(base_ptr.add(src_offset), row_bytes) };
             let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0)
+            {
                 dst_px[0] = src_px[2];
                 dst_px[1] = src_px[1];
                 dst_px[2] = src_px[0];
@@ -651,8 +656,8 @@ mod imp {
         let is_non_interleaved = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
         let channels = (asbd.channels_per_frame as usize).max(1);
 
-        let read_f32 = |b: &[u8]| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
-        let read_i16 = |b: &[u8]| i16::from_ne_bytes([b[0], b[1]]);
+        let read_f32 = |b: &[u8; 4]| f32::from_ne_bytes(*b);
+        let read_i16 = |b: &[u8; 2]| i16::from_ne_bytes(*b);
         let Some(buf0) = buffer_bytes(&abl.buffers[0], &block_guard) else {
             return Vec::new();
         };
@@ -663,18 +668,22 @@ mod imp {
                     return Vec::new();
                 };
                 return buf0
-                    .chunks_exact(4)
-                    .zip(buf1.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(buf1.as_chunks::<4>().0)
                     .map(|(l, r)| f32_to_i16(0.5 * (read_f32(l) + read_f32(r))))
                     .collect();
             }
             return buf0
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32_to_i16(read_f32(b)))
                 .collect();
         }
         if is_float {
-            let floats: Vec<f32> = buf0.chunks_exact(4).map(read_f32).collect();
+            let floats: Vec<f32> = buf0.as_chunks::<4>().0.iter().map(read_f32).collect();
             if channels == 1 {
                 return floats.into_iter().map(f32_to_i16).collect();
             }
@@ -689,15 +698,17 @@ mod imp {
                     return Vec::new();
                 };
                 return buf0
-                    .chunks_exact(2)
-                    .zip(buf1.chunks_exact(2))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(buf1.as_chunks::<2>().0)
                     .map(|(l, r)| ((i32::from(read_i16(l)) + i32::from(read_i16(r))) / 2) as i16)
                     .collect();
             }
-            return buf0.chunks_exact(2).map(read_i16).collect();
+            return buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
         }
         if is_i16 {
-            let samples: Vec<i16> = buf0.chunks_exact(2).map(read_i16).collect();
+            let samples: Vec<i16> = buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
             if channels == 1 {
                 return samples;
             }

@@ -451,8 +451,8 @@ fn verify_rgba_smoke(rgba: &[u8], label: &str) {
         (WIDTH * HEIGHT * 4) as usize,
         "{label}: unexpected RGBA byte length"
     );
-    let first = &rgba[0..4];
-    let has_variation = rgba.chunks_exact(4).any(|px| px != first);
+    let first = [rgba[0], rgba[1], rgba[2], rgba[3]];
+    let has_variation = rgba.as_chunks::<4>().0.iter().any(|&px| px != first);
     assert!(
         has_variation,
         "{label}: rendered frame must not be a uniform solid color"

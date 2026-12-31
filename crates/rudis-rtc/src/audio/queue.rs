@@ -496,8 +496,8 @@ impl PlayoutUnderrunSmoother {
                     } else {
                         0.0
                     };
-                    if c < MAX_SMOOTHER_CHANNELS {
-                        self.last_frame[c] = shaped;
+                    if let Some(slot) = self.last_frame.get_mut(c) {
+                        *slot = shaped;
                     }
                     write_sample(f, c, shaped);
                 }
@@ -529,11 +529,7 @@ impl PlayoutUnderrunSmoother {
                         1.0 - ((self.fade_out_pos + 1) as f32 / (self.fade_frames + 1) as f32);
                     self.fade_out_pos += 1;
                     for c in 0..ch {
-                        let s = if c < MAX_SMOOTHER_CHANNELS {
-                            self.last_frame[c] * gain
-                        } else {
-                            0.0
-                        };
+                        let s = self.last_frame.get(c).map_or(0.0, |&last| last * gain);
                         write_sample(f, c, s);
                     }
                     if self.fade_out_pos >= self.fade_frames {

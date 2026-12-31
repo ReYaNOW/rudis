@@ -827,8 +827,8 @@ unsafe extern "C" fn record_read_cb(stream: *mut PaStream, _nbytes: usize, userd
                 // SAFETY: `data_ptr` is valid for `nbytes` bytes until `pa_stream_drop`.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data_ptr as *const u8, sample_count * 2) };
-                for chunk in bytes.chunks_exact(2) {
-                    scratch.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                for &chunk in bytes.as_chunks::<2>().0 {
+                    scratch.push(i16::from_le_bytes(chunk));
                 }
                 if let Ok(mut cb) = state.on_samples.lock() {
                     cb(&scratch);

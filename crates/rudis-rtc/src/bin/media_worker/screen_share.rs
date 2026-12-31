@@ -514,9 +514,7 @@ impl ScreenShareManager {
         hw_h264_available: bool,
         update_tx: mpsc::UnboundedSender<ScreenUpdateOutcome>,
     ) -> Option<u64> {
-        if self.active.is_none() {
-            return None;
-        }
+        self.active.as_ref()?;
         self.cancel_pending_task();
         let generation = self.gen_tracker.next_gen();
         let gen_atomic = self.gen_tracker.shared();
