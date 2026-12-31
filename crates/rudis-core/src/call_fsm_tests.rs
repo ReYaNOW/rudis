@@ -1115,3 +1115,110 @@ async fn leave_call_leaves_media_room_before_http_request() {
         vec!["media.leave_room", "http.leave_call"]
     );
 }
+
+#[tokio::test]
+async fn leave_call_resets_active_ptt_in_state_and_media() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    fsm.set_voice_mode(VoiceMode::PushToTalk { active: true }, &media, &mut state);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+
+    fsm.leave_call(&http, &media, &sounds, &mut state).await;
+
+    assert!(state.active_call.is_none());
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+}
+
+#[tokio::test]
+async fn remote_call_ended_resets_active_ptt_in_state_and_media() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    fsm.set_voice_mode(VoiceMode::PushToTalk { active: false }, &media, &mut state);
+    fsm.set_ptt_active(true, &media, &mut state);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallEnded {
+            call_id,
+            chat_id,
+            end_reason: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    assert!(state.active_call.is_none());
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+
+    // Entering a subsequent call must keep PTT inactive (mic closed).
+    let next_resp = make_start_resp(Uuid::new_v4(), chat_id, me_id, peer_id);
+    fsm.enter_call_room(next_resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+}

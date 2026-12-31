@@ -60,7 +60,7 @@ use self::audio_io::{
 };
 use self::screen_share::{
     ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, ScreenUpdateOutcome,
-    probe_hw_h264_encoder,
+    ScreenUpdateParams, probe_hw_h264_encoder,
 };
 use self::screen_share_remote::{
     RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, RepublishAction,
@@ -145,7 +145,7 @@ struct ActiveCall {
     camera_device: Option<DeviceId>,
     camera_enabled: bool,
     disconnected: bool,
-    room: Option<Room>,
+    room: Option<Arc<Room>>,
     audio_source: Option<NativeAudioSource>,
     active_speakers: HashSet<Uuid>,
     audio_state: Arc<Mutex<SharedAudioState>>,
@@ -176,7 +176,7 @@ impl ActiveCall {
         }
         self.capture_stop_flag.store(true, Ordering::Release);
         self.playout_stop_flag.store(true, Ordering::Release);
-        let was_sharing = self.screen_share.stop_active(self.room.as_ref()).await;
+        let was_sharing = self.screen_share.stop_active(self.room.as_deref()).await;
         if was_sharing && let Some(reason) = disconnect_screen_reason {
             emit_event(&WorkerEvent::ScreenShareStopped {
                 reason: Some(reason.to_string()),
@@ -225,7 +225,7 @@ impl ActiveCall {
         let (playout_stop_flag, playout_thread) =
             open_initial_playout_thread(self.audio_out.clone(), Arc::clone(&self.audio_state))
                 .await;
-        self.room = Some(connected.room);
+        self.room = Some(Arc::new(connected.room));
         self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
         self.capture_thread = connected.capture_thread;
@@ -364,7 +364,7 @@ async fn run_worker() {
                         .screen_share
                         .complete_start(
                             outcome,
-                            call.room.as_ref(),
+                            call.room.as_deref(),
                             call.disconnected,
                             Arc::clone(&call.shm_writer),
                             screen_internal_tx.clone(),
@@ -384,15 +384,11 @@ async fn run_worker() {
             }
             Some(outcome) = screen_update_rx.recv() => {
                 if let Some(call) = active_call.as_mut() {
-                    let events = call
-                        .screen_share
-                        .complete_update(
-                            outcome,
-                            call.room.as_ref(),
-                            call.disconnected,
-                            probe_hw_h264_encoder(),
-                        )
-                        .await;
+                    let events = call.screen_share.complete_update(
+                        outcome,
+                        call.room.clone(),
+                        call.disconnected,
+                    );
                     if !events.is_empty() {
                         call.screen_bitrate_tracker.reset();
                         call.last_screen_stats = ScreenEncoderStats::default();
@@ -406,7 +402,7 @@ async fn run_worker() {
                 if let Some(call) = active_call.as_mut() {
                     let events = call
                         .screen_share
-                        .handle_internal_event(call.room.as_ref(), internal_ev)
+                        .handle_internal_event(call.room.as_deref(), internal_ev)
                         .await;
                     if !call.screen_share.has_active_share() {
                         call.screen_bitrate_tracker.reset();
@@ -726,7 +722,7 @@ async fn start_call(
             camera_device: camera,
             camera_enabled: with_video,
             disconnected: false,
-            room: Some(connected.room),
+            room: Some(Arc::new(connected.room)),
             audio_source: Some(connected.audio_source),
             active_speakers: HashSet::new(),
             audio_state,
@@ -811,7 +807,7 @@ async fn handle_runtime_command(
                     let _ = room.local_participant().unpublish_track(sid).await;
                 }
             }
-            if enabled && let Some(room) = call.room.as_ref() {
+            if enabled && let Some(room) = call.room.as_deref() {
                 match start_camera_publisher(room, resolved_device, Arc::clone(&call.shm_writer))
                     .await
                 {
@@ -836,7 +832,7 @@ async fn handle_runtime_command(
             });
         }
         WorkerCommand::StartScreenShare { config } => {
-            let _ = call.screen_share.stop_active(call.room.as_ref()).await;
+            let _ = call.screen_share.stop_active(call.room.as_deref()).await;
             call.screen_bitrate_tracker.reset();
             call.last_screen_stats = ScreenEncoderStats::default();
             if call.disconnected || call.room.is_none() {
@@ -855,18 +851,24 @@ async fn handle_runtime_command(
             content_type,
             audio_mode,
         } => {
-            if call.room.is_some() && !call.disconnected {
+            if let Some(room) = call.room.clone()
+                && !call.disconnected
+            {
                 let _ = call.screen_share.begin_update(
-                    resolution,
-                    fps,
-                    content_type,
-                    audio_mode,
+                    room,
+                    ScreenUpdateParams {
+                        resolution,
+                        fps,
+                        content_type,
+                        audio_mode,
+                    },
+                    probe_hw_h264_encoder(),
                     screen_update_tx.clone(),
                 );
             }
         }
         WorkerCommand::StopScreenShare => {
-            let stopped = call.screen_share.stop_active(call.room.as_ref()).await;
+            let stopped = call.screen_share.stop_active(call.room.as_deref()).await;
             call.screen_bitrate_tracker.reset();
             call.last_screen_stats = ScreenEncoderStats::default();
             if stopped {

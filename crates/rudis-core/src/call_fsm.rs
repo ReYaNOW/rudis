@@ -403,7 +403,7 @@ impl CallFsm {
                 let msg = self.record_http_error("Call token refresh failed", err, state);
                 if is_gone {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(notifications, state);
+                    self.clear_active_call_local(media, notifications, state);
                 } else {
                     if let Some(active) = state.active_call.as_mut() {
                         active.reconnecting = true;
@@ -451,7 +451,7 @@ impl CallFsm {
                 self.sync_active_call_from_summary(summary, state);
             } else {
                 let _ = media.leave_room().await;
-                self.clear_active_call_local(notifications, state);
+                self.clear_active_call_local(media, notifications, state);
             }
         }
 
@@ -530,7 +530,7 @@ impl CallFsm {
                 {
                     if call.status == CallStatus::Ended {
                         let _ = media.leave_room().await;
-                        self.clear_active_call_local(notifications, state);
+                        self.clear_active_call_local(media, notifications, state);
                     } else {
                         self.sync_active_call_from_summary(call, state);
                     }
@@ -544,7 +544,7 @@ impl CallFsm {
                     .is_some_and(|act| act.call_id == *call_id)
                 {
                     let _ = media.leave_room().await;
-                    self.clear_active_call_local(notifications, state);
+                    self.clear_active_call_local(media, notifications, state);
                 }
             }
             _ => {}
@@ -602,7 +602,7 @@ impl CallFsm {
                                     .await;
                             } else {
                                 let _ = media.leave_room().await;
-                                self.clear_active_call_local(notifications, state);
+                                self.clear_active_call_local(media, notifications, state);
                             }
                             state.status_banner =
                                 Some("Media worker crashed repeatedly; call ended".to_string());
@@ -960,6 +960,7 @@ impl CallFsm {
         if state.active_call.take().is_some() {
             let _ = media.leave_room().await;
         }
+        reset_ptt_if_active(state, media);
         let _ = media.stop_mic_test();
         let _ = media.stop_camera_preview();
         state.mic_test_active = false;
@@ -1099,10 +1100,12 @@ impl CallFsm {
         self.remote_screen_audio.clear();
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
+            reset_ptt_if_active(state, media);
             return;
         };
         self.token_refresh_deadline = None;
         let _ = media.leave_room().await;
+        reset_ptt_if_active(state, media);
         let _ = http.leave_call(active.call_id).await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
@@ -1142,6 +1145,7 @@ impl CallFsm {
 
         if let Err(err) = media.join_room(join_params).await {
             let _ = http.leave_call(resp.call.id).await;
+            reset_ptt_if_active(state, media);
             let msg = format!("Failed to connect to media room: {err}");
             state.status_banner = Some(msg.clone());
             state.bump_revision();
@@ -1262,6 +1266,7 @@ impl CallFsm {
 
     fn clear_active_call_local(
         &mut self,
+        media: &dyn MediaEngine,
         notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
@@ -1271,6 +1276,7 @@ impl CallFsm {
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
         let had_active = state.active_call.take().is_some();
+        reset_ptt_if_active(state, media);
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         if had_active && state.settings.sounds_enabled {
@@ -1363,6 +1369,18 @@ impl CallFsm {
         state.status_banner = Some(msg.clone());
         state.bump_revision();
         msg
+    }
+}
+
+fn reset_ptt_if_active(state: &mut AppState, media: &dyn MediaEngine) {
+    if matches!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    ) {
+        let mode = VoiceMode::PushToTalk { active: false };
+        state.settings.voice_mode = mode;
+        let _ = media.set_voice_mode(mode);
+        state.bump_revision();
     }
 }
 

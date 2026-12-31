@@ -1,9 +1,11 @@
 //! `TrackSid`-indexed remote track routing, remote screen-share metadata tracking,
 //! and RGBA downscaling for SHM output in `rudis-media-worker`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use livekit::id::TrackSid;
@@ -11,21 +13,33 @@ use livekit::options::{
     AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions, VideoCodec,
     VideoEncoderBackend, VideoEncoding,
 };
-use livekit::prelude::TrackSource;
+use livekit::prelude::{LocalAudioTrack, LocalTrack, LocalVideoTrack, Room, TrackSource};
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
+use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_source::RtcVideoSource;
+use livekit::webrtc::video_source::native::NativeVideoSource;
 use rudis_core::traits::{
     AudioAppSourceInfo, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenSourceInfo,
-    ScreenSourceKind,
+    ScreenSourceKind, VideoSlot,
 };
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use rudis_rtc::ipc::{WorkerEvent, encode_json_line};
+use rudis_rtc::audio::TARGET_SAMPLE_RATE;
+use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent, encode_json_line};
 use rudis_rtc::screen_capture::{
-    i420_to_abgr, list_audio_app_sources, list_video_sources, scale_rgba_fit,
+    CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession, i420_to_abgr,
+    list_audio_app_sources, list_video_sources, rgba_to_i420, scale_rgba_fit, target_bounding_box,
 };
 use rudis_rtc::video::I420Planes;
 
 use super::SharedAudioState;
 
+const LOCAL_PREVIEW_MAX_WIDTH: u32 = 1280;
+const LOCAL_PREVIEW_MAX_HEIGHT: u32 = 720;
+const LOCAL_PREVIEW_MIN_INTERVAL: Duration = Duration::from_micros(33_333);
 const REMOTE_SHM_MAX_WIDTH: u32 = 1920;
 const REMOTE_SHM_MAX_HEIGHT: u32 = 1080;
 const REMOTE_FPS_EMIT_INTERVAL: Duration = Duration::from_secs(2);
@@ -514,6 +528,365 @@ pub(super) fn prepare_remote_rgba_for_shm(
     } else {
         Some((planes.width, planes.height, false))
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScreenGenTracker {
+    current: Arc<AtomicU64>,
+}
+
+impl ScreenGenTracker {
+    pub(super) fn next_gen(&mut self) -> u64 {
+        self.current.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.current.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[must_use]
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.current.load(Ordering::Acquire) == generation
+    }
+
+    #[must_use]
+    pub(super) fn shared(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.current)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CaptureScratch {
+    scaled_rgba: Vec<u8>,
+    preview_rgba: Vec<u8>,
+    y_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    v_buf: Vec<u8>,
+}
+
+pub(super) fn frame_interval_for_fps(fps: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(fps.clamp(1, 240)))
+}
+
+pub(super) fn publish_paced_screen_frame(
+    frame: &CapturedVideoFrame,
+    target_res: ScreenResolution,
+    video_sink: &Arc<Mutex<Option<NativeVideoSource>>>,
+    shm_writer: &Arc<Mutex<ShmVideoRing>>,
+    scratch: &mut CaptureScratch,
+    last_preview_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    let (max_w, max_h) = target_bounding_box(target_res);
+    let Some((dst_w, dst_h)) = scale_rgba_fit(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        max_w,
+        max_h,
+        &mut scratch.scaled_rgba,
+    ) else {
+        return;
+    };
+    if rgba_to_i420(
+        &scratch.scaled_rgba,
+        dst_w,
+        dst_h,
+        &mut scratch.y_buf,
+        &mut scratch.u_buf,
+        &mut scratch.v_buf,
+    ) {
+        let mut i420 = I420Buffer::new(dst_w, dst_h);
+        let (dy, du, dv) = i420.data_mut();
+        let (yc, uc, vc) = (
+            dy.len().min(scratch.y_buf.len()),
+            du.len().min(scratch.u_buf.len()),
+            dv.len().min(scratch.v_buf.len()),
+        );
+        dy[..yc].copy_from_slice(&scratch.y_buf[..yc]);
+        du[..uc].copy_from_slice(&scratch.u_buf[..uc]);
+        dv[..vc].copy_from_slice(&scratch.v_buf[..vc]);
+        let vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
+        if let Some(source) = video_sink.lock().ok().and_then(|g| g.clone())
+            && !source.capture_frame(&vf)
+        {
+            tracing::debug!("NativeVideoSource::capture_frame dropped screen frame");
+        }
+    }
+
+    if !last_preview_at
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= LOCAL_PREVIEW_MIN_INTERVAL)
+    {
+        return;
+    }
+    let preview = if dst_w <= LOCAL_PREVIEW_MAX_WIDTH && dst_h <= LOCAL_PREVIEW_MAX_HEIGHT {
+        Some((dst_w, dst_h, scratch.scaled_rgba.as_slice()))
+    } else {
+        scale_rgba_fit(
+            &scratch.scaled_rgba,
+            dst_w,
+            dst_h,
+            LOCAL_PREVIEW_MAX_WIDTH,
+            LOCAL_PREVIEW_MAX_HEIGHT,
+            &mut scratch.preview_rgba,
+        )
+        .map(|(pw, ph)| (pw, ph, scratch.preview_rgba.as_slice()))
+    };
+    if let Some((pw, ph, bytes)) = preview
+        && let Ok(mut writer) = shm_writer.lock()
+    {
+        let _ = writer.write_frame(VideoSlot::LocalScreen, pw, ph, bytes);
+        *last_preview_at = Some(now);
+    }
+}
+
+#[must_use]
+pub(super) fn probe_hw_h264_encoder() -> bool {
+    static HAS_HW_H264: OnceLock<bool> = OnceLock::new();
+    *HAS_HW_H264.get_or_init(|| {
+        libwebrtc::peer_connection_factory::PeerConnectionFactory::default()
+            .video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware)
+            .contains(&libwebrtc::video_codec::VideoCodec::H264)
+    })
+}
+
+pub(super) enum ScreenInternalEvent {
+    AudioUnavailable {
+        generation: u64,
+        reason: String,
+    },
+    CaptureStopped {
+        generation: u64,
+        reason: Option<String>,
+    },
+}
+
+pub(super) fn drain_capture_audio(
+    session: &mut dyn ScreenCaptureSession,
+    generation: u64,
+    audio_tx_slot: &Arc<Mutex<Option<mpsc::Sender<ScreenAudioPacket>>>>,
+    internal_tx: &mpsc::UnboundedSender<ScreenInternalEvent>,
+) -> bool {
+    for _ in 0..4 {
+        match session.next_audio_packet(Duration::ZERO) {
+            Ok(Some(pkt)) => {
+                if let Some(tx) = audio_tx_slot.lock().ok().and_then(|g| g.clone()) {
+                    let _ = tx.try_send(pkt);
+                }
+            }
+            Ok(None) => break,
+            Err(ScreenCaptureError::AudioUnavailable(reason)) => {
+                if let Ok(mut slot) = audio_tx_slot.lock() {
+                    *slot = None;
+                }
+                let _ =
+                    internal_tx.send(ScreenInternalEvent::AudioUnavailable { generation, reason });
+                break;
+            }
+            Err(ScreenCaptureError::SourceClosed(reason))
+            | Err(ScreenCaptureError::Failed(reason)) => {
+                let _ = internal_tx.send(ScreenInternalEvent::CaptureStopped {
+                    generation,
+                    reason: Some(reason),
+                });
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn spawn_screen_audio_pump(
+    source: NativeAudioSource,
+) -> (mpsc::Sender<ScreenAudioPacket>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<ScreenAudioPacket>(32);
+    let task = tokio::spawn(async move {
+        while let Some(pkt) = rx.recv().await {
+            if pkt.samples.is_empty() {
+                continue;
+            }
+            let frame = AudioFrame {
+                data: Cow::Borrowed(&pkt.samples),
+                sample_rate: if pkt.sample_rate == 0 {
+                    TARGET_SAMPLE_RATE
+                } else {
+                    pkt.sample_rate
+                },
+                num_channels: 1,
+                samples_per_channel: pkt.samples.len() as u32,
+            };
+            let _ = source.capture_frame(&frame).await;
+        }
+    });
+    (tx, task)
+}
+
+pub(super) struct ScreenVideoPublisher {
+    pub(super) _source: NativeVideoSource,
+    pub(super) track: LocalVideoTrack,
+    pub(super) sid: TrackSid,
+}
+
+pub(super) struct ScreenAudioPublisher {
+    pub(super) _source: NativeAudioSource,
+    pub(super) _track: LocalAudioTrack,
+    pub(super) sid: TrackSid,
+}
+
+pub(super) trait ScreenRoomOps: Send + Sync + 'static {
+    fn publish_screen_video(
+        &self,
+        track: LocalVideoTrack,
+        opts: TrackPublishOptions,
+    ) -> impl Future<Output = Result<TrackSid, String>> + Send;
+    fn publish_screen_audio(
+        &self,
+        track: LocalAudioTrack,
+        opts: TrackPublishOptions,
+    ) -> impl Future<Output = Result<TrackSid, String>> + Send;
+    fn unpublish_track(&self, sid: &TrackSid) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl ScreenRoomOps for Room {
+    async fn publish_screen_video(
+        &self,
+        track: LocalVideoTrack,
+        opts: TrackPublishOptions,
+    ) -> Result<TrackSid, String> {
+        self.local_participant()
+            .publish_track(LocalTrack::Video(track), opts)
+            .await
+            .map(|p| p.sid())
+            .map_err(|e| format!("failed to publish screen video track: {e}"))
+    }
+
+    async fn publish_screen_audio(
+        &self,
+        track: LocalAudioTrack,
+        opts: TrackPublishOptions,
+    ) -> Result<TrackSid, String> {
+        self.local_participant()
+            .publish_track(LocalTrack::Audio(track), opts)
+            .await
+            .map(|p| p.sid())
+            .map_err(|e| format!("failed to publish screen audio track: {e}"))
+    }
+
+    async fn unpublish_track(&self, sid: &TrackSid) -> Result<(), String> {
+        self.local_participant()
+            .unpublish_track(sid)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("failed to unpublish track {sid}: {e}"))
+    }
+}
+
+pub(super) fn spawn_unpublish_tracks<R: ScreenRoomOps>(
+    room: Arc<R>,
+    video_sid: Option<TrackSid>,
+    audio_sid: Option<TrackSid>,
+) {
+    if video_sid.is_none() && audio_sid.is_none() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Some(sid) = video_sid {
+                let _ = room.unpublish_track(&sid).await;
+            }
+            if let Some(sid) = audio_sid {
+                let _ = room.unpublish_track(&sid).await;
+            }
+        });
+    }
+}
+
+pub(super) struct PendingPublishGuard<R: ScreenRoomOps> {
+    room: Arc<R>,
+    pub(super) video_sid: Option<TrackSid>,
+    pub(super) audio_sid: Option<TrackSid>,
+}
+
+impl<R: ScreenRoomOps> PendingPublishGuard<R> {
+    pub(super) fn new(room: Arc<R>) -> Self {
+        Self {
+            room,
+            video_sid: None,
+            audio_sid: None,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.video_sid = None;
+        self.audio_sid = None;
+    }
+}
+
+impl<R: ScreenRoomOps> Drop for PendingPublishGuard<R> {
+    fn drop(&mut self) {
+        spawn_unpublish_tracks(
+            Arc::clone(&self.room),
+            self.video_sid.take(),
+            self.audio_sid.take(),
+        );
+    }
+}
+
+pub(super) async fn publish_screen_video_with_fallback<R: ScreenRoomOps>(
+    room: &R,
+    source: NativeVideoSource,
+    resolution: ScreenResolution,
+    fps: ScreenFrameRate,
+    content_type: ScreenContentType,
+    hw_h264_available: bool,
+) -> Result<ScreenVideoPublisher, String> {
+    let name = screen_track_name(resolution, fps);
+    let opts = build_screen_video_publish_options(resolution, fps, content_type, hw_h264_available);
+    let track = LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source.clone()));
+    match room.publish_screen_video(track.clone(), opts).await {
+        Ok(sid) => Ok(ScreenVideoPublisher {
+            _source: source,
+            track,
+            sid,
+        }),
+        Err(first_err) if hw_h264_available => {
+            tracing::warn!(
+                "HW H264 screen publish failed ({first_err}); falling back to VP8 + Auto"
+            );
+            let fb_opts = build_screen_video_publish_options(resolution, fps, content_type, false);
+            let fb_track =
+                LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source.clone()));
+            let sid = room.publish_screen_video(fb_track.clone(), fb_opts).await?;
+            Ok(ScreenVideoPublisher {
+                _source: source,
+                track: fb_track,
+                sid,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn publish_screen_audio<R: ScreenRoomOps>(
+    room: &R,
+) -> Result<(ScreenAudioPublisher, NativeAudioSource), String> {
+    let audio_source =
+        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 100);
+    let local_audio = LocalAudioTrack::create_audio_track(
+        "screen-audio",
+        RtcAudioSource::Native(audio_source.clone()),
+    );
+    let sid = room
+        .publish_screen_audio(local_audio.clone(), build_screen_audio_publish_options())
+        .await?;
+    Ok((
+        ScreenAudioPublisher {
+            _source: audio_source.clone(),
+            _track: local_audio,
+            sid,
+        },
+        audio_source,
+    ))
 }
 
 #[cfg(test)]

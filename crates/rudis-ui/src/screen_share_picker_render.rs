@@ -245,22 +245,74 @@ impl ScreenSharePickerModal {
                 ScreenSourceTab::Windows => "Нет доступных окон. Нажмите «Обновить».",
                 ScreenSourceTab::Monitors => "Нет доступных экранов. Нажмите «Обновить».",
             };
-            let para = layout_para(
-                ts,
-                msg,
-                TextStyle::sans(13.0, palette::TEXT_MUTED),
-                (l.source_list_rect.w - 24.0).max(80.0),
-                s,
+            let inner_clip = Rect::new(
+                l.source_list_rect.x + 8.0,
+                l.source_list_rect.y + 8.0,
+                (l.source_list_rect.w - 16.0).max(0.0),
+                (l.source_list_rect.h - 16.0).max(0.0),
             );
-            let tx = snap_dp(
-                l.source_list_rect.x + (l.source_list_rect.w - para_width_dp(&para, s)) * 0.5,
-                s,
-            );
-            let ty = snap_dp(
-                l.source_list_rect.y + (l.source_list_rect.h - para.height_px() as f32 / s) * 0.5,
-                s,
-            );
-            ts.draw_paragraph(list, &para, tx, ty);
+            let err_msg = snapshot
+                .status_banner
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
+
+            list.push_clip(inner_clip);
+            if let Some(err_msg) = err_msg {
+                let max_w = (l.source_list_rect.w - 32.0).max(80.0);
+                let title_para = layout_para(
+                    ts,
+                    msg,
+                    TextStyle::sans(13.0, palette::TEXT_MUTED),
+                    max_w,
+                    s,
+                );
+                let err_para =
+                    layout_para(ts, err_msg, TextStyle::sans(12.5, palette::ERROR), max_w, s);
+                let gap = 8.0;
+                let title_h = title_para.height_px() as f32 / s;
+                let err_h = err_para.height_px() as f32 / s;
+                let total_h = title_h + gap + err_h;
+                let start_y = snap_dp(
+                    (l.source_list_rect.y + (l.source_list_rect.h - total_h) * 0.5)
+                        .max(l.source_list_rect.y + 12.0),
+                    s,
+                );
+                let title_x = snap_dp(
+                    (l.source_list_rect.x
+                        + (l.source_list_rect.w - para_width_dp(&title_para, s)) * 0.5)
+                        .max(l.source_list_rect.x + 16.0),
+                    s,
+                );
+                let err_x = snap_dp(
+                    (l.source_list_rect.x
+                        + (l.source_list_rect.w - para_width_dp(&err_para, s)) * 0.5)
+                        .max(l.source_list_rect.x + 16.0),
+                    s,
+                );
+                let err_y = snap_dp(start_y + title_h + gap, s);
+                ts.draw_paragraph(list, &title_para, title_x, start_y);
+                ts.draw_paragraph(list, &err_para, err_x, err_y);
+            } else {
+                let para = layout_para(
+                    ts,
+                    msg,
+                    TextStyle::sans(13.0, palette::TEXT_MUTED),
+                    (l.source_list_rect.w - 24.0).max(80.0),
+                    s,
+                );
+                let tx = snap_dp(
+                    l.source_list_rect.x + (l.source_list_rect.w - para_width_dp(&para, s)) * 0.5,
+                    s,
+                );
+                let ty = snap_dp(
+                    l.source_list_rect.y
+                        + (l.source_list_rect.h - para.height_px() as f32 / s) * 0.5,
+                    s,
+                );
+                ts.draw_paragraph(list, &para, tx, ty);
+            }
+            list.pop_clip();
             return;
         }
 

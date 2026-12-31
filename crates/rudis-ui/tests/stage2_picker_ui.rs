@@ -10,7 +10,7 @@ use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
     ConnectionQuality, CoreCommand, WsConnectionState,
 };
-use rudis_draw::{DrawList, Rect};
+use rudis_draw::{DrawList, QuadKind, Rect, palette};
 use rudis_proto::{
     CallKind, CallParticipantState, CallStatus, ChatKind, ChatMemberRole, UserDto, UserKind,
 };
@@ -813,4 +813,89 @@ fn picker_windows_20348_and_22621_monitor_defaults_system_without_echo_warning()
         assert!(!app.screen_share_picker().echo_warning_visible());
         assert_eq!(app.screen_share_picker().layout().echo_warning_rect.h, 0.0);
     }
+}
+
+#[test]
+fn picker_empty_sources_renders_status_banner_error_message() {
+    let vp = Viewport::new(1920, 1080, 1.0);
+    let err_col = [
+        palette::ERROR.r,
+        palette::ERROR.g,
+        palette::ERROR.b,
+        palette::ERROR.a,
+    ];
+
+    let render_case = |banner: Option<&str>| -> (usize, usize, usize) {
+        let mut snap = make_call_snapshot(false, Vec::new(), Vec::new());
+        snap.status_banner = banner.map(str::to_string);
+
+        let mut app = UiApp::new();
+        app.apply_snapshot(snap);
+        let snap_clone = app.snapshot().clone();
+        app.screen_share_picker_mut().open_start(&snap_clone);
+        let list = render_once(&mut app, vp);
+        let list_rect = app.screen_share_picker().layout().source_list_rect;
+        assert!(
+            list_rect.w > 0.0 && list_rect.h > 0.0,
+            "source_list_rect must be laid out"
+        );
+
+        let in_list = |q: &&rudis_draw::Quad| -> bool {
+            q.rect[0] >= list_rect.x
+                && q.rect[1] >= list_rect.y
+                && q.rect[0] + q.rect[2] <= list_rect.right()
+                && q.rect[1] + q.rect[3] <= list_rect.bottom()
+        };
+
+        let total_glyphs = list
+            .quads()
+            .iter()
+            .filter(|q| q.kind() == QuadKind::Glyph && in_list(q))
+            .count();
+        let err_glyphs = list
+            .quads()
+            .iter()
+            .filter(|q| q.kind() == QuadKind::Glyph && q.color == err_col && in_list(q))
+            .count();
+        let card_rect = app.screen_share_picker().layout().card_rect;
+        let card_err_glyphs = list
+            .quads()
+            .iter()
+            .filter(|q| {
+                q.kind() == QuadKind::Glyph
+                    && q.color == err_col
+                    && q.rect[0] >= card_rect.x
+                    && q.rect[1] >= card_rect.y
+                    && q.rect[0] + q.rect[2] <= card_rect.right()
+                    && q.rect[1] + q.rect[3] <= card_rect.bottom()
+            })
+            .count();
+        (total_glyphs, err_glyphs, card_err_glyphs)
+    };
+
+    let (total_none, err_none, card_err_none) = render_case(None);
+    let (total_err, err_with_banner, card_err_glyphs) =
+        render_case(Some("Нет доступа к записи экрана (TCC)"));
+
+    assert!(
+        total_none > 0,
+        "empty state should render fallback prompt glyphs"
+    );
+    assert_eq!(
+        err_none, 0,
+        "empty state without status_banner must not render error glyphs"
+    );
+    assert!(
+        err_with_banner > 0,
+        "empty state with status_banner must render error-colored glyphs inside source list"
+    );
+    assert!(
+        total_err > total_none,
+        "status_banner error message should add glyphs inside source list ({total_err} vs {total_none})"
+    );
+    assert_eq!(
+        err_with_banner,
+        card_err_glyphs.saturating_sub(card_err_none),
+        "all error glyphs added by status_banner in picker card must stay within source_list_rect"
+    );
 }

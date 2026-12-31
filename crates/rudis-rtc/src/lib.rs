@@ -335,10 +335,12 @@ impl LiveKitMediaEngine {
             if reset_call_state && let Ok(mut cfg) = self.config.lock() {
                 cfg.mic_muted = false;
                 cfg.deafened = false;
+                reset_cached_ptt_if_active(&mut cfg.voice_mode);
             }
         }
         if clear_active_join && let Ok(mut cfg) = self.config.lock() {
             cfg.active_join = None;
+            reset_cached_ptt_if_active(&mut cfg.voice_mode);
         }
         if let Ok(mut cfg) = self.config.lock() {
             cfg.shm_poll.reset();
@@ -719,6 +721,7 @@ impl MediaEngine for LiveKitMediaEngine {
                 cfg.mic_muted = false;
                 cfg.deafened = false;
                 cfg.active_join = None;
+                reset_cached_ptt_if_active(&mut cfg.voice_mode);
             }
             Ok(())
         })
@@ -881,10 +884,8 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
-        if let Ok(mut cfg) = self.config.lock()
-            && matches!(cfg.voice_mode, VoiceMode::PushToTalk { .. })
-        {
-            cfg.voice_mode = VoiceMode::PushToTalk { active: false };
+        if let Ok(mut cfg) = self.config.lock() {
+            reset_cached_ptt_if_active(&mut cfg.voice_mode);
         }
         self.forward_to_worker(&WorkerCommand::ForcePttRelease)
     }
@@ -999,15 +1000,23 @@ fn update_shm_poll_for_event(
         }
         WorkerEvent::Disconnected { .. } => {
             cfg.shm_poll.reset();
+            reset_cached_ptt_if_active(&mut cfg.voice_mode);
         }
         _ => return,
     }
     shm_high_fps.store(cfg.shm_poll.is_high_fps(), Ordering::Release);
 }
 
+fn reset_cached_ptt_if_active(voice_mode: &mut VoiceMode) {
+    if matches!(*voice_mode, VoiceMode::PushToTalk { active: true }) {
+        *voice_mode = VoiceMode::PushToTalk { active: false };
+    }
+}
+
 fn reset_shm_poll(config: &Arc<Mutex<EngineConfig>>, shm_high_fps: &Arc<AtomicBool>) {
     if let Ok(mut cfg) = config.lock() {
         cfg.shm_poll.reset();
+        reset_cached_ptt_if_active(&mut cfg.voice_mode);
     }
     shm_high_fps.store(false, Ordering::Release);
 }
@@ -1340,5 +1349,53 @@ mod tests {
         );
         assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_DEFAULT);
         assert!(!engine.shm_high_fps.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn leave_room_resets_cached_ptt_active_to_false() {
+        let engine = LiveKitMediaEngine::new();
+        engine
+            .set_voice_mode(VoiceMode::PushToTalk { active: true })
+            .expect("cache active ptt");
+        assert_eq!(
+            engine.config.lock().unwrap().voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+
+        engine.leave_room().await.expect("leave room");
+
+        assert_eq!(
+            engine.config.lock().unwrap().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        // VAD mode must remain untouched across leave_room.
+        let vad = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        engine.set_voice_mode(vad).expect("cache vad");
+        engine.leave_room().await.expect("leave room in vad");
+        assert_eq!(engine.config.lock().unwrap().voice_mode, vad);
+    }
+
+    #[test]
+    fn disconnected_event_resets_cached_ptt_active_to_false() {
+        let engine = LiveKitMediaEngine::new();
+        engine
+            .set_voice_mode(VoiceMode::PushToTalk { active: true })
+            .expect("cache active ptt");
+
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::Disconnected {
+                reason: "room_closed".to_string(),
+            },
+        );
+
+        assert_eq!(
+            engine.config.lock().unwrap().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
     }
 }
