@@ -105,8 +105,13 @@ impl StatefulMonoResampler {
     }
 
     #[inline]
-    fn is_unity_fast_path(&self) -> bool {
+    fn is_unity_rate(&self) -> bool {
         self.src_rate == self.dst_rate && (self.rate_adjust - 1.0).abs() < 1e-7
+    }
+
+    #[inline]
+    fn is_unity_zero_phase_fast_path(&self) -> bool {
+        self.is_unity_rate() && self.phase == 0.0
     }
 
     #[inline]
@@ -120,7 +125,7 @@ impl StatefulMonoResampler {
         if !self.is_valid() || input_len == 0 {
             return 0;
         }
-        if self.is_unity_fast_path() {
+        if self.is_unity_rate() {
             return input_len;
         }
         let ratio = f64::from(self.dst_rate) / (f64::from(self.src_rate) * self.rate_adjust);
@@ -134,7 +139,9 @@ impl StatefulMonoResampler {
         if !self.is_valid() || input.is_empty() {
             return;
         }
-        if self.is_unity_fast_path() {
+        // At unity rate and zero phase, `catmull_rom(h0, h1, h2, h3, 0.0) == h1`, preserving
+        // the exact 2-sample pipeline delay and history for click-free `1.0 <-> 0.998` transitions.
+        if self.is_unity_zero_phase_fast_path() {
             output.reserve(input.len());
             for &raw in input {
                 let s = sanitize_f32(raw);
@@ -142,9 +149,8 @@ impl StatefulMonoResampler {
                 self.history[1] = self.history[2];
                 self.history[2] = self.history[3];
                 self.history[3] = s;
-                output.push(s);
+                output.push(self.history[1]);
             }
-            self.phase = 0.0;
             return;
         }
 
@@ -181,7 +187,7 @@ impl StatefulMonoResampler {
             return 0;
         }
         let mut written = 0_usize;
-        if self.is_unity_fast_path() {
+        if self.is_unity_zero_phase_fast_path() {
             let n = input.len().min(output.len());
             for (&raw, dst) in input[..n].iter().zip(output[..n].iter_mut()) {
                 let s = sanitize_f32(raw);
@@ -189,10 +195,9 @@ impl StatefulMonoResampler {
                 self.history[1] = self.history[2];
                 self.history[2] = self.history[3];
                 self.history[3] = s;
-                *dst = s;
+                *dst = self.history[1];
                 written += 1;
             }
-            self.phase = 0.0;
             return written;
         }
 
@@ -591,7 +596,7 @@ mod tests {
         let mut out = Vec::new();
         unity.process(&input, &mut out);
         assert_eq!(out.len(), 48_000);
-        assert!(out.iter().all(|&x| (x - 0.25).abs() < 1e-6));
+        assert!(out[2..].iter().all(|&x| (x - 0.25).abs() < 1e-6));
 
         let mut fast = StatefulMonoResampler::new(48_000, 48_000);
         fast.set_rate_adjust(1.002);
@@ -614,6 +619,53 @@ mod tests {
             "rate_adjust=0.998 produced {}, expected ~{expected_slow}",
             out.len()
         );
+    }
+
+    #[test]
+    fn resampler_rate_adjust_transitions_are_continuous() {
+        let freq_hz = 440.0_f32;
+        let sr = 48_000_u32;
+        let frame_len = 480_usize;
+        let rates = [1.0, 0.998, 1.0, 1.002, 1.0, 0.998];
+        let total = frame_len * rates.len();
+        let input: Vec<f32> = (0..total)
+            .map(|i| (TAU * freq_hz * (i as f32) / (sr as f32)).sin() * 0.5)
+            .collect();
+
+        let mut resampler = StatefulMonoResampler::new(sr, sr);
+        let mut out = Vec::with_capacity(total + 32);
+        for (idx, &rate) in rates.iter().enumerate() {
+            resampler.set_rate_adjust(rate);
+            let chunk = &input[idx * frame_len..(idx + 1) * frame_len];
+            resampler.process(chunk, &mut out);
+        }
+
+        // Max per-sample slope of a 440 Hz, 0.5-amp sine at 48 kHz * 1.002 is ~0.02885.
+        // Any 2-sample jump or stale-history reset produces a ~0.06+ discontinuity.
+        let max_expected_step = TAU * freq_hz / (sr as f32) * 0.5 * 1.002 * 1.15;
+        for (i, w) in out[8..].windows(2).enumerate() {
+            let diff = (w[1] - w[0]).abs();
+            assert!(
+                diff <= max_expected_step,
+                "discontinuity across rate_adjust transition at sample {}: diff={diff} > {max_expected_step}",
+                i + 8
+            );
+        }
+
+        // Verify `process_to_slice` matches `process` across the same transitions.
+        let mut slice_resampler = StatefulMonoResampler::new(sr, sr);
+        let mut slice_out = Vec::with_capacity(total + 32);
+        let mut scratch = vec![0.0_f32; frame_len + 16];
+        for (idx, &rate) in rates.iter().enumerate() {
+            slice_resampler.set_rate_adjust(rate);
+            let chunk = &input[idx * frame_len..(idx + 1) * frame_len];
+            let n = slice_resampler.process_to_slice(chunk, &mut scratch);
+            slice_out.extend_from_slice(&scratch[..n]);
+        }
+        assert_eq!(out.len(), slice_out.len());
+        for (i, (&a, &b)) in out.iter().zip(slice_out.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "process_to_slice mismatch at {i}");
+        }
     }
 
     #[test]

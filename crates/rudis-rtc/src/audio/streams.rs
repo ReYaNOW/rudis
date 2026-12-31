@@ -608,13 +608,11 @@ impl AudioOutputStream {
         let (config, sample_format) = preferred_stream_config(supported);
         let dst_rate = config.sample_rate.0;
         let dst_channels = usize::from(config.channels).max(1);
-        let ring_cap_ms = if matches!(config.buffer_size, BufferSize::Fixed(_)) {
-            PLAYOUT_MAX_MS as usize
-        } else {
-            PLAYOUT_DEFAULT_RING_CAP_MS
-        };
-        let raw_cap = playout_samples_for_ms(dst_rate, dst_channels, ring_cap_ms);
-        let ring_cap = (raw_cap / dst_channels).max(1) * dst_channels;
+        // Always allocate the CPAL playout ring with `PLAYOUT_DEFAULT_RING_CAP_MS` (120 ms)
+        // before attempting `BufferSize::Fixed`: if WASAPI or another backend falls back to
+        // `BufferSize::Default`, the logical ceiling is still enforced by
+        // `effective_cpal_target_and_max_ms` without truncating headroom to 50 ms.
+        let ring_cap = cpal_playout_ring_capacity(dst_rate, dst_channels);
         let ring = Arc::new(SpscRingF32::with_capacity(ring_cap));
 
         let (stream, actual_buf_size) = open_cpal_stream_with_buffer_fallback(&config, |cfg| {
@@ -829,17 +827,15 @@ impl AudioOutputStream {
                 let rate_adjust = drift.update(fill_ms, dt_ms);
                 resampler.set_rate_adjust(rate_adjust);
 
-                let push_slice: &[i16] = if (rate_adjust - 1.0).abs() < 1e-7 {
-                    samples
-                } else {
-                    in_f32_scratch.clear();
-                    in_f32_scratch.extend(samples.iter().map(|&s| f32::from(s) / 32_768.0));
-                    resampled_f32_scratch.clear();
-                    resampler.process(in_f32_scratch, resampled_f32_scratch);
-                    out_i16_scratch.clear();
-                    out_i16_scratch.extend(resampled_f32_scratch.iter().map(|&s| f32_to_i16(s)));
-                    out_i16_scratch.as_slice()
-                };
+                // Always feed `resampler.process` even at `rate_adjust == 1.0` so sample
+                // history and fractional phase stay continuous across `1.0 <-> 0.998` transitions.
+                in_f32_scratch.clear();
+                in_f32_scratch.extend(samples.iter().map(|&s| f32::from(s) / 32_768.0));
+                resampled_f32_scratch.clear();
+                resampler.process(in_f32_scratch, resampled_f32_scratch);
+                out_i16_scratch.clear();
+                out_i16_scratch.extend(resampled_f32_scratch.iter().map(|&s| f32_to_i16(s)));
+                let push_slice = out_i16_scratch.as_slice();
 
                 let res = ring.push_slice_lossy(push_slice);
                 if let Some(m) = metrics.as_ref() {
@@ -928,6 +924,12 @@ impl Drop for AudioOutputStream {
     }
 }
 
+fn cpal_playout_ring_capacity(dst_rate: u32, dst_channels: usize) -> usize {
+    let ch = dst_channels.max(1);
+    let raw_cap = playout_samples_for_ms(dst_rate, ch, PLAYOUT_DEFAULT_RING_CAP_MS);
+    (raw_cap / ch).max(1) * ch
+}
+
 fn record_cpal_playout_cb_metrics(
     frames: usize,
     dst_rate: u32,
@@ -973,5 +975,24 @@ mod tests {
             effective_cpal_target_and_max_ms(true, Some(25.0)),
             (35.0, 65.0)
         );
+    }
+
+    #[test]
+    fn cpal_playout_ring_capacity_preserves_headroom_after_default_buffer_fallback() {
+        let dst_rate = 48_000;
+        let dst_channels = 2;
+        let ring_cap = cpal_playout_ring_capacity(dst_rate, dst_channels);
+        assert_eq!(ring_cap % dst_channels, 0);
+
+        // Even when WASAPI falls back from `BufferSize::Fixed` to `BufferSize::Default`
+        // with large 25 ms or 40 ms callbacks, `ring_cap` must not truncate `max_ms`.
+        for cb_ms in [10.0_f32, 25.0, 40.0, 60.0] {
+            let (target_ms, max_ms) = effective_cpal_target_and_max_ms(true, Some(cb_ms));
+            let needed = playout_samples_for_ms(dst_rate, dst_channels, max_ms.ceil() as usize);
+            assert!(
+                ring_cap >= needed,
+                "cb_ms={cb_ms}: ring_cap={ring_cap} < needed={needed} (target={target_ms}, max={max_ms})"
+            );
+        }
     }
 }

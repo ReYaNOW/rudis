@@ -920,6 +920,7 @@ impl MediaEngine for LiveKitMediaEngine {
                     return Err(MediaEngineError::NotInRoom);
                 };
                 params.token = token;
+                params.ai_noise_suppression = self.ai_noise_suppression.load(Ordering::Relaxed);
                 if cfg.audio_in.is_some() {
                     params.audio_in = cfg.audio_in.clone();
                 }
@@ -990,6 +991,11 @@ impl MediaEngine for LiveKitMediaEngine {
 
     fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
         self.ai_noise_suppression.store(enabled, Ordering::Relaxed);
+        if let Ok(mut cfg) = self.config.lock()
+            && let Some(active) = cfg.active_join.as_mut()
+        {
+            active.ai_noise_suppression = enabled;
+        }
         self.forward_to_worker(&WorkerCommand::SetAiNoiseSuppression { enabled })
     }
 
@@ -1827,6 +1833,80 @@ fn main() {
             }
             other => panic!("expected Join command, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn live_ai_noise_suppression_toggle_survives_refresh_token_worker_restart() {
+        let mock = spawn_lib_mock_worker("ai-ns-refresh");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "initial-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+                ai_noise_suppression: true,
+            })
+            .await
+            .expect("join mock worker");
+
+        engine
+            .set_ai_noise_suppression(false)
+            .expect("toggle ai_noise_suppression off during active call");
+        assert!(!engine.ai_noise_suppression.load(Ordering::Relaxed));
+        {
+            let cfg = engine.config.lock().expect("config lock");
+            assert_eq!(
+                cfg.active_join.as_ref().map(|p| p.ai_noise_suppression),
+                Some(false)
+            );
+        }
+
+        // Force `refresh_token` onto the worker-restart path.
+        if let Some(mut session) = engine.worker.lock().expect("worker lock").take() {
+            session.shutdown();
+        }
+        let _ = std::fs::write(&mock.log_path, "");
+
+        engine
+            .refresh_token("refreshed-token".to_string())
+            .await
+            .expect("refresh_token restarts worker");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let restarted_join = loop {
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path)
+                && let Some(line) = content.lines().next()
+                && let Ok(cmd) = decode_json_line::<WorkerCommand>(line)
+            {
+                break cmd;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for restarted Join command"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        engine.leave_room().await.expect("leave mock worker");
+
+        match restarted_join {
+            WorkerCommand::Join {
+                token,
+                ai_noise_suppression,
+                ..
+            } => {
+                assert_eq!(token, "refreshed-token");
+                assert!(
+                    !ai_noise_suppression,
+                    "restarted worker must preserve toggled ai_noise_suppression=false"
+                );
+            }
+            other => panic!("expected Join command after restart, got {other:?}"),
+        }
+        assert!(!engine.ai_noise_suppression.load(Ordering::Relaxed));
     }
 
     use std::cell::RefCell;

@@ -424,6 +424,7 @@ pub struct VoiceGate {
     origin: Instant,
     last_active_ms: Option<u64>,
     was_transmitting: bool,
+    force_cut_pending: bool,
 }
 
 impl VoiceGate {
@@ -434,6 +435,7 @@ impl VoiceGate {
             origin: Instant::now(),
             last_active_ms: None,
             was_transmitting: false,
+            force_cut_pending: false,
         }
     }
 
@@ -442,6 +444,12 @@ impl VoiceGate {
             && matches!(mode, VoiceMode::PushToTalk { .. })
         {
             self.last_active_ms = None;
+        }
+        if matches!(
+            mode,
+            VoiceMode::Vad { .. } | VoiceMode::PushToTalk { active: true }
+        ) {
+            self.force_cut_pending = false;
         }
         self.mode = mode;
     }
@@ -474,6 +482,9 @@ impl VoiceGate {
                 }
             }
         };
+        if transmitting {
+            self.force_cut_pending = false;
+        }
         self.was_transmitting = transmitting;
         VoiceGateOutput {
             transmitting,
@@ -494,6 +505,7 @@ impl VoiceGate {
     pub fn reset(&mut self) {
         self.last_active_ms = None;
         self.was_transmitting = false;
+        self.force_cut_pending = false;
     }
 
     /// Immediately release Push-to-Talk transmission, bypassing [`PTT_HOLD_MS`].
@@ -504,7 +516,15 @@ impl VoiceGate {
             *active = false;
             self.last_active_ms = None;
             self.was_transmitting = false;
+            self.force_cut_pending = true;
         }
+    }
+
+    /// Consumes and returns whether an emergency [`Self::force_release`] requires immediate
+    /// zero-leakage gate cutoff (bypassing smooth fade-out).
+    #[must_use]
+    pub fn take_force_cut(&mut self) -> bool {
+        std::mem::take(&mut self.force_cut_pending)
     }
 }
 
@@ -881,17 +901,21 @@ mod tests {
         ptt.force_release();
         assert_eq!(ptt.mode(), VoiceMode::PushToTalk { active: false });
         assert_eq!(ptt.last_active_ms, None);
-        // 10 ms later (well within 150 ms PTT_HOLD_MS): must already be closed.
+        // 10 ms later (well within 150 ms PTT_HOLD_MS): must already be closed with force cut.
         assert!(!ptt.evaluate_at_ms(&silence, 110).transmitting);
+        assert!(ptt.take_force_cut());
+        assert!(!ptt.take_force_cut());
 
         // 2. PushToTalk already in the 150 ms hold tail: force_release cuts hold immediately.
         ptt.set_mode(VoiceMode::PushToTalk { active: true });
         assert!(ptt.evaluate_at_ms(&silence, 200).transmitting);
         ptt.set_mode(VoiceMode::PushToTalk { active: false });
         assert!(ptt.evaluate_at_ms(&silence, 250).transmitting);
+        assert!(!ptt.take_force_cut());
         ptt.force_release();
         assert_eq!(ptt.last_active_ms, None);
         assert!(!ptt.evaluate_at_ms(&silence, 260).transmitting);
+        assert!(ptt.take_force_cut());
 
         // 3. VAD mode: force_release is strictly a no-op and preserves VAD hold.
         let mut vad = VoiceGate::new(VoiceMode::Vad {
@@ -909,5 +933,6 @@ mod tests {
         );
         assert_eq!(vad.last_active_ms, Some(100));
         assert!(vad.evaluate_at_ms(&silence, 110).transmitting);
+        assert!(!vad.take_force_cut());
     }
 }

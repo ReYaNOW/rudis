@@ -94,6 +94,8 @@ pub(super) struct SharedAudioState {
     input_gain_bits: AtomicU32,
     master_output_volume_bits: AtomicU32,
     voice_processing_packed: AtomicU32,
+    apm_applied_vp_packed: AtomicU32,
+    apm_applied_ns: AtomicBool,
     aec_delay_ms: AtomicI32,
     capture_queued_ms_bits: AtomicU32,
     playout_queued_ms_bits: AtomicU32,
@@ -115,20 +117,20 @@ impl SharedAudioState {
         master_output_volume: f32,
         ai_noise_suppression: bool,
     ) -> Self {
-        let default_vp = VoiceProcessingConfig::default();
         let vp = VoiceProcessingConfig {
             noise_mode: if ai_noise_suppression {
                 rudis_rtc::audio::NoiseSuppressionMode::FastEnhancer
             } else {
                 rudis_rtc::audio::NoiseSuppressionMode::WebRtcClean
             },
-            ..default_vp
+            ..VoiceProcessingConfig::default()
         };
+        let initial_apm_ns = vp.effective_apm_noise_suppression();
         let mut apm = AudioProcessingModule::new(
             true,
-            default_vp.agc_enabled,
-            default_vp.apm_high_pass_filter(),
-            default_vp.effective_apm_noise_suppression(),
+            vp.agc_enabled,
+            vp.apm_high_pass_filter(),
+            initial_apm_ns,
         );
         let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
         Self {
@@ -139,6 +141,8 @@ impl SharedAudioState {
                 clamp_peer_gain(master_output_volume).to_bits(),
             ),
             voice_processing_packed: AtomicU32::new(vp.pack_u32()),
+            apm_applied_vp_packed: AtomicU32::new(vp.pack_u32()),
+            apm_applied_ns: AtomicBool::new(initial_apm_ns),
             aec_delay_ms: AtomicI32::new(DEFAULT_APM_STREAM_DELAY_MS),
             capture_queued_ms_bits: AtomicU32::new(0.0_f32.to_bits()),
             playout_queued_ms_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -178,6 +182,23 @@ impl SharedAudioState {
     #[inline]
     pub(super) fn input_gain(&self) -> f32 {
         f32::from_bits(self.input_gain_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn apm_applied_vp(&self) -> VoiceProcessingConfig {
+        VoiceProcessingConfig::unpack_u32(self.apm_applied_vp_packed.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn apm_applied_ns(&self) -> bool {
+        self.apm_applied_ns.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn set_apm_applied(&self, vp: VoiceProcessingConfig, effective_ns: bool) {
+        self.apm_applied_vp_packed
+            .store(vp.pack_u32(), Ordering::Release);
+        self.apm_applied_ns.store(effective_ns, Ordering::Release);
     }
 
     #[inline]
@@ -455,7 +476,30 @@ struct CaptureLoopState {
 impl CaptureLoopState {
     fn new(audio_state: &SharedAudioState) -> Self {
         let vp = audio_state.voice_processing();
-        let default_vp = VoiceProcessingConfig::default();
+        let mut noise_suppressor = VoiceNoiseSuppressor::new(vp.noise_mode);
+        // Eagerly initialize and warm up FastEnhancer before microphone capture starts so
+        // 128-frame warmup never stalls frame 0 and `effective_apm_noise_suppression()`
+        // reflects actual CPU support (AVX2/FMA/F16C) from frame 0.
+        if vp.uses_neural() {
+            let _ = noise_suppressor.prepare();
+        }
+        let effective_apm_ns = vp.effective_apm_noise_suppression();
+        let applied_vp = audio_state.apm_applied_vp();
+        let applied_ns = audio_state.apm_applied_ns();
+        let aec_delay = AecDelayTracker::new(audio_state.aec_delay_ms());
+        let needs_reconfig = effective_apm_ns != applied_ns
+            || vp.apm_high_pass_filter() != applied_vp.apm_high_pass_filter()
+            || vp.agc_enabled != applied_vp.agc_enabled;
+        if needs_reconfig && let Ok(mut apm) = audio_state.apm.lock() {
+            *apm = AudioProcessingModule::new(
+                true,
+                vp.agc_enabled,
+                vp.apm_high_pass_filter(),
+                effective_apm_ns,
+            );
+            let _ = apm.set_stream_delay_ms(aec_delay.applied_delay_ms());
+            audio_state.set_apm_applied(vp, effective_apm_ns);
+        }
         Self {
             last_level_emit: None,
             last_emitted_zero: false,
@@ -463,16 +507,57 @@ impl CaptureLoopState {
             current_input_gain: audio_state.input_gain(),
             gate_envelope: SmoothGateEnvelope::new(TARGET_SAMPLE_RATE),
             capture_limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
-            noise_suppressor: VoiceNoiseSuppressor::new(vp.noise_mode),
-            // `SharedAudioState::new` initializes `apm` with `VoiceProcessingConfig::default()`.
-            // Tracking that baseline ensures `apm` is reconfigured on the first frame if
-            // `voice_processing_packed` was updated before the capture loop started or if
-            // FastEnhancer falls back to WebRTC APM at runtime.
-            last_vp_config: default_vp,
-            last_effective_apm_ns: default_vp.effective_apm_noise_suppression(),
-            aec_delay: AecDelayTracker::new(audio_state.aec_delay_ms()),
+            noise_suppressor,
+            last_vp_config: vp,
+            last_effective_apm_ns: effective_apm_ns,
+            aec_delay,
         }
     }
+}
+
+fn apply_capture_gate_and_gain(
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    gate_transmitting: bool,
+    muted_or_deafened: bool,
+    force_cut: bool,
+    target_gain: f32,
+    loop_state: &mut CaptureLoopState,
+) {
+    // Emergency failsafe (`ForcePttRelease`) and explicit mute/deafen must cut audio with
+    // zero samples of leakage and reset the envelope to closed. Normal VAD / PTT-after-hold
+    // closing keeps the smooth fade-out.
+    if muted_or_deafened || force_cut {
+        loop_state.gate_envelope.reset();
+        for sample in frame_10ms.iter_mut() {
+            let _ = loop_state.capture_limiter.process_sample(0.0);
+            *sample = 0;
+        }
+        loop_state.current_input_gain = target_gain;
+        return;
+    }
+
+    let env_target = if gate_transmitting {
+        GateEnvelopeTarget::Open
+    } else {
+        GateEnvelopeTarget::VadClose
+    };
+    loop_state.gate_envelope.set_target(env_target);
+
+    let start_gain = loop_state.current_input_gain;
+    let gain_step = (target_gain - start_gain) / FRAME_SAMPLES_10MS as f32;
+    for (i, sample) in frame_10ms.iter_mut().enumerate() {
+        let g = start_gain + gain_step * (i as f32);
+        let env_g = loop_state.gate_envelope.next_gain();
+        if env_g == 0.0 {
+            let _ = loop_state.capture_limiter.process_sample(0.0);
+            *sample = 0;
+        } else {
+            let raw = (f32::from(*sample) / 32_768.0) * g * env_g;
+            let limited = loop_state.capture_limiter.process_sample(raw);
+            *sample = f32_norm_to_i16(limited);
+        }
+    }
+    loop_state.current_input_gain = target_gain;
 }
 
 fn process_and_publish_capture_frame(
@@ -501,8 +586,17 @@ fn process_and_publish_capture_frame(
         audio_state.set_aec_delay_ms(delay_ms);
     }
 
-    // 2) WebRTC APM (brief `apm` lock only; never held with any other lock).
+    // 2) Sync neural suppressor mode before APM so `effective_apm_noise_suppression()`
+    //    reflects FastEnhancer availability on the very same frame (including live toggles).
     let vp = audio_state.voice_processing();
+    if loop_state.noise_suppressor.mode() != vp.noise_mode {
+        loop_state.noise_suppressor.set_mode(vp.noise_mode);
+        if vp.uses_neural() {
+            let _ = loop_state.noise_suppressor.prepare();
+        }
+    }
+
+    // 3) WebRTC APM (brief `apm` lock only; never held with any other lock).
     let effective_apm_ns = vp.effective_apm_noise_suppression();
     let apm_reconfig = effective_apm_ns != loop_state.last_effective_apm_ns
         || vp.apm_high_pass_filter() != loop_state.last_vp_config.apm_high_pass_filter()
@@ -516,6 +610,7 @@ fn process_and_publish_capture_frame(
                 effective_apm_ns,
             );
             let _ = apm.set_stream_delay_ms(loop_state.aec_delay.applied_delay_ms());
+            audio_state.set_apm_applied(vp, effective_apm_ns);
         } else if let Some(delay_ms) = new_delay {
             let _ = apm.set_stream_delay_ms(delay_ms);
         }
@@ -524,51 +619,37 @@ fn process_and_publish_capture_frame(
     loop_state.last_vp_config = vp;
     loop_state.last_effective_apm_ns = effective_apm_ns;
 
-    // 3) Built-in FastEnhancer-M post-processing (capture-thread owned; serialized via global
+    // 4) Built-in FastEnhancer-M post-processing (capture-thread owned; serialized via global
     //    C engine mutex only when neural mode is active).
-    if loop_state.noise_suppressor.mode() != vp.noise_mode {
-        loop_state.noise_suppressor.set_mode(vp.noise_mode);
-    }
     loop_state.noise_suppressor.process_10ms(frame_10ms);
 
-    // 4) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
-    let gate = if let Ok(mut vg) = audio_state.voice_gate.lock() {
-        vg.evaluate(frame_10ms, t0)
+    // 5) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
+    let (gate, force_cut) = if let Ok(mut vg) = audio_state.voice_gate.lock() {
+        let out = vg.evaluate(frame_10ms, t0);
+        let cut = vg.take_force_cut();
+        (out, cut)
     } else {
-        VoiceGateOutput {
-            transmitting: false,
-            rms: 0.0,
-            db: -120.0,
-        }
+        (
+            VoiceGateOutput {
+                transmitting: false,
+                rms: 0.0,
+                db: -120.0,
+            },
+            true,
+        )
     };
 
-    // 5) Single-pass SmoothGateEnvelope + ramped input_gain + capture PeakLimiter.
+    // 6) Single-pass SmoothGateEnvelope (or immediate zero cutoff on mute/ForcePttRelease)
+    //    + ramped input_gain + capture PeakLimiter.
     let muted_or_deafened = audio_state.mic_muted() || audio_state.deafened();
-    let env_target = if muted_or_deafened {
-        GateEnvelopeTarget::MuteClose
-    } else if gate.transmitting {
-        GateEnvelopeTarget::Open
-    } else {
-        GateEnvelopeTarget::VadClose
-    };
-    loop_state.gate_envelope.set_target(env_target);
-
-    let target_gain = audio_state.input_gain();
-    let start_gain = loop_state.current_input_gain;
-    let gain_step = (target_gain - start_gain) / FRAME_SAMPLES_10MS as f32;
-    for (i, sample) in frame_10ms.iter_mut().enumerate() {
-        let g = start_gain + gain_step * (i as f32);
-        let env_g = loop_state.gate_envelope.next_gain();
-        if env_g == 0.0 {
-            let _ = loop_state.capture_limiter.process_sample(0.0);
-            *sample = 0;
-        } else {
-            let raw = (f32::from(*sample) / 32_768.0) * g * env_g;
-            let limited = loop_state.capture_limiter.process_sample(raw);
-            *sample = f32_norm_to_i16(limited);
-        }
-    }
-    loop_state.current_input_gain = target_gain;
+    apply_capture_gate_and_gain(
+        frame_10ms,
+        gate.transmitting,
+        muted_or_deafened,
+        force_cut,
+        audio_state.input_gain(),
+        loop_state,
+    );
 
     AudioIoMetrics::store_opt_ms(
         &audio_metrics.audio_capture_ms_bits,
@@ -1927,6 +2008,127 @@ mod tests {
         assert_eq!(
             state_on.voice_processing().noise_mode,
             NoiseSuppressionMode::FastEnhancer
+        );
+    }
+
+    #[test]
+    fn capture_loop_state_initializes_apm_without_frame0_churn_and_prepares_enhancer() {
+        use rudis_rtc::audio::fast_enhancer_available;
+
+        // With `ai_noise_suppression = false`, SharedAudioState already configures APM with
+        // WebRTC NS enabled so CaptureLoopState matches immediately without reconfig.
+        let state_off = SharedAudioState::new(VoiceMode::default(), false, false, 1.0, 1.0, false);
+        assert!(state_off.apm_applied_ns());
+        let loop_off = CaptureLoopState::new(&state_off);
+        assert!(loop_off.last_effective_apm_ns);
+        assert!(state_off.apm_applied_ns());
+
+        // With `ai_noise_suppression = true`, CaptureLoopState::new eagerly prepares FastEnhancer
+        // and aligns APM NS with actual host availability before frame 0.
+        let state_on = SharedAudioState::new(VoiceMode::default(), false, false, 1.0, 1.0, true);
+        let loop_on = CaptureLoopState::new(&state_on);
+        let expected_apm_ns = !fast_enhancer_available();
+        assert_eq!(loop_on.last_effective_apm_ns, expected_apm_ns);
+        assert_eq!(state_on.apm_applied_ns(), expected_apm_ns);
+    }
+
+    #[test]
+    fn force_ptt_release_and_mute_cut_capture_frame_with_zero_leakage() {
+        let state = SharedAudioState::new(
+            VoiceMode::PushToTalk { active: true },
+            false,
+            false,
+            1.0,
+            1.0,
+            false,
+        );
+        let mut loop_state = CaptureLoopState::new(&state);
+
+        // Open the envelope fully over one 10 ms frame (attack is 6 ms = 288 samples).
+        let mut open_frame = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(&mut open_frame, true, false, false, 1.0, &mut loop_state);
+        assert_eq!(loop_state.gate_envelope.current_gain(), 1.0);
+        assert!(open_frame.iter().any(|&s| s != 0));
+
+        // 1. ForcePttRelease -> 0 samples of leakage and envelope snapped to silent.
+        {
+            let mut vg = state.voice_gate.lock().expect("voice_gate lock");
+            vg.force_release();
+            let out = vg.evaluate(&[12_000_i16; FRAME_SAMPLES_10MS], Instant::now());
+            let cut = vg.take_force_cut();
+            assert!(!out.transmitting);
+            assert!(cut);
+            let mut cut_frame = [12_000_i16; FRAME_SAMPLES_10MS];
+            apply_capture_gate_and_gain(
+                &mut cut_frame,
+                out.transmitting,
+                false,
+                cut,
+                1.0,
+                &mut loop_state,
+            );
+            assert!(
+                cut_frame.iter().all(|&s| s == 0),
+                "ForcePttRelease leaked non-zero audio samples"
+            );
+            assert!(loop_state.gate_envelope.is_silent());
+        }
+
+        // 2. Re-open, then explicit Mute -> 0 samples of leakage and envelope snapped to silent.
+        let mut reopen = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(&mut reopen, true, false, false, 1.0, &mut loop_state);
+        assert_eq!(loop_state.gate_envelope.current_gain(), 1.0);
+
+        state.set_mic_muted(true);
+        let mut muted_frame = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(
+            &mut muted_frame,
+            true,
+            state.mic_muted() || state.deafened(),
+            false,
+            1.0,
+            &mut loop_state,
+        );
+        assert!(
+            muted_frame.iter().all(|&s| s == 0),
+            "Mute leaked non-zero audio samples"
+        );
+        assert!(loop_state.gate_envelope.is_silent());
+
+        // 3. Re-open, then Deafen -> 0 samples of leakage and envelope snapped to silent.
+        state.set_mic_muted(false);
+        let mut reopen2 = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(&mut reopen2, true, false, false, 1.0, &mut loop_state);
+        assert_eq!(loop_state.gate_envelope.current_gain(), 1.0);
+
+        state.set_deafened(true);
+        let mut deafened_frame = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(
+            &mut deafened_frame,
+            true,
+            state.mic_muted() || state.deafened(),
+            false,
+            1.0,
+            &mut loop_state,
+        );
+        assert!(
+            deafened_frame.iter().all(|&s| s == 0),
+            "Deafen leaked non-zero audio samples"
+        );
+        assert!(loop_state.gate_envelope.is_silent());
+
+        // 4. Normal VAD / non-emergency close preserves smooth 35 ms fade-out.
+        state.set_deafened(false);
+        state.set_mic_muted(false);
+        let mut reopen3 = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(&mut reopen3, true, false, false, 1.0, &mut loop_state);
+        assert_eq!(loop_state.gate_envelope.current_gain(), 1.0);
+
+        let mut vad_fade = [12_000_i16; FRAME_SAMPLES_10MS];
+        apply_capture_gate_and_gain(&mut vad_fade, false, false, false, 1.0, &mut loop_state);
+        assert!(
+            vad_fade[0] > vad_fade[FRAME_SAMPLES_10MS - 1] && vad_fade[FRAME_SAMPLES_10MS - 1] > 0,
+            "normal VAD close should smoothly fade out rather than hard-cut"
         );
     }
 }

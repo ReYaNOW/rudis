@@ -4,8 +4,16 @@
 //! construction, cache-line padded head/tail indices, and non-blocking `try_lock` wakeups).
 
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
+
+fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mu.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 #[repr(align(64))]
 #[derive(Debug)]
@@ -349,10 +357,21 @@ impl SpscRingF32 {
 /// acquires the lock to guarantee immediate wakeup on teardown or device switches.
 #[derive(Debug)]
 pub struct AudioWakeSignal {
-    waiters: AtomicUsize,
     pending: AtomicBool,
-    mu: Mutex<()>,
-    cv: Condvar,
+    /// Primary single-waiter slot for the SPSC consumer thread.
+    ///
+    /// Waiters register their `Thread` handle and release this lock *before* checking `pending`
+    /// and calling `thread::park_timeout`, so `notify_rt()` never loses a wakeup:
+    /// - if `try_lock` fails, the primary waiter is registering (and will observe `pending == true`
+    ///   immediately after unlocking) or already awake and deregistering;
+    /// - if `try_lock` succeeds, `Thread::unpark()` stores a permit that survives even if it
+    ///   races ahead of `thread::park_timeout`.
+    waiter: Mutex<Option<Thread>>,
+    /// Fallback condvar only used if a second thread calls `wait_timeout` concurrently while
+    /// another waiter already owns `waiter`.
+    extra_waiters: AtomicUsize,
+    extra_mu: Mutex<()>,
+    extra_cv: Condvar,
 }
 
 impl Default for AudioWakeSignal {
@@ -366,31 +385,41 @@ impl AudioWakeSignal {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            waiters: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
-            mu: Mutex::new(()),
-            cv: Condvar::new(),
+            waiter: Mutex::new(None),
+            extra_waiters: AtomicUsize::new(0),
+            extra_mu: Mutex::new(()),
+            extra_cv: Condvar::new(),
         }
     }
 
     /// Non-blocking wakeup intended for real-time audio callbacks.
     pub fn notify_rt(&self) {
         self.pending.store(true, Ordering::SeqCst);
-        if self.waiters.load(Ordering::SeqCst) > 0
-            && let Ok(_guard) = self.mu.try_lock()
+        if let Ok(guard) = self.waiter.try_lock()
+            && let Some(thread) = guard.as_ref()
         {
-            self.cv.notify_one();
+            thread.unpark();
+        }
+        if self.extra_waiters.load(Ordering::SeqCst) > 0
+            && let Ok(_guard) = self.extra_mu.try_lock()
+        {
+            self.extra_cv.notify_all();
         }
     }
 
     /// Blocking wakeup intended for non-RT teardown, stop flags, or device switches.
     pub fn notify_blocking(&self) {
         self.pending.store(true, Ordering::SeqCst);
-        let _guard = match self.mu.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        self.cv.notify_all();
+        let guard = lock_unpoisoned(&self.waiter);
+        if let Some(thread) = guard.as_ref() {
+            thread.unpark();
+        }
+        drop(guard);
+        if self.extra_waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = lock_unpoisoned(&self.extra_mu);
+            self.extra_cv.notify_all();
+        }
     }
 
     /// Waits up to `timeout` for a pending notification.
@@ -404,13 +433,39 @@ impl AudioWakeSignal {
             return false;
         }
 
-        let mut guard = match self.mu.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        let claimed_primary = {
+            let mut slot = lock_unpoisoned(&self.waiter);
+            if slot.is_none() {
+                *slot = Some(thread::current());
+                true
+            } else {
+                false
+            }
         };
-        self.waiters.fetch_add(1, Ordering::SeqCst);
 
         let deadline = Instant::now() + timeout;
+        if claimed_primary {
+            let mut woken = false;
+            loop {
+                if self.pending.swap(false, Ordering::SeqCst) {
+                    woken = true;
+                    break;
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::park_timeout(remaining);
+            }
+            let mut slot = lock_unpoisoned(&self.waiter);
+            *slot = None;
+            return woken;
+        }
+
+        let mut guard = lock_unpoisoned(&self.extra_mu);
+        self.extra_waiters.fetch_add(1, Ordering::SeqCst);
         let mut woken = false;
         loop {
             if self.pending.swap(false, Ordering::SeqCst) {
@@ -423,7 +478,7 @@ impl AudioWakeSignal {
             if remaining.is_zero() {
                 break;
             }
-            let (next_guard, wait_res) = match self.cv.wait_timeout(guard, remaining) {
+            let (next_guard, wait_res) = match self.extra_cv.wait_timeout(guard, remaining) {
                 Ok(pair) => pair,
                 Err(poisoned) => poisoned.into_inner(),
             };
@@ -436,8 +491,7 @@ impl AudioWakeSignal {
                 break;
             }
         }
-
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
+        self.extra_waiters.fetch_sub(1, Ordering::SeqCst);
         woken
     }
 }
@@ -655,6 +709,41 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "expected prompt exit, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn audio_wake_signal_notify_rt_never_loses_wakeup_under_contention() {
+        let wake = Arc::new(AudioWakeSignal::new());
+        let round = Arc::new(AtomicUsize::new(0));
+        let iterations = 2000_usize;
+
+        let wake_p = Arc::clone(&wake);
+        let round_p = Arc::clone(&round);
+        let producer = thread::spawn(move || {
+            for r in 1..=iterations {
+                while round_p.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                // Vary timing slightly to hammer the register/check/park boundary.
+                for _ in 0..(r & 0x1F) {
+                    std::hint::spin_loop();
+                }
+                wake_p.notify_rt();
+            }
+        });
+
+        let started = Instant::now();
+        for r in 1..=iterations {
+            round.store(r, Ordering::Release);
+            let woken = wake.wait_timeout(Duration::from_millis(100));
+            assert!(woken, "lost RT wakeup at iteration {r}");
+        }
+        let total_elapsed = started.elapsed();
+        producer.join().expect("producer thread panicked");
+        assert!(
+            total_elapsed < Duration::from_secs(2),
+            "RT wakeup stress test took too long ({total_elapsed:?}), possible lost wakeups"
         );
     }
 }

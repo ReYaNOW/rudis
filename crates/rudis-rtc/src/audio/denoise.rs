@@ -185,8 +185,15 @@ mod ffi {
     use core::ffi::{c_int, c_void};
 
     pub(super) const FE_FRAME_SIZE: usize = 320;
-    pub(super) static FE_WEIGHTS_Q8: &[u8] =
-        include_bytes!("../../vendor/faster-enhancer/weights/fe.q8");
+
+    #[repr(C, align(64))]
+    pub(super) struct AlignedWeights<const N: usize>(pub(super) [u8; N]);
+
+    const FE_WEIGHTS_Q8_LEN: usize =
+        include_bytes!("../../vendor/faster-enhancer/weights/fe.q8").len();
+    pub(super) static FE_WEIGHTS_Q8: AlignedWeights<FE_WEIGHTS_Q8_LEN> = AlignedWeights(
+        *include_bytes!("../../vendor/faster-enhancer/weights/fe.q8"),
+    );
 
     unsafe extern "C" {
         pub(super) fn fe_init(weights_blob: *const c_void, weights_size: c_int) -> c_int;
@@ -238,14 +245,14 @@ impl FeGlobal {
             }
             FeInitState::Failed => false,
             FeInitState::Uninit => {
-                let Ok(size) = core::ffi::c_int::try_from(ffi::FE_WEIGHTS_Q8.len()) else {
+                let Ok(size) = core::ffi::c_int::try_from(ffi::FE_WEIGHTS_Q8.0.len()) else {
                     self.state = FeInitState::Failed;
                     FE_INIT_FAILED.store(true, Ordering::Release);
                     return false;
                 };
-                // SAFETY: `FE_WEIGHTS_Q8` is a `'static` byte slice valid for the process
-                // lifetime, and `FE_GLOBAL` serializes all `fe_*` C calls.
-                let rc = unsafe { ffi::fe_init(ffi::FE_WEIGHTS_Q8.as_ptr().cast(), size) };
+                // SAFETY: `FE_WEIGHTS_Q8` is a `'static` 64-byte-aligned byte array valid for
+                // the process lifetime, and `FE_GLOBAL` serializes all `fe_*` C calls.
+                let rc = unsafe { ffi::fe_init(ffi::FE_WEIGHTS_Q8.0.as_ptr().cast(), size) };
                 if rc == 0 {
                     self.state = FeInitState::Ready;
                     self.active_owner_id = owner_id;
@@ -309,6 +316,14 @@ impl FastEnhancerAdapter {
             out_buf: [0.0; ADAPTER_BUF_CAP],
             out_len: ADAPTER_PREFILL_SAMPLES,
         }
+    }
+
+    fn ensure_ready(&self) -> bool {
+        let mut global = match FE_GLOBAL.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        global.ensure_ready(self.owner_id)
     }
 
     fn reset(&mut self) {
@@ -438,6 +453,25 @@ impl VoiceNoiseSuppressor {
         self.adapter.reset();
     }
 
+    /// Eagerly initializes and warms up the neural engine (when in neural mode) before the
+    /// first audio frame arrives so warmup does not stall the capture path and
+    /// [`fast_enhancer_available`] reflects actual CPU support before frame 0.
+    ///
+    /// Returns `true` if neural denoising is active and ready.
+    pub fn prepare(&mut self) -> bool {
+        #[cfg(all(feature = "worker", has_fast_enhancer))]
+        {
+            if !self.mode.uses_neural() {
+                return false;
+            }
+            self.adapter.ensure_ready()
+        }
+        #[cfg(not(all(feature = "worker", has_fast_enhancer)))]
+        {
+            false
+        }
+    }
+
     /// Processes a single 10 ms (480-sample @ 48 kHz) mono `i16` frame in-place.
     ///
     /// Non-neural modes (or builds/CPUs without FastEnhancer support) leave `frame` untouched.
@@ -525,6 +559,35 @@ mod tests {
     }
 
     #[cfg(all(feature = "worker", has_fast_enhancer))]
+    fn host_supports_fast_enhancer() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "worker", has_fast_enhancer))]
+    #[test]
+    fn fe_weights_q8_is_64_byte_aligned() {
+        assert!(!ffi::FE_WEIGHTS_Q8.0.is_empty());
+        assert_eq!(
+            (ffi::FE_WEIGHTS_Q8.0.as_ptr() as usize) % 64,
+            0,
+            "FE_WEIGHTS_Q8 must be 64-byte aligned for C FFI zero-copy float* casts"
+        );
+    }
+
+    #[cfg(all(feature = "worker", has_fast_enhancer))]
     #[test]
     fn fast_enhancer_reduces_stationary_noise_and_preserves_stability() {
         fn frame_rms(frame: &[i16; FRAME_SAMPLES_10MS]) -> f64 {
@@ -538,7 +601,16 @@ mod tests {
             (sum_sq / frame.len() as f64).sqrt()
         }
 
+        let supported = host_supports_fast_enhancer();
         let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        let ready = suppressor.prepare();
+        assert_eq!(ready, supported);
+        assert_eq!(fast_enhancer_available(), supported);
+        assert_eq!(
+            NoiseSuppressionMode::FastEnhancer.effective_apm_noise_suppression(),
+            !supported
+        );
+
         let mut lcg: u64 = 0x1234_5678_9ABC_DEF0;
         let mut phase = 0.0_f64;
         let two_pi_f = 2.0 * std::f64::consts::PI * 300.0 / 48_000.0;
@@ -580,15 +652,17 @@ mod tests {
             }
         }
 
-        assert!(
-            fast_enhancer_available(),
-            "FastEnhancer-M failed to initialize on test host"
-        );
         let avg_in = in_noise_rms_acc / noise_measured as f64;
         let avg_out = out_noise_rms_acc / noise_measured as f64;
-        assert!(
-            avg_out < avg_in * 0.4,
-            "FastEnhancer-M did not reduce stationary noise enough: in={avg_in:.1}, out={avg_out:.1}"
-        );
+        if supported {
+            assert!(
+                avg_out < avg_in * 0.4,
+                "FastEnhancer-M did not reduce stationary noise enough: in={avg_in:.1}, out={avg_out:.1}"
+            );
+        } else {
+            // Without AVX2/FMA/F16C, FastEnhancer must fall back cleanly to WebRTC APM NS
+            // and leave the frame untouched as a no-op.
+            assert!((avg_out - avg_in).abs() < 1e-6);
+        }
     }
 }
