@@ -33,6 +33,7 @@
 | Q5 | Приоритет качества демки на плохом интернете | Плавность и чёткость без рассыпания важнее сверхнизкой задержки: однослойная публикация (`simulcast: false`) + `FlexFEC` (`Adaptive` на аплинке и даунлинке) + аппаратный `H264` при наличии (иначе `VP8`, без CPU-перегруза программным `VP9` на 60 FPS) + `DegradationPreference` по типу контента. |
 | Q6 | Синхронизация статуса демки без правок `rudis-server` | Статус активных демок (кто шарит, номинальный профиль из имени трека LiveKit, актуальное разрешение и наличие аудио) выводится напрямую из публикаций LiveKit `TrackSource::Screenshare` / `TrackSource::ScreenshareAudio`, без миграций БД и правок `rudis-server`. |
 | Q7 | Поддержка X11 на Linux в релизной сборке | Включить X11 (`x11` feature `winit`/`glutin`) в дефолтные фичи Linux для `rudis-platform` и `rudis-desktop`, чтобы релизные сборки работали и на Wayland, и на X11 (CI уже ставит все X11 dev-пакеты). |
+| Q8 | Итог Design Gate (опции §7 и форма поставки) | Утверждено ядро + **Опция 2** (бейдж `LIVE` / иконка монитора напротив участника с активной демкой в `sidebar_voice.rs`) + **Опция 3** (кодек/HW/битрейт демки в HUD качества связи + `NSScreenCaptureUsageDescription` в macOS `Info.plist`). Опция 1 (стерео-микшер) отложена. Поставка — 1 ветка `feat/stage2-screenshare-hotkeys`. |
 
 ---
 
@@ -372,11 +373,13 @@ pub struct GlobalHotkeysConfig {
 
 ---
 
-## 7. Сверх просьбы (опционально — на решение пользователя на Design Gate)
+## 7. Опции сверх ядра (итог Design Gate — Q8)
 
-1. **Стерео-звук для `ScreenshareAudio`:** сейчас в §3.2 заложено моно 48 кГц (совместимо с текущим микшером `audio_io.rs` без его перестройки и без конфликта с Треком 2). Перевод микшера на стерео даст позиционирование звука в играх, но расширит дифф в `audio_io.rs`.
-2. **Бейдж `LIVE` / иконка монитора в левом сайдбаре (`sidebar_voice.rs`):** показывать напротив участника в списке звонка, что он шарит экран (только когда сам пользователь в этом звонке, т.к. статус из LiveKit).
-3. **Кодек/HW/битрейт демки в HUD качества связи + `NSScreenCaptureUsageDescription` в macOS `Info.plist`:** диагностика HW H264 vs VP8 на живом звонке и корректное описание запроса прав на macOS 15 Sequoia.
+1. **Стерео-звук для `ScreenshareAudio` — ОТЛОЖЕНО:** в этом треке остаётся моно 48 кГц (§3.2, без конфликта с соседним Треком 2 по `audio_io.rs`).
+2. **Бейдж `LIVE` / иконка монитора в левом сайдбаре (`sidebar_voice.rs`) — ПРИНЯТО В СКОУП (Q8):** показывать компактную иконку `monitor` / метку `LIVE` напротив участника в списке активного звонка в левом сайдбаре (для локального пользователя при `local_screen_share.is_some()` и для удалённых при `p.screen_sharing`).
+3. **Кодек/HW/битрейт демки в HUD качества связи + `NSScreenCaptureUsageDescription` в macOS `Info.plist` — ПРИНЯТО В СКОУП (Q8):**
+   - В `CallStats` / `WorkerEvent::Stats` (`rudis-core/src/traits.rs`, `rudis-rtc/src/ipc.rs`, `media_worker.rs`) добавить опциональные поля активной демки (`screen_codec: Option<String>`, `screen_hw_encoder: Option<bool>`, `screen_bitrate_kbps: Option<u32>`) и отображать компактную строку в HUD качества связи (`call_panel.rs`), когда демка активна.
+   - В `scripts/build_macos.py` добавить ключ `NSScreenCaptureUsageDescription` в генерируемый `Info.plist` (с проверкой в `--self-test`).
 
 ---
 
