@@ -118,6 +118,9 @@ impl HotkeyMatcher {
     /// Pauses or resumes hotkey dispatch. Pausing while Push-to-Talk is active resets key and
     /// modifier state and emits [`PlatformHotkeyEvent::ForcePttRelease`].
     pub fn set_paused(&mut self, paused: bool) -> Vec<PlatformHotkeyEvent> {
+        if self.paused == paused {
+            return Vec::new();
+        }
         self.paused = paused;
         if paused {
             self.failsafe_reset()
@@ -516,5 +519,81 @@ mod tests {
 
         // Second failsafe_reset while inactive emits nothing.
         assert!(matcher.failsafe_reset().is_empty());
+    }
+
+    #[test]
+    fn matcher_update_config_emits_force_ptt_release_when_ptt_changes_or_clears() {
+        let mut matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(binding(
+                PlatformHotkeyKey::KeyV,
+                PlatformModifierSet::default(),
+            )),
+            ..PlatformHotkeysConfig::default()
+        });
+
+        assert_eq!(
+            matcher.on_key_down(PlatformHotkeyKey::KeyV),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(matcher.is_ptt_active());
+
+        // Changing a different binding while PTT is active must not release PTT.
+        assert!(
+            matcher
+                .update_config(PlatformHotkeysConfig {
+                    push_to_talk: Some(binding(
+                        PlatformHotkeyKey::KeyV,
+                        PlatformModifierSet::default(),
+                    )),
+                    toggle_mute: Some(binding(
+                        PlatformHotkeyKey::KeyM,
+                        PlatformModifierSet::default(),
+                    )),
+                    toggle_deafen: None,
+                })
+                .is_empty()
+        );
+        assert!(matcher.is_ptt_active());
+
+        // Rebinding push_to_talk while active emits ForcePttRelease.
+        assert_eq!(
+            matcher.update_config(PlatformHotkeysConfig {
+                push_to_talk: Some(binding(
+                    PlatformHotkeyKey::KeyB,
+                    PlatformModifierSet::default(),
+                )),
+                ..PlatformHotkeysConfig::default()
+            }),
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        );
+        assert!(!matcher.is_ptt_active());
+
+        // Clearing push_to_talk while active emits ForcePttRelease.
+        assert_eq!(
+            matcher.on_key_down(PlatformHotkeyKey::KeyB),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert_eq!(
+            matcher.update_config(PlatformHotkeysConfig::default()),
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        );
+        assert!(!matcher.is_ptt_active());
+
+        // Updating push_to_talk while inactive emits nothing.
+        assert!(
+            matcher
+                .update_config(PlatformHotkeysConfig {
+                    push_to_talk: Some(binding(
+                        PlatformHotkeyKey::KeyV,
+                        PlatformModifierSet::default(),
+                    )),
+                    ..PlatformHotkeysConfig::default()
+                })
+                .is_empty()
+        );
     }
 }

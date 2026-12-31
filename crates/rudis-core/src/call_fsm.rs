@@ -8,9 +8,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
+#[cfg(test)]
+use rudis_proto::CallParticipantDto;
 use rudis_proto::{
-    ApiError, CallDto, CallKind, CallParticipantDto, CallStatus, CallSummaryDto, ErrorCode,
-    ServerWsFrame, StartCallRequest, StartCallResponse, UpdateCallStateRequest,
+    ApiError, CallDto, CallKind, CallStatus, CallSummaryDto, ErrorCode, ServerWsFrame,
+    StartCallRequest, StartCallResponse, UpdateCallStateRequest,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -20,9 +22,9 @@ use crate::store::AppState;
 use crate::traits::{
     JoinParams, MediaEngine, MediaEvent, NotificationSink, RemoteScreenState, VoiceMode,
 };
-use crate::ui_contract::{
-    ActiveCallState, CallParticipantView, ConnectionQuality, CoreCommand, IncomingCallState,
-};
+#[cfg(test)]
+use crate::ui_contract::CallParticipantView;
+use crate::ui_contract::{ActiveCallState, ConnectionQuality, CoreCommand, IncomingCallState};
 
 /// Default incoming DM ringtone timeout (45 seconds, matching server reconciler §4.3.11).
 pub const DEFAULT_RINGING_TIMEOUT: Duration = Duration::from_secs(45);

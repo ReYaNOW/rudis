@@ -458,8 +458,10 @@ unsafe extern "C" {
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopObserverCreate(
         allocator: *const c_void,
         activities: usize,
@@ -789,6 +791,7 @@ fn run_macos_event_tap_loop(
             .tap_port
             .store(std::ptr::null_mut(), Ordering::Release);
         unsafe {
+            CFMachPortInvalidate(tap);
             CFRelease(tap);
         }
         let _ = ready_tx.send(false);
@@ -823,6 +826,7 @@ fn run_macos_event_tap_loop(
             .tap_port
             .store(std::ptr::null_mut(), Ordering::Release);
         unsafe {
+            CFMachPortInvalidate(tap);
             CFRelease(source);
             CFRelease(tap);
         }
@@ -862,6 +866,7 @@ fn run_macos_event_tap_loop(
 
         unsafe {
             CFRunLoopRemoveObserver(rl, observer, kCFRunLoopCommonModes);
+            CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
         }
     }
 
@@ -890,6 +895,7 @@ fn run_macos_event_tap_loop(
     }
     unsafe {
         CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
         CFRelease(source);
         CFRelease(tap);
     }

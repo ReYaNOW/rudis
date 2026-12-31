@@ -361,17 +361,28 @@ enum RawWinEvent {
 }
 
 #[cfg(target_os = "windows")]
-static HOOK_RAW_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<RawWinEvent>>>> = OnceLock::new();
+struct HookSenderSlot {
+    generation: u64,
+    tx: Option<std::sync::mpsc::Sender<RawWinEvent>>,
+}
 
 #[cfg(target_os = "windows")]
-fn hook_sender_slot() -> &'static Mutex<Option<std::sync::mpsc::Sender<RawWinEvent>>> {
-    HOOK_RAW_TX.get_or_init(|| Mutex::new(None))
+static HOOK_RAW_TX: OnceLock<Mutex<HookSenderSlot>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn hook_sender_slot() -> &'static Mutex<HookSenderSlot> {
+    HOOK_RAW_TX.get_or_init(|| {
+        Mutex::new(HookSenderSlot {
+            generation: 0,
+            tx: None,
+        })
+    })
 }
 
 #[cfg(target_os = "windows")]
 fn push_raw_hook_event(event: RawWinEvent) {
     if let Ok(guard) = hook_sender_slot().try_lock()
-        && let Some(tx) = guard.as_ref()
+        && let Some(tx) = guard.tx.as_ref()
     {
         let _ = tx.send(event);
     }
@@ -482,12 +493,14 @@ struct WindowsHotkeyBackend {
 impl WindowsHotkeyBackend {
     fn try_new(config: PlatformHotkeysConfig) -> Option<Self> {
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-        {
+        let generation = {
             let mut slot = hook_sender_slot()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            *slot = Some(raw_tx);
-        }
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.tx = Some(raw_tx);
+            slot.generation
+        };
 
         let status = PlatformHotkeyBackendStatus::Active {
             backend: WINDOWS_BACKEND_NAME.to_string(),
@@ -504,10 +517,17 @@ impl WindowsHotkeyBackend {
 
         let thread_shared = Arc::clone(&shared);
         let thread_tid = Arc::clone(&thread_id);
-        let worker = crate::spawn_named("rudis-hotkeys-win", move || {
-            run_windows_hook_loop(thread_shared, thread_tid, ready_tx);
-        })
-        .ok()?;
+        let Ok(worker) = crate::spawn_named("rudis-hotkeys-win", move || {
+            run_windows_hook_loop(thread_shared, thread_tid, ready_tx, generation);
+        }) else {
+            let mut slot = hook_sender_slot()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slot.generation == generation {
+                slot.tx = None;
+            }
+            return None;
+        };
 
         match ready_rx.recv() {
             Ok(true) => Some(Self {
@@ -605,6 +625,7 @@ fn run_windows_hook_loop(
     shared: Arc<Mutex<WindowsShared>>,
     thread_id: Arc<AtomicU32>,
     ready_tx: std::sync::mpsc::SyncSender<bool>,
+    generation: u64,
 ) {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -628,7 +649,9 @@ fn run_windows_hook_loop(
         let mut slot = hook_sender_slot()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *slot = None;
+        if slot.generation == generation {
+            slot.tx = None;
+        }
         let _ = ready_tx.send(false);
         return;
     }
@@ -649,7 +672,20 @@ fn run_windows_hook_loop(
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         let res = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if res <= 0 {
+        if res < 0 {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.drain_raw_into_matcher();
+            let failsafe_events = guard.matcher.failsafe_reset();
+            guard.events.extend(failsafe_events);
+            if guard.status != PlatformHotkeyBackendStatus::Unavailable {
+                guard.status = PlatformHotkeyBackendStatus::Unavailable;
+                guard.events.push(PlatformHotkeyEvent::StatusChanged(
+                    PlatformHotkeyBackendStatus::Unavailable,
+                ));
+            }
+            break;
+        }
+        if res == 0 {
             break;
         }
         if msg.message == WM_TIMER {
@@ -699,7 +735,9 @@ fn run_windows_hook_loop(
     let mut slot = hook_sender_slot()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    *slot = None;
+    if slot.generation == generation {
+        slot.tx = None;
+    }
 }
 
 #[cfg(test)]

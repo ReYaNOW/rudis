@@ -193,8 +193,16 @@ def verify_macos_macho_links(
     *,
     minimum_system: str = DEFAULT_MINIMUM_SYSTEM,
 ) -> None:
-    if "screencapturekit" in desktop_otool_l.lower():
-        raise BuildError("rudis-desktop must not link against ScreenCaptureKit")
+    linked_dylibs = [
+        line.strip()
+        for line in desktop_otool_l.splitlines()
+        if line[:1] in ("\t", " ") and line.strip()
+    ]
+    if not linked_dylibs:
+        raise BuildError("rudis-desktop otool -L output contained no linked libraries")
+    for dylib_line in linked_dylibs:
+        if "screencapturekit" in dylib_line.lower():
+            raise BuildError("rudis-desktop must not link against ScreenCaptureKit")
 
     required = _parse_macos_version(minimum_system)
     found_versions: list[str] = []
@@ -797,6 +805,17 @@ def self_test() -> None:
         "      sdk 14.5\n"
     )
     verify_macos_macho_links(good_desktop_otool, good_worker_otool)
+    header_path_desktop_otool = (
+        "/tmp/ScreenCaptureKit-build/rudis-desktop:\n"
+        "\t/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa\n"
+    )
+    verify_macos_macho_links(header_path_desktop_otool, good_worker_otool)
+    try:
+        verify_macos_macho_links("", good_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("empty desktop otool -L output must be rejected")
     bad_desktop_otool = (
         good_desktop_otool
         + "\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit\n"
@@ -814,6 +833,23 @@ def self_test() -> None:
         pass
     else:
         raise BuildError("worker minos < 12.3 must be rejected")
+    legacy_good_worker_otool = (
+        "Load command 8\n"
+        "      cmd LC_VERSION_MIN_MACOSX\n"
+        "  cmdsize 16\n"
+        "  version 12.3\n"
+        "      sdk 14.5\n"
+    )
+    verify_macos_macho_links(good_desktop_otool, legacy_good_worker_otool)
+    legacy_bad_worker_otool = legacy_good_worker_otool.replace(
+        "version 12.3", "version 12.0"
+    )
+    try:
+        verify_macos_macho_links(good_desktop_otool, legacy_bad_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("worker LC_VERSION_MIN_MACOSX < 12.3 must be rejected")
     try:
         verify_macos_macho_links(good_desktop_otool, "Load command 0\n  cmd LC_SEGMENT_64\n")
     except BuildError:

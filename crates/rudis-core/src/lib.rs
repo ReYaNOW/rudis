@@ -420,6 +420,26 @@ mod tests {
             })
         );
         assert_eq!(hotkeys.toggle_deafen, None);
+
+        let empty_nested_json = r#"{
+            "minimize_to_tray": false,
+            "notifications_enabled": true,
+            "sounds_enabled": true,
+            "voice_mode": { "mode": "vad", "threshold_db": -42.0 },
+            "vad_threshold": -42.0,
+            "selected_audio_input": null,
+            "selected_audio_output": null,
+            "selected_camera": null,
+            "hotkeys": {},
+            "screen_share_defaults": {}
+        }"#;
+        let empty_nested: ClientSettingsView = serde_json::from_str(empty_nested_json)
+            .expect("empty hotkeys and screen_share_defaults objects must deserialize");
+        assert_eq!(empty_nested.hotkeys, Some(GlobalHotkeysConfig::default()));
+        assert_eq!(
+            empty_nested.screen_share_defaults,
+            ScreenShareDefaults::default()
+        );
     }
 
     #[test]
