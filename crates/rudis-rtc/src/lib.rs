@@ -13,9 +13,12 @@ pub mod pulse_linux;
 pub mod stats;
 pub mod video;
 
-pub use crate::ipc::{SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID};
+pub use crate::ipc::{
+    SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_CAMERA_ID,
+    SYNTHETIC_SCREEN_AUDIO_ID, SYNTHETIC_SCREEN_ID,
+};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
@@ -25,8 +28,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rudis_core::traits::{
-    BoxFuture, DeviceId, FrameSink, JoinParams, MediaDevice, MediaEngine, MediaEngineError,
-    MediaEvent, VoiceMode,
+    AudioAppSourceInfo, BoxFuture, DeviceId, FrameSink, JoinParams, MediaDevice, MediaEngine,
+    MediaEngineError, MediaEvent, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+    ScreenResolution, ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind, VoiceMode,
 };
 use rudis_platform::process::ManagedChild;
 use tokio::sync::broadcast;
@@ -41,7 +45,34 @@ use crate::video::{CameraPreviewSession, VideoFrameDoubleBuffer};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const WORKER_GRACE_PERIOD: Duration = Duration::from_millis(500);
-const SHM_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const SHM_POLL_INTERVAL_DEFAULT: Duration = Duration::from_millis(8);
+const SHM_POLL_INTERVAL_HIGH_FPS: Duration = Duration::from_millis(4);
+const HIGH_FPS_THRESHOLD: u32 = 50;
+
+#[derive(Clone, Debug, Default)]
+struct ShmPollState {
+    local_screen_high_fps: bool,
+    remote_screen_high_fps: HashSet<Uuid>,
+}
+
+impl ShmPollState {
+    fn is_high_fps(&self) -> bool {
+        self.local_screen_high_fps || !self.remote_screen_high_fps.is_empty()
+    }
+
+    fn poll_interval(&self) -> Duration {
+        if self.is_high_fps() {
+            SHM_POLL_INTERVAL_HIGH_FPS
+        } else {
+            SHM_POLL_INTERVAL_DEFAULT
+        }
+    }
+
+    fn reset(&mut self) {
+        self.local_screen_high_fps = false;
+        self.remote_screen_high_fps.clear();
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct EngineConfig {
@@ -52,6 +83,8 @@ struct EngineConfig {
     mic_muted: bool,
     deafened: bool,
     peer_volumes: HashMap<Uuid, f32>,
+    screen_volumes: HashMap<Uuid, f32>,
+    shm_poll: ShmPollState,
     latest_token: Option<String>,
     active_join: Option<JoinParams>,
 }
@@ -120,11 +153,13 @@ pub struct LiveKitMediaEngine {
     event_tx: broadcast::Sender<MediaEvent>,
     video_buffer: Arc<VideoFrameDoubleBuffer>,
     config: Arc<Mutex<EngineConfig>>,
+    shm_high_fps: Arc<AtomicBool>,
     lifecycle: tokio::sync::Mutex<()>,
     worker: Mutex<Option<WorkerSession>>,
     mic_test: Mutex<Option<MicTestSession>>,
     camera_preview: Mutex<Option<CameraPreviewSession>>,
     worker_binary_override: Option<PathBuf>,
+    synthetic_media_override: Option<bool>,
 }
 
 impl Default for LiveKitMediaEngine {
@@ -142,11 +177,13 @@ impl LiveKitMediaEngine {
             event_tx,
             video_buffer: Arc::new(VideoFrameDoubleBuffer::new()),
             config: Arc::new(Mutex::new(EngineConfig::default())),
+            shm_high_fps: Arc::new(AtomicBool::new(false)),
             lifecycle: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
             mic_test: Mutex::new(None),
             camera_preview: Mutex::new(None),
             worker_binary_override: None,
+            synthetic_media_override: None,
         }
     }
 
@@ -156,6 +193,38 @@ impl LiveKitMediaEngine {
         let mut engine = Self::new();
         engine.worker_binary_override = Some(worker_binary);
         engine
+    }
+
+    #[cfg(test)]
+    fn with_synthetic_media(enabled: bool) -> Self {
+        let mut engine = Self::new();
+        engine.synthetic_media_override = Some(enabled);
+        engine
+    }
+
+    fn is_synthetic_media(&self) -> bool {
+        self.synthetic_media_override
+            .unwrap_or_else(synthetic_media_enabled)
+    }
+
+    /// Return the last clamped per-peer screen-share audio gain for `user_id` (defaults to `1.0`).
+    #[must_use]
+    pub fn screen_volume(&self, user_id: Uuid) -> f32 {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.screen_volumes.get(&user_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Return the current derived SHM poll interval (`4 ms` when any 60 FPS screen share is active,
+    /// otherwise `8 ms`).
+    #[must_use]
+    pub fn shm_poll_interval(&self) -> Duration {
+        self.config
+            .lock()
+            .map(|cfg| cfg.shm_poll.poll_interval())
+            .unwrap_or(SHM_POLL_INTERVAL_DEFAULT)
     }
 
     /// Returns `true` if the `rudis-media-worker` child process is currently active.
@@ -269,6 +338,10 @@ impl LiveKitMediaEngine {
         if clear_active_join && let Ok(mut cfg) = self.config.lock() {
             cfg.active_join = None;
         }
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.shm_poll.reset();
+        }
+        self.shm_high_fps.store(false, Ordering::Release);
         self.video_buffer.clear();
     }
 
@@ -324,16 +397,18 @@ impl LiveKitMediaEngine {
             stdout,
             self.event_tx.clone(),
             Arc::clone(&self.config),
+            Arc::clone(&self.shm_high_fps),
             Arc::clone(&stop_flag),
         )?);
         session.shm_thread = Some(spawn_shm_reader(
             shm_ring,
             Arc::clone(&self.video_buffer),
+            Arc::clone(&self.shm_high_fps),
             Arc::clone(&stop_flag),
         )?);
 
         let saved_params = params.clone();
-        let (voice_mode, mic_muted, deafened, peer_volumes) = {
+        let (voice_mode, mic_muted, deafened, peer_volumes, screen_volumes) = {
             let mut cfg = self.config.lock().map_err(|_| {
                 MediaEngineError::OperationFailed("config mutex poisoned".to_string())
             })?;
@@ -352,6 +427,7 @@ impl LiveKitMediaEngine {
                 cfg.mic_muted,
                 cfg.deafened,
                 cfg.peer_volumes.clone(),
+                cfg.screen_volumes.clone(),
             )
         };
 
@@ -375,6 +451,9 @@ impl LiveKitMediaEngine {
 
         for (user_id, gain) in peer_volumes {
             let _ = session.send_command(&WorkerCommand::SetPeerVolume { user_id, gain });
+        }
+        for (user_id, gain) in screen_volumes {
+            let _ = session.send_command(&WorkerCommand::SetScreenShareVolume { user_id, gain });
         }
 
         let mut guard = self
@@ -719,6 +798,95 @@ impl MediaEngine for LiveKitMediaEngine {
         }
     }
 
+    fn refresh_screen_sources(&self) -> Result<(), MediaEngineError> {
+        if self.is_synthetic_media() {
+            let _ = self.event_tx.send(MediaEvent::ScreenSourcesUpdated {
+                video: vec![ScreenSourceInfo {
+                    id: SYNTHETIC_SCREEN_ID.to_string(),
+                    kind: ScreenSourceKind::Monitor,
+                    title: "Synthetic Screen".to_string(),
+                    app_name: None,
+                    pid: None,
+                    width: 1280,
+                    height: 720,
+                    is_primary: true,
+                }],
+                audio: vec![AudioAppSourceInfo {
+                    id: SYNTHETIC_SCREEN_AUDIO_ID.to_string(),
+                    pid: None,
+                    stream_id: Some(SYNTHETIC_SCREEN_AUDIO_ID.to_string()),
+                    label: "Synthetic Screen Audio (440 Hz)".to_string(),
+                }],
+            });
+            return Ok(());
+        }
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::ListScreenSources)?;
+        if !forwarded {
+            let _ = self.event_tx.send(MediaEvent::ScreenSourcesUpdated {
+                video: Vec::new(),
+                audio: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn start_screen_share(&self, config: ScreenShareConfig) -> Result<(), MediaEngineError> {
+        let forwarded =
+            self.forward_to_worker_if_active(&WorkerCommand::StartScreenShare { config })?;
+        if !forwarded {
+            return Err(MediaEngineError::NotInRoom);
+        }
+        Ok(())
+    }
+
+    fn update_screen_share(
+        &self,
+        resolution: ScreenResolution,
+        fps: ScreenFrameRate,
+        content_type: ScreenContentType,
+        audio_mode: ScreenAudioMode,
+    ) -> Result<(), MediaEngineError> {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::UpdateScreenShare {
+            resolution,
+            fps,
+            content_type,
+            audio_mode,
+        })?;
+        if !forwarded {
+            return Err(MediaEngineError::NotInRoom);
+        }
+        Ok(())
+    }
+
+    fn stop_screen_share(&self) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.shm_poll.local_screen_high_fps = false;
+            self.shm_high_fps
+                .store(cfg.shm_poll.is_high_fps(), Ordering::Release);
+        }
+        self.forward_to_worker(&WorkerCommand::StopScreenShare)
+    }
+
+    fn set_screen_share_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
+        let clamped = clamp_peer_gain(gain);
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.screen_volumes.insert(user_id, clamped);
+        }
+        self.forward_to_worker(&WorkerCommand::SetScreenShareVolume {
+            user_id,
+            gain: clamped,
+        })
+    }
+
+    fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
+        if let Ok(mut cfg) = self.config.lock()
+            && matches!(cfg.voice_mode, VoiceMode::PushToTalk { .. })
+        {
+            cfg.voice_mode = VoiceMode::PushToTalk { active: false };
+        }
+        self.forward_to_worker(&WorkerCommand::ForcePttRelease)
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
         self.event_tx.subscribe()
     }
@@ -793,10 +961,60 @@ fn read_bounded_ipc_line<R: BufRead>(
     Ok(IpcLineRead::Line)
 }
 
+fn synthetic_media_enabled() -> bool {
+    std::env::var("RUDIS_SYNTHETIC_MEDIA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn update_shm_poll_for_event(
+    config: &Arc<Mutex<EngineConfig>>,
+    shm_high_fps: &Arc<AtomicBool>,
+    event: &WorkerEvent,
+) {
+    let Ok(mut cfg) = config.lock() else {
+        return;
+    };
+    match event {
+        WorkerEvent::ScreenShareStarted { fps, .. }
+        | WorkerEvent::ScreenShareUpdated { fps, .. } => {
+            cfg.shm_poll.local_screen_high_fps = *fps >= HIGH_FPS_THRESHOLD;
+        }
+        WorkerEvent::ScreenShareStopped { .. } => {
+            cfg.shm_poll.local_screen_high_fps = false;
+        }
+        WorkerEvent::RemoteScreenShareChanged {
+            user_id,
+            active,
+            fps,
+            ..
+        } => {
+            if *active && *fps >= HIGH_FPS_THRESHOLD {
+                cfg.shm_poll.remote_screen_high_fps.insert(*user_id);
+            } else {
+                cfg.shm_poll.remote_screen_high_fps.remove(user_id);
+            }
+        }
+        WorkerEvent::Disconnected { .. } => {
+            cfg.shm_poll.reset();
+        }
+        _ => return,
+    }
+    shm_high_fps.store(cfg.shm_poll.is_high_fps(), Ordering::Release);
+}
+
+fn reset_shm_poll(config: &Arc<Mutex<EngineConfig>>, shm_high_fps: &Arc<AtomicBool>) {
+    if let Ok(mut cfg) = config.lock() {
+        cfg.shm_poll.reset();
+    }
+    shm_high_fps.store(false, Ordering::Release);
+}
+
 fn spawn_stdout_reader(
     stdout: std::process::ChildStdout,
     event_tx: broadcast::Sender<MediaEvent>,
     config: Arc<Mutex<EngineConfig>>,
+    shm_high_fps: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, MediaEngineError> {
     thread::Builder::new()
@@ -807,6 +1025,7 @@ fn spawn_stdout_reader(
             while !stop_flag.load(Ordering::Acquire) {
                 match read_bounded_ipc_line(&mut reader, &mut buf) {
                     Ok(IpcLineRead::Eof) => {
+                        reset_shm_poll(&config, &shm_high_fps);
                         if !stop_flag.swap(true, Ordering::AcqRel) {
                             let _ = event_tx.send(MediaEvent::Disconnected {
                                 reason: "worker_exited".to_string(),
@@ -827,6 +1046,7 @@ fn spawn_stdout_reader(
                                 }
                             }
                             Ok(ev) => {
+                                update_shm_poll_for_event(&config, &shm_high_fps, &ev);
                                 if let Some(media_event) = ev.into_media_event() {
                                     let _ = event_tx.send(media_event);
                                 }
@@ -840,6 +1060,7 @@ fn spawn_stdout_reader(
                         }
                     },
                     Err(_) => {
+                        reset_shm_poll(&config, &shm_high_fps);
                         if !stop_flag.swap(true, Ordering::AcqRel) {
                             let _ = event_tx.send(MediaEvent::Disconnected {
                                 reason: "worker_exited".to_string(),
@@ -849,6 +1070,7 @@ fn spawn_stdout_reader(
                     }
                 }
             }
+            reset_shm_poll(&config, &shm_high_fps);
         })
         .map_err(|err| {
             MediaEngineError::OperationFailed(format!("failed to spawn IPC reader thread: {err}"))
@@ -858,6 +1080,7 @@ fn spawn_stdout_reader(
 fn spawn_shm_reader(
     mut shm_ring: ShmVideoRing,
     video_buffer: Arc<VideoFrameDoubleBuffer>,
+    shm_high_fps: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, MediaEngineError> {
     thread::Builder::new()
@@ -870,10 +1093,242 @@ fn spawn_shm_reader(
                 }) {
                     tracing::debug!("shm video ring read warning: {err}");
                 }
-                thread::sleep(SHM_POLL_INTERVAL);
+                let interval = if shm_high_fps.load(Ordering::Acquire) {
+                    SHM_POLL_INTERVAL_HIGH_FPS
+                } else {
+                    SHM_POLL_INTERVAL_DEFAULT
+                };
+                thread::sleep(interval);
             }
         })
         .map_err(|err| {
             MediaEngineError::OperationFailed(format!("failed to spawn shm reader thread: {err}"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_screen_sources_dormant_outside_call_emits_empty_without_spawning_worker() {
+        let engine = LiveKitMediaEngine::with_synthetic_media(false);
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .refresh_screen_sources()
+            .expect("refresh_screen_sources outside call must succeed");
+        assert!(!engine.is_worker_running());
+
+        let event = rx
+            .try_recv()
+            .expect("ScreenSourcesUpdated must be emitted immediately");
+        assert_eq!(
+            event,
+            MediaEvent::ScreenSourcesUpdated {
+                video: Vec::new(),
+                audio: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_screen_sources_synthetic_mode_emits_synthetic_source_immediately() {
+        let engine = LiveKitMediaEngine::with_synthetic_media(true);
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .refresh_screen_sources()
+            .expect("refresh_screen_sources in synthetic mode must succeed");
+        assert!(!engine.is_worker_running());
+
+        let event = rx
+            .try_recv()
+            .expect("synthetic ScreenSourcesUpdated must be emitted immediately");
+        match event {
+            MediaEvent::ScreenSourcesUpdated { video, audio } => {
+                assert_eq!(video.len(), 1);
+                assert_eq!(video[0].id, SYNTHETIC_SCREEN_ID);
+                assert_eq!(video[0].kind, ScreenSourceKind::Monitor);
+                assert_eq!(audio.len(), 1);
+                assert_eq!(audio[0].id, SYNTHETIC_SCREEN_AUDIO_ID);
+            }
+            other => panic!("expected ScreenSourcesUpdated, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_volumes_clamped_cached_and_replayed_on_join() {
+        let peer_ok = Uuid::new_v4();
+        let peer_neg = Uuid::new_v4();
+        let peer_hi = Uuid::new_v4();
+        let peer_nan = Uuid::new_v4();
+        let peer_inf = Uuid::new_v4();
+        let peer_unknown = Uuid::new_v4();
+
+        #[cfg(unix)]
+        let (script_path, log_path) = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let id = Uuid::new_v4();
+            let log_path = std::env::temp_dir().join(format!("rudis-t6-replay-{id}.log"));
+            let script_path = std::env::temp_dir().join(format!("rudis-t6-worker-{id}.sh"));
+            let body = format!(
+                "#!/bin/sh\necho '{{\"event\":\"ready\"}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in *'\"cmd\":\"leave\"'*) exit 0 ;; esac\ndone\n",
+                log_path.display()
+            );
+            std::fs::write(&script_path, body).expect("write mock worker script");
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod mock worker");
+            (script_path, log_path)
+        };
+
+        #[cfg(unix)]
+        let engine = LiveKitMediaEngine::with_worker_binary(script_path.clone());
+        #[cfg(not(unix))]
+        let engine = LiveKitMediaEngine::new();
+
+        engine
+            .set_screen_share_volume(peer_ok, 1.5)
+            .expect("cache valid screen volume");
+        engine
+            .set_screen_share_volume(peer_neg, -0.75)
+            .expect("cache negative screen volume");
+        engine
+            .set_screen_share_volume(peer_hi, 4.2)
+            .expect("cache oversized screen volume");
+        engine
+            .set_screen_share_volume(peer_nan, f32::NAN)
+            .expect("cache NaN screen volume");
+        engine
+            .set_screen_share_volume(peer_inf, f32::INFINITY)
+            .expect("cache INFINITY screen volume");
+
+        assert_eq!(engine.screen_volume(peer_ok), 1.5);
+        assert_eq!(engine.screen_volume(peer_neg), 0.0);
+        assert_eq!(engine.screen_volume(peer_hi), 2.0);
+        assert_eq!(engine.screen_volume(peer_nan), 1.0);
+        assert_eq!(engine.screen_volume(peer_inf), 1.0);
+        assert_eq!(engine.screen_volume(peer_unknown), 1.0);
+
+        #[cfg(unix)]
+        {
+            engine
+                .join_room(JoinParams {
+                    url: "wss://example.invalid".to_string(),
+                    token: "test-token".to_string(),
+                    local_user_id: Uuid::new_v4(),
+                    with_video: false,
+                    audio_in: None,
+                    audio_out: None,
+                    camera: None,
+                })
+                .await
+                .expect("join mock worker");
+            engine.leave_room().await.expect("leave mock worker");
+
+            let log = std::fs::read_to_string(&log_path).expect("read mock worker command log");
+            let mut replayed: HashMap<Uuid, f32> = HashMap::new();
+            for line in log.lines() {
+                if let Ok(WorkerCommand::SetScreenShareVolume { user_id, gain }) =
+                    decode_json_line::<WorkerCommand>(line)
+                {
+                    replayed.insert(user_id, gain);
+                }
+            }
+            assert_eq!(replayed.get(&peer_ok), Some(&1.5));
+            assert_eq!(replayed.get(&peer_neg), Some(&0.0));
+            assert_eq!(replayed.get(&peer_hi), Some(&2.0));
+            assert_eq!(replayed.get(&peer_nan), Some(&1.0));
+            assert_eq!(replayed.get(&peer_inf), Some(&1.0));
+
+            let _ = std::fs::remove_file(&script_path);
+            let _ = std::fs::remove_file(&log_path);
+        }
+    }
+
+    #[test]
+    fn shm_poll_interval_derives_from_multiple_high_fps_shares_and_resets_on_disconnect() {
+        let engine = LiveKitMediaEngine::new();
+        let peer_a = Uuid::new_v4();
+        let peer_b = Uuid::new_v4();
+
+        assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_DEFAULT);
+        assert!(!engine.shm_high_fps.load(Ordering::Acquire));
+
+        // Two remote 60 FPS screen shares + one local 60 FPS share.
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::RemoteScreenShareChanged {
+                user_id: peer_a,
+                active: true,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+        );
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::RemoteScreenShareChanged {
+                user_id: peer_b,
+                active: true,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+        );
+        assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_HIGH_FPS);
+        assert!(engine.shm_high_fps.load(Ordering::Acquire));
+
+        // Stopping only peer_a must keep 4 ms interval because peer_b is still 60 FPS.
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::RemoteScreenShareChanged {
+                user_id: peer_a,
+                active: false,
+                width: 0,
+                height: 0,
+                fps: 0,
+            },
+        );
+        assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_HIGH_FPS);
+
+        // Local 60 FPS starts, peer_b drops to 30 FPS -> still 4 ms.
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::ScreenShareStarted {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                audio_active: false,
+            },
+        );
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::RemoteScreenShareChanged {
+                user_id: peer_b,
+                active: true,
+                width: 1280,
+                height: 720,
+                fps: 30,
+            },
+        );
+        assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_HIGH_FPS);
+
+        // Disconnected must fully reset both local and remote high-FPS tracking to 8 ms.
+        update_shm_poll_for_event(
+            &engine.config,
+            &engine.shm_high_fps,
+            &WorkerEvent::Disconnected {
+                reason: "network".to_string(),
+            },
+        );
+        assert_eq!(engine.shm_poll_interval(), SHM_POLL_INTERVAL_DEFAULT);
+        assert!(!engine.shm_high_fps.load(Ordering::Acquire));
+    }
 }
