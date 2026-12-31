@@ -1045,6 +1045,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             WindowEvent::ModifiersChanged(mods) => {
                 self.raw_modifiers = mods.state();
                 self.modifiers = translate_modifiers(mods.state());
+                self.dispatch_ui_event(event_loop, UiInputEvent::ModifiersChanged(self.modifiers));
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_physical = Some((position.x, position.y));

@@ -686,3 +686,131 @@ fn picker_closes_on_call_end_and_escape_beats_fullscreen() {
         "picker must close when active_call becomes None"
     );
 }
+
+#[test]
+fn default_system_audio_excludes_self_policy_by_os_and_windows_build() {
+    use rudis_ui::screen_share_picker::default_system_audio_excludes_self_for;
+
+    assert!(!default_system_audio_excludes_self_for(true, None));
+    assert!(!default_system_audio_excludes_self_for(true, Some(22621)));
+    assert!(default_system_audio_excludes_self_for(false, None));
+    assert!(!default_system_audio_excludes_self_for(false, Some(0)));
+    assert!(!default_system_audio_excludes_self_for(false, Some(19045)));
+    assert!(!default_system_audio_excludes_self_for(false, Some(20347)));
+    assert!(default_system_audio_excludes_self_for(false, Some(20348)));
+    assert!(default_system_audio_excludes_self_for(false, Some(22621)));
+}
+
+#[test]
+fn picker_old_windows_19045_monitor_defaults_none_and_warns_on_manual_system() {
+    use rudis_ui::screen_share_picker::default_system_audio_excludes_self_for;
+
+    let excludes_self = default_system_audio_excludes_self_for(false, Some(19045));
+    assert!(!excludes_self);
+
+    let vp = Viewport::new(1920, 1080, 1.0);
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_call_snapshot(
+        false,
+        vec![sample_window_source(), sample_monitor_source()],
+        vec![sample_audio_stream()],
+    ));
+    let snap = app.snapshot().clone();
+    app.screen_share_picker_mut()
+        .set_system_audio_excludes_self(excludes_self);
+    app.screen_share_picker_mut().open_start(&snap);
+    let _ = render_once(&mut app, vp);
+
+    let tab_monitors = app.screen_share_picker().layout().tab_monitors_rect;
+    let _ = click_rect(&mut app, tab_monitors);
+    let _ = render_once(&mut app, vp);
+
+    let mon_rect = app
+        .screen_share_picker()
+        .layout()
+        .source_rows
+        .iter()
+        .find(|(id, _)| id == "monitor:0")
+        .map(|(_, r)| *r)
+        .expect("monitor:0 row should be laid out");
+    let _ = click_rect(&mut app, mon_rect);
+    let _ = render_once(&mut app, vp);
+
+    assert_eq!(
+        app.screen_share_picker().audio_mode(),
+        &ScreenAudioMode::None,
+        "Windows build 19045 must not auto-select System audio"
+    );
+    assert!(!app.screen_share_picker().echo_warning_visible());
+
+    let dd_rect = app.screen_share_picker().layout().audio_dropdown_rect;
+    let _ = click_rect(&mut app, dd_rect);
+    let _ = render_once(&mut app, vp);
+
+    let sys_item = app
+        .screen_share_picker()
+        .layout()
+        .audio_menu_items
+        .iter()
+        .find(|item| item.kind == AudioMenuOption::System)
+        .expect("System audio item must be in dropdown")
+        .rect;
+    let _ = click_rect(&mut app, sys_item);
+    let _ = render_once(&mut app, vp);
+
+    assert_eq!(
+        app.screen_share_picker().audio_mode(),
+        &ScreenAudioMode::System
+    );
+    assert!(app.screen_share_picker().echo_warning_visible());
+    assert!(
+        app.screen_share_picker().layout().echo_warning_rect.h > 0.0,
+        "echo warning banner must be rendered when System audio is chosen on Windows < 20348"
+    );
+}
+
+#[test]
+fn picker_windows_20348_and_22621_monitor_defaults_system_without_echo_warning() {
+    use rudis_ui::screen_share_picker::default_system_audio_excludes_self_for;
+
+    for build in [20348_u32, 22621_u32] {
+        let excludes_self = default_system_audio_excludes_self_for(false, Some(build));
+        assert!(excludes_self, "Windows build {build} should exclude self");
+
+        let vp = Viewport::new(1920, 1080, 1.0);
+        let mut app = UiApp::new();
+        app.apply_snapshot(make_call_snapshot(
+            false,
+            vec![sample_window_source(), sample_monitor_source()],
+            vec![sample_audio_stream()],
+        ));
+        let snap = app.snapshot().clone();
+        app.screen_share_picker_mut()
+            .set_system_audio_excludes_self(excludes_self);
+        app.screen_share_picker_mut().open_start(&snap);
+        let _ = render_once(&mut app, vp);
+
+        let tab_monitors = app.screen_share_picker().layout().tab_monitors_rect;
+        let _ = click_rect(&mut app, tab_monitors);
+        let _ = render_once(&mut app, vp);
+
+        let mon_rect = app
+            .screen_share_picker()
+            .layout()
+            .source_rows
+            .iter()
+            .find(|(id, _)| id == "monitor:0")
+            .map(|(_, r)| *r)
+            .expect("monitor:0 row should be laid out");
+        let _ = click_rect(&mut app, mon_rect);
+        let _ = render_once(&mut app, vp);
+
+        assert_eq!(
+            app.screen_share_picker().audio_mode(),
+            &ScreenAudioMode::System,
+            "Windows build {build} should auto-select System audio for monitor"
+        );
+        assert!(!app.screen_share_picker().echo_warning_visible());
+        assert_eq!(app.screen_share_picker().layout().echo_warning_rect.h, 0.0);
+    }
+}

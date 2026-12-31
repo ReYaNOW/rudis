@@ -1046,3 +1046,190 @@ fn in_focus_hotkeys_exact_match_takes_precedence_over_subset_ptt() {
         "unmodified printable PTT (V) must stay suppressed in text input"
     );
 }
+
+#[test]
+fn in_focus_ptt_ignored_outside_call_and_clears_latch_on_call_end() {
+    let mut in_call = base_snapshot();
+    in_call.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    in_call.global_hotkey_status = GlobalHotkeyBackendStatus::Unavailable;
+    in_call.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::KeyC,
+            modifiers: ModifierSet::default(),
+        }),
+        toggle_mute: None,
+        toggle_deafen: None,
+    });
+
+    let mut no_call = in_call.clone();
+    no_call.active_call = None;
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(no_call.clone());
+    let _ = render_once(&mut app);
+
+    // 1. Outside a call with PTT=KeyC, Ctrl+C must NOT be intercepted by in-focus PTT.
+    let ctrl_c_event = UiInputEvent::KeyDown {
+        key: KeyCode::C,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyC),
+    };
+    let mut direct_state = rudis_ui::InFocusHotkeysState::default();
+    let mut direct_actions = Vec::new();
+    let intercepted = rudis_ui::dispatch_in_focus_hotkeys(
+        &mut direct_state,
+        &ctrl_c_event,
+        &no_call,
+        true,
+        false,
+        false,
+        &mut direct_actions,
+    );
+    assert!(
+        !intercepted,
+        "Ctrl+C must not be intercepted by in-focus PTT when no call is active"
+    );
+    assert!(direct_actions.is_empty());
+
+    let app_ctrl_c = app.handle_event(ctrl_c_event);
+    assert!(
+        !app_ctrl_c.contains(&UiAction::Core(CoreCommand::SetPttActive(true))),
+        "SetPttActive(true) must not be emitted outside a call"
+    );
+
+    // 2. Holding PTT during a call and then leaving the call clears ptt_held in apply_snapshot.
+    app.apply_snapshot(in_call.clone());
+    let ptt_down = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::C,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::KeyC),
+    });
+    assert_eq!(
+        ptt_down,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+
+    app.apply_snapshot(no_call);
+    let key_up_after_call_end = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::C,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::KeyC),
+    });
+    assert!(
+        key_up_after_call_end.is_empty(),
+        "ptt_held must be cleared when active_call becomes None"
+    );
+
+    app.apply_snapshot(in_call);
+    let ptt_down_next_call = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::C,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::KeyC),
+    });
+    assert_eq!(
+        ptt_down_next_call,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))],
+        "PTT must trigger cleanly in a subsequent call without getting stuck"
+    );
+}
+
+#[test]
+fn in_focus_ptt_releases_on_modifiers_changed_when_modifier_dropped() {
+    let mut snap = base_snapshot();
+    snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    snap.global_hotkey_status = GlobalHotkeyBackendStatus::Unavailable;
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet {
+                ctrl: true,
+                ..ModifierSet::default()
+            },
+        }),
+        toggle_mute: None,
+        toggle_deafen: None,
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // 1. Hold Ctrl+V in-focus -> emits SetPttActive(true).
+    let ptt_down = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::V,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert_eq!(
+        ptt_down,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+
+    // Extra modifier added while Ctrl remains held -> PTT stays active.
+    let extra_mod = app.handle_event(UiInputEvent::ModifiersChanged(Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    }));
+    assert!(
+        extra_mod.is_empty(),
+        "adding an extra modifier while Ctrl is still held must not release PTT"
+    );
+
+    // Dropping Ctrl via ModifiersChanged -> immediately emits SetPttActive(false).
+    let mod_dropped = app.handle_event(UiInputEvent::ModifiersChanged(Modifiers::default()));
+    assert_eq!(
+        mod_dropped,
+        vec![UiAction::Core(CoreCommand::SetPttActive(false))],
+        "releasing required PTT modifier must immediately emit SetPttActive(false)"
+    );
+
+    // Subsequent KeyUp(V) does not emit a duplicate release.
+    let key_up = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::V,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::KeyV),
+    });
+    assert!(key_up.is_empty());
+
+    // 2. Same behavior for modifier + Mouse4 binding (Ctrl+Mouse4).
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::Mouse4,
+            modifiers: ModifierSet {
+                ctrl: true,
+                ..ModifierSet::default()
+            },
+        }),
+        toggle_mute: None,
+        toggle_deafen: None,
+    });
+    app.apply_snapshot(snap);
+
+    let mouse_ptt_down = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Back,
+        state: ElementState::Pressed,
+        x_dp: 200.0,
+        y_dp: 200.0,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    });
+    assert_eq!(
+        mouse_ptt_down,
+        vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+    );
+
+    let mouse_mod_dropped = app.handle_event(UiInputEvent::ModifiersChanged(Modifiers::default()));
+    assert_eq!(
+        mouse_mod_dropped,
+        vec![UiAction::Core(CoreCommand::SetPttActive(false))]
+    );
+}

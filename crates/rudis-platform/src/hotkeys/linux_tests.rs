@@ -1,6 +1,30 @@
 use super::*;
 use crate::hotkeys::PlatformModifierSet;
 
+fn full_hotkeys_config() -> PlatformHotkeysConfig {
+    PlatformHotkeysConfig {
+        push_to_talk: Some(PlatformHotkeyBinding {
+            key: PlatformHotkeyKey::KeyV,
+            modifiers: PlatformModifierSet::default(),
+        }),
+        toggle_mute: Some(PlatformHotkeyBinding {
+            key: PlatformHotkeyKey::KeyM,
+            modifiers: PlatformModifierSet {
+                ctrl: true,
+                ..PlatformModifierSet::default()
+            },
+        }),
+        toggle_deafen: Some(PlatformHotkeyBinding {
+            key: PlatformHotkeyKey::KeyD,
+            modifiers: PlatformModifierSet {
+                ctrl: true,
+                shift: true,
+                ..PlatformModifierSet::default()
+            },
+        }),
+    }
+}
+
 #[test]
 fn linux_evdev_keycode_mapping_layout_independent() {
     // Physical X11 keycodes: evdev = detail - 8 (independent of Russian/Latin layout).
@@ -127,7 +151,7 @@ fn wayland_portal_trigger_formatting_and_v1_v2_rebind_state() {
     );
 
     // Portal v2 lifecycle: initial ListShortcuts empty -> BindInCurrentSession -> ConfigureShortcutsV2.
-    let mut v2 = WaylandPortalState::new(2);
+    let mut v2 = WaylandPortalState::new(2, full_hotkeys_config());
     assert_eq!(
         v2.plan_configure_action(),
         PortalConfigureOp::BindInCurrentSession
@@ -156,7 +180,7 @@ fn wayland_portal_trigger_formatting_and_v1_v2_rebind_state() {
     );
 
     // Portal v1 lifecycle: after first bind -> RecreateSessionAndBind.
-    let mut v1 = WaylandPortalState::new(1);
+    let mut v1 = WaylandPortalState::new(1, full_hotkeys_config());
     assert_eq!(
         v1.plan_configure_action(),
         PortalConfigureOp::BindInCurrentSession
@@ -246,10 +270,11 @@ fn wayland_shared_pause_and_connection_lost_no_duplicates_or_leaked_events() {
             needs_configuration: false,
         },
         events: Vec::new(),
+        config: full_hotkeys_config(),
         ptt_active: true,
         paused: false,
     }));
-    let mut state = WaylandPortalState::new(2);
+    let mut state = WaylandPortalState::new(2, full_hotkeys_config());
     let _ = state.on_bind_shortcuts([(WAYLAND_SHORTCUT_ID_PTT, "V")]);
     let _ = state.on_activated(WAYLAND_SHORTCUT_ID_PTT);
 
@@ -280,10 +305,11 @@ fn wayland_shared_pause_and_connection_lost_no_duplicates_or_leaked_events() {
             needs_configuration: false,
         },
         events: Vec::new(),
+        config: full_hotkeys_config(),
         ptt_active: true,
         paused: false,
     }));
-    let mut state = WaylandPortalState::new(2);
+    let mut state = WaylandPortalState::new(2, full_hotkeys_config());
     let _ = state.on_bind_shortcuts([
         (WAYLAND_SHORTCUT_ID_PTT, "V"),
         (WAYLAND_SHORTCUT_ID_MUTE, "Ctrl+M"),
@@ -298,6 +324,101 @@ fn wayland_shared_pause_and_connection_lost_no_duplicates_or_leaked_events() {
     push_wayland_events(&shared, racing_deactivated);
     let pause_events = state.on_set_paused(true);
     push_wayland_events(&shared, pause_events);
+
+    let guard = shared.lock().unwrap();
+    assert!(!guard.ptt_active);
+    assert_eq!(guard.events, vec![PlatformHotkeyEvent::ForcePttRelease]);
+}
+
+#[test]
+fn wayland_portal_filters_cleared_bindings_and_releases_active_ptt() {
+    let mut state = WaylandPortalState::new(2, full_hotkeys_config());
+    let _ = state.on_bind_shortcuts([
+        (WAYLAND_SHORTCUT_ID_PTT, "V"),
+        (WAYLAND_SHORTCUT_ID_MUTE, "Ctrl+M"),
+        (WAYLAND_SHORTCUT_ID_DEAFEN, "Ctrl+Shift+D"),
+    ]);
+
+    assert_eq!(
+        state.on_activated(WAYLAND_SHORTCUT_ID_PTT),
+        vec![PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::PushToTalk
+        )]
+    );
+
+    // Clearing push_to_talk while PTT is active emits ForcePttRelease.
+    let cleared_ptt_cfg = PlatformHotkeysConfig {
+        push_to_talk: None,
+        ..full_hotkeys_config()
+    };
+    assert_eq!(
+        state.on_update_config(cleared_ptt_cfg.clone()),
+        vec![PlatformHotkeyEvent::ForcePttRelease]
+    );
+    // Repeated config update with push_to_talk still None does not duplicate ForcePttRelease.
+    assert!(state.on_update_config(cleared_ptt_cfg).is_empty());
+
+    // Portal events for the cleared PTT binding are ignored.
+    assert!(state.on_activated(WAYLAND_SHORTCUT_ID_PTT).is_empty());
+    assert!(state.on_deactivated(WAYLAND_SHORTCUT_ID_PTT).is_empty());
+
+    // ToggleMute still works until it is also cleared.
+    assert_eq!(
+        state.on_activated(WAYLAND_SHORTCUT_ID_MUTE),
+        vec![PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleMute
+        )]
+    );
+    let only_deafen_cfg = PlatformHotkeysConfig {
+        push_to_talk: None,
+        toggle_mute: None,
+        toggle_deafen: full_hotkeys_config().toggle_deafen,
+    };
+    assert!(state.on_update_config(only_deafen_cfg).is_empty());
+    assert!(state.on_activated(WAYLAND_SHORTCUT_ID_MUTE).is_empty());
+    assert!(state.on_deactivated(WAYLAND_SHORTCUT_ID_MUTE).is_empty());
+    assert_eq!(
+        state.on_activated(WAYLAND_SHORTCUT_ID_DEAFEN),
+        vec![PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleDeafen
+        )]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_shared_update_config_drops_racing_cleared_events_without_duplicate_release() {
+    let shared = Arc::new(Mutex::new(WaylandShared {
+        status: PlatformHotkeyBackendStatus::WaylandPortal {
+            bound_actions: vec![
+                PlatformHotkeyAction::PushToTalk,
+                PlatformHotkeyAction::ToggleMute,
+            ],
+            needs_configuration: false,
+        },
+        events: Vec::new(),
+        config: full_hotkeys_config(),
+        ptt_active: true,
+        paused: false,
+    }));
+    let mut state = WaylandPortalState::new(2, full_hotkeys_config());
+    let _ = state.on_bind_shortcuts([
+        (WAYLAND_SHORTCUT_ID_PTT, "V"),
+        (WAYLAND_SHORTCUT_ID_MUTE, "Ctrl+M"),
+    ]);
+    let _ = state.on_activated(WAYLAND_SHORTCUT_ID_PTT);
+
+    // UI thread clears PTT and Mute before the portal loop processes UpdateConfig.
+    let cleared_cfg = PlatformHotkeysConfig::default();
+    apply_wayland_update_config(&shared, cleared_cfg.clone());
+
+    // Racing portal events arriving before UpdateConfig are dropped by WaylandShared.
+    let racing_mute = state.on_activated(WAYLAND_SHORTCUT_ID_MUTE);
+    push_wayland_events(&shared, racing_mute);
+    let racing_deactivated = state.on_deactivated(WAYLAND_SHORTCUT_ID_PTT);
+    push_wayland_events(&shared, racing_deactivated);
+    let update_events = state.on_update_config(cleared_cfg);
+    push_wayland_events(&shared, update_events);
 
     let guard = shared.lock().unwrap();
     assert!(!guard.ptt_active);

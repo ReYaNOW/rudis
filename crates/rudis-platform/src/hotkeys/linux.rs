@@ -7,7 +7,7 @@
 use super::matcher::ModifierKey;
 use super::{
     PlatformHotkeyAction, PlatformHotkeyBackendStatus, PlatformHotkeyBinding, PlatformHotkeyEvent,
-    PlatformHotkeyKey,
+    PlatformHotkeyKey, PlatformHotkeysConfig,
 };
 
 #[cfg(target_os = "linux")]
@@ -22,7 +22,7 @@ use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use super::matcher::HotkeyMatcher;
 #[cfg(target_os = "linux")]
-use super::{GlobalHotkeyBackend, PlatformHotkeysConfig, UnavailableHotkeyBackend};
+use super::{GlobalHotkeyBackend, UnavailableHotkeyBackend};
 #[cfg(target_os = "linux")]
 use crate::window_host::WindowHost;
 
@@ -392,11 +392,23 @@ pub(crate) enum PortalConfigureOp {
     RecreateSessionAndBind,
 }
 
+const fn is_action_configured(
+    config: &PlatformHotkeysConfig,
+    action: PlatformHotkeyAction,
+) -> bool {
+    match action {
+        PlatformHotkeyAction::PushToTalk => config.push_to_talk.is_some(),
+        PlatformHotkeyAction::ToggleMute => config.toggle_mute.is_some(),
+        PlatformHotkeyAction::ToggleDeafen => config.toggle_deafen.is_some(),
+    }
+}
+
 /// Pure state machine for the Wayland GlobalShortcuts Portal lifecycle and failsafe PTT handling.
 #[derive(Clone, Debug)]
 pub(crate) struct WaylandPortalState {
     portal_version: u32,
     has_bound_once: bool,
+    config: PlatformHotkeysConfig,
     bound_actions: Vec<PlatformHotkeyAction>,
     ptt_active: bool,
     paused: bool,
@@ -404,14 +416,36 @@ pub(crate) struct WaylandPortalState {
 
 impl WaylandPortalState {
     #[must_use]
-    pub(crate) fn new(portal_version: u32) -> Self {
+    pub(crate) fn new(portal_version: u32, config: PlatformHotkeysConfig) -> Self {
         Self {
             portal_version,
             has_bound_once: false,
+            config,
             bound_actions: Vec::new(),
             ptt_active: false,
             paused: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn config(&self) -> &PlatformHotkeysConfig {
+        &self.config
+    }
+
+    /// Updates the configured bindings. If Push-to-Talk is currently active and its binding was
+    /// cleared (`None`), clears `ptt_active` and emits [`PlatformHotkeyEvent::ForcePttRelease`].
+    pub(crate) fn on_update_config(
+        &mut self,
+        config: PlatformHotkeysConfig,
+    ) -> Vec<PlatformHotkeyEvent> {
+        let ptt_cleared = config.push_to_talk.is_none();
+        self.config = config;
+        if self.ptt_active && ptt_cleared {
+            self.ptt_active = false;
+            return vec![PlatformHotkeyEvent::ForcePttRelease];
+        }
+        Vec::new()
     }
 
     #[must_use]
@@ -498,6 +532,9 @@ impl WaylandPortalState {
         let Some(action) = parse_xdg_shortcut_id(shortcut_id) else {
             return Vec::new();
         };
+        if !is_action_configured(&self.config, action) {
+            return Vec::new();
+        }
         if action == PlatformHotkeyAction::PushToTalk {
             if self.ptt_active {
                 return Vec::new();
@@ -511,6 +548,9 @@ impl WaylandPortalState {
         let Some(action) = parse_xdg_shortcut_id(shortcut_id) else {
             return Vec::new();
         };
+        if !is_action_configured(&self.config, action) {
+            return Vec::new();
+        }
         if action == PlatformHotkeyAction::PushToTalk && self.ptt_active {
             self.ptt_active = false;
             return vec![PlatformHotkeyEvent::Released(
@@ -568,6 +608,7 @@ enum PortalCommand {
 struct WaylandShared {
     status: PlatformHotkeyBackendStatus,
     events: Vec<PlatformHotkeyEvent>,
+    config: PlatformHotkeysConfig,
     ptt_active: bool,
     paused: bool,
 }
@@ -589,6 +630,7 @@ impl WaylandPortalBackend {
         let shared = Arc::new(Mutex::new(WaylandShared {
             status: initial_status,
             events: Vec::new(),
+            config: config.clone(),
             ptt_active: false,
             paused: false,
         }));
@@ -639,6 +681,7 @@ impl Drop for WaylandPortalBackend {
 #[cfg(target_os = "linux")]
 impl GlobalHotkeyBackend for WaylandPortalBackend {
     fn update_config(&mut self, cfg: PlatformHotkeysConfig) {
+        apply_wayland_update_config(&self.shared, cfg.clone());
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(PortalCommand::UpdateConfig(cfg));
         }
@@ -686,6 +729,17 @@ fn extract_window_identifier(window: Option<&WindowHost>) -> Option<ashpd::Windo
             xcb.window.get(),
         ))),
         _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_wayland_update_config(shared: &Arc<Mutex<WaylandShared>>, config: PlatformHotkeysConfig) {
+    let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    let ptt_cleared = config.push_to_talk.is_none();
+    guard.config = config;
+    if ptt_cleared && guard.ptt_active {
+        guard.ptt_active = false;
+        guard.events.push(PlatformHotkeyEvent::ForcePttRelease);
     }
 }
 
@@ -763,7 +817,7 @@ fn session_object_path<T: ashpd::desktop::SessionPortal>(
 
 #[cfg(target_os = "linux")]
 async fn run_wayland_portal_loop(
-    mut config: PlatformHotkeysConfig,
+    config: PlatformHotkeysConfig,
     shared: Arc<Mutex<WaylandShared>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PortalCommand>,
 ) {
@@ -783,7 +837,7 @@ async fn run_wayland_portal_loop(
     };
 
     let mut session_path = session_object_path(&session);
-    let mut state = WaylandPortalState::new(portal.version());
+    let mut state = WaylandPortalState::new(portal.version(), config);
 
     // Query existing shortcuts without opening any system dialog on startup.
     if let Ok(req) = portal
@@ -834,7 +888,8 @@ async fn run_wayland_portal_loop(
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(PortalCommand::UpdateConfig(new_cfg)) => {
-                            config = new_cfg;
+                            let events = state.on_update_config(new_cfg);
+                            push_wayland_events(&shared, events);
                         }
                         Some(PortalCommand::SetPaused(paused)) => {
                             let events = state.on_set_paused(paused);
@@ -843,7 +898,7 @@ async fn run_wayland_portal_loop(
                         Some(PortalCommand::Configure(identifier)) => {
                             match state.plan_configure_action() {
                                 PortalConfigureOp::BindInCurrentSession => {
-                                    let shortcuts = build_portal_new_shortcuts(&config);
+                                    let shortcuts = build_portal_new_shortcuts(state.config());
                                     if let Ok(req) = portal
                                         .bind_shortcuts(
                                             &session,
@@ -948,7 +1003,7 @@ async fn run_wayland_portal_loop(
                 {
                     session = new_session;
                     session_path = session_object_path(&session);
-                    let shortcuts = build_portal_new_shortcuts(&config);
+                    let shortcuts = build_portal_new_shortcuts(state.config());
                     if let Ok(req) = portal
                         .bind_shortcuts(
                             &session,
@@ -1000,7 +1055,7 @@ fn push_wayland_events(shared: &Arc<Mutex<WaylandShared>>, events: Vec<PlatformH
     for event in events {
         match event {
             PlatformHotkeyEvent::Pressed(action) => {
-                if guard.paused {
+                if guard.paused || !is_action_configured(&guard.config, action) {
                     continue;
                 }
                 if action == PlatformHotkeyAction::PushToTalk {
@@ -1009,7 +1064,7 @@ fn push_wayland_events(shared: &Arc<Mutex<WaylandShared>>, events: Vec<PlatformH
                 guard.events.push(PlatformHotkeyEvent::Pressed(action));
             }
             PlatformHotkeyEvent::Released(PlatformHotkeyAction::PushToTalk) => {
-                if guard.ptt_active {
+                if guard.ptt_active && guard.config.push_to_talk.is_some() {
                     guard.ptt_active = false;
                     guard.events.push(PlatformHotkeyEvent::Released(
                         PlatformHotkeyAction::PushToTalk,
@@ -1017,7 +1072,7 @@ fn push_wayland_events(shared: &Arc<Mutex<WaylandShared>>, events: Vec<PlatformH
                 }
             }
             PlatformHotkeyEvent::Released(action) => {
-                if !guard.paused {
+                if !guard.paused && is_action_configured(&guard.config, action) {
                     guard.events.push(PlatformHotkeyEvent::Released(action));
                 }
             }

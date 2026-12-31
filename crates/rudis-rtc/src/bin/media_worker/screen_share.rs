@@ -9,10 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use livekit::id::TrackSid;
-use livekit::options::{
-    AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions, VideoCodec,
-    VideoEncoderBackend, VideoEncoding,
-};
+use livekit::options::TrackPublishOptions;
 use livekit::prelude::{LocalAudioTrack, LocalTrack, LocalVideoTrack, Room, TrackSource};
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -35,57 +32,16 @@ use rudis_rtc::screen_capture::{
 };
 use rudis_rtc::video::DropOldestFrameQueue;
 
+use super::screen_share_remote::{
+    RepublishAction, build_screen_audio_publish_options, build_screen_video_publish_options,
+    reconcile_local_track_republished, screen_fps_value, screen_track_name,
+};
+
 const LOCAL_PREVIEW_MAX_WIDTH: u32 = 1280;
 const LOCAL_PREVIEW_MAX_HEIGHT: u32 = 720;
 const LOCAL_PREVIEW_MIN_INTERVAL: Duration = Duration::from_micros(33_333);
 const SCREEN_FRAME_QUEUE_DEPTH: usize = 2;
-const SCREEN_AUDIO_MAX_BITRATE: u64 = 96_000;
 const CAPTURE_CTRL_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[must_use]
-pub(super) const fn screen_fps_value(fps: ScreenFrameRate) -> u32 {
-    match fps {
-        ScreenFrameRate::Fps30 => 30,
-        ScreenFrameRate::Fps60 => 60,
-    }
-}
-
-#[must_use]
-pub(super) const fn screen_track_name(
-    resolution: ScreenResolution,
-    fps: ScreenFrameRate,
-) -> &'static str {
-    match (resolution, fps) {
-        (ScreenResolution::P720, ScreenFrameRate::Fps30) => "screen:720p30",
-        (ScreenResolution::P720, ScreenFrameRate::Fps60) => "screen:720p60",
-        (ScreenResolution::P1080, ScreenFrameRate::Fps30) => "screen:1080p30",
-        (ScreenResolution::P1080, ScreenFrameRate::Fps60) => "screen:1080p60",
-    }
-}
-
-#[must_use]
-pub(super) fn parse_screen_track_nominal_fps(track_name: &str) -> Option<u32> {
-    let (_, fps_part) = track_name.strip_prefix("screen:")?.split_once('p')?;
-    let fps: u32 = fps_part.parse().ok()?;
-    (1..=240).contains(&fps).then_some(fps)
-}
-
-#[must_use]
-pub(super) const fn screen_video_encoding(
-    resolution: ScreenResolution,
-    fps: ScreenFrameRate,
-) -> VideoEncoding {
-    let (max_bitrate, max_framerate) = match (resolution, fps) {
-        (ScreenResolution::P720, ScreenFrameRate::Fps30) => (2_500_000, 30.0),
-        (ScreenResolution::P720, ScreenFrameRate::Fps60) => (4_000_000, 60.0),
-        (ScreenResolution::P1080, ScreenFrameRate::Fps30) => (4_500_000, 30.0),
-        (ScreenResolution::P1080, ScreenFrameRate::Fps60) => (7_500_000, 60.0),
-    };
-    VideoEncoding {
-        max_bitrate,
-        max_framerate,
-    }
-}
 
 #[must_use]
 pub(super) fn probe_hw_h264_encoder() -> bool {
@@ -95,47 +51,6 @@ pub(super) fn probe_hw_h264_encoder() -> bool {
             .video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware)
             .contains(&libwebrtc::video_codec::VideoCodec::H264)
     })
-}
-
-#[must_use]
-pub(super) fn build_screen_video_publish_options(
-    resolution: ScreenResolution,
-    fps: ScreenFrameRate,
-    content_type: ScreenContentType,
-    hw_h264_available: bool,
-) -> TrackPublishOptions {
-    let (video_codec, video_encoder) = if hw_h264_available {
-        (VideoCodec::H264, VideoEncoderBackend::Hardware)
-    } else {
-        (VideoCodec::VP8, VideoEncoderBackend::Auto)
-    };
-    let degradation_preference = Some(match content_type {
-        ScreenContentType::Smoothness => DegradationPreference::MaintainFramerate,
-        ScreenContentType::Clarity => DegradationPreference::MaintainResolution,
-    });
-    TrackPublishOptions {
-        source: TrackSource::Screenshare,
-        simulcast: false,
-        fec: FecProtection::adaptive(),
-        video_codec,
-        video_encoder,
-        degradation_preference,
-        video_encoding: Some(screen_video_encoding(resolution, fps)),
-        ..Default::default()
-    }
-}
-
-#[must_use]
-pub(super) fn build_screen_audio_publish_options() -> TrackPublishOptions {
-    TrackPublishOptions {
-        source: TrackSource::ScreenshareAudio,
-        dtx: false,
-        red: true,
-        audio_encoding: Some(AudioEncoding {
-            max_bitrate: SCREEN_AUDIO_MAX_BITRATE,
-        }),
-        ..Default::default()
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +78,18 @@ pub(super) struct ScreenStartOutcome {
     pub(super) generation: u64,
     pub(super) config: ScreenShareConfig,
     pub(super) result: Result<Box<dyn ScreenCaptureSession>, MediaEngineError>,
+}
+
+pub(super) struct ScreenUpdateOutcome {
+    pub(super) generation: u64,
+    pub(super) resolution: ScreenResolution,
+    pub(super) fps: ScreenFrameRate,
+    pub(super) content_type: ScreenContentType,
+    pub(super) audio_mode: ScreenAudioMode,
+    pub(super) video_changed: bool,
+    pub(super) audio_changed: bool,
+    pub(super) video_result: Option<Result<(), String>>,
+    pub(super) audio_result: Option<Result<(bool, Option<String>), String>>,
 }
 
 pub(super) enum ScreenInternalEvent {
@@ -367,51 +294,8 @@ impl CaptureSession {
         }
     }
 
-    async fn send_ctrl<T: Send + 'static>(
-        &self,
-        build: impl FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>) -> CaptureControlMsg,
-        timeout_msg: &'static str,
-    ) -> Result<T, String> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.ctrl_tx
-            .send(build(reply_tx))
-            .map_err(|_| "screen capture thread is no longer running".to_string())?;
-        tokio::task::spawn_blocking(move || {
-            reply_rx
-                .recv_timeout(CAPTURE_CTRL_TIMEOUT)
-                .map_err(|_| timeout_msg.to_string())?
-        })
-        .await
-        .map_err(|err| format!("capture control task failed: {err}"))?
-    }
-
-    pub(super) async fn update_video_params(
-        &self,
-        resolution: ScreenResolution,
-        fps: ScreenFrameRate,
-        content_type: ScreenContentType,
-    ) -> Result<(), String> {
-        self.send_ctrl(
-            |reply| CaptureControlMsg::UpdateVideo {
-                resolution,
-                fps,
-                content_type,
-                reply,
-            },
-            "timed out updating screen capture video parameters",
-        )
-        .await
-    }
-
-    pub(super) async fn update_audio_mode(
-        &self,
-        audio_mode: ScreenAudioMode,
-    ) -> Result<(bool, Option<String>), String> {
-        self.send_ctrl(
-            |reply| CaptureControlMsg::UpdateAudio { audio_mode, reply },
-            "timed out updating screen capture audio mode",
-        )
-        .await
+    pub(super) fn ctrl_sender(&self) -> std::sync::mpsc::Sender<CaptureControlMsg> {
+        self.ctrl_tx.clone()
     }
 
     fn detach_sinks_and_signal_stop(&mut self) -> Option<JoinHandle<()>> {
@@ -437,6 +321,24 @@ impl Drop for CaptureSession {
             let _ = handle.join();
         }
     }
+}
+
+async fn send_capture_ctrl<T: Send + 'static>(
+    ctrl_tx: &std::sync::mpsc::Sender<CaptureControlMsg>,
+    build: impl FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>) -> CaptureControlMsg,
+    timeout_msg: &'static str,
+) -> Result<T, String> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    ctrl_tx
+        .send(build(reply_tx))
+        .map_err(|_| "screen capture thread is no longer running".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        reply_rx
+            .recv_timeout(CAPTURE_CTRL_TIMEOUT)
+            .map_err(|_| timeout_msg.to_string())?
+    })
+    .await
+    .map_err(|err| format!("capture control task failed: {err}"))?
 }
 
 fn publish_paced_screen_frame(
@@ -647,9 +549,23 @@ impl ScreenRoomOps for Room {
 pub(super) struct ScreenShareManager {
     pub(super) gen_tracker: ScreenGenTracker,
     pub(super) active: Option<ActiveScreenShare>,
+    pending_task: Option<tokio::task::JoinHandle<()>>,
+    pending_update: bool,
+}
+
+impl Drop for ScreenShareManager {
+    fn drop(&mut self) {
+        self.cancel_pending_task();
+    }
 }
 
 impl ScreenShareManager {
+    fn cancel_pending_task(&mut self) {
+        if let Some(task) = self.pending_task.take() {
+            task.abort();
+        }
+    }
+
     pub(super) fn has_active_share(&self) -> bool {
         self.active.is_some()
     }
@@ -663,16 +579,18 @@ impl ScreenShareManager {
         config: ScreenShareConfig,
         start_tx: mpsc::UnboundedSender<ScreenStartOutcome>,
     ) -> u64 {
+        self.cancel_pending_task();
+        self.pending_update = false;
         let generation = self.gen_tracker.next_gen();
         let cfg = config.clone();
-        tokio::task::spawn_blocking(move || {
+        self.pending_task = Some(tokio::task::spawn_blocking(move || {
             let result = open_capture_session(&cfg);
             let _ = start_tx.send(ScreenStartOutcome {
                 generation,
                 config,
                 result,
             });
-        });
+        }));
         generation
     }
 
@@ -693,6 +611,8 @@ impl ScreenShareManager {
             }
             return Vec::new();
         };
+        self.pending_task = None;
+        self.pending_update = false;
         let mut session = match outcome.result {
             Ok(session) => session,
             Err(err) => {
@@ -731,7 +651,11 @@ impl ScreenShareManager {
             match publish_screen_audio(room).await {
                 Ok((p, s)) => (audio_pub, audio_src) = (Some(p), Some(s)),
                 Err(err) => {
-                    let _ = session.update_audio_mode(ScreenAudioMode::None);
+                    if let Err(rollback_err) = session.update_audio_mode(ScreenAudioMode::None) {
+                        tracing::warn!(
+                            "failed to roll back screen capture audio mode after publish error: {rollback_err}"
+                        );
+                    }
                     events.push(WorkerEvent::ScreenAudioUnavailable { reason: err });
                 }
             }
@@ -776,60 +700,133 @@ impl ScreenShareManager {
         events
     }
 
-    /// Update quality/content/audio parameters on the fly without restarting [`CaptureSession`].
-    /// Review Focus F1: if video republish fails, stops capture AND unpublishes `screen_audio_sid`.
-    pub(super) async fn update_active<R: ScreenRoomOps>(
+    /// Spawn a cancellable background task for blocking capture-thread parameter updates
+    /// so `tokio::select!` in `media_worker` stays responsive.
+    pub(super) fn begin_update(
         &mut self,
-        room: &R,
         resolution: ScreenResolution,
         fps: ScreenFrameRate,
         content_type: ScreenContentType,
         audio_mode: ScreenAudioMode,
-        hw_h264_available: bool,
-    ) -> Vec<WorkerEvent> {
-        let Some(active) = self.active.as_mut() else {
-            return Vec::new();
-        };
-        let video_changed = resolution != active.config.resolution
+        update_tx: mpsc::UnboundedSender<ScreenUpdateOutcome>,
+    ) -> Option<u64> {
+        let active = self.active.as_ref()?;
+        let had_pending_update = self.pending_update;
+        let video_changed = had_pending_update
+            || resolution != active.config.resolution
             || fps != active.config.fps
             || content_type != active.config.content_type;
-        let audio_changed = audio_mode != active.config.audio_mode;
+        let audio_changed = had_pending_update || audio_mode != active.config.audio_mode;
+        let ctrl_tx = active.capture.ctrl_sender();
+
+        self.cancel_pending_task();
+        let generation = self.gen_tracker.next_gen();
+        self.pending_update = true;
+        self.pending_task = Some(tokio::spawn(async move {
+            let video_result = if video_changed {
+                Some(
+                    send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateVideo {
+                            resolution,
+                            fps,
+                            content_type,
+                            reply,
+                        },
+                        "timed out updating screen capture video parameters",
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let audio_result = if audio_changed && !matches!(video_result, Some(Err(_))) {
+                let mode_for_ctrl = audio_mode.clone();
+                Some(
+                    send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateAudio {
+                            audio_mode: mode_for_ctrl,
+                            reply,
+                        },
+                        "timed out updating screen capture audio mode",
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let _ = update_tx.send(ScreenUpdateOutcome {
+                generation,
+                resolution,
+                fps,
+                content_type,
+                audio_mode,
+                video_changed,
+                audio_changed,
+                video_result,
+                audio_result,
+            });
+        }));
+        Some(generation)
+    }
+
+    /// Complete a non-blocking `UpdateScreenShare` if its generation is still current.
+    /// Review Focus F1: if video republish fails, stops capture AND unpublishes `screen_audio_sid`.
+    pub(super) async fn complete_update<R: ScreenRoomOps>(
+        &mut self,
+        outcome: ScreenUpdateOutcome,
+        room: Option<&R>,
+        disconnected: bool,
+        hw_h264_available: bool,
+    ) -> Vec<WorkerEvent> {
+        let Some(room) =
+            room.filter(|_| !disconnected && self.gen_tracker.is_current(outcome.generation))
+        else {
+            return Vec::new();
+        };
+        self.pending_task = None;
+        self.pending_update = false;
+        if self.active.is_none() {
+            return Vec::new();
+        }
         let mut events = Vec::new();
 
-        if video_changed {
-            active.capture.set_video_sink(None);
-            let old_video_sid = active.video.sid.clone();
-            let _ = room.unpublish_track(&old_video_sid).await;
-
-            if let Err(err) = active
-                .capture
-                .update_video_params(resolution, fps, content_type)
-                .await
-            {
+        if outcome.video_changed {
+            if let Some(Err(err)) = outcome.video_result {
                 self.teardown_failed_update(room).await;
                 return vec![WorkerEvent::ScreenShareStopped { reason: Some(err) }];
             }
+            let Some(old_video_sid) = self.active.as_mut().map(|active| {
+                active.capture.set_video_sink(None);
+                active.video.sid.clone()
+            }) else {
+                return Vec::new();
+            };
+            let _ = room.unpublish_track(&old_video_sid).await;
 
-            let (width, height) = target_bounding_box(resolution);
-            let is_screencast = matches!(content_type, ScreenContentType::Clarity);
+            let (width, height) = target_bounding_box(outcome.resolution);
+            let is_screencast = matches!(outcome.content_type, ScreenContentType::Clarity);
             let new_source =
                 NativeVideoSource::new(VideoResolution { width, height }, is_screencast);
             match publish_screen_video_with_fallback(
                 room,
                 new_source.clone(),
-                resolution,
-                fps,
-                content_type,
+                outcome.resolution,
+                outcome.fps,
+                outcome.content_type,
                 hw_h264_available,
             )
             .await
             {
                 Ok(new_pub) => {
-                    active.video = new_pub;
-                    active.capture.set_video_sink(Some(new_source));
-                    active.config.resolution = resolution;
-                    active.config.fps = fps;
-                    active.config.content_type = content_type;
+                    if let Some(active) = self.active.as_mut() {
+                        active.video = new_pub;
+                        active.capture.set_video_sink(Some(new_source));
+                        active.config.resolution = outcome.resolution;
+                        active.config.fps = outcome.fps;
+                        active.config.content_type = outcome.content_type;
+                    }
                 }
                 Err(err) => {
                     self.teardown_failed_update(room).await;
@@ -838,14 +835,16 @@ impl ScreenShareManager {
             }
         }
 
-        if audio_changed && let Some(active) = self.active.as_mut() {
+        if outcome.audio_changed
+            && let Some(active) = self.active.as_mut()
+        {
             active.capture.set_audio_sink(None);
             if let Some(old_audio) = active.audio.take() {
                 let _ = room.unpublish_track(&old_audio.sid).await;
             }
-            active.config.audio_mode = audio_mode.clone();
-            match active.capture.update_audio_mode(audio_mode).await {
-                Ok((audio_active, unavailable_reason)) => {
+            active.config.audio_mode = outcome.audio_mode;
+            match outcome.audio_result {
+                Some(Ok((audio_active, unavailable_reason))) => {
                     if audio_active {
                         match publish_screen_audio(room).await {
                             Ok((audio_pub, audio_src)) => {
@@ -853,10 +852,24 @@ impl ScreenShareManager {
                                 active.audio = Some(audio_pub);
                             }
                             Err(err) => {
-                                let _ = active
-                                    .capture
-                                    .update_audio_mode(ScreenAudioMode::None)
-                                    .await;
+                                active.config.audio_mode = ScreenAudioMode::None;
+                                let ctrl_tx = active.capture.ctrl_sender();
+                                tokio::spawn(async move {
+                                    if let Err(rollback_err) = send_capture_ctrl(
+                                        &ctrl_tx,
+                                        |reply| CaptureControlMsg::UpdateAudio {
+                                            audio_mode: ScreenAudioMode::None,
+                                            reply,
+                                        },
+                                        "timed out rolling back screen capture audio mode",
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            "failed to roll back screen capture audio mode after publish error: {rollback_err}"
+                                        );
+                                    }
+                                });
                                 events.push(WorkerEvent::ScreenAudioUnavailable { reason: err });
                             }
                         }
@@ -865,7 +878,10 @@ impl ScreenShareManager {
                         events.push(WorkerEvent::ScreenAudioUnavailable { reason });
                     }
                 }
-                Err(err) => events.push(WorkerEvent::ScreenAudioUnavailable { reason: err }),
+                Some(Err(err)) => {
+                    events.push(WorkerEvent::ScreenAudioUnavailable { reason: err });
+                }
+                None => {}
             }
         }
 
@@ -882,6 +898,8 @@ impl ScreenShareManager {
     }
 
     async fn teardown_failed_update<R: ScreenRoomOps>(&mut self, room: &R) {
+        self.cancel_pending_task();
+        self.pending_update = false;
         self.gen_tracker.invalidate();
         if let Some(mut active) = self.active.take() {
             active.capture.stop().await;
@@ -934,6 +952,8 @@ impl ScreenShareManager {
     }
 
     pub(super) async fn stop_active<R: ScreenRoomOps>(&mut self, room: Option<&R>) -> bool {
+        self.cancel_pending_task();
+        self.pending_update = false;
         self.gen_tracker.invalidate();
         let Some(mut active) = self.active.take() else {
             return false;
@@ -1037,34 +1057,6 @@ async fn publish_screen_audio<R: ScreenRoomOps>(
     ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RepublishAction {
-    Ignore,
-    UpdatedSid,
-    UnpublishStale(TrackSid),
-}
-
-/// Pure reconciliation of `RoomEvent::LocalTrackRepublished` (Review Focus F2).
-pub(super) fn reconcile_local_track_republished(
-    source: TrackSource,
-    previous_sid: &TrackSid,
-    new_sid: TrackSid,
-    video_sid: &mut Option<TrackSid>,
-    audio_sid: &mut Option<TrackSid>,
-) -> RepublishAction {
-    let target = match source {
-        TrackSource::Screenshare => video_sid,
-        TrackSource::ScreenshareAudio => audio_sid,
-        _ => return RepublishAction::Ignore,
-    };
-    if target.as_ref() == Some(previous_sid) {
-        *target = Some(new_sid);
-        RepublishAction::UpdatedSid
-    } else {
-        RepublishAction::UnpublishStale(new_sid)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,75 +1153,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn screen_publish_options_match_spec_presets_and_flexfec() {
-        use DegradationPreference::{MaintainFramerate, MaintainResolution};
-        use ScreenContentType::{Clarity, Smoothness};
-        use ScreenFrameRate::{Fps30, Fps60};
-        use ScreenResolution::{P720, P1080};
-        use VideoCodec::{H264, VP8};
-        use VideoEncoderBackend::{Auto, Hardware};
-        let cases = [
-            (
-                P720,
-                Fps30,
-                Smoothness,
-                true,
-                "screen:720p30",
-                2_500_000_u64,
-                30.0_f64,
-            ),
-            (P720, Fps60, Clarity, true, "screen:720p60", 4_000_000, 60.0),
-            (
-                P1080,
-                Fps30,
-                Clarity,
-                false,
-                "screen:1080p30",
-                4_500_000,
-                30.0,
-            ),
-            (
-                P1080,
-                Fps60,
-                Smoothness,
-                false,
-                "screen:1080p60",
-                7_500_000,
-                60.0,
-            ),
-        ];
-        for (res, fps, content, hw, name_exp, br, fr) in cases {
-            let name = screen_track_name(res, fps);
-            assert_eq!(name, name_exp);
-            assert_eq!(
-                parse_screen_track_nominal_fps(name),
-                Some(screen_fps_value(fps))
-            );
-            let opts = build_screen_video_publish_options(res, fps, content, hw);
-            assert_eq!(opts.source, TrackSource::Screenshare);
-            assert!(!opts.simulcast && opts.fec == FecProtection::adaptive());
-            let exp_enc = if hw { (H264, Hardware) } else { (VP8, Auto) };
-            let exp_deg = if content == Clarity {
-                MaintainResolution
-            } else {
-                MaintainFramerate
-            };
-            assert_eq!((opts.video_codec, opts.video_encoder), exp_enc);
-            assert_eq!(opts.degradation_preference, Some(exp_deg));
-            let enc = opts.video_encoding.expect("video_encoding");
-            assert_eq!(enc.max_bitrate, br);
-            assert!((enc.max_framerate - fr).abs() < 1e-6);
-        }
-        for bad in ["camera", "screen:720p0", "screen:720p999"] {
-            assert_eq!(parse_screen_track_nominal_fps(bad), None);
-        }
-        let audio = build_screen_audio_publish_options();
-        assert_eq!(audio.source, TrackSource::ScreenshareAudio);
-        assert!(!audio.dtx && audio.red);
-        assert_eq!(audio.audio_encoding.unwrap().max_bitrate, 96_000);
-    }
-
     fn run_async<F: std::future::Future<Output = ()>>(f: F) {
         test_rt().block_on(f);
     }
@@ -1279,15 +1202,23 @@ mod tests {
                 active.video.sid.clone(),
                 active.audio.as_ref().unwrap().sid.clone(),
             );
-            let events = mgr
-                .update_active(
-                    &room,
+            let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+            let upd_gen = mgr
+                .begin_update(
                     ScreenResolution::P1080,
                     ScreenFrameRate::Fps60,
                     ScreenContentType::Clarity,
                     ScreenAudioMode::System,
-                    false,
+                    upd_tx,
                 )
+                .expect("begin_update");
+            let outcome = tokio::time::timeout(Duration::from_secs(2), upd_rx.recv())
+                .await
+                .expect("update outcome timeout")
+                .expect("update channel closed");
+            assert_eq!(outcome.generation, upd_gen);
+            let events = mgr
+                .complete_update(outcome, Some(&room), false, false)
                 .await;
             assert!(!mgr.has_active_share());
             assert!(matches!(
@@ -1301,62 +1232,58 @@ mod tests {
     }
 
     #[test]
-    fn local_track_republished_filters_by_source_and_checks_video_audio_sid_independently() {
-        use RepublishAction::{Ignore, UnpublishStale, UpdatedSid};
-        use TrackSource::{Camera, Microphone, Screenshare, ScreenshareAudio};
-        let (mut vid, mut aud) = (Some(sid("TR_VID1")), Some(sid("TR_AUD1")));
-        for (src, prev, next, exp, ev, ea) in [
-            (Camera, "TR_CAM1", "TR_CAM2", Ignore, "TR_VID1", "TR_AUD1"),
-            (
-                Microphone, "TR_MIC1", "TR_MIC2", Ignore, "TR_VID1", "TR_AUD1",
-            ),
-            (
-                ScreenshareAudio,
-                "TR_AUD1",
-                "TR_AUD2",
-                UpdatedSid,
-                "TR_VID1",
-                "TR_AUD2",
-            ),
-            (
-                Screenshare,
-                "TR_VID1",
-                "TR_VID2",
-                UpdatedSid,
-                "TR_VID2",
-                "TR_AUD2",
-            ),
-        ] {
-            let act =
-                reconcile_local_track_republished(src, &sid(prev), sid(next), &mut vid, &mut aud);
-            assert_eq!(
-                (act, vid.clone(), aud.clone()),
-                (exp, Some(sid(ev)), Some(sid(ea)))
+    fn screen_gen_stale_update_outcome_drops_without_mutating_share() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (room, mut mgr) = (MockRoomOps::new(None), ScreenShareManager::default());
+            let cfg = test_cfg(
+                SYNTHETIC_SCREEN_ID,
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::None,
             );
-        }
-        let s1 = sid("TR_VID_STALE");
-        assert_eq!(
-            reconcile_local_track_republished(
-                Screenshare,
-                &sid("TR_VID1"),
-                s1.clone(),
-                &mut vid,
-                &mut aud
-            ),
-            UnpublishStale(s1)
-        );
-        aud = None;
-        let s2 = sid("TR_AUD_STALE");
-        assert_eq!(
-            reconcile_local_track_republished(
-                ScreenshareAudio,
-                &sid("TR_AUD2"),
-                s2.clone(),
-                &mut vid,
-                &mut aud
-            ),
-            UnpublishStale(s2)
-        );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = open_capture_session(&cfg).expect("open synthetic");
+            let started =
+                start_mgr(&mut mgr, &room, gen_id, cfg, session, Arc::clone(&shm), tx).await;
+            assert!(
+                started
+                    .iter()
+                    .any(|e| matches!(e, WorkerEvent::ScreenShareStarted { .. }))
+            );
+
+            let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+            let stale_gen = mgr
+                .begin_update(
+                    ScreenResolution::P1080,
+                    ScreenFrameRate::Fps60,
+                    ScreenContentType::Clarity,
+                    ScreenAudioMode::System,
+                    upd_tx,
+                )
+                .expect("begin_update");
+            let stale_outcome = tokio::time::timeout(Duration::from_secs(2), upd_rx.recv())
+                .await
+                .expect("update outcome timeout")
+                .expect("update channel closed");
+            assert_eq!(stale_outcome.generation, stale_gen);
+
+            // Simulate StopScreenShare / newer UpdateScreenShare / StartScreenShare advancing gen.
+            mgr.gen_tracker.invalidate();
+            let events = mgr
+                .complete_update(stale_outcome, Some(&room), false, false)
+                .await;
+            assert!(events.is_empty());
+            assert_eq!(room.published_videos.lock().unwrap().len(), 1);
+            assert!(room.published_audios.lock().unwrap().is_empty());
+            assert!(room.unpublished.lock().unwrap().is_empty());
+            assert_eq!(
+                mgr.active.as_ref().unwrap().config.resolution,
+                ScreenResolution::P720
+            );
+            let _ = mgr.stop_active(Some(&room)).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
     }
 
     #[test]

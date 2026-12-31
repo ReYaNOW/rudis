@@ -342,9 +342,60 @@ mod tests {
             "+V",
             "Ctrl++V",
             "NotAMod+V",
+            "Key()",
+            "Key(abc)",
+            "Key(-1)",
+            "Key(114)",
+            "Key(999)",
         ] {
             assert_eq!(parse_legacy_ptt_key(bad), None, "expected None for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_legacy_ptt_key_migrates_winit_keycode_discriminants() {
+        let cases = [
+            ("Key(0)", HotkeyKey::Backquote),
+            ("Key(5)", HotkeyKey::Digit0),
+            ("Key(14)", HotkeyKey::Digit9),
+            ("Key(19)", HotkeyKey::KeyA),
+            ("Key(20)", HotkeyKey::KeyB),
+            ("Key(40)", HotkeyKey::KeyV),
+            ("Key(44)", HotkeyKey::KeyZ),
+            ("Key(53)", HotkeyKey::CapsLock),
+            ("Key(62)", HotkeyKey::Space),
+            ("Key(63)", HotkeyKey::Tab),
+            ("Key(84)", HotkeyKey::Numpad0),
+            ("Key(93)", HotkeyKey::Numpad9),
+            ("Key(119)", HotkeyKey::Pause),
+            ("Key(159)", HotkeyKey::F1),
+            ("Key(170)", HotkeyKey::F12),
+            ("Key(182)", HotkeyKey::F24),
+            ("key( 159 )", HotkeyKey::F1),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                parse_legacy_ptt_key(raw),
+                Some(HotkeyBinding {
+                    key: expected,
+                    modifiers: ModifierSet::default(),
+                }),
+                "failed for {raw:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_legacy_ptt_key("Ctrl+Key(159)"),
+            Some(HotkeyBinding {
+                key: HotkeyKey::F1,
+                modifiers: ModifierSet {
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    super_key: false,
+                },
+            })
+        );
     }
 
     #[test]

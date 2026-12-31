@@ -47,6 +47,37 @@ fn should_disable_shm(
     shm_create_failed || (shm_get_image_failed && fallback_succeeded)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorRect {
+    index: usize,
+    name: String,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    is_primary: bool,
+}
+
+/// Resolve an X11 monitor target against the current RandR monitor list.
+///
+/// Privacy invariant: when `name` is non-empty, match strictly by exact `name` and never fall
+/// back to `index` (after monitor hotplug/renumbering, matching by `index` could silently
+/// capture a different monitor). Match by `index` only when `name` is empty.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn resolve_monitor<'a>(
+    monitors: &'a [MonitorRect],
+    index: usize,
+    name: &str,
+) -> Option<&'a MonitorRect> {
+    if !name.is_empty() {
+        monitors.iter().find(|m| m.name == name)
+    } else {
+        monitors.iter().find(|m| m.index == index)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::fs::{File, OpenOptions};
@@ -70,7 +101,8 @@ mod imp {
     use x11rb::rust_connection::RustConnection;
 
     use super::{
-        X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, parse_x11_target_id, should_disable_shm,
+        MonitorRect, X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, parse_x11_target_id,
+        resolve_monitor, should_disable_shm,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, ScreenAudioPacket, ScreenCaptureError,
@@ -78,16 +110,6 @@ mod imp {
     };
 
     static SHM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct MonitorRect {
-        index: usize,
-        name: String,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-        is_primary: bool,
-    }
 
     fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
         conn.intern_atom(false, name)
@@ -561,10 +583,7 @@ mod imp {
         match &target {
             X11TargetId::Monitor { index, name } => {
                 let monitors = query_monitors(&conn, root, screen_w, screen_h);
-                let found = monitors
-                    .into_iter()
-                    .find(|m| m.index == *index || (!name.is_empty() && m.name == *name));
-                let Some(mon) = found else {
+                let Some(mon) = resolve_monitor(&monitors, *index, name).cloned() else {
                     let _ = ready_tx.send(Err(MediaEngineError::DeviceNotFound(format!(
                         "X11 monitor not found: {index}:{name}"
                     ))));
@@ -601,6 +620,7 @@ mod imp {
         let _ = ready_tx.send(Ok(()));
 
         let started_at = Instant::now();
+        let mut last_monitor_check = Instant::now();
         let mut shm_buf: Option<ShmCaptureBuffer> = None;
         let mut shm_disabled = false;
         let mut rgba_scratch = Vec::new();
@@ -610,7 +630,12 @@ mod imp {
             let tick_start = Instant::now();
 
             let capture_res = match &target {
-                X11TargetId::Monitor { .. } => {
+                X11TargetId::Monitor { index, name } => {
+                    if last_monitor_check.elapsed() >= Duration::from_secs(1) {
+                        last_monitor_check = Instant::now();
+                        let monitors = query_monitors(&conn, root, screen_w, screen_h);
+                        monitor_rect = resolve_monitor(&monitors, *index, name).cloned();
+                    }
                     if let Some(mon) = &monitor_rect {
                         capture_drawable_pixels(
                             &conn,
@@ -627,7 +652,7 @@ mod imp {
                         )
                         .map(|ok| (ok, u32::from(mon.width), u32::from(mon.height)))
                     } else {
-                        Err("monitor geometry missing".to_string())
+                        Err(format!("Монитор отключён: {index}:{name}"))
                     }
                 }
                 X11TargetId::Window { xid } => {
@@ -890,7 +915,46 @@ pub use imp::{X11ScreenCapture, list_video_sources};
 
 #[cfg(test)]
 mod tests {
-    use super::should_disable_shm;
+    use super::{MonitorRect, resolve_monitor, should_disable_shm};
+
+    fn sample_monitor(index: usize, name: &str, x: i16) -> MonitorRect {
+        MonitorRect {
+            index,
+            name: name.to_string(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: index == 0,
+        }
+    }
+
+    #[test]
+    fn resolve_monitor_tracks_renumbered_index_by_exact_name() {
+        // After hotplug, HDMI-1 took index 0 and the shared DP-1 moved to index 1.
+        let monitors = vec![
+            sample_monitor(0, "HDMI-1", 0),
+            sample_monitor(1, "DP-1", 1920),
+        ];
+        assert_eq!(resolve_monitor(&monitors, 0, "DP-1"), Some(&monitors[1]));
+    }
+
+    #[test]
+    fn resolve_monitor_returns_none_when_named_monitor_disconnected() {
+        // DP-1 was unplugged and HDMI-1 now occupies its old index 0; must never capture HDMI-1.
+        let monitors = vec![sample_monitor(0, "HDMI-1", 0)];
+        assert_eq!(resolve_monitor(&monitors, 0, "DP-1"), None);
+    }
+
+    #[test]
+    fn resolve_monitor_uses_index_only_when_name_is_empty() {
+        let monitors = vec![
+            sample_monitor(0, "HDMI-1", 0),
+            sample_monitor(1, "DP-1", 1920),
+        ];
+        assert_eq!(resolve_monitor(&monitors, 1, ""), Some(&monitors[1]));
+        assert_eq!(resolve_monitor(&monitors, 2, ""), None);
+    }
 
     #[test]
     fn shm_stays_enabled_when_both_shm_and_fallback_fail() {

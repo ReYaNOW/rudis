@@ -44,7 +44,6 @@ use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
     decode_json_line, encode_json_line,
 };
-use rudis_rtc::screen_capture::{list_audio_app_sources, list_video_sources};
 use rudis_rtc::stats::{
     InboundLossTracker, ScreenBitrateTracker, ScreenEncoderStats, extract_screen_stats,
     extract_webrtc_quality, update_active_speakers,
@@ -60,11 +59,12 @@ use self::audio_io::{
     open_initial_playout_thread, pump_remote_audio_stream, spawn_audio_capture_thread,
 };
 use self::screen_share::{
-    RepublishAction, ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome,
-    parse_screen_track_nominal_fps, probe_hw_h264_encoder,
+    ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, ScreenUpdateOutcome,
+    probe_hw_h264_encoder,
 };
 use self::screen_share_remote::{
-    RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, parse_peer_uuid,
+    RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, RepublishAction,
+    collect_screen_sources_for_ipc, parse_peer_uuid, parse_screen_track_nominal_fps,
     prepare_remote_rgba_for_shm,
 };
 
@@ -242,10 +242,15 @@ impl ActiveCall {
 }
 
 fn emit_event(event: &WorkerEvent) {
-    if let Ok(line) = encode_json_line(event) {
-        let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(line.as_bytes());
-        let _ = stdout.flush();
+    match encode_json_line(event) {
+        Ok(line) => {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(line.as_bytes());
+            let _ = stdout.flush();
+        }
+        Err(err) => {
+            tracing::warn!("dropping worker IPC event: encode_json_line failed: {err}");
+        }
     }
 }
 
@@ -270,6 +275,7 @@ async fn run_worker() {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
     let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<AudioSwitchOutcome>();
     let (screen_start_tx, mut screen_start_rx) = mpsc::unbounded_channel::<ScreenStartOutcome>();
+    let (screen_update_tx, mut screen_update_rx) = mpsc::unbounded_channel::<ScreenUpdateOutcome>();
     let (screen_internal_tx, mut screen_internal_rx) =
         mpsc::unbounded_channel::<ScreenInternalEvent>();
     spawn_stdin_reader(cmd_tx);
@@ -337,6 +343,7 @@ async fn run_worker() {
                                 &mut room_events,
                                 &switch_tx,
                                 &screen_start_tx,
+                                &screen_update_tx,
                                 other,
                             )
                             .await;
@@ -373,6 +380,26 @@ async fn run_worker() {
                     }
                 } else if let Ok(mut session) = outcome.result {
                     let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+                }
+            }
+            Some(outcome) = screen_update_rx.recv() => {
+                if let Some(call) = active_call.as_mut() {
+                    let events = call
+                        .screen_share
+                        .complete_update(
+                            outcome,
+                            call.room.as_ref(),
+                            call.disconnected,
+                            probe_hw_h264_encoder(),
+                        )
+                        .await;
+                    if !events.is_empty() {
+                        call.screen_bitrate_tracker.reset();
+                        call.last_screen_stats = ScreenEncoderStats::default();
+                    }
+                    for ev in events {
+                        emit_event(&ev);
+                    }
                 }
             }
             Some(internal_ev) = screen_internal_rx.recv() => {
@@ -728,6 +755,7 @@ async fn handle_runtime_command(
     room_events: &mut Option<mpsc::UnboundedReceiver<RoomEvent>>,
     switch_tx: &mpsc::UnboundedSender<AudioSwitchOutcome>,
     screen_start_tx: &mpsc::UnboundedSender<ScreenStartOutcome>,
+    screen_update_tx: &mpsc::UnboundedSender<ScreenUpdateOutcome>,
     cmd: WorkerCommand,
 ) {
     match cmd {
@@ -800,21 +828,11 @@ async fn handle_runtime_command(
         }
         WorkerCommand::ListScreenSources => {
             tokio::task::spawn_blocking(|| {
-                let video = match list_video_sources() {
-                    Ok(list) => list,
-                    Err(err) => {
-                        tracing::warn!("list_video_sources failed: {err}");
-                        Vec::new()
-                    }
-                };
-                let audio = match list_audio_app_sources() {
-                    Ok(list) => list,
-                    Err(err) => {
-                        tracing::warn!("list_audio_app_sources failed: {err}");
-                        Vec::new()
-                    }
-                };
+                let (video, audio, video_err) = collect_screen_sources_for_ipc();
                 emit_event(&WorkerEvent::ScreenSourcesUpdated { video, audio });
+                if let Some(message) = video_err {
+                    emit_event(&WorkerEvent::Error { message });
+                }
             });
         }
         WorkerCommand::StartScreenShare { config } => {
@@ -837,23 +855,14 @@ async fn handle_runtime_command(
             content_type,
             audio_mode,
         } => {
-            if let Some(room) = call.room.as_ref() {
-                let events = call
-                    .screen_share
-                    .update_active(
-                        room,
-                        resolution,
-                        fps,
-                        content_type,
-                        audio_mode,
-                        probe_hw_h264_encoder(),
-                    )
-                    .await;
-                call.screen_bitrate_tracker.reset();
-                call.last_screen_stats = ScreenEncoderStats::default();
-                for ev in events {
-                    emit_event(&ev);
-                }
+            if call.room.is_some() && !call.disconnected {
+                let _ = call.screen_share.begin_update(
+                    resolution,
+                    fps,
+                    content_type,
+                    audio_mode,
+                    screen_update_tx.clone(),
+                );
             }
         }
         WorkerCommand::StopScreenShare => {

@@ -177,17 +177,6 @@ impl HotkeyMatcher {
         let current_mods = self.modifiers.as_set();
         let mut events = Vec::new();
 
-        if let Some(binding) = self.config.push_to_talk
-            && binding.key == key
-            && binding.modifiers.is_subset_of(current_mods)
-            && !self.ptt_active
-        {
-            self.ptt_active = true;
-            events.push(PlatformHotkeyEvent::Pressed(
-                PlatformHotkeyAction::PushToTalk,
-            ));
-        }
-
         if let Some(binding) = self.config.toggle_mute
             && binding.key == key
             && binding.modifiers == current_mods
@@ -203,6 +192,18 @@ impl HotkeyMatcher {
         {
             events.push(PlatformHotkeyEvent::Pressed(
                 PlatformHotkeyAction::ToggleDeafen,
+            ));
+        }
+
+        if events.is_empty()
+            && let Some(binding) = self.config.push_to_talk
+            && binding.key == key
+            && binding.modifiers.is_subset_of(current_mods)
+            && !self.ptt_active
+        {
+            self.ptt_active = true;
+            events.push(PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk,
             ));
         }
 
@@ -595,5 +596,52 @@ mod tests {
                 })
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn matcher_exact_toggle_takes_priority_over_subset_ptt() {
+        let mut matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(binding(
+                PlatformHotkeyKey::KeyV,
+                PlatformModifierSet::default(),
+            )),
+            toggle_mute: Some(binding(
+                PlatformHotkeyKey::KeyV,
+                PlatformModifierSet {
+                    ctrl: true,
+                    ..PlatformModifierSet::default()
+                },
+            )),
+            toggle_deafen: None,
+        });
+
+        // Ctrl+V matches ToggleMute exactly and must not trigger subset-match PushToTalk.
+        assert!(matcher.on_modifier_down(ModifierKey::LeftCtrl).is_empty());
+        assert_eq!(
+            matcher.on_key_down(PlatformHotkeyKey::KeyV),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::ToggleMute
+            )]
+        );
+        assert!(!matcher.is_ptt_active());
+        assert!(matcher.on_key_up(PlatformHotkeyKey::KeyV).is_empty());
+        assert!(matcher.on_modifier_up(ModifierKey::LeftCtrl).is_empty());
+
+        // Plain V (or Shift+V without matching ToggleMute) still triggers PushToTalk.
+        assert!(matcher.on_modifier_down(ModifierKey::LeftShift).is_empty());
+        assert_eq!(
+            matcher.on_key_down(PlatformHotkeyKey::KeyV),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(matcher.is_ptt_active());
+        assert_eq!(
+            matcher.on_key_up(PlatformHotkeyKey::KeyV),
+            vec![PlatformHotkeyEvent::Released(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(!matcher.is_ptt_active());
     }
 }

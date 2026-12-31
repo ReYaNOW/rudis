@@ -455,6 +455,7 @@ struct RecordingMediaEngine {
     inner: MockMediaEngine,
     force_ptt_release_calls: std::sync::atomic::AtomicUsize,
     screen_volumes: Mutex<HashMap<Uuid, f32>>,
+    order_log: Option<std::sync::Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl RecordingMediaEngine {
@@ -463,6 +464,16 @@ impl RecordingMediaEngine {
             inner: MockMediaEngine::new(),
             force_ptt_release_calls: std::sync::atomic::AtomicUsize::new(0),
             screen_volumes: Mutex::new(HashMap::new()),
+            order_log: None,
+        }
+    }
+
+    fn with_order_log(order_log: std::sync::Arc<Mutex<Vec<&'static str>>>) -> Self {
+        Self {
+            inner: MockMediaEngine::new(),
+            force_ptt_release_calls: std::sync::atomic::AtomicUsize::new(0),
+            screen_volumes: Mutex::new(HashMap::new()),
+            order_log: Some(order_log),
         }
     }
 
@@ -537,6 +548,9 @@ impl MediaEngine for RecordingMediaEngine {
     fn leave_room(
         &self,
     ) -> crate::traits::BoxFuture<'_, Result<(), crate::traits::MediaEngineError>> {
+        if let Some(log) = self.order_log.as_ref() {
+            log.lock().unwrap().push("media.leave_room");
+        }
         self.inner.leave_room()
     }
     fn set_mic_muted(&self, muted: bool) -> Result<(), crate::traits::MediaEngineError> {
@@ -1045,4 +1059,59 @@ async fn call_fsm_ignores_late_screen_media_events_without_call_or_local_share()
     assert!(!p2.screen_sharing);
     assert_eq!(p2.screen_width, 0);
     assert!(!p2.screen_audio_active);
+}
+
+#[tokio::test]
+async fn leave_call_leaves_media_room_before_http_request() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let order_log = std::sync::Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_log = std::sync::Arc::clone(&order_log);
+    let app = axum::Router::new().route(
+        "/api/v1/calls/{call_id}/leave",
+        axum::routing::post(move || {
+            let server_log = std::sync::Arc::clone(&server_log);
+            async move {
+                server_log.lock().unwrap().push("http.leave_call");
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = HttpClient::new(&format!("http://{addr}")).unwrap();
+    http.set_tokens(Some(crate::http_client::SessionTokens {
+        access_token: "test-access".to_string(),
+        refresh_token: "test-refresh".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 3600,
+    }))
+    .await;
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::with_order_log(std::sync::Arc::clone(&order_log));
+    let sounds = SoundRecorder::default();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    fsm.leave_call(&http, &media, &sounds, &mut state).await;
+    server.abort();
+
+    assert!(state.active_call.is_none());
+    assert_eq!(media.inner.snapshot().leave_count, 1);
+    assert_eq!(
+        *order_log.lock().unwrap(),
+        vec!["media.leave_room", "http.leave_call"]
+    );
 }

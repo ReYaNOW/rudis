@@ -1,6 +1,7 @@
 //! Control IPC (JSON-lines over stdio) and shared-memory video ring buffer (`memmap2`)
 //! between `LiveKitMediaEngine` and `rudis-media-worker`.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -343,6 +344,7 @@ pub struct ShmVideoRing {
     slot_stride: usize,
     next_seq: u64,
     last_read_seq: Vec<u64>,
+    last_delivered_seq: HashMap<VideoSlot, u64>,
     scratch: Vec<u8>,
 }
 
@@ -402,6 +404,7 @@ impl ShmVideoRing {
             slot_stride,
             next_seq: 0,
             last_read_seq: vec![0; slot_count as usize],
+            last_delivered_seq: HashMap::new(),
             scratch: Vec::new(),
         })
     }
@@ -470,6 +473,7 @@ impl ShmVideoRing {
             slot_stride,
             next_seq: 0,
             last_read_seq: vec![0; slot_count as usize],
+            last_delivered_seq: HashMap::new(),
             scratch: Vec::new(),
         })
     }
@@ -682,6 +686,18 @@ impl ShmVideoRing {
                 continue;
             }
 
+            // Never deliver a frame older than or equal to the latest seq already delivered
+            // for this VideoSlot (guards against ring wraparound / torn-slot races).
+            let frame_seq = seq_after / 2;
+            if self
+                .last_delivered_seq
+                .get(&slot)
+                .is_some_and(|&last_seq| frame_seq <= last_seq)
+            {
+                self.last_read_seq[slot_idx] = seq_after;
+                continue;
+            }
+
             let candidate = SlotCandidate {
                 slot_idx,
                 base,
@@ -733,8 +749,9 @@ impl ShmVideoRing {
                 continue;
             }
 
+            let frame_seq = cand.seq_after / 2;
             let meta = ShmFrameMeta {
-                seq: cand.seq_after / 2,
+                seq: frame_seq,
                 slot: cand.slot,
                 width: cand.width,
                 height: cand.height,
@@ -742,6 +759,7 @@ impl ShmVideoRing {
             };
             on_frame(meta, &self.scratch[..cand.payload_len]);
             self.last_read_seq[cand.slot_idx] = cand.seq_after;
+            self.last_delivered_seq.insert(cand.slot, frame_seq);
             delivered += 1;
         }
         Ok(delivered)
@@ -1072,6 +1090,88 @@ mod tests {
         // Second read must see 0 new frames because stale slot 3 was marked seen in Pass 1.
         let n2 = reader.read_new_frames(|_, _| {}).expect("second read");
         assert_eq!(n2, 0);
+    }
+
+    #[test]
+    fn shm_ring_never_delivers_older_seq_for_video_slot_after_wraparound() {
+        let path = temp_shm_path("wraparound-seq-monotonic");
+        let mut reader = ShmVideoRing::create(path.clone(), 12, 64).expect("create ring");
+        let mut writer = ShmVideoRing::open(&path).expect("open ring");
+        let make_frame = |fill: u8| vec![fill; 2 * 2 * 4];
+
+        // Advance through a full 12-slot cycle (seq 1..=12) and drain.
+        for i in 1_u8..=12 {
+            writer
+                .write_frame(VideoSlot::LocalPreview, 2, 2, &make_frame(i))
+                .expect("fill cycle");
+        }
+        let _ = reader.read_new_frames(|_, _| {}).expect("drain cycle");
+
+        // After wraparound, seq=13 lands in slot 0 and seq=14 (same VideoSlot) in slot 1.
+        let seq13 = writer
+            .write_frame(VideoSlot::LocalScreen, 2, 2, &make_frame(0x13))
+            .expect("seq 13");
+        let seq14 = writer
+            .write_frame(VideoSlot::LocalScreen, 2, 2, &make_frame(0x14))
+            .expect("seq 14");
+        assert_eq!((seq13, seq14), (13, 14));
+
+        // Simulate a concurrent-write race where slot 0 (seq=13) appears torn during the
+        // first read pass so only slot 1 (seq=14) is delivered while slot 0's last_read_seq
+        // remains behind.
+        let slot0_base = reader.slot_offset(0);
+        // SAFETY: `slot0_base` is 8-byte aligned and in-bounds for slot 0.
+        unsafe {
+            atomic_u64_store(
+                reader.mmap.as_mut_ptr(),
+                slot0_base + 40,
+                24,
+                Ordering::Release,
+            );
+        }
+
+        let mut delivered = Vec::new();
+        let n1 = reader
+            .read_new_frames(|meta, payload| {
+                delivered.push((meta.slot, meta.seq, payload[0]));
+            })
+            .expect("first read");
+        assert_eq!(n1, 1);
+        assert_eq!(delivered, vec![(VideoSlot::LocalScreen, 14, 0x14)]);
+
+        // Now slot 0 finishes committing seq=13 (seq_after=26). On the next read it must
+        // be discarded because seq 13 <= last_delivered_seq[LocalScreen] (14).
+        // SAFETY: `slot0_base` is 8-byte aligned and in-bounds for slot 0.
+        unsafe {
+            atomic_u64_store(
+                reader.mmap.as_mut_ptr(),
+                slot0_base + 40,
+                26,
+                Ordering::Release,
+            );
+        }
+
+        let mut stale_delivered = Vec::new();
+        let n2 = reader
+            .read_new_frames(|meta, payload| {
+                stale_delivered.push((meta.slot, meta.seq, payload[0]));
+            })
+            .expect("second read");
+        assert_eq!(n2, 0);
+        assert!(stale_delivered.is_empty());
+
+        // Subsequent newer frame (seq=15) for the same VideoSlot is still delivered normally.
+        writer
+            .write_frame(VideoSlot::LocalScreen, 2, 2, &make_frame(0x15))
+            .expect("seq 15");
+        let mut next_delivered = Vec::new();
+        let n3 = reader
+            .read_new_frames(|meta, payload| {
+                next_delivered.push((meta.slot, meta.seq, payload[0]));
+            })
+            .expect("third read");
+        assert_eq!(n3, 1);
+        assert_eq!(next_delivered, vec![(VideoSlot::LocalScreen, 15, 0x15)]);
     }
 
     #[test]

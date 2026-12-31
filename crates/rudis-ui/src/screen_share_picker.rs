@@ -840,8 +840,78 @@ impl ScreenSharePickerModal {
     }
 }
 
+/// Minimum Windows build number supporting WASAPI Process Loopback Exclude
+/// (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, Windows 10/11 build 20348+).
+pub const WINDOWS_PROCESS_LOOPBACK_MIN_BUILD: u32 = 20348;
+
+/// Pure host policy deciding whether `ScreenAudioMode::System` excludes Rudis's own audio.
+///
+/// - Linux (`os_is_linux = true`): `false` (no self-exclude guarantee on system loopback).
+/// - Windows (`windows_build = Some(build)`): `build >= 20348` (WASAPI Process Loopback Exclude).
+/// - macOS (`os_is_linux = false, windows_build = None`): `true` (ScreenCaptureKit
+///   `setExcludesCurrentProcessAudio`).
+pub fn default_system_audio_excludes_self_for(
+    os_is_linux: bool,
+    windows_build: Option<u32>,
+) -> bool {
+    if os_is_linux {
+        return false;
+    }
+    match windows_build {
+        Some(build) => build >= WINDOWS_PROCESS_LOOPBACK_MIN_BUILD,
+        None => true,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_build_number() -> Option<u32> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        _dw_os_version_info_size: u32,
+        _dw_major_version: u32,
+        _dw_minor_version: u32,
+        dw_build_number: u32,
+        _dw_platform_id: u32,
+        _sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version_info: *mut OsVersionInfoW) -> i32;
+    }
+
+    let mut info = OsVersionInfoW {
+        _dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        _dw_major_version: 0,
+        _dw_minor_version: 0,
+        dw_build_number: 0,
+        _dw_platform_id: 0,
+        _sz_csd_version: [0; 128],
+    };
+
+    // SAFETY: `info` is a valid, initialized `RTL_OSVERSIONINFOW` whose exact byte size is set
+    // in `_dw_os_version_info_size` as required by `RtlGetVersion`.
+    let status = unsafe { RtlGetVersion(std::ptr::from_mut(&mut info)) };
+    if status == 0 {
+        Some(info.dw_build_number)
+    } else {
+        None
+    }
+}
+
 fn default_system_audio_excludes_self() -> bool {
-    !cfg!(target_os = "linux")
+    #[cfg(target_os = "macos")]
+    {
+        default_system_audio_excludes_self_for(false, None)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        default_system_audio_excludes_self_for(false, Some(windows_build_number().unwrap_or(0)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        default_system_audio_excludes_self_for(true, None)
+    }
 }
 
 pub(crate) fn find_portal_source(snapshot: &AppStateSnapshot) -> Option<&ScreenSourceInfo> {

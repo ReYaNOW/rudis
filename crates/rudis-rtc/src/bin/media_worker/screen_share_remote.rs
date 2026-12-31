@@ -7,11 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use livekit::id::TrackSid;
+use livekit::options::{
+    AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions, VideoCodec,
+    VideoEncoderBackend, VideoEncoding,
+};
 use livekit::prelude::TrackSource;
+use rudis_core::traits::{
+    AudioAppSourceInfo, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenSourceInfo,
+    ScreenSourceKind,
+};
 use uuid::Uuid;
 
-use rudis_rtc::ipc::WorkerEvent;
-use rudis_rtc::screen_capture::{i420_to_abgr, scale_rgba_fit};
+use rudis_rtc::ipc::{WorkerEvent, encode_json_line};
+use rudis_rtc::screen_capture::{
+    i420_to_abgr, list_audio_app_sources, list_video_sources, scale_rgba_fit,
+};
 use rudis_rtc::video::I420Planes;
 
 use super::SharedAudioState;
@@ -19,6 +29,221 @@ use super::SharedAudioState;
 const REMOTE_SHM_MAX_WIDTH: u32 = 1920;
 const REMOTE_SHM_MAX_HEIGHT: u32 = 1080;
 const REMOTE_FPS_EMIT_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_SCREEN_SOURCE_LABEL_CHARS: usize = 160;
+const SCREEN_AUDIO_MAX_BITRATE: u64 = 96_000;
+
+#[must_use]
+pub(super) const fn screen_fps_value(fps: ScreenFrameRate) -> u32 {
+    match fps {
+        ScreenFrameRate::Fps30 => 30,
+        ScreenFrameRate::Fps60 => 60,
+    }
+}
+
+#[must_use]
+pub(super) const fn screen_track_name(
+    resolution: ScreenResolution,
+    fps: ScreenFrameRate,
+) -> &'static str {
+    match (resolution, fps) {
+        (ScreenResolution::P720, ScreenFrameRate::Fps30) => "screen:720p30",
+        (ScreenResolution::P720, ScreenFrameRate::Fps60) => "screen:720p60",
+        (ScreenResolution::P1080, ScreenFrameRate::Fps30) => "screen:1080p30",
+        (ScreenResolution::P1080, ScreenFrameRate::Fps60) => "screen:1080p60",
+    }
+}
+
+#[must_use]
+pub(super) fn parse_screen_track_nominal_fps(track_name: &str) -> Option<u32> {
+    let (_, fps_part) = track_name.strip_prefix("screen:")?.split_once('p')?;
+    let fps: u32 = fps_part.parse().ok()?;
+    (1..=240).contains(&fps).then_some(fps)
+}
+
+#[must_use]
+pub(super) const fn screen_video_encoding(
+    resolution: ScreenResolution,
+    fps: ScreenFrameRate,
+) -> VideoEncoding {
+    let (max_bitrate, max_framerate) = match (resolution, fps) {
+        (ScreenResolution::P720, ScreenFrameRate::Fps30) => (2_500_000, 30.0),
+        (ScreenResolution::P720, ScreenFrameRate::Fps60) => (4_000_000, 60.0),
+        (ScreenResolution::P1080, ScreenFrameRate::Fps30) => (4_500_000, 30.0),
+        (ScreenResolution::P1080, ScreenFrameRate::Fps60) => (7_500_000, 60.0),
+    };
+    VideoEncoding {
+        max_bitrate,
+        max_framerate,
+    }
+}
+
+#[must_use]
+pub(super) fn build_screen_video_publish_options(
+    resolution: ScreenResolution,
+    fps: ScreenFrameRate,
+    content_type: ScreenContentType,
+    hw_h264_available: bool,
+) -> TrackPublishOptions {
+    let (video_codec, video_encoder) = if hw_h264_available {
+        (VideoCodec::H264, VideoEncoderBackend::Hardware)
+    } else {
+        (VideoCodec::VP8, VideoEncoderBackend::Auto)
+    };
+    let degradation_preference = Some(match content_type {
+        ScreenContentType::Smoothness => DegradationPreference::MaintainFramerate,
+        ScreenContentType::Clarity => DegradationPreference::MaintainResolution,
+    });
+    TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        simulcast: false,
+        fec: FecProtection::adaptive(),
+        video_codec,
+        video_encoder,
+        degradation_preference,
+        video_encoding: Some(screen_video_encoding(resolution, fps)),
+        ..Default::default()
+    }
+}
+
+#[must_use]
+pub(super) fn build_screen_audio_publish_options() -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::ScreenshareAudio,
+        dtx: false,
+        red: true,
+        audio_encoding: Some(AudioEncoding {
+            max_bitrate: SCREEN_AUDIO_MAX_BITRATE,
+        }),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RepublishAction {
+    Ignore,
+    UpdatedSid,
+    UnpublishStale(TrackSid),
+}
+
+/// Pure reconciliation of `RoomEvent::LocalTrackRepublished` (Review Focus F2).
+pub(super) fn reconcile_local_track_republished(
+    source: TrackSource,
+    previous_sid: &TrackSid,
+    new_sid: TrackSid,
+    video_sid: &mut Option<TrackSid>,
+    audio_sid: &mut Option<TrackSid>,
+) -> RepublishAction {
+    let target = match source {
+        TrackSource::Screenshare => video_sid,
+        TrackSource::ScreenshareAudio => audio_sid,
+        _ => return RepublishAction::Ignore,
+    };
+    if target.as_ref() == Some(previous_sid) {
+        *target = Some(new_sid);
+        RepublishAction::UpdatedSid
+    } else {
+        RepublishAction::UnpublishStale(new_sid)
+    }
+}
+
+fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(byte_idx);
+    }
+}
+
+fn fits_screen_sources_ipc(video: &[ScreenSourceInfo], audio: &[AudioAppSourceInfo]) -> bool {
+    encode_json_line(&WorkerEvent::ScreenSourcesUpdated {
+        video: video.to_vec(),
+        audio: audio.to_vec(),
+    })
+    .is_ok()
+}
+
+/// Truncate long labels and cap window/audio lists so `ScreenSourcesUpdated` fits in
+/// `MAX_IPC_LINE_BYTES`, preserving all monitors first.
+#[must_use]
+pub(super) fn cap_screen_sources_for_ipc(
+    video: Vec<ScreenSourceInfo>,
+    mut audio: Vec<AudioAppSourceInfo>,
+) -> (Vec<ScreenSourceInfo>, Vec<AudioAppSourceInfo>) {
+    let mut monitors = Vec::new();
+    let mut others = Vec::new();
+    for mut src in video {
+        truncate_utf8_chars(&mut src.title, MAX_SCREEN_SOURCE_LABEL_CHARS);
+        if let Some(app_name) = src.app_name.as_mut() {
+            truncate_utf8_chars(app_name, MAX_SCREEN_SOURCE_LABEL_CHARS);
+        }
+        if src.kind == ScreenSourceKind::Monitor {
+            monitors.push(src);
+        } else {
+            others.push(src);
+        }
+    }
+    for app in &mut audio {
+        truncate_utf8_chars(&mut app.label, MAX_SCREEN_SOURCE_LABEL_CHARS);
+    }
+
+    let monitor_count = monitors.len();
+    let mut capped_video = monitors;
+    capped_video.append(&mut others);
+
+    if fits_screen_sources_ipc(&capped_video, &audio) {
+        return (capped_video, audio);
+    }
+
+    if fits_screen_sources_ipc(&capped_video[..monitor_count], &audio) {
+        let mut lo = monitor_count;
+        let mut hi = capped_video.len();
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits_screen_sources_ipc(&capped_video[..mid], &audio) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        capped_video.truncate(lo);
+        return (capped_video, audio);
+    }
+
+    capped_video.truncate(monitor_count);
+    let mut lo = 0usize;
+    let mut hi = audio.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits_screen_sources_ipc(&capped_video, &audio[..mid]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    audio.truncate(lo);
+    (capped_video, audio)
+}
+
+pub(super) fn collect_screen_sources_for_ipc() -> (
+    Vec<ScreenSourceInfo>,
+    Vec<AudioAppSourceInfo>,
+    Option<String>,
+) {
+    let (video, video_err) = match list_video_sources() {
+        Ok(list) => (list, None),
+        Err(err) => {
+            tracing::warn!("list_video_sources failed: {err}");
+            (Vec::new(), Some(err.to_string()))
+        }
+    };
+    let audio = match list_audio_app_sources() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("list_audio_app_sources failed: {err}");
+            Vec::new()
+        }
+    };
+    let (video, audio) = cap_screen_sources_for_ipc(video, audio);
+    (video, audio, video_err)
+}
 
 #[must_use]
 pub(super) fn parse_peer_uuid(identity: &str) -> Option<Uuid> {
@@ -506,5 +731,247 @@ mod tests {
         // 4. clear_all() cancels remaining entries.
         reg.clear_all(&audio_state);
         assert!(c_peer_b_vid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_track_republished_filters_by_source_and_checks_video_audio_sid_independently() {
+        use RepublishAction::{Ignore, UnpublishStale, UpdatedSid};
+        use TrackSource::{Camera, Microphone, Screenshare, ScreenshareAudio};
+        let (mut vid, mut aud) = (Some(sid("TR_VID1")), Some(sid("TR_AUD1")));
+        for (src, prev, next, exp, ev, ea) in [
+            (Camera, "TR_CAM1", "TR_CAM2", Ignore, "TR_VID1", "TR_AUD1"),
+            (
+                Microphone, "TR_MIC1", "TR_MIC2", Ignore, "TR_VID1", "TR_AUD1",
+            ),
+            (
+                ScreenshareAudio,
+                "TR_AUD1",
+                "TR_AUD2",
+                UpdatedSid,
+                "TR_VID1",
+                "TR_AUD2",
+            ),
+            (
+                Screenshare,
+                "TR_VID1",
+                "TR_VID2",
+                UpdatedSid,
+                "TR_VID2",
+                "TR_AUD2",
+            ),
+        ] {
+            let act =
+                reconcile_local_track_republished(src, &sid(prev), sid(next), &mut vid, &mut aud);
+            assert_eq!(
+                (act, vid.clone(), aud.clone()),
+                (exp, Some(sid(ev)), Some(sid(ea)))
+            );
+        }
+        let s1 = sid("TR_VID_STALE");
+        assert_eq!(
+            reconcile_local_track_republished(
+                Screenshare,
+                &sid("TR_VID1"),
+                s1.clone(),
+                &mut vid,
+                &mut aud
+            ),
+            UnpublishStale(s1)
+        );
+        aud = None;
+        let s2 = sid("TR_AUD_STALE");
+        assert_eq!(
+            reconcile_local_track_republished(
+                ScreenshareAudio,
+                &sid("TR_AUD2"),
+                s2.clone(),
+                &mut vid,
+                &mut aud
+            ),
+            UnpublishStale(s2)
+        );
+    }
+
+    #[test]
+    fn cap_screen_sources_for_ipc_caps_over_300_windows_and_keeps_all_monitors() {
+        use rudis_rtc::ipc::MAX_IPC_LINE_BYTES;
+
+        let long_utf8 = "Окно🔥".repeat(80);
+        let mut video = Vec::new();
+        for i in 0..100 {
+            video.push(ScreenSourceInfo {
+                id: format!("win-before-{i}"),
+                kind: ScreenSourceKind::Window,
+                title: format!("{long_utf8}-{i}"),
+                app_name: Some(long_utf8.clone()),
+                pid: Some(1000 + i),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            });
+        }
+        for m in 0..3 {
+            video.push(ScreenSourceInfo {
+                id: format!("mon-{m}"),
+                kind: ScreenSourceKind::Monitor,
+                title: format!("Монитор-{m}-{long_utf8}"),
+                app_name: None,
+                pid: None,
+                width: 2560,
+                height: 1440,
+                is_primary: m == 0,
+            });
+        }
+        for i in 100..350 {
+            video.push(ScreenSourceInfo {
+                id: format!("win-after-{i}"),
+                kind: ScreenSourceKind::Window,
+                title: format!("{long_utf8}-{i}"),
+                app_name: Some(long_utf8.clone()),
+                pid: Some(1000 + i),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            });
+        }
+        let audio: Vec<AudioAppSourceInfo> = (0..40)
+            .map(|i| AudioAppSourceInfo {
+                id: format!("aud-{i}"),
+                pid: Some(2000 + i),
+                stream_id: Some(format!("stream-{i}")),
+                label: format!("Аудио-{i}-{long_utf8}"),
+            })
+            .collect();
+
+        let (capped_video, capped_audio) = cap_screen_sources_for_ipc(video, audio);
+        let encoded = encode_json_line(&WorkerEvent::ScreenSourcesUpdated {
+            video: capped_video.clone(),
+            audio: capped_audio.clone(),
+        })
+        .expect("capped ScreenSourcesUpdated must fit MAX_IPC_LINE_BYTES");
+        assert!(encoded.len() <= MAX_IPC_LINE_BYTES);
+        assert!(capped_video.len() < 353);
+        assert!(capped_video.len() > 3);
+        assert_eq!(
+            capped_video[..3]
+                .iter()
+                .map(|s| (s.id.as_str(), s.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("mon-0", ScreenSourceKind::Monitor),
+                ("mon-1", ScreenSourceKind::Monitor),
+                ("mon-2", ScreenSourceKind::Monitor),
+            ]
+        );
+        assert!(
+            capped_video
+                .iter()
+                .all(|s| s.title.chars().count() <= MAX_SCREEN_SOURCE_LABEL_CHARS)
+        );
+        assert!(
+            capped_audio
+                .iter()
+                .all(|a| a.label.chars().count() <= MAX_SCREEN_SOURCE_LABEL_CHARS)
+        );
+
+        // Extreme case: audio list alone exceeds IPC limit -> windows dropped, audio trimmed, monitors kept.
+        let monitors_only: Vec<ScreenSourceInfo> = (0..2)
+            .map(|m| ScreenSourceInfo {
+                id: format!("mon-{m}"),
+                kind: ScreenSourceKind::Monitor,
+                title: format!("Monitor {m}"),
+                app_name: None,
+                pid: None,
+                width: 1920,
+                height: 1080,
+                is_primary: m == 0,
+            })
+            .collect();
+        let huge_audio: Vec<AudioAppSourceInfo> = (0..600)
+            .map(|i| AudioAppSourceInfo {
+                id: format!("aud-huge-{i}"),
+                pid: Some(3000 + i),
+                stream_id: Some(format!("stream-huge-{i}")),
+                label: format!("App-{i}-{long_utf8}"),
+            })
+            .collect();
+        let (v2, a2) = cap_screen_sources_for_ipc(monitors_only, huge_audio);
+        let encoded2 = encode_json_line(&WorkerEvent::ScreenSourcesUpdated {
+            video: v2.clone(),
+            audio: a2.clone(),
+        })
+        .expect("audio-capped ScreenSourcesUpdated must fit MAX_IPC_LINE_BYTES");
+        assert!(encoded2.len() <= MAX_IPC_LINE_BYTES);
+        assert_eq!(v2.len(), 2);
+        assert!(a2.len() < 600);
+    }
+
+    #[test]
+    fn screen_publish_options_match_spec_presets_and_flexfec() {
+        use DegradationPreference::{MaintainFramerate, MaintainResolution};
+        use ScreenContentType::{Clarity, Smoothness};
+        use ScreenFrameRate::{Fps30, Fps60};
+        use ScreenResolution::{P720, P1080};
+        use VideoCodec::{H264, VP8};
+        use VideoEncoderBackend::{Auto, Hardware};
+        let cases = [
+            (
+                P720,
+                Fps30,
+                Smoothness,
+                true,
+                "screen:720p30",
+                2_500_000_u64,
+                30.0_f64,
+            ),
+            (P720, Fps60, Clarity, true, "screen:720p60", 4_000_000, 60.0),
+            (
+                P1080,
+                Fps30,
+                Clarity,
+                false,
+                "screen:1080p30",
+                4_500_000,
+                30.0,
+            ),
+            (
+                P1080,
+                Fps60,
+                Smoothness,
+                false,
+                "screen:1080p60",
+                7_500_000,
+                60.0,
+            ),
+        ];
+        for (res, fps, content, hw, name_exp, br, fr) in cases {
+            let name = screen_track_name(res, fps);
+            assert_eq!(name, name_exp);
+            assert_eq!(
+                parse_screen_track_nominal_fps(name),
+                Some(screen_fps_value(fps))
+            );
+            let opts = build_screen_video_publish_options(res, fps, content, hw);
+            assert_eq!(opts.source, TrackSource::Screenshare);
+            assert!(!opts.simulcast && opts.fec == FecProtection::adaptive());
+            let exp_enc = if hw { (H264, Hardware) } else { (VP8, Auto) };
+            let exp_deg = if content == Clarity {
+                MaintainResolution
+            } else {
+                MaintainFramerate
+            };
+            assert_eq!((opts.video_codec, opts.video_encoder), exp_enc);
+            assert_eq!(opts.degradation_preference, Some(exp_deg));
+            let enc = opts.video_encoding.expect("video_encoding");
+            assert_eq!(enc.max_bitrate, br);
+            assert!((enc.max_framerate - fr).abs() < 1e-6);
+        }
+        for bad in ["camera", "screen:720p0", "screen:720p999"] {
+            assert_eq!(parse_screen_track_nominal_fps(bad), None);
+        }
+        let audio = build_screen_audio_publish_options();
+        assert_eq!(audio.source, TrackSource::ScreenshareAudio);
+        assert!(!audio.dtx && audio.red);
+        assert_eq!(audio.audio_encoding.unwrap().max_bitrate, 96_000);
     }
 }

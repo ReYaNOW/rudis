@@ -542,12 +542,17 @@ fn sidebar_voice_renders_live_badge_for_local_and_remote_sharers() {
     // Verify right-to-left icon order on a row with all indicators active:
     // MicOff < HeadphonesOff < Video < Monitor < LIVE pill.
     let mut snap = make_snapshot_with_call(true, false);
-    if let Some(call) = snap.active_call.as_mut()
-        && let Some(p) = call.participants.first_mut()
-    {
-        p.camera_on = true;
-        p.deafened = true;
-        p.muted = true;
+    snap.local_muted = true;
+    snap.local_deafened = true;
+    if let Some(call) = snap.active_call.as_mut() {
+        call.camera_on = true;
+        call.deafened = true;
+        call.muted = true;
+        if let Some(p) = call.participants.first_mut() {
+            p.camera_on = true;
+            p.deafened = true;
+            p.muted = true;
+        }
     }
     let mut list = DrawList::new();
     let mut ts = TextSystem::without_fallback();

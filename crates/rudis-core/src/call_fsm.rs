@@ -1102,8 +1102,8 @@ impl CallFsm {
             return;
         };
         self.token_refresh_deadline = None;
-        let _ = http.leave_call(active.call_id).await;
         let _ = media.leave_room().await;
+        let _ = http.leave_call(active.call_id).await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         if state.settings.sounds_enabled {

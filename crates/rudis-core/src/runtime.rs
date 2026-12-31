@@ -660,7 +660,11 @@ impl CoreWorker {
     }
 
     fn persist_settings(&self) {
-        if let Ok(bytes) = serde_json::to_vec(&self.state.settings) {
+        let mut settings = self.state.settings.clone();
+        if matches!(settings.voice_mode, VoiceMode::PushToTalk { active: true }) {
+            settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        }
+        if let Ok(bytes) = serde_json::to_vec(&settings) {
             let _ = self.storage.write_file(SETTINGS_STORAGE_PATH, &bytes);
         }
     }
@@ -1685,6 +1689,17 @@ impl CoreWorker {
             CoreCommand::UpdateClientSettings(settings) => {
                 let mut settings = *settings;
                 sanitize_settings(&mut settings);
+                if let (
+                    VoiceMode::PushToTalk {
+                        active: live_active,
+                    },
+                    VoiceMode::PushToTalk { .. },
+                ) = (self.state.settings.voice_mode, settings.voice_mode)
+                {
+                    settings.voice_mode = VoiceMode::PushToTalk {
+                        active: live_active,
+                    };
+                }
                 let _ = self.media.set_voice_mode(settings.voice_mode);
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {
                     match self
@@ -2684,10 +2699,15 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
 fn sanitize_settings(settings: &mut ClientSettingsView) {
     let vad = sanitize_vad_threshold(settings.vad_threshold);
     settings.vad_threshold = vad;
-    if let VoiceMode::Vad { threshold_db } = settings.voice_mode {
-        let db = sanitize_vad_threshold(threshold_db);
-        settings.vad_threshold = db;
-        settings.voice_mode = VoiceMode::Vad { threshold_db: db };
+    match settings.voice_mode {
+        VoiceMode::Vad { threshold_db } => {
+            let db = sanitize_vad_threshold(threshold_db);
+            settings.vad_threshold = db;
+            settings.voice_mode = VoiceMode::Vad { threshold_db: db };
+        }
+        VoiceMode::PushToTalk { .. } => {
+            settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        }
     }
     for gain in settings.peer_volumes.values_mut() {
         *gain = clamp_peer_volume(*gain);
@@ -3224,5 +3244,167 @@ mod tests {
             assert!(snap.screen_sources.is_empty());
             assert!(snap.screen_audio_sources.is_empty());
         }
+    }
+
+    #[test]
+    fn persist_settings_strips_transient_ptt_active() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        worker.state.settings.voice_mode = VoiceMode::PushToTalk { active: true };
+
+        worker.persist_settings();
+
+        let raw = worker
+            .storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read persisted settings")
+            .expect("settings.json written");
+        let persisted: ClientSettingsView =
+            serde_json::from_slice(&raw).expect("deserialize persisted settings");
+        assert_eq!(
+            persisted.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        // Persisting must not clobber the live in-memory PTT state.
+        assert_eq!(
+            worker.state.settings.voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+    }
+
+    #[test]
+    fn with_config_clears_transient_ptt_active_loaded_from_storage() {
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let bad_settings = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: true },
+            ..ClientSettingsView::default()
+        };
+        let bytes = serde_json::to_vec(&bad_settings).expect("serialize bad settings");
+        storage
+            .write_file(SETTINGS_STORAGE_PATH, &bytes)
+            .expect("write settings.json");
+
+        let runtime = CoreRuntime::with_config(
+            storage,
+            Arc::new(crate::traits::InMemorySecretStore::new()),
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+
+        assert_eq!(
+            runtime.snapshot().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn update_client_settings_preserves_live_ptt_active_and_resets_from_vad() {
+        let media = Arc::new(crate::traits::MockMediaEngine::new());
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let state = AppState::new();
+        let initial_snapshot = state.snapshot();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let _keep_tx = cmd_tx;
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let mut worker = CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::clone(&storage) as Arc<dyn StateStorage>,
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Stale UI snapshot with active: true after SetPttActive(false) must not re-activate PTT.
+        worker.state.settings.voice_mode = VoiceMode::PushToTalk { active: true };
+        let stale_active = worker.state.settings.clone();
+        worker
+            .handle_command(CoreCommand::SetPttActive(false), &mut shutdown_rx)
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(stale_active)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        // Stale UI snapshot with active: false while PTT is held must preserve live active: true,
+        // while persisting active: false to storage.
+        worker
+            .handle_command(CoreCommand::SetPttActive(true), &mut shutdown_rx)
+            .await;
+        let stale_inactive = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: false },
+            call_panel_height_dp: Some(320.0),
+            ..ClientSettingsView::default()
+        };
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(stale_inactive)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: true }
+        );
+        let raw = storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read settings.json")
+            .expect("settings.json exists");
+        let persisted: ClientSettingsView =
+            serde_json::from_slice(&raw).expect("parse persisted settings");
+        assert_eq!(
+            persisted.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+
+        // Switching from Vad to PushToTalk { active: true } must force active: false.
+        worker.state.settings.voice_mode = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        let from_vad = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: true },
+            ..ClientSettingsView::default()
+        };
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(from_vad)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().settings.voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
+        assert_eq!(
+            media.snapshot().voice_mode,
+            VoiceMode::PushToTalk { active: false }
+        );
     }
 }

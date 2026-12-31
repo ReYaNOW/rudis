@@ -529,7 +529,12 @@ impl DesktopHotkeyController {
                 self.paused,
             ) {
                 match cmd {
-                    CoreCommand::SetMuted(next) => muted = next,
+                    CoreCommand::SetMuted(next) => {
+                        muted = next;
+                        if !next {
+                            deafened = false;
+                        }
+                    }
                     CoreCommand::SetDeafened(next) => {
                         deafened = next;
                         if next {
@@ -1111,5 +1116,45 @@ mod tests {
         // Passing None clears the scheduled deadline.
         update_hotkey_poll_deadline(&mut slot, expired, None);
         assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn poll_commands_toggle_mute_then_deafen_while_deafened_re_deafens() {
+        let cfg = GlobalHotkeysConfig {
+            push_to_talk: None,
+            toggle_mute: Some(HotkeyBinding {
+                key: HotkeyKey::KeyM,
+                modifiers: ModifierSet::default(),
+            }),
+            toggle_deafen: Some(HotkeyBinding {
+                key: HotkeyKey::KeyD,
+                modifiers: ModifierSet::default(),
+            }),
+        };
+        let backend = HeadlessHotkeyBackend::new(to_platform_config(&cfg));
+        let mut controller = DesktopHotkeyController::with_backend(Box::new(backend.clone()), cfg);
+
+        backend.inject_event(PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleMute,
+        ));
+        backend.inject_event(PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleDeafen,
+        ));
+        assert_eq!(
+            controller.poll_commands(true, true, false),
+            vec![CoreCommand::SetMuted(false), CoreCommand::SetDeafened(true)]
+        );
+
+        // Symmetric case: ToggleDeafen (enables deafen+mute) then ToggleMute in one batch.
+        backend.inject_event(PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleDeafen,
+        ));
+        backend.inject_event(PlatformHotkeyEvent::Pressed(
+            PlatformHotkeyAction::ToggleMute,
+        ));
+        assert_eq!(
+            controller.poll_commands(false, false, false),
+            vec![CoreCommand::SetDeafened(true), CoreCommand::SetMuted(false)]
+        );
     }
 }

@@ -249,6 +249,7 @@ pub enum UiInputEvent {
     },
     FileDragCancel,
     FocusChanged(bool),
+    ModifiersChanged(Modifiers),
 }
 
 /// Closed set of side-effect actions emitted by [`UiApp::handle_event`].
@@ -655,7 +656,9 @@ impl UiApp {
 
         if snapshot.auth_phase != AuthPhase::Authenticated {
             self.in_focus_hotkeys.clear_all();
-        } else if !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. }) {
+        } else if snapshot.active_call.is_none()
+            || !matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
+        {
             self.in_focus_hotkeys.clear_ptt();
         }
         self.snapshot = snapshot;
@@ -710,8 +713,10 @@ impl UiApp {
             }
         }
 
-        // Always release held PTT/Mute hotkeys on KeyUp before modal capture.
-        if self.handle_hotkey_key_up(&event, &mut actions) {
+        // Always release held PTT/Mute hotkeys on KeyUp/ModifiersChanged before modal capture.
+        if self.handle_hotkey_key_up(&event, &mut actions)
+            || matches!(event, UiInputEvent::ModifiersChanged(_))
+        {
             return actions;
         }
 

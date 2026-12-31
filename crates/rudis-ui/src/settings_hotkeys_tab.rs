@@ -405,6 +405,16 @@ pub fn dispatch_in_focus_hotkey_release(
             }
             consumed
         }
+        UiInputEvent::ModifiersChanged(modifiers) => {
+            let mods = modifiers_to_set(*modifiers);
+            if let Some(held) = state.ptt_held.as_ref()
+                && !held.modifiers.is_subset_of(mods)
+            {
+                state.ptt_held = None;
+                actions.push(UiAction::Core(CoreCommand::SetPttActive(false)));
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -475,8 +485,9 @@ pub fn dispatch_in_focus_hotkeys(
         return true;
     }
 
-    // 3. Push-to-Talk: subset modifier matching, active only in PushToTalk mode.
+    // 3. Push-to-Talk: subset modifier matching, active only in PushToTalk mode during a call.
     if !status.handles_action(GlobalHotkeyAction::PushToTalk)
+        && snapshot.active_call.is_some()
         && matches!(snapshot.settings.voice_mode, VoiceMode::PushToTalk { .. })
         && let Some(binding) = cfg.push_to_talk.as_ref()
         && binding.key == hk

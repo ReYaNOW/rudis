@@ -6,7 +6,7 @@
 //! `target_os = "macos"`.
 
 use super::matcher::{HotkeyMatcher, ModifierKey};
-use super::{PlatformHotkeyEvent, PlatformHotkeyKey};
+use super::{PlatformHotkeyAction, PlatformHotkeyEvent, PlatformHotkeyKey, PlatformHotkeysConfig};
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 #[cfg(target_os = "macos")]
-use super::{GlobalHotkeyBackend, PlatformHotkeyBackendStatus, PlatformHotkeysConfig};
+use super::{GlobalHotkeyBackend, PlatformHotkeyBackendStatus};
 #[cfg(target_os = "macos")]
 use crate::window_host::WindowHost;
 
+pub(crate) const CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 1 << 16;
 pub(crate) const CG_EVENT_FLAG_MASK_SHIFT: u64 = 1 << 17;
 pub(crate) const CG_EVENT_FLAG_MASK_CONTROL: u64 = 1 << 18;
 pub(crate) const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 1 << 19;
@@ -279,9 +280,48 @@ pub(crate) fn macos_other_mouse_button_to_hotkey_key(
     }
 }
 
+/// Returns `true` when `key` can be observed by the macOS `CGEventTap` backend
+/// (either via a Carbon `CGKeyCode` or `otherMouse` button 3/4).
+#[must_use]
+pub(crate) fn macos_supports_hotkey_key(key: PlatformHotkeyKey) -> bool {
+    hotkey_key_to_cgkeycode(key).is_some()
+        || matches!(key, PlatformHotkeyKey::Mouse4 | PlatformHotkeyKey::Mouse5)
+}
+
+/// Returns the subset of configured actions that the macOS `CGEventTap` backend can actually
+/// observe, excluding keys without a Carbon `CGKeyCode` (`F21..F24`, `Pause`).
+#[must_use]
+pub(crate) fn macos_bound_actions(config: &PlatformHotkeysConfig) -> Vec<PlatformHotkeyAction> {
+    let mut actions = Vec::with_capacity(3);
+    if config
+        .push_to_talk
+        .is_some_and(|binding| macos_supports_hotkey_key(binding.key))
+    {
+        actions.push(PlatformHotkeyAction::PushToTalk);
+    }
+    if config
+        .toggle_mute
+        .is_some_and(|binding| macos_supports_hotkey_key(binding.key))
+    {
+        actions.push(PlatformHotkeyAction::ToggleMute);
+    }
+    if config
+        .toggle_deafen
+        .is_some_and(|binding| macos_supports_hotkey_key(binding.key))
+    {
+        actions.push(PlatformHotkeyAction::ToggleDeafen);
+    }
+    actions
+}
+
 /// Applies a macOS `kCGEventFlagsChanged` event to a [`HotkeyMatcher`].
 ///
-/// Uses device-dependent left/right modifier masks (`NX_DEVICE*KEYMASK`) when present so
+/// Handles both modifier keys and `CapsLock` (`0x39`), which CoreGraphics delivers exclusively via
+/// `kCGEventFlagsChanged` with `CG_EVENT_FLAG_MASK_ALPHA_SHIFT` rather than `KeyDown`/`KeyUp`.
+/// Because macOS treats `CapsLock` as a hardware-latched toggle, `AlphaShift` set maps to
+/// `on_key_down(CapsLock)` and `AlphaShift` clear maps to `on_key_up(CapsLock)`.
+///
+/// For modifiers, uses device-dependent left/right masks (`NX_DEVICE*KEYMASK`) when present so
 /// overlapping Left+Right modifier presses do not stick, and releases both sides of the pair
 /// whenever the aggregate `CGEventFlags` bit is clear.
 pub(crate) fn apply_macos_flags_changed(
@@ -289,8 +329,19 @@ pub(crate) fn apply_macos_flags_changed(
     keycode: u16,
     flags: u64,
 ) -> Vec<PlatformHotkeyEvent> {
-    let Some(MacosKeyInput::Modifier(modifier)) = cgkeycode_to_key_input(keycode) else {
+    let Some(input) = cgkeycode_to_key_input(keycode) else {
         return Vec::new();
+    };
+    let modifier = match input {
+        MacosKeyInput::Modifier(modifier) => modifier,
+        MacosKeyInput::Key(PlatformHotkeyKey::CapsLock) => {
+            return if (flags & CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0 {
+                matcher.on_key_down(PlatformHotkeyKey::CapsLock)
+            } else {
+                matcher.on_key_up(PlatformHotkeyKey::CapsLock)
+            };
+        }
+        MacosKeyInput::Key(_) => return Vec::new(),
     };
     let (aggregate_mask, left_mod, left_mask, right_mod, right_mask) = match modifier {
         ModifierKey::LeftCtrl | ModifierKey::RightCtrl => (
@@ -592,7 +643,7 @@ impl MacosHotkeyBackend {
         let initial_status = if has_access {
             PlatformHotkeyBackendStatus::Active {
                 backend: MACOS_BACKEND_NAME.to_string(),
-                bound_actions: config.bound_actions(),
+                bound_actions: macos_bound_actions(&config),
             }
         } else {
             PlatformHotkeyBackendStatus::PermissionRequired {
@@ -645,7 +696,7 @@ impl MacosHotkeyBackend {
                 let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let new_status = PlatformHotkeyBackendStatus::Active {
                     backend: MACOS_BACKEND_NAME.to_string(),
-                    bound_actions: guard.matcher.config().bound_actions(),
+                    bound_actions: macos_bound_actions(guard.matcher.config()),
                 };
                 if guard.status != new_status {
                     guard.status = new_status.clone();
@@ -688,7 +739,7 @@ impl Drop for MacosHotkeyBackend {
 impl GlobalHotkeyBackend for MacosHotkeyBackend {
     fn update_config(&mut self, cfg: PlatformHotkeysConfig) {
         let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let bound_actions = cfg.bound_actions();
+        let bound_actions = macos_bound_actions(&cfg);
         let events = guard.matcher.update_config(cfg);
         guard.events.extend(events);
 
@@ -904,9 +955,7 @@ fn run_macos_event_tap_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkeys::{
-        PlatformHotkeyAction, PlatformHotkeyBinding, PlatformHotkeysConfig, PlatformModifierSet,
-    };
+    use crate::hotkeys::{PlatformHotkeyBinding, PlatformModifierSet};
 
     #[test]
     fn macos_cgkeycode_mapping_roundtrip() {
@@ -1135,5 +1184,127 @@ mod tests {
         assert!(matcher.modifiers().ctrl);
         assert!(apply_macos_flags_changed(&mut matcher, 0x3E, 0).is_empty());
         assert!(!matcher.modifiers().ctrl);
+    }
+
+    #[test]
+    fn macos_caps_lock_flags_changed_and_unsupported_keys_excluded_from_bound_actions() {
+        // CapsLock PTT via kCGEventFlagsChanged (0x39 + AlphaShift flag).
+        let mut ptt_matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::CapsLock,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            ..PlatformHotkeysConfig::default()
+        });
+
+        assert_eq!(
+            apply_macos_flags_changed(&mut ptt_matcher, 0x39, CG_EVENT_FLAG_MASK_ALPHA_SHIFT),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(ptt_matcher.is_ptt_active());
+
+        // Repeated FlagsChanged while AlphaShift stays set does not duplicate Pressed.
+        assert!(
+            apply_macos_flags_changed(&mut ptt_matcher, 0x39, CG_EVENT_FLAG_MASK_ALPHA_SHIFT)
+                .is_empty()
+        );
+
+        // AlphaShift cleared releases PTT.
+        assert_eq!(
+            apply_macos_flags_changed(&mut ptt_matcher, 0x39, 0),
+            vec![PlatformHotkeyEvent::Released(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(!ptt_matcher.is_ptt_active());
+
+        // CapsLock toggle with modifier (Ctrl+CapsLock).
+        let mut toggle_matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            toggle_mute: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::CapsLock,
+                modifiers: PlatformModifierSet {
+                    ctrl: true,
+                    ..PlatformModifierSet::default()
+                },
+            }),
+            ..PlatformHotkeysConfig::default()
+        });
+        assert!(
+            apply_macos_flags_changed(
+                &mut toggle_matcher,
+                0x3B,
+                CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            apply_macos_flags_changed(
+                &mut toggle_matcher,
+                0x39,
+                CG_EVENT_FLAG_MASK_CONTROL | CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
+            ),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::ToggleMute
+            )]
+        );
+        assert!(
+            apply_macos_flags_changed(&mut toggle_matcher, 0x39, CG_EVENT_FLAG_MASK_CONTROL)
+                .is_empty()
+        );
+        assert_eq!(
+            apply_macos_flags_changed(
+                &mut toggle_matcher,
+                0x39,
+                CG_EVENT_FLAG_MASK_CONTROL | CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
+            ),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::ToggleMute
+            )]
+        );
+
+        // F21..F24 and Pause have no Carbon CGKeyCode and must be excluded from bound_actions.
+        let unsupported_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::F24,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_mute: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::Pause,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_deafen: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::F21,
+                modifiers: PlatformModifierSet::default(),
+            }),
+        };
+        assert!(macos_bound_actions(&unsupported_cfg).is_empty());
+        assert!(!macos_supports_hotkey_key(PlatformHotkeyKey::F22));
+        assert!(!macos_supports_hotkey_key(PlatformHotkeyKey::F23));
+
+        // CapsLock and Mouse4/Mouse5 remain supported and included in bound_actions.
+        let mixed_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::CapsLock,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_mute: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::Mouse4,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_deafen: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::F22,
+                modifiers: PlatformModifierSet::default(),
+            }),
+        };
+        assert_eq!(
+            macos_bound_actions(&mixed_cfg),
+            vec![
+                PlatformHotkeyAction::PushToTalk,
+                PlatformHotkeyAction::ToggleMute,
+            ]
+        );
+        assert!(macos_supports_hotkey_key(PlatformHotkeyKey::Mouse5));
     }
 }

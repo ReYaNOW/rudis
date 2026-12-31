@@ -481,6 +481,13 @@ impl HotkeyKey {
         }
 
         let lower = trimmed.to_ascii_lowercase();
+        if let Some(inner) = lower.strip_prefix("key(").and_then(|s| s.strip_suffix(')')) {
+            return inner
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(Self::from_legacy_winit_keycode);
+        }
         let key = match lower.as_str() {
             "a" | "keya" => Self::KeyA,
             "b" | "keyb" => Self::KeyB,
@@ -582,6 +589,48 @@ impl HotkeyKey {
             _ => return None,
         };
         Some(key)
+    }
+
+    /// Maps legacy `Key(<discriminant>)` values written by pre-Stage-2 `rudis-desktop`
+    /// (`winit::keyboard::KeyCode as u32` in winit 0.30.x) to canonical [`HotkeyKey`].
+    fn from_legacy_winit_keycode(code: u32) -> Option<Self> {
+        let token = match code {
+            0 => "`",
+            1 => "\\",
+            2 => "[",
+            3 => "]",
+            4 => ",",
+            5..=14 => return Self::parse_token(&format!("digit{}", code - 5)),
+            15 => "=",
+            19..=44 => {
+                let offset = u8::try_from(code - 19).ok()?;
+                let ch = char::from(b'a' + offset);
+                return Self::parse_token(&ch.to_string());
+            }
+            45 => "-",
+            46 => ".",
+            47 => "'",
+            48 => ";",
+            49 => "/",
+            53 => "capslock",
+            62 => "space",
+            63 => "tab",
+            72 => "delete",
+            73 => "end",
+            75 => "home",
+            76 => "insert",
+            77 => "pagedown",
+            78 => "pageup",
+            79 => "arrowdown",
+            80 => "arrowleft",
+            81 => "arrowright",
+            82 => "arrowup",
+            84..=93 => return Self::parse_token(&format!("numpad{}", code - 84)),
+            119 => "pause",
+            159..=182 => return Self::parse_token(&format!("f{}", code - 158)),
+            _ => return None,
+        };
+        Self::parse_token(token)
     }
 }
 

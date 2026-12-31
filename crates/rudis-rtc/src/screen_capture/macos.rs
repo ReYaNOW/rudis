@@ -109,22 +109,33 @@ pub fn plan_scstream_topology(
         minimal_video_2x2: false,
     };
 
-    if matches!(audio_mode, ScreenAudioMode::None) {
-        return Ok(ScStreamTopology {
+    let video_only = |reason: Option<&str>| {
+        Ok(ScStreamTopology {
             video_stream: base_video,
             audio_stream: None,
+            audio_unavailable_reason: reason.map(str::to_string),
+        })
+    };
+    let with_audio_helper = |filter| {
+        Ok(ScStreamTopology {
+            video_stream: base_video,
+            audio_stream: Some(ScStreamSpec {
+                filter,
+                captures_audio: true,
+                excludes_current_process_audio: true,
+                minimal_video_2x2: true,
+            }),
             audio_unavailable_reason: None,
-        });
-    }
+        })
+    };
 
+    if matches!(audio_mode, ScreenAudioMode::None) {
+        return video_only(None);
+    }
     if !os_version.supports_audio() || !audio_selectors_supported {
-        return Ok(ScStreamTopology {
-            video_stream: base_video,
-            audio_stream: None,
-            audio_unavailable_reason: Some(
-                "Захват звука экрана на macOS требует macOS 13.0 или новее".to_string(),
-            ),
-        });
+        return video_only(Some(
+            "Захват звука экрана на macOS требует macOS 13.0 или новее",
+        ));
     }
 
     match (source_kind, audio_mode) {
@@ -140,44 +151,43 @@ pub fn plan_scstream_topology(
                 audio_unavailable_reason: None,
             })
         }
-        (ScreenSourceKind::Window, ScreenAudioMode::System) => Ok(ScStreamTopology {
-            video_stream: base_video,
-            audio_stream: Some(ScStreamSpec {
-                filter: ScStreamFilterKind::DisplayExcludingRudis,
-                captures_audio: true,
-                excludes_current_process_audio: true,
-                minimal_video_2x2: true,
-            }),
-            audio_unavailable_reason: None,
-        }),
+        (ScreenSourceKind::Window, ScreenAudioMode::System) => {
+            with_audio_helper(ScStreamFilterKind::DisplayExcludingRudis)
+        }
         (_, ScreenAudioMode::Application { pid, .. }) => {
             let Some(target_pid) = *pid else {
                 // Privacy invariant: NEVER fall back to System when Application PID is missing.
-                return Ok(ScStreamTopology {
-                    video_stream: base_video,
-                    audio_stream: None,
-                    audio_unavailable_reason: Some(
-                        "Не удалось определить процесс выбранного приложения для захвата звука"
-                            .to_string(),
-                    ),
-                });
+                return video_only(Some(
+                    "Не удалось определить процесс выбранного приложения для захвата звука",
+                ));
             };
-            Ok(ScStreamTopology {
-                video_stream: base_video,
-                audio_stream: Some(ScStreamSpec {
-                    filter: ScStreamFilterKind::DisplayIncludingApp { pid: target_pid },
-                    captures_audio: true,
-                    excludes_current_process_audio: true,
-                    minimal_video_2x2: true,
-                }),
-                audio_unavailable_reason: None,
-            })
+            with_audio_helper(ScStreamFilterKind::DisplayIncludingApp { pid: target_pid })
         }
-        (_, ScreenAudioMode::None) => Ok(ScStreamTopology {
-            video_stream: base_video,
-            audio_stream: None,
-            audio_unavailable_reason: None,
-        }),
+        (_, ScreenAudioMode::None) => video_only(None),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamStopEffect {
+    StopVideo(String),
+    DisableAudio(String),
+    Ignore,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_stream_stop(accept_video: bool, accept_audio: bool, detail: &str) -> StreamStopEffect {
+    let reason = if detail.trim().is_empty() {
+        "macOS screen capture stopped".to_string()
+    } else {
+        detail.to_string()
+    };
+    if accept_video {
+        StreamStopEffect::StopVideo(reason)
+    } else if accept_audio {
+        StreamStopEffect::DisableAudio(reason)
+    } else {
+        StreamStopEffect::Ignore
     }
 }
 
@@ -200,7 +210,7 @@ mod imp {
     };
     use objc2_screen_capture_kit::{
         SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
-        SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
+        SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
     };
     use rudis_core::traits::{
         AudioAppSourceInfo, MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
@@ -641,85 +651,53 @@ mod imp {
         let is_non_interleaved = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
         let channels = (asbd.channels_per_frame as usize).max(1);
 
+        let read_f32 = |b: &[u8]| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+        let read_i16 = |b: &[u8]| i16::from_ne_bytes([b[0], b[1]]);
+        let Some(buf0) = buffer_bytes(&abl.buffers[0], &block_guard) else {
+            return Vec::new();
+        };
+
         if is_float && is_non_interleaved {
             if abl.number_buffers >= 2 {
-                let (Some(left), Some(right)) = (
-                    buffer_bytes(&abl.buffers[0], &block_guard),
-                    buffer_bytes(&abl.buffers[1], &block_guard),
-                ) else {
+                let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
                     return Vec::new();
                 };
-                return left
+                return buf0
                     .chunks_exact(4)
-                    .zip(right.chunks_exact(4))
-                    .map(|(lb, rb)| {
-                        let l = f32::from_ne_bytes([lb[0], lb[1], lb[2], lb[3]]);
-                        let r = f32::from_ne_bytes([rb[0], rb[1], rb[2], rb[3]]);
-                        f32_to_i16(0.5 * (l + r))
-                    })
+                    .zip(buf1.chunks_exact(4))
+                    .map(|(l, r)| f32_to_i16(0.5 * (read_f32(l) + read_f32(r))))
                     .collect();
             }
-            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
-                return Vec::new();
-            };
-            return mono_bytes
+            return buf0
                 .chunks_exact(4)
-                .map(|b| f32_to_i16(f32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
+                .map(|b| f32_to_i16(read_f32(b)))
                 .collect();
         }
-
         if is_float {
-            let Some(bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
-                return Vec::new();
-            };
-            let floats: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+            let floats: Vec<f32> = buf0.chunks_exact(4).map(read_f32).collect();
             if channels == 1 {
                 return floats.into_iter().map(f32_to_i16).collect();
             }
             return floats
                 .chunks_exact(channels)
-                .map(|frame| f32_to_i16(0.5 * (frame[0] + frame[1])))
+                .map(|f| f32_to_i16(0.5 * (f[0] + f[1])))
                 .collect();
         }
-
         if is_i16 && is_non_interleaved {
             if abl.number_buffers >= 2 {
-                let (Some(left), Some(right)) = (
-                    buffer_bytes(&abl.buffers[0], &block_guard),
-                    buffer_bytes(&abl.buffers[1], &block_guard),
-                ) else {
+                let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
                     return Vec::new();
                 };
-                return left
+                return buf0
                     .chunks_exact(2)
-                    .zip(right.chunks_exact(2))
-                    .map(|(lb, rb)| {
-                        let l = i16::from_ne_bytes([lb[0], lb[1]]);
-                        let r = i16::from_ne_bytes([rb[0], rb[1]]);
-                        ((i32::from(l) + i32::from(r)) / 2) as i16
-                    })
+                    .zip(buf1.chunks_exact(2))
+                    .map(|(l, r)| ((i32::from(read_i16(l)) + i32::from(read_i16(r))) / 2) as i16)
                     .collect();
             }
-            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
-                return Vec::new();
-            };
-            return mono_bytes
-                .chunks_exact(2)
-                .map(|b| i16::from_ne_bytes([b[0], b[1]]))
-                .collect();
+            return buf0.chunks_exact(2).map(read_i16).collect();
         }
-
         if is_i16 {
-            let Some(bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
-                return Vec::new();
-            };
-            let samples: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|b| i16::from_ne_bytes([b[0], b[1]]))
-                .collect();
+            let samples: Vec<i16> = buf0.chunks_exact(2).map(read_i16).collect();
             if channels == 1 {
                 return samples;
             }
@@ -730,16 +708,16 @@ mod imp {
             }
             return samples
                 .chunks_exact(channels)
-                .map(|frame| ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16)
+                .map(|f| ((i32::from(f[0]) + i32::from(f[1])) / 2) as i16)
                 .collect();
         }
-
         Vec::new()
     }
 
     struct SharedCaptureState {
         started_at: Instant,
         stopped: AtomicBool,
+        stop_reason: Mutex<Option<String>>,
         audio_active: AtomicBool,
         audio_unavailable_reason: Mutex<Option<String>>,
         video_cond: Condvar,
@@ -773,6 +751,13 @@ mod imp {
                 output_type: SCStreamOutputType,
             ) {
                 self.handle_sample_buffer(sample_buffer, output_type);
+            }
+        }
+
+        unsafe impl SCStreamDelegate for RudisScStreamOutput {
+            #[unsafe(method(stream:didStopWithError:))]
+            fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
+                self.handle_stream_stopped(error);
             }
         }
     );
@@ -843,6 +828,34 @@ mod imp {
                 }
             }
         }
+
+        fn handle_stream_stopped(&self, error: &NSError) {
+            let ivars = self.ivars();
+            let detail = error.localizedDescription().to_string();
+            match super::classify_stream_stop(
+                ivars.accept_video,
+                ivars.accept_audio.load(Ordering::Acquire),
+                &detail,
+            ) {
+                super::StreamStopEffect::StopVideo(reason) => {
+                    if let Ok(mut guard) = ivars.state.stop_reason.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(reason);
+                    }
+                    ivars.state.stopped.store(true, Ordering::Release);
+                    let _wake_lock = ivars.state.video_slot.lock();
+                    ivars.state.video_cond.notify_all();
+                }
+                super::StreamStopEffect::DisableAudio(reason) => {
+                    ivars.state.audio_active.store(false, Ordering::Release);
+                    if let Ok(mut guard) = ivars.state.audio_unavailable_reason.lock() {
+                        *guard = Some(reason);
+                    }
+                }
+                super::StreamStopEffect::Ignore => {}
+            }
+        }
     }
 
     struct ActiveScStream {
@@ -853,6 +866,11 @@ mod imp {
     }
 
     fn stop_sc_stream(active: ActiveScStream) {
+        active
+            .output
+            .ivars()
+            .accept_audio
+            .store(false, Ordering::Release);
         let _ = run_stream_completion(Duration::from_secs(2), "stopCapture", |block| {
             // SAFETY: `active.stream` and `block` are valid Objective-C objects.
             unsafe {
@@ -1046,6 +1064,30 @@ mod imp {
         }
     }
 
+    fn add_stream_output(
+        stream: &SCStream,
+        output: &RudisScStreamOutput,
+        queue: &DispatchQueue,
+        kind: SCStreamOutputType,
+    ) -> Result<(), MediaEngineError> {
+        let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(output);
+        // SAFETY: `proto` implements `SCStreamOutput` and `queue` is a valid serial queue.
+        unsafe { stream.addStreamOutput_type_sampleHandlerQueue_error(proto, kind, Some(queue)) }
+            .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))
+    }
+
+    fn update_stream_config(
+        stream: &SCStream,
+        cfg: &SCStreamConfiguration,
+    ) -> Result<(), MediaEngineError> {
+        run_stream_completion(Duration::from_secs(5), "updateConfiguration", |block| {
+            // SAFETY: `stream`, `cfg`, and `block` are valid Objective-C objects.
+            unsafe {
+                stream.updateConfiguration_completionHandler(cfg, Some(block));
+            }
+        })
+    }
+
     fn start_sc_stream(
         filter: &SCContentFilter,
         cfg: &SCStreamConfiguration,
@@ -1056,48 +1098,69 @@ mod imp {
     ) -> Result<ActiveScStream, MediaEngineError> {
         let output = RudisScStreamOutput::new(state, accept_video, accept_audio);
         let queue = DispatchQueue::new(queue_label, None);
-        // SAFETY: `filter` and `cfg` are valid ScreenCaptureKit objects.
+        let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
+            ProtocolObject::from_ref(&*output);
+        // SAFETY: `filter`, `cfg`, and `delegate_proto` are valid ScreenCaptureKit objects.
         let stream = unsafe {
-            SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), filter, cfg, None)
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                filter,
+                cfg,
+                Some(delegate_proto),
+            )
         };
-
-        let output_proto = ProtocolObject::from_ref(&*output);
         if accept_video {
-            // SAFETY: `output_proto` implements `SCStreamOutput` and `queue` is a valid serial queue.
-            unsafe {
-                stream.addStreamOutput_type_sampleHandlerQueue_error(
-                    output_proto,
-                    SCStreamOutputType::Screen,
-                    Some(&queue),
-                )
-            }
-            .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
+            add_stream_output(&stream, &output, &queue, SCStreamOutputType::Screen)?;
         }
         if accept_audio {
-            // SAFETY: `output_proto` implements `SCStreamOutput` and `queue` is a valid serial queue.
-            unsafe {
-                stream.addStreamOutput_type_sampleHandlerQueue_error(
-                    output_proto,
-                    SCStreamOutputType::Audio,
-                    Some(&queue),
-                )
-            }
-            .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
+            add_stream_output(&stream, &output, &queue, SCStreamOutputType::Audio)?;
         }
-
         run_stream_completion(Duration::from_secs(5), "startCapture", |block| {
             // SAFETY: `stream` and `block` are valid Objective-C objects.
             unsafe {
                 stream.startCaptureWithCompletionHandler(Some(block));
             }
         })?;
-
         Ok(ActiveScStream {
             stream,
             output,
             queue,
             audio_output_registered: accept_audio,
         })
+    }
+
+    fn start_helper_audio_stream(
+        content: &SCShareableContent,
+        spec: ScStreamSpec,
+        source_id: &str,
+        res: ScreenResolution,
+        fps: ScreenFrameRate,
+        selectors_ok: bool,
+        state: &Arc<SharedCaptureState>,
+    ) -> Option<ActiveScStream> {
+        let result =
+            build_content_filter(content, spec.filter, source_id).and_then(|(filter, _)| {
+                let cfg = build_stream_configuration(spec, (2, 2), res, fps, selectors_ok);
+                start_sc_stream(
+                    &filter,
+                    &cfg,
+                    Arc::clone(state),
+                    false,
+                    true,
+                    "com.rudis.screencapture.audio",
+                )
+            });
+        match result {
+            Ok(stream) => Some(stream),
+            Err(err) => {
+                // Privacy invariant: never fall back to System if Application target is missing.
+                state.audio_active.store(false, Ordering::Release);
+                if let Ok(mut guard) = state.audio_unavailable_reason.lock() {
+                    *guard = Some(err.to_string());
+                }
+                None
+            }
+        }
     }
 
     /// Active macOS ScreenCaptureKit session holding 1 or 2 `SCStream` instances per `ScStreamTopology`.
@@ -1152,6 +1215,7 @@ mod imp {
             let state = Arc::new(SharedCaptureState {
                 started_at: Instant::now(),
                 stopped: AtomicBool::new(false),
+                stop_reason: Mutex::new(None),
                 audio_active: AtomicBool::new(want_audio),
                 audio_unavailable_reason: Mutex::new(topology.audio_unavailable_reason.clone()),
                 video_cond: Condvar::new(),
@@ -1172,47 +1236,17 @@ mod imp {
                 "com.rudis.screencapture.video",
             )?;
 
-            let mut audio_stream = None;
-            if let Some(audio_spec) = topology.audio_stream {
-                let audio_filter_res =
-                    build_content_filter(&content, audio_spec.filter, &config.source_id);
-                match audio_filter_res {
-                    Ok((audio_filter, _)) => {
-                        let audio_cfg = build_stream_configuration(
-                            audio_spec,
-                            (2, 2),
-                            config.resolution,
-                            config.fps,
-                            audio_selectors_ok,
-                        );
-                        match start_sc_stream(
-                            &audio_filter,
-                            &audio_cfg,
-                            Arc::clone(&state),
-                            false,
-                            true,
-                            "com.rudis.screencapture.audio",
-                        ) {
-                            Ok(stream) => {
-                                audio_stream = Some(stream);
-                            }
-                            Err(err) => {
-                                state.audio_active.store(false, Ordering::Release);
-                                if let Ok(mut guard) = state.audio_unavailable_reason.lock() {
-                                    *guard = Some(err.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // Privacy invariant: never fall back to System if Application target is missing.
-                        state.audio_active.store(false, Ordering::Release);
-                        if let Ok(mut guard) = state.audio_unavailable_reason.lock() {
-                            *guard = Some(err.to_string());
-                        }
-                    }
-                }
-            }
+            let audio_stream = topology.audio_stream.and_then(|audio_spec| {
+                start_helper_audio_stream(
+                    &content,
+                    audio_spec,
+                    &config.source_id,
+                    config.resolution,
+                    config.fps,
+                    audio_selectors_ok,
+                    &state,
+                )
+            });
 
             Ok(Self {
                 source_id: config.source_id.clone(),
@@ -1226,6 +1260,15 @@ mod imp {
                 audio_rx: Some(audio_rx),
                 state,
             })
+        }
+
+        fn stop_reason(&self) -> String {
+            self.state
+                .stop_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "macOS screen capture stopped".to_string())
         }
     }
 
@@ -1244,16 +1287,14 @@ mod imp {
             &mut self,
             timeout: Duration,
         ) -> Result<Option<CapturedVideoFrame>, ScreenCaptureError> {
-            if self.state.stopped.load(Ordering::Acquire) {
-                return Err(ScreenCaptureError::SourceClosed(
-                    "macOS screen capture stopped".to_string(),
-                ));
-            }
             let Ok(mut guard) = self.state.video_slot.lock() else {
                 return Err(ScreenCaptureError::Failed(
                     "macOS video slot mutex poisoned".to_string(),
                 ));
             };
+            if self.state.stopped.load(Ordering::Acquire) {
+                return Err(ScreenCaptureError::SourceClosed(self.stop_reason()));
+            }
             if let Some(frame) = guard.take() {
                 return Ok(Some(frame));
             }
@@ -1263,9 +1304,7 @@ mod imp {
                 ));
             };
             if self.state.stopped.load(Ordering::Acquire) {
-                return Err(ScreenCaptureError::SourceClosed(
-                    "macOS screen capture stopped".to_string(),
-                ));
+                return Err(ScreenCaptureError::SourceClosed(self.stop_reason()));
             }
             Ok(guard.take())
         }
@@ -1275,9 +1314,7 @@ mod imp {
             timeout: Duration,
         ) -> Result<Option<ScreenAudioPacket>, ScreenCaptureError> {
             if self.state.stopped.load(Ordering::Acquire) {
-                return Err(ScreenCaptureError::SourceClosed(
-                    "macOS screen capture stopped".to_string(),
-                ));
+                return Err(ScreenCaptureError::SourceClosed(self.stop_reason()));
             }
             if !self.state.audio_active.load(Ordering::Acquire) {
                 if let Ok(guard) = self.state.audio_unavailable_reason.lock()
@@ -1325,14 +1362,7 @@ mod imp {
                 fps,
                 self.audio_selectors_ok,
             );
-            run_stream_completion(Duration::from_secs(5), "updateConfiguration", |block| {
-                // SAFETY: `video_stream.stream`, `cfg`, and `block` are valid Objective-C objects.
-                unsafe {
-                    video_stream
-                        .stream
-                        .updateConfiguration_completionHandler(&cfg, Some(block));
-                }
-            })
+            update_stream_config(&video_stream.stream, &cfg)
         }
 
         fn update_audio_mode(
@@ -1375,18 +1405,12 @@ mod imp {
                     .accept_audio
                     .store(next.video_stream.captures_audio, Ordering::Release);
                 if next.video_stream.captures_audio && !video_stream.audio_output_registered {
-                    let output_proto = ProtocolObject::from_ref(&*video_stream.output);
-                    // SAFETY: Registering the existing `SCStreamOutput` for audio samples on the video stream.
-                    unsafe {
-                        video_stream
-                            .stream
-                            .addStreamOutput_type_sampleHandlerQueue_error(
-                                output_proto,
-                                SCStreamOutputType::Audio,
-                                Some(&video_stream.queue),
-                            )
-                    }
-                    .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
+                    add_stream_output(
+                        &video_stream.stream,
+                        &video_stream.output,
+                        &video_stream.queue,
+                        SCStreamOutputType::Audio,
+                    )?;
                     video_stream.audio_output_registered = true;
                 }
                 let cfg = build_stream_configuration(
@@ -1396,64 +1420,28 @@ mod imp {
                     self.fps,
                     selectors_ok,
                 );
-                run_stream_completion(Duration::from_secs(5), "updateConfiguration", |block| {
-                    // SAFETY: `video_stream.stream`, `cfg`, and `block` are valid Objective-C objects.
-                    unsafe {
-                        video_stream
-                            .stream
-                            .updateConfiguration_completionHandler(&cfg, Some(block));
-                    }
-                })?;
+                update_stream_config(&video_stream.stream, &cfg)?;
             }
 
             let (new_tx, new_rx) = sync_channel(AUDIO_CHANNEL_CAPACITY);
             if let Ok(mut tx_slot) = self.state.audio_tx.lock() {
                 *tx_slot = Some(new_tx);
             }
-            if let Ok(mut accum) = self.state.audio_accum.lock() {
-                accum.clear();
-            }
             self.audio_rx = Some(new_rx);
 
             let mut active = next.video_stream.captures_audio;
             if let Some(audio_spec) = next.audio_stream {
                 let content = fetch_shareable_content()?;
-                match build_content_filter(&content, audio_spec.filter, &self.source_id) {
-                    Ok((audio_filter, _)) => {
-                        let audio_cfg = build_stream_configuration(
-                            audio_spec,
-                            (2, 2),
-                            self.resolution,
-                            self.fps,
-                            selectors_ok,
-                        );
-                        match start_sc_stream(
-                            &audio_filter,
-                            &audio_cfg,
-                            Arc::clone(&self.state),
-                            false,
-                            true,
-                            "com.rudis.screencapture.audio",
-                        ) {
-                            Ok(stream) => {
-                                self.audio_stream = Some(stream);
-                                active = true;
-                            }
-                            Err(err) => {
-                                active = false;
-                                if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
-                                    *reason = Some(err.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        active = false;
-                        if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
-                            *reason = Some(err.to_string());
-                        }
-                    }
-                }
+                self.audio_stream = start_helper_audio_stream(
+                    &content,
+                    audio_spec,
+                    &self.source_id,
+                    self.resolution,
+                    self.fps,
+                    selectors_ok,
+                    &self.state,
+                );
+                active = self.audio_stream.is_some();
             }
 
             self.state.audio_active.store(active, Ordering::Release);
@@ -1474,6 +1462,7 @@ mod imp {
                 stop_sc_stream(stream);
             }
             self.audio_rx = None;
+            let _wake_lock = self.state.video_slot.lock();
             self.state.video_cond.notify_all();
         }
     }
@@ -1481,3 +1470,28 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{MacOsScreenCapture, list_audio_app_sources, list_video_sources};
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamStopEffect, classify_stream_stop};
+
+    #[test]
+    fn delegate_stop_routes_video_and_helper_audio_correctly() {
+        assert_eq!(
+            classify_stream_stop(true, false, "User stopped sharing"),
+            StreamStopEffect::StopVideo("User stopped sharing".to_string())
+        );
+        assert_eq!(
+            classify_stream_stop(true, true, "   "),
+            StreamStopEffect::StopVideo("macOS screen capture stopped".to_string())
+        );
+        assert_eq!(
+            classify_stream_stop(false, true, "Audio target terminated"),
+            StreamStopEffect::DisableAudio("Audio target terminated".to_string())
+        );
+        assert_eq!(
+            classify_stream_stop(false, false, "Stale helper stop"),
+            StreamStopEffect::Ignore
+        );
+    }
+}
