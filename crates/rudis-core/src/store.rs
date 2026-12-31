@@ -23,8 +23,8 @@ use crate::traits::{CallPipelineTelemetry, SecretStore, StateStorage, StorageErr
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS,
-    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, RemoteAudioOverrideView,
-    UpdateUiState, WsConnectionState,
+    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, UpdateUiState,
+    WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -488,7 +488,6 @@ pub struct AppState {
     pub connection_quality: ConnectionQuality,
     pub call_pipeline_telemetry: CallPipelineTelemetry,
     pub client_log_path: Option<String>,
-    pub remote_audio_override: Option<RemoteAudioOverrideView>,
     pub peer_telemetry: HashMap<Uuid, PeerTelemetryEntry>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
@@ -585,7 +584,6 @@ impl AppState {
             connection_quality: ConnectionQuality::default(),
             call_pipeline_telemetry: CallPipelineTelemetry::default(),
             client_log_path: None,
-            remote_audio_override: None,
             peer_telemetry: HashMap::new(),
             livekit_degraded: false,
             mic_test_active: false,
@@ -758,7 +756,6 @@ impl AppState {
         self.local_muted = false;
         self.local_deafened = false;
         self.call_pipeline_telemetry = CallPipelineTelemetry::default();
-        self.remote_audio_override = None;
         self.peer_telemetry.clear();
         self.admin_overview = None;
         self.admin_telemetry = None;
@@ -1471,26 +1468,16 @@ impl AppState {
             .unwrap_or_else(|| "Пользователь".to_string())
     }
 
-    /// Returns the effective local VAD threshold (remote admin override if active, else saved setting).
+    /// Returns the effective local VAD threshold from saved settings.
     #[must_use]
     pub fn effective_vad_threshold_db(&self) -> f32 {
-        let raw = self
-            .remote_audio_override
-            .as_ref()
-            .and_then(|ov| ov.vad_threshold_db)
-            .unwrap_or(self.settings.vad_threshold);
-        crate::call_fsm::sanitize_vad_threshold(raw)
+        crate::call_fsm::sanitize_vad_threshold(self.settings.vad_threshold)
     }
 
-    /// Returns the effective local microphone gain (remote admin override if active, else saved setting).
+    /// Returns the effective local microphone gain from saved settings.
     #[must_use]
     pub fn effective_mic_gain(&self) -> f32 {
-        let raw = self
-            .remote_audio_override
-            .as_ref()
-            .and_then(|ov| ov.mic_gain)
-            .unwrap_or(self.settings.mic_gain);
-        crate::call_fsm::sanitize_audio_gain(raw)
+        crate::call_fsm::sanitize_audio_gain(self.settings.mic_gain)
     }
 
     /// Populates `rtt_ms`, `vad_threshold_db`, `mic_gain` (and own `local_volume`) on `participants`
@@ -1702,7 +1689,6 @@ impl AppState {
             connection_quality: self.connection_quality.clone(),
             call_pipeline_telemetry: self.call_pipeline_telemetry.clone(),
             client_log_path: self.client_log_path.clone(),
-            remote_audio_override: self.remote_audio_override.clone(),
             livekit_degraded: self.livekit_degraded,
             mic_test_active: self.mic_test_active,
             camera_preview_active: self.camera_preview_active,

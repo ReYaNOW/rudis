@@ -157,16 +157,6 @@ pub struct CallParticipantView {
     pub mic_gain: Option<f32>,
 }
 
-/// Active temporary remote audio override applied by a server administrator.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RemoteAudioOverrideView {
-    pub call_id: Uuid,
-    pub actor_user_id: Uuid,
-    pub actor_display_name: String,
-    pub vad_threshold_db: Option<f32>,
-    pub mic_gain: Option<f32>,
-}
-
 /// State of the single active voice/video call joined by this client.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveCallState {
@@ -384,7 +374,6 @@ pub struct AppStateSnapshot {
     pub connection_quality: ConnectionQuality,
     pub call_pipeline_telemetry: CallPipelineTelemetry,
     pub client_log_path: Option<String>,
-    pub remote_audio_override: Option<RemoteAudioOverrideView>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
     pub camera_preview_active: bool,
@@ -471,7 +460,6 @@ impl Default for AppStateSnapshot {
             connection_quality: ConnectionQuality::default(),
             call_pipeline_telemetry: CallPipelineTelemetry::default(),
             client_log_path: None,
-            remote_audio_override: None,
             livekit_degraded: false,
             mic_test_active: false,
             camera_preview_active: false,
@@ -762,7 +750,6 @@ pub enum CoreCommand {
         vad_threshold_db: Option<f32>,
         mic_gain: Option<f32>,
     },
-    ClearRemoteAudioOverride,
     RefreshDevices,
     SelectDevices {
         audio_in: Option<DeviceId>,

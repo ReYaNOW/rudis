@@ -25,12 +25,17 @@ const AUDIO_DEV_CARD_H: f32 = 204.0;
 const AUDIO_VOL_CARD_H: f32 = 74.0;
 const AUDIO_VOICE_CARD_H: f32 = 194.0;
 const AUDIO_VOICE_CARD_PREVIEW_H: f32 = 312.0;
+const AUDIO_PTT_DUP_WARN_H: f32 = 42.0;
 const AUDIO_CARD_GAP: f32 = 10.0;
 
 pub(crate) const SYSTEM_DEVICE_LABEL: &str = "Система";
 pub(crate) const UNAVAILABLE_DEVICE_LABEL: &str = "Устройство недоступно";
 
-fn audio_video_content_height(livekit_degraded: bool, camera_preview_active: bool) -> f32 {
+fn audio_video_content_height(
+    livekit_degraded: bool,
+    camera_preview_active: bool,
+    ptt_dup_warn: bool,
+) -> f32 {
     let warn_h = if livekit_degraded {
         AUDIO_LIVEKIT_WARN_H
     } else {
@@ -40,6 +45,10 @@ fn audio_video_content_height(livekit_degraded: bool, camera_preview_active: boo
         AUDIO_VOICE_CARD_PREVIEW_H
     } else {
         AUDIO_VOICE_CARD_H
+    } + if ptt_dup_warn {
+        AUDIO_PTT_DUP_WARN_H
+    } else {
+        0.0
     };
     warn_h + AUDIO_DEV_CARD_H + AUDIO_CARD_GAP + AUDIO_VOL_CARD_H + AUDIO_CARD_GAP + voice_h
 }
@@ -56,8 +65,13 @@ pub(crate) fn compute_audio_video_layout(
     let vp = snap_rect(area, s);
     layout.audio_viewport_rect = Some(vp);
 
-    let content_h =
-        audio_video_content_height(snapshot.livekit_degraded, snapshot.camera_preview_active);
+    let show_ptt_dup_warn = !matches!(snapshot.settings.voice_mode, VoiceMode::Vad { .. })
+        && modal.hotkey_duplicate_warning.is_some();
+    let content_h = audio_video_content_height(
+        snapshot.livekit_degraded,
+        snapshot.camera_preview_active,
+        show_ptt_dup_warn,
+    );
     modal.audio_scroll.set_bounds(vp.h, content_h, s);
     let top_y = area.y - modal.audio_scroll.offset_dp(s);
     let (cx, cw) = (area.x, area.w);
@@ -163,7 +177,12 @@ pub(crate) fn compute_audio_video_layout(
         }
     }
 
-    let btn_y = voice_y + 126.0;
+    let dup_warn_offset = if show_ptt_dup_warn {
+        AUDIO_PTT_DUP_WARN_H
+    } else {
+        0.0
+    };
+    let btn_y = voice_y + 126.0 + dup_warn_offset;
     let mut mic_w = measure_button_width(
         ts,
         "Проверить микрофон",
@@ -207,7 +226,7 @@ pub(crate) fn compute_audio_video_layout(
     ));
     if snapshot.camera_preview_active {
         layout.camera_preview_frame_rect = Some(snap_rect(
-            Rect::new(cx + 16.0, voice_y + 190.0, 192.0, 108.0),
+            Rect::new(cx + 16.0, voice_y + 190.0 + dup_warn_offset, 192.0, 108.0),
             s,
         ));
     }
@@ -344,6 +363,7 @@ impl SettingsModalState {
             .vad_mode_rect
             .is_some_and(|r| rect_contains(r, x, y))
         {
+            self.hotkey_duplicate_warning = None;
             let db = snapshot
                 .settings
                 .vad_threshold
@@ -615,11 +635,17 @@ impl SettingsModalState {
 
         // Card 3: Voice transmission & tests
         let voice_y = vol_y + AUDIO_VOL_CARD_H + AUDIO_CARD_GAP;
+        let is_vad = matches!(snapshot.settings.voice_mode, VoiceMode::Vad { .. });
+        let dup_warn_offset = if !is_vad && self.hotkey_duplicate_warning.is_some() {
+            AUDIO_PTT_DUP_WARN_H
+        } else {
+            0.0
+        };
         let voice_h = if snapshot.camera_preview_active {
             AUDIO_VOICE_CARD_PREVIEW_H
         } else {
             AUDIO_VOICE_CARD_H
-        };
+        } + dup_warn_offset;
         let voice_card = snap_rect(Rect::new(rect.x, voice_y, rect.w, voice_h), s);
         draw_card_with_fill(list, voice_card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
@@ -635,7 +661,6 @@ impl SettingsModalState {
             s,
         );
 
-        let is_vad = matches!(snapshot.settings.voice_mode, VoiceMode::Vad { .. });
         if let Some(r) = self.layout.vad_mode_rect {
             let st = if is_vad {
                 ButtonStyle::Primary
@@ -747,6 +772,37 @@ impl SettingsModalState {
                 apply_button_cursor(btn_st, cursor);
                 draw_button(list, ts, icons, r, flat_btn(lbl, None, st, btn_st), s);
             }
+            if let Some(warn) = self.hotkey_duplicate_warning.as_deref() {
+                let warn_rect = snap_rect(
+                    Rect::new(
+                        voice_card.x + 16.0,
+                        voice_y + 118.0,
+                        (voice_card.w - 32.0).max(120.0),
+                        34.0,
+                    ),
+                    s,
+                );
+                draw_card_with_fill(
+                    list,
+                    warn_rect,
+                    8.0,
+                    Color::hex(0x3B2B1A),
+                    palette::WARNING,
+                    s,
+                );
+                draw_text(
+                    list,
+                    ts,
+                    (
+                        snap_dp(warn_rect.x + 12.0, s),
+                        snap_dp(warn_rect.y + 9.0, s),
+                    ),
+                    (warn_rect.w - 24.0).max(100.0),
+                    warn,
+                    TextStyle::sans(12.5, palette::WARNING).ellipsis(),
+                    s,
+                );
+            }
         }
 
         if let Some(r) = self.layout.mic_test_rect {
@@ -789,7 +845,10 @@ impl SettingsModalState {
         draw_text(
             list,
             ts,
-            (snap_dp(voice_card.x + 16.0, s), snap_dp(voice_y + 166.0, s)),
+            (
+                snap_dp(voice_card.x + 16.0, s),
+                snap_dp(voice_y + 166.0 + dup_warn_offset, s),
+            ),
             (voice_card.w - 32.0).max(80.0),
             "Самопрослушивание: ваш голос воспроизводится в выбранное устройство вывода",
             TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),

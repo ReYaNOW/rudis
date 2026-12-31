@@ -20,6 +20,203 @@ pub const CALL_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(15);
 pub const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(45);
 /// Periodic interval for `tracing::info!` call pipeline latency summaries during an active call.
 pub const PIPELINE_LOG_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+/// Sustained screen-share bitrate below this threshold (when > 0) counts toward degradation.
+pub const SCREEN_LOW_BITRATE_THRESHOLD_KBPS: u32 = 150;
+/// Consecutive low-bitrate telemetry ticks required to report screen-share degradation.
+pub const SCREEN_LOW_BITRATE_TICKS_THRESHOLD: u8 = 3;
+/// Single-tick delta of dropped video frames while sharing that reports screen-share degradation.
+pub const SCREEN_VIDEO_DROP_DELTA_THRESHOLD: u64 = 30;
+
+macro_rules! platform_screen_code {
+    ($suffix:literal) => {{
+        #[cfg(target_os = "windows")]
+        {
+            concat!("win_", $suffix)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            concat!("mac_", $suffix)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            concat!("lin_", $suffix)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            concat!("oth_", $suffix)
+        }
+    }};
+}
+
+/// Platform-prefixed telemetry code for a failed screen share start/update.
+#[must_use]
+pub const fn screen_share_failed_code() -> &'static str {
+    platform_screen_code!("screen_share_failed")
+}
+
+/// Platform-prefixed telemetry code for a screen-share audio fallback.
+#[must_use]
+pub const fn screen_audio_fallback_code() -> &'static str {
+    platform_screen_code!("screen_audio_fallback")
+}
+
+/// Platform-prefixed telemetry code for sustained low screen-share bitrate.
+#[must_use]
+pub const fn screen_degraded_bitrate_code() -> &'static str {
+    platform_screen_code!("screen_degraded_bitrate")
+}
+
+/// Platform-prefixed telemetry code for a spike in dropped video frames while screen sharing.
+#[must_use]
+pub const fn screen_degraded_drops_code() -> &'static str {
+    platform_screen_code!("screen_degraded_drops")
+}
+
+/// Classifies a `ScreenShareStopped` reason into a platform-prefixed ASCII telemetry code.
+///
+/// Returns `None` for normal/user-initiated stops (`None`, empty, `Stopped`, `CallEnded`,
+/// `local_leave`, or cancelled portal dialogs).
+#[must_use]
+pub fn classify_screen_share_stop_reason(reason: Option<&str>) -> Option<&'static str> {
+    let raw = reason?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "stopped"
+            | "user_stopped"
+            | "callended"
+            | "call_ended"
+            | "call ended"
+            | "local_leave"
+            | "cancelled"
+            | "canceled"
+            | "portal_cancelled"
+    ) || lower.contains("call_ended")
+        || lower.contains("call ended")
+        || lower.contains("user stopped")
+        || lower.contains("local_leave")
+    {
+        return None;
+    }
+    if lower.contains("window")
+        || lower.contains("closed")
+        || lower.contains("source lost")
+        || lower.contains("disappeared")
+        || raw.contains("закрыт")
+        || raw.contains("окно")
+    {
+        Some(platform_screen_code!("screen_window_closed"))
+    } else if lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("access")
+        || raw.contains("разреш")
+    {
+        Some(platform_screen_code!("screen_permission_denied"))
+    } else if lower.contains("publish")
+        || lower.contains("track")
+        || lower.contains("livekit")
+        || lower.contains("room")
+        || raw.contains("подключ")
+    {
+        Some(platform_screen_code!("screen_publish_failed"))
+    } else if lower.contains("encode")
+        || lower.contains("codec")
+        || lower.contains("nvenc")
+        || lower.contains("vaapi")
+    {
+        Some(platform_screen_code!("screen_encode_failed"))
+    } else if lower.contains("capture")
+        || lower.contains("pipewire")
+        || lower.contains("portal")
+        || lower.contains("dxgi")
+        || lower.contains("sck")
+        || lower.contains("x11")
+    {
+        Some(platform_screen_code!("screen_capture_failed"))
+    } else {
+        Some(screen_share_failed_code())
+    }
+}
+
+/// Control-plane tracker that detects sustained local screen-share degradation at most once
+/// per screen-share session using existing telemetry ticks (no extra timers or hot-path work).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScreenShareTelemetryTracker {
+    low_bitrate_streak: u8,
+    degraded_reported: bool,
+}
+
+impl ScreenShareTelemetryTracker {
+    /// Creates a fresh [`ScreenShareTelemetryTracker`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            low_bitrate_streak: 0,
+            degraded_reported: false,
+        }
+    }
+
+    /// Resets per-session degradation state (called on screen-share start/stop or call end).
+    pub fn reset(&mut self) {
+        self.low_bitrate_streak = 0;
+        self.degraded_reported = false;
+    }
+
+    /// Observes `screen_bitrate_kbps` from `ConnectionQualityChanged` (2s tick).
+    ///
+    /// Returns a classified degradation code once per session when local screen sharing is
+    /// active and `0 < screen_bitrate_kbps < SCREEN_LOW_BITRATE_THRESHOLD_KBPS` for
+    /// [`SCREEN_LOW_BITRATE_TICKS_THRESHOLD`] consecutive ticks.
+    pub fn observe_bitrate(
+        &mut self,
+        screen_active: bool,
+        screen_bitrate_kbps: Option<u32>,
+    ) -> Option<&'static str> {
+        if !screen_active {
+            self.low_bitrate_streak = 0;
+            return None;
+        }
+        if self.degraded_reported {
+            return None;
+        }
+        match screen_bitrate_kbps {
+            Some(kbps) if kbps > 0 && kbps < SCREEN_LOW_BITRATE_THRESHOLD_KBPS => {
+                self.low_bitrate_streak = self.low_bitrate_streak.saturating_add(1);
+                if self.low_bitrate_streak >= SCREEN_LOW_BITRATE_TICKS_THRESHOLD {
+                    self.degraded_reported = true;
+                    return Some(screen_degraded_bitrate_code());
+                }
+            }
+            Some(_) => {
+                self.low_bitrate_streak = 0;
+            }
+            None => {}
+        }
+        None
+    }
+
+    /// Observes `video_dropped_frames` delta from `PipelineTelemetry` (2s tick).
+    ///
+    /// Returns a classified degradation code once per session when local screen sharing is
+    /// active and the single-tick drop delta reaches [`SCREEN_VIDEO_DROP_DELTA_THRESHOLD`].
+    pub fn observe_video_drops(
+        &mut self,
+        screen_active: bool,
+        dropped_frames_delta: u64,
+    ) -> Option<&'static str> {
+        if !screen_active || self.degraded_reported {
+            return None;
+        }
+        if dropped_frames_delta >= SCREEN_VIDEO_DROP_DELTA_THRESHOLD {
+            self.degraded_reported = true;
+            return Some(screen_degraded_drops_code());
+        }
+        None
+    }
+}
 
 /// Positive deltas between consecutive [`CallPipelineTelemetry`] snapshots for xrun/drop/error counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -640,5 +837,117 @@ mod tests {
         let (d4, logged4) = tracker.observe_at(None, &CallPipelineTelemetry::default(), t0);
         assert!(!d4.has_any());
         assert!(!logged4);
+    }
+
+    #[test]
+    fn screen_share_stop_classification_ignores_normal_stops_and_validates_codes() {
+        for normal in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Stopped"),
+            Some("stopped"),
+            Some("CallEnded"),
+            Some("call_ended"),
+            Some("local_leave"),
+            Some("cancelled"),
+        ] {
+            assert_eq!(
+                classify_screen_share_stop_reason(normal),
+                None,
+                "normal stop {normal:?} must not emit error telemetry"
+            );
+        }
+
+        let mut collector = TelemetryCollector::new(true);
+        let abnormal_cases = [
+            ("Target window was closed by user", "screen_window_closed"),
+            (
+                "Screen capture permission denied",
+                "screen_permission_denied",
+            ),
+            (
+                "Failed to publish screen track to LiveKit room",
+                "screen_publish_failed",
+            ),
+            (
+                "Hardware H264 encoder failed (NVENC)",
+                "screen_encode_failed",
+            ),
+            (
+                "PipeWire capture stream interrupted",
+                "screen_capture_failed",
+            ),
+            ("Unexpected internal failure", "screen_share_failed"),
+        ];
+        for (reason, expected_suffix) in abnormal_cases {
+            let code = classify_screen_share_stop_reason(Some(reason))
+                .expect("abnormal reason must classify to telemetry code");
+            assert!(
+                code.ends_with(expected_suffix),
+                "expected {code} to end with {expected_suffix}"
+            );
+            assert!(code.len() <= MAX_TELEMETRY_ERROR_CODE_LEN);
+            assert!(code.is_ascii());
+            collector.record_error(TelemetryEventKind::RtcError, code);
+        }
+
+        for extra_code in [
+            screen_share_failed_code(),
+            screen_audio_fallback_code(),
+            screen_degraded_bitrate_code(),
+            screen_degraded_drops_code(),
+        ] {
+            assert!(extra_code.len() <= MAX_TELEMETRY_ERROR_CODE_LEN);
+            assert!(extra_code.is_ascii());
+            collector.record_error(TelemetryEventKind::RtcError, extra_code);
+        }
+
+        let batch = collector
+            .take_batch()
+            .expect("expected collected screen share error codes");
+        assert!(validate_telemetry_batch(&batch).is_ok());
+    }
+
+    #[test]
+    fn screen_share_degradation_tracker_deduplicates_per_session_and_resets() {
+        let mut tracker = ScreenShareTelemetryTracker::new();
+
+        // Inactive screen share never triggers degradation.
+        for _ in 0..5 {
+            assert_eq!(tracker.observe_bitrate(false, Some(80)), None);
+        }
+        assert_eq!(tracker.observe_video_drops(false, 100), None);
+
+        // Two low ticks followed by healthy tick resets streak.
+        assert_eq!(tracker.observe_bitrate(true, Some(100)), None);
+        assert_eq!(tracker.observe_bitrate(true, Some(120)), None);
+        assert_eq!(tracker.observe_bitrate(true, Some(1500)), None);
+
+        // Zero bitrate does not count as sustained low bitrate.
+        assert_eq!(tracker.observe_bitrate(true, Some(0)), None);
+
+        // Three consecutive ticks < 150 kbps trigger exactly once per session.
+        assert_eq!(tracker.observe_bitrate(true, Some(149)), None);
+        assert_eq!(tracker.observe_bitrate(true, Some(90)), None);
+        assert_eq!(
+            tracker.observe_bitrate(true, Some(75)),
+            Some(screen_degraded_bitrate_code())
+        );
+        // Deduplicated within the same session (both bitrate and drops).
+        assert_eq!(tracker.observe_bitrate(true, Some(50)), None);
+        assert_eq!(tracker.observe_video_drops(true, 100), None);
+
+        // Resetting for a new screen-share session allows a fresh report.
+        tracker.reset();
+        assert_eq!(
+            tracker.observe_video_drops(true, SCREEN_VIDEO_DROP_DELTA_THRESHOLD - 1),
+            None
+        );
+        assert_eq!(
+            tracker.observe_video_drops(true, SCREEN_VIDEO_DROP_DELTA_THRESHOLD),
+            Some(screen_degraded_drops_code())
+        );
+        assert_eq!(tracker.observe_video_drops(true, 200), None);
     }
 }

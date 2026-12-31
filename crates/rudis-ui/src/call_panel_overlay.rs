@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use rudis_core::traits::{UiVideoFrame, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, IncomingCallState,
-    RemoteAudioOverrideView,
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_proto::CallSummaryDto;
@@ -19,9 +18,7 @@ use super::{
     VolumeTarget, active_group_banner_summary, draw_text, effective_mic_gain, group_banner_label,
     is_visible_call_participant, layout_para, slider_x_to_gain, srect,
 };
-use crate::avatar_cache::{
-    RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash,
-};
+use crate::avatar_cache::{RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash};
 use crate::call_context_menu::context_menu_cursor;
 use crate::call_panel_screen::{
     AudioWarningBannerInfo, FocusTopBarInfo, ScreenTileRenderInfo, format_screen_quality_badge,
@@ -292,82 +289,6 @@ pub(super) fn render_participant_tile(
         (1.0, palette::BORDER)
     };
     list.rounded_rect_border(tile, [10.0; 4], bw, bc);
-}
-
-pub(super) struct RemoteOverrideBannerView<'a> {
-    pub(super) banner_rect: Rect,
-    pub(super) reset_rect: Rect,
-    pub(super) override_view: &'a RemoteAudioOverrideView,
-    pub(super) hovered: bool,
-    pub(super) pressed: bool,
-    pub(super) scale: f32,
-}
-
-pub(super) fn render_remote_override_banner(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    view: RemoteOverrideBannerView<'_>,
-) {
-    let RemoteOverrideBannerView {
-        banner_rect,
-        reset_rect,
-        override_view,
-        hovered,
-        pressed,
-        scale,
-    } = view;
-    let s = safe_scale(scale);
-    draw_card_with_fill(
-        list,
-        banner_rect,
-        6.0,
-        palette::WARNING.with_alpha(0.14),
-        palette::WARNING.with_alpha(0.75),
-        s,
-    );
-    let mut text = if override_view.actor_display_name.trim().is_empty() {
-        "Микрофон настроен админом".to_string()
-    } else {
-        format!(
-            "Микрофон настроен админом ({})",
-            override_view.actor_display_name.trim()
-        )
-    };
-    if let Some(db) = override_view.vad_threshold_db {
-        text.push_str(&format!(" · VAD {db:.0} дБ"));
-    }
-    if let Some(gain) = override_view.mic_gain {
-        text.push_str(&format!(
-            " · {}%",
-            (gain.clamp(0.0, 2.0) * 100.0).round() as u32
-        ));
-    }
-    let text_w = (reset_rect.x - banner_rect.x - 18.0).max(60.0);
-    let p = layout_para(
-        ts,
-        &text,
-        TextStyle::sans(11.5, palette::WARNING).ellipsis(),
-        text_w,
-        s,
-    );
-    let ty = snap_dp(
-        banner_rect.y + ((banner_rect.h - p.height_dp()) * 0.5).max(2.0),
-        s,
-    );
-    ts.draw_paragraph(list, &p, snap_dp(banner_rect.x + 10.0, s), ty);
-
-    let btn = Button {
-        label: "Сбросить",
-        icon: None,
-        style: ButtonStyle::Secondary,
-        state: ButtonState {
-            hovered,
-            pressed,
-            disabled: false,
-        },
-    };
-    draw_button(list, ts, icons, reset_rect, btn, s);
 }
 
 pub(super) struct VolumePopoverView<'a> {
@@ -874,26 +795,6 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
         VoiceMode::PushToTalk { active: false } => "PTT",
     };
 
-    if let (Some(ov), Some(banner_rect), Some(reset_rect)) = (
-        snapshot.remote_audio_override.as_ref(),
-        layout.remote_override_banner_rect,
-        layout.remote_override_reset_rect,
-    ) {
-        render_remote_override_banner(
-            ctx.list,
-            ctx.ts,
-            ctx.icons,
-            RemoteOverrideBannerView {
-                banner_rect,
-                reset_rect,
-                override_view: ov,
-                hovered: info.hovered_button == Some(CallButton::ResetRemoteOverride),
-                pressed: info.pressed_button == Some(CallButton::ResetRemoteOverride),
-                scale: s,
-            },
-        );
-    }
-
     if let (CallViewMode::Focus(focused), Some(bar_rect), Some(grid_btn), Some(fs_btn)) = (
         info.view_mode,
         layout.focus_bar_rect,
@@ -1230,7 +1131,6 @@ pub(crate) fn call_panel_top_cursor(
     {
         apply_pointer_cursor(call_layout.collapse_btn_rect, pointer, false, &mut cursor);
         for rect in [
-            call_layout.remote_override_reset_rect,
             call_layout.focus_grid_btn_rect,
             call_layout.focus_fullscreen_btn_rect,
             call_layout.focus_strip_toggle_btn_rect,

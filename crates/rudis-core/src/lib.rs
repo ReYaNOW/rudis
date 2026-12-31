@@ -53,7 +53,10 @@ pub use store::{
 };
 pub use telemetry::{
     CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, PIPELINE_LOG_SUMMARY_INTERVAL,
-    PipelineCounterDeltas, PipelineTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
+    PipelineCounterDeltas, PipelineTelemetryTracker, SCREEN_LOW_BITRATE_THRESHOLD_KBPS,
+    SCREEN_LOW_BITRATE_TICKS_THRESHOLD, SCREEN_VIDEO_DROP_DELTA_THRESHOLD,
+    ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
+    classify_screen_share_stop_reason, screen_audio_fallback_code, screen_share_failed_code,
 };
 pub use traits::{
     AudioAppSourceInfo, BoxFuture, CallPipelineTelemetry, CorePreparedUpdate,
@@ -64,14 +67,14 @@ pub use traits::{
     ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, RemoteScreenState,
     ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
     ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller,
-    VideoSlot, VoiceMode, parse_legacy_ptt_key,
+    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot,
+    VoiceMode, parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, GifPreviewState,
-    IncomingCallState, OutboxItemView, OutboxStatus, RemoteAudioOverrideView, UpdateOfferView,
-    UpdateUiState, WsConnectionState,
+    IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState,
+    WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,

@@ -34,10 +34,6 @@ fn out_dir() -> PathBuf {
     dir
 }
 
-fn rect_center(r: Rect) -> (f32, f32) {
-    (r.x + r.w * 0.5, r.y + r.h * 0.5)
-}
-
 fn click_at(app: &mut UiApp, x: f32, y: f32) -> Vec<UiAction> {
     let mut actions = app.handle_event(UiInputEvent::MouseButton {
         button: MouseButtonKind::Left,
@@ -213,20 +209,11 @@ fn stage2_02_call_left_filtered_self_mic() {
     assert!(!rendered_ids.contains(&alex_id));
     assert!(!rendered_ids.contains(&maks_id));
 
-    let banner = layout
-        .remote_override_banner_rect
-        .expect("remote_override_banner_rect");
-    let reset_btn = layout
-        .remote_override_reset_rect
-        .expect("remote_override_reset_rect");
-    assert_rect_inside(reset_btn, banner, "reset button inside override banner");
     assert_no_overlap(
         layout.tile_rects[0].1,
         layout.tile_rects[1].1,
         "participant tiles",
     );
-    assert_no_overlap(banner, layout.tile_rects[0].1, "override banner vs tile 0");
-    assert_no_overlap(banner, layout.tile_rects[1].1, "override banner vs tile 1");
 
     let pop_rect = layout.popover_rect.expect("self volume popover_rect");
     let pop_slider = layout
@@ -277,19 +264,13 @@ fn stage2_02_call_left_filtered_self_mic() {
         "expected ~1.6 mic gain at 80% track, got {last_gain}"
     );
 
-    // Dismiss popover and click override reset -> emits ClearRemoteAudioOverride.
+    // Dismiss popover via Esc.
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         physical_key: None,
         modifiers: Modifiers::default(),
     });
     assert!(app.call_panel().volume_popover.is_none());
-    let (rx, ry) = rect_center(reset_btn);
-    let reset_actions = click_at(&mut app, rx, ry);
-    assert!(
-        reset_actions.contains(&UiAction::Core(CoreCommand::ClearRemoteAudioOverride)),
-        "clicking reset button must emit ClearRemoteAudioOverride, got {reset_actions:?}"
-    );
 }
 
 #[test]

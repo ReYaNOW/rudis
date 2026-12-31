@@ -1427,6 +1427,7 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         .unwrap();
 
     // Wrong call_id is ignored
+    let rev_initial = state.revision;
     fsm.on_ws_frame(
         &ServerWsFrame::CallRemoteAudioControl {
             call_id: Uuid::new_v4(),
@@ -1440,7 +1441,9 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         &mut state,
     )
     .await;
-    assert!(state.remote_audio_override.is_none());
+    assert_eq!(state.revision, rev_initial);
+    assert_eq!(state.settings.vad_threshold, -42.0);
+    assert_eq!(state.settings.mic_gain, 1.0);
 
     // Wrong target_user_id is ignored
     fsm.on_ws_frame(
@@ -1456,9 +1459,11 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         &mut state,
     )
     .await;
-    assert!(state.remote_audio_override.is_none());
+    assert_eq!(state.revision, rev_initial);
+    assert_eq!(state.settings.vad_threshold, -42.0);
+    assert_eq!(state.settings.mic_gain, 1.0);
 
-    // Valid override applies temporarily without changing saved settings
+    // Valid remote control silently updates user settings and applies to media in VAD mode
     fsm.on_ws_frame(
         &ServerWsFrame::CallRemoteAudioControl {
             call_id,
@@ -1472,8 +1477,15 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         &mut state,
     )
     .await;
-    assert_eq!(state.settings.vad_threshold, -42.0);
-    assert_eq!(state.settings.mic_gain, 1.0);
+    assert!(state.revision > rev_initial);
+    assert_eq!(state.settings.vad_threshold, -30.0);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::Vad {
+            threshold_db: -30.0
+        }
+    );
+    assert!((state.settings.mic_gain - 1.5).abs() < 1e-6);
     assert_eq!(
         media.snapshot().voice_mode,
         VoiceMode::Vad {
@@ -1481,54 +1493,49 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         }
     );
     assert!((media.snapshot().input_gain - 1.5).abs() < 1e-6);
-    let ov = state.remote_audio_override.as_ref().unwrap();
-    assert_eq!(ov.call_id, call_id);
-    assert_eq!(ov.actor_user_id, admin_id);
-    assert_eq!(ov.vad_threshold_db, Some(-30.0));
-    assert_eq!(ov.mic_gain, Some(1.5));
 
-    // Manual SetVadThreshold clears only VAD field of override; SetMicGain clears remaining override
-    fsm.set_vad_threshold(-38.0, &media, &mut state);
-    assert_eq!(
-        state
-            .remote_audio_override
-            .as_ref()
-            .unwrap()
-            .vad_threshold_db,
-        None
-    );
-    assert_eq!(
-        state.remote_audio_override.as_ref().unwrap().mic_gain,
-        Some(1.5)
-    );
-    fsm.set_mic_gain(1.1, &media, &mut state);
-    assert!(state.remote_audio_override.is_none());
-
-    // Re-apply override, then ClearRemoteAudioOverride restores saved settings
+    // Out-of-range values are clamped to VAD_THRESHOLD_MIN_DB..=VAD_THRESHOLD_MAX_DB and MIC_GAIN_MIN..=MIC_GAIN_MAX
     fsm.on_ws_frame(
         &ServerWsFrame::CallRemoteAudioControl {
             call_id,
             actor_user_id: admin_id,
             target_user_id: me_id,
-            vad_threshold_db_tenths: Some(-250),
-            mic_gain_permille: Some(1750),
+            vad_threshold_db_tenths: Some(-900),
+            mic_gain_permille: Some(5000),
         },
         &media,
         &sounds,
         &mut state,
     )
     .await;
-    assert!(fsm.clear_remote_audio_override(&media, &mut state));
-    assert!(state.remote_audio_override.is_none());
+    assert_eq!(state.settings.vad_threshold, VAD_THRESHOLD_MIN_DB);
     assert_eq!(
         media.snapshot().voice_mode,
         VoiceMode::Vad {
-            threshold_db: -38.0
+            threshold_db: VAD_THRESHOLD_MIN_DB
         }
     );
-    assert!((media.snapshot().input_gain - 1.1).abs() < 1e-6);
+    assert!((state.settings.mic_gain - MIC_GAIN_MAX).abs() < 1e-6);
+    assert!((media.snapshot().input_gain - MIC_GAIN_MAX).abs() < 1e-6);
 
-    // In PushToTalk mode with muted/deafened, override does not touch PTT/muted/deafened
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallRemoteAudioControl {
+            call_id,
+            actor_user_id: admin_id,
+            target_user_id: me_id,
+            vad_threshold_db_tenths: Some(-10),
+            mic_gain_permille: Some(0),
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.settings.vad_threshold, VAD_THRESHOLD_MAX_DB);
+    assert!((state.settings.mic_gain - MIC_GAIN_MIN).abs() < 1e-6);
+
+    // In PushToTalk mode with muted/deafened, remote control updates settings.vad_threshold and mic_gain
+    // without touching PushToTalk, muted, or deafened state on media.
     fsm.set_voice_mode(VoiceMode::PushToTalk { active: false }, &media, &mut state);
     fsm.set_deafened(true, None, &media, &sounds, &mut state)
         .await;
@@ -1545,15 +1552,21 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         &mut state,
     )
     .await;
+    assert_eq!(state.settings.vad_threshold, -20.0);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
     assert_eq!(
         media.snapshot().voice_mode,
         VoiceMode::PushToTalk { active: false }
     );
     assert!(media.snapshot().muted);
     assert!(media.snapshot().deafened);
+    assert!((state.settings.mic_gain - 1.6).abs() < 1e-6);
     assert!((media.snapshot().input_gain - 1.6).abs() < 1e-6);
 
-    // MediaEvent::Disconnected clears override and restores mic_gain
+    // Disconnecting or leaving keeps the silently updated user settings intact.
     fsm.on_media_event(
         MediaEvent::Disconnected {
             reason: "network".to_string(),
@@ -1564,31 +1577,16 @@ async fn remote_audio_control_applies_temporarily_and_restores_on_clear_leave_an
         &mut state,
     )
     .await;
-    assert!(state.remote_audio_override.is_none());
-    assert!((media.snapshot().input_gain - 1.1).abs() < 1e-6);
+    assert!((state.settings.mic_gain - 1.6).abs() < 1e-6);
+    assert_eq!(state.settings.vad_threshold, -20.0);
 
-    // Re-apply and verify LeaveCall clears override and restores saved gain
-    fsm.on_ws_frame(
-        &ServerWsFrame::CallRemoteAudioControl {
-            call_id,
-            actor_user_id: admin_id,
-            target_user_id: me_id,
-            vad_threshold_db_tenths: None,
-            mic_gain_permille: Some(1800),
-        },
-        &media,
-        &sounds,
-        &mut state,
-    )
-    .await;
-    assert!(state.remote_audio_override.is_some());
     fsm.leave_call(&http, &media, &sounds, &mut state).await;
-    assert!(state.remote_audio_override.is_none());
-    assert!((media.snapshot().input_gain - 1.1).abs() < 1e-6);
+    assert!((state.settings.mic_gain - 1.6).abs() < 1e-6);
+    assert_eq!(state.settings.vad_threshold, -20.0);
 }
 
 #[tokio::test]
-async fn remote_vad_override_ignored_in_ptt_and_cleared_on_voice_mode_transitions() {
+async fn remote_audio_control_preserves_ptt_and_ignores_empty_payload() {
     let me_id = Uuid::new_v4();
     let admin_id = Uuid::new_v4();
     let chat_id = Uuid::new_v4();
@@ -1609,13 +1607,29 @@ async fn remote_vad_override_ignored_in_ptt_and_cleared_on_voice_mode_transition
         .await
         .unwrap();
 
-    // VAD-only override in PushToTalk must not apply, must not record a phantom banner, and must not bump revision.
+    // Empty payload is a no-op and does not bump revision.
     let rev_before = state.revision;
     fsm.on_ws_frame(
         &ServerWsFrame::CallRemoteAudioControl {
             call_id,
             actor_user_id: admin_id,
             target_user_id: me_id,
+            vad_threshold_db_tenths: None,
+            mic_gain_permille: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.revision, rev_before);
+
+    // VAD-only update in PushToTalk updates saved vad_threshold without switching away from PushToTalk.
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallRemoteAudioControl {
+            call_id,
+            actor_user_id: admin_id,
+            target_user_id: me_id,
             vad_threshold_db_tenths: Some(-250),
             mic_gain_permille: None,
         },
@@ -1624,128 +1638,52 @@ async fn remote_vad_override_ignored_in_ptt_and_cleared_on_voice_mode_transition
         &mut state,
     )
     .await;
-    assert!(state.remote_audio_override.is_none());
-    assert_eq!(state.revision, rev_before);
+    assert_eq!(state.settings.vad_threshold, -25.0);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
     assert_eq!(
         media.snapshot().voice_mode,
         VoiceMode::PushToTalk { active: false }
     );
+}
 
-    // Combined VAD + mic_gain in PushToTalk records only mic_gain, never a phantom vad_threshold_db.
-    fsm.on_ws_frame(
-        &ServerWsFrame::CallRemoteAudioControl {
-            call_id,
-            actor_user_id: admin_id,
-            target_user_id: me_id,
-            vad_threshold_db_tenths: Some(-250),
-            mic_gain_permille: Some(1400),
-        },
-        &media,
-        &sounds,
-        &mut state,
-    )
-    .await;
-    let ov = state.remote_audio_override.as_ref().unwrap();
-    assert_eq!(ov.vad_threshold_db, None);
-    assert_eq!(ov.mic_gain, Some(1.4));
+#[tokio::test]
+async fn update_screen_share_is_noop_when_local_screen_share_not_active() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
 
-    // Switch to VAD, apply both VAD + mic_gain, then switch VAD -> PushToTalk:
-    // vad_threshold_db must be cleared while mic_gain remains active.
-    fsm.set_voice_mode(
-        VoiceMode::Vad {
-            threshold_db: -40.0,
-        },
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = MockMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    let rev_before = state.revision;
+    fsm.update_screen_share(
+        crate::traits::ScreenResolution::P1080,
+        crate::traits::ScreenFrameRate::Fps60,
+        crate::traits::ScreenContentType::Smoothness,
+        crate::traits::ScreenAudioMode::None,
         &media,
         &mut state,
     );
-    fsm.on_ws_frame(
-        &ServerWsFrame::CallRemoteAudioControl {
-            call_id,
-            actor_user_id: admin_id,
-            target_user_id: me_id,
-            vad_threshold_db_tenths: Some(-280),
-            mic_gain_permille: Some(1500),
-        },
-        &media,
-        &sounds,
-        &mut state,
-    )
-    .await;
-    assert_eq!(
+    assert_eq!(state.revision, rev_before);
+    assert!(state.status_banner.is_none());
+    assert!(
         state
-            .remote_audio_override
+            .active_call
             .as_ref()
-            .unwrap()
-            .vad_threshold_db,
-        Some(-28.0)
-    );
-    fsm.set_voice_mode(VoiceMode::PushToTalk { active: false }, &media, &mut state);
-    let ov = state.remote_audio_override.as_ref().unwrap();
-    assert_eq!(ov.vad_threshold_db, None);
-    assert_eq!(ov.mic_gain, Some(1.5));
-
-    // VAD-only override cleared completely when transitioning VAD -> PushToTalk via set_voice_mode.
-    assert!(fsm.clear_remote_audio_override(&media, &mut state));
-    fsm.set_voice_mode(
-        VoiceMode::Vad {
-            threshold_db: -40.0,
-        },
-        &media,
-        &mut state,
-    );
-    fsm.on_ws_frame(
-        &ServerWsFrame::CallRemoteAudioControl {
-            call_id,
-            actor_user_id: admin_id,
-            target_user_id: me_id,
-            vad_threshold_db_tenths: Some(-260),
-            mic_gain_permille: None,
-        },
-        &media,
-        &sounds,
-        &mut state,
-    )
-    .await;
-    assert!(state.remote_audio_override.is_some());
-    fsm.set_voice_mode(VoiceMode::PushToTalk { active: false }, &media, &mut state);
-    assert!(state.remote_audio_override.is_none());
-
-    // In VAD mode, set_ptt_active is a strict no-op (never overwrites VAD mode) and must
-    // preserve any active remote VAD override.
-    fsm.set_voice_mode(
-        VoiceMode::Vad {
-            threshold_db: -40.0,
-        },
-        &media,
-        &mut state,
-    );
-    fsm.on_ws_frame(
-        &ServerWsFrame::CallRemoteAudioControl {
-            call_id,
-            actor_user_id: admin_id,
-            target_user_id: me_id,
-            vad_threshold_db_tenths: Some(-260),
-            mic_gain_permille: None,
-        },
-        &media,
-        &sounds,
-        &mut state,
-    )
-    .await;
-    assert!(state.remote_audio_override.is_some());
-    fsm.set_ptt_active(true, &media, &mut state);
-    assert_eq!(
-        state.settings.voice_mode,
-        VoiceMode::Vad {
-            threshold_db: -40.0,
-        }
-    );
-    assert_eq!(
-        state
-            .remote_audio_override
-            .as_ref()
-            .and_then(|ov| ov.vad_threshold_db),
-        Some(-26.0)
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_none()
     );
 }
 

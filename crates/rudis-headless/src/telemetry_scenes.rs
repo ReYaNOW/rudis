@@ -5,7 +5,6 @@ use chrono::{TimeZone, Utc};
 use rudis_core::traits::{CallPipelineTelemetry, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, CallParticipantView, ConnectionQuality,
-    RemoteAudioOverrideView,
 };
 use rudis_draw::{DrawList, TextureIds};
 use rudis_proto::{
@@ -223,8 +222,8 @@ pub fn scene_settings_audio_controls() -> UiApp {
     app
 }
 
-/// Active group call with 2 `Joined`, 1 `Left`, and 1 `Declined` participant, an active admin
-/// remote audio override banner, and the self-card microphone gain popover open.
+/// Active group call with 2 `Joined`, 1 `Left`, and 1 `Declined` participant, silently synced
+/// microphone settings, and the self-card microphone gain popover open.
 pub fn scene_call_left_filtered_self_mic() -> UiApp {
     let t = Utc
         .with_ymd_and_hms(2026, 12, 30, 23, 55, 0)
@@ -247,13 +246,6 @@ pub fn scene_call_left_filtered_self_mic() -> UiApp {
         transport: "UDP mux".to_string(),
         ..ConnectionQuality::default()
     };
-    snap.remote_audio_override = Some(RemoteAudioOverrideView {
-        call_id,
-        actor_user_id: Uuid::from_u128(0x09),
-        actor_display_name: "Админ".to_string(),
-        vad_threshold_db: Some(-36.0),
-        mic_gain: Some(1.4),
-    });
     snap.active_call = Some(ActiveCallState {
         call_id,
         chat_id: group_id,

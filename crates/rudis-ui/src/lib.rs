@@ -884,7 +884,13 @@ impl UiApp {
             return actions;
         }
 
-        // Global F1 hotkey opens Settings (Profile tab), closing open overlays first.
+        // In-focus PTT and Mute hotkeys (guarded against text inputs, modals, and key repeat).
+        if self.handle_in_focus_hotkeys(&event, &mut actions) {
+            return actions;
+        }
+
+        // Global F1 hotkey opens Settings (Profile tab), closing open overlays first,
+        // unless Shift/primary/Alt is held or F1 is bound by the user in hotkeys.
         if let UiInputEvent::KeyDown {
             key: KeyCode::F1,
             modifiers,
@@ -892,23 +898,40 @@ impl UiApp {
         } = &event
             && !modifiers.primary()
             && !modifiers.alt
+            && !modifiers.shift
         {
-            if self.resizing_left || self.resizing_right {
-                self.finish_panel_resize(&mut actions);
-                self.hover_resize_left = false;
-                self.hover_resize_right = false;
+            let hotkeys = settings_hotkeys_tab::effective_hotkeys(&self.snapshot.settings);
+            let f1_bound = [
+                hotkeys.push_to_talk.as_ref(),
+                hotkeys.toggle_mute.as_ref(),
+                hotkeys.toggle_deafen.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|b| b.key == HotkeyKey::F1);
+            if !f1_bound {
+                if self.resizing_left || self.resizing_right {
+                    self.finish_panel_resize(&mut actions);
+                    self.hover_resize_left = false;
+                    self.hover_resize_right = false;
+                }
+                self.call_panel
+                    .splitter_mut()
+                    .finish_drag(&mut self.snapshot.settings, &mut actions);
+                self.call_panel.splitter_mut().clear_hover();
+                self.call_panel.dismiss_overlays();
+                self.sidebar.blur_search();
+                self.members_search.close_modal();
+                self.chat_feed.dismiss_overlays();
+                self.settings_modal.set_pointer_pos(self.pointer_pos);
+                let open_actions = self.settings_modal.open_on_tab_animated(
+                    SettingsTab::Profile,
+                    &self.snapshot,
+                    self.viewport,
+                );
+                actions.extend(open_actions);
+                return actions;
             }
-            self.sidebar.blur_search();
-            self.members_search.close_modal();
-            self.chat_feed.dismiss_overlays();
-            self.settings_modal.set_pointer_pos(self.pointer_pos);
-            let open_actions = self.settings_modal.open_on_tab_animated(
-                SettingsTab::Profile,
-                &self.snapshot,
-                self.viewport,
-            );
-            actions.extend(open_actions);
-            return actions;
         }
 
         // Any mouse click outside an open members/search modal clears search jump highlight.
@@ -923,11 +946,6 @@ impl UiApp {
         {
             self.chat_feed.clear_search_highlight();
             actions.push(UiAction::Core(CoreCommand::ClearAroundSeq));
-        }
-
-        // In-focus PTT and Mute hotkeys (guarded against text inputs, modals, and key repeat).
-        if self.handle_in_focus_hotkeys(&event, &mut actions) {
-            return actions;
         }
 
         let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(self.viewport);

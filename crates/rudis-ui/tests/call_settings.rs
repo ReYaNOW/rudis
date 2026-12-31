@@ -9,7 +9,7 @@ use chrono::Utc;
 use rudis_core::traits::{CallPipelineTelemetry, MediaDevice, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
-    ConnectionQuality, CoreCommand, IncomingCallState, RemoteAudioOverrideView, WsConnectionState,
+    ConnectionQuality, CoreCommand, IncomingCallState, WsConnectionState,
 };
 use rudis_draw::{DrawCmd, DrawList, QuadKind, Rect, palette};
 use rudis_media::DecodedRgba;
@@ -1769,18 +1769,11 @@ fn call_panel_filters_left_and_declined_participants() {
 }
 
 #[test]
-fn call_panel_self_card_volume_emits_mic_gain_and_override_reset() {
+fn call_panel_self_card_volume_emits_mic_gain() {
     let mut snap = base_snapshot(false, UserKind::Registered);
     let me_id = Uuid::from_u128(1);
     let call_id = Uuid::from_u128(502);
     snap.settings.mic_gain = 1.25;
-    snap.remote_audio_override = Some(RemoteAudioOverrideView {
-        call_id,
-        actor_user_id: Uuid::from_u128(99),
-        actor_display_name: "Админ".to_string(),
-        vad_threshold_db: Some(-36.0),
-        mic_gain: Some(1.6),
-    });
     snap.active_call = Some(ActiveCallState {
         call_id,
         chat_id: Uuid::from_u128(10),
@@ -1859,21 +1852,6 @@ fn call_panel_self_card_volume_emits_mic_gain_and_override_reset() {
         (gain - 1.5).abs() <= 0.02,
         "expected ~1.5 mic gain, got {gain}"
     );
-
-    // Close popover, then click remote override "Сбросить" -> emits ClearRemoteAudioOverride.
-    let _ = app.handle_event(UiInputEvent::KeyDown {
-        key: KeyCode::Escape,
-        modifiers: Modifiers::default(),
-        physical_key: None,
-    });
-    let reset_btn = app
-        .call_panel()
-        .call_layout()
-        .remote_override_reset_rect
-        .expect("remote override reset button");
-    let (rx, ry) = rect_center(reset_btn);
-    let reset_acts = click_at(&mut app, rx, ry);
-    assert!(reset_acts.contains(&UiAction::Core(CoreCommand::ClearRemoteAudioOverride)));
 }
 
 #[test]

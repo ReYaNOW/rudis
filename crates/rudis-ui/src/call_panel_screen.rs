@@ -353,7 +353,7 @@ pub fn compute_audio_warning_layout(panel_rect: Rect, y: f32, scale: f32) -> (Re
         Rect::new(banner.right() - 8.0 - dismiss_w, btn_y, dismiss_w, btn_h),
         s,
     );
-    let enable_w = if banner.w < 420.0 { 128.0 } else { 164.0 };
+    let enable_w = if banner.w < 420.0 { 128.0 } else { 188.0 };
     let enable = snap_rect(
         Rect::new(
             (dismiss.x - 8.0 - enable_w).max(banner.x + 8.0),

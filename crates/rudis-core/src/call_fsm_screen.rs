@@ -52,7 +52,11 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) {
-        if state.active_call.is_none() {
+        if state
+            .active_call
+            .as_ref()
+            .is_none_or(|active| active.local_screen_share.is_none())
+        {
             return;
         }
         if let Err(err) =

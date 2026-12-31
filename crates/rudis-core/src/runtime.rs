@@ -30,13 +30,15 @@ mod runtime_picker;
 mod runtime_update;
 
 use crate::call_fsm::{
-    CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_audio_gain, sanitize_vad_threshold,
+    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, sanitize_audio_gain,
+    sanitize_vad_threshold,
 };
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::telemetry::{
-    PipelineTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
-    normalize_rtc_error_code, normalize_ws_error_code,
+    PipelineTelemetryTracker, ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL,
+    TelemetryCollector, classify_screen_share_stop_reason, normalize_rtc_error_code,
+    normalize_ws_error_code, screen_audio_fallback_code, screen_share_failed_code,
 };
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
@@ -46,7 +48,7 @@ use crate::traits::{
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, OutboxStatus, RemoteAudioOverrideView, WsConnectionState,
+    CoreCommand, OutboxStatus, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -511,6 +513,7 @@ struct CoreWorker {
     client_log_path: Arc<Mutex<Option<String>>>,
     meta_notify_rx: mpsc::UnboundedReceiver<()>,
     pipeline_tracker: PipelineTelemetryTracker,
+    screen_telemetry: ScreenShareTelemetryTracker,
     last_peer_telemetry_sent: Option<Instant>,
     peer_telemetry_dirty: bool,
     peer_telemetry_retry_deadline: Option<tokio::time::Instant>,
@@ -571,6 +574,7 @@ impl CoreWorker {
             client_log_path: deps.client_log_path,
             meta_notify_rx: deps.meta_notify_rx,
             pipeline_tracker: PipelineTelemetryTracker::new(),
+            screen_telemetry: ScreenShareTelemetryTracker::new(),
             last_peer_telemetry_sent: None,
             peer_telemetry_dirty: false,
             peer_telemetry_retry_deadline: None,
@@ -952,6 +956,7 @@ impl CoreWorker {
 
     fn reset_call_telemetry_runtime_state(&mut self) {
         self.pipeline_tracker.reset();
+        self.screen_telemetry.reset();
         self.render_telemetry.clear();
         self.last_peer_telemetry_sent = None;
         self.peer_telemetry_dirty = false;
@@ -1121,8 +1126,11 @@ impl CoreWorker {
         if let Some(old_id) = prev_call_id
             && current_call_id != Some(old_id)
         {
-            self.screen_sources.clear();
-            self.screen_audio_sources.clear();
+            if !self.screen_sources.is_empty() || !self.screen_audio_sources.is_empty() {
+                self.screen_sources.clear();
+                self.screen_audio_sources.clear();
+                self.devices_dirty = true;
+            }
             self.reset_call_telemetry_runtime_state();
             self.record_call_ended_telemetry(last_quality);
         }
@@ -1225,8 +1233,9 @@ impl CoreWorker {
                     self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
                     if matches!(cf, ServerWsFrame::CallRemoteAudioControl { .. })
                         && self.state.revision != rev_before
-                        && self.state.remote_audio_override.is_some()
                     {
+                        self.persist_settings();
+                        self.peer_telemetry_dirty = true;
                         self.maybe_send_peer_telemetry(true);
                     }
                 }
@@ -1319,6 +1328,7 @@ impl CoreWorker {
             }
             return;
         }
+        let mut pipeline_drop_degrade_code: Option<&'static str> = None;
         let peer_telemetry_trigger = match &mut event {
             MediaEvent::Connected => PeerTelemetryTrigger::Immediate,
             MediaEvent::ConnectionQualityChanged { .. } => PeerTelemetryTrigger::Throttled,
@@ -1329,7 +1339,24 @@ impl CoreWorker {
                     stats.video_render_ms = self.state.call_pipeline_telemetry.video_render_ms;
                 }
                 let call_id = self.state.active_call.as_ref().map(|c| c.call_id);
-                let _ = self.pipeline_tracker.observe(call_id, stats);
+                let (deltas, _) = self.pipeline_tracker.observe(call_id, stats);
+                let local_screen_active = self
+                    .state
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| c.local_screen_share.is_some());
+                if let Some(code) = self
+                    .screen_telemetry
+                    .observe_video_drops(local_screen_active, deltas.video_dropped_frames)
+                {
+                    tracing::warn!(
+                        call_id = ?call_id,
+                        dropped_frames_delta = deltas.video_dropped_frames,
+                        code,
+                        "local screen share degraded: high video frame drops"
+                    );
+                    pipeline_drop_degrade_code = Some(code);
+                }
                 PeerTelemetryTrigger::Throttled
             }
             _ => PeerTelemetryTrigger::None,
@@ -1365,38 +1392,132 @@ impl CoreWorker {
             MediaEvent::Disconnected { .. } => {
                 self.pending_audio_input_rollback = None;
                 self.pending_audio_output_rollback = None;
-                self.screen_sources.clear();
-                self.screen_audio_sources.clear();
+                if !self.screen_sources.is_empty() || !self.screen_audio_sources.is_empty() {
+                    self.screen_sources.clear();
+                    self.screen_audio_sources.clear();
+                    self.devices_dirty = true;
+                }
+                self.screen_telemetry.reset();
             }
             _ => {}
         }
         let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
         let had_active_call = prev_call_id.is_some();
-        if self.state.auth_phase == AuthPhase::Authenticated && self.http.is_some() {
-            match &event {
-                MediaEvent::ConnectionQualityChanged {
-                    rtt_ms,
-                    jitter_ms,
-                    loss_pct,
-                    ..
-                } if had_active_call
+        let local_screen_active = self
+            .state
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.local_screen_share.is_some());
+        let can_record_telemetry = self.state.auth_phase == AuthPhase::Authenticated;
+        if let Some(code) = pipeline_drop_degrade_code
+            && can_record_telemetry
+        {
+            self.record_rtc_error(code);
+        }
+        match &event {
+            MediaEvent::ScreenShareStarted {
+                width,
+                height,
+                fps,
+                audio_active,
+            } => {
+                self.screen_telemetry.reset();
+                tracing::info!(
+                    call_id = ?prev_call_id,
+                    width,
+                    height,
+                    fps,
+                    audio_active,
+                    "local screen share started"
+                );
+            }
+            MediaEvent::ScreenShareUpdated {
+                width,
+                height,
+                fps,
+                audio_active,
+            } => {
+                tracing::info!(
+                    call_id = ?prev_call_id,
+                    width,
+                    height,
+                    fps,
+                    audio_active,
+                    "local screen share updated"
+                );
+            }
+            MediaEvent::ScreenAudioUnavailable { reason } => {
+                let code = screen_audio_fallback_code();
+                tracing::warn!(
+                    call_id = ?prev_call_id,
+                    code,
+                    reason = %reason,
+                    "local screen share audio fallback"
+                );
+                if can_record_telemetry {
+                    self.record_rtc_error(code);
+                }
+            }
+            MediaEvent::ScreenShareStopped { reason } => {
+                self.screen_telemetry.reset();
+                if let Some(code) = classify_screen_share_stop_reason(reason.as_deref()) {
+                    tracing::warn!(
+                        call_id = ?prev_call_id,
+                        code,
+                        reason = ?reason,
+                        "local screen share ended abnormally"
+                    );
+                    if can_record_telemetry {
+                        self.record_rtc_error(code);
+                    }
+                } else {
+                    tracing::info!(
+                        call_id = ?prev_call_id,
+                        reason = ?reason,
+                        "local screen share ended"
+                    );
+                }
+            }
+            MediaEvent::ConnectionQualityChanged {
+                rtt_ms,
+                jitter_ms,
+                loss_pct,
+                screen_bitrate_kbps,
+                ..
+            } => {
+                if can_record_telemetry
+                    && had_active_call
                     && self
                         .telemetry
-                        .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct) =>
+                        .record_call_sample(*rtt_ms, *jitter_ms, *loss_pct)
                 {
                     self.schedule_telemetry_flush();
                 }
-                MediaEvent::Error(err) => {
-                    let code = normalize_rtc_error_code(err);
-                    self.record_rtc_error(code);
-                }
-                MediaEvent::Disconnected { reason }
-                    if had_active_call && reason != "local_leave" =>
+                if let Some(code) = self
+                    .screen_telemetry
+                    .observe_bitrate(local_screen_active, *screen_bitrate_kbps)
                 {
-                    self.record_rtc_error("rtc_worker_disconnected");
+                    tracing::warn!(
+                        call_id = ?prev_call_id,
+                        screen_bitrate_kbps = ?screen_bitrate_kbps,
+                        code,
+                        "local screen share degraded: sustained low bitrate"
+                    );
+                    if can_record_telemetry {
+                        self.record_rtc_error(code);
+                    }
                 }
-                _ => {}
             }
+            MediaEvent::Error(err) if can_record_telemetry => {
+                let code = normalize_rtc_error_code(err);
+                self.record_rtc_error(code);
+            }
+            MediaEvent::Disconnected { reason }
+                if can_record_telemetry && had_active_call && reason != "local_leave" =>
+            {
+                self.record_rtc_error("rtc_worker_disconnected");
+            }
+            _ => {}
         }
 
         let http = self.http.clone();
@@ -2065,34 +2186,18 @@ impl CoreWorker {
                         active: live_active,
                     };
                 }
-                let (vad_changed, voice_mode_kind_changed, mic_gain_changed) =
-                    update_remote_audio_override_for_settings(
-                        &self.state.settings,
-                        &settings,
-                        &mut self.state.remote_audio_override,
-                    );
-                let effective_voice_mode = match settings.voice_mode {
-                    VoiceMode::Vad { threshold_db } => {
-                        let effective_db = self
-                            .state
-                            .remote_audio_override
-                            .as_ref()
-                            .and_then(|ov| ov.vad_threshold_db)
-                            .unwrap_or(threshold_db);
-                        VoiceMode::Vad {
-                            threshold_db: effective_db,
-                        }
-                    }
-                    other => other,
-                };
-                let effective_mic_gain = self
-                    .state
-                    .remote_audio_override
-                    .as_ref()
-                    .and_then(|ov| ov.mic_gain)
-                    .unwrap_or(settings.mic_gain);
-                let _ = self.media.set_voice_mode(effective_voice_mode);
-                let _ = self.media.set_input_gain(effective_mic_gain);
+                let vad_changed = (settings.vad_threshold - self.state.settings.vad_threshold)
+                    .abs()
+                    > f32::EPSILON;
+                let voice_mode_kind_changed = matches!(
+                    (&self.state.settings.voice_mode, &settings.voice_mode),
+                    (VoiceMode::Vad { .. }, VoiceMode::PushToTalk { .. })
+                        | (VoiceMode::PushToTalk { .. }, VoiceMode::Vad { .. })
+                );
+                let mic_gain_changed =
+                    (settings.mic_gain - self.state.settings.mic_gain).abs() > f32::EPSILON;
+                let _ = self.media.set_voice_mode(settings.voice_mode);
+                let _ = self.media.set_input_gain(settings.mic_gain);
                 let _ = self
                     .media
                     .set_master_output_volume(settings.master_output_volume);
@@ -2147,6 +2252,13 @@ impl CoreWorker {
                         let _ = self.media.set_peer_volume(peer_id, gain);
                     }
                 }
+                for &removed_peer_id in self.state.settings.screen_volumes.keys() {
+                    if !settings.screen_volumes.contains_key(&removed_peer_id) {
+                        let _ = self
+                            .media
+                            .set_screen_share_volume(removed_peer_id, DEFAULT_PEER_VOLUME);
+                    }
+                }
                 for (&peer_id, &gain) in &settings.screen_volumes {
                     let _ = self.media.set_screen_share_volume(peer_id, gain);
                 }
@@ -2157,6 +2269,13 @@ impl CoreWorker {
                         }
                         if let Some(&gain) = settings.screen_volumes.get(&participant.user_id) {
                             participant.screen_local_volume = gain;
+                        } else if self
+                            .state
+                            .settings
+                            .screen_volumes
+                            .contains_key(&participant.user_id)
+                        {
+                            participant.screen_local_volume = DEFAULT_PEER_VOLUME;
                         }
                     }
                 }
@@ -2232,7 +2351,6 @@ impl CoreWorker {
             | CoreCommand::SetMicGain(_)
             | CoreCommand::SetMasterOutputVolume(_)
             | CoreCommand::SetPeerVolume { .. }
-            | CoreCommand::ClearRemoteAudioOverride
             | CoreCommand::StartScreenShare(_)
             | CoreCommand::UpdateScreenShare { .. }
             | CoreCommand::StopScreenShare
@@ -2246,17 +2364,13 @@ impl CoreWorker {
                 } else {
                     self.notifications.as_ref()
                 };
-                let had_vad_override = self
-                    .state
-                    .remote_audio_override
-                    .as_ref()
-                    .is_some_and(|ov| ov.vad_threshold_db.is_some());
+                let is_start_screen_share = matches!(cmd, CoreCommand::StartScreenShare(_));
+                let is_stop_screen_share = matches!(cmd, CoreCommand::StopScreenShare);
                 let notify_peer_telemetry = matches!(
                     cmd,
                     CoreCommand::SetVoiceMode(_)
                         | CoreCommand::SetVadThreshold(_)
                         | CoreCommand::SetMicGain(_)
-                        | CoreCommand::ClearRemoteAudioOverride
                 ) || matches!(
                     cmd,
                     CoreCommand::SetPeerVolume { user_id, .. }
@@ -2265,8 +2379,14 @@ impl CoreWorker {
                 if matches!(cmd, CoreCommand::LeaveCall) {
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
-                    self.screen_sources.clear();
-                    self.screen_audio_sources.clear();
+                    if !self.screen_sources.is_empty() || !self.screen_audio_sources.is_empty() {
+                        self.screen_sources.clear();
+                        self.screen_audio_sources.clear();
+                        self.devices_dirty = true;
+                    }
+                }
+                if is_stop_screen_share {
+                    self.screen_telemetry.reset();
                 }
                 let should_persist = self
                     .call_fsm
@@ -2278,17 +2398,28 @@ impl CoreWorker {
                         &mut self.state,
                     )
                     .await;
+                if is_start_screen_share
+                    && self
+                        .state
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.local_screen_share.is_none())
+                {
+                    let code = screen_share_failed_code();
+                    tracing::warn!(
+                        call_id = ?prev_call_id,
+                        code,
+                        "local screen share failed to start"
+                    );
+                    if self.state.auth_phase == AuthPhase::Authenticated && self.http.is_some() {
+                        self.record_rtc_error(code);
+                    }
+                }
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
                 if should_persist {
                     self.persist_settings();
                 }
-                let vad_override_cleared = had_vad_override
-                    && self
-                        .state
-                        .remote_audio_override
-                        .as_ref()
-                        .is_none_or(|ov| ov.vad_threshold_db.is_none());
-                if notify_peer_telemetry || vad_override_cleared {
+                if notify_peer_telemetry {
                     self.maybe_send_peer_telemetry(true);
                 }
                 self.publish_snapshot();
@@ -3179,36 +3310,6 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
     }
 }
 
-fn update_remote_audio_override_for_settings(
-    prev_settings: &ClientSettingsView,
-    next_settings: &ClientSettingsView,
-    remote_audio_override: &mut Option<RemoteAudioOverrideView>,
-) -> (bool, bool, bool) {
-    let vad_changed =
-        (next_settings.vad_threshold - prev_settings.vad_threshold).abs() > f32::EPSILON;
-    let voice_mode_kind_changed = matches!(
-        (&prev_settings.voice_mode, &next_settings.voice_mode),
-        (VoiceMode::Vad { .. }, VoiceMode::PushToTalk { .. })
-            | (VoiceMode::PushToTalk { .. }, VoiceMode::Vad { .. })
-    );
-    let mic_gain_changed = (next_settings.mic_gain - prev_settings.mic_gain).abs() > f32::EPSILON;
-    if let Some(ov) = remote_audio_override.as_mut() {
-        if vad_changed
-            || voice_mode_kind_changed
-            || matches!(next_settings.voice_mode, VoiceMode::PushToTalk { .. })
-        {
-            ov.vad_threshold_db = None;
-        }
-        if mic_gain_changed {
-            ov.mic_gain = None;
-        }
-        if ov.vad_threshold_db.is_none() && ov.mic_gain.is_none() {
-            *remote_audio_override = None;
-        }
-    }
-    (vad_changed, voice_mode_kind_changed, mic_gain_changed)
-}
-
 fn sanitize_settings(settings: &mut ClientSettingsView) {
     let vad = sanitize_vad_threshold(settings.vad_threshold);
     settings.vad_threshold = vad;
@@ -3555,64 +3656,6 @@ mod tests {
                 next: None,
             }
         );
-    }
-
-    #[test]
-    fn update_client_settings_clears_remote_vad_override_on_voice_mode_transitions() {
-        let call_id = Uuid::new_v4();
-        let actor_id = Uuid::new_v4();
-
-        // VAD -> PushToTalk clears vad_threshold_db and preserves mic_gain.
-        let prev = ClientSettingsView {
-            voice_mode: VoiceMode::Vad {
-                threshold_db: -42.0,
-            },
-            vad_threshold: -42.0,
-            mic_gain: 1.0,
-            ..ClientSettingsView::default()
-        };
-        let next_ptt = ClientSettingsView {
-            voice_mode: VoiceMode::PushToTalk { active: false },
-            ..prev.clone()
-        };
-        let mut ov = Some(RemoteAudioOverrideView {
-            call_id,
-            actor_user_id: actor_id,
-            actor_display_name: "Admin".to_owned(),
-            vad_threshold_db: Some(-28.0),
-            mic_gain: Some(1.5),
-        });
-        let (vad_changed, mode_changed, gain_changed) =
-            update_remote_audio_override_for_settings(&prev, &next_ptt, &mut ov);
-        assert!(!vad_changed);
-        assert!(mode_changed);
-        assert!(!gain_changed);
-        assert_eq!(ov.as_ref().unwrap().vad_threshold_db, None);
-        assert_eq!(ov.as_ref().unwrap().mic_gain, Some(1.5));
-
-        // VAD-only override becomes None when switching VAD -> PushToTalk.
-        let mut ov_vad_only = Some(RemoteAudioOverrideView {
-            call_id,
-            actor_user_id: actor_id,
-            actor_display_name: "Admin".to_owned(),
-            vad_threshold_db: Some(-28.0),
-            mic_gain: None,
-        });
-        update_remote_audio_override_for_settings(&prev, &next_ptt, &mut ov_vad_only);
-        assert!(ov_vad_only.is_none());
-
-        // PushToTalk -> VAD also clears any stale vad_threshold_db.
-        let mut ov_stale = Some(RemoteAudioOverrideView {
-            call_id,
-            actor_user_id: actor_id,
-            actor_display_name: "Admin".to_owned(),
-            vad_threshold_db: Some(-28.0),
-            mic_gain: None,
-        });
-        let (_, mode_changed_back, _) =
-            update_remote_audio_override_for_settings(&next_ptt, &prev, &mut ov_stale);
-        assert!(mode_changed_back);
-        assert!(ov_stale.is_none());
     }
 
     fn make_test_worker() -> (CoreWorker, watch::Receiver<AppStateSnapshot>) {
@@ -4259,5 +4302,219 @@ mod tests {
         assert!(!is_seq_in_loaded_window(&msgs, true, true, 10));
         assert!(is_seq_in_loaded_window(&msgs, true, true, 11));
         assert!(!is_seq_in_loaded_window(&msgs, true, true, 12));
+    }
+
+    #[tokio::test]
+    async fn runtime_remote_audio_control_persists_settings_and_marks_peer_telemetry_dirty() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let me_id = Uuid::new_v4();
+        let admin_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        worker.state.me = Some(rudis_proto::UserDto {
+            id: me_id,
+            username: Some("me".to_owned()),
+            display_name: "Me".to_owned(),
+            kind: rudis_proto::UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        });
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id,
+            chat_id,
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        worker
+            .handle_ws_event(WsSyncEvent::Frame(ServerWsFrame::CallRemoteAudioControl {
+                call_id,
+                actor_user_id: admin_id,
+                target_user_id: me_id,
+                vad_threshold_db_tenths: Some(-280),
+                mic_gain_permille: Some(1400),
+            }))
+            .await;
+
+        assert_eq!(worker.state.settings.vad_threshold, -28.0);
+        assert!((worker.state.settings.mic_gain - 1.4).abs() < 1e-6);
+        assert!(worker.peer_telemetry_dirty);
+        let persisted = worker
+            .storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read settings")
+            .expect("settings persisted after CallRemoteAudioControl");
+        let parsed: ClientSettingsView =
+            serde_json::from_slice(&persisted).expect("valid persisted settings json");
+        assert_eq!(parsed.vad_threshold, -28.0);
+        assert!((parsed.mic_gain - 1.4).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn runtime_update_client_settings_resets_removed_screen_volume_to_default() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let peer_id = Uuid::new_v4();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.state.settings.screen_volumes.insert(peer_id, 0.4);
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: vec![crate::ui_contract::CallParticipantView {
+                user_id: peer_id,
+                display_name: "Peer".to_owned(),
+                state: rudis_proto::CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: DEFAULT_PEER_VOLUME,
+                screen_sharing: true,
+                screen_width: 1920,
+                screen_height: 1080,
+                screen_fps: 30,
+                screen_audio_active: true,
+                screen_local_volume: 0.4,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
+            }],
+        });
+
+        let mut next_settings = worker.state.settings.clone();
+        next_settings.screen_volumes.remove(&peer_id);
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(next_settings)),
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert!(!worker.state.settings.screen_volumes.contains_key(&peer_id));
+        assert_eq!(
+            worker
+                .state
+                .active_call
+                .as_ref()
+                .and_then(|c| c.participants.first())
+                .map(|p| p.screen_local_volume),
+            Some(DEFAULT_PEER_VOLUME)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_leave_call_publishes_cleared_screen_sources() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.screen_sources.push(ScreenSourceInfo {
+            id: "mon-1".to_owned(),
+            kind: crate::traits::ScreenSourceKind::Monitor,
+            title: "Primary".to_owned(),
+            app_name: None,
+            pid: None,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        });
+        worker.devices_dirty = true;
+        worker.publish_snapshot();
+        assert_eq!(snapshot_rx.borrow().screen_sources.len(), 1);
+
+        // LeaveCall without an active call still clears cached screen_sources and publishes snapshot.
+        worker
+            .handle_command(CoreCommand::LeaveCall, &mut shutdown_rx)
+            .await;
+        assert!(worker.screen_sources.is_empty());
+        assert!(snapshot_rx.borrow().screen_sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_screen_share_telemetry_records_abnormal_and_ignores_normal_stop() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        worker.state.auth_phase = AuthPhase::Authenticated;
+        worker.telemetry.set_enabled(true);
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: Some(crate::traits::LocalScreenShareState {
+                config: crate::traits::ScreenShareConfig {
+                    source_id: "mon-1".to_owned(),
+                    source_kind: crate::traits::ScreenSourceKind::Monitor,
+                    resolution: crate::traits::ScreenResolution::P1080,
+                    fps: crate::traits::ScreenFrameRate::Fps30,
+                    content_type: crate::traits::ScreenContentType::Smoothness,
+                    audio_mode: crate::traits::ScreenAudioMode::None,
+                },
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                audio_active: true,
+                audio_warning: None,
+                starting: false,
+            }),
+            participants: Vec::new(),
+        });
+
+        // Normal stop emits no RTC error telemetry.
+        worker
+            .handle_media_event(MediaEvent::ScreenShareStopped { reason: None })
+            .await;
+        assert!(worker.telemetry.is_empty());
+
+        // Audio fallback and abnormal stop both emit validated RTC error telemetry.
+        worker
+            .handle_media_event(MediaEvent::ScreenAudioUnavailable {
+                reason: "PipeWire app capture unavailable".to_owned(),
+            })
+            .await;
+        worker
+            .handle_media_event(MediaEvent::ScreenShareStopped {
+                reason: Some("Target window closed".to_owned()),
+            })
+            .await;
+
+        let batch = worker
+            .telemetry
+            .take_batch()
+            .expect("expected screen share telemetry events");
+        assert!(rudis_proto::validate_telemetry_batch(&batch).is_ok());
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(
+            batch.events[0].error_code.as_deref(),
+            Some(screen_audio_fallback_code())
+        );
+        assert!(
+            batch.events[1]
+                .error_code
+                .as_deref()
+                .is_some_and(|c| c.ends_with("screen_window_closed"))
+        );
     }
 }

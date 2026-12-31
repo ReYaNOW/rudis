@@ -45,7 +45,6 @@ use overlay::{
 pub(crate) use overlay::{call_panel_overlay_cursor, call_panel_top_cursor};
 
 const CALL_HEADER_H: f32 = 41.0;
-const OVERRIDE_BANNER_H: f32 = 28.0;
 const CALL_CONTROLS_H: f32 = 53.0;
 const GROUP_BANNER_H: f32 = 48.0;
 const INCOMING_CARD_W: f32 = 348.0;
@@ -88,8 +87,6 @@ pub struct VolumePopoverState {
 pub struct CallPanelLayout {
     pub panel_rect: Rect,
     pub collapse_btn_rect: Rect,
-    pub remote_override_banner_rect: Option<Rect>,
-    pub remote_override_reset_rect: Option<Rect>,
     pub grid_rect: Rect,
     pub focus_bar_rect: Option<Rect>,
     pub focus_grid_btn_rect: Option<Rect>,
@@ -145,7 +142,6 @@ enum CallButton {
     FocusStripToggle,
     AudioWarningEnable,
     AudioWarningDismiss,
-    ResetRemoteOverride,
     Mute,
     Deafen,
     Camera,
@@ -330,8 +326,10 @@ impl CallPanelState {
         self.context_menu = None;
     }
 
-    pub fn has_open_popover(&self) -> bool {
-        self.volume_popover.is_some()
+    pub fn dismiss_overlays(&mut self) {
+        self.volume_popover = None;
+        self.context_menu = None;
+        self.screen_menu_open = false;
     }
 
     pub fn has_open_overlay(&self) -> bool {
@@ -432,10 +430,7 @@ impl CallPanelState {
                 return clamp_call_panel_height_dp(custom_h, center_h).round();
             }
             let max_h = (center_h * 0.44).clamp(180.0, 380.0);
-            let mut preferred: f32 = if center_w >= 800.0 { 300.0 } else { 248.0 };
-            if snapshot.remote_audio_override.is_some() {
-                preferred += OVERRIDE_BANNER_H + 6.0;
-            }
+            let preferred: f32 = if center_w >= 800.0 { 300.0 } else { 248.0 };
             return clamp_call_panel_height_dp(preferred.min(max_h), center_h).round();
         }
         if active_group_banner_summary(snapshot).is_some() {
@@ -843,9 +838,6 @@ impl CallPanelState {
                 CallButton::AudioWarningDismiss => {
                     actions.push(UiAction::Core(CoreCommand::DismissScreenAudioWarning));
                 }
-                CallButton::ResetRemoteOverride => {
-                    actions.push(UiAction::Core(CoreCommand::ClearRemoteAudioOverride));
-                }
                 CallButton::Mute => {
                     actions.push(UiAction::Core(CoreCommand::SetMuted(!call.muted)));
                 }
@@ -1059,7 +1051,15 @@ impl CallPanelState {
                 .iter()
                 .find(|p| p.user_id == menu.user_id && is_visible_call_participant(p))
         {
-            render_call_context_menu(ctx.list, ctx.ts, menu, menu_layout, snapshot, participant, s);
+            render_call_context_menu(
+                ctx.list,
+                ctx.ts,
+                menu,
+                menu_layout,
+                snapshot,
+                participant,
+                s,
+            );
         }
 
         if let Some(incoming) = snapshot.incoming_call.as_ref() {
@@ -1137,28 +1137,7 @@ impl CallPanelState {
                 controls_top
             };
 
-            let grid_y = if snapshot.remote_audio_override.is_some() {
-                let banner_rect = srect(
-                    snapped.x + 14.0,
-                    snapped.y + CALL_HEADER_H + 2.0,
-                    (snapped.w - 28.0).max(120.0),
-                    OVERRIDE_BANNER_H,
-                    s,
-                );
-                let reset_w = 100.0;
-                let reset_rect = srect(
-                    banner_rect.right() - (reset_w + 6.0),
-                    banner_rect.y + 3.0,
-                    reset_w,
-                    22.0,
-                    s,
-                );
-                layout.remote_override_banner_rect = Some(banner_rect);
-                layout.remote_override_reset_rect = Some(reset_rect);
-                banner_rect.bottom() + 6.0
-            } else {
-                snapped.y + CALL_HEADER_H + 4.0
-            };
+            let grid_y = snapped.y + CALL_HEADER_H + 4.0;
             let grid_h = (grid_bottom_limit - grid_y).max(0.0);
             let grid_rect = srect(
                 snapped.x + 14.0,
@@ -1411,10 +1390,6 @@ impl CallPanelState {
                 self.call_layout.audio_warning_dismiss_btn_rect,
                 CallButton::AudioWarningDismiss,
             ),
-            (
-                self.call_layout.remote_override_reset_rect,
-                CallButton::ResetRemoteOverride,
-            ),
             (self.call_layout.mute_btn_rect, CallButton::Mute),
             (self.call_layout.deafen_btn_rect, CallButton::Deafen),
             (self.call_layout.camera_btn_rect, CallButton::Camera),
@@ -1496,12 +1471,6 @@ impl CallPanelState {
         if snapshot.livekit_degraded {
             header_p.push(
                 "   LiveKit: ограничен (degraded)",
-                TextStyle::sans_bold(12.0, palette::WARNING),
-            );
-        }
-        if self.collapsed && snapshot.remote_audio_override.is_some() {
-            header_p.push(
-                "   · микрофон админа",
                 TextStyle::sans_bold(12.0, palette::WARNING),
             );
         }
@@ -1615,14 +1584,9 @@ pub fn is_visible_call_participant(p: &CallParticipantView) -> bool {
     )
 }
 
-/// Returns the effective local microphone gain (`0.0..=2.0`), accounting for an active admin override.
+/// Returns the effective local microphone gain (`0.0..=2.0`).
 pub fn effective_mic_gain(snapshot: &AppStateSnapshot) -> f32 {
-    snapshot
-        .remote_audio_override
-        .as_ref()
-        .and_then(|ov| ov.mic_gain)
-        .unwrap_or(snapshot.settings.mic_gain)
-        .clamp(0.0, 2.0)
+    snapshot.settings.mic_gain.clamp(0.0, 2.0)
 }
 
 /// Formats the group call banner title using only currently joined participants.

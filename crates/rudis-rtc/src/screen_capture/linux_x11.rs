@@ -78,6 +78,50 @@ fn resolve_monitor<'a>(
     }
 }
 
+/// Observed X11 window state or protocol error when probing/capturing a window.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X11WindowProbe {
+    /// Window is mapped and viewable (`MapState::VIEWABLE`).
+    Viewable,
+    /// Window exists but is minimized, hidden, or on another desktop (`MapState::UNMAPPED`/`UNVIEWABLE`).
+    Unmapped,
+    /// Window or drawable was destroyed (`BadWindow`/`BadDrawable`) or X11 connection failed.
+    Destroyed,
+    /// Transient X11 protocol error (e.g. `BadMatch` during resize/unmap race).
+    TransientError,
+}
+
+/// Action to take for a single X11 window capture tick.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X11WindowCaptureAction {
+    /// Proceed to capture window pixels.
+    Capture,
+    /// Skip this frame transiently without terminating the screen share.
+    SkipFrame,
+    /// Terminate the screen share because the window was destroyed or connection failed.
+    CloseSession,
+}
+
+/// Classify an X11 window probe result into capture, transient frame skip, or session close.
+///
+/// Minimizing a window or switching virtual desktops leaves the window alive with
+/// `MapState::UNMAPPED`/`UNVIEWABLE`, which must skip frames transiently rather than ending
+/// the share. Only `BadWindow`/`BadDrawable` (window destroyed) or a lost X11 connection
+/// closes the capture session.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn classify_x11_window_probe(probe: X11WindowProbe) -> X11WindowCaptureAction {
+    match probe {
+        X11WindowProbe::Viewable => X11WindowCaptureAction::Capture,
+        X11WindowProbe::Unmapped | X11WindowProbe::TransientError => {
+            X11WindowCaptureAction::SkipFrame
+        }
+        X11WindowProbe::Destroyed => X11WindowCaptureAction::CloseSession,
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::fs::{File, OpenOptions};
@@ -101,8 +145,9 @@ mod imp {
     use x11rb::rust_connection::RustConnection;
 
     use super::{
-        MonitorRect, X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, parse_x11_target_id,
-        resolve_monitor, should_disable_shm,
+        MonitorRect, X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, X11WindowCaptureAction,
+        X11WindowProbe, classify_x11_window_probe, parse_x11_target_id, resolve_monitor,
+        should_disable_shm,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, ScreenAudioPacket, ScreenCaptureError,
@@ -551,6 +596,121 @@ mod imp {
         ))
     }
 
+    fn probe_from_reply_error(err: &x11rb::errors::ReplyError) -> X11WindowProbe {
+        match err {
+            x11rb::errors::ReplyError::X11Error(x11_err) => match x11_err.error_kind {
+                x11rb::protocol::ErrorKind::Window | x11rb::protocol::ErrorKind::Drawable => {
+                    X11WindowProbe::Destroyed
+                }
+                _ => X11WindowProbe::TransientError,
+            },
+            x11rb::errors::ReplyError::ConnectionError(_) => X11WindowProbe::Destroyed,
+        }
+    }
+
+    fn probe_window_state(conn: &RustConnection, xid: Window) -> X11WindowProbe {
+        let Ok(cookie) = conn.get_window_attributes(xid) else {
+            return X11WindowProbe::Destroyed;
+        };
+        match cookie.reply() {
+            Ok(attr) if attr.map_state == MapState::VIEWABLE => X11WindowProbe::Viewable,
+            Ok(_) => X11WindowProbe::Unmapped,
+            Err(err) => probe_from_reply_error(&err),
+        }
+    }
+
+    struct WindowCaptureBuffers<'a> {
+        composite_pixmap: &'a mut Option<(u32, u16, u16)>,
+        shm_buf: &'a mut Option<ShmCaptureBuffer>,
+        shm_disabled: &'a mut bool,
+        rgba_scratch: &'a mut Vec<u8>,
+    }
+
+    fn capture_window_frame(
+        conn: &RustConnection,
+        xid: Window,
+        redirected_window: Option<Window>,
+        buffers: &mut WindowCaptureBuffers<'_>,
+    ) -> Result<(bool, u32, u32), String> {
+        match classify_x11_window_probe(probe_window_state(conn, xid)) {
+            X11WindowCaptureAction::Capture => {}
+            X11WindowCaptureAction::SkipFrame => {
+                if let Some((old_pm, _, _)) = buffers.composite_pixmap.take() {
+                    let _ = conn.free_pixmap(old_pm);
+                }
+                return Ok((false, 0, 0));
+            }
+            X11WindowCaptureAction::CloseSession => {
+                return Err("Окно закрыто".to_string());
+            }
+        }
+
+        let geom_cookie = conn
+            .get_geometry(xid)
+            .map_err(|_| "Окно закрыто".to_string())?;
+        let geom = match geom_cookie.reply() {
+            Ok(g) => g,
+            Err(err) => match classify_x11_window_probe(probe_from_reply_error(&err)) {
+                X11WindowCaptureAction::CloseSession => return Err("Окно закрыто".to_string()),
+                X11WindowCaptureAction::SkipFrame | X11WindowCaptureAction::Capture => {
+                    return Ok((false, 0, 0));
+                }
+            },
+        };
+        if geom.width == 0 || geom.height == 0 {
+            return Ok((false, 0, 0));
+        }
+
+        // Recreate named Composite pixmap whenever window is resized or first captured.
+        let need_new_pixmap = buffers
+            .composite_pixmap
+            .is_none_or(|(_, pw, ph)| pw != geom.width || ph != geom.height);
+        if need_new_pixmap {
+            if let Some((old_pm, _, _)) = buffers.composite_pixmap.take() {
+                let _ = conn.free_pixmap(old_pm);
+            }
+            if redirected_window.is_some()
+                && let Ok(pm_id) = conn.generate_id()
+                && composite::name_window_pixmap(conn, xid, pm_id)
+                    .and_then(|c| {
+                        c.check()
+                            .map_err(|_| x11rb::errors::ConnectionError::UnknownError)
+                    })
+                    .is_ok()
+            {
+                *buffers.composite_pixmap = Some((pm_id, geom.width, geom.height));
+            }
+        }
+
+        let drawable = buffers.composite_pixmap.map_or(xid, |(pm, _, _)| pm);
+        let res = capture_drawable_pixels(
+            conn,
+            drawable,
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: geom.width,
+                height: geom.height,
+            },
+            buffers.shm_buf,
+            buffers.shm_disabled,
+            buffers.rgba_scratch,
+        );
+        if res.is_err() {
+            if let Some((old_pm, _, _)) = buffers.composite_pixmap.take() {
+                let _ = conn.free_pixmap(old_pm);
+                return Ok((false, u32::from(geom.width), u32::from(geom.height)));
+            }
+            return match classify_x11_window_probe(probe_window_state(conn, xid)) {
+                X11WindowCaptureAction::CloseSession => Err("Окно закрыто".to_string()),
+                X11WindowCaptureAction::SkipFrame | X11WindowCaptureAction::Capture => {
+                    Ok((false, u32::from(geom.width), u32::from(geom.height)))
+                }
+            };
+        }
+        res.map(|ok| (ok, u32::from(geom.width), u32::from(geom.height)))
+    }
+
     fn run_x11_capture_loop(
         target: X11TargetId,
         video_state: Arc<SharedVideoState>,
@@ -656,71 +816,13 @@ mod imp {
                     }
                 }
                 X11TargetId::Window { xid } => {
-                    // Check window visibility/unmap/destroy and current size (resize handling).
-                    let viewable = conn
-                        .get_window_attributes(*xid)
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .is_some_and(|a| a.map_state == MapState::VIEWABLE);
-                    if !viewable {
-                        video_state.mark_closed("Окно закрыто".to_string());
-                        break;
-                    }
-                    let Ok(geom) = conn.get_geometry(*xid).and_then(|c| {
-                        c.reply()
-                            .map_err(|_| x11rb::errors::ConnectionError::UnknownError)
-                    }) else {
-                        video_state.mark_closed("Окно закрыто".to_string());
-                        break;
+                    let mut buffers = WindowCaptureBuffers {
+                        composite_pixmap: &mut composite_pixmap,
+                        shm_buf: &mut shm_buf,
+                        shm_disabled: &mut shm_disabled,
+                        rgba_scratch: &mut rgba_scratch,
                     };
-                    if geom.width == 0 || geom.height == 0 {
-                        thread::sleep(Duration::from_millis(16));
-                        continue;
-                    }
-
-                    // Recreate named Composite pixmap whenever window is resized or first captured.
-                    let need_new_pixmap = composite_pixmap
-                        .is_none_or(|(_, pw, ph)| pw != geom.width || ph != geom.height);
-                    if need_new_pixmap {
-                        if let Some((old_pm, _, _)) = composite_pixmap.take() {
-                            let _ = conn.free_pixmap(old_pm);
-                        }
-                        if redirected_window.is_some()
-                            && let Ok(pm_id) = conn.generate_id()
-                            && composite::name_window_pixmap(&conn, *xid, pm_id)
-                                .and_then(|c| {
-                                    c.check()
-                                        .map_err(|_| x11rb::errors::ConnectionError::UnknownError)
-                                })
-                                .is_ok()
-                        {
-                            composite_pixmap = Some((pm_id, geom.width, geom.height));
-                        }
-                    }
-
-                    let drawable = composite_pixmap.map_or(*xid, |(pm, _, _)| pm);
-                    let res = capture_drawable_pixels(
-                        &conn,
-                        drawable,
-                        CaptureRect {
-                            x: 0,
-                            y: 0,
-                            width: geom.width,
-                            height: geom.height,
-                        },
-                        &mut shm_buf,
-                        &mut shm_disabled,
-                        &mut rgba_scratch,
-                    );
-                    if res.is_err() && composite_pixmap.is_some() {
-                        // Window may have been resized mid-capture; drop stale pixmap and retry next tick.
-                        if let Some((old_pm, _, _)) = composite_pixmap.take() {
-                            let _ = conn.free_pixmap(old_pm);
-                        }
-                        Ok((false, u32::from(geom.width), u32::from(geom.height)))
-                    } else {
-                        res.map(|ok| (ok, u32::from(geom.width), u32::from(geom.height)))
-                    }
+                    capture_window_frame(&conn, *xid, redirected_window, &mut buffers)
                 }
             };
 
@@ -915,7 +1017,10 @@ pub use imp::{X11ScreenCapture, list_video_sources};
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorRect, resolve_monitor, should_disable_shm};
+    use super::{
+        MonitorRect, X11WindowCaptureAction, X11WindowProbe, classify_x11_window_probe,
+        resolve_monitor, should_disable_shm,
+    };
 
     fn sample_monitor(index: usize, name: &str, x: i16) -> MonitorRect {
         MonitorRect {
@@ -976,5 +1081,25 @@ mod tests {
     fn shm_stays_enabled_without_shm_failure() {
         assert!(!should_disable_shm(false, false, true));
         assert!(!should_disable_shm(false, false, false));
+    }
+
+    #[test]
+    fn classify_x11_window_probe_skips_unmapped_and_closes_destroyed() {
+        assert_eq!(
+            classify_x11_window_probe(X11WindowProbe::Viewable),
+            X11WindowCaptureAction::Capture
+        );
+        assert_eq!(
+            classify_x11_window_probe(X11WindowProbe::Unmapped),
+            X11WindowCaptureAction::SkipFrame
+        );
+        assert_eq!(
+            classify_x11_window_probe(X11WindowProbe::TransientError),
+            X11WindowCaptureAction::SkipFrame
+        );
+        assert_eq!(
+            classify_x11_window_probe(X11WindowProbe::Destroyed),
+            X11WindowCaptureAction::CloseSession
+        );
     }
 }

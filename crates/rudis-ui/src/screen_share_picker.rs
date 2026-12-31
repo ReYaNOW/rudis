@@ -716,9 +716,9 @@ impl ScreenSharePickerModal {
             if is_portal {
                 l.portal_card_rect = srect(ix, cy, iw, PORTAL_CARD_H, s);
                 l.refresh_sources_rect = srect(
-                    l.portal_card_rect.right() - 116.0,
+                    l.portal_card_rect.right() - 136.0,
                     l.portal_card_rect.y + (PORTAL_CARD_H - 30.0) * 0.5,
-                    104.0,
+                    124.0,
                     30.0,
                     s,
                 );
@@ -726,7 +726,7 @@ impl ScreenSharePickerModal {
             } else {
                 l.tab_windows_rect = srect(ix, cy, 104.0, TAB_ROW_H, s);
                 l.tab_monitors_rect = srect(ix + 112.0, cy, 104.0, TAB_ROW_H, s);
-                l.refresh_sources_rect = srect(ix + iw - 112.0, cy, 112.0, TAB_ROW_H, s);
+                l.refresh_sources_rect = srect(ix + iw - 124.0, cy, 124.0, TAB_ROW_H, s);
                 cy = snap_dp(cy + TAB_ROW_H + 8.0, s);
 
                 let list_rect = srect(ix, cy, iw, SOURCE_LIST_H, s);
@@ -785,7 +785,7 @@ impl ScreenSharePickerModal {
         l.content_clarity_rect = srect(ix + ct_half + 6.0, ct_y, iw - ct_half - 6.0, SEGMENT_H, s);
         cy = snap_dp(ct_y + SEGMENT_H + 6.0 + HINT_H + SECTION_GAP, s);
 
-        l.audio_refresh_rect = srect(ix + iw - 104.0, cy - 3.0, 104.0, 24.0, s);
+        l.audio_refresh_rect = srect(ix + iw - 124.0, cy - 3.0, 124.0, 24.0, s);
         let dd_y = snap_dp(cy + LABEL_H + 6.0, s);
         l.audio_dropdown_rect = srect(ix, dd_y, iw, DROPDOWN_H, s);
         if show_echo {

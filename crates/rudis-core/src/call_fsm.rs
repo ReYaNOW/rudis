@@ -13,7 +13,8 @@ use rudis_proto::CallParticipantDto;
 use rudis_proto::{
     ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallStatus, CallSummaryDto, ErrorCode,
     MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame, StartCallRequest, StartCallResponse,
-    UpdateCallStateRequest, mic_gain_permille_to_f32, vad_tenths_to_db,
+    UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32,
+    vad_tenths_to_db,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -26,9 +27,7 @@ use crate::traits::{
 };
 #[cfg(test)]
 use crate::ui_contract::CallParticipantView;
-use crate::ui_contract::{
-    ActiveCallState, ConnectionQuality, CoreCommand, IncomingCallState, RemoteAudioOverrideView,
-};
+use crate::ui_contract::{ActiveCallState, ConnectionQuality, CoreCommand, IncomingCallState};
 
 /// Default incoming DM ringtone timeout (45 seconds, matching server reconciler §4.3.11).
 pub const DEFAULT_RINGING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -592,86 +591,48 @@ impl CallFsm {
             }
             ServerWsFrame::CallRemoteAudioControl {
                 call_id,
-                actor_user_id,
+                actor_user_id: _,
                 target_user_id,
                 vad_threshold_db_tenths,
                 mic_gain_permille,
             } => {
-                let Some(chat_id) = state
+                if !state
                     .active_call
                     .as_ref()
-                    .filter(|act| act.call_id == *call_id)
-                    .map(|act| act.chat_id)
-                else {
+                    .is_some_and(|act| act.call_id == *call_id)
+                {
                     return;
-                };
+                }
                 if state.me.as_ref().is_none_or(|me| me.id != *target_user_id) {
                     return;
                 }
-                let vad_db = vad_threshold_db_tenths.and_then(|tenths| {
-                    let parsed = vad_tenths_to_db(tenths);
-                    if parsed.is_none() {
-                        tracing::warn!(
-                            %call_id,
-                            tenths,
-                            "ignoring out-of-range remote VAD threshold override"
-                        );
-                    }
-                    parsed
+                let vad_db = vad_threshold_db_tenths.map(|tenths| {
+                    (f32::from(tenths) / 10.0).clamp(VAD_THRESHOLD_MIN_DB, VAD_THRESHOLD_MAX_DB)
                 });
-                let mic_gain = mic_gain_permille.and_then(|permille| {
-                    let parsed = mic_gain_permille_to_f32(permille);
-                    if parsed.is_none() {
-                        tracing::warn!(
-                            %call_id,
-                            permille,
-                            "ignoring out-of-range remote mic gain override"
-                        );
-                    }
-                    parsed
+                let mic_gain = mic_gain_permille.map(|permille| {
+                    (f32::from(permille) / 1000.0).clamp(MIC_GAIN_MIN, MIC_GAIN_MAX)
                 });
-
-                // Apply temporarily to current call media only; never mutate persisted settings
-                // and never touch PushToTalk, muted, or deafened state.
-                let is_vad_mode = matches!(state.settings.voice_mode, VoiceMode::Vad { .. });
-                let applied_vad =
-                    vad_db.filter(|_| is_vad_mode).and_then(|threshold_db| {
-                        match media.set_voice_mode(VoiceMode::Vad { threshold_db }) {
-                            Ok(()) => Some(threshold_db),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed to apply remote VAD override");
-                                None
-                            }
-                        }
-                    });
-                let applied_gain = mic_gain.and_then(|gain| match media.set_input_gain(gain) {
-                    Ok(()) => Some(gain),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to apply remote mic gain override");
-                        None
-                    }
-                });
-                if applied_vad.is_none() && applied_gain.is_none() {
+                if vad_db.is_none() && mic_gain.is_none() {
                     return;
                 }
 
-                let prev = state
-                    .remote_audio_override
-                    .as_ref()
-                    .filter(|ov| ov.call_id == *call_id);
-                let merged_vad = applied_vad.or_else(|| {
-                    prev.and_then(|ov| ov.vad_threshold_db)
-                        .filter(|_| is_vad_mode)
-                });
-                let merged_gain = applied_gain.or_else(|| prev.and_then(|ov| ov.mic_gain));
-                let actor_display_name = resolve_actor_display_name(*actor_user_id, chat_id, state);
-                state.remote_audio_override = Some(RemoteAudioOverrideView {
-                    call_id: *call_id,
-                    actor_user_id: *actor_user_id,
-                    actor_display_name,
-                    vad_threshold_db: merged_vad,
-                    mic_gain: merged_gain,
-                });
+                if let Some(threshold_db) = vad_db {
+                    state.settings.vad_threshold = threshold_db;
+                    if matches!(state.settings.voice_mode, VoiceMode::Vad { .. }) {
+                        let mode = VoiceMode::Vad { threshold_db };
+                        state.settings.voice_mode = mode;
+                        if let Err(err) = media.set_voice_mode(mode) {
+                            tracing::warn!(error = %err, "failed to apply remote VAD setting");
+                        }
+                    }
+                }
+                if let Some(gain) = mic_gain {
+                    state.settings.mic_gain = gain;
+                    if let Err(err) = media.set_input_gain(gain) {
+                        tracing::warn!(error = %err, "failed to apply remote mic gain setting");
+                    }
+                }
+
                 state.refresh_active_call_participant_telemetry(std::time::Instant::now());
                 state.bump_revision();
             }
@@ -714,7 +675,6 @@ impl CallFsm {
             }
             MediaEvent::Disconnected { reason } => {
                 self.clear_screen_share_state(state);
-                let _ = self.clear_remote_audio_override_and_restore(media, state);
                 if state.active_call.is_some() {
                     if reason == "local_leave" {
                         if let Some(active) = state.active_call.as_mut() {
@@ -1008,7 +968,6 @@ impl CallFsm {
             }
             VoiceMode::PushToTalk { active } => VoiceMode::PushToTalk { active },
         };
-        clear_override_vad(state);
         state.settings.voice_mode = sanitized;
         if let Err(err) = media.set_voice_mode(sanitized) {
             state.set_status_banner(Some(format!("Failed to update voice mode: {err}")));
@@ -1026,7 +985,6 @@ impl CallFsm {
     ) {
         let db = sanitize_vad_threshold(threshold_db);
         state.settings.vad_threshold = db;
-        clear_override_vad(state);
         if matches!(state.settings.voice_mode, VoiceMode::Vad { .. }) {
             let mode = VoiceMode::Vad { threshold_db: db };
             state.settings.voice_mode = mode;
@@ -1046,7 +1004,6 @@ impl CallFsm {
             return;
         }
         let mode = VoiceMode::PushToTalk { active };
-        clear_override_vad(state);
         state.settings.voice_mode = mode;
         if let Err(err) = media.set_voice_mode(mode) {
             state.set_status_banner(Some(format!("Failed to update PTT state: {err}")));
@@ -1064,7 +1021,6 @@ impl CallFsm {
     ) -> f32 {
         let sanitized = sanitize_audio_gain(gain);
         state.settings.mic_gain = sanitized;
-        clear_override_mic_gain(state);
         if let Err(err) = media.set_input_gain(sanitized) {
             state.set_status_banner(Some(format!("Failed to update microphone gain: {err}")));
         }
@@ -1083,23 +1039,12 @@ impl CallFsm {
         let sanitized = sanitize_audio_gain(gain);
         state.settings.master_output_volume = sanitized;
         if let Err(err) = media.set_master_output_volume(sanitized) {
-            state.set_status_banner(Some(format!("Failed to update master output volume: {err}")));
+            state.set_status_banner(Some(format!(
+                "Failed to update master output volume: {err}"
+            )));
         }
         state.bump_revision();
         sanitized
-    }
-
-    /// Clears any active remote audio override and restores saved local VAD/gain to [`MediaEngine`].
-    pub fn clear_remote_audio_override(
-        &mut self,
-        media: &dyn MediaEngine,
-        state: &mut AppState,
-    ) -> bool {
-        let cleared = self.clear_remote_audio_override_and_restore(media, state);
-        if cleared {
-            state.bump_revision();
-        }
-        cleared
     }
 
     /// Sets per-peer playback volume gain, strictly clamped to `0.0..=2.0`.
@@ -1152,7 +1097,6 @@ impl CallFsm {
             let _ = media.leave_room().await;
         }
         reset_ptt_if_active(state, media);
-        let _ = self.clear_remote_audio_override_and_restore(media, state);
         let _ = media.stop_mic_test();
         let _ = media.stop_camera_preview();
         state.mic_test_active = false;
@@ -1277,10 +1221,6 @@ impl CallFsm {
             | CoreCommand::DismissScreenAudioWarning
             | CoreCommand::SetScreenShareVolume { .. }
             | CoreCommand::ForcePttRelease => self.dispatch_screen_command(command, media, state),
-            CoreCommand::ClearRemoteAudioOverride => {
-                self.clear_remote_audio_override(media, state);
-                false
-            }
             _ => false,
         }
     }
@@ -1308,7 +1248,6 @@ impl CallFsm {
         self.token_refresh_deadline = None;
         let _ = media.leave_room().await;
         reset_ptt_if_active(state, media);
-        let _ = self.clear_remote_audio_override_and_restore(media, state);
         let _ = http.leave_call(active.call_id).await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
@@ -1356,7 +1295,6 @@ impl CallFsm {
         }
 
         // Apply persistent user mute/deafen preferences, voice mode, gains, and per-peer volumes.
-        state.remote_audio_override = None;
         state.peer_telemetry.clear();
         state.call_pipeline_telemetry = CallPipelineTelemetry::default();
         let initial_deafened = state.local_deafened;
@@ -1489,7 +1427,6 @@ impl CallFsm {
         self.remote_screen_audio.clear();
         let had_active = state.active_call.take().is_some();
         reset_ptt_if_active(state, media);
-        let _ = self.clear_remote_audio_override_and_restore(media, state);
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         state.call_pipeline_telemetry = CallPipelineTelemetry::default();
@@ -1498,30 +1435,6 @@ impl CallFsm {
             notifications.play_call_leave_sound();
         }
         state.bump_revision();
-    }
-
-    fn clear_remote_audio_override_and_restore(
-        &self,
-        media: &dyn MediaEngine,
-        state: &mut AppState,
-    ) -> bool {
-        let Some(prev) = state.remote_audio_override.take() else {
-            return false;
-        };
-        if prev.vad_threshold_db.is_some()
-            && matches!(state.settings.voice_mode, VoiceMode::Vad { .. })
-        {
-            let saved_vad = sanitize_vad_threshold(state.settings.vad_threshold);
-            let _ = media.set_voice_mode(VoiceMode::Vad {
-                threshold_db: saved_vad,
-            });
-        }
-        if prev.mic_gain.is_some() {
-            let saved_gain = sanitize_audio_gain(state.settings.mic_gain);
-            let _ = media.set_input_gain(saved_gain);
-        }
-        state.refresh_active_call_participant_telemetry(std::time::Instant::now());
-        true
     }
 
     fn apply_audio_level(
@@ -1675,50 +1588,6 @@ fn set_participant_speaking(state: &mut AppState, user_id: Uuid, speaking: bool)
 
 #[path = "call_fsm_screen.rs"]
 mod screen;
-
-fn clear_override_vad(state: &mut AppState) {
-    if let Some(ov) = state.remote_audio_override.as_mut() {
-        ov.vad_threshold_db = None;
-        if ov.mic_gain.is_none() {
-            state.remote_audio_override = None;
-        }
-    }
-}
-
-fn clear_override_mic_gain(state: &mut AppState) {
-    if let Some(ov) = state.remote_audio_override.as_mut() {
-        ov.mic_gain = None;
-        if ov.vad_threshold_db.is_none() {
-            state.remote_audio_override = None;
-        }
-    }
-}
-
-fn resolve_actor_display_name(user_id: Uuid, chat_id: Uuid, state: &AppState) -> String {
-    if let Some(active) = state.active_call.as_ref()
-        && let Some(participant) = active.participants.iter().find(|p| p.user_id == user_id)
-        && !participant.display_name.trim().is_empty()
-    {
-        return participant.display_name.clone();
-    }
-    if let Some(me) = state.me.as_ref()
-        && me.id == user_id
-    {
-        return me.display_name.clone();
-    }
-    if let Some(members) = state.chat_members.get(&chat_id)
-        && let Some(member) = members.iter().find(|m| m.user_id == user_id)
-    {
-        return member.display_name.clone();
-    }
-    if let Some(user) = state.directory_users.iter().find(|u| u.id == user_id) {
-        return user.display_name.clone();
-    }
-    if let Some(user) = state.admin_users.iter().find(|u| u.id == user_id) {
-        return user.display_name.clone();
-    }
-    "Администратор".to_string()
-}
 
 #[cfg(test)]
 #[path = "call_fsm_tests.rs"]

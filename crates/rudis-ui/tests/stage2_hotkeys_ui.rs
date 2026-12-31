@@ -1234,3 +1234,171 @@ fn in_focus_ptt_releases_on_modifiers_changed_when_modifier_dropped() {
         vec![UiAction::Core(CoreCommand::SetPttActive(false))]
     );
 }
+
+#[test]
+fn f1_respects_user_hotkey_binding_and_shift_and_closes_call_overlays() {
+    let mut snap = base_snapshot();
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: None,
+        toggle_mute: Some(HotkeyBinding {
+            key: HotkeyKey::F1,
+            modifiers: ModifierSet::default(),
+        }),
+        toggle_deafen: None,
+    });
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(505),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        local_screen_share: None,
+        participants: Vec::new(),
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // 1. When F1 is bound in hotkeys, pressing F1 dispatches the hotkey and does NOT open Settings.
+    let bound_actions = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::F1,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::F1),
+    });
+    assert!(
+        !app.settings_modal().is_open(),
+        "F1 bound in hotkeys must not open Settings"
+    );
+    assert!(
+        bound_actions.contains(&UiAction::Core(CoreCommand::SetMuted(true))),
+        "F1 bound to toggle_mute must dispatch SetMuted(true), got {bound_actions:?}"
+    );
+    let _ = app.handle_event(UiInputEvent::KeyUp {
+        key: KeyCode::F1,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::F1),
+    });
+
+    // Even outside a call (when in-focus hotkey does not fire), bound F1 must not open Settings.
+    snap.active_call = None;
+    app.apply_snapshot(snap.clone());
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::F1,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::F1),
+    });
+    assert!(
+        !app.settings_modal().is_open(),
+        "F1 bound in hotkeys must not open Settings outside a call"
+    );
+
+    // 2. Unbind F1: Shift+F1 must NOT open Settings.
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: None,
+        toggle_mute: None,
+        toggle_deafen: None,
+    });
+    app.apply_snapshot(snap);
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::F1,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::F1),
+    });
+    assert!(
+        !app.settings_modal().is_open(),
+        "Shift+F1 must not open Settings"
+    );
+
+    // 3. Free F1 without modifiers opens Settings and closes open call_panel overlays.
+    app.call_panel_mut()
+        .open_context_menu(Uuid::from_u128(1), (200.0, 200.0));
+    assert!(app.call_panel().has_open_overlay());
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::F1,
+        modifiers: Modifiers::default(),
+        physical_key: Some(HotkeyKey::F1),
+    });
+    assert!(
+        app.settings_modal().is_open(),
+        "unbound F1 without modifiers must open Settings"
+    );
+    assert!(
+        !app.call_panel().has_open_overlay(),
+        "opening Settings via F1 must dismiss open call_panel overlays"
+    );
+}
+
+#[test]
+fn audio_tab_displays_ptt_duplicate_warning_without_overlap() {
+    let mut snap = base_snapshot();
+    snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+    snap.settings.hotkeys = Some(GlobalHotkeysConfig {
+        push_to_talk: Some(HotkeyBinding {
+            key: HotkeyKey::KeyV,
+            modifiers: ModifierSet::default(),
+        }),
+        toggle_mute: Some(HotkeyBinding {
+            key: HotkeyKey::KeyM,
+            modifiers: ModifierSet {
+                ctrl: true,
+                ..ModifierSet::default()
+            },
+        }),
+        toggle_deafen: None,
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    let _ = render_once(&mut app);
+    let mic_y_before = app
+        .settings_modal()
+        .layout()
+        .mic_test_rect
+        .expect("mic_test_rect before warning")
+        .y;
+
+    // Click PTT capture button and press Ctrl+M (already bound to ToggleMute) -> sets warning.
+    let ptt_btn = app
+        .settings_modal()
+        .layout()
+        .ptt_capture_rect
+        .expect("ptt_capture_rect");
+    let (px, py) = rect_center(ptt_btn);
+    let _ = click_at(&mut app, px, py);
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::M,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: Some(HotkeyKey::KeyM),
+    });
+    assert!(
+        app.settings_modal().hotkey_duplicate_warning.is_some(),
+        "duplicate PTT capture on AudioVideo tab must set hotkey_duplicate_warning"
+    );
+
+    let _ = render_once(&mut app);
+    let mic_y_after = app
+        .settings_modal()
+        .layout()
+        .mic_test_rect
+        .expect("mic_test_rect after warning")
+        .y;
+    assert!(
+        mic_y_after > mic_y_before + 30.0,
+        "mic_test_rect must shift down to make room for duplicate warning banner ({mic_y_before} -> {mic_y_after})"
+    );
+}
