@@ -924,3 +924,125 @@ async fn call_fsm_global_mute_and_deafen_work_before_and_during_call_with_single
     assert!(!state.is_muted());
     assert_eq!(sounds.events(), vec!["unmute"]);
 }
+
+#[tokio::test]
+async fn call_fsm_ignores_late_screen_media_events_without_call_or_local_share() {
+    let me_id = Uuid::new_v4();
+    let peer1 = Uuid::new_v4();
+    let peer2 = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    // Active call without local_screen_share: ScreenAudioUnavailable must be ignored.
+    let resp = make_start_resp(call_id, chat_id, me_id, peer1);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .unwrap()
+            .local_screen_share
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenAudioUnavailable {
+            reason: "Late audio warning after local stop".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.status_banner, None);
+
+    // End the call via WS CallEnded.
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallEnded {
+            call_id,
+            chat_id,
+            end_reason: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(state.active_call.is_none());
+
+    // Post-call late screen MediaEvents must not set status_banner or pollute remote_screens.
+    fsm.on_media_event(
+        MediaEvent::ScreenAudioUnavailable {
+            reason: "Post-call audio warning".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStopped {
+            reason: Some("Post-call stop error".to_string()),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.status_banner, None);
+
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenShareChanged {
+            user_id: peer2,
+            active: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenAudioChanged {
+            user_id: peer2,
+            active: true,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    // Next call with peer2 must start clean with no leaked remote screen state.
+    let next_call_id = Uuid::new_v4();
+    let next_resp = make_start_resp(next_call_id, chat_id, me_id, peer2);
+    fsm.enter_call_room(next_resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    let p2 = state
+        .active_call
+        .as_ref()
+        .unwrap()
+        .participants
+        .iter()
+        .find(|p| p.user_id == peer2)
+        .expect("peer2 in next call");
+    assert!(!p2.screen_sharing);
+    assert_eq!(p2.screen_width, 0);
+    assert!(!p2.screen_audio_active);
+}

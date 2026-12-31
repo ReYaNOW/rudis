@@ -234,6 +234,9 @@ impl CallFsm {
 
     /// Handles screen-sharing [`MediaEvent`] variants.
     pub(super) fn on_screen_media_event(&mut self, event: MediaEvent, state: &mut AppState) {
+        if state.active_call.is_none() {
+            return;
+        }
         match event {
             MediaEvent::ScreenShareStarted {
                 width,
@@ -304,9 +307,6 @@ impl CallFsm {
                 {
                     local.audio_active = false;
                     local.audio_warning = Some(reason);
-                    state.bump_revision();
-                } else if !reason.is_empty() {
-                    state.status_banner = Some(reason);
                     state.bump_revision();
                 }
             }

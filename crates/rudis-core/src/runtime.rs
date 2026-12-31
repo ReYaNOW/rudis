@@ -711,6 +711,8 @@ impl CoreWorker {
         if let Some(old_id) = prev_call_id
             && current_call_id != Some(old_id)
         {
+            self.screen_sources.clear();
+            self.screen_audio_sources.clear();
             self.record_call_ended_telemetry(last_quality);
         }
     }
@@ -890,9 +892,11 @@ impl CoreWorker {
 
     async fn handle_media_event(&mut self, event: MediaEvent) {
         if let MediaEvent::ScreenSourcesUpdated { video, audio } = event {
-            self.screen_sources = video;
-            self.screen_audio_sources = audio;
-            self.commit();
+            if self.state.active_call.is_some() {
+                self.screen_sources = video;
+                self.screen_audio_sources = audio;
+                self.commit();
+            }
             return;
         }
         match &event {
@@ -3143,6 +3147,81 @@ mod tests {
             assert_eq!(snap.connection_quality.screen_codec, None);
             assert_eq!(snap.connection_quality.screen_hw_encoder, None);
             assert_eq!(snap.connection_quality.screen_bitrate_kbps, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_clears_screen_sources_on_ws_call_ended_and_ignores_late_update() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let call_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        worker.state.active_call = Some(crate::ui_contract::ActiveCallState {
+            call_id,
+            chat_id,
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        let video = vec![crate::traits::ScreenSourceInfo {
+            id: "monitor:0".to_string(),
+            kind: crate::traits::ScreenSourceKind::Monitor,
+            title: "Display 1".to_string(),
+            app_name: None,
+            pid: None,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }];
+        let audio = vec![crate::traits::AudioAppSourceInfo {
+            id: "app:1".to_string(),
+            pid: Some(4242),
+            stream_id: None,
+            label: "Game".to_string(),
+        }];
+
+        worker
+            .handle_media_event(MediaEvent::ScreenSourcesUpdated {
+                video: video.clone(),
+                audio: audio.clone(),
+            })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert_eq!(snap.screen_sources.len(), 1);
+            assert_eq!(snap.screen_audio_sources.len(), 1);
+        }
+
+        // Ending the call via WS CallEnded must clear cached screen sources.
+        worker
+            .handle_ws_event(WsSyncEvent::Frame(ServerWsFrame::CallEnded {
+                call_id,
+                chat_id,
+                end_reason: Some("ended".to_string()),
+            }))
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert!(snap.active_call.is_none());
+            assert!(snap.screen_sources.is_empty());
+            assert!(snap.screen_audio_sources.is_empty());
+        }
+
+        // Late ScreenSourcesUpdated after the call ended must be ignored.
+        worker
+            .handle_media_event(MediaEvent::ScreenSourcesUpdated { video, audio })
+            .await;
+        {
+            let snap = snapshot_rx.borrow();
+            assert!(snap.screen_sources.is_empty());
+            assert!(snap.screen_audio_sources.is_empty());
         }
     }
 }
