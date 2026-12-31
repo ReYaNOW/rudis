@@ -453,12 +453,34 @@ impl WaylandPortalState {
     }
 
     /// Updates state after a `ShortcutsChanged` signal.
+    ///
+    /// If Push-to-Talk was active and is no longer bound, clears `ptt_active` and emits
+    /// [`PlatformHotkeyEvent::ForcePttRelease`].
     pub(crate) fn on_shortcuts_changed<'a>(
         &mut self,
         shortcuts: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> PlatformHotkeyBackendStatus {
+    ) -> (PlatformHotkeyBackendStatus, Vec<PlatformHotkeyEvent>) {
         self.bound_actions = parse_bound_actions_from_portal(shortcuts);
-        self.current_status()
+        let mut events = Vec::new();
+        if self.ptt_active
+            && !self
+                .bound_actions
+                .contains(&PlatformHotkeyAction::PushToTalk)
+        {
+            self.ptt_active = false;
+            events.push(PlatformHotkeyEvent::ForcePttRelease);
+        }
+        (self.current_status(), events)
+    }
+
+    /// Resets active Push-to-Talk before closing and recreating a portal v1 session.
+    pub(crate) fn on_session_recreating(&mut self) -> Vec<PlatformHotkeyEvent> {
+        if self.ptt_active {
+            self.ptt_active = false;
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        } else {
+            Vec::new()
+        }
     }
 
     #[must_use]
@@ -623,14 +645,7 @@ impl GlobalHotkeyBackend for WaylandPortalBackend {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.paused = paused;
-            if paused && guard.ptt_active {
-                guard.ptt_active = false;
-                guard.events.push(PlatformHotkeyEvent::ForcePttRelease);
-            }
-        }
+        apply_wayland_set_paused(&self.shared, paused);
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(PortalCommand::SetPaused(paused));
         }
@@ -671,6 +686,16 @@ fn extract_window_identifier(window: Option<&WindowHost>) -> Option<ashpd::Windo
             xcb.window.get(),
         ))),
         _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_wayland_set_paused(shared: &Arc<Mutex<WaylandShared>>, paused: bool) {
+    let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.paused = paused;
+    if paused && guard.ptt_active {
+        guard.ptt_active = false;
+        guard.events.push(PlatformHotkeyEvent::ForcePttRelease);
     }
 }
 
@@ -789,57 +814,35 @@ async fn run_wayland_portal_loop(
     let mut deactivated_stream = Box::pin(deactivated_stream);
     let mut changed_stream = Box::pin(changed_stream);
 
+    enum SessionLoopExit {
+        Recreate(Option<ashpd::WindowIdentifier>),
+        Shutdown,
+        ConnectionLost,
+    }
+
     loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(PortalCommand::UpdateConfig(new_cfg)) => {
-                        config = new_cfg;
-                    }
-                    Some(PortalCommand::SetPaused(paused)) => {
-                        let events = state.on_set_paused(paused);
-                        push_wayland_events(&shared, events, state.ptt_active);
-                    }
-                    Some(PortalCommand::Configure(identifier)) => {
-                        match state.plan_configure_action() {
-                            PortalConfigureOp::BindInCurrentSession => {
-                                let shortcuts = build_portal_new_shortcuts(&config);
-                                if let Ok(req) = portal
-                                    .bind_shortcuts(
-                                        &session,
-                                        &shortcuts,
-                                        identifier.as_ref(),
-                                        BindShortcutsOptions::default(),
-                                    )
-                                    .await
-                                    && let Ok(bound) = req.response()
-                                {
-                                    let pairs: Vec<(&str, &str)> = bound
-                                        .shortcuts()
-                                        .iter()
-                                        .map(|s| (s.id(), s.trigger_description()))
-                                        .collect();
-                                    let new_status = state.on_bind_shortcuts(pairs);
-                                    push_wayland_status(&shared, new_status);
-                                }
-                            }
-                            PortalConfigureOp::ConfigureShortcutsV2 => {
-                                let _ = portal
-                                    .configure_shortcuts(
-                                        &session,
-                                        identifier.as_ref(),
-                                        ConfigureShortcutsOptions::default(),
-                                    )
-                                    .await;
-                            }
-                            PortalConfigureOp::RecreateSessionAndBind => {
-                                let _ = session.close().await;
-                                if let Ok(new_session) = portal
-                                    .create_session(CreateSessionOptions::default())
-                                    .await
-                                {
-                                    session = new_session;
-                                    session_path = session_object_path(&session);
+        let Ok(closed_stream) = session.receive_closed().await else {
+            let _ = session.close().await;
+            let events = state.on_connection_lost();
+            push_wayland_events(&shared, events);
+            break;
+        };
+        let mut closed_stream = Box::pin(closed_stream);
+
+        let exit = loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(PortalCommand::UpdateConfig(new_cfg)) => {
+                            config = new_cfg;
+                        }
+                        Some(PortalCommand::SetPaused(paused)) => {
+                            let events = state.on_set_paused(paused);
+                            push_wayland_events(&shared, events);
+                        }
+                        Some(PortalCommand::Configure(identifier)) => {
+                            match state.plan_configure_action() {
+                                PortalConfigureOp::BindInCurrentSession => {
                                     let shortcuts = build_portal_new_shortcuts(&config);
                                     if let Ok(req) = portal
                                         .bind_shortcuts(
@@ -859,60 +862,115 @@ async fn run_wayland_portal_loop(
                                         let new_status = state.on_bind_shortcuts(pairs);
                                         push_wayland_status(&shared, new_status);
                                     }
-                                } else {
-                                    let events = state.on_connection_lost();
-                                    push_wayland_events(&shared, events, false);
-                                    mark_wayland_unavailable(&shared);
-                                    break;
+                                }
+                                PortalConfigureOp::ConfigureShortcutsV2 => {
+                                    let _ = portal
+                                        .configure_shortcuts(
+                                            &session,
+                                            identifier.as_ref(),
+                                            ConfigureShortcutsOptions::default(),
+                                        )
+                                        .await;
+                                }
+                                PortalConfigureOp::RecreateSessionAndBind => {
+                                    break SessionLoopExit::Recreate(identifier);
                                 }
                             }
                         }
+                        Some(PortalCommand::Shutdown) | None => {
+                            break SessionLoopExit::Shutdown;
+                        }
                     }
-                    Some(PortalCommand::Shutdown) | None => {
-                        let _ = session.close().await;
-                        break;
+                }
+                activated = next_stream_item(&mut activated_stream) => {
+                    let Some(ev) = activated else {
+                        let events = state.on_connection_lost();
+                        push_wayland_events(&shared, events);
+                        break SessionLoopExit::ConnectionLost;
+                    };
+                    if session_path.as_deref() == Some(ev.session_handle().as_str()) {
+                        let events = state.on_activated(ev.shortcut_id());
+                        push_wayland_events(&shared, events);
                     }
                 }
-            }
-            activated = next_stream_item(&mut activated_stream) => {
-                let Some(ev) = activated else {
+                deactivated = next_stream_item(&mut deactivated_stream) => {
+                    let Some(ev) = deactivated else {
+                        let events = state.on_connection_lost();
+                        push_wayland_events(&shared, events);
+                        break SessionLoopExit::ConnectionLost;
+                    };
+                    if session_path.as_deref() == Some(ev.session_handle().as_str()) {
+                        let events = state.on_deactivated(ev.shortcut_id());
+                        push_wayland_events(&shared, events);
+                    }
+                }
+                changed = next_stream_item(&mut changed_stream) => {
+                    let Some(ev) = changed else {
+                        let events = state.on_connection_lost();
+                        push_wayland_events(&shared, events);
+                        break SessionLoopExit::ConnectionLost;
+                    };
+                    if session_path.as_deref() == Some(ev.session_handle().as_str()) {
+                        let pairs: Vec<(&str, &str)> = ev
+                            .shortcuts()
+                            .iter()
+                            .map(|s| (s.id(), s.trigger_description()))
+                            .collect();
+                        let (new_status, events) = state.on_shortcuts_changed(pairs);
+                        push_wayland_events(&shared, events);
+                        push_wayland_status(&shared, new_status);
+                    }
+                }
+                _closed = next_stream_item(&mut closed_stream) => {
                     let events = state.on_connection_lost();
-                    push_wayland_events(&shared, events, false);
-                    mark_wayland_unavailable(&shared);
-                    break;
-                };
-                if session_path.as_deref() == Some(ev.session_handle().as_str()) {
-                    let events = state.on_activated(ev.shortcut_id());
-                    push_wayland_events(&shared, events, state.ptt_active);
+                    push_wayland_events(&shared, events);
+                    break SessionLoopExit::ConnectionLost;
                 }
             }
-            deactivated = next_stream_item(&mut deactivated_stream) => {
-                let Some(ev) = deactivated else {
-                    let events = state.on_connection_lost();
-                    push_wayland_events(&shared, events, false);
-                    mark_wayland_unavailable(&shared);
-                    break;
-                };
-                if session_path.as_deref() == Some(ev.session_handle().as_str()) {
-                    let events = state.on_deactivated(ev.shortcut_id());
-                    push_wayland_events(&shared, events, state.ptt_active);
-                }
+        };
+
+        drop(closed_stream);
+
+        match exit {
+            SessionLoopExit::Shutdown => {
+                let _ = session.close().await;
+                break;
             }
-            changed = next_stream_item(&mut changed_stream) => {
-                let Some(ev) = changed else {
+            SessionLoopExit::ConnectionLost => {
+                break;
+            }
+            SessionLoopExit::Recreate(identifier) => {
+                let release_events = state.on_session_recreating();
+                push_wayland_events(&shared, release_events);
+                let _ = session.close().await;
+                if let Ok(new_session) =
+                    portal.create_session(CreateSessionOptions::default()).await
+                {
+                    session = new_session;
+                    session_path = session_object_path(&session);
+                    let shortcuts = build_portal_new_shortcuts(&config);
+                    if let Ok(req) = portal
+                        .bind_shortcuts(
+                            &session,
+                            &shortcuts,
+                            identifier.as_ref(),
+                            BindShortcutsOptions::default(),
+                        )
+                        .await
+                        && let Ok(bound) = req.response()
+                    {
+                        let pairs: Vec<(&str, &str)> = bound
+                            .shortcuts()
+                            .iter()
+                            .map(|s| (s.id(), s.trigger_description()))
+                            .collect();
+                        let new_status = state.on_bind_shortcuts(pairs);
+                        push_wayland_status(&shared, new_status);
+                    }
+                } else {
                     let events = state.on_connection_lost();
-                    push_wayland_events(&shared, events, false);
-                    mark_wayland_unavailable(&shared);
+                    push_wayland_events(&shared, events);
                     break;
-                };
-                if session_path.as_deref() == Some(ev.session_handle().as_str()) {
-                    let pairs: Vec<(&str, &str)> = ev
-                        .shortcuts()
-                        .iter()
-                        .map(|s| (s.id(), s.trigger_description()))
-                        .collect();
-                    let new_status = state.on_shortcuts_changed(pairs);
-                    push_wayland_status(&shared, new_status);
                 }
             }
         }
@@ -934,14 +992,51 @@ fn push_wayland_status(
 }
 
 #[cfg(target_os = "linux")]
-fn push_wayland_events(
-    shared: &Arc<Mutex<WaylandShared>>,
-    events: Vec<PlatformHotkeyEvent>,
-    ptt_active: bool,
-) {
+fn push_wayland_events(shared: &Arc<Mutex<WaylandShared>>, events: Vec<PlatformHotkeyEvent>) {
+    if events.is_empty() {
+        return;
+    }
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.ptt_active = ptt_active;
-    guard.events.extend(events);
+    for event in events {
+        match event {
+            PlatformHotkeyEvent::Pressed(action) => {
+                if guard.paused {
+                    continue;
+                }
+                if action == PlatformHotkeyAction::PushToTalk {
+                    guard.ptt_active = true;
+                }
+                guard.events.push(PlatformHotkeyEvent::Pressed(action));
+            }
+            PlatformHotkeyEvent::Released(PlatformHotkeyAction::PushToTalk) => {
+                if guard.ptt_active {
+                    guard.ptt_active = false;
+                    guard.events.push(PlatformHotkeyEvent::Released(
+                        PlatformHotkeyAction::PushToTalk,
+                    ));
+                }
+            }
+            PlatformHotkeyEvent::Released(action) => {
+                if !guard.paused {
+                    guard.events.push(PlatformHotkeyEvent::Released(action));
+                }
+            }
+            PlatformHotkeyEvent::ForcePttRelease => {
+                if guard.ptt_active {
+                    guard.ptt_active = false;
+                    guard.events.push(PlatformHotkeyEvent::ForcePttRelease);
+                }
+            }
+            PlatformHotkeyEvent::StatusChanged(new_status) => {
+                if guard.status != new_status {
+                    guard.status = new_status.clone();
+                    guard
+                        .events
+                        .push(PlatformHotkeyEvent::StatusChanged(new_status));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1336,6 +1431,48 @@ mod tests {
             PortalConfigureOp::RecreateSessionAndBind
         );
 
+        // Recreating a v1 session while PTT is active emits ForcePttRelease.
+        assert_eq!(
+            v1.on_activated(WAYLAND_SHORTCUT_ID_PTT),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert_eq!(
+            v1.on_session_recreating(),
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        );
+        assert!(v1.on_session_recreating().is_empty());
+
+        // Removing Push-to-Talk in ShortcutsChanged while PTT is active emits ForcePttRelease.
+        assert_eq!(
+            v1.on_activated(WAYLAND_SHORTCUT_ID_PTT),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        let (status_still_bound, events_still_bound) =
+            v1.on_shortcuts_changed([(WAYLAND_SHORTCUT_ID_PTT, "V")]);
+        assert_eq!(
+            status_still_bound,
+            PlatformHotkeyBackendStatus::WaylandPortal {
+                bound_actions: vec![PlatformHotkeyAction::PushToTalk],
+                needs_configuration: false,
+            }
+        );
+        assert!(events_still_bound.is_empty());
+
+        let (status_removed, events_removed) =
+            v1.on_shortcuts_changed([(WAYLAND_SHORTCUT_ID_MUTE, "Ctrl+M")]);
+        assert_eq!(
+            status_removed,
+            PlatformHotkeyBackendStatus::WaylandPortal {
+                bound_actions: vec![PlatformHotkeyAction::ToggleMute],
+                needs_configuration: false,
+            }
+        );
+        assert_eq!(events_removed, vec![PlatformHotkeyEvent::ForcePttRelease]);
+
         // Failsafe F4: pausing or losing portal connection while PTT is active emits ForcePttRelease.
         assert_eq!(
             v2.on_activated(WAYLAND_SHORTCUT_ID_PTT),
@@ -1361,5 +1498,73 @@ mod tests {
                 PlatformHotkeyEvent::StatusChanged(PlatformHotkeyBackendStatus::Unavailable),
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_shared_pause_and_connection_lost_no_duplicates_or_leaked_events() {
+        // Case A: connection lost emits exactly one ForcePttRelease and one Unavailable status.
+        let shared = Arc::new(Mutex::new(WaylandShared {
+            status: PlatformHotkeyBackendStatus::WaylandPortal {
+                bound_actions: vec![PlatformHotkeyAction::PushToTalk],
+                needs_configuration: false,
+            },
+            events: Vec::new(),
+            ptt_active: true,
+            paused: false,
+        }));
+        let mut state = WaylandPortalState::new(2);
+        let _ = state.on_bind_shortcuts([(WAYLAND_SHORTCUT_ID_PTT, "V")]);
+        let _ = state.on_activated(WAYLAND_SHORTCUT_ID_PTT);
+
+        let events = state.on_connection_lost();
+        push_wayland_events(&shared, events);
+        // Even if mark_wayland_unavailable runs afterwards, status/PTT are already settled.
+        mark_wayland_unavailable(&shared);
+
+        let guard = shared.lock().unwrap();
+        assert_eq!(guard.status, PlatformHotkeyBackendStatus::Unavailable);
+        assert!(!guard.ptt_active);
+        assert_eq!(
+            guard.events,
+            vec![
+                PlatformHotkeyEvent::ForcePttRelease,
+                PlatformHotkeyEvent::StatusChanged(PlatformHotkeyBackendStatus::Unavailable),
+            ]
+        );
+        drop(guard);
+
+        // Case B: set_paused(true) drops racing Activated events and does not duplicate ForcePttRelease.
+        let shared = Arc::new(Mutex::new(WaylandShared {
+            status: PlatformHotkeyBackendStatus::WaylandPortal {
+                bound_actions: vec![
+                    PlatformHotkeyAction::PushToTalk,
+                    PlatformHotkeyAction::ToggleMute,
+                ],
+                needs_configuration: false,
+            },
+            events: Vec::new(),
+            ptt_active: true,
+            paused: false,
+        }));
+        let mut state = WaylandPortalState::new(2);
+        let _ = state.on_bind_shortcuts([
+            (WAYLAND_SHORTCUT_ID_PTT, "V"),
+            (WAYLAND_SHORTCUT_ID_MUTE, "Ctrl+M"),
+        ]);
+        let _ = state.on_activated(WAYLAND_SHORTCUT_ID_PTT);
+
+        apply_wayland_set_paused(&shared, true);
+
+        let racing_mute = state.on_activated(WAYLAND_SHORTCUT_ID_MUTE);
+        push_wayland_events(&shared, racing_mute);
+        let racing_deactivated = state.on_deactivated(WAYLAND_SHORTCUT_ID_PTT);
+        push_wayland_events(&shared, racing_deactivated);
+        let pause_events = state.on_set_paused(true);
+        push_wayland_events(&shared, pause_events);
+
+        let guard = shared.lock().unwrap();
+        assert!(!guard.ptt_active);
+        assert_eq!(guard.events, vec![PlatformHotkeyEvent::ForcePttRelease]);
     }
 }

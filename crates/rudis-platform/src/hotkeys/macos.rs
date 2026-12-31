@@ -27,6 +27,15 @@ pub(crate) const CG_EVENT_FLAG_MASK_CONTROL: u64 = 1 << 18;
 pub(crate) const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 1 << 19;
 pub(crate) const CG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
 
+pub(crate) const NX_DEVICELCTLKEYMASK: u64 = 0x0001;
+pub(crate) const NX_DEVICELSHIFTKEYMASK: u64 = 0x0002;
+pub(crate) const NX_DEVICERSHIFTKEYMASK: u64 = 0x0004;
+pub(crate) const NX_DEVICELCMDKEYMASK: u64 = 0x0008;
+pub(crate) const NX_DEVICERCMDKEYMASK: u64 = 0x0010;
+pub(crate) const NX_DEVICELALTKEYMASK: u64 = 0x0020;
+pub(crate) const NX_DEVICERALTKEYMASK: u64 = 0x0040;
+pub(crate) const NX_DEVICERCTLKEYMASK: u64 = 0x2000;
+
 /// Decoded macOS `CGKeyCode` input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MacosKeyInput {
@@ -271,6 +280,10 @@ pub(crate) fn macos_other_mouse_button_to_hotkey_key(
 }
 
 /// Applies a macOS `kCGEventFlagsChanged` event to a [`HotkeyMatcher`].
+///
+/// Uses device-dependent left/right modifier masks (`NX_DEVICE*KEYMASK`) when present so
+/// overlapping Left+Right modifier presses do not stick, and releases both sides of the pair
+/// whenever the aggregate `CGEventFlags` bit is clear.
 pub(crate) fn apply_macos_flags_changed(
     matcher: &mut HotkeyMatcher,
     keycode: u16,
@@ -279,17 +292,62 @@ pub(crate) fn apply_macos_flags_changed(
     let Some(MacosKeyInput::Modifier(modifier)) = cgkeycode_to_key_input(keycode) else {
         return Vec::new();
     };
-    let mask = match modifier {
-        ModifierKey::LeftCtrl | ModifierKey::RightCtrl => CG_EVENT_FLAG_MASK_CONTROL,
-        ModifierKey::LeftAlt | ModifierKey::RightAlt => CG_EVENT_FLAG_MASK_ALTERNATE,
-        ModifierKey::LeftShift | ModifierKey::RightShift => CG_EVENT_FLAG_MASK_SHIFT,
-        ModifierKey::LeftSuper | ModifierKey::RightSuper => CG_EVENT_FLAG_MASK_COMMAND,
+    let (aggregate_mask, left_mod, left_mask, right_mod, right_mask) = match modifier {
+        ModifierKey::LeftCtrl | ModifierKey::RightCtrl => (
+            CG_EVENT_FLAG_MASK_CONTROL,
+            ModifierKey::LeftCtrl,
+            NX_DEVICELCTLKEYMASK,
+            ModifierKey::RightCtrl,
+            NX_DEVICERCTLKEYMASK,
+        ),
+        ModifierKey::LeftAlt | ModifierKey::RightAlt => (
+            CG_EVENT_FLAG_MASK_ALTERNATE,
+            ModifierKey::LeftAlt,
+            NX_DEVICELALTKEYMASK,
+            ModifierKey::RightAlt,
+            NX_DEVICERALTKEYMASK,
+        ),
+        ModifierKey::LeftShift | ModifierKey::RightShift => (
+            CG_EVENT_FLAG_MASK_SHIFT,
+            ModifierKey::LeftShift,
+            NX_DEVICELSHIFTKEYMASK,
+            ModifierKey::RightShift,
+            NX_DEVICERSHIFTKEYMASK,
+        ),
+        ModifierKey::LeftSuper | ModifierKey::RightSuper => (
+            CG_EVENT_FLAG_MASK_COMMAND,
+            ModifierKey::LeftSuper,
+            NX_DEVICELCMDKEYMASK,
+            ModifierKey::RightSuper,
+            NX_DEVICERCMDKEYMASK,
+        ),
     };
-    if (flags & mask) != 0 {
-        matcher.on_modifier_down(modifier)
-    } else {
-        matcher.on_modifier_up(modifier)
+
+    let mut events = Vec::new();
+    if (flags & aggregate_mask) == 0 {
+        events.extend(matcher.on_modifier_up(left_mod));
+        events.extend(matcher.on_modifier_up(right_mod));
+        return events;
     }
+
+    let pair_device_mask = left_mask | right_mask;
+    if (flags & pair_device_mask) != 0 {
+        if (flags & left_mask) != 0 {
+            events.extend(matcher.on_modifier_down(left_mod));
+        }
+        if (flags & right_mask) != 0 {
+            events.extend(matcher.on_modifier_down(right_mod));
+        }
+        if (flags & left_mask) == 0 {
+            events.extend(matcher.on_modifier_up(left_mod));
+        }
+        if (flags & right_mask) == 0 {
+            events.extend(matcher.on_modifier_up(right_mod));
+        }
+    } else {
+        events.extend(matcher.on_modifier_down(modifier));
+    }
+    events
 }
 
 /// Handles `kCGEventTapDisabledByTimeout` / `kCGEventTapDisabledByUserInput` by resetting the
@@ -381,8 +439,18 @@ unsafe extern "C" {
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
+
+#[cfg(target_os = "macos")]
+struct MacosRunLoopState {
+    run_loop: Option<CFRunLoopRef>,
+    stopped: bool,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacosRunLoopState {}
 
 #[cfg(target_os = "macos")]
 struct MacosShared {
@@ -478,7 +546,7 @@ pub(crate) fn create_backend(config: PlatformHotkeysConfig) -> Box<dyn GlobalHot
 #[cfg(target_os = "macos")]
 struct MacosHotkeyBackend {
     shared: Arc<Mutex<MacosShared>>,
-    run_loop: Arc<AtomicPtr<c_void>>,
+    run_loop: Arc<Mutex<MacosRunLoopState>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -504,7 +572,10 @@ impl MacosHotkeyBackend {
                 events: Vec::new(),
                 tap_port: AtomicPtr::new(std::ptr::null_mut()),
             })),
-            run_loop: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
+            run_loop: Arc::new(Mutex::new(MacosRunLoopState {
+                run_loop: None,
+                stopped: false,
+            })),
             worker: None,
         };
 
@@ -563,10 +634,13 @@ impl MacosHotkeyBackend {
 #[cfg(target_os = "macos")]
 impl Drop for MacosHotkeyBackend {
     fn drop(&mut self) {
-        let rl = self.run_loop.load(Ordering::Acquire);
-        if !rl.is_null() {
-            unsafe {
-                CFRunLoopStop(rl);
+        {
+            let mut guard = self.run_loop.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.stopped = true;
+            if let Some(rl) = guard.run_loop {
+                unsafe {
+                    CFRunLoopStop(rl);
+                }
             }
         }
         if let Some(handle) = self.worker.take() {
@@ -630,7 +704,7 @@ impl GlobalHotkeyBackend for MacosHotkeyBackend {
 #[cfg(target_os = "macos")]
 fn run_macos_event_tap_loop(
     shared: Arc<Mutex<MacosShared>>,
-    run_loop_slot: Arc<AtomicPtr<c_void>>,
+    run_loop_slot: Arc<Mutex<MacosRunLoopState>>,
     ready_tx: std::sync::mpsc::SyncSender<bool>,
 ) {
     let mask: u64 = (1 << K_CG_EVENT_KEY_DOWN)
@@ -674,18 +748,49 @@ fn run_macos_event_tap_loop(
     }
 
     let rl = unsafe { CFRunLoopGetCurrent() };
-    run_loop_slot.store(rl, Ordering::Release);
-    unsafe {
-        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
+    let already_stopped = {
+        let mut guard = run_loop_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.stopped {
+            true
+        } else {
+            unsafe {
+                let _ = CFRetain(rl);
+            }
+            guard.run_loop = Some(rl);
+            false
+        }
+    };
+
+    if !already_stopped {
+        unsafe {
+            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+        }
+
+        let _ = ready_tx.send(true);
+
+        let should_run = {
+            let guard = run_loop_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            !guard.stopped
+        };
+        if should_run {
+            unsafe {
+                CFRunLoopRun();
+            }
+        }
+    } else {
+        let _ = ready_tx.send(false);
     }
 
-    let _ = ready_tx.send(true);
-    unsafe {
-        CFRunLoopRun();
+    let retained_rl = {
+        let mut guard = run_loop_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.run_loop.take()
+    };
+    if let Some(retained) = retained_rl {
+        unsafe {
+            CFRelease(retained);
+        }
     }
-
-    run_loop_slot.store(std::ptr::null_mut(), Ordering::Release);
     {
         let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -851,5 +956,87 @@ mod tests {
             vec![PlatformHotkeyEvent::ForcePttRelease]
         );
         assert!(!matcher.is_ptt_active());
+    }
+
+    #[test]
+    fn macos_left_and_right_shift_release_without_sticking() {
+        let mut matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::KeyV,
+                modifiers: PlatformModifierSet {
+                    shift: true,
+                    ..PlatformModifierSet::default()
+                },
+            }),
+            ..PlatformHotkeysConfig::default()
+        });
+
+        // LeftShift down, then RightShift down, then V down -> PTT active.
+        assert!(
+            apply_macos_flags_changed(
+                &mut matcher,
+                0x38,
+                CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICELSHIFTKEYMASK,
+            )
+            .is_empty()
+        );
+        assert!(
+            apply_macos_flags_changed(
+                &mut matcher,
+                0x3C,
+                CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            matcher.on_key_down(PlatformHotkeyKey::KeyV),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(matcher.is_ptt_active());
+
+        // LeftShift up while RightShift still held -> PTT stays active.
+        assert!(
+            apply_macos_flags_changed(
+                &mut matcher,
+                0x38,
+                CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICERSHIFTKEYMASK,
+            )
+            .is_empty()
+        );
+        assert!(matcher.is_ptt_active());
+        assert!(matcher.modifiers().shift);
+
+        // RightShift up -> both shifts released, PTT releases without sticking.
+        assert_eq!(
+            apply_macos_flags_changed(&mut matcher, 0x3C, 0),
+            vec![PlatformHotkeyEvent::Released(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(!matcher.is_ptt_active());
+        assert!(!matcher.modifiers().shift);
+
+        // Aggregate-clear releases both sides even if Left+Right Ctrl were pressed via aggregate-only flags.
+        assert!(
+            apply_macos_flags_changed(
+                &mut matcher,
+                0x3B,
+                CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK,
+            )
+            .is_empty()
+        );
+        assert!(
+            apply_macos_flags_changed(
+                &mut matcher,
+                0x3E,
+                CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            )
+            .is_empty()
+        );
+        assert!(matcher.modifiers().ctrl);
+        assert!(apply_macos_flags_changed(&mut matcher, 0x3E, 0).is_empty());
+        assert!(!matcher.modifiers().ctrl);
     }
 }
