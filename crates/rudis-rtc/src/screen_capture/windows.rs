@@ -169,7 +169,7 @@ mod imp {
         let list = unsafe { &mut *(lparam as *mut Vec<ScreenSourceInfo>) };
         let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if unsafe { GetMonitorInfoW(hmonitor, (&mut info.monitorInfo as *mut _).cast()) } == 0 {
+        if unsafe { GetMonitorInfoW(hmonitor, &raw mut info.monitorInfo) } == 0 {
             return 1;
         }
         let rect = info.monitorInfo.rcMonitor;
@@ -548,11 +548,10 @@ mod imp {
                         None,
                     );
 
-                    let mut client_opt: Option<AudioClient> = None;
                     let mut is_render_loopback = false;
                     let self_pid = std::process::id();
 
-                    match &mode {
+                    let mut client: AudioClient = match &mode {
                         ScreenAudioMode::None => {
                             let _ = ready_tx.send(());
                             return;
@@ -593,7 +592,7 @@ mod imp {
                                         let _ = ready_tx.send(());
                                         return;
                                     }
-                                    client_opt = Some(client);
+                                    client
                                 }
                                 Err(err) => {
                                     // Privacy invariant: NEVER fall back to System on Application failure.
@@ -620,7 +619,7 @@ mod imp {
                                     )
                                     .is_ok()
                             {
-                                client_opt = Some(client);
+                                client
                             } else if let Ok(client) = open_system_render_loopback(&wave_format) {
                                 // Fallback only for explicit `System` selection on Windows < 20348.
                                 if let Ok(mut g) = unavail.lock() {
@@ -630,7 +629,7 @@ mod imp {
                                     );
                                 }
                                 is_render_loopback = true;
-                                client_opt = Some(client);
+                                client
                             } else {
                                 if let Ok(mut g) = unavail.lock() {
                                     *g = Some("Не удалось запустить захват системного звука".to_string());
@@ -639,11 +638,6 @@ mod imp {
                                 return;
                             }
                         }
-                    }
-
-                    let Some(mut client) = client_opt else {
-                        let _ = ready_tx.send(());
-                        return;
                     };
 
                     let mut ready_tx = Some(ready_tx);
