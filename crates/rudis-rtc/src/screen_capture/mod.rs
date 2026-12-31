@@ -1,0 +1,637 @@
+//! Screen-share capture session abstraction, synthetic test backend, aspect-preserving
+//! RGBA8 scaling, SIMD YUV (`libwebrtc::native::yuv_helper`) conversions, and stereo-to-mono
+//! PCM downmixing.
+
+pub mod synthetic;
+
+use std::time::Duration;
+
+use libwebrtc::native::yuv_helper;
+use rudis_core::traits::{
+    AudioAppSourceInfo, MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+    ScreenResolution, ScreenShareConfig, ScreenSourceInfo,
+};
+use thiserror::Error;
+
+use crate::video::I420Planes;
+
+pub use self::synthetic::{SYNTHETIC_SCREEN_AUDIO_FAIL_ID, SyntheticScreenCapture};
+
+/// Prefix identifying synthetic screen-share capture sources.
+pub const SYNTHETIC_SOURCE_PREFIX: &str = "rudis:synthetic:";
+
+/// Generous upper bound for raw desktop/ultrawide capture dimensions prior to downscaling.
+const MAX_CAPTURE_DIM: u32 = 16_384;
+
+/// A captured desktop/window RGBA8 video frame (`[R, G, B, A]` bytes per pixel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Packed RGBA8 pixel data (`width * height * 4` bytes, row-major).
+    pub rgba: Vec<u8>,
+    /// Monotonic capture timestamp in microseconds.
+    pub timestamp_us: i64,
+}
+
+/// A captured screen-share audio packet (48 kHz mono `i16` PCM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenAudioPacket {
+    pub samples: Vec<i16>,
+    pub sample_rate: u32,
+}
+
+/// Errors emitted by an active [`ScreenCaptureSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ScreenCaptureError {
+    #[error("capture source closed: {0}")]
+    SourceClosed(String),
+    #[error("screen audio unavailable: {0}")]
+    AudioUnavailable(String),
+    #[error("capture failed: {0}")]
+    Failed(String),
+}
+
+/// Platform-independent screen video + optional audio capture session.
+///
+/// Implementations hold the live OS capture handle (portal/PipeWire, X11, WGC, ScreenCaptureKit,
+/// or synthetic generator) so video/audio quality parameters can be updated on the fly without
+/// reopening the source.
+pub trait ScreenCaptureSession: Send {
+    /// Stable identifier of the captured video source.
+    fn source_id(&self) -> &str;
+
+    /// Pull the next captured RGBA8 video frame, waiting up to `timeout`.
+    fn next_video_frame(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<CapturedVideoFrame>, ScreenCaptureError>;
+
+    /// Pull the next captured 48 kHz mono `i16` audio packet, waiting up to `timeout`.
+    fn next_audio_packet(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<ScreenAudioPacket>, ScreenCaptureError>;
+
+    /// Whether screen-share audio capture is currently active.
+    fn is_audio_active(&self) -> bool;
+
+    /// Take the latest audio unavailability warning, if any (e.g., isolated app exited or
+    /// per-application capture could not be initialized).
+    fn take_audio_unavailable_reason(&mut self) -> Option<String>;
+
+    /// Update target video resolution, frame rate, and content type without closing the source.
+    fn update_video_params(
+        &mut self,
+        resolution: ScreenResolution,
+        fps: ScreenFrameRate,
+        content_type: ScreenContentType,
+    ) -> Result<(), MediaEngineError>;
+
+    /// Update the accompanying audio capture mode; returns whether audio is active afterward.
+    fn update_audio_mode(&mut self, audio_mode: ScreenAudioMode) -> Result<bool, MediaEngineError>;
+
+    /// Stop capture and release underlying resources.
+    fn stop(&mut self);
+}
+
+/// Return the target `(max_width, max_height)` bounding box for `resolution`.
+#[must_use]
+pub const fn target_bounding_box(resolution: ScreenResolution) -> (u32, u32) {
+    match resolution {
+        ScreenResolution::P720 => (1280, 720),
+        ScreenResolution::P1080 => (1920, 1080),
+    }
+}
+
+fn synthetic_env_enabled() -> bool {
+    std::env::var("RUDIS_SYNTHETIC_MEDIA")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Enumerate available screen-share video sources.
+pub fn list_video_sources() -> Result<Vec<ScreenSourceInfo>, MediaEngineError> {
+    if synthetic_env_enabled() {
+        return Ok(synthetic::list_synthetic_video_sources());
+    }
+    Ok(Vec::new())
+}
+
+/// Enumerate available application audio sources for screen sharing.
+pub fn list_audio_app_sources() -> Result<Vec<AudioAppSourceInfo>, MediaEngineError> {
+    if synthetic_env_enabled() {
+        return Ok(synthetic::list_synthetic_audio_app_sources());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match crate::pulse_linux::screen_audio::list_sink_inputs() {
+            Ok(sources) => Ok(sources),
+            Err(crate::pulse_linux::PulseError::Unavailable(_)) => Ok(Vec::new()),
+            Err(err) => Err(MediaEngineError::from(err)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Open a [`ScreenCaptureSession`] for `config`.
+///
+/// Routes `rudis:synthetic:*` sources (or `RUDIS_SYNTHETIC_MEDIA=1`) to [`SyntheticScreenCapture`].
+/// Real OS capture backends are wired in platform modules.
+pub fn open_capture_session(
+    config: &ScreenShareConfig,
+) -> Result<Box<dyn ScreenCaptureSession>, MediaEngineError> {
+    if config.source_id.starts_with(SYNTHETIC_SOURCE_PREFIX) || synthetic_env_enabled() {
+        let session = SyntheticScreenCapture::open(config)?;
+        return Ok(Box::new(session));
+    }
+    Err(MediaEngineError::Unavailable(format!(
+        "screen capture backend is not available for source '{}'",
+        config.source_id
+    )))
+}
+
+fn checked_capture_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        return None;
+    }
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)
+}
+
+/// Compute aspect-preserving, even `(width, height)` fitting within `(max_w, max_h)` without
+/// upscaling smaller sources.
+#[must_use]
+pub fn fit_even_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0
+        || src_h == 0
+        || max_w < 2
+        || max_h < 2
+        || src_w > MAX_CAPTURE_DIM
+        || src_h > MAX_CAPTURE_DIM
+        || max_w > MAX_CAPTURE_DIM
+        || max_h > MAX_CAPTURE_DIM
+    {
+        return None;
+    }
+    let cap_w = max_w & !1;
+    let cap_h = max_h & !1;
+    let scale = (f64::from(cap_w) / f64::from(src_w))
+        .min(f64::from(cap_h) / f64::from(src_h))
+        .min(1.0);
+    let raw_w = (f64::from(src_w) * scale).floor() as u32;
+    let raw_h = (f64::from(src_h) * scale).floor() as u32;
+    let dst_w = (raw_w & !1).clamp(2, cap_w);
+    let dst_h = (raw_h & !1).clamp(2, cap_h);
+    Some((dst_w, dst_h))
+}
+
+/// Scale packed RGBA8 `src` (`src_w x src_h`) into `dst` so it fits within `(max_w, max_h)`
+/// preserving aspect ratio with even output dimensions.
+///
+/// Reuses `dst`'s allocation. Returns `None` on invalid dimensions or a too-short input buffer.
+pub fn scale_rgba_fit(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    dst: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    let expected_src = checked_capture_rgba_len(src_w, src_h)?;
+    if src.len() < expected_src {
+        return None;
+    }
+    let (dst_w, dst_h) = fit_even_dimensions(src_w, src_h, max_w, max_h)?;
+    let dst_len = checked_capture_rgba_len(dst_w, dst_h)?;
+    dst.resize(dst_len, 0);
+
+    if dst_w == src_w && dst_h == src_h {
+        dst.copy_from_slice(&src[..expected_src]);
+        return Some((dst_w, dst_h));
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let scale_x = f64::from(src_w) / f64::from(dst_w);
+    let scale_y = f64::from(src_h) / f64::from(dst_h);
+    let max_sx = (src_w - 1) as f64;
+    let max_sy = (src_h - 1) as f64;
+
+    for dy in 0..dh {
+        let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy_f - (y0 as f64);
+        let inv_fy = 1.0 - fy;
+
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        let dst_row = dy * dw;
+
+        for dx in 0..dw {
+            let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx_f - (x0 as f64);
+            let inv_fx = 1.0 - fx;
+
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            let p00 = (row0 + x0) * 4;
+            let p10 = (row0 + x1) * 4;
+            let p01 = (row1 + x0) * 4;
+            let p11 = (row1 + x1) * 4;
+            let dp = (dst_row + dx) * 4;
+
+            for c in 0..4 {
+                let v = f64::from(src[p00 + c]) * w00
+                    + f64::from(src[p10 + c]) * w10
+                    + f64::from(src[p01 + c]) * w01
+                    + f64::from(src[p11 + c]) * w11;
+                dst[dp + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Some((dst_w, dst_h))
+}
+
+/// Convert packed RGBA8 (`[R, G, B, A]` bytes in memory) to planar I420 using SIMD
+/// `libwebrtc::native::yuv_helper::abgr_to_i420` (in libyuv little-endian naming, `ABGR`
+/// corresponds to `[R, G, B, A]` byte order).
+///
+/// Requires non-zero even `width` and `height` and `rgba.len() >= width * height * 4`.
+/// Returns `false` on invalid inputs without panicking.
+pub fn rgba_to_i420(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    y_out: &mut Vec<u8>,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) -> bool {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return false;
+    }
+    let Some(expected_rgba) = checked_capture_rgba_len(width, height) else {
+        return false;
+    };
+    if rgba.len() < expected_rgba {
+        return false;
+    }
+    let Ok(w_i32) = i32::try_from(width) else {
+        return false;
+    };
+    let Ok(h_i32) = i32::try_from(height) else {
+        return false;
+    };
+    let Some(src_stride) = width.checked_mul(4) else {
+        return false;
+    };
+
+    let w = width as usize;
+    let h = height as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+    let Some(y_len) = w.checked_mul(h) else {
+        return false;
+    };
+    let Some(c_len) = cw.checked_mul(ch) else {
+        return false;
+    };
+
+    y_out.resize(y_len, 0);
+    u_out.resize(c_len, 128);
+    v_out.resize(c_len, 128);
+
+    yuv_helper::abgr_to_i420(
+        &rgba[..expected_rgba],
+        src_stride,
+        y_out,
+        width,
+        u_out,
+        width / 2,
+        v_out,
+        width / 2,
+        w_i32,
+        h_i32,
+    );
+    true
+}
+
+/// Convert planar I420 to packed RGBA8 (`[R, G, B, A]` bytes in memory) using SIMD
+/// `libwebrtc::native::yuv_helper::i420_to_abgr`.
+///
+/// Validates all dimensions, strides, and plane lengths before invoking libyuv so malformed
+/// inputs return `false` without panicking.
+pub fn i420_to_abgr(planes: &I420Planes<'_>, rgba_out: &mut Vec<u8>) -> bool {
+    let width = planes.width;
+    let height = planes.height;
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return false;
+    }
+    let Some(expected_rgba) = checked_capture_rgba_len(width, height) else {
+        return false;
+    };
+    let Ok(w_i32) = i32::try_from(width) else {
+        return false;
+    };
+    let Ok(h_i32) = i32::try_from(height) else {
+        return false;
+    };
+    let Some(dst_stride) = width.checked_mul(4) else {
+        return false;
+    };
+    let Ok(stride_y) = u32::try_from(planes.stride_y) else {
+        return false;
+    };
+    let Ok(stride_u) = u32::try_from(planes.stride_u) else {
+        return false;
+    };
+    let Ok(stride_v) = u32::try_from(planes.stride_v) else {
+        return false;
+    };
+
+    let cw = width / 2;
+    let ch = height / 2;
+    if stride_y < width || stride_u < cw || stride_v < cw {
+        return false;
+    }
+    let Some(min_y) = planes.stride_y.checked_mul(height as usize) else {
+        return false;
+    };
+    let Some(min_u) = planes.stride_u.checked_mul(ch as usize) else {
+        return false;
+    };
+    let Some(min_v) = planes.stride_v.checked_mul(ch as usize) else {
+        return false;
+    };
+    if planes.y.len() < min_y || planes.u.len() < min_u || planes.v.len() < min_v {
+        return false;
+    }
+
+    rgba_out.resize(expected_rgba, 0);
+    yuv_helper::i420_to_abgr(
+        planes.y, stride_y, planes.u, stride_u, planes.v, stride_v, rgba_out, dst_stride, w_i32,
+        h_i32,
+    );
+    true
+}
+
+/// Downmix interleaved stereo `i16` PCM (`[L0, R0, L1, R1, ...]`) to mono `i16` using
+/// `0.5 * (L + R)` without overflow or dropping either channel.
+pub fn downmix_stereo_to_mono_i16(stereo: &[i16], mono_out: &mut Vec<i16>) {
+    mono_out.clear();
+    mono_out.reserve(stereo.len() / 2);
+    for pair in stereo.chunks_exact(2) {
+        let sum = i32::from(pair[0]) + i32::from(pair[1]);
+        mono_out.push((sum / 2) as i16);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::SYNTHETIC_SCREEN_ID;
+    use rudis_core::traits::ScreenSourceKind;
+
+    #[test]
+    fn scale_rgba_fit_preserves_aspect_and_even_dims() {
+        // 16:9 2560x1440 -> 720p bounding box = 1280x720.
+        assert_eq!(
+            fit_even_dimensions(2560, 1440, 1280, 720),
+            Some((1280, 720))
+        );
+
+        // 21:9 ultrawide 3440x1440 -> 1080p bounding box = 1920x802 (even, aspect preserved).
+        let (w, h) = fit_even_dimensions(3440, 1440, 1920, 1080).expect("ultrawide fit");
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w <= 1920 && h <= 1080);
+        assert_eq!((w, h), (1920, 802));
+        let src_ar = 3440.0 / 1440.0;
+        let dst_ar = f64::from(w) / f64::from(h);
+        assert!((src_ar - dst_ar).abs() < 0.02);
+
+        // Portrait 1080x1920 -> 720p bounding box = 404x720.
+        let (pw, ph) = fit_even_dimensions(1080, 1920, 1280, 720).expect("portrait fit");
+        assert_eq!(pw % 2, 0);
+        assert_eq!(ph % 2, 0);
+        assert_eq!((pw, ph), (404, 720));
+
+        // Smaller odd source 101x51 -> no upscaling, rounded down to even 100x50.
+        let src = vec![200_u8; 101 * 51 * 4];
+        let mut dst = Vec::new();
+        let out_dims = scale_rgba_fit(&src, 101, 51, 1280, 720, &mut dst).expect("odd small scale");
+        assert_eq!(out_dims, (100, 50));
+        assert_eq!(dst.len(), 100 * 50 * 4);
+        assert_eq!(dst[0], 200);
+
+        // Negative cases: zero dimensions, max < 2, short source buffer.
+        assert_eq!(scale_rgba_fit(&[], 0, 720, 1280, 720, &mut dst), None);
+        assert_eq!(scale_rgba_fit(&[], 1280, 0, 1280, 720, &mut dst), None);
+        assert_eq!(scale_rgba_fit(&[0; 16], 2, 2, 1, 720, &mut dst), None);
+        assert_eq!(scale_rgba_fit(&[0; 8], 2, 2, 1280, 720, &mut dst), None);
+    }
+
+    #[test]
+    fn simd_yuv_roundtrip_rgba_channel_order() {
+        // 8x4 image split into four 2x4 vertical bands: pure Red, pure Green, pure Blue, White.
+        let width = 8_u32;
+        let height = 4_u32;
+        let mut src = vec![0_u8; (width * height * 4) as usize];
+        let colors: [(u8, u8, u8, u8); 4] = [
+            (255, 0, 0, 255),
+            (0, 255, 0, 255),
+            (0, 0, 255, 255),
+            (255, 255, 255, 255),
+        ];
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let (r, g, b, a) = colors[col / 2];
+                let off = (row * width as usize + col) * 4;
+                src[off] = r;
+                src[off + 1] = g;
+                src[off + 2] = b;
+                src[off + 3] = a;
+            }
+        }
+
+        let mut y = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        assert!(rgba_to_i420(&src, width, height, &mut y, &mut u, &mut v));
+        assert_eq!(y.len(), (width * height) as usize);
+        assert_eq!(u.len(), ((width / 2) * (height / 2)) as usize);
+        assert_eq!(v.len(), ((width / 2) * (height / 2)) as usize);
+
+        let mut dst = Vec::new();
+        let planes = I420Planes {
+            width,
+            height,
+            y: &y,
+            stride_y: width as usize,
+            u: &u,
+            stride_u: (width / 2) as usize,
+            v: &v,
+            stride_v: (width / 2) as usize,
+        };
+        assert!(i420_to_abgr(&planes, &mut dst));
+        assert_eq!(dst.len(), src.len());
+
+        // Check channel order on row 1 (interior): R, G, B must not be swapped!
+        let px = |col: usize| -> [u8; 4] {
+            let off = (width as usize + col) * 4;
+            [dst[off], dst[off + 1], dst[off + 2], dst[off + 3]]
+        };
+        let red = px(0);
+        assert!(
+            red[0] > 220 && red[1] < 35 && red[2] < 35 && red[3] == 255,
+            "expected pure red, got {red:?}"
+        );
+        let green = px(2);
+        assert!(
+            green[1] > 220 && green[0] < 35 && green[2] < 35 && green[3] == 255,
+            "expected pure green, got {green:?}"
+        );
+        let blue = px(4);
+        assert!(
+            blue[2] > 220 && blue[0] < 35 && blue[1] < 35 && blue[3] == 255,
+            "expected pure blue, got {blue:?}"
+        );
+        let white = px(6);
+        assert!(
+            white[0] > 240 && white[1] > 240 && white[2] > 240 && white[3] == 255,
+            "expected white, got {white:?}"
+        );
+
+        // Negative cases: zero/odd dimensions, short buffers, undersized strides.
+        assert!(!i420_to_abgr(
+            &I420Planes {
+                stride_y: (width - 1) as usize,
+                ..planes
+            },
+            &mut dst
+        ));
+        assert!(!i420_to_abgr(
+            &I420Planes {
+                y: &y[..4],
+                ..planes
+            },
+            &mut dst
+        ));
+        assert!(!i420_to_abgr(&I420Planes { width: 3, ..planes }, &mut dst));
+        assert!(!rgba_to_i420(&src, 0, height, &mut y, &mut u, &mut v));
+        assert!(!rgba_to_i420(&src, 3, 4, &mut y, &mut u, &mut v));
+        assert!(!rgba_to_i420(
+            &src[..4],
+            width,
+            height,
+            &mut y,
+            &mut u,
+            &mut v
+        ));
+    }
+
+    #[test]
+    fn synthetic_screen_capture_emits_video_and_440hz_audio() {
+        let cfg = ScreenShareConfig {
+            source_id: SYNTHETIC_SCREEN_ID.to_string(),
+            source_kind: ScreenSourceKind::Monitor,
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Smoothness,
+            audio_mode: ScreenAudioMode::Application {
+                pid: None,
+                stream_id: Some("rudis:synthetic:screen_audio".to_string()),
+                label: Some("Synthetic".to_string()),
+            },
+        };
+        let mut session = open_capture_session(&cfg).expect("open synthetic screen");
+        assert!(session.is_audio_active());
+        assert!(session.take_audio_unavailable_reason().is_none());
+
+        let f0 = session
+            .next_video_frame(Duration::from_millis(10))
+            .expect("frame 0")
+            .expect("some frame 0");
+        let f1 = session
+            .next_video_frame(Duration::from_millis(10))
+            .expect("frame 1")
+            .expect("some frame 1");
+        assert_eq!((f0.width, f0.height), (1280, 720));
+        assert_eq!(f0.rgba.len(), 1280 * 720 * 4);
+        assert!(f1.timestamp_us > f0.timestamp_us);
+
+        // Collect 100 ms (10 packets * 480 samples = 4800 samples) and verify ~440 Hz via zero crossings.
+        let mut pcm = Vec::new();
+        for _ in 0..10 {
+            let pkt = session
+                .next_audio_packet(Duration::from_millis(10))
+                .expect("audio packet")
+                .expect("some audio packet");
+            assert_eq!(pkt.sample_rate, 48_000);
+            assert_eq!(pkt.samples.len(), 480);
+            pcm.extend_from_slice(&pkt.samples);
+        }
+        let rising_crossings = pcm.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
+        // 440 Hz * 0.1 s = 44 full cycles.
+        assert!(
+            (42..=46).contains(&rising_crossings),
+            "expected ~44 rising zero crossings for 440 Hz in 100 ms, got {rising_crossings}"
+        );
+
+        // `rudis:synthetic:screen-audio-fail`: video still succeeds, audio fails without fallback.
+        let fail_cfg = ScreenShareConfig {
+            source_id: SYNTHETIC_SCREEN_AUDIO_FAIL_ID.to_string(),
+            ..cfg
+        };
+        let mut fail_session = open_capture_session(&fail_cfg).expect("open audio-fail synthetic");
+        assert!(!fail_session.is_audio_active());
+        assert!(fail_session.take_audio_unavailable_reason().is_some());
+        assert!(
+            fail_session
+                .next_video_frame(Duration::from_millis(10))
+                .expect("video still works")
+                .is_some()
+        );
+        assert!(matches!(
+            fail_session.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn stereo_to_mono_downmix_preserves_both_channels() {
+        let mut mono = Vec::new();
+
+        // Left-only signal must survive at 0.5x amplitude.
+        downmix_stereo_to_mono_i16(&[10_000, 0, -10_000, 0], &mut mono);
+        assert_eq!(mono, vec![5_000, -5_000]);
+
+        // Right-only signal must ALSO survive at 0.5x amplitude (not dropped!).
+        downmix_stereo_to_mono_i16(&[0, 10_000, 0, -10_000], &mut mono);
+        assert_eq!(mono, vec![5_000, -5_000]);
+
+        // Extreme values must not overflow i16.
+        downmix_stereo_to_mono_i16(&[i16::MAX, i16::MAX, i16::MIN, i16::MIN], &mut mono);
+        assert_eq!(mono, vec![i16::MAX, i16::MIN]);
+
+        // Empty and trailing odd sample handled cleanly without panic.
+        downmix_stereo_to_mono_i16(&[], &mut mono);
+        assert!(mono.is_empty());
+        downmix_stereo_to_mono_i16(&[1000, 3000, 9999], &mut mono);
+        assert_eq!(mono, vec![2000]);
+    }
+}

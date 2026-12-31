@@ -10,6 +10,8 @@ pub mod ipc;
 #[cfg(target_os = "linux")]
 pub mod pulse_linux;
 #[cfg(feature = "worker")]
+pub mod screen_capture;
+#[cfg(feature = "worker")]
 pub mod stats;
 pub mod video;
 
