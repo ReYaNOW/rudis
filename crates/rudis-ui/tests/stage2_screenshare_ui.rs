@@ -19,12 +19,13 @@ use rudis_proto::{
 };
 use rudis_text::{IconRasterizer, TextSystem};
 use rudis_ui::call_panel_screen::{
-    CALL_SPLITTER_HEIGHT_DP, clamp_call_panel_height_dp, format_screen_hud_stats,
+    CALL_SPLITTER_HEIGHT_DP, clamp_call_panel_height_dp, contain_rect, format_screen_hud_stats,
+    format_screen_quality_badge,
 };
 use rudis_ui::sidebar_voice::{VoiceSectionArgs, render_voice_section};
 use rudis_ui::{
-    ElementState, Modifiers, MouseButtonKind, UiAction, UiApp, UiCursor, UiInputEvent,
-    UiVideoFrame, VideoSlot, Viewport, active_video_slots,
+    CallTile, CallViewMode, ElementState, KeyCode, Modifiers, MouseButtonKind, UiAction, UiApp,
+    UiCursor, UiInputEvent, UiVideoFrame, VideoSlot, Viewport, VolumeTarget, active_video_slots,
 };
 use uuid::Uuid;
 
@@ -500,4 +501,635 @@ fn call_panel_hud_formats_active_screen_codec_hw_and_bitrate() {
     app.apply_snapshot(snap);
     let list = render_vp(&mut app, Viewport::new(1600, 960, 1.0));
     assert!(!list.cmds().is_empty());
+}
+
+fn rect_center(r: Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+fn click_at(app: &mut UiApp, x: f32, y: f32) -> Vec<UiAction> {
+    let mut actions = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Pressed,
+        x_dp: x,
+        y_dp: y,
+        modifiers: Modifiers::default(),
+    });
+    actions.extend(app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: x,
+        y_dp: y,
+        modifiers: Modifiers::default(),
+    }));
+    actions
+}
+
+fn press_esc(app: &mut UiApp) -> Vec<UiAction> {
+    app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+        physical_key: None,
+    })
+}
+
+fn make_screen_frame(slot: VideoSlot, width: u32, height: u32) -> UiVideoFrame {
+    UiVideoFrame {
+        slot,
+        width,
+        height,
+        premul_rgba: Arc::from(vec![200u8; (width * height * 4) as usize]),
+        version: 1,
+    }
+}
+
+#[test]
+fn call_grid_creates_separate_tiles_for_participants_and_screenshares() {
+    let me_id = Uuid::from_u128(1);
+    let peer_id = Uuid::from_u128(2);
+
+    // Quality badge formatting: 720p 60 FPS vs fps == 0 (never emits "0 FPS").
+    assert_eq!(
+        format_screen_quality_badge(1280, 720, 60).as_deref(),
+        Some("720p 60 FPS")
+    );
+    let badge_zero_fps = format_screen_quality_badge(1280, 720, 0);
+    assert_eq!(badge_zero_fps.as_deref(), Some("720p"));
+    assert!(!badge_zero_fps.unwrap_or_default().contains("0 FPS"));
+    assert_eq!(format_screen_quality_badge(0, 0, 0), None);
+
+    // Contain aspect-ratio fit preserves full frame without cropping.
+    let dst = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let fit = contain_rect(dst, 1280.0, 720.0, 1.0);
+    assert!((fit.w - 400.0).abs() <= 1.0);
+    assert!((fit.h - 225.0).abs() <= 1.0);
+    assert!(fit.y > dst.y && fit.bottom() < dst.bottom());
+
+    let mut snap = make_snapshot_with_call(true, true);
+    // Negative case: peer has screen_fps == 0 -> still renders cleanly without "0 FPS".
+    if let Some(call) = snap.active_call.as_mut()
+        && let Some(p) = call.participants.iter_mut().find(|p| p.user_id == peer_id)
+    {
+        p.screen_fps = 0;
+    }
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    app.update_video_frame(make_screen_frame(VideoSlot::LocalScreen, 16, 9));
+    app.update_video_frame(make_screen_frame(VideoSlot::RemoteScreen(peer_id), 16, 9));
+
+    let vp = Viewport::new(1600, 960, 1.0);
+    let list = render_vp(&mut app, vp);
+    let layout = app.call_panel().call_layout();
+
+    // 2 participants + 1 local screen + 1 remote screen = 4 distinct tiles.
+    assert_eq!(layout.call_tile_rects.len(), 4);
+    assert!(
+        layout
+            .call_tile_rects
+            .iter()
+            .any(|(t, _)| *t == CallTile::Participant(me_id))
+    );
+    assert!(
+        layout
+            .call_tile_rects
+            .iter()
+            .any(|(t, _)| *t == CallTile::Participant(peer_id))
+    );
+    assert!(layout.call_tile_rects.iter().any(|(t, _)| *t
+        == CallTile::ScreenShare {
+            user_id: me_id,
+            is_local: true,
+        }));
+    assert!(layout.call_tile_rects.iter().any(|(t, _)| *t
+        == CallTile::ScreenShare {
+            user_id: peer_id,
+            is_local: false,
+        }));
+
+    // Image quads for screen shares use full [0, 0, 1, 1] UV (contain, no crop).
+    let img_quads: Vec<_> = list
+        .quads()
+        .iter()
+        .filter(|q| q.kind() == QuadKind::Image)
+        .collect();
+    assert_eq!(img_quads.len(), 2, "expected 2 screen share image quads");
+    for q in img_quads {
+        assert_eq!(
+            q.uv,
+            [0.0, 0.0, 1.0, 1.0],
+            "screen video must use contain UV"
+        );
+    }
+
+    // Red "В ЭФИРЕ" badges drawn with palette::ERROR.
+    let err = [
+        palette::ERROR.r,
+        palette::ERROR.g,
+        palette::ERROR.b,
+        palette::ERROR.a,
+    ];
+    let live_pills = list
+        .quads()
+        .iter()
+        .filter(|q| q.kind() == QuadKind::Rounded && q.color == err && q.rect[3] <= 22.0)
+        .count();
+    assert!(live_pills >= 2, "expected at least 2 red В ЭФИРЕ badges");
+}
+
+#[test]
+fn click_tile_enters_focus_and_debounce_holds_1500ms_on_republish() {
+    let peer_id = Uuid::from_u128(2);
+    let remote_screen = CallTile::ScreenShare {
+        user_id: peer_id,
+        is_local: false,
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+    assert_eq!(app.call_panel().view_mode(), CallViewMode::Grid);
+
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == remote_screen)
+        .map(|(_, r)| *r)
+        .expect("remote screen tile rect");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen)
+    );
+
+    render_vp(&mut app, vp);
+    assert!(app.call_panel().call_layout().focus_bar_rect.is_some());
+    assert!(app.call_panel().call_layout().focus_grid_btn_rect.is_some());
+    assert!(
+        app.call_panel()
+            .call_layout()
+            .focus_fullscreen_btn_rect
+            .is_some()
+    );
+
+    // Simulate live republish drop: remote screen disappears for 1000ms (< 1500ms debounce).
+    app.apply_snapshot(make_snapshot_with_call(false, false));
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen),
+        "focus must hold immediately after screen disappears"
+    );
+    assert!(app.next_animation_wake().is_some());
+    assert!(!app.tick_animations(1.0));
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen),
+        "focus must still hold at 1000ms < 1500ms"
+    );
+
+    // Screen reappears before 1500ms -> debounce cancels and focus stays active.
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    assert!(!app.tick_animations(1.0));
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen)
+    );
+
+    // Now screen disappears permanently -> after >= 1500ms returns to Grid.
+    app.apply_snapshot(make_snapshot_with_call(false, false));
+    let changed = app.tick_animations(1.6);
+    assert!(changed, "expiring 1500ms debounce must report state change");
+    assert_eq!(app.call_panel().view_mode(), CallViewMode::Grid);
+}
+
+#[test]
+fn fullscreen_toggle_and_auto_exit_on_leave_or_minimize() {
+    let peer_id = Uuid::from_u128(2);
+    let remote_screen = CallTile::ScreenShare {
+        user_id: peer_id,
+        is_local: false,
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    // Enter Focus -> click "На весь экран".
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == remote_screen)
+        .map(|(_, r)| *r)
+        .expect("remote screen tile");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    render_vp(&mut app, vp);
+
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    let fs_actions = click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+    assert!(fs_actions.contains(&UiAction::SetWindowFullscreen(true)));
+
+    // In fullscreen, call panel covers the entire viewport (including tiny 480x360 without panic).
+    render_vp(&mut app, vp);
+    let full_rect = app.call_panel().call_layout().panel_rect;
+    assert!((full_rect.w - vp.width_dp()).abs() <= 1.0);
+    assert!((full_rect.h - vp.height_dp()).abs() <= 1.0);
+
+    let tiny_vp = Viewport::new(480, 360, 1.0);
+    render_vp(&mut app, tiny_vp);
+    let tiny_panel = app.call_panel().call_layout().panel_rect;
+    assert!((tiny_panel.w - 480.0).abs() <= 1.0);
+    assert!((tiny_panel.h - 360.0).abs() <= 1.0);
+    render_vp(&mut app, vp);
+
+    // Auto-exit fullscreen on LeaveCall button click.
+    let leave_btn = app
+        .call_panel()
+        .call_layout()
+        .leave_btn_rect
+        .expect("leave button");
+    let (lx, ly) = rect_center(leave_btn);
+    let leave_actions = click_at(&mut app, lx, ly);
+    assert!(!app.is_call_fullscreen());
+    assert!(leave_actions.contains(&UiAction::SetWindowFullscreen(false)));
+    assert!(leave_actions.contains(&UiAction::Core(CoreCommand::LeaveCall)));
+
+    // Re-enter fullscreen and verify auto-exit when active_call becomes None in apply_snapshot.
+    render_vp(&mut app, vp);
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+
+    let mut ended = make_snapshot_with_call(false, false);
+    ended.active_call = None;
+    app.apply_snapshot(ended);
+    assert!(!app.is_call_fullscreen());
+    assert_eq!(app.call_panel().view_mode(), CallViewMode::Grid);
+
+    // Re-enter call + Focus + Fullscreen and verify auto-exit when 1500ms debounce expires.
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    render_vp(&mut app, vp);
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == remote_screen)
+        .map(|(_, r)| *r)
+        .expect("remote screen tile");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    render_vp(&mut app, vp);
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+
+    // Direct exit_call_fullscreen() (used on MinimizeToTray / host exit).
+    app.exit_call_fullscreen();
+    assert!(!app.is_call_fullscreen());
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen)
+    );
+
+    // Fullscreen also exits when focused screen debounce expires.
+    render_vp(&mut app, vp);
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+    app.apply_snapshot(make_snapshot_with_call(false, false));
+    app.tick_animations(1.6);
+    assert!(!app.is_call_fullscreen());
+    assert_eq!(app.call_panel().view_mode(), CallViewMode::Grid);
+}
+
+#[test]
+fn esc_priority_popover_before_fullscreen_before_normal() {
+    let peer_id = Uuid::from_u128(2);
+    let remote_screen = CallTile::ScreenShare {
+        user_id: peer_id,
+        is_local: false,
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    // Enter Focus + Fullscreen.
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == remote_screen)
+        .map(|(_, r)| *r)
+        .expect("remote screen tile");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    render_vp(&mut app, vp);
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+    render_vp(&mut app, vp);
+
+    // Open screen volume popover while in Fullscreen.
+    let vol_btn = app
+        .call_panel()
+        .call_layout()
+        .target_volume_btn_rects
+        .iter()
+        .find(|(t, _)| *t == VolumeTarget::Screen(peer_id))
+        .map(|(_, r)| *r)
+        .expect("remote screen volume button");
+    let (vx, vy) = rect_center(vol_btn);
+    click_at(&mut app, vx, vy);
+    assert!(app.call_panel().volume_popover.is_some());
+
+    // Priority 1: Esc closes popover first, stays in Fullscreen.
+    let esc1 = press_esc(&mut app);
+    assert!(app.call_panel().volume_popover.is_none());
+    assert!(app.is_call_fullscreen());
+    assert!(!esc1.contains(&UiAction::SetWindowFullscreen(false)));
+
+    // Priority 2: Esc exits Fullscreen -> Focus (not Grid), emits SetWindowFullscreen(false).
+    let esc2 = press_esc(&mut app);
+    assert!(!app.is_call_fullscreen());
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen)
+    );
+    assert!(esc2.contains(&UiAction::SetWindowFullscreen(false)));
+
+    // Priority 3: Normal Esc passes through (e.g. closes local error or sidebar search, not fullscreen).
+    app.sidebar_mut().search_input.set_focused(true);
+    let esc3 = press_esc(&mut app);
+    assert!(!esc3.contains(&UiAction::SetWindowFullscreen(false)));
+    assert_eq!(
+        app.call_panel().view_mode(),
+        CallViewMode::Focus(remote_screen)
+    );
+}
+
+#[test]
+fn volume_popover_targets_screen_audio_only_for_remote_with_audio() {
+    let me_id = Uuid::from_u128(1);
+    let peer_id = Uuid::from_u128(2);
+
+    // Case 1: local screen share + remote screen share WITH audio.
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(true, true));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    let targets = &app.call_panel().call_layout().target_volume_btn_rects;
+    // Negative case: local screen share must NOT have a screen volume button.
+    assert!(
+        !targets
+            .iter()
+            .any(|(t, _)| *t == VolumeTarget::Screen(me_id)),
+        "local screen share must not expose screen volume control"
+    );
+    // Remote screen share with screen_audio_active == true MUST have screen volume button.
+    let screen_vol_rect = targets
+        .iter()
+        .find(|(t, _)| *t == VolumeTarget::Screen(peer_id))
+        .map(|(_, r)| *r)
+        .expect("remote screen volume button");
+
+    let (vx, vy) = rect_center(screen_vol_rect);
+    click_at(&mut app, vx, vy);
+    assert_eq!(
+        app.call_panel().volume_popover.as_ref().map(|p| p.target),
+        Some(VolumeTarget::Screen(peer_id))
+    );
+
+    render_vp(&mut app, vp);
+    let slider = app
+        .call_panel()
+        .call_layout()
+        .popover_slider_rect
+        .expect("volume slider rect");
+    let actions = click_at(
+        &mut app,
+        slider.x + slider.w * 0.75,
+        slider.y + slider.h * 0.5,
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::SetScreenShareVolume { user_id, gain })
+                if *user_id == peer_id && (*gain - 1.5).abs() <= 0.05
+        )),
+        "expected SetScreenShareVolume for remote screen, got {actions:?}"
+    );
+
+    // Case 2 (negative): remote screen share WITHOUT audio has no screen volume button
+    // and closes any open screen volume popover on snapshot update.
+    let mut no_audio_snap = make_snapshot_with_call(true, true);
+    if let Some(call) = no_audio_snap.active_call.as_mut()
+        && let Some(p) = call.participants.iter_mut().find(|p| p.user_id == peer_id)
+    {
+        p.screen_audio_active = false;
+    }
+    app.apply_snapshot(no_audio_snap);
+    assert!(
+        app.call_panel().volume_popover.is_none(),
+        "screen volume popover must close when remote screen audio stops"
+    );
+    render_vp(&mut app, vp);
+    assert!(
+        !app.call_panel()
+            .call_layout()
+            .target_volume_btn_rects
+            .iter()
+            .any(|(t, _)| *t == VolumeTarget::Screen(peer_id)),
+        "remote screen without audio must not have volume button"
+    );
+
+    // Backward-compat wrapper open_volume_popover(user_id, ...) targets Voice(user_id).
+    app.call_panel_mut().open_volume_popover(
+        peer_id,
+        "Олег".to_string(),
+        Rect::new(100.0, 100.0, 68.0, 24.0),
+    );
+    assert_eq!(
+        app.call_panel().volume_popover.as_ref().map(|p| p.target),
+        Some(VolumeTarget::Voice(peer_id))
+    );
+}
+
+#[test]
+fn call_button_screenshare_compact_bar_and_active_menu() {
+    // Inactive screen share: clicking ScreenShare button emits RefreshScreenSources.
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, false));
+    let wide_vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, wide_vp);
+
+    let layout = app.call_panel().call_layout();
+    assert!(!layout.control_bar_compact);
+    let ss_btn = layout.screen_share_btn_rect.expect("ScreenShare button");
+    let (sx, sy) = rect_center(ss_btn);
+    let start_actions = click_at(&mut app, sx, sy);
+    assert!(
+        start_actions.contains(&UiAction::Core(CoreCommand::RefreshScreenSources)),
+        "inactive ScreenShare click should request RefreshScreenSources, got {start_actions:?}"
+    );
+    assert!(!app.call_panel().is_screen_menu_open());
+
+    // Narrow 480x360 window: control bar switches to compact mode and no button clips outside panel.
+    let narrow_vp = Viewport::new(480, 360, 1.0);
+    render_vp(&mut app, narrow_vp);
+    let narrow_layout = app.call_panel().call_layout();
+    assert!(
+        narrow_layout.control_bar_compact,
+        "expected compact control bar on 480x360 window"
+    );
+    let panel = narrow_layout.panel_rect;
+    for btn in [
+        narrow_layout.mute_btn_rect,
+        narrow_layout.deafen_btn_rect,
+        narrow_layout.camera_btn_rect,
+        narrow_layout.screen_share_btn_rect,
+        narrow_layout.settings_btn_rect,
+        narrow_layout.leave_btn_rect,
+    ] {
+        let r = btn.expect("all 6 call control buttons must be laid out");
+        assert!(
+            r.x >= panel.x && r.right() <= panel.right() + 0.5,
+            "button {r:?} must not clip outside panel {panel:?}"
+        );
+    }
+
+    // Active screen share: clicking ScreenShare opens active menu with Update & Stop items.
+    app.apply_snapshot(make_snapshot_with_call(true, false));
+    render_vp(&mut app, wide_vp);
+    let ss_btn = app
+        .call_panel()
+        .call_layout()
+        .screen_share_btn_rect
+        .expect("ScreenShare button");
+    let (sx, sy) = rect_center(ss_btn);
+    click_at(&mut app, sx, sy);
+    assert!(app.call_panel().is_screen_menu_open());
+
+    render_vp(&mut app, wide_vp);
+    assert!(app.call_panel().call_layout().screen_menu_rect.is_some());
+    let update_rect = app
+        .call_panel()
+        .call_layout()
+        .screen_menu_update_rect
+        .expect("menu update item");
+    let stop_rect = app
+        .call_panel()
+        .call_layout()
+        .screen_menu_stop_rect
+        .expect("menu stop item");
+
+    // Esc closes active menu.
+    press_esc(&mut app);
+    assert!(!app.call_panel().is_screen_menu_open());
+
+    // Re-open menu and click "Изменить качество / звук".
+    click_at(&mut app, sx, sy);
+    assert!(app.call_panel().is_screen_menu_open());
+    let (ux, uy) = rect_center(update_rect);
+    let upd_actions = click_at(&mut app, ux, uy);
+    assert!(!app.call_panel().is_screen_menu_open());
+    assert!(upd_actions.contains(&UiAction::Core(CoreCommand::RefreshScreenSources)));
+
+    // Re-open menu and click "Остановить эфир".
+    click_at(&mut app, sx, sy);
+    assert!(app.call_panel().is_screen_menu_open());
+    let (stx, sty) = rect_center(stop_rect);
+    let stop_actions = click_at(&mut app, stx, sty);
+    assert!(!app.call_panel().is_screen_menu_open());
+    assert!(stop_actions.contains(&UiAction::Core(CoreCommand::StopScreenShare)));
+}
+
+#[test]
+fn audio_warning_banner_enables_system_audio_or_dismisses() {
+    let mut snap = make_snapshot_with_call(true, false);
+    if let Some(call) = snap.active_call.as_mut()
+        && let Some(local) = call.local_screen_share.as_mut()
+    {
+        local.config.resolution = ScreenResolution::P720;
+        local.config.fps = ScreenFrameRate::Fps30;
+        local.config.content_type = ScreenContentType::Clarity;
+        local.config.audio_mode = ScreenAudioMode::Application {
+            pid: Some(1234),
+            stream_id: None,
+            label: Some("Game".to_string()),
+        };
+        local.audio_warning = Some("Не удалось изолировать звук приложения".to_string());
+    }
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    let layout = app.call_panel().call_layout();
+    assert!(layout.audio_warning_rect.is_some());
+    let enable_btn = layout
+        .audio_warning_enable_btn_rect
+        .expect("enable system audio button");
+    let dismiss_btn = layout
+        .audio_warning_dismiss_btn_rect
+        .expect("dismiss warning button");
+
+    // Click "Включить общий звук" -> emits UpdateScreenShare with ScreenAudioMode::System.
+    let (ex, ey) = rect_center(enable_btn);
+    let enable_actions = click_at(&mut app, ex, ey);
+    assert!(
+        enable_actions.contains(&UiAction::Core(CoreCommand::UpdateScreenShare {
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Clarity,
+            audio_mode: ScreenAudioMode::System,
+        })),
+        "expected UpdateScreenShare with System audio, got {enable_actions:?}"
+    );
+
+    // Click "×" -> emits DismissScreenAudioWarning.
+    let (dx, dy) = rect_center(dismiss_btn);
+    let dismiss_actions = click_at(&mut app, dx, dy);
+    assert!(
+        dismiss_actions.contains(&UiAction::Core(CoreCommand::DismissScreenAudioWarning)),
+        "expected DismissScreenAudioWarning, got {dismiss_actions:?}"
+    );
 }
