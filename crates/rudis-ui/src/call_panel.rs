@@ -932,9 +932,18 @@ impl CallPanelState {
                 0.0
             };
 
+            let ctrl_y = snapped.bottom() - CALL_CONTROLS_H + 6.0;
+            let warn_y = snapped.bottom() - CALL_CONTROLS_H - AUDIO_WARNING_BANNER_H - 2.0;
+            let grid_bottom_limit = if has_warning {
+                warn_y - 4.0
+            } else {
+                ctrl_y - 4.0
+            };
+
             let grid_y = snapped.y + CALL_HEADER_H + 4.0;
-            let grid_h =
-                (snapped.h - CALL_HEADER_H - CALL_CONTROLS_H - warning_reserve - 8.0).max(60.0);
+            let grid_h = (snapped.h - CALL_HEADER_H - CALL_CONTROLS_H - warning_reserve - 8.0)
+                .min(grid_bottom_limit - grid_y)
+                .max(0.0);
             let grid_rect = srect(
                 snapped.x + 14.0,
                 grid_y,
@@ -950,11 +959,14 @@ impl CallPanelState {
                                tile_id: CallTile,
                                tile: Rect,
                                compact: bool| {
+                if tile.w <= 0.0 || tile.h <= 0.0 {
+                    return;
+                }
                 layout.call_tile_rects.push((tile_id, tile));
                 match tile_id {
                     CallTile::Participant(uid) => {
                         layout.tile_rects.push((uid, tile));
-                        if !compact {
+                        if !compact && tile.h >= 32.0 && tile.w >= 76.0 {
                             let vol_r =
                                 srect(tile.right() - 76.0, tile.bottom() - 32.0, 68.0, 24.0, s);
                             layout.volume_btn_rects.push((uid, vol_r));
@@ -966,7 +978,7 @@ impl CallPanelState {
                         }
                     }
                     CallTile::ScreenShare { user_id, is_local } => {
-                        if !compact && !is_local {
+                        if !compact && !is_local && tile.h >= 32.0 && tile.w >= 76.0 {
                             let has_audio = call
                                 .participants
                                 .iter()
@@ -985,27 +997,34 @@ impl CallPanelState {
 
             match self.view_mode {
                 CallViewMode::Grid => {
-                    let (cols, rows) = adaptive_grid_dims(tiles.len().max(1), grid_rect.w);
-                    let gap = 10.0;
-                    let tile_w = ((grid_rect.w - gap * (cols.saturating_sub(1) as f32))
-                        / cols as f32)
-                        .max(84.0);
-                    let tile_h = ((grid_rect.h - gap * (rows.saturating_sub(1) as f32))
-                        / rows as f32)
-                        .max(56.0);
-                    for (idx, tile_id) in tiles.iter().copied().enumerate() {
-                        let (col, row) = (idx % cols, idx / cols);
-                        if row >= rows {
-                            break;
+                    if grid_rect.h > 0.0 {
+                        let (cols, rows) = adaptive_grid_dims(tiles.len().max(1), grid_rect.w);
+                        let gap = 10.0;
+                        let tile_w = ((grid_rect.w - gap * (cols.saturating_sub(1) as f32))
+                            / cols as f32)
+                            .max(84.0);
+                        let row_gap = if rows > 1 {
+                            ((grid_rect.h - rows as f32) / (rows - 1) as f32).clamp(0.0, gap)
+                        } else {
+                            0.0
+                        };
+                        let tile_h = ((grid_rect.h - row_gap * (rows.saturating_sub(1) as f32))
+                            / rows as f32)
+                            .max(0.0);
+                        for (idx, tile_id) in tiles.iter().copied().enumerate() {
+                            let (col, row) = (idx % cols, idx / cols);
+                            if row >= rows {
+                                break;
+                            }
+                            let tx = grid_rect.x + col as f32 * (tile_w + gap);
+                            let ty = snap_dp(grid_rect.y + row as f32 * (tile_h + row_gap), s);
+                            let max_h = (grid_rect.bottom() - ty).max(0.0);
+                            let mut tile_r = srect(tx, ty, tile_w, tile_h.min(max_h), s);
+                            if tile_r.bottom() > grid_rect.bottom() {
+                                tile_r.h = (grid_rect.bottom() - tile_r.y).max(0.0);
+                            }
+                            record_tile(&mut layout, tile_id, tile_r, false);
                         }
-                        let tx = grid_rect.x + col as f32 * (tile_w + gap);
-                        let ty = grid_rect.y + row as f32 * (tile_h + gap);
-                        record_tile(
-                            &mut layout,
-                            tile_id,
-                            srect(tx, ty, tile_w, tile_h, s),
-                            false,
-                        );
                     }
                 }
                 CallViewMode::Focus(focused) => {
@@ -1024,7 +1043,6 @@ impl CallPanelState {
             }
 
             if has_warning {
-                let warn_y = snapped.bottom() - CALL_CONTROLS_H - AUDIO_WARNING_BANNER_H - 2.0;
                 let (banner_r, enable_r, dismiss_r) =
                     compute_audio_warning_layout(snapped, warn_y, s);
                 layout.audio_warning_rect = Some(banner_r);
@@ -1032,7 +1050,6 @@ impl CallPanelState {
                 layout.audio_warning_dismiss_btn_rect = Some(dismiss_r);
             }
 
-            let ctrl_y = snapped.bottom() - CALL_CONTROLS_H + 6.0;
             let bar = compute_control_bar_layout(
                 snapped,
                 ctrl_y,

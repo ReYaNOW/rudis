@@ -233,11 +233,11 @@ pub fn compute_focus_layout(
     scale: f32,
 ) -> FocusLayout {
     let s = safe_scale(scale);
-    let bar_h = FOCUS_TOP_BAR_H.min(grid_rect.h.max(24.0));
+    let bar_h = FOCUS_TOP_BAR_H.min(grid_rect.h.max(0.0));
     let bar_rect = snap_rect(Rect::new(grid_rect.x, grid_rect.y, grid_rect.w, bar_h), s);
 
     let compact = grid_rect.w < 500.0;
-    let btn_h = (bar_h - 6.0).max(20.0);
+    let btn_h = (bar_h - 6.0).clamp(0.0, bar_h);
     let btn_y = snap_dp(bar_rect.y + (bar_rect.h - btn_h) * 0.5, s);
     let gap = 6.0;
 
@@ -279,18 +279,23 @@ pub fn compute_focus_layout(
             None
         };
 
-    let stage_top = snap_dp(bar_rect.bottom() + 6.0, s);
-    let avail_h = (grid_rect.bottom() - stage_top).max(40.0);
+    let stage_top = snap_dp((bar_rect.bottom() + 6.0).min(grid_rect.bottom()), s);
+    let avail_h = (grid_rect.bottom() - stage_top).max(0.0);
 
     let (stage_rect, strip_rect, strip_tiles) =
         if !strip_collapsed && !others.is_empty() && avail_h >= 136.0 {
-            let strip_h = FOCUS_STRIP_H.min((avail_h * 0.32).max(56.0)).round();
-            let stage_h = (avail_h - strip_h - 8.0).max(56.0).round();
+            let strip_h = FOCUS_STRIP_H.min((avail_h * 0.32).max(56.0)).floor();
+            let stage_h = (avail_h - strip_h - 8.0).max(0.0).floor();
             let stage_r = snap_rect(Rect::new(grid_rect.x, stage_top, grid_rect.w, stage_h), s);
-            let strip_r = snap_rect(
-                Rect::new(grid_rect.x, stage_r.bottom() + 8.0, grid_rect.w, strip_h),
+            let strip_y = snap_dp((stage_r.bottom() + 8.0).min(grid_rect.bottom()), s);
+            let strip_h_clamped = strip_h.min((grid_rect.bottom() - strip_y).max(0.0));
+            let mut strip_r = snap_rect(
+                Rect::new(grid_rect.x, strip_y, grid_rect.w, strip_h_clamped),
                 s,
             );
+            if strip_r.bottom() > grid_rect.bottom() {
+                strip_r.h = (grid_rect.bottom() - strip_r.y).max(0.0);
+            }
 
             let count = others.len();
             let t_gap = 8.0;
@@ -310,7 +315,10 @@ pub fn compute_focus_layout(
             }
             (stage_r, Some(strip_r), tiles)
         } else {
-            let stage_r = snap_rect(Rect::new(grid_rect.x, stage_top, grid_rect.w, avail_h), s);
+            let mut stage_r = snap_rect(Rect::new(grid_rect.x, stage_top, grid_rect.w, avail_h), s);
+            if stage_r.bottom() > grid_rect.bottom() {
+                stage_r.h = (grid_rect.bottom() - stage_r.y).max(0.0);
+            }
             (stage_r, None, Vec::new())
         };
 

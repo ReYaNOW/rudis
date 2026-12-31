@@ -1133,3 +1133,172 @@ fn audio_warning_banner_enables_system_audio_or_dismisses() {
         "expected DismissScreenAudioWarning, got {dismiss_actions:?}"
     );
 }
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.w > 0.0
+        && a.h > 0.0
+        && b.w > 0.0
+        && b.h > 0.0
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
+fn assert_small_call_panel_no_overlaps(layout: &rudis_ui::CallPanelLayout, label: &str) {
+    let warn = layout
+        .audio_warning_rect
+        .expect("audio_warning_rect must be laid out");
+    let controls = [
+        layout.mute_btn_rect.expect("mute_btn_rect"),
+        layout.deafen_btn_rect.expect("deafen_btn_rect"),
+        layout.camera_btn_rect.expect("camera_btn_rect"),
+        layout.screen_share_btn_rect.expect("screen_share_btn_rect"),
+        layout.settings_btn_rect.expect("settings_btn_rect"),
+        layout.leave_btn_rect.expect("leave_btn_rect"),
+    ];
+    assert!(
+        layout.grid_rect.bottom() <= warn.y - 4.0 + 0.5,
+        "{label}: grid_rect {:?} must stay above audio_warning {:?}",
+        layout.grid_rect,
+        warn
+    );
+    for (tile_id, tile_r) in &layout.call_tile_rects {
+        assert!(
+            tile_r.bottom() <= layout.grid_rect.bottom() + 0.5,
+            "{label}: tile {tile_id:?} {tile_r:?} overflows grid_rect {:?}",
+            layout.grid_rect
+        );
+        assert!(
+            !rects_overlap(*tile_r, warn),
+            "{label}: tile {tile_id:?} {tile_r:?} overlaps audio_warning {warn:?}"
+        );
+        for ctrl in controls {
+            assert!(
+                !rects_overlap(*tile_r, ctrl),
+                "{label}: tile {tile_id:?} {tile_r:?} overlaps control {ctrl:?}"
+            );
+        }
+    }
+    for (target, vol_r) in &layout.target_volume_btn_rects {
+        assert!(
+            !rects_overlap(*vol_r, warn),
+            "{label}: volume btn {target:?} {vol_r:?} overlaps audio_warning {warn:?}"
+        );
+        for ctrl in controls {
+            assert!(
+                !rects_overlap(*vol_r, ctrl),
+                "{label}: volume btn {target:?} {vol_r:?} overlaps control {ctrl:?}"
+            );
+        }
+    }
+    if let Some(bar) = layout.focus_bar_rect {
+        assert!(
+            bar.bottom() <= layout.grid_rect.bottom() + 0.5 && !rects_overlap(bar, warn),
+            "{label}: focus_bar_rect {bar:?} overflows grid_rect {:?} or overlaps {warn:?}",
+            layout.grid_rect
+        );
+    }
+    if let Some(strip) = layout.focus_strip_rect {
+        assert!(
+            strip.bottom() <= layout.grid_rect.bottom() + 0.5 && !rects_overlap(strip, warn),
+            "{label}: focus_strip_rect {strip:?} overflows grid_rect {:?} or overlaps {warn:?}",
+            layout.grid_rect
+        );
+    }
+}
+
+#[test]
+fn small_call_panel_480x360_grid_and_focus_do_not_overlap_warning_or_controls() {
+    let make_warn_snap = |height_dp: Option<f32>| {
+        let mut snap = make_snapshot_with_call(true, true);
+        snap.settings.call_panel_height_dp = height_dp;
+        if let Some(call) = snap.active_call.as_mut()
+            && let Some(local) = call.local_screen_share.as_mut()
+        {
+            local.audio_warning = Some("Не удалось изолировать звук приложения".to_string());
+        }
+        snap
+    };
+
+    let small_vp = Viewport::new(480, 360, 1.0);
+    let peer_id = Uuid::from_u128(2);
+
+    // 1. Grid mode with 4 tiles at 480x360 and minimum 160dp panel height.
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_warn_snap(Some(160.0)));
+    render_vp(&mut app, small_vp);
+    let grid_layout = app.call_panel().call_layout().clone();
+    assert_small_call_panel_no_overlaps(&grid_layout, "grid 160dp");
+
+    let (mx, my) = rect_center(grid_layout.mute_btn_rect.expect("mute"));
+    let mute_actions = click_at(&mut app, mx, my);
+    assert!(
+        mute_actions.contains(&UiAction::Core(CoreCommand::SetMuted(true))),
+        "grid 160dp: mute click must not be intercepted, got {mute_actions:?}"
+    );
+    assert!(app.call_panel().volume_popover.is_none());
+    assert_eq!(app.call_panel().view_mode(), CallViewMode::Grid);
+
+    let (dx, dy) = rect_center(grid_layout.audio_warning_dismiss_btn_rect.expect("dismiss"));
+    let dismiss_actions = click_at(&mut app, dx, dy);
+    assert!(
+        dismiss_actions.contains(&UiAction::Core(CoreCommand::DismissScreenAudioWarning)),
+        "grid 160dp: warning dismiss click must not be intercepted, got {dismiss_actions:?}"
+    );
+    assert!(app.call_panel().volume_popover.is_none());
+
+    // 2. Focus mode on remote screen share at 480x360 with 160dp and default 180dp heights.
+    for (label, height_dp) in [("focus 160dp", Some(160.0)), ("focus 180dp", None)] {
+        let mut focus_app = UiApp::new();
+        focus_app.apply_snapshot(make_warn_snap(height_dp));
+        // Enter Focus mode on the remote screen tile via normal click on wide viewport first.
+        render_vp(&mut focus_app, Viewport::new(1600, 960, 1.0));
+        let remote_screen_rect = focus_app
+            .call_panel()
+            .call_layout()
+            .call_tile_rects
+            .iter()
+            .find(|(t, _)| {
+                *t == CallTile::ScreenShare {
+                    user_id: peer_id,
+                    is_local: false,
+                }
+            })
+            .map(|(_, r)| *r)
+            .expect("remote screen tile");
+        let (rx, ry) = rect_center(remote_screen_rect);
+        click_at(&mut focus_app, rx, ry);
+        assert_eq!(
+            focus_app.call_panel().view_mode(),
+            CallViewMode::Focus(CallTile::ScreenShare {
+                user_id: peer_id,
+                is_local: false,
+            })
+        );
+
+        render_vp(&mut focus_app, small_vp);
+        let focus_layout = focus_app.call_panel().call_layout().clone();
+        assert_small_call_panel_no_overlaps(&focus_layout, label);
+
+        let (mx, my) = rect_center(focus_layout.mute_btn_rect.expect("mute"));
+        let mute_actions = click_at(&mut focus_app, mx, my);
+        assert!(
+            mute_actions.contains(&UiAction::Core(CoreCommand::SetMuted(true))),
+            "{label}: mute click must not be intercepted, got {mute_actions:?}"
+        );
+        assert!(focus_app.call_panel().volume_popover.is_none());
+
+        let (dx, dy) = rect_center(
+            focus_layout
+                .audio_warning_dismiss_btn_rect
+                .expect("dismiss"),
+        );
+        let dismiss_actions = click_at(&mut focus_app, dx, dy);
+        assert!(
+            dismiss_actions.contains(&UiAction::Core(CoreCommand::DismissScreenAudioWarning)),
+            "{label}: warning dismiss click must not be intercepted, got {dismiss_actions:?}"
+        );
+        assert!(focus_app.call_panel().volume_popover.is_none());
+    }
+}
