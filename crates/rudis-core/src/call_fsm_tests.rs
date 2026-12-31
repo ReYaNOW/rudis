@@ -450,3 +450,599 @@ async fn sound_callbacks_fire_for_mute_deafen_join_and_leave() {
     fsm.leave_call(&http, &media, &sounds, &mut state).await;
     assert!(sounds.events().is_empty());
 }
+
+struct RecordingMediaEngine {
+    inner: MockMediaEngine,
+    force_ptt_release_calls: std::sync::atomic::AtomicUsize,
+    screen_volumes: Mutex<HashMap<Uuid, f32>>,
+}
+
+impl RecordingMediaEngine {
+    fn new() -> Self {
+        Self {
+            inner: MockMediaEngine::new(),
+            force_ptt_release_calls: std::sync::atomic::AtomicUsize::new(0),
+            screen_volumes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn force_ptt_release_count(&self) -> usize {
+        self.force_ptt_release_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn screen_volume(&self, user_id: Uuid) -> Option<f32> {
+        self.screen_volumes.lock().unwrap().get(&user_id).copied()
+    }
+}
+
+impl MediaEngine for RecordingMediaEngine {
+    fn list_audio_inputs(
+        &self,
+    ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+        self.inner.list_audio_inputs()
+    }
+    fn list_audio_outputs(
+        &self,
+    ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+        self.inner.list_audio_outputs()
+    }
+    fn list_cameras(
+        &self,
+    ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+        self.inner.list_cameras()
+    }
+    fn set_audio_input(
+        &self,
+        device_id: Option<crate::traits::DeviceId>,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_audio_input(device_id)
+    }
+    fn set_audio_output(
+        &self,
+        device_id: Option<crate::traits::DeviceId>,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_audio_output(device_id)
+    }
+    fn start_mic_test(
+        &self,
+        device_id: Option<crate::traits::DeviceId>,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.start_mic_test(device_id)
+    }
+    fn stop_mic_test(&self) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.stop_mic_test()
+    }
+    fn start_camera_preview(
+        &self,
+        device_id: Option<crate::traits::DeviceId>,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.start_camera_preview(device_id)
+    }
+    fn stop_camera_preview(&self) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.stop_camera_preview()
+    }
+    fn join_room(
+        &self,
+        params: JoinParams,
+    ) -> crate::traits::BoxFuture<'_, Result<(), crate::traits::MediaEngineError>> {
+        self.inner.join_room(params)
+    }
+    fn refresh_token(
+        &self,
+        token: String,
+    ) -> crate::traits::BoxFuture<'_, Result<(), crate::traits::MediaEngineError>> {
+        self.inner.refresh_token(token)
+    }
+    fn leave_room(
+        &self,
+    ) -> crate::traits::BoxFuture<'_, Result<(), crate::traits::MediaEngineError>> {
+        self.inner.leave_room()
+    }
+    fn set_mic_muted(&self, muted: bool) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_mic_muted(muted)
+    }
+    fn set_deafened(&self, deafened: bool) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_deafened(deafened)
+    }
+    fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_voice_mode(mode)
+    }
+    fn set_peer_volume(
+        &self,
+        user_id: Uuid,
+        gain: f32,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_peer_volume(user_id, gain)
+    }
+    fn set_camera_enabled(
+        &self,
+        enabled: bool,
+        device_id: Option<crate::traits::DeviceId>,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.inner.set_camera_enabled(enabled, device_id)
+    }
+    fn set_screen_share_volume(
+        &self,
+        user_id: Uuid,
+        gain: f32,
+    ) -> Result<(), crate::traits::MediaEngineError> {
+        self.screen_volumes.lock().unwrap().insert(user_id, gain);
+        Ok(())
+    }
+    fn force_ptt_release(&self) -> Result<(), crate::traits::MediaEngineError> {
+        self.force_ptt_release_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MediaEvent> {
+        self.inner.subscribe_events()
+    }
+    fn poll_video_frames(&self, sink: &mut dyn crate::traits::FrameSink) {
+        self.inner.poll_video_frames(sink)
+    }
+}
+
+#[tokio::test]
+async fn call_fsm_remote_screens_survive_ws_call_updated_and_early_subscribe() {
+    let me_id = Uuid::new_v4();
+    let peer1 = Uuid::new_v4();
+    let peer2 = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer1);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    // Early subscribe for peer2 before WS CallUpdated adds peer2 to participants.
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenShareChanged {
+            user_id: peer2,
+            active: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenAudioChanged {
+            user_id: peer2,
+            active: true,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    // Set screen share volume with out-of-range gain to verify clamping to 2.0.
+    let should_persist = fsm
+        .dispatch_command(
+            CoreCommand::SetScreenShareVolume {
+                user_id: peer2,
+                gain: 5.0,
+            },
+            None,
+            &media,
+            &sounds,
+            &mut state,
+        )
+        .await;
+    assert!(should_persist);
+    assert_eq!(media.screen_volume(peer2), Some(2.0));
+    assert_eq!(state.settings.screen_volumes.get(&peer2), Some(&2.0));
+
+    // WS CallUpdated adds peer2; early remote_screens state must be merged into participant view.
+    let now = Utc::now();
+    let updated_call = CallSummaryDto {
+        id: call_id,
+        chat_id,
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_by: me_id,
+        started_at: now,
+        participants: vec![
+            CallParticipantDto {
+                user_id: me_id,
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                joined_at: Some(now),
+            },
+            CallParticipantDto {
+                user_id: peer1,
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                joined_at: Some(now),
+            },
+            CallParticipantDto {
+                user_id: peer2,
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                joined_at: Some(now),
+            },
+        ],
+    };
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallUpdated {
+            call: Box::new(updated_call.clone()),
+            accepted_session_id: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    let p2 = state
+        .active_call
+        .as_ref()
+        .unwrap()
+        .participants
+        .iter()
+        .find(|p| p.user_id == peer2)
+        .unwrap();
+    assert!(p2.screen_sharing);
+    assert_eq!(p2.screen_width, 1920);
+    assert_eq!(p2.screen_height, 1080);
+    assert_eq!(p2.screen_fps, 60);
+    assert!(p2.screen_audio_active);
+    assert_eq!(p2.screen_local_volume, 2.0);
+
+    // A second WS CallUpdated (e.g. peer1 mutes) must not wipe peer2's screen share state.
+    let mut second_update = updated_call;
+    second_update.participants[1].muted = true;
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallUpdated {
+            call: Box::new(second_update),
+            accepted_session_id: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    let p2_after = state
+        .active_call
+        .as_ref()
+        .unwrap()
+        .participants
+        .iter()
+        .find(|p| p.user_id == peer2)
+        .unwrap();
+    assert!(p2_after.screen_sharing);
+    assert_eq!(p2_after.screen_width, 1920);
+    assert_eq!(p2_after.screen_height, 1080);
+    assert_eq!(p2_after.screen_fps, 60);
+    assert!(p2_after.screen_audio_active);
+    assert_eq!(p2_after.screen_local_volume, 2.0);
+
+    // Stopping remote screen share clears it.
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenShareChanged {
+            user_id: peer2,
+            active: false,
+            width: 0,
+            height: 0,
+            fps: 0,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    let p2_stopped = state
+        .active_call
+        .as_ref()
+        .unwrap()
+        .participants
+        .iter()
+        .find(|p| p.user_id == peer2)
+        .unwrap();
+    assert!(!p2_stopped.screen_sharing);
+    assert_eq!(p2_stopped.screen_width, 0);
+    assert_eq!(p2_stopped.screen_height, 0);
+    assert_eq!(p2_stopped.screen_fps, 0);
+}
+
+#[tokio::test]
+async fn call_fsm_ptt_and_force_release_never_overwrite_vad_mode() {
+    let me_id = Uuid::new_v4();
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+
+    let vad = VoiceMode::Vad {
+        threshold_db: -38.0,
+    };
+    fsm.set_voice_mode(vad, &media, &mut state);
+    assert_eq!(state.settings.voice_mode, vad);
+    assert_eq!(media.inner.snapshot().voice_mode, vad);
+
+    // In VAD mode, set_ptt_active and ForcePttRelease must be strict no-ops.
+    fsm.set_ptt_active(true, &media, &mut state);
+    assert_eq!(state.settings.voice_mode, vad);
+    assert_eq!(media.inner.snapshot().voice_mode, vad);
+
+    fsm.set_ptt_active(false, &media, &mut state);
+    assert_eq!(state.settings.voice_mode, vad);
+    assert_eq!(media.inner.snapshot().voice_mode, vad);
+
+    fsm.dispatch_command(
+        CoreCommand::ForcePttRelease,
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.settings.voice_mode, vad);
+    assert_eq!(media.inner.snapshot().voice_mode, vad);
+    assert_eq!(media.force_ptt_release_count(), 0);
+
+    // In PTT mode, set_ptt_active activates PTT and ForcePttRelease immediately resets it.
+    fsm.set_voice_mode(VoiceMode::PushToTalk { active: false }, &media, &mut state);
+    fsm.set_ptt_active(true, &media, &mut state);
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: true }
+    );
+
+    fsm.dispatch_command(
+        CoreCommand::ForcePttRelease,
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        state.settings.voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+    assert_eq!(
+        media.inner.snapshot().voice_mode,
+        VoiceMode::PushToTalk { active: false }
+    );
+    assert_eq!(media.force_ptt_release_count(), 1);
+}
+
+#[tokio::test]
+async fn call_fsm_global_mute_and_deafen_work_before_and_during_call_with_single_sound() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = MockMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    // Outside call: mute and repeated mute play exactly one sound.
+    fsm.dispatch_command(
+        CoreCommand::SetMuted(true),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.dispatch_command(
+        CoreCommand::SetMuted(true),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(state.is_muted());
+    assert_eq!(sounds.events(), vec!["mute"]);
+
+    // Outside call: deafen plays exactly one deafen sound (not an extra mute sound).
+    sounds.clear();
+    fsm.dispatch_command(
+        CoreCommand::SetDeafened(true),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.dispatch_command(
+        CoreCommand::SetDeafened(true),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(state.is_deafened());
+    assert!(state.is_muted());
+    assert_eq!(sounds.events(), vec!["deafen"]);
+
+    // Enter call: persisted mute + deafen are applied with single join sound.
+    sounds.clear();
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert!(state.active_call.as_ref().unwrap().muted);
+    assert!(state.active_call.as_ref().unwrap().deafened);
+    assert_eq!(sounds.events(), vec!["join"]);
+
+    // During call: undeafen plays single undeafen sound, unmute plays single unmute sound.
+    sounds.clear();
+    fsm.dispatch_command(
+        CoreCommand::SetDeafened(false),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(!state.is_deafened());
+    assert!(state.is_muted());
+    assert_eq!(sounds.events(), vec!["undeafen"]);
+
+    sounds.clear();
+    fsm.dispatch_command(
+        CoreCommand::SetMuted(false),
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(!state.is_muted());
+    assert_eq!(sounds.events(), vec!["unmute"]);
+}
+
+#[tokio::test]
+async fn call_fsm_ignores_late_screen_media_events_without_call_or_local_share() {
+    let me_id = Uuid::new_v4();
+    let peer1 = Uuid::new_v4();
+    let peer2 = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    // Active call without local_screen_share: ScreenAudioUnavailable must be ignored.
+    let resp = make_start_resp(call_id, chat_id, me_id, peer1);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .unwrap()
+            .local_screen_share
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenAudioUnavailable {
+            reason: "Late audio warning after local stop".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.status_banner, None);
+
+    // End the call via WS CallEnded.
+    fsm.on_ws_frame(
+        &ServerWsFrame::CallEnded {
+            call_id,
+            chat_id,
+            end_reason: None,
+        },
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(state.active_call.is_none());
+
+    // Post-call late screen MediaEvents must not set status_banner or pollute remote_screens.
+    fsm.on_media_event(
+        MediaEvent::ScreenAudioUnavailable {
+            reason: "Post-call audio warning".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStopped {
+            reason: Some("Post-call stop error".to_string()),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(state.status_banner, None);
+
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenShareChanged {
+            user_id: peer2,
+            active: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenAudioChanged {
+            user_id: peer2,
+            active: true,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    // Next call with peer2 must start clean with no leaked remote screen state.
+    let next_call_id = Uuid::new_v4();
+    let next_resp = make_start_resp(next_call_id, chat_id, me_id, peer2);
+    fsm.enter_call_room(next_resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    let p2 = state
+        .active_call
+        .as_ref()
+        .unwrap()
+        .participants
+        .iter()
+        .find(|p| p.user_id == peer2)
+        .expect("peer2 in next call");
+    assert!(!p2.screen_sharing);
+    assert_eq!(p2.screen_width, 0);
+    assert!(!p2.screen_audio_active);
+}
