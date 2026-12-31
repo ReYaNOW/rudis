@@ -60,6 +60,7 @@ pub struct SyntheticScreenCapture {
     audio_active: bool,
     audio_unavailable_reason: Option<String>,
     frame_index: u64,
+    next_timestamp_us: i64,
     audio_sample_index: u64,
     stopped: bool,
 }
@@ -77,6 +78,7 @@ impl SyntheticScreenCapture {
             audio_active: false,
             audio_unavailable_reason: None,
             frame_index: 0,
+            next_timestamp_us: 0,
             audio_sample_index: 0,
             stopped: false,
         };
@@ -167,8 +169,9 @@ impl ScreenCaptureSession for SyntheticScreenCapture {
         }
 
         let fps = self.target_fps().max(1);
-        let timestamp_us =
-            i64::try_from(self.frame_index.saturating_mul(1_000_000 / fps)).unwrap_or(i64::MAX);
+        let timestamp_us = self.next_timestamp_us;
+        let step_us = i64::try_from(1_000_000 / fps).unwrap_or(i64::MAX);
+        self.next_timestamp_us = self.next_timestamp_us.saturating_add(step_us);
         self.frame_index = self.frame_index.saturating_add(1);
 
         Ok(Some(CapturedVideoFrame {

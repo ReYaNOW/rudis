@@ -114,10 +114,8 @@ pub fn validate_memfd_slice_range(
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::cell::RefCell;
     use std::fs::File;
     use std::os::fd::{BorrowedFd, OwnedFd};
-    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
@@ -688,13 +686,10 @@ mod imp {
 
                 let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCommand>();
 
-                let mainloop_weak = Rc::new(RefCell::new(false));
-                let quit_flag = Rc::clone(&mainloop_weak);
                 let _cmd_attached = cmd_rx.attach(mainloop.loop_(), {
                     let ml_ptr = mainloop.as_raw_ptr();
                     move |cmd| match cmd {
                         PwCommand::Quit => {
-                            *quit_flag.borrow_mut() = true;
                             // SAFETY: `ml_ptr` is owned by this thread's `mainloop` which is
                             // currently executing `mainloop.run()`.
                             unsafe {

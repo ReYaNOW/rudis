@@ -1169,12 +1169,23 @@ mod tests {
         let peer_unknown = Uuid::new_v4();
 
         #[cfg(unix)]
-        let (script_path, log_path) = {
+        struct TempFilesGuard(std::path::PathBuf, std::path::PathBuf);
+        #[cfg(unix)]
+        impl Drop for TempFilesGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+
+        #[cfg(unix)]
+        let (script_path, log_path, _cleanup_guard) = {
             use std::os::unix::fs::PermissionsExt;
 
             let id = Uuid::new_v4();
             let log_path = std::env::temp_dir().join(format!("rudis-t6-replay-{id}.log"));
             let script_path = std::env::temp_dir().join(format!("rudis-t6-worker-{id}.sh"));
+            let guard = TempFilesGuard(script_path.clone(), log_path.clone());
             let body = format!(
                 "#!/bin/sh\necho '{{\"event\":\"ready\"}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in *'\"cmd\":\"leave\"'*) exit 0 ;; esac\ndone\n",
                 log_path.display()
@@ -1182,7 +1193,7 @@ mod tests {
             std::fs::write(&script_path, body).expect("write mock worker script");
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
                 .expect("chmod mock worker");
-            (script_path, log_path)
+            (script_path, log_path, guard)
         };
 
         #[cfg(unix)]
@@ -1243,9 +1254,6 @@ mod tests {
             assert_eq!(replayed.get(&peer_hi), Some(&2.0));
             assert_eq!(replayed.get(&peer_nan), Some(&1.0));
             assert_eq!(replayed.get(&peer_inf), Some(&1.0));
-
-            let _ = std::fs::remove_file(&script_path);
-            let _ = std::fs::remove_file(&log_path);
         }
     }
 

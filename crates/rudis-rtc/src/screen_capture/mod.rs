@@ -827,6 +827,20 @@ mod tests {
         assert_eq!(u.len(), ((width / 2) * (height / 2)) as usize);
         assert_eq!(v.len(), ((width / 2) * (height / 2)) as usize);
 
+        // Cross-check I420 chroma polarity directly so R/B swaps cannot cancel out in roundtrip.
+        assert!(
+            v[0] > u[0] && v[0] > 180 && u[0] < 120,
+            "expected Red I420 chroma v > u, got u={}, v={}",
+            u[0],
+            v[0]
+        );
+        assert!(
+            u[2] > v[2] && u[2] > 180 && v[2] < 120,
+            "expected Blue I420 chroma u > v, got u={}, v={}",
+            u[2],
+            v[2]
+        );
+
         let mut dst = Vec::new();
         let planes = I420Planes {
             width,

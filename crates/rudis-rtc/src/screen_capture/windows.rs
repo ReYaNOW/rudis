@@ -829,6 +829,11 @@ mod imp {
                 let raw = rest.parse::<isize>().map_err(|_| {
                     MediaEngineError::InvalidArgument(format!("invalid monitor id: {source_id}"))
                 })?;
+                if raw == 0 {
+                    return Err(MediaEngineError::InvalidArgument(format!(
+                        "invalid monitor id: {source_id}"
+                    )));
+                }
                 let monitor = Monitor::from_raw_hmonitor(raw as *mut std::ffi::c_void);
                 let settings = Settings::new(
                     monitor,
@@ -853,6 +858,11 @@ mod imp {
                 let raw = rest.parse::<isize>().map_err(|_| {
                     MediaEngineError::InvalidArgument(format!("invalid window id: {source_id}"))
                 })?;
+                if raw == 0 {
+                    return Err(MediaEngineError::InvalidArgument(format!(
+                        "invalid window id: {source_id}"
+                    )));
+                }
                 let window = Window::from_raw_hwnd(raw as *mut std::ffi::c_void);
                 let settings = Settings::new(
                     window,

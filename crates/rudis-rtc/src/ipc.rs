@@ -604,7 +604,7 @@ impl ShmVideoRing {
         };
 
         // Pass 1: inspect headers only and select the strictly newest slot per VideoSlot.
-        let mut winners: Vec<SlotCandidate> = Vec::with_capacity(self.slot_count as usize);
+        let mut winners: Vec<SlotCandidate> = Vec::new();
         for slot_idx in 0..(self.slot_count as usize) {
             let base = self.slot_offset(slot_idx);
             // SAFETY: `base + 40` is 8-byte aligned and in-bounds for `slot_idx < slot_count`.
@@ -701,6 +701,9 @@ impl ShmVideoRing {
                     self.last_read_seq[candidate.slot_idx] = candidate.seq_after;
                 }
             } else {
+                if winners.is_empty() {
+                    winners.reserve(self.slot_count as usize);
+                }
                 winners.push(candidate);
             }
         }

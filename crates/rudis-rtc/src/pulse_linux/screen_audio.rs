@@ -266,9 +266,12 @@ struct ScreenAudioWatchState {
 
 impl ScreenAudioWatchState {
     fn notify_unavailable(&self, reason: String) {
-        if let Ok(mut guard) = self.on_unavailable.lock()
-            && let Some(cb) = guard.take()
-        {
+        let cb = self
+            .on_unavailable
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(cb) = cb {
             cb(reason);
         }
     }
@@ -467,7 +470,13 @@ where
             None,
             ptr::null_mut(),
         );
-        if !sub_op.is_null() {
+        if sub_op.is_null() {
+            let msg = pulse_error_text_locked(api, conn.ctx);
+            tracing::warn!(
+                sink_input_index,
+                "pa_context_subscribe(SINK_INPUT) returned NULL: {msg}"
+            );
+        } else {
             (api.operation_unref)(sub_op);
         }
 

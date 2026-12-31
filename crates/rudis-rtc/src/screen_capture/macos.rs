@@ -587,7 +587,7 @@ mod imp {
         })
     }
 
-    fn buffer_bytes<'a>(buf: &AudioBuffer) -> Option<&'a [u8]> {
+    fn buffer_bytes<'a>(buf: &AudioBuffer, _guard: &'a CfReleaseGuard) -> Option<&'a [u8]> {
         let len = usize::try_from(buf.data_byte_size).ok()?;
         if len == 0 || buf.data.is_null() {
             return None;
@@ -629,7 +629,7 @@ mod imp {
                 &mut block_buf,
             )
         };
-        let _block_guard = CfReleaseGuard(block_buf);
+        let block_guard = CfReleaseGuard(block_buf);
         if status != 0 || abl.number_buffers == 0 {
             return Vec::new();
         }
@@ -643,9 +643,10 @@ mod imp {
 
         if is_float && is_non_interleaved {
             if abl.number_buffers >= 2 {
-                let (Some(left), Some(right)) =
-                    (buffer_bytes(&abl.buffers[0]), buffer_bytes(&abl.buffers[1]))
-                else {
+                let (Some(left), Some(right)) = (
+                    buffer_bytes(&abl.buffers[0], &block_guard),
+                    buffer_bytes(&abl.buffers[1], &block_guard),
+                ) else {
                     return Vec::new();
                 };
                 return left
@@ -658,7 +659,7 @@ mod imp {
                     })
                     .collect();
             }
-            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0]) else {
+            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
                 return Vec::new();
             };
             return mono_bytes
@@ -668,7 +669,7 @@ mod imp {
         }
 
         if is_float {
-            let Some(bytes) = buffer_bytes(&abl.buffers[0]) else {
+            let Some(bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
                 return Vec::new();
             };
             let floats: Vec<f32> = bytes
@@ -686,9 +687,10 @@ mod imp {
 
         if is_i16 && is_non_interleaved {
             if abl.number_buffers >= 2 {
-                let (Some(left), Some(right)) =
-                    (buffer_bytes(&abl.buffers[0]), buffer_bytes(&abl.buffers[1]))
-                else {
+                let (Some(left), Some(right)) = (
+                    buffer_bytes(&abl.buffers[0], &block_guard),
+                    buffer_bytes(&abl.buffers[1], &block_guard),
+                ) else {
                     return Vec::new();
                 };
                 return left
@@ -701,7 +703,7 @@ mod imp {
                     })
                     .collect();
             }
-            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0]) else {
+            let Some(mono_bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
                 return Vec::new();
             };
             return mono_bytes
@@ -711,7 +713,7 @@ mod imp {
         }
 
         if is_i16 {
-            let Some(bytes) = buffer_bytes(&abl.buffers[0]) else {
+            let Some(bytes) = buffer_bytes(&abl.buffers[0], &block_guard) else {
                 return Vec::new();
             };
             let samples: Vec<i16> = bytes
@@ -1066,7 +1068,7 @@ mod imp {
                 stream.addStreamOutput_type_sampleHandlerQueue_error(
                     output_proto,
                     SCStreamOutputType::Screen,
-                    Some(&*queue),
+                    Some(&queue),
                 )
             }
             .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
@@ -1077,7 +1079,7 @@ mod imp {
                 stream.addStreamOutput_type_sampleHandlerQueue_error(
                     output_proto,
                     SCStreamOutputType::Audio,
-                    Some(&*queue),
+                    Some(&queue),
                 )
             }
             .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
@@ -1347,19 +1349,18 @@ mod imp {
             let next = plan_scstream_topology(source_kind, &audio_mode, ver, selectors_ok)
                 .map_err(MediaEngineError::Unavailable)?;
 
-            // Stop previous helper audio stream and reset audio queue so no stale samples leak.
+            // Stop previous helper audio stream and drop the sender before reconfiguring so no stale samples leak.
             self.state.audio_active.store(false, Ordering::Release);
             if let Some(old_audio) = self.audio_stream.take() {
                 stop_sc_stream(old_audio);
             }
-            let (new_tx, new_rx) = sync_channel(AUDIO_CHANNEL_CAPACITY);
             if let Ok(mut tx_slot) = self.state.audio_tx.lock() {
-                *tx_slot = Some(new_tx);
+                *tx_slot = None;
             }
             if let Ok(mut accum) = self.state.audio_accum.lock() {
                 accum.clear();
             }
-            self.audio_rx = Some(new_rx);
+            self.audio_rx = None;
             if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
                 *reason = next.audio_unavailable_reason.clone();
             }
@@ -1382,7 +1383,7 @@ mod imp {
                             .addStreamOutput_type_sampleHandlerQueue_error(
                                 output_proto,
                                 SCStreamOutputType::Audio,
-                                Some(&*video_stream.queue),
+                                Some(&video_stream.queue),
                             )
                     }
                     .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))?;
@@ -1404,6 +1405,15 @@ mod imp {
                     }
                 })?;
             }
+
+            let (new_tx, new_rx) = sync_channel(AUDIO_CHANNEL_CAPACITY);
+            if let Ok(mut tx_slot) = self.state.audio_tx.lock() {
+                *tx_slot = Some(new_tx);
+            }
+            if let Ok(mut accum) = self.state.audio_accum.lock() {
+                accum.clear();
+            }
+            self.audio_rx = Some(new_rx);
 
             let mut active = next.video_stream.captures_audio;
             if let Some(audio_spec) = next.audio_stream {
