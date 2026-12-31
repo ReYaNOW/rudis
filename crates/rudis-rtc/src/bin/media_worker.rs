@@ -6,6 +6,8 @@
 
 #[path = "media_worker/audio_io.rs"]
 mod audio_io;
+#[path = "media_worker/screen_share.rs"]
+mod screen_share;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
@@ -16,7 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use livekit::options::TrackPublishOptions;
+use livekit::id::TrackSid;
+use livekit::options::{FecProtection, TrackPublishOptions};
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
     RoomOptions, TrackSource,
@@ -34,23 +37,30 @@ use rudis_core::traits::{DeviceId, VideoSlot, VoiceMode};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use rudis_rtc::audio::{
-    FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, compute_rms_and_db,
-};
+use rudis_rtc::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain};
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
     decode_json_line, encode_json_line,
 };
-use rudis_rtc::stats::{InboundLossTracker, extract_webrtc_quality, update_active_speakers};
+use rudis_rtc::screen_capture::{list_audio_app_sources, list_video_sources};
+use rudis_rtc::stats::{
+    InboundLossTracker, ScreenBitrateTracker, ScreenEncoderStats, extract_screen_stats,
+    extract_webrtc_quality, update_active_speakers,
+};
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
-    MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, i420_to_premul_rgba, open_camera_720p,
-    rgb24_to_i420, rgb24_to_premul_rgba,
+    MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, open_camera_720p, rgb24_to_i420,
+    rgb24_to_premul_rgba,
 };
 
 use self::audio_io::{
-    AudioSwitchKind, AudioSwitchOutcome, AudioSwitchTracker, discard_audio_switch_outcome,
-    spawn_audio_capture_thread, spawn_audio_playout_thread,
+    AudioSwitchOutcome, AudioSwitchTracker, discard_audio_switch_outcome,
+    open_initial_playout_thread, pump_remote_audio_stream, spawn_audio_capture_thread,
+};
+use self::screen_share::{
+    RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, RepublishAction,
+    ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, parse_peer_uuid,
+    parse_screen_track_nominal_fps, prepare_remote_rgba_for_shm, probe_hw_h264_encoder,
 };
 
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
@@ -70,10 +80,14 @@ struct SharedAudioState {
     mic_muted: bool,
     deafened: bool,
     peer_volumes: HashMap<Uuid, f32>,
-    peer_queues: HashMap<Uuid, VecDeque<i16>>,
+    screen_volumes: HashMap<Uuid, f32>,
+    voice_queues: HashMap<(Uuid, TrackSid), VecDeque<i16>>,
+    screen_audio_queues: HashMap<(Uuid, TrackSid), VecDeque<i16>>,
     apm: AudioProcessingModule,
     #[cfg(test)]
     capture_frames_published: usize,
+    #[cfg(test)]
+    last_mixed_playout_frame: Option<Vec<i16>>,
 }
 
 impl SharedAudioState {
@@ -85,10 +99,14 @@ impl SharedAudioState {
             mic_muted: mic_muted || deafened,
             deafened,
             peer_volumes: HashMap::new(),
-            peer_queues: HashMap::new(),
+            screen_volumes: HashMap::new(),
+            voice_queues: HashMap::new(),
+            screen_audio_queues: HashMap::new(),
             apm,
             #[cfg(test)]
             capture_frames_published: 0,
+            #[cfg(test)]
+            last_mixed_playout_frame: None,
         }
     }
 }
@@ -134,14 +152,17 @@ struct ActiveCall {
     capture_switch: AudioSwitchTracker,
     playout_switch: AudioSwitchTracker,
     camera_handle: Option<CameraPublisherHandle>,
-    remote_tasks: Vec<tokio::task::JoinHandle<()>>,
+    remote_tracks: RemoteTrackRegistry,
+    screen_share: ScreenShareManager,
+    screen_bitrate_tracker: ScreenBitrateTracker,
+    last_screen_stats: ScreenEncoderStats,
     last_quality_transport: String,
     last_quality: Option<(u32, u32, f32)>,
     inbound_loss_tracker: InboundLossTracker,
 }
 
 impl ActiveCall {
-    async fn teardown_room_streams(&mut self) {
+    async fn teardown_room_streams(&mut self, disconnect_screen_reason: Option<&str>) {
         if let Some(pending_in) = self.capture_switch.cancel_pending() {
             self.audio_in = pending_in;
         }
@@ -150,12 +171,16 @@ impl ActiveCall {
         }
         self.capture_stop_flag.store(true, Ordering::Release);
         self.playout_stop_flag.store(true, Ordering::Release);
+        let was_sharing = self.screen_share.stop_active(self.room.as_ref()).await;
+        if was_sharing && let Some(reason) = disconnect_screen_reason {
+            emit_event(&WorkerEvent::ScreenShareStopped {
+                reason: Some(reason.to_string()),
+            });
+        }
         if let Some(mut cam) = self.camera_handle.take() {
             cam.stop();
         }
-        for task in self.remote_tasks.drain(..) {
-            task.abort();
-        }
+        self.remote_tracks.clear_all(&self.audio_state);
         if let Some(handle) = self.capture_thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = handle.join();
@@ -173,171 +198,15 @@ impl ActiveCall {
         self.last_quality_transport.clear();
         self.last_quality = None;
         self.inbound_loss_tracker.reset();
-        if let Ok(mut state) = self.audio_state.lock() {
-            state.peer_queues.clear();
-        }
+        self.screen_bitrate_tracker.reset();
+        self.last_screen_stats = ScreenEncoderStats::default();
         if let Some(room) = self.room.take() {
             let _ = room.close().await;
         }
     }
 
-    fn begin_audio_capture_switch(
-        &mut self,
-        device_id: Option<DeviceId>,
-        switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
-    ) {
-        if self.disconnected {
-            let _ = self.capture_switch.cancel_pending();
-            self.audio_in = device_id.clone();
-            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
-            return;
-        }
-        let Some(audio_source) = self.audio_source.clone() else {
-            let _ = self.capture_switch.cancel_pending();
-            self.audio_in = device_id.clone();
-            emit_event(&WorkerEvent::AudioInputSwitched { device_id });
-            return;
-        };
-        let (generation, stop_flag, activate_flag) = self.capture_switch.start(device_id.clone());
-        let stop_for_task = Arc::clone(&stop_flag);
-        let activate_for_task = Arc::clone(&activate_flag);
-        let audio_state = Arc::clone(&self.audio_state);
-        let rt_handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let result = if stop_for_task.load(Ordering::Acquire) {
-                Err("superseded before open".to_string())
-            } else {
-                spawn_audio_capture_thread(
-                    device_id.clone(),
-                    audio_source,
-                    audio_state,
-                    Arc::clone(&stop_for_task),
-                    Arc::clone(&activate_for_task),
-                    rt_handle,
-                )
-            };
-            let _ = switch_tx.send(AudioSwitchOutcome {
-                kind: AudioSwitchKind::Input,
-                generation,
-                device_id,
-                stop_flag: stop_for_task,
-                activate_flag: activate_for_task,
-                result,
-            });
-        });
-    }
-
-    fn begin_audio_playout_switch(
-        &mut self,
-        device_id: Option<DeviceId>,
-        switch_tx: mpsc::UnboundedSender<AudioSwitchOutcome>,
-    ) {
-        if self.disconnected {
-            let _ = self.playout_switch.cancel_pending();
-            self.audio_out = device_id.clone();
-            emit_event(&WorkerEvent::AudioOutputSwitched { device_id });
-            return;
-        }
-        let (generation, stop_flag, activate_flag) = self.playout_switch.start(device_id.clone());
-        let stop_for_task = Arc::clone(&stop_flag);
-        let activate_for_task = Arc::clone(&activate_flag);
-        let audio_state = Arc::clone(&self.audio_state);
-        tokio::task::spawn_blocking(move || {
-            let result = if stop_for_task.load(Ordering::Acquire) {
-                Err("superseded before open".to_string())
-            } else {
-                spawn_audio_playout_thread(
-                    device_id.clone(),
-                    audio_state,
-                    Arc::clone(&stop_for_task),
-                    Arc::clone(&activate_for_task),
-                )
-            };
-            let _ = switch_tx.send(AudioSwitchOutcome {
-                kind: AudioSwitchKind::Output,
-                generation,
-                device_id,
-                stop_flag: stop_for_task,
-                activate_flag: activate_for_task,
-                result,
-            });
-        });
-    }
-
-    async fn complete_audio_switch(&mut self, outcome: AudioSwitchOutcome) {
-        match outcome.kind {
-            AudioSwitchKind::Input => {
-                if self.disconnected
-                    || self.audio_source.is_none()
-                    || !self
-                        .capture_switch
-                        .accept(outcome.generation, &outcome.stop_flag)
-                {
-                    discard_audio_switch_outcome(outcome);
-                    return;
-                }
-                match outcome.result {
-                    Ok(new_thread) => {
-                        self.capture_stop_flag.store(true, Ordering::Release);
-                        if let Some(old_handle) = self.capture_thread.take() {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = old_handle.join();
-                            })
-                            .await;
-                        }
-                        outcome.activate_flag.store(true, Ordering::Release);
-                        self.audio_in = outcome.device_id.clone();
-                        self.capture_stop_flag = outcome.stop_flag;
-                        self.capture_thread = Some(new_thread);
-                        emit_event(&WorkerEvent::AudioInputSwitched {
-                            device_id: outcome.device_id,
-                        });
-                    }
-                    Err(msg) => {
-                        emit_event(&WorkerEvent::Error {
-                            message: format!("failed to switch audio input: {msg}"),
-                        });
-                    }
-                }
-            }
-            AudioSwitchKind::Output => {
-                if self.disconnected
-                    || !self
-                        .playout_switch
-                        .accept(outcome.generation, &outcome.stop_flag)
-                {
-                    discard_audio_switch_outcome(outcome);
-                    return;
-                }
-                match outcome.result {
-                    Ok(new_thread) => {
-                        self.playout_stop_flag.store(true, Ordering::Release);
-                        if let Some(old_handle) = self.playout_thread.take() {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = old_handle.join();
-                            })
-                            .await;
-                        }
-                        outcome.activate_flag.store(true, Ordering::Release);
-                        self.audio_out = outcome.device_id.clone();
-                        self.playout_stop_flag = outcome.stop_flag;
-                        self.playout_thread = Some(new_thread);
-                        emit_event(&WorkerEvent::AudioOutputSwitched {
-                            device_id: outcome.device_id,
-                        });
-                    }
-                    Err(msg) => {
-                        emit_event(&WorkerEvent::Error {
-                            message: format!("failed to switch audio output: {msg}"),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
-        self.teardown_room_streams().await;
+        self.teardown_room_streams(None).await;
         let connected = connect_and_publish(
             &self.url,
             &self.latest_token,
@@ -363,7 +232,7 @@ impl ActiveCall {
     }
 
     async fn shutdown(mut self) {
-        self.teardown_room_streams().await;
+        self.teardown_room_streams(None).await;
     }
 }
 
@@ -395,6 +264,9 @@ fn main() {
 async fn run_worker() {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
     let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<AudioSwitchOutcome>();
+    let (screen_start_tx, mut screen_start_rx) = mpsc::unbounded_channel::<ScreenStartOutcome>();
+    let (screen_internal_tx, mut screen_internal_rx) =
+        mpsc::unbounded_channel::<ScreenInternalEvent>();
     spawn_stdin_reader(cmd_tx);
     emit_event(&WorkerEvent::Ready);
 
@@ -455,7 +327,14 @@ async fn run_worker() {
                     }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
-                            handle_runtime_command(call, &mut room_events, &switch_tx, other).await;
+                            handle_runtime_command(
+                                call,
+                                &mut room_events,
+                                &switch_tx,
+                                &screen_start_tx,
+                                other,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -467,13 +346,50 @@ async fn run_worker() {
                     discard_audio_switch_outcome(outcome);
                 }
             }
+            Some(outcome) = screen_start_rx.recv() => {
+                if let Some(call) = active_call.as_mut() {
+                    let events = call
+                        .screen_share
+                        .complete_start(
+                            outcome,
+                            call.room.as_ref(),
+                            call.disconnected,
+                            Arc::clone(&call.shm_writer),
+                            screen_internal_tx.clone(),
+                            probe_hw_h264_encoder(),
+                        )
+                        .await;
+                    call.screen_bitrate_tracker.reset();
+                    call.last_screen_stats = ScreenEncoderStats::default();
+                    for ev in events {
+                        emit_event(&ev);
+                    }
+                } else if let Ok(mut session) = outcome.result {
+                    let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+                }
+            }
+            Some(internal_ev) = screen_internal_rx.recv() => {
+                if let Some(call) = active_call.as_mut() {
+                    let events = call
+                        .screen_share
+                        .handle_internal_event(call.room.as_ref(), internal_ev)
+                        .await;
+                    if !call.screen_share.has_active_share() {
+                        call.screen_bitrate_tracker.reset();
+                        call.last_screen_stats = ScreenEncoderStats::default();
+                    }
+                    for ev in events {
+                        emit_event(&ev);
+                    }
+                }
+            }
             ev = recv_room_event(&mut room_events) => {
                 let Some(event) = ev else {
                     room_events = None;
                     if let Some(call) = active_call.as_mut()
                         && !call.disconnected
                     {
-                        call.teardown_room_streams().await;
+                        call.teardown_room_streams(Some("Соединение прервано")).await;
                         call.disconnected = true;
                         emit_event(&WorkerEvent::Disconnected {
                             reason: "room_event_channel_closed".to_string(),
@@ -482,10 +398,10 @@ async fn run_worker() {
                     continue;
                 };
                 if let Some(call) = active_call.as_mut() {
-                    let disconnected_reason = handle_room_event(call, event);
+                    let disconnected_reason = handle_room_event(call, event).await;
                     if let Some(reason) = disconnected_reason {
                         room_events = None;
-                        call.teardown_room_streams().await;
+                        call.teardown_room_streams(Some("Соединение прервано")).await;
                         call.disconnected = true;
                         emit_event(&WorkerEvent::Disconnected { reason });
                     }
@@ -503,6 +419,23 @@ async fn run_worker() {
                         .and_then(Result::ok),
                         None => None,
                     };
+                    if let Some(screen_track) = call.screen_share.video_track().cloned() {
+                        if let Some(track_stats) = tokio::time::timeout(
+                            Duration::from_millis(1500),
+                            screen_track.get_stats(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        {
+                            call.last_screen_stats = extract_screen_stats(
+                                &track_stats,
+                                &mut call.screen_bitrate_tracker,
+                            );
+                        }
+                    } else {
+                        call.last_screen_stats = ScreenEncoderStats::default();
+                    }
                     if let Some(stats) = stats
                         && let Some((rtt_ms, jitter_ms, loss_pct)) =
                             extract_webrtc_quality(&stats, &mut call.inbound_loss_tracker)
@@ -513,9 +446,9 @@ async fn run_worker() {
                             jitter_ms,
                             loss_pct,
                             transport: call.last_quality_transport.clone(),
-                            screen_codec: None,
-                            screen_hw_encoder: None,
-                            screen_bitrate_kbps: None,
+                            screen_codec: call.last_screen_stats.codec.clone(),
+                            screen_hw_encoder: call.last_screen_stats.hw_encoder,
+                            screen_bitrate_kbps: call.last_screen_stats.bitrate_kbps,
                         });
                     }
                 }
@@ -714,35 +647,6 @@ async fn connect_and_publish(
     })
 }
 
-async fn open_initial_playout_thread(
-    audio_out: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
-    let playout_stop_flag = Arc::new(AtomicBool::new(false));
-    let playout_stop_for_open = Arc::clone(&playout_stop_flag);
-    let playout_thread = match tokio::task::spawn_blocking(move || {
-        spawn_audio_playout_thread(
-            audio_out,
-            audio_state,
-            playout_stop_for_open,
-            Arc::new(AtomicBool::new(true)),
-        )
-    })
-    .await
-    {
-        Ok(Ok(handle)) => Some(handle),
-        Ok(Err(err)) => {
-            tracing::warn!("initial audio playout stream unavailable: {err}");
-            None
-        }
-        Err(err) => {
-            tracing::warn!("initial audio playout task panicked: {err}");
-            None
-        }
-    };
-    (playout_stop_flag, playout_thread)
-}
-
 async fn start_call(
     cfg: JoinConfig,
 ) -> Result<(ActiveCall, mpsc::UnboundedReceiver<RoomEvent>), String> {
@@ -800,7 +704,10 @@ async fn start_call(
             capture_switch: AudioSwitchTracker::default(),
             playout_switch: AudioSwitchTracker::default(),
             camera_handle: connected.camera_handle,
-            remote_tasks: Vec::new(),
+            remote_tracks: RemoteTrackRegistry::default(),
+            screen_share: ScreenShareManager::default(),
+            screen_bitrate_tracker: ScreenBitrateTracker::default(),
+            last_screen_stats: ScreenEncoderStats::default(),
             last_quality_transport: String::new(),
             last_quality: None,
             inbound_loss_tracker: InboundLossTracker::default(),
@@ -813,6 +720,7 @@ async fn handle_runtime_command(
     call: &mut ActiveCall,
     room_events: &mut Option<mpsc::UnboundedReceiver<RoomEvent>>,
     switch_tx: &mpsc::UnboundedSender<AudioSwitchOutcome>,
+    screen_start_tx: &mpsc::UnboundedSender<ScreenStartOutcome>,
     cmd: WorkerCommand,
 ) {
     match cmd {
@@ -884,23 +792,75 @@ async fn handle_runtime_command(
             call.begin_audio_playout_switch(device_id, switch_tx.clone());
         }
         WorkerCommand::ListScreenSources => {
-            tracing::debug!("screen share worker listing not wired yet");
-            emit_event(&WorkerEvent::ScreenSourcesUpdated {
-                video: Vec::new(),
-                audio: Vec::new(),
+            tokio::task::spawn_blocking(|| {
+                let video = match list_video_sources() {
+                    Ok(list) => list,
+                    Err(err) => {
+                        tracing::warn!("list_video_sources failed: {err}");
+                        Vec::new()
+                    }
+                };
+                let audio = match list_audio_app_sources() {
+                    Ok(list) => list,
+                    Err(err) => {
+                        tracing::warn!("list_audio_app_sources failed: {err}");
+                        Vec::new()
+                    }
+                };
+                emit_event(&WorkerEvent::ScreenSourcesUpdated { video, audio });
             });
         }
-        WorkerCommand::StartScreenShare { .. } => {
-            tracing::debug!("StartScreenShare not wired yet");
+        WorkerCommand::StartScreenShare { config } => {
+            let _ = call.screen_share.stop_active(call.room.as_ref()).await;
+            call.screen_bitrate_tracker.reset();
+            call.last_screen_stats = ScreenEncoderStats::default();
+            if call.disconnected || call.room.is_none() {
+                emit_event(&WorkerEvent::ScreenShareStopped {
+                    reason: Some("Нет активного подключения к звонку".to_string()),
+                });
+                return;
+            }
+            let _ = call
+                .screen_share
+                .begin_start(config, screen_start_tx.clone());
         }
-        WorkerCommand::UpdateScreenShare { .. } => {
-            tracing::debug!("UpdateScreenShare not wired yet");
+        WorkerCommand::UpdateScreenShare {
+            resolution,
+            fps,
+            content_type,
+            audio_mode,
+        } => {
+            if let Some(room) = call.room.as_ref() {
+                let events = call
+                    .screen_share
+                    .update_active(
+                        room,
+                        resolution,
+                        fps,
+                        content_type,
+                        audio_mode,
+                        probe_hw_h264_encoder(),
+                    )
+                    .await;
+                call.screen_bitrate_tracker.reset();
+                call.last_screen_stats = ScreenEncoderStats::default();
+                for ev in events {
+                    emit_event(&ev);
+                }
+            }
         }
         WorkerCommand::StopScreenShare => {
-            tracing::debug!("StopScreenShare not wired yet");
+            let stopped = call.screen_share.stop_active(call.room.as_ref()).await;
+            call.screen_bitrate_tracker.reset();
+            call.last_screen_stats = ScreenEncoderStats::default();
+            if stopped {
+                emit_event(&WorkerEvent::ScreenShareStopped { reason: None });
+            }
         }
-        WorkerCommand::SetScreenShareVolume { .. } => {
-            tracing::debug!("SetScreenShareVolume not wired yet");
+        WorkerCommand::SetScreenShareVolume { user_id, gain } => {
+            if let Ok(mut state) = call.audio_state.lock() {
+                state.screen_volumes.insert(user_id, clamp_peer_gain(gain));
+            }
         }
         WorkerCommand::ForcePttRelease => {
             if let Ok(mut state) = call.audio_state.lock() {
@@ -921,7 +881,7 @@ fn update_camera_device(
     current.clone()
 }
 
-fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
+async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
     match event {
         RoomEvent::Connected { .. } | RoomEvent::Reconnected => {
             emit_event(&WorkerEvent::Connected);
@@ -936,10 +896,26 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
         RoomEvent::Disconnected { reason } => {
             return Some(format!("{reason:?}"));
         }
+        RoomEvent::LocalTrackRepublished {
+            previous_sid,
+            publication,
+            ..
+        } => {
+            let action = call.screen_share.handle_local_track_republished(
+                publication.source(),
+                &previous_sid,
+                publication.sid(),
+            );
+            if let RepublishAction::UnpublishStale(stale_sid) = action
+                && let Some(room) = call.room.as_ref()
+            {
+                let _ = room.local_participant().unpublish_track(&stale_sid).await;
+            }
+        }
         RoomEvent::ActiveSpeakersChanged { speakers } => {
             let next_speakers: HashSet<Uuid> = speakers
                 .into_iter()
-                .filter_map(|participant| Uuid::parse_str(participant.identity().as_str()).ok())
+                .filter_map(|participant| parse_peer_uuid(participant.identity().as_str()))
                 .collect();
             let delta = update_active_speakers(&mut call.active_speakers, next_speakers);
             for user_id in delta.started {
@@ -956,50 +932,113 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
             }
         }
         RoomEvent::ParticipantDisconnected(participant) => {
-            if let Ok(user_id) = Uuid::parse_str(participant.identity().as_str()) {
+            if let Some(user_id) = parse_peer_uuid(participant.identity().as_str()) {
                 if call.active_speakers.remove(&user_id) {
                     emit_event(&WorkerEvent::SpeakingChanged {
                         user_id,
                         speaking: false,
                     });
                 }
-                if let Ok(mut state) = call.audio_state.lock() {
-                    state.peer_queues.remove(&user_id);
+                for ev in call
+                    .remote_tracks
+                    .remove_participant(user_id, &call.audio_state)
+                {
+                    emit_event(&ev);
                 }
             }
         }
         RoomEvent::TrackSubscribed {
-            track, participant, ..
+            track,
+            publication,
+            participant,
         } => {
-            let peer_id = Uuid::parse_str(participant.identity().as_str()).unwrap_or_default();
-            match track {
-                RemoteTrack::Audio(audio_track) => {
+            let peer_id = parse_peer_uuid(participant.identity().as_str())?;
+            let sid = publication.sid();
+            let source = publication.source();
+            let is_video = matches!(track, RemoteTrack::Video(_));
+            let kind = call.remote_tracks.classify(peer_id, source, is_video)?;
+            match (track, kind) {
+                (RemoteTrack::Audio(audio_track), RemoteTrackKind::VoiceAudio) => {
                     let stream = NativeAudioStream::new(
                         audio_track.rtc_track(),
                         TARGET_SAMPLE_RATE as i32,
                         1,
                     );
                     let audio_state = Arc::clone(&call.audio_state);
+                    let sid_for_task = sid.clone();
                     let task = tokio::spawn(async move {
-                        pump_remote_audio_stream(peer_id, stream, audio_state).await;
+                        pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, false)
+                            .await;
                     });
-                    call.remote_tasks.push(task);
+                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
                 }
-                RemoteTrack::Video(video_track) => {
+                (RemoteTrack::Audio(audio_track), RemoteTrackKind::ScreenAudio) => {
+                    emit_event(&WorkerEvent::RemoteScreenAudioChanged {
+                        user_id: peer_id,
+                        active: true,
+                    });
+                    let stream = NativeAudioStream::new(
+                        audio_track.rtc_track(),
+                        TARGET_SAMPLE_RATE as i32,
+                        1,
+                    );
+                    let audio_state = Arc::clone(&call.audio_state);
+                    let sid_for_task = sid.clone();
+                    let task = tokio::spawn(async move {
+                        pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, true)
+                            .await;
+                    });
+                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                }
+                (RemoteTrack::Video(video_track), RemoteTrackKind::CameraVideo) => {
                     let stream = NativeVideoStream::new(video_track.rtc_track());
                     let shm_writer = Arc::clone(&call.shm_writer);
                     let task = tokio::spawn(async move {
-                        pump_remote_video_stream(peer_id, stream, shm_writer).await;
+                        pump_remote_video_stream(
+                            peer_id,
+                            VideoSlot::Remote(peer_id),
+                            None,
+                            stream,
+                            shm_writer,
+                        )
+                        .await;
                     });
-                    call.remote_tasks.push(task);
+                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
                 }
+                (RemoteTrack::Video(video_track), RemoteTrackKind::ScreenVideo) => {
+                    publication.set_fec_protection(FecProtection::adaptive());
+                    let nominal_fps = parse_screen_track_nominal_fps(&publication.name());
+                    emit_event(&WorkerEvent::RemoteScreenShareChanged {
+                        user_id: peer_id,
+                        active: true,
+                        width: 0,
+                        height: 0,
+                        fps: nominal_fps.unwrap_or(0),
+                    });
+                    let stream = NativeVideoStream::new(video_track.rtc_track());
+                    let shm_writer = Arc::clone(&call.shm_writer);
+                    let task = tokio::spawn(async move {
+                        pump_remote_video_stream(
+                            peer_id,
+                            VideoSlot::RemoteScreen(peer_id),
+                            Some(nominal_fps),
+                            stream,
+                            shm_writer,
+                        )
+                        .await;
+                    });
+                    call.remote_tracks.register(sid, peer_id, kind, Some(task));
+                }
+                _ => {}
             }
         }
-        RoomEvent::TrackUnsubscribed { participant, .. } => {
-            if let Ok(peer_id) = Uuid::parse_str(participant.identity().as_str())
-                && let Ok(mut state) = call.audio_state.lock()
+        RoomEvent::TrackUnsubscribed { publication, .. }
+        | RoomEvent::TrackUnpublished { publication, .. } => {
+            for ev in call
+                .remote_tracks
+                .remove_track(&publication.sid(), &call.audio_state)
             {
-                state.peer_queues.remove(&peer_id);
+                emit_event(&ev);
             }
         }
         RoomEvent::ConnectionQualityChanged {
@@ -1013,9 +1052,9 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
                     jitter_ms,
                     loss_pct,
                     transport: call.last_quality_transport.clone(),
-                    screen_codec: None,
-                    screen_hw_encoder: None,
-                    screen_bitrate_kbps: None,
+                    screen_codec: call.last_screen_stats.codec.clone(),
+                    screen_hw_encoder: call.last_screen_stats.hw_encoder,
+                    screen_bitrate_kbps: call.last_screen_stats.bitrate_kbps,
                 });
             }
         }
@@ -1024,55 +1063,19 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
     None
 }
 
-async fn pump_remote_audio_stream(
-    peer_id: Uuid,
-    mut stream: NativeAudioStream,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-) {
-    let mut last_level_emit: Option<Instant> = None;
-    let mut peak_rms = 0.0_f32;
-    let mut last_emitted_active = false;
-    while let Some(frame) = stream.next().await {
-        let samples = frame.data.as_ref();
-        let (rms, _) = compute_rms_and_db(samples);
-        peak_rms = peak_rms.max(rms);
-        let now = Instant::now();
-        let onset = !last_emitted_active && rms >= 0.05;
-        let interval_due = last_level_emit
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
-        if onset || interval_due {
-            emit_event(&WorkerEvent::RemoteAudioLevel {
-                user_id: peer_id,
-                level: peak_rms,
-            });
-            last_level_emit = Some(now);
-            last_emitted_active = onset || peak_rms >= 0.01;
-            peak_rms = 0.0;
-        }
-        if let Ok(mut state) = audio_state.lock() {
-            let queue = state.peer_queues.entry(peer_id).or_default();
-            for &sample in samples {
-                if queue.len() >= MAX_MIXER_BUFFER_SAMPLES {
-                    let _ = queue.pop_front();
-                }
-                queue.push_back(sample);
-            }
-        }
-    }
-    emit_event(&WorkerEvent::RemoteAudioLevel {
-        user_id: peer_id,
-        level: 0.0,
-    });
-}
-
 async fn pump_remote_video_stream(
     peer_id: Uuid,
+    slot: VideoSlot,
+    screen_nominal_fps: Option<Option<u32>>,
     mut stream: NativeVideoStream,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
 ) {
     let mut queue: DropOldestFrameQueue<I420Buffer> =
         DropOldestFrameQueue::new(MAX_FRAME_QUEUE_DEPTH);
-    let mut rgba_scratch = Vec::new();
+    let mut decode_scratch = Vec::new();
+    let mut scaled_scratch = Vec::new();
+    let mut meta_tracker =
+        screen_nominal_fps.map(|nominal| RemoteScreenMetaTracker::new(nominal, Instant::now()));
 
     while let Some(frame) = stream.next().await {
         let i420 = frame.buffer.to_i420();
@@ -1083,10 +1086,6 @@ async fn pump_remote_video_stream(
             let height = buf.height();
             let (stride_y, stride_u, stride_v) = buf.strides();
             let (y, u, v) = buf.data();
-            let Some(byte_len) = rudis_rtc::video::checked_rgba_len(width, height) else {
-                continue;
-            };
-            rgba_scratch.resize(byte_len, 0);
             let planes = I420Planes {
                 width,
                 height,
@@ -1097,11 +1096,28 @@ async fn pump_remote_video_stream(
                 v,
                 stride_v: stride_v as usize,
             };
-            if i420_to_premul_rgba(&planes, &mut rgba_scratch)
-                && let Ok(mut writer) = shm_writer.lock()
+            if let Some((out_w, out_h, used_scaled)) =
+                prepare_remote_rgba_for_shm(&planes, &mut decode_scratch, &mut scaled_scratch)
             {
-                let _ =
-                    writer.write_frame(VideoSlot::Remote(peer_id), width, height, &rgba_scratch);
+                let pixels = if used_scaled {
+                    scaled_scratch.as_slice()
+                } else {
+                    decode_scratch.as_slice()
+                };
+                if let Ok(mut writer) = shm_writer.lock() {
+                    let _ = writer.write_frame(slot, out_w, out_h, pixels);
+                }
+                if let Some(tracker) = meta_tracker.as_mut()
+                    && let Some((w, h, fps)) = tracker.on_frame(out_w, out_h, Instant::now())
+                {
+                    emit_event(&WorkerEvent::RemoteScreenShareChanged {
+                        user_id: peer_id,
+                        active: true,
+                        width: w,
+                        height: h,
+                        fps,
+                    });
+                }
             }
         }
     }
@@ -1286,6 +1302,7 @@ async fn start_camera_publisher(
 
 #[cfg(test)]
 mod tests {
+    use super::audio_io::AudioSwitchKind;
     use super::*;
     use rudis_rtc::audio::{playout_samples_for_ms, push_bounded_drop_oldest};
 
@@ -1378,7 +1395,10 @@ mod tests {
                 capture_switch: AudioSwitchTracker::default(),
                 playout_switch: AudioSwitchTracker::default(),
                 camera_handle: None,
-                remote_tasks: Vec::new(),
+                remote_tracks: RemoteTrackRegistry::default(),
+                screen_share: ScreenShareManager::default(),
+                screen_bitrate_tracker: ScreenBitrateTracker::default(),
+                last_screen_stats: ScreenEncoderStats::default(),
                 last_quality_transport: String::new(),
                 last_quality: None,
                 inbound_loss_tracker: InboundLossTracker::default(),
@@ -1387,7 +1407,7 @@ mod tests {
             let (in_gen, in_stop, in_act) = call.capture_switch.start(Some("mic-B".to_string()));
             let (out_gen, out_stop, out_act) = call.playout_switch.start(Some("spk-B".to_string()));
 
-            call.teardown_room_streams().await;
+            call.teardown_room_streams(None).await;
             call.disconnected = true;
 
             assert_eq!(
