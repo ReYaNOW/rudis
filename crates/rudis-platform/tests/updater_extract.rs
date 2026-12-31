@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use rudis_platform::spawn_detached_with_stdin;
 use rudis_platform::updater::{
     ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, MACHO_CPU_TYPE_X86_64,
@@ -10,7 +11,9 @@ use rudis_platform::updater::{
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;

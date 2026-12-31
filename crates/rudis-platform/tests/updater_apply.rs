@@ -1,8 +1,9 @@
+#[cfg(unix)]
+use rudis_platform::updater::cleanup_stale_staging_in;
 use rudis_platform::updater::{
     ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, PE_MACHINE_AMD64, PE_MACHINE_I386, TargetPlatformOs,
-    UpdateError, cleanup_stale_staging_in, run_cleanup_update_in, swap_linux_binaries_in_dir,
-    unique_staging_token, validate_apply_installer_paths, validate_apply_update_paths,
-    wait_for_stdin_eof,
+    UpdateError, run_cleanup_update_in, swap_linux_binaries_in_dir, unique_staging_token,
+    validate_apply_installer_paths, validate_apply_update_paths, wait_for_stdin_eof,
 };
 use std::ffi::OsStr;
 use std::fs;

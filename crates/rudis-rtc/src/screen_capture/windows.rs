@@ -120,8 +120,7 @@ mod imp {
         ScreenResolution, ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind,
     };
     use wasapi::{
-        AudioClient, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
-        get_default_device, initialize_mta,
+        AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
     };
     use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
@@ -132,15 +131,17 @@ mod imp {
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     };
     use windows_capture::window::Window;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
+    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
         IsWindowVisible,
     };
+    use windows_sys::core::BOOL;
 
     use super::{
         WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, WindowsAudioPlan, resolve_windows_audio_plan,
@@ -381,6 +382,7 @@ mod imp {
     struct WgcHandler {
         video_state: Arc<SharedVideoState>,
         is_window: bool,
+        nopadding_scratch: Vec<u8>,
         scaled_scratch: Vec<u8>,
         started_at: Instant,
         last_emitted_us: Option<i64>,
@@ -394,6 +396,7 @@ mod imp {
             Ok(Self {
                 video_state: ctx.flags.video_state,
                 is_window: ctx.flags.is_window,
+                nopadding_scratch: Vec::new(),
                 scaled_scratch: Vec::new(),
                 started_at: Instant::now(),
                 last_emitted_us: None,
@@ -417,7 +420,7 @@ mod imp {
             }
             let width = frame.width();
             let height = frame.height();
-            let mut buf = match frame.buffer() {
+            let buf = match frame.buffer() {
                 Ok(buf) => buf,
                 Err(err) => {
                     self.video_state
@@ -425,14 +428,7 @@ mod imp {
                     return Err(Box::new(err));
                 }
             };
-            let raw = match buf.as_nopadding_buffer() {
-                Ok(raw) => raw,
-                Err(err) => {
-                    self.video_state
-                        .mark_closed(format!("Ошибка чтения буфера кадра WGC: {err}"));
-                    return Err(Box::new(err));
-                }
-            };
+            let raw = buf.as_nopadding_buffer(&mut self.nopadding_scratch);
             let max_w = self.video_state.max_w.load(Ordering::Acquire);
             let max_h = self.video_state.max_h.load(Ordering::Acquire);
             if let Some((out_w, out_h)) =
@@ -482,8 +478,19 @@ mod imp {
         matches!(err, WasapiError::Windows(e) if e.code().0 == 0x8889_0004_u32 as i32)
     }
 
+    fn init_com_mta() -> Result<(), String> {
+        // SAFETY: Initializes COM in multithreaded apartment mode on the dedicated audio thread.
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        match hr {
+            S_OK | S_FALSE => Ok(()),
+            RPC_E_CHANGED_MODE => Err("COM apartment already initialized in STA mode".to_string()),
+            other => Err(format!("HRESULT 0x{:08X}", other as u32)),
+        }
+    }
+
     fn open_system_render_loopback(wave_format: &WaveFormat) -> Result<AudioClient, WasapiError> {
-        let device = get_default_device(&Direction::Render)?;
+        let enumerator = DeviceEnumerator::new()?;
+        let device = enumerator.get_default_device(Direction::Render)?;
         let mut client = device.get_iaudioclient()?;
         client.initialize_client(wave_format, Direction::Capture, wasapi_stream_mode(), None)?;
         Ok(client)
@@ -522,7 +529,7 @@ mod imp {
             let thread = thread::Builder::new()
                 .name("rudis-wasapi-screen-audio".to_string())
                 .spawn(move || {
-                    if let Err(err) = initialize_mta().ok() {
+                    if let Err(err) = init_com_mta() {
                         if let Ok(mut g) = unavail.lock() {
                             *g = Some(format!("WASAPI MTA init failed: {err}"));
                         }
@@ -535,7 +542,7 @@ mod imp {
                     let wave_format = WaveFormat::new(
                         16,
                         16,
-                        &SampleType::Int,
+                        SampleType::Int,
                         TARGET_SAMPLE_RATE as usize,
                         2,
                         None,

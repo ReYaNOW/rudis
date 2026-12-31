@@ -1422,17 +1422,30 @@ mod tests {
                 })
                 .await
                 .expect("join mock worker");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let replayed = loop {
+                let mut map: HashMap<Uuid, f32> = HashMap::new();
+                if let Ok(log) = std::fs::read_to_string(&log_path) {
+                    for line in log.lines() {
+                        if let Ok(WorkerCommand::SetScreenShareVolume { user_id, gain }) =
+                            decode_json_line::<WorkerCommand>(line)
+                        {
+                            map.insert(user_id, gain);
+                        }
+                    }
+                }
+                if map.len() >= 5 {
+                    break map;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for mock worker to log 5 replayed screen volumes (got {})",
+                    map.len()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
             engine.leave_room().await.expect("leave mock worker");
 
-            let log = std::fs::read_to_string(&log_path).expect("read mock worker command log");
-            let mut replayed: HashMap<Uuid, f32> = HashMap::new();
-            for line in log.lines() {
-                if let Ok(WorkerCommand::SetScreenShareVolume { user_id, gain }) =
-                    decode_json_line::<WorkerCommand>(line)
-                {
-                    replayed.insert(user_id, gain);
-                }
-            }
             assert_eq!(replayed.get(&peer_ok), Some(&1.5));
             assert_eq!(replayed.get(&peer_neg), Some(&0.0));
             assert_eq!(replayed.get(&peer_hi), Some(&2.0));

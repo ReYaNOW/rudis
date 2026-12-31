@@ -504,6 +504,9 @@ pub async fn create_dm(
     .execute(&mut *tx)
     .await?;
 
+    let caller_dto = load_chat_dto_with_conn(&mut tx, chat_id, auth.user_id, &online_ids).await?;
+    let peer_dto = load_chat_dto_with_conn(&mut tx, chat_id, req.peer_user_id, &online_ids).await?;
+
     tx.commit().await?;
 
     state.events.add_chat_member(chat_id, auth.user_id).await;
@@ -511,9 +514,6 @@ pub async fn create_dm(
         .events
         .add_chat_member(chat_id, req.peer_user_id)
         .await;
-
-    let caller_dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
-    let peer_dto = load_chat_dto(&state.pool, chat_id, req.peer_user_id, &online_ids).await?;
 
     state
         .events
@@ -589,6 +589,8 @@ pub async fn create_group(
         }
     }
 
+    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
+
     let chat_id = Uuid::new_v4();
     let mut tx = state.pool.begin().await?;
 
@@ -629,16 +631,20 @@ pub async fn create_group(
         .await?;
     }
 
-    tx.commit().await?;
+    let owner_dto = load_chat_dto_with_conn(&mut tx, chat_id, auth.user_id, &online_ids).await?;
+    let mut member_dtos: Vec<(Uuid, ChatDto)> = Vec::with_capacity(other_members.len());
+    for &uid in &other_members {
+        let member_dto = load_chat_dto_with_conn(&mut tx, chat_id, uid, &online_ids).await?;
+        member_dtos.push((uid, member_dto));
+    }
 
-    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
+    tx.commit().await?;
 
     state.events.add_chat_member(chat_id, auth.user_id).await;
     for &uid in &other_members {
         state.events.add_chat_member(chat_id, uid).await;
     }
 
-    let owner_dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
     state
         .events
         .publish_user_event(
@@ -649,8 +655,7 @@ pub async fn create_group(
         )
         .await;
 
-    for uid in other_members {
-        let member_dto = load_chat_dto(&state.pool, chat_id, uid, &online_ids).await?;
+    for (uid, member_dto) in member_dtos {
         state
             .events
             .publish_user_event(
@@ -673,6 +678,7 @@ pub async fn update_chat(
     ApiJson(req): ApiJson<UpdateChatRequest>,
 ) -> Result<Json<ChatDto>, AppError> {
     let title = validate_group_title(&req.title)?;
+    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
     let mut tx = state.pool.begin().await?;
 
     let (_last_msg_seq, last_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
@@ -711,12 +717,12 @@ pub async fn update_chat(
     };
     insert_chat_event(&mut tx, chat_id, next_event_seq, "chat_updated", &frame).await?;
 
+    let dto = load_chat_dto_with_conn(&mut tx, chat_id, auth.user_id, &online_ids).await?;
+
     tx.commit().await?;
 
     state.events.publish_chat_event(chat_id, frame).await;
 
-    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
-    let dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
     Ok(Json(dto))
 }
 
@@ -727,6 +733,7 @@ pub async fn add_member(
     Path(chat_id): Path<Uuid>,
     ApiJson(req): ApiJson<AddChatMemberRequest>,
 ) -> Result<Json<ChatDto>, AppError> {
+    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
     let mut tx = state.pool.begin().await?;
 
     let (cur_msg_seq, cur_event_seq) = lock_chat_sequences(&mut tx, chat_id).await?;
@@ -826,12 +833,12 @@ pub async fn add_member(
     )
     .await?;
 
+    let member_dto = load_chat_dto_with_conn(&mut tx, chat_id, req.user_id, &online_ids).await?;
+    let owner_dto = load_chat_dto_with_conn(&mut tx, chat_id, auth.user_id, &online_ids).await?;
+
     tx.commit().await?;
 
-    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
-
     state.events.add_chat_member(chat_id, req.user_id).await;
-    let member_dto = load_chat_dto(&state.pool, chat_id, req.user_id, &online_ids).await?;
     state
         .events
         .publish_user_event(
@@ -843,7 +850,6 @@ pub async fn add_member(
         .await;
     state.events.publish_chat_event(chat_id, frame).await;
 
-    let owner_dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
     Ok(Json(owner_dto))
 }
 
@@ -1139,6 +1145,7 @@ pub async fn mute_chat(
     Path(chat_id): Path<Uuid>,
     ApiJson(req): ApiJson<MuteChatRequest>,
 ) -> Result<Json<ChatDto>, AppError> {
+    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
     let mut tx = state.pool.begin().await?;
     let _membership = require_active_member(&mut tx, chat_id, auth.user_id).await?;
 
@@ -1160,9 +1167,9 @@ pub async fn mute_chat(
         ));
     }
 
+    let dto = load_chat_dto_with_conn(&mut tx, chat_id, auth.user_id, &online_ids).await?;
+
     tx.commit().await?;
 
-    let online_ids: HashSet<Uuid> = state.events.online_user_ids().await.into_iter().collect();
-    let dto = load_chat_dto(&state.pool, chat_id, auth.user_id, &online_ids).await?;
     Ok(Json(dto))
 }
