@@ -17,7 +17,7 @@ rudis-gl = { path = "../rudis-gl" }
 rudis-media = { path = "../rudis-media" }
 rudis-platform = { path = "../rudis-platform" }
 rudis-proto = { path = "../rudis-proto" }
-rudis-rtc = { path = "../rudis-rtc", optional = true, default-features = false }
+rudis-rtc = { path = "../rudis-rtc", optional = true, default-features = false, features = ["local-media"] }
 rudis-text = { path = "../rudis-text" }
 rudis-ui = { path = "../rudis-ui" }
 rustls = { workspace = true }

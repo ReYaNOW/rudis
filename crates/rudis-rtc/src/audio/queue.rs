@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+#[cfg(feature = "local-media")]
 use cpal::{BufferSize, SupportedBufferSize};
 use rudis_core::traits::CallPipelineTelemetry;
 
@@ -324,6 +325,7 @@ pub fn playout_samples_for_ms(sample_rate: u32, channels: usize, ms: usize) -> u
 
 /// Select an explicit 10–20 ms `cpal::BufferSize` in frames (never multiplied by channels)
 /// for `sample_rate` given the device's [`SupportedBufferSize`].
+#[cfg(feature = "local-media")]
 #[must_use]
 pub fn select_cpal_buffer_size(sample_rate: u32, supported: &SupportedBufferSize) -> BufferSize {
     if sample_rate == 0 {
@@ -648,6 +650,7 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(feature = "local-media")]
     #[test]
     fn select_cpal_buffer_size_handles_ranges_unknown_and_rates() {
         // 48 kHz: [480, 960]

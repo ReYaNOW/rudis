@@ -2,20 +2,26 @@
 //! drop-oldest 2-frame queue, and zero-allocation double buffer for UI frame polling.
 
 use std::collections::VecDeque;
+#[cfg(feature = "local-media")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "local-media")]
 use std::thread::{self, JoinHandle};
+#[cfg(feature = "local-media")]
 use std::time::Duration;
 
+#[cfg(feature = "local-media")]
 use nokhwa::Camera;
+#[cfg(feature = "local-media")]
 use nokhwa::pixel_format::RgbFormat;
+#[cfg(feature = "local-media")]
 use nokhwa::utils::{
     ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
     Resolution,
 };
-use rudis_core::traits::{
-    DeviceId, FrameSink, MediaDevice, MediaEngineError, UiVideoFrame, VideoSlot,
-};
+#[cfg(feature = "local-media")]
+use rudis_core::traits::DeviceId;
+use rudis_core::traits::{FrameSink, MediaDevice, MediaEngineError, UiVideoFrame, VideoSlot};
 
 /// Default camera capture width (720p).
 pub const DEFAULT_CAPTURE_WIDTH: u32 = 1280;
@@ -32,25 +38,33 @@ pub const MAX_FRAME_QUEUE_DEPTH: usize = 2;
 
 /// Enumerate available cameras via `nokhwa` without initializing WebRTC or spawning a worker.
 pub fn list_cameras() -> Result<Vec<MediaDevice>, MediaEngineError> {
-    let Ok(cameras) = nokhwa::query(ApiBackend::Auto) else {
-        return Ok(Vec::new());
-    };
-    let mut devices = Vec::with_capacity(cameras.len());
-    for (idx, info) in cameras.into_iter().enumerate() {
-        let id = match info.index() {
-            CameraIndex::Index(n) => n.to_string(),
-            CameraIndex::String(s) => s.clone(),
+    #[cfg(feature = "local-media")]
+    {
+        let Ok(cameras) = nokhwa::query(ApiBackend::Auto) else {
+            return Ok(Vec::new());
         };
-        devices.push(MediaDevice {
-            id,
-            name: info.human_name(),
-            is_default: idx == 0,
-        });
+        let mut devices = Vec::with_capacity(cameras.len());
+        for (idx, info) in cameras.into_iter().enumerate() {
+            let id = match info.index() {
+                CameraIndex::Index(n) => n.to_string(),
+                CameraIndex::String(s) => s.clone(),
+            };
+            devices.push(MediaDevice {
+                id,
+                name: info.human_name(),
+                is_default: idx == 0,
+            });
+        }
+        Ok(devices)
     }
-    Ok(devices)
+    #[cfg(not(feature = "local-media"))]
+    {
+        Ok(Vec::new())
+    }
 }
 
 /// Parse an optional `DeviceId` into a `nokhwa::utils::CameraIndex`.
+#[cfg(feature = "local-media")]
 #[must_use]
 pub fn parse_camera_index(device_id: Option<&str>) -> CameraIndex {
     match device_id {
@@ -63,6 +77,7 @@ pub fn parse_camera_index(device_id: Option<&str>) -> CameraIndex {
 }
 
 /// Open a `nokhwa::Camera` preferring 1280x720@30, falling back to closest/highest format.
+#[cfg(feature = "local-media")]
 pub fn open_camera_720p(device_id: Option<&str>) -> Result<Camera, MediaEngineError> {
     let index = parse_camera_index(device_id);
     let target = CameraFormat::new(
@@ -576,11 +591,13 @@ impl VideoFrameDoubleBuffer {
 }
 
 /// Local camera preview session capturing via `nokhwa` into `VideoSlot::LocalPreview`.
+#[cfg(feature = "local-media")]
 pub struct CameraPreviewSession {
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "local-media")]
 impl CameraPreviewSession {
     pub fn start(
         device_id: Option<DeviceId>,
@@ -661,6 +678,7 @@ impl CameraPreviewSession {
     }
 }
 
+#[cfg(feature = "local-media")]
 impl Drop for CameraPreviewSession {
     fn drop(&mut self) {
         self.stop();

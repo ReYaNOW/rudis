@@ -3,21 +3,34 @@
 
 mod queue;
 
+#[cfg(feature = "local-media")]
+pub use self::queue::select_cpal_buffer_size;
 pub use self::queue::{
     AudioIoMetrics, CROSSFADE_FRAMES_48K, CROSSFADE_MS, PlayoutUnderrunSmoother, SoftDropResult,
     SoftDropSample, crossfade_frames_for_rate, playout_samples_for_ms, push_bounded_drop_oldest,
-    push_bounded_soft_drop, select_cpal_buffer_size,
+    push_bounded_soft_drop,
 };
 
+#[cfg(feature = "local-media")]
 use std::collections::VecDeque;
+#[cfg(feature = "local-media")]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(feature = "local-media")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "local-media")]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+#[cfg(feature = "local-media")]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(feature = "local-media")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "local-media")]
 use cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
-use rudis_core::traits::{DeviceId, MediaDevice, MediaEngineError, MediaEvent, VoiceMode};
+#[cfg(feature = "local-media")]
+use rudis_core::traits::{DeviceId, MediaEvent};
+use rudis_core::traits::{MediaDevice, MediaEngineError, VoiceMode};
+#[cfg(feature = "local-media")]
 use tokio::sync::broadcast;
 
 /// Canonical internal audio sample rate (48 kHz, matching Opus / WebRTC APM).
@@ -37,6 +50,7 @@ pub const MAX_PEER_GAIN: f32 = 2.0;
 
 const SILENCE_DB: f32 = -100.0;
 const SOFT_CLIP_KNEE: f32 = 0.85;
+#[cfg(feature = "local-media")]
 const MIC_TEST_LEVEL_INTERVAL: Duration = Duration::from_millis(45);
 
 /// Choose between a primary backend's device list and a fallback backend.
@@ -87,15 +101,32 @@ pub fn list_audio_inputs() -> Result<Vec<MediaDevice>, MediaEngineError> {
             crate::pulse_linux::list_inputs(),
             |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
             MediaEngineError::from,
-            list_audio_inputs_cpal,
+            || {
+                #[cfg(feature = "local-media")]
+                {
+                    list_audio_inputs_cpal()
+                }
+                #[cfg(not(feature = "local-media"))]
+                {
+                    Ok(Vec::new())
+                }
+            },
         )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        list_audio_inputs_cpal()
+        #[cfg(feature = "local-media")]
+        {
+            list_audio_inputs_cpal()
+        }
+        #[cfg(not(feature = "local-media"))]
+        {
+            Ok(Vec::new())
+        }
     }
 }
 
+#[cfg(feature = "local-media")]
 fn list_audio_inputs_cpal() -> Result<Vec<MediaDevice>, MediaEngineError> {
     let host = cpal::default_host();
     let default_name = host
@@ -127,15 +158,32 @@ pub fn list_audio_outputs() -> Result<Vec<MediaDevice>, MediaEngineError> {
             crate::pulse_linux::list_outputs(),
             |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
             MediaEngineError::from,
-            list_audio_outputs_cpal,
+            || {
+                #[cfg(feature = "local-media")]
+                {
+                    list_audio_outputs_cpal()
+                }
+                #[cfg(not(feature = "local-media"))]
+                {
+                    Ok(Vec::new())
+                }
+            },
         )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        list_audio_outputs_cpal()
+        #[cfg(feature = "local-media")]
+        {
+            list_audio_outputs_cpal()
+        }
+        #[cfg(not(feature = "local-media"))]
+        {
+            Ok(Vec::new())
+        }
     }
 }
 
+#[cfg(feature = "local-media")]
 fn list_audio_outputs_cpal() -> Result<Vec<MediaDevice>, MediaEngineError> {
     let host = cpal::default_host();
     let default_name = host
@@ -160,6 +208,7 @@ fn list_audio_outputs_cpal() -> Result<Vec<MediaDevice>, MediaEngineError> {
 }
 
 /// Select an input `cpal::Device` by optional device ID (matching device name) or system default.
+#[cfg(feature = "local-media")]
 pub fn resolve_input_device(device_id: Option<&str>) -> Result<cpal::Device, MediaEngineError> {
     let host = cpal::default_host();
     if let Some(target) = device_id
@@ -177,6 +226,7 @@ pub fn resolve_input_device(device_id: Option<&str>) -> Result<cpal::Device, Med
 }
 
 /// Select an output `cpal::Device` by optional device ID (matching device name) or system default.
+#[cfg(feature = "local-media")]
 pub fn resolve_output_device(device_id: Option<&str>) -> Result<cpal::Device, MediaEngineError> {
     let host = cpal::default_host();
     if let Some(target) = device_id
@@ -562,12 +612,14 @@ pub(crate) fn f32_to_i16(sample: f32) -> i16 {
     }
 }
 
+#[cfg(feature = "local-media")]
 struct MicLevelThrottle {
     last_emit: Option<Instant>,
     peak_rms: f32,
     last_emitted_zero: bool,
 }
 
+#[cfg(feature = "local-media")]
 impl MicLevelThrottle {
     fn new() -> Self {
         Self {
@@ -597,12 +649,14 @@ impl MicLevelThrottle {
 
 /// Active microphone test session (meter-only or live headphone loopback) backed by
 /// [`AudioInputStream`] and optional [`AudioOutputStream`].
+#[cfg(feature = "local-media")]
 pub struct MicTestSession {
     stop_flag: Arc<AtomicBool>,
     emit_zero_on_stop: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "local-media")]
 impl MicTestSession {
     /// Start capturing microphone input on `device_id` and emitting throttled `LocalMicLevel`.
     pub fn start(
@@ -711,12 +765,14 @@ impl MicTestSession {
     }
 }
 
+#[cfg(feature = "local-media")]
 impl Drop for MicTestSession {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(feature = "local-media")]
 struct MicTestLoopConfig<'a> {
     input_device_id: Option<&'a str>,
     output_device_id: Option<&'a str>,
@@ -728,6 +784,7 @@ struct MicTestLoopConfig<'a> {
     master_output_volume: Arc<AtomicU32>,
 }
 
+#[cfg(feature = "local-media")]
 fn run_mic_test_loop_inner(
     cfg: MicTestLoopConfig<'_>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), MediaEngineError>>,
@@ -825,6 +882,7 @@ fn run_mic_test_loop_inner(
 
 /// Build a preferred `StreamConfig` for capture/playout, selecting a 10–20 ms `BufferSize`
 /// on Windows WASAPI before converting `SupportedStreamConfig`.
+#[cfg(feature = "local-media")]
 pub fn preferred_stream_config(
     supported: cpal::SupportedStreamConfig,
 ) -> (StreamConfig, SampleFormat) {
@@ -840,6 +898,7 @@ pub fn preferred_stream_config(
     (config, format)
 }
 
+#[cfg(feature = "local-media")]
 fn open_cpal_stream_with_buffer_fallback<F>(
     config: &StreamConfig,
     mut build_and_play: F,
@@ -865,6 +924,7 @@ where
     }
 }
 
+#[cfg(feature = "local-media")]
 enum CaptureStreamInner {
     #[cfg(target_os = "linux")]
     Pulse {
@@ -876,10 +936,12 @@ enum CaptureStreamInner {
 }
 
 /// Active 48 kHz mono capture stream feeding `pending` (PulseAudio on Linux with `cpal` fallback).
+#[cfg(feature = "local-media")]
 pub struct AudioInputStream {
     _inner: CaptureStreamInner,
 }
 
+#[cfg(feature = "local-media")]
 impl AudioInputStream {
     /// Open and start capturing into `pending`, confirming stream readiness before returning.
     pub fn open(
@@ -1058,6 +1120,7 @@ impl AudioInputStream {
     }
 }
 
+#[cfg(feature = "local-media")]
 fn record_capture_push(
     pending: &Mutex<VecDeque<i16>>,
     resampled: &[i16],
@@ -1095,6 +1158,7 @@ fn record_capture_push(
     }
 }
 
+#[cfg(feature = "local-media")]
 enum OutputStreamInner {
     #[cfg(target_os = "linux")]
     Pulse {
@@ -1118,10 +1182,12 @@ enum OutputStreamInner {
 }
 
 /// Active playout stream accepting 48 kHz mono `i16` frames (PulseAudio on Linux with `cpal` fallback).
+#[cfg(feature = "local-media")]
 pub struct AudioOutputStream {
     inner: OutputStreamInner,
 }
 
+#[cfg(feature = "local-media")]
 impl AudioOutputStream {
     /// Open and start a playout stream, confirming stream readiness before returning.
     pub fn open(

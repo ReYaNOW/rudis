@@ -9,7 +9,7 @@ pub mod audio;
 pub mod ipc;
 #[cfg(target_os = "linux")]
 pub mod pulse_linux;
-#[cfg(feature = "worker")]
+#[cfg(feature = "screen-capture")]
 pub mod screen_capture;
 #[cfg(feature = "worker")]
 pub mod stats;
@@ -38,12 +38,16 @@ use rudis_platform::process::ManagedChild;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::audio::{MicTestSession, clamp_peer_gain, validate_audio_gain};
+#[cfg(feature = "local-media")]
+use crate::audio::MicTestSession;
+use crate::audio::{clamp_peer_gain, validate_audio_gain};
 use crate::ipc::{
     DEFAULT_SHM_SLOT_CAPACITY, DEFAULT_SHM_SLOT_COUNT, MAX_IPC_LINE_BYTES, ShmVideoRing,
     WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
 };
-use crate::video::{CameraPreviewSession, VideoFrameDoubleBuffer};
+#[cfg(feature = "local-media")]
+use crate::video::CameraPreviewSession;
+use crate::video::VideoFrameDoubleBuffer;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const WORKER_GRACE_PERIOD: Duration = Duration::from_millis(500);
@@ -149,15 +153,18 @@ impl Drop for WorkerSession {
     }
 }
 
+#[cfg(any(feature = "local-media", test))]
 type MicTestDevicePair = (Option<DeviceId>, Option<DeviceId>);
 
-struct ActiveMicTest<S = MicTestSession> {
+#[cfg(any(feature = "local-media", test))]
+struct ActiveMicTest<S> {
     session: S,
     input_device_id: Option<DeviceId>,
     output_device_id: Option<DeviceId>,
     loopback: bool,
 }
 
+#[cfg(any(feature = "local-media", test))]
 fn replace_active_mic_test<S, TargetFn, StartFn, StopFn, EmitZeroFn>(
     slot: &mut Option<ActiveMicTest<S>>,
     target_devices: TargetFn,
@@ -227,7 +234,9 @@ pub struct LiveKitMediaEngine {
     master_output_volume: Arc<AtomicU32>,
     lifecycle: tokio::sync::Mutex<()>,
     worker: Mutex<Option<WorkerSession>>,
-    mic_test: Mutex<Option<ActiveMicTest>>,
+    #[cfg(feature = "local-media")]
+    mic_test: Mutex<Option<ActiveMicTest<MicTestSession>>>,
+    #[cfg(feature = "local-media")]
     camera_preview: Mutex<Option<CameraPreviewSession>>,
     worker_binary_override: Option<PathBuf>,
     synthetic_media_override: Option<bool>,
@@ -253,7 +262,9 @@ impl LiveKitMediaEngine {
             master_output_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             lifecycle: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
+            #[cfg(feature = "local-media")]
             mic_test: Mutex::new(None),
+            #[cfg(feature = "local-media")]
             camera_preview: Mutex::new(None),
             worker_binary_override: None,
             synthetic_media_override: None,
@@ -394,15 +405,18 @@ impl LiveKitMediaEngine {
     }
 
     fn stop_local_previews(&self) {
-        if let Ok(mut guard) = self.mic_test.lock()
-            && let Some(mut active) = guard.take()
+        #[cfg(feature = "local-media")]
         {
-            active.session.stop();
-        }
-        if let Ok(mut guard) = self.camera_preview.lock()
-            && let Some(mut session) = guard.take()
-        {
-            session.stop();
+            if let Ok(mut guard) = self.mic_test.lock()
+                && let Some(mut active) = guard.take()
+            {
+                active.session.stop();
+            }
+            if let Ok(mut guard) = self.camera_preview.lock()
+                && let Some(mut session) = guard.take()
+            {
+                session.stop();
+            }
         }
     }
 
@@ -644,6 +658,7 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        #[cfg(feature = "local-media")]
         if let Ok(mut guard) = self.mic_test.lock() {
             replace_active_mic_test(
                 &mut guard,
@@ -682,6 +697,7 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        #[cfg(feature = "local-media")]
         if let Ok(mut guard) = self.mic_test.lock() {
             replace_active_mic_test(
                 &mut guard,
@@ -724,25 +740,35 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        let mut guard = self.mic_test.lock().map_err(|_| {
-            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
-        })?;
-        if let Some(mut existing) = guard.take() {
-            existing.session.stop();
+        #[cfg(feature = "local-media")]
+        {
+            let mut guard = self.mic_test.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+            })?;
+            if let Some(mut existing) = guard.take() {
+                existing.session.stop();
+            }
+            let session = MicTestSession::start(
+                device_id.clone(),
+                self.event_tx.clone(),
+                Arc::clone(&self.input_gain),
+                Arc::clone(&self.master_output_volume),
+            )?;
+            *guard = Some(ActiveMicTest {
+                session,
+                input_device_id: device_id,
+                output_device_id: None,
+                loopback: false,
+            });
+            Ok(())
         }
-        let session = MicTestSession::start(
-            device_id.clone(),
-            self.event_tx.clone(),
-            Arc::clone(&self.input_gain),
-            Arc::clone(&self.master_output_volume),
-        )?;
-        *guard = Some(ActiveMicTest {
-            session,
-            input_device_id: device_id,
-            output_device_id: None,
-            loopback: false,
-        });
-        Ok(())
+        #[cfg(not(feature = "local-media"))]
+        {
+            let _ = device_id;
+            Err(MediaEngineError::Unavailable(
+                "local-media feature is disabled".to_string(),
+            ))
+        }
     }
 
     fn start_mic_test_loopback(
@@ -750,56 +776,82 @@ impl MediaEngine for LiveKitMediaEngine {
         input_device_id: Option<DeviceId>,
         output_device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
-        let mut guard = self.mic_test.lock().map_err(|_| {
-            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
-        })?;
-        if let Some(mut existing) = guard.take() {
-            existing.session.stop();
+        #[cfg(feature = "local-media")]
+        {
+            let mut guard = self.mic_test.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+            })?;
+            if let Some(mut existing) = guard.take() {
+                existing.session.stop();
+            }
+            let session = MicTestSession::start_loopback(
+                input_device_id.clone(),
+                output_device_id.clone(),
+                self.event_tx.clone(),
+                Arc::clone(&self.input_gain),
+                Arc::clone(&self.master_output_volume),
+            )?;
+            *guard = Some(ActiveMicTest {
+                session,
+                input_device_id,
+                output_device_id,
+                loopback: true,
+            });
+            Ok(())
         }
-        let session = MicTestSession::start_loopback(
-            input_device_id.clone(),
-            output_device_id.clone(),
-            self.event_tx.clone(),
-            Arc::clone(&self.input_gain),
-            Arc::clone(&self.master_output_volume),
-        )?;
-        *guard = Some(ActiveMicTest {
-            session,
-            input_device_id,
-            output_device_id,
-            loopback: true,
-        });
-        Ok(())
+        #[cfg(not(feature = "local-media"))]
+        {
+            let _ = (input_device_id, output_device_id);
+            Err(MediaEngineError::Unavailable(
+                "local-media feature is disabled".to_string(),
+            ))
+        }
     }
 
     fn stop_mic_test(&self) -> Result<(), MediaEngineError> {
-        let mut guard = self.mic_test.lock().map_err(|_| {
-            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
-        })?;
-        if let Some(mut existing) = guard.take() {
-            existing.session.stop();
+        #[cfg(feature = "local-media")]
+        {
+            let mut guard = self.mic_test.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+            })?;
+            if let Some(mut existing) = guard.take() {
+                existing.session.stop();
+            }
         }
         Ok(())
     }
 
     fn start_camera_preview(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        let mut guard = self.camera_preview.lock().map_err(|_| {
-            MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
-        })?;
-        if let Some(mut existing) = guard.take() {
-            existing.stop();
+        #[cfg(feature = "local-media")]
+        {
+            let mut guard = self.camera_preview.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
+            })?;
+            if let Some(mut existing) = guard.take() {
+                existing.stop();
+            }
+            let session = CameraPreviewSession::start(device_id, Arc::clone(&self.video_buffer))?;
+            *guard = Some(session);
+            Ok(())
         }
-        let session = CameraPreviewSession::start(device_id, Arc::clone(&self.video_buffer))?;
-        *guard = Some(session);
-        Ok(())
+        #[cfg(not(feature = "local-media"))]
+        {
+            let _ = device_id;
+            Err(MediaEngineError::Unavailable(
+                "local-media feature is disabled".to_string(),
+            ))
+        }
     }
 
     fn stop_camera_preview(&self) -> Result<(), MediaEngineError> {
-        let mut guard = self.camera_preview.lock().map_err(|_| {
-            MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
-        })?;
-        if let Some(mut existing) = guard.take() {
-            existing.stop();
+        #[cfg(feature = "local-media")]
+        {
+            let mut guard = self.camera_preview.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("camera preview mutex poisoned".to_string())
+            })?;
+            if let Some(mut existing) = guard.take() {
+                existing.stop();
+            }
         }
         self.video_buffer.clear();
         Ok(())
