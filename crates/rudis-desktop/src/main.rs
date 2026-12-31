@@ -2,6 +2,7 @@
 
 mod clipboard_worker;
 mod gl_runtime;
+mod hotkeys_bridge;
 mod platform_bridges;
 mod update_bridge;
 
@@ -11,6 +12,13 @@ use clipboard_worker::{
 };
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
+use hotkeys_bridge::{
+    DEFAULT_UI_ZOOM, DesktopHotkeyController, UiZoomAction, apply_zoom_step,
+    detect_ui_zoom_shortcut, extract_printable_text, translate_key, translate_modifiers,
+    winit_physical_key_to_hotkey_key,
+};
+#[cfg(test)]
+use hotkeys_bridge::{MAX_UI_ZOOM, MIN_UI_ZOOM};
 use platform_bridges::{
     DesktopUserEvent, EventLoopUiWaker, PendingAttachmentSave, PlatformNotificationSink,
     PlatformSecretStore, PlatformStateStorage, SaveRegistrationOutcome,
@@ -24,9 +32,10 @@ use rudis_platform::tray::{TrayCommand, TrayHandle};
 use rudis_platform::updater::PreparedUpdate;
 use rudis_platform::{ExternalRequestLog, ExternalRequestSink, WindowState};
 use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSystem};
+use rudis_ui::settings_hotkeys_tab::effective_hotkeys;
 use rudis_ui::{
-    ElementState as UiElementState, FilePickMode, KeyCode as UiKeyCode, Modifiers, MouseButtonKind,
-    UiAction, UiApp, UiCursor, UiInputEvent, Viewport,
+    ElementState as UiElementState, FilePickMode, Modifiers, MouseButtonKind, UiAction, UiApp,
+    UiCursor, UiInputEvent, Viewport,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -41,16 +50,12 @@ use update_bridge::{
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
 use winit::event::{
-    ElementState as WinitElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+    ElementState as WinitElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode as WinitPhysicalKey, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, UserAttentionType, WindowId};
 
-const DEFAULT_UI_ZOOM: f32 = 1.07;
-const MIN_UI_ZOOM: f32 = 0.85;
-const MAX_UI_ZOOM: f32 = 1.50;
-const UI_ZOOM_STEP: f32 = 0.05;
 const SCROLL_LINE_STEP_DP: f32 = 104.0;
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -177,139 +182,6 @@ fn handle_call_exit_reclamation(
     exited
 }
 
-fn translate_modifiers(state: ModifiersState) -> Modifiers {
-    Modifiers {
-        shift: state.shift_key(),
-        ctrl: state.control_key(),
-        alt: state.alt_key(),
-        meta: state.super_key(),
-    }
-}
-
-fn translate_key(event: &KeyEvent) -> Option<UiKeyCode> {
-    if let Key::Named(named) = &event.logical_key {
-        let mapped = match named {
-            NamedKey::Enter => Some(UiKeyCode::Enter),
-            NamedKey::Backspace => Some(UiKeyCode::Backspace),
-            NamedKey::Delete => Some(UiKeyCode::Delete),
-            NamedKey::Tab => Some(UiKeyCode::Tab),
-            NamedKey::Escape => Some(UiKeyCode::Escape),
-            NamedKey::ArrowLeft => Some(UiKeyCode::Left),
-            NamedKey::ArrowRight => Some(UiKeyCode::Right),
-            NamedKey::ArrowUp => Some(UiKeyCode::Up),
-            NamedKey::ArrowDown => Some(UiKeyCode::Down),
-            NamedKey::Home => Some(UiKeyCode::Home),
-            NamedKey::End => Some(UiKeyCode::End),
-            NamedKey::Space => Some(UiKeyCode::Space),
-            _ => None,
-        };
-        if mapped.is_some() {
-            return mapped;
-        }
-    }
-
-    if let PhysicalKey::Code(code) = event.physical_key {
-        return Some(match code {
-            WinitPhysicalKey::Enter | WinitPhysicalKey::NumpadEnter => UiKeyCode::Enter,
-            WinitPhysicalKey::Backspace => UiKeyCode::Backspace,
-            WinitPhysicalKey::Delete => UiKeyCode::Delete,
-            WinitPhysicalKey::Tab => UiKeyCode::Tab,
-            WinitPhysicalKey::Escape => UiKeyCode::Escape,
-            WinitPhysicalKey::ArrowLeft => UiKeyCode::Left,
-            WinitPhysicalKey::ArrowRight => UiKeyCode::Right,
-            WinitPhysicalKey::ArrowUp => UiKeyCode::Up,
-            WinitPhysicalKey::ArrowDown => UiKeyCode::Down,
-            WinitPhysicalKey::Home => UiKeyCode::Home,
-            WinitPhysicalKey::End => UiKeyCode::End,
-            WinitPhysicalKey::KeyA => UiKeyCode::A,
-            WinitPhysicalKey::KeyC => UiKeyCode::C,
-            WinitPhysicalKey::KeyM => UiKeyCode::M,
-            WinitPhysicalKey::KeyV => UiKeyCode::V,
-            WinitPhysicalKey::KeyX => UiKeyCode::X,
-            WinitPhysicalKey::Space => UiKeyCode::Space,
-            other => UiKeyCode::Other(other as u32),
-        });
-    }
-
-    if let Key::Character(text) = &event.logical_key {
-        let mut chars = text.chars();
-        if let (Some(ch), None) = (chars.next(), chars.next()) {
-            return match ch.to_ascii_lowercase() {
-                'a' => Some(UiKeyCode::A),
-                'c' => Some(UiKeyCode::C),
-                'm' => Some(UiKeyCode::M),
-                'v' => Some(UiKeyCode::V),
-                'x' => Some(UiKeyCode::X),
-                ' ' => Some(UiKeyCode::Space),
-                _ => None,
-            };
-        }
-    }
-
-    None
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UiZoomAction {
-    ZoomIn,
-    ZoomOut,
-    Reset,
-}
-
-fn detect_ui_zoom_shortcut(event: &KeyEvent, modifiers: Modifiers) -> Option<UiZoomAction> {
-    if !(modifiers.ctrl || modifiers.meta) || modifiers.alt {
-        return None;
-    }
-    if let PhysicalKey::Code(code) = event.physical_key {
-        match code {
-            WinitPhysicalKey::Equal | WinitPhysicalKey::NumpadAdd => {
-                return Some(UiZoomAction::ZoomIn);
-            }
-            WinitPhysicalKey::Minus | WinitPhysicalKey::NumpadSubtract => {
-                return Some(UiZoomAction::ZoomOut);
-            }
-            WinitPhysicalKey::Digit0 | WinitPhysicalKey::Numpad0 => {
-                return Some(UiZoomAction::Reset);
-            }
-            _ => {}
-        }
-    }
-    if let Key::Character(text) = &event.logical_key {
-        match text.as_str() {
-            "=" | "+" => return Some(UiZoomAction::ZoomIn),
-            "-" | "_" => return Some(UiZoomAction::ZoomOut),
-            "0" => return Some(UiZoomAction::Reset),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn apply_zoom_step(current: f32, action: UiZoomAction) -> f32 {
-    match action {
-        UiZoomAction::Reset => DEFAULT_UI_ZOOM.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM),
-        UiZoomAction::ZoomIn => {
-            (((current + UI_ZOOM_STEP) * 100.0).round() / 100.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
-        }
-        UiZoomAction::ZoomOut => {
-            (((current - UI_ZOOM_STEP) * 100.0).round() / 100.0).clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
-        }
-    }
-}
-
-fn extract_printable_text(event: &KeyEvent, raw_modifiers: ModifiersState) -> Option<String> {
-    if !rudis_platform::text_input_modifiers_allowed(raw_modifiers) {
-        return None;
-    }
-    let text = event.text.as_deref()?;
-    let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
-    if filtered.is_empty() {
-        None
-    } else {
-        Some(filtered)
-    }
-}
-
 /// Background listener translating `SIGTERM` / `SIGINT` (Unix) or `Ctrl+C` (non-Unix)
 /// into [`DesktopUserEvent::Shutdown`] so `scripts/measure_rss.py` and process managers
 /// always trigger a clean exit regardless of `minimize_to_tray`.
@@ -410,6 +282,7 @@ struct RudisDesktopApp {
     requests_log: ExternalRequestLog,
     clipboard: LazyClipboardWorker,
     drop_worker: LazyDropWorker,
+    hotkeys: DesktopHotkeyController,
     tray: Option<TrayHandle>,
     runtime: Option<BootstrappedWindow>,
     ui: UiApp,
@@ -429,11 +302,13 @@ struct RudisDesktopApp {
     cursor_physical: Option<(f64, f64)>,
     cursor_dp: (f32, f32),
     last_cursor: UiCursor,
+    last_fullscreen: bool,
     redraw_needed: bool,
     last_anim_tick: Option<Instant>,
     next_video_tick: Option<Instant>,
     next_call_tick: Option<Instant>,
     next_cursor_tick: Option<Instant>,
+    next_hotkey_tick: Option<Instant>,
     smoke_deadline: Option<Instant>,
     rendered_frames: u64,
     pending_initial_reveal: bool,
@@ -451,6 +326,9 @@ impl RudisDesktopApp {
     ) -> Self {
         let initial_snapshot = core.snapshot();
         let initial_revision = initial_snapshot.revision;
+        let initial_hotkeys = effective_hotkeys(&initial_snapshot.settings);
+        let hotkeys = DesktopHotkeyController::new(initial_hotkeys);
+        let _ = core.send_command(hotkeys.initial_status_command());
         let mut ui = UiApp::new();
         ui.apply_snapshot(initial_snapshot);
         for cmd in ui.drain_pending_commands() {
@@ -478,6 +356,7 @@ impl RudisDesktopApp {
             window_state,
             clipboard: LazyClipboardWorker::new(proxy.clone(), file_pick_error_tx.clone()),
             drop_worker: LazyDropWorker::new(proxy.clone(), file_pick_error_tx.clone()),
+            hotkeys,
             proxy,
             requests_log: ExternalRequestLog::new(false),
             tray: None,
@@ -503,11 +382,13 @@ impl RudisDesktopApp {
             cursor_physical: None,
             cursor_dp: (0.0, 0.0),
             last_cursor: UiCursor::Default,
+            last_fullscreen: false,
             redraw_needed: true,
             last_anim_tick: None,
             next_video_tick: None,
             next_call_tick: None,
             next_cursor_tick: None,
+            next_hotkey_tick: None,
             smoke_deadline: None,
             rendered_frames: 0,
             pending_initial_reveal: defer_initial_reveal,
@@ -567,11 +448,45 @@ impl RudisDesktopApp {
 
         let is_in_call = snapshot.active_call.is_some();
         handle_call_exit_reclamation(&mut self.was_in_call, is_in_call, &mut self.draw_list);
+        self.hotkeys
+            .sync_config(&effective_hotkeys(&snapshot.settings));
         self.flush_completed_attachment_saves(&snapshot);
         self.ui.apply_snapshot(snapshot);
+        self.sync_hotkey_pause();
+        self.sync_window_fullscreen();
         self.flush_pending_ui_commands();
         self.redraw_needed = true;
         true
+    }
+
+    fn sync_hotkey_pause(&mut self) {
+        if let Some(cmd) = self.hotkeys.set_paused(self.ui.is_capturing_hotkey()) {
+            let _ = self.core.send_command(cmd);
+        }
+    }
+
+    fn sync_window_fullscreen(&mut self) {
+        let desired = self.ui.is_call_fullscreen();
+        if desired != self.last_fullscreen {
+            if let Some(runtime) = self.runtime.as_ref() {
+                runtime.window.set_fullscreen(desired);
+            }
+            self.last_fullscreen = desired;
+        }
+    }
+
+    fn poll_global_hotkeys(&mut self) {
+        self.sync_hotkey_pause();
+        let snap = self.ui.snapshot();
+        let muted = snap.is_muted();
+        let deafened = snap.is_deafened();
+        let text_input_focused = self.window_focused && self.ui.is_any_text_input_focused();
+        for cmd in self
+            .hotkeys
+            .poll_commands(muted, deafened, text_input_focused)
+        {
+            let _ = self.core.send_command(cmd);
+        }
     }
 
     fn flush_completed_attachment_saves(&mut self, snapshot: &rudis_core::AppStateSnapshot) {
@@ -599,6 +514,8 @@ impl RudisDesktopApp {
         let actions = self.ui.handle_event(event);
         self.redraw_needed = true;
         self.process_ui_actions(event_loop, actions);
+        self.sync_hotkey_pause();
+        self.sync_window_fullscreen();
         self.flush_pending_ui_commands();
     }
 
@@ -647,10 +564,18 @@ impl RudisDesktopApp {
                     self.persist_window_state();
                     event_loop.exit();
                 }
-                UiAction::SetWindowFullscreen(_)
-                | UiAction::ConfigureSystemHotkeys
-                | UiAction::RequestHotkeyPermission => {
-                    // Wired in desktop host integration (Task 15).
+                UiAction::SetWindowFullscreen(fullscreen) => {
+                    if let Some(runtime) = self.runtime.as_ref() {
+                        runtime.window.set_fullscreen(fullscreen);
+                    }
+                    self.last_fullscreen = fullscreen;
+                }
+                UiAction::ConfigureSystemHotkeys => {
+                    let window = self.runtime.as_ref().map(|r| r.window.as_ref());
+                    self.hotkeys.configure_shortcuts(window);
+                }
+                UiAction::RequestHotkeyPermission => {
+                    self.hotkeys.request_permission();
                 }
             }
         }
@@ -778,15 +703,18 @@ impl RudisDesktopApp {
         ) {
             CloseAction::Ignore => {}
             CloseAction::MinimizeToTray => {
-                if let Some(runtime) = self.runtime.as_ref()
-                    && let Some(native) = runtime.window.native()
-                {
-                    native.set_visible(false);
-                    // On Wayland winit's set_visible(false) is a no-op; minimize so the window
-                    // leaves the screen instead of freezing in place while hidden_to_tray is set.
-                    #[cfg(target_os = "linux")]
-                    native.set_minimized(true);
+                self.ui.exit_call_fullscreen();
+                if let Some(runtime) = self.runtime.as_ref() {
+                    runtime.window.set_fullscreen(false);
+                    if let Some(native) = runtime.window.native() {
+                        native.set_visible(false);
+                        // On Wayland winit's set_visible(false) is a no-op; minimize so the window
+                        // leaves the screen instead of freezing in place while hidden_to_tray is set.
+                        #[cfg(target_os = "linux")]
+                        native.set_minimized(true);
+                    }
                 }
+                self.last_fullscreen = false;
                 self.hidden_to_tray = true;
                 self.window_focused = false;
                 self.dispatch_ui_event(event_loop, UiInputEvent::FocusChanged(false));
@@ -834,10 +762,13 @@ impl RudisDesktopApp {
     fn active_video_streaming(&self) -> bool {
         let snap = self.ui.snapshot();
         snap.camera_preview_active
-            || snap
-                .active_call
-                .as_ref()
-                .is_some_and(|c| c.camera_on || c.participants.iter().any(|p| p.camera_on))
+            || snap.active_call.as_ref().is_some_and(|c| {
+                c.camera_on
+                    || c.local_screen_share.is_some()
+                    || c.participants
+                        .iter()
+                        .any(|p| p.camera_on || p.screen_sharing)
+            })
     }
 
     fn active_call_or_audio(&self) -> bool {
@@ -869,9 +800,14 @@ impl RudisDesktopApp {
         );
         self.flush_pending_ui_commands();
         let desired_cursor = self.ui.desired_cursor();
+        let desired_fullscreen = self.ui.is_call_fullscreen();
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
+        if desired_fullscreen != self.last_fullscreen {
+            runtime.window.set_fullscreen(desired_fullscreen);
+            self.last_fullscreen = desired_fullscreen;
+        }
         if desired_cursor != self.last_cursor {
             runtime.window.set_cursor(map_ui_cursor(desired_cursor));
             self.last_cursor = desired_cursor;
@@ -1121,6 +1057,8 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                     MouseButton::Left => Some(MouseButtonKind::Left),
                     MouseButton::Right => Some(MouseButtonKind::Right),
                     MouseButton::Middle => Some(MouseButtonKind::Middle),
+                    MouseButton::Back => Some(MouseButtonKind::Back),
+                    MouseButton::Forward => Some(MouseButtonKind::Forward),
                     _ => None,
                 }) else {
                     return;
@@ -1163,9 +1101,13 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 if is_synthetic && event.state == WinitElementState::Pressed {
                     return;
                 }
+                let physical_key = winit_physical_key_to_hotkey_key(event.physical_key);
                 match event.state {
                     WinitElementState::Pressed => {
-                        if let Some(zoom_action) = detect_ui_zoom_shortcut(&event, self.modifiers) {
+                        if !self.ui.is_capturing_hotkey()
+                            && let Some(zoom_action) =
+                                detect_ui_zoom_shortcut(&event, self.modifiers)
+                        {
                             self.apply_ui_zoom(event_loop, zoom_action);
                             return;
                         }
@@ -1175,7 +1117,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                                 UiInputEvent::KeyDown {
                                     key,
                                     modifiers: self.modifiers,
-                                    physical_key: None,
+                                    physical_key,
                                 },
                             );
                         }
@@ -1190,7 +1132,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                                 UiInputEvent::KeyUp {
                                     key,
                                     modifiers: self.modifiers,
-                                    physical_key: None,
+                                    physical_key,
                                 },
                             );
                         }
@@ -1217,6 +1159,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         if self.drain_tray_commands(event_loop) {
             return;
         }
+        self.poll_global_hotkeys();
 
         let now = Instant::now();
         if let Some(deadline) = self.smoke_deadline
@@ -1314,6 +1257,18 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             self.redraw_needed = false;
         }
 
+        if let Some(interval) = self
+            .hotkeys
+            .poll_interval(self.ui.snapshot().active_call.is_some())
+        {
+            let due = self.next_hotkey_tick.get_or_insert(now + interval);
+            if now >= *due {
+                *due = now + interval;
+            }
+        } else {
+            self.next_hotkey_tick = None;
+        }
+
         let mut inputs = control_flow_inputs_for_state(
             self.hidden_to_tray,
             self.next_video_tick,
@@ -1324,6 +1279,12 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
         if !self.hidden_to_tray {
             inputs.poll_animation = poll_animation;
             inputs.next_timer = anim_tick;
+        }
+        if let Some(hk_tick) = self.next_hotkey_tick {
+            inputs.next_timer = Some(match inputs.next_timer {
+                Some(existing) => existing.min(hk_tick),
+                None => hk_tick,
+            });
         }
         let flow = compute_control_flow(now, inputs);
         event_loop.set_control_flow(flow);
