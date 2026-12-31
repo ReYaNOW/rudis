@@ -6,12 +6,13 @@
 use std::path::{Path, PathBuf};
 
 use rudis_core::traits::GlobalHotkeyAction;
+use rudis_draw::Rect;
 use rudis_headless::stage2_scenes::{
-    OLEG_ID, STAGE2_HEIGHT, STAGE2_WIDTH, layout_stage2_scene, rect_within_viewport, rects_overlap,
-    render_stage2_scene_png, scene_stage2_focus_banner_volume, scene_stage2_fullscreen,
-    scene_stage2_grid_splitter_default, scene_stage2_grid_splitter_dragged,
-    scene_stage2_picker_start, scene_stage2_picker_update, scene_stage2_settings_hotkeys,
-    scene_stage2_settings_hotkeys_capture, stage2_viewport,
+    OLEG_ID, STAGE2_HEIGHT, STAGE2_SCALE, STAGE2_WIDTH, layout_stage2_scene, rect_within_viewport,
+    rects_overlap, render_stage2_scene_png, scene_stage2_focus_banner_volume,
+    scene_stage2_fullscreen, scene_stage2_grid_splitter_default,
+    scene_stage2_grid_splitter_dragged, scene_stage2_picker_start, scene_stage2_picker_update,
+    scene_stage2_settings_hotkeys, scene_stage2_settings_hotkeys_capture, stage2_viewport,
 };
 use rudis_ui::{CallTile, CallViewMode, ScreenSharePickerMode, SettingsTab, VolumeTarget};
 
@@ -41,6 +42,58 @@ fn verify_qhd_png(path: &Path, rgba: &[u8]) {
     assert_eq!(info.height, STAGE2_HEIGHT, "{} height", path.display());
     assert_eq!(info.color_type, png::ColorType::Rgba);
     assert_eq!(info.bit_depth, png::BitDepth::Eight);
+}
+
+fn assert_stage_has_colorful_video_pixels(label: &str, rgba: &[u8], stage_rect: Rect) {
+    let x0 = ((stage_rect.x + stage_rect.w * 0.2) * STAGE2_SCALE)
+        .round()
+        .clamp(0.0, (STAGE2_WIDTH - 1) as f32) as u32;
+    let x1 = ((stage_rect.x + stage_rect.w * 0.8) * STAGE2_SCALE)
+        .round()
+        .clamp(0.0, STAGE2_WIDTH as f32) as u32;
+    let y0 = ((stage_rect.y + stage_rect.h * 0.2) * STAGE2_SCALE)
+        .round()
+        .clamp(0.0, (STAGE2_HEIGHT - 1) as f32) as u32;
+    let y1 = ((stage_rect.y + stage_rect.h * 0.8) * STAGE2_SCALE)
+        .round()
+        .clamp(0.0, STAGE2_HEIGHT as f32) as u32;
+
+    assert!(
+        x1 > x0 && y1 > y0,
+        "{label}: empty stage sample region ({x0}..{x1}, {y0}..{y1}) for {stage_rect:?}"
+    );
+
+    let mut total = 0usize;
+    let mut non_black = 0usize;
+    let mut colorful = 0usize;
+
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let idx = ((y as usize) * (STAGE2_WIDTH as usize) + (x as usize)) * 4;
+            let r = rgba[idx];
+            let g = rgba[idx + 1];
+            let b = rgba[idx + 2];
+            total += 1;
+            if r > 15 || g > 15 || b > 15 {
+                non_black += 1;
+            }
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c >= 100 && max_c.saturating_sub(min_c) >= 40 {
+                colorful += 1;
+            }
+        }
+    }
+
+    assert!(total > 0, "{label}: no pixels sampled");
+    assert!(
+        non_black * 100 >= total * 50,
+        "{label}: stage video area is mostly black ({non_black}/{total} non-black pixels)"
+    );
+    assert!(
+        colorful * 100 >= total * 10,
+        "{label}: stage video area lacks colorful video pixels ({colorful}/{total} colorful pixels)"
+    );
 }
 
 #[test]
@@ -147,6 +200,20 @@ fn test_stage2_focus_banner_volume() {
             .is_some_and(|p| p.target == VolumeTarget::Screen(OLEG_ID)),
         "volume popover must target Олег's screen audio"
     );
+
+    let stage_rect = layout
+        .call_tile_rects
+        .iter()
+        .find_map(|(tile, rect)| {
+            (*tile
+                == CallTile::ScreenShare {
+                    user_id: OLEG_ID,
+                    is_local: false,
+                })
+            .then_some(*rect)
+        })
+        .expect("focused screen share stage rect");
+    assert_stage_has_colorful_video_pixels("focus_banner_volume", &rgba, stage_rect);
 }
 
 #[test]
@@ -176,6 +243,22 @@ fn test_stage2_fullscreen() {
         app.call_panel().call_layout().focus_bar_rect.is_some(),
         "focus top bar must remain visible in fullscreen"
     );
+
+    let stage_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find_map(|(tile, rect)| {
+            (*tile
+                == CallTile::ScreenShare {
+                    user_id: OLEG_ID,
+                    is_local: false,
+                })
+            .then_some(*rect)
+        })
+        .expect("fullscreen focused screen share stage rect");
+    assert_stage_has_colorful_video_pixels("fullscreen", &rgba, stage_rect);
 }
 
 #[test]

@@ -468,30 +468,34 @@ fn base_stage2_call_app(
     });
 
     app.apply_snapshot(snap);
+    upload_stage2_video_frames(&mut app, 1, has_local_screen);
+    app
+}
+
+fn upload_stage2_video_frames(app: &mut UiApp, version: u64, include_local_screen: bool) {
     app.update_video_frame(UiVideoFrame {
         slot: VideoSlot::Remote(OLEG_ID),
-        version: 1,
+        version,
         width: 160,
         height: 90,
         premul_rgba: synthetic_camera_frame_rgba(160, 90),
     });
     app.update_video_frame(UiVideoFrame {
         slot: VideoSlot::RemoteScreen(OLEG_ID),
-        version: 1,
+        version,
         width: 640,
         height: 360,
         premul_rgba: synthetic_screen_frame_rgba(640, 360, 0),
     });
-    if has_local_screen {
+    if include_local_screen {
         app.update_video_frame(UiVideoFrame {
             slot: VideoSlot::LocalScreen,
-            version: 1,
+            version,
             width: 640,
             height: 360,
             premul_rgba: synthetic_screen_frame_rgba(640, 360, 1),
         });
     }
-    app
 }
 
 /// Scene 1a: Active call grid with a `720p 60 FPS` + `В ЭФИРЕ` `contain` screen-share
@@ -538,6 +542,7 @@ pub fn scene_stage2_focus_banner_volume() -> UiApp {
         "Олег (экран)".to_string(),
         anchor,
     );
+    upload_stage2_video_frames(&mut app, 2, true);
     app
 }
 
@@ -554,6 +559,7 @@ pub fn scene_stage2_fullscreen() -> UiApp {
     if let Some(fs_btn) = app.call_panel().call_layout().focus_fullscreen_btn_rect {
         click_rect(&mut app, fs_btn);
     }
+    upload_stage2_video_frames(&mut app, 2, false);
     app
 }
 
@@ -591,6 +597,7 @@ pub fn scene_stage2_picker_start() -> UiApp {
     if audio_dd.w > 0.0 {
         click_rect(&mut app, audio_dd);
     }
+    upload_stage2_video_frames(&mut app, 2, false);
     app
 }
 
