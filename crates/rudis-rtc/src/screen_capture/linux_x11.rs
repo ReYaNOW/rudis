@@ -59,6 +59,37 @@ struct MonitorRect {
     is_primary: bool,
 }
 
+/// Clamp a RandR monitor rectangle `(x, y, width, height)` to the live X11 root window
+/// bounds `[0, root_w] x [0, root_h]`.
+///
+/// X11 `GetImage` and MIT-SHM `GetImage` return `BadMatch` if the requested rectangle extends
+/// outside the root drawable (for example, Xvfb reports a default `1280x1024` RandR output even
+/// when started with `-screen 0 1280x720x24`, or during RandR mode transitions).
+/// Returns `None` if the clamped intersection is empty.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn clamp_monitor_rect(
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    root_w: u16,
+    root_h: u16,
+) -> Option<(i16, i16, u16, u16)> {
+    let left = i32::from(x).max(0);
+    let top = i32::from(y).max(0);
+    let right = (i32::from(x) + i32::from(width)).min(i32::from(root_w));
+    let bottom = (i32::from(y) + i32::from(height)).min(i32::from(root_h));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let clamped_x = i16::try_from(left).ok()?;
+    let clamped_y = i16::try_from(top).ok()?;
+    let clamped_w = u16::try_from(right - left).ok()?;
+    let clamped_h = u16::try_from(bottom - top).ok()?;
+    Some((clamped_x, clamped_y, clamped_w, clamped_h))
+}
+
 /// Resolve an X11 monitor target against the current RandR monitor list.
 ///
 /// Privacy invariant: when `name` is non-empty, match strictly by exact `name` and never fall
@@ -146,8 +177,8 @@ mod imp {
 
     use super::{
         MonitorRect, X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, X11WindowCaptureAction,
-        X11WindowProbe, classify_x11_window_probe, parse_x11_target_id, resolve_monitor,
-        should_disable_shm,
+        X11WindowProbe, clamp_monitor_rect, classify_x11_window_probe, parse_x11_target_id,
+        resolve_monitor, should_disable_shm,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, ScreenAudioPacket, ScreenCaptureError,
@@ -239,40 +270,51 @@ mod imp {
         screen_w: u16,
         screen_h: u16,
     ) -> Vec<MonitorRect> {
+        let (root_w, root_h) = conn
+            .get_geometry(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or((screen_w, screen_h), |g| (g.width, g.height));
+
         if let Ok(cookie) = randr::get_monitors(conn, root, true)
             && let Ok(reply) = cookie.reply()
             && !reply.monitors.is_empty()
         {
-            return reply
+            let monitors: Vec<MonitorRect> = reply
                 .monitors
                 .iter()
                 .enumerate()
-                .map(|(idx, m)| {
+                .filter_map(|(idx, m)| {
+                    let (x, y, width, height) =
+                        clamp_monitor_rect(m.x, m.y, m.width, m.height, root_w, root_h)?;
                     let name = get_atom_name(conn, m.name);
                     let display_name = if name.trim().is_empty() {
                         format!("Display {}", idx + 1)
                     } else {
                         name
                     };
-                    MonitorRect {
+                    Some(MonitorRect {
                         index: idx,
                         name: display_name,
-                        x: m.x,
-                        y: m.y,
-                        width: m.width,
-                        height: m.height,
+                        x,
+                        y,
+                        width,
+                        height,
                         is_primary: m.primary,
-                    }
+                    })
                 })
                 .collect();
+            if !monitors.is_empty() {
+                return monitors;
+            }
         }
         vec![MonitorRect {
             index: 0,
             name: "Primary Display".to_string(),
             x: 0,
             y: 0,
-            width: screen_w,
-            height: screen_h,
+            width: root_w,
+            height: root_h,
             is_primary: true,
         }]
     }
@@ -1023,8 +1065,8 @@ pub use imp::{X11ScreenCapture, list_video_sources};
 #[cfg(test)]
 mod tests {
     use super::{
-        MonitorRect, X11WindowCaptureAction, X11WindowProbe, classify_x11_window_probe,
-        resolve_monitor, should_disable_shm,
+        MonitorRect, X11WindowCaptureAction, X11WindowProbe, clamp_monitor_rect,
+        classify_x11_window_probe, resolve_monitor, should_disable_shm,
     };
 
     fn sample_monitor(index: usize, name: &str, x: i16) -> MonitorRect {
@@ -1037,6 +1079,28 @@ mod tests {
             height: 1080,
             is_primary: index == 0,
         }
+    }
+
+    #[test]
+    fn clamp_monitor_rect_clips_oversized_randr_output_to_root() {
+        assert_eq!(
+            clamp_monitor_rect(0, 0, 1280, 1024, 1280, 720),
+            Some((0, 0, 1280, 720))
+        );
+        assert_eq!(
+            clamp_monitor_rect(1920, 0, 2560, 1440, 4480, 1440),
+            Some((1920, 0, 2560, 1440))
+        );
+    }
+
+    #[test]
+    fn clamp_monitor_rect_clips_negative_origin_and_rejects_outside() {
+        assert_eq!(
+            clamp_monitor_rect(-100, -50, 1280, 720, 1280, 720),
+            Some((0, 0, 1180, 670))
+        );
+        assert_eq!(clamp_monitor_rect(1280, 0, 1280, 720, 1280, 720), None);
+        assert_eq!(clamp_monitor_rect(0, 0, 0, 720, 1280, 720), None);
     }
 
     #[test]
@@ -1106,5 +1170,76 @@ mod tests {
             classify_x11_window_probe(X11WindowProbe::Destroyed),
             X11WindowCaptureAction::CloseSession
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_x11_live_display_lists_and_captures_frame() {
+        use std::time::Duration;
+
+        use rudis_core::traits::{
+            MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+            ScreenResolution, ScreenShareConfig, ScreenSourceKind,
+        };
+
+        use super::{X11ScreenCapture, list_video_sources};
+        use crate::screen_capture::ScreenCaptureSession;
+
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            assert!(
+                std::env::var_os("RUDIS_CI_XVFB").is_none(),
+                "RUDIS_CI_XVFB is set but DISPLAY is missing"
+            );
+            let res = list_video_sources();
+            assert!(
+                matches!(res, Err(MediaEngineError::Unavailable(_))),
+                "expected Unavailable without DISPLAY, got {res:?}"
+            );
+            return;
+        }
+
+        let sources = list_video_sources().expect("X11 list_video_sources failed with DISPLAY set");
+        assert!(!sources.is_empty(), "expected at least one X11 source");
+        let first_monitor = sources
+            .iter()
+            .find(|s| s.kind == ScreenSourceKind::Monitor && s.width > 0 && s.height > 0)
+            .expect("expected at least one valid X11 monitor");
+
+        let cfg = ScreenShareConfig {
+            source_id: first_monitor.id.clone(),
+            source_kind: ScreenSourceKind::Monitor,
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Smoothness,
+            audio_mode: ScreenAudioMode::None,
+        };
+        let mut cap = X11ScreenCapture::open(&cfg).expect("X11ScreenCapture::open failed");
+        let frame = cap
+            .next_video_frame(Duration::from_secs(2))
+            .expect("next_video_frame returned error")
+            .expect("expected captured X11 frame within 2s");
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(
+            frame.rgba.len(),
+            (frame.width as usize) * (frame.height as usize) * 4
+        );
+        cap.stop();
+
+        let bad_cfg = ScreenShareConfig {
+            source_id: "invalid:source".to_string(),
+            source_kind: ScreenSourceKind::Monitor,
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Smoothness,
+            audio_mode: ScreenAudioMode::None,
+        };
+        match X11ScreenCapture::open(&bad_cfg) {
+            Err(MediaEngineError::InvalidArgument(_)) => {}
+            Ok(_) => panic!("expected InvalidArgument for garbage source_id, got Ok"),
+            Err(other) => {
+                panic!("expected InvalidArgument for garbage source_id, got Err({other:?})")
+            }
+        }
     }
 }

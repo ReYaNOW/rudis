@@ -1343,6 +1343,115 @@ mod tests {
         }
     }
 
+    const LIB_MOCK_WORKER_SRC: &str = r#"
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+fn main() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let cfg_path: PathBuf = exe.with_extension("cfg");
+    let cfg_text = std::fs::read_to_string(&cfg_path).expect("read mock worker cfg");
+    let mut log_path = String::new();
+    for raw in cfg_text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once('=')
+            && k == "log"
+        {
+            log_path = v.to_string();
+        }
+    }
+
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{{\"event\":\"ready\"}}");
+    let _ = stdout.flush();
+    drop(stdout);
+
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if !log_path.is_empty()
+            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path)
+        {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+        if line.contains("\"cmd\":\"leave\"") {
+            break;
+        }
+    }
+}
+"#;
+
+    fn compile_lib_mock_worker_once() -> &'static std::path::Path {
+        static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        TEMPLATE
+            .get_or_init(|| {
+                let tag = format!("{}-{}", std::process::id(), Uuid::new_v4());
+                let src_path =
+                    std::env::temp_dir().join(format!("rudis-mock-worker-tpl-lib-{tag}.rs"));
+                let bin_path = std::env::temp_dir().join(format!(
+                    "rudis-mock-worker-tpl-lib-{tag}{}",
+                    std::env::consts::EXE_SUFFIX
+                ));
+                std::fs::write(&src_path, LIB_MOCK_WORKER_SRC).expect("write mock worker source");
+
+                let rustc =
+                    std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+                let mut cmd = Command::new(rustc);
+                cmd.args(["--edition=2024", "-C", "debuginfo=0"])
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&bin_path);
+                let output = rudis_platform::run_command_output(&mut cmd, Duration::from_secs(60))
+                    .expect("compile lib mock worker template with rustc");
+                let _ = std::fs::remove_file(&src_path);
+                assert!(
+                    output.status.success(),
+                    "rustc failed to compile lib mock worker: stdout={}, stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                bin_path
+            })
+            .as_path()
+    }
+
+    struct LibMockWorker {
+        bin_path: PathBuf,
+        cfg_path: PathBuf,
+        log_path: PathBuf,
+    }
+
+    impl Drop for LibMockWorker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.bin_path);
+            let _ = std::fs::remove_file(&self.cfg_path);
+            let _ = std::fs::remove_file(&self.log_path);
+        }
+    }
+
+    fn spawn_lib_mock_worker(name: &str) -> LibMockWorker {
+        let template = compile_lib_mock_worker_once();
+        let id = Uuid::new_v4();
+        let bin_path = std::env::temp_dir().join(format!(
+            "rudis-mock-{name}-{id}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let cfg_path = bin_path.with_extension("cfg");
+        let log_path = std::env::temp_dir().join(format!("rudis-mock-{name}-{id}.log"));
+        std::fs::copy(template, &bin_path).expect("copy lib mock worker binary");
+        std::fs::write(&cfg_path, format!("log={}\n", log_path.display()))
+            .expect("write lib mock worker cfg");
+        LibMockWorker {
+            bin_path,
+            cfg_path,
+            log_path,
+        }
+    }
+
     #[tokio::test]
     async fn screen_volumes_clamped_cached_and_replayed_on_join() {
         let peer_ok = Uuid::new_v4();
@@ -1352,38 +1461,8 @@ mod tests {
         let peer_inf = Uuid::new_v4();
         let peer_unknown = Uuid::new_v4();
 
-        #[cfg(unix)]
-        struct TempFilesGuard(std::path::PathBuf, std::path::PathBuf);
-        #[cfg(unix)]
-        impl Drop for TempFilesGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-                let _ = std::fs::remove_file(&self.1);
-            }
-        }
-
-        #[cfg(unix)]
-        let (script_path, log_path, _cleanup_guard) = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let id = Uuid::new_v4();
-            let log_path = std::env::temp_dir().join(format!("rudis-t6-replay-{id}.log"));
-            let script_path = std::env::temp_dir().join(format!("rudis-t6-worker-{id}.sh"));
-            let guard = TempFilesGuard(script_path.clone(), log_path.clone());
-            let body = format!(
-                "#!/bin/sh\necho '{{\"event\":\"ready\"}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in *'\"cmd\":\"leave\"'*) exit 0 ;; esac\ndone\n",
-                log_path.display()
-            );
-            std::fs::write(&script_path, body).expect("write mock worker script");
-            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod mock worker");
-            (script_path, log_path, guard)
-        };
-
-        #[cfg(unix)]
-        let engine = LiveKitMediaEngine::with_worker_binary(script_path.clone());
-        #[cfg(not(unix))]
-        let engine = LiveKitMediaEngine::new();
+        let mock = spawn_lib_mock_worker("t6-replay");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
 
         engine
             .set_screen_share_volume(peer_ok, 1.5)
@@ -1408,50 +1487,47 @@ mod tests {
         assert_eq!(engine.screen_volume(peer_inf), 1.0);
         assert_eq!(engine.screen_volume(peer_unknown), 1.0);
 
-        #[cfg(unix)]
-        {
-            engine
-                .join_room(JoinParams {
-                    url: "wss://example.invalid".to_string(),
-                    token: "test-token".to_string(),
-                    local_user_id: Uuid::new_v4(),
-                    with_video: false,
-                    audio_in: None,
-                    audio_out: None,
-                    camera: None,
-                })
-                .await
-                .expect("join mock worker");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let replayed = loop {
-                let mut map: HashMap<Uuid, f32> = HashMap::new();
-                if let Ok(log) = std::fs::read_to_string(&log_path) {
-                    for line in log.lines() {
-                        if let Ok(WorkerCommand::SetScreenShareVolume { user_id, gain }) =
-                            decode_json_line::<WorkerCommand>(line)
-                        {
-                            map.insert(user_id, gain);
-                        }
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "test-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+            })
+            .await
+            .expect("join mock worker");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let replayed = loop {
+            let mut map: HashMap<Uuid, f32> = HashMap::new();
+            if let Ok(log) = std::fs::read_to_string(&mock.log_path) {
+                for line in log.lines() {
+                    if let Ok(WorkerCommand::SetScreenShareVolume { user_id, gain }) =
+                        decode_json_line::<WorkerCommand>(line)
+                    {
+                        map.insert(user_id, gain);
                     }
                 }
-                if map.len() >= 5 {
-                    break map;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for mock worker to log 5 replayed screen volumes (got {})",
-                    map.len()
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
-            engine.leave_room().await.expect("leave mock worker");
+            }
+            if map.len() >= 5 {
+                break map;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mock worker to log 5 replayed screen volumes (got {})",
+                map.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        engine.leave_room().await.expect("leave mock worker");
 
-            assert_eq!(replayed.get(&peer_ok), Some(&1.5));
-            assert_eq!(replayed.get(&peer_neg), Some(&0.0));
-            assert_eq!(replayed.get(&peer_hi), Some(&2.0));
-            assert_eq!(replayed.get(&peer_nan), Some(&1.0));
-            assert_eq!(replayed.get(&peer_inf), Some(&1.0));
-        }
+        assert_eq!(replayed.get(&peer_ok), Some(&1.5));
+        assert_eq!(replayed.get(&peer_neg), Some(&0.0));
+        assert_eq!(replayed.get(&peer_hi), Some(&2.0));
+        assert_eq!(replayed.get(&peer_nan), Some(&1.0));
+        assert_eq!(replayed.get(&peer_inf), Some(&1.0));
     }
 
     #[test]
@@ -1587,32 +1663,10 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn pre_join_ptt_and_mute_state_are_sent_in_join_command() {
-        use std::os::unix::fs::PermissionsExt;
-
-        struct TempFilesGuard(std::path::PathBuf, std::path::PathBuf);
-        impl Drop for TempFilesGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-                let _ = std::fs::remove_file(&self.1);
-            }
-        }
-
-        let id = Uuid::new_v4();
-        let log_path = std::env::temp_dir().join(format!("rudis-fr2-join-{id}.log"));
-        let script_path = std::env::temp_dir().join(format!("rudis-fr2-worker-{id}.sh"));
-        let _cleanup_guard = TempFilesGuard(script_path.clone(), log_path.clone());
-        let body = format!(
-            "#!/bin/sh\necho '{{\"event\":\"ready\"}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in *'\"cmd\":\"leave\"'*) exit 0 ;; esac\ndone\n",
-            log_path.display()
-        );
-        std::fs::write(&script_path, body).expect("write mock worker script");
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod mock worker");
-
-        let engine = LiveKitMediaEngine::with_worker_binary(script_path);
+        let mock = spawn_lib_mock_worker("fr2-join");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
         engine
             .set_voice_mode(VoiceMode::PushToTalk { active: false })
             .expect("cache pre-join ptt");
@@ -1630,9 +1684,9 @@ mod tests {
             })
             .await
             .expect("join mock worker");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let log = loop {
-            if let Ok(content) = std::fs::read_to_string(&log_path)
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path)
                 && !content.trim().is_empty()
             {
                 break content;
@@ -1641,7 +1695,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "timed out waiting for first join command log"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
         engine.leave_room().await.expect("leave mock worker");
 
@@ -1663,7 +1717,7 @@ mod tests {
         }
 
         // Also verify a stale PushToTalk { active: true } before join is reset to active: false.
-        let _ = std::fs::write(&log_path, "");
+        let _ = std::fs::write(&mock.log_path, "");
         engine
             .set_voice_mode(VoiceMode::PushToTalk { active: true })
             .expect("cache active ptt before join");
@@ -1679,9 +1733,9 @@ mod tests {
             })
             .await
             .expect("second join mock worker");
-        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
         let log2 = loop {
-            if let Ok(content) = std::fs::read_to_string(&log_path)
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path)
                 && !content.trim().is_empty()
             {
                 break content;
@@ -1690,7 +1744,7 @@ mod tests {
                 std::time::Instant::now() < deadline2,
                 "timed out waiting for second join command log"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
         engine.leave_room().await.expect("second leave mock worker");
 

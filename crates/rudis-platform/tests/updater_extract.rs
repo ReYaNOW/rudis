@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rudis_platform::spawn_detached_with_stdin;
 use rudis_platform::updater::{
     ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, MACHO_CPU_TYPE_X86_64,
@@ -11,9 +11,9 @@ use rudis_platform::updater::{
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::{Command, Stdio};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::{Duration, Instant};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -119,19 +119,37 @@ fn make_macho_fat64_be(cputypes: &[u32]) -> Vec<u8> {
     bytes
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn spawn_detached_with_stdin_receives_pipe_eof() {
     let tmp = TempDirGuard::new("rudis-detached-eof");
     let marker = tmp.path().join("eof-received");
     let (read_end, write_end) = std::io::pipe().expect("create anonymous pipe");
 
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(r#"cat >/dev/null && printf done > "$1""#)
-        .arg("rudis-detached-test")
-        .arg(&marker);
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(r#"cat >/dev/null && printf done > "$1""#)
+            .arg("rudis-detached-test")
+            .arg(&marker);
+        command
+    };
+
+    #[cfg(windows)]
+    let mut command = {
+        let script = concat!(
+            "@echo off\r\n",
+            "findstr \".\" > nul\r\n",
+            "echo done> eof-received.tmp\r\n",
+            "move /Y eof-received.tmp eof-received >nul\r\n",
+        );
+        fs::write(tmp.path().join("helper.cmd"), script).expect("write helper.cmd");
+        let mut command = Command::new("cmd.exe");
+        command.current_dir(tmp.path()).args(["/C", "helper.cmd"]);
+        command
+    };
 
     let pid =
         spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
@@ -140,12 +158,14 @@ fn spawn_detached_with_stdin_receives_pipe_eof() {
     // Closing the write end delivers EOF to the detached child's stdin.
     drop(write_end);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !marker.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(
-        fs::read_to_string(&marker).expect("marker written after EOF"),
+        fs::read_to_string(&marker)
+            .expect("marker written after EOF")
+            .trim(),
         "done"
     );
 }

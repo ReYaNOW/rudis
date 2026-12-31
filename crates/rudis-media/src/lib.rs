@@ -131,157 +131,12 @@ pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_path(ext: &str) -> std::path::PathBuf {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "rudis-media-test-{}-{}.{ext}",
-            std::process::id(),
-            id
-        ))
-    }
-
-    fn write_ppm(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-        out.extend_from_slice(rgb);
-        out
-    }
-
-    fn write_pam_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-        let mut out =
-            format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
-                .into_bytes();
-        out.extend_from_slice(rgba);
-        out
-    }
-
-    fn encode_with_cjxl(
-        input_bytes: &[u8],
-        input_ext: &str,
-        extra_args: &[&str],
-    ) -> Option<Vec<u8>> {
-        let in_path = temp_path(input_ext);
-        let out_path = temp_path("jxl");
-        std::fs::write(&in_path, input_bytes).expect("write temp input");
-        let mut cmd = Command::new("cjxl");
-        cmd.args(extra_args).arg(&in_path).arg(&out_path);
-        let status = match rudis_platform::run_command_output(
-            &mut cmd,
-            std::time::Duration::from_secs(30),
-        ) {
-            Ok(output) => output.status,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = std::fs::remove_file(&in_path);
-                eprintln!("skipping test: cjxl binary not found in PATH");
-                return None;
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&in_path);
-                panic!("run cjxl: {e}");
-            }
-        };
-        let _ = std::fs::remove_file(&in_path);
-        assert!(status.success(), "cjxl failed with {status}");
-        let jxl = std::fs::read(&out_path).expect("read jxl output");
-        let _ = std::fs::remove_file(&out_path);
-        Some(jxl)
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
-
-    fn adler32(data: &[u8]) -> u32 {
-        let mut s1 = 1u32;
-        let mut s2 = 0u32;
-        for &b in data {
-            s1 = (s1 + b as u32) % 65521;
-            s2 = (s2 + s1) % 65521;
-        }
-        (s2 << 16) | s1
-    }
-
-    fn png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + payload.len());
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(chunk_type);
-        out.extend_from_slice(payload);
-        let crc = crc32(&out[4..]);
-        out.extend_from_slice(&crc.to_be_bytes());
-        out
-    }
-
-    /// Minimal uncompressed RGB PNG with an optional EXIF orientation tag (1..=8).
-    fn write_png_rgb_with_orientation(
-        w: u32,
-        h: u32,
-        rgb: &[u8],
-        orientation: Option<u16>,
-    ) -> Vec<u8> {
-        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&w.to_be_bytes());
-        ihdr.extend_from_slice(&h.to_be_bytes());
-        ihdr.push(8); // bit depth
-        ihdr.push(2); // color type RGB
-        ihdr.push(0); // compression
-        ihdr.push(0); // filter
-        ihdr.push(0); // interlace
-        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-
-        if let Some(orient) = orientation {
-            let mut exif = Vec::new();
-            exif.extend_from_slice(b"II"); // little-endian TIFF
-            exif.extend_from_slice(&42u16.to_le_bytes());
-            exif.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
-            exif.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
-            exif.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
-            exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
-            exif.extend_from_slice(&1u32.to_le_bytes()); // count = 1
-            exif.extend_from_slice(&orient.to_le_bytes());
-            exif.extend_from_slice(&0u16.to_le_bytes());
-            exif.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-            out.extend_from_slice(&png_chunk(b"eXIf", &exif));
-        }
-
-        // Raw scanlines (filter byte 0 + RGB row)
-        let row_bytes = (w as usize) * 3;
-        let mut raw = Vec::with_capacity((row_bytes + 1) * (h as usize));
-        for y in 0..h as usize {
-            raw.push(0);
-            raw.extend_from_slice(&rgb[y * row_bytes..(y + 1) * row_bytes]);
-        }
-
-        // Zlib wrapper with stored (uncompressed) deflate blocks
-        let mut zlib = vec![0x78, 0x01];
-        let mut pos = 0;
-        while pos < raw.len() {
-            let chunk_len = (raw.len() - pos).min(65535);
-            let is_last = pos + chunk_len == raw.len();
-            zlib.push(if is_last { 0x01 } else { 0x00 });
-            let len16 = chunk_len as u16;
-            zlib.extend_from_slice(&len16.to_le_bytes());
-            zlib.extend_from_slice(&(!len16).to_le_bytes());
-            zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
-            pos += chunk_len;
-        }
-        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-        out.extend_from_slice(&png_chunk(b"IDAT", &zlib));
-        out.extend_from_slice(&png_chunk(b"IEND", &[]));
-        out
-    }
+    const OPAQUE_JXL: &[u8] = include_bytes!("fixtures/opaque_16x16.jxl");
+    const ALPHA_JXL: &[u8] = include_bytes!("fixtures/alpha_16x16.jxl");
+    const EXIF_ORIENT6_JXL: &[u8] = include_bytes!("fixtures/exif_orient6_64x32.jxl");
+    #[cfg(feature = "toc")]
+    const PROGRESSIVE_JXL: &[u8] = include_bytes!("fixtures/progressive_preview.jxl");
 
     /// Build a minimal bare JXL codestream header with arbitrary width/height (<= 8192).
     fn craft_jxl_header_with_size(w: u32, h: u32) -> Vec<u8> {
@@ -382,48 +237,23 @@ mod tests {
     #[cfg(feature = "toc")]
     #[test]
     fn jxl_partial_prefix_and_tail_upgrade() {
-        // Negative cases for find_preview_prefix (do not require cjxl)
+        // Negative cases for find_preview_prefix
         assert_eq!(find_preview_prefix(&[]), None);
         assert_eq!(find_preview_prefix(b"not a jxl"), None);
 
-        // Generate a textured 640x480 RGB image so cjxl output is > 16 KiB and exercises TOC prefix.
-        let (w, h) = (640u32, 480u32);
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        let mut state = 0x1234_5678u32;
-        for y in 0..h {
-            for x in 0..w {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                let noise = (state >> 24) as u8;
-                let r = ((x * 255 / w) as u8).saturating_add(noise / 3);
-                let g = ((y * 255 / h) as u8).saturating_add((noise >> 1) / 3);
-                let b = (((x ^ y) & 0xFF) as u8).saturating_add(noise / 4);
-                rgb.extend_from_slice(&[r, g, b]);
-            }
-        }
-        let ppm = write_ppm(w, h, &rgb);
-        let Some(jxl) = encode_with_cjxl(
-            &ppm,
-            "ppm",
-            &[
-                "-d",
-                "1.5",
-                "-e",
-                "5",
-                "--progressive_ac",
-                "--progressive_dc=1",
-                "--container=0",
-            ],
-        ) else {
-            return;
-        };
-        assert!(is_jxl_magic(&jxl));
+        // Small file branch (<= 16 KiB) returns the full file length.
+        assert_eq!(find_preview_prefix(OPAQUE_JXL), Some(OPAQUE_JXL.len()));
+
+        let (w, h) = (320u32, 240u32);
+        let jxl = PROGRESSIVE_JXL;
+        assert!(is_jxl_magic(jxl));
         assert!(
             jxl.len() > 16 * 1024,
-            "expected cjxl output > 16 KiB to exercise partial TOC prefix, got {} bytes",
+            "expected progressive fixture > 16 KiB to exercise partial TOC prefix, got {} bytes",
             jxl.len()
         );
 
-        let prefix = find_preview_prefix(&jxl).expect("find_preview_prefix");
+        let prefix = find_preview_prefix(jxl).expect("find_preview_prefix");
         assert!(
             prefix > 0 && prefix < jxl.len(),
             "expected strict preview prefix < full file ({} bytes), got {}",
@@ -445,7 +275,7 @@ mod tests {
             "preview must have non-zero pixels"
         );
 
-        let full = decode_jxl_premul(&jxl, 1600).expect("decode full jxl");
+        let full = decode_jxl_premul(jxl, 1600).expect("decode full jxl");
         assert_eq!((full.w, full.h), (w, h));
         assert_eq!(full.rgba.len(), (w * h * 4) as usize);
         assert!(!full.has_alpha);
@@ -453,24 +283,7 @@ mod tests {
 
     #[test]
     fn jxl_orientation_transforms_dimensions() {
-        let (w, h) = (64u32, 32u32);
-        let mut rgb = vec![20u8; (w * h * 3) as usize];
-        // Paint top-left 16x16 block bright red so we can verify 90° CW rotation moves it to top-right.
-        for y in 0..16usize {
-            for x in 0..16usize {
-                let idx = (y * w as usize + x) * 3;
-                rgb[idx] = 240;
-                rgb[idx + 1] = 10;
-                rgb[idx + 2] = 10;
-            }
-        }
-        let png = write_png_rgb_with_orientation(w, h, &rgb, Some(6));
-        let Some(jxl) = encode_with_cjxl(&png, "png", &["-d", "0.5", "-e", "3", "--container=0"])
-        else {
-            return;
-        };
-
-        let decoded = decode_jxl_premul(&jxl, 1600).expect("decode oriented jxl");
+        let decoded = decode_jxl_premul(EXIF_ORIENT6_JXL, 1600).expect("decode oriented jxl");
         assert_eq!((decoded.w, decoded.h), (32, 64), "orientation 6 swaps w/h");
         // Top-right corner (x=28, y=4) should be red after 90° CW rotation.
         let tr = ((4 * decoded.w + 28) * 4) as usize;
@@ -506,40 +319,23 @@ mod tests {
 
     #[test]
     fn jxl_straight_vs_premul_and_has_alpha() {
-        let (w, h) = (64u32, 48u32);
+        let (w, h) = (16u32, 16u32);
         // 1. Opaque RGB image -> has_alpha == false
-        let rgb = vec![120u8; (w * h * 3) as usize];
-        let ppm = write_ppm(w, h, &rgb);
-        let Some(jxl_opaque) =
-            encode_with_cjxl(&ppm, "ppm", &["-d", "0.5", "-e", "3", "--container=0"])
-        else {
-            return;
-        };
-
-        let straight_op = decode_jxl_straight(&jxl_opaque, 1600).expect("opaque straight");
-        let premul_op = decode_jxl_premul(&jxl_opaque, 1600).expect("opaque premul");
+        let straight_op = decode_jxl_straight(OPAQUE_JXL, 1600).expect("opaque straight");
+        let premul_op = decode_jxl_premul(OPAQUE_JXL, 1600).expect("opaque premul");
+        assert_eq!((straight_op.w, straight_op.h), (w, h));
         assert!(!straight_op.has_alpha);
         assert!(!premul_op.has_alpha);
         assert_eq!(straight_op.rgba, premul_op.rgba);
 
         // 2. Semi-transparent RGBA image -> has_alpha == true and straight != premul
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for _ in 0..(w * h) {
-            rgba.extend_from_slice(&[240, 80, 40, 128]);
-        }
-        let pam = write_pam_rgba(w, h, &rgba);
-        let Some(jxl_alpha) =
-            encode_with_cjxl(&pam, "pam", &["-d", "0.0", "-e", "3", "--container=0"])
-        else {
-            return;
-        };
-
-        let straight = decode_jxl_straight(&jxl_alpha, 1600).expect("alpha straight");
-        let premul = decode_jxl_premul(&jxl_alpha, 1600).expect("alpha premul");
+        let straight = decode_jxl_straight(ALPHA_JXL, 1600).expect("alpha straight");
+        let premul = decode_jxl_premul(ALPHA_JXL, 1600).expect("alpha premul");
+        assert_eq!((straight.w, straight.h), (w, h));
         assert!(straight.has_alpha);
         assert!(premul.has_alpha);
 
-        // Center pixel in straight RGBA should be near (240, 80, 40, 128), so r > a.
+        // Center pixel (8, 8) in straight RGBA should be near (240, 80, 40, 128), so r > a.
         let mid = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert!(
             straight.rgba[mid] > 200 && straight.rgba[mid + 3] < 160,

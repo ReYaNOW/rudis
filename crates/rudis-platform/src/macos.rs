@@ -38,6 +38,8 @@ unsafe extern "C" {
     ) -> c_int;
     fn SecKeychainItemDelete(item_ref: SecKeychainItemRef) -> c_int;
     fn SecKeychainItemFreeContent(attr_list: *const c_void, data: *mut c_void) -> c_int;
+    #[cfg(test)]
+    fn SecKeychainSetUserInteractionAllowed(state: u8) -> c_int;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -285,6 +287,24 @@ pub(crate) fn reveal_path(path: &Path, always_select: bool) -> io::Result<Child>
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    struct KeychainCleanup {
+        purpose: String,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for KeychainCleanup {
+        fn drop(&mut self) {
+            let _ = delete_keychain_secret(&self.purpose);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_locked_keychain_error(error: &io::Error) -> bool {
+        let message = error.to_string();
+        message.contains("-25308") || message.contains("-25293")
+    }
+
     #[test]
     fn macos_reveal_args_selects_bundles_when_always_select_is_set() {
         let dir =
@@ -300,5 +320,56 @@ mod tests {
             vec![app.as_os_str().to_os_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_roundtrip_overwrite_and_delete() {
+        unsafe {
+            let _ = SecKeychainSetUserInteractionAllowed(0);
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let purpose = format!("rudis-test-{}-{nanos}", std::process::id());
+        let _cleanup = KeychainCleanup {
+            purpose: purpose.clone(),
+        };
+
+        let first = b"initial-keychain-secret-\x00\xff";
+        let second = b"updated-keychain-secret-\x01\xfe";
+        let strict = std::env::var_os("RUDIS_TEST_MACOS_KEYCHAIN").is_some();
+
+        if let Err(error) = store_keychain_secret(&purpose, first) {
+            if !strict && is_locked_keychain_error(&error) {
+                eprintln!("skipping macOS keychain test on locked keychain: {error}");
+                return;
+            }
+            panic!("store_keychain_secret failed: {error}");
+        }
+
+        assert_eq!(load_keychain_secret(&purpose).unwrap(), first);
+
+        store_keychain_secret(&purpose, second).unwrap();
+        assert_eq!(load_keychain_secret(&purpose).unwrap(), second);
+
+        delete_keychain_secret(&purpose).unwrap();
+        let missing = load_keychain_secret(&purpose)
+            .expect_err("deleted keychain secret must report NotFound");
+        assert!(
+            is_keychain_item_not_found(&missing),
+            "expected keychain NotFound error, got {missing:?}"
+        );
+
+        delete_keychain_secret(&purpose).expect("deleting an absent keychain item must succeed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_rss_reports_nonzero_memory() {
+        let kb = current_process_memory_kb().expect("macOS process memory must be available");
+        assert!(kb > 0, "expected non-zero resident memory, got {kb} KiB");
     }
 }

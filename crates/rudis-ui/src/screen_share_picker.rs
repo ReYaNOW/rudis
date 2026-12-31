@@ -950,3 +950,40 @@ fn build_window_app_audio(
 pub(crate) fn srect(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Rect {
     snap_rect(Rect::new(x, y, w, h), scale)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, default_system_audio_excludes_self_for};
+
+    #[test]
+    fn default_system_audio_excludes_self_policy() {
+        // Linux does not guarantee self-audio exclusion on system loopback.
+        assert!(!default_system_audio_excludes_self_for(true, None));
+        assert!(!default_system_audio_excludes_self_for(true, Some(22_621)));
+
+        // Windows requires build >= 20348 (unknown build maps to Some(0) in host lookup).
+        assert!(!default_system_audio_excludes_self_for(false, Some(0)));
+        assert!(!default_system_audio_excludes_self_for(false, Some(19_041)));
+        assert!(!default_system_audio_excludes_self_for(
+            false,
+            Some(WINDOWS_PROCESS_LOOPBACK_MIN_BUILD - 1)
+        ));
+        assert!(default_system_audio_excludes_self_for(
+            false,
+            Some(WINDOWS_PROCESS_LOOPBACK_MIN_BUILD)
+        ));
+        assert!(default_system_audio_excludes_self_for(false, Some(22_621)));
+
+        // macOS (`os_is_linux = false, windows_build = None`) excludes self via ScreenCaptureKit.
+        assert!(default_system_audio_excludes_self_for(false, None));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_build_number_returns_valid_modern_build() {
+        let Some(build) = super::windows_build_number() else {
+            panic!("RtlGetVersion returned None on Windows");
+        };
+        assert!(build >= 19_041, "unexpected Windows build: {build}");
+    }
+}

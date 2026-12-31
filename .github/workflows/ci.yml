@@ -53,7 +53,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
             libpipewire-0.3-dev libspa-0.2-dev \
-            libssl-dev libdbus-1-dev
+            libssl-dev libdbus-1-dev xvfb xauth
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 21
@@ -90,6 +90,12 @@ jobs:
 
       - name: Run workspace tests
         run: make test
+
+      - name: Linux X11 screen capture test under Xvfb
+        run: xvfb-run -a -s "-screen 0 1280x720x24" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 cargo test -p rudis-rtc --lib screen_capture::linux_x11
+
+      - name: Run rudis-media progressive JXL TOC tests
+        run: cargo test -p rudis-media --features toc
 
       - name: Run server DB integration tests
         run: make test-server-db
@@ -144,8 +150,44 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
+      - name: Setup temporary unlocked macOS keychain
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${{ runner.temp }}/rudis-ci.keychain-db"
+          KEYCHAIN_PASS="rudis-ci-temp-keychain"
+          echo "RUDIS_CI_MACOS_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || rm -f "$KEYCHAIN_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          KEYCHAINS=("$KEYCHAIN_PATH")
+          while IFS= read -r line; do
+            cleaned="${line#"${line%%[![:space:]]*}"}"
+            cleaned="${cleaned%\"}"
+            cleaned="${cleaned#\"}"
+            if [[ -n "$cleaned" && "$cleaned" != "$KEYCHAIN_PATH" ]]; then
+              KEYCHAINS+=("$cleaned")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAINS[@]}"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          echo "RUDIS_TEST_MACOS_KEYCHAIN=1" >> "$GITHUB_ENV"
+
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Run rudis-media progressive JXL TOC tests
+        run: cargo test -p rudis-media --features toc
+
+      - name: Cleanup temporary macOS keychain
+        if: always() && matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          KEYCHAIN_PATH="${RUDIS_CI_MACOS_KEYCHAIN:-${{ runner.temp }}/rudis-ci.keychain-db}"
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || rm -f "$KEYCHAIN_PATH" || true
+          security default-keychain -s login.keychain-db || true
 
       - name: Self-test Windows packaging script
         if: matrix.os == 'windows-latest'

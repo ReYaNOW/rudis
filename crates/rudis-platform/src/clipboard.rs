@@ -335,3 +335,129 @@ mod png_encode_tests {
         assert_eq!(backend_calls, 3);
     }
 }
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+mod system_clipboard_tests {
+    use super::{Clipboard, ClipboardBackend};
+
+    /// Verifies lazy `Clipboard::deferred_system()` initialization and UTF-8
+    /// (ASCII + Cyrillic) roundtrip against the native OS clipboard.
+    ///
+    /// Note: assumes an interactive desktop/pasteboard session (standard on
+    /// desktop machines and GitHub Actions `windows-latest` / `macos-latest`
+    /// runners; non-interactive Windows Session 0 services or non-Aqua macOS
+    /// daemons have no accessible clipboard/pasteboard).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn system_clipboard_deferred_roundtrip_text() {
+        let mut clipboard = Clipboard::deferred_system();
+        assert!(!clipboard.is_in_memory());
+        assert!(clipboard.in_memory_text().is_none());
+        assert!(matches!(clipboard.backend, ClipboardBackend::Deferred));
+
+        let expected = format!("rudis-clip-test-привет-{}", std::process::id());
+        clipboard
+            .set_text(expected.clone())
+            .expect("system clipboard set_text should succeed on Windows/macOS");
+        assert!(matches!(clipboard.backend, ClipboardBackend::System(_)));
+
+        let actual = clipboard
+            .get_text()
+            .expect("system clipboard get_text should succeed on Windows/macOS");
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_deferred_clipboard_roundtrip_or_headless_error() {
+        use std::time::{Duration, Instant};
+
+        use super::ClipboardError;
+
+        let mut clipboard = Clipboard::deferred_system();
+        assert!(!clipboard.is_in_memory());
+        assert!(clipboard.in_memory_text().is_none());
+        assert!(matches!(clipboard.backend, ClipboardBackend::Deferred));
+
+        let payload = format!("rudis-clip-test-привет-{}", std::process::id());
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let start = Instant::now();
+
+        if !has_display {
+            let set_err = clipboard
+                .set_text(payload.clone())
+                .expect_err("headless Linux without display should fail set_text");
+            assert!(
+                matches!(
+                    set_err,
+                    ClipboardError::NotSupported | ClipboardError::Backend(_)
+                ),
+                "unexpected headless set_text error: {set_err:?}"
+            );
+            assert!(
+                matches!(clipboard.backend, ClipboardBackend::Unavailable),
+                "failed deferred init should transition backend to Unavailable"
+            );
+
+            let get_err = clipboard
+                .get_text()
+                .expect_err("headless Linux without display should fail get_text");
+            assert!(
+                matches!(
+                    get_err,
+                    ClipboardError::NotSupported | ClipboardError::Backend(_)
+                ),
+                "unexpected headless get_text error: {get_err:?}"
+            );
+
+            let repeat_err = clipboard
+                .set_text(payload)
+                .expect_err("repeated set_text on unavailable backend should keep failing cleanly");
+            assert!(
+                matches!(
+                    repeat_err,
+                    ClipboardError::NotSupported | ClipboardError::Backend(_)
+                ),
+                "unexpected repeated headless set_text error: {repeat_err:?}"
+            );
+        } else {
+            match clipboard.set_text(payload.clone()) {
+                Ok(()) => {
+                    assert!(matches!(clipboard.backend, ClipboardBackend::System(_)));
+                    match clipboard.get_text() {
+                        Ok(actual) => assert_eq!(actual, payload),
+                        Err(
+                            ClipboardError::ContentNotAvailable
+                            | ClipboardError::NotSupported
+                            | ClipboardError::Backend(_),
+                        ) => {}
+                    }
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(
+                            err,
+                            ClipboardError::NotSupported | ClipboardError::Backend(_)
+                        ),
+                        "unexpected Linux display set_text error: {err:?}"
+                    );
+                    if matches!(clipboard.backend, ClipboardBackend::Unavailable) {
+                        assert_eq!(clipboard.get_text(), Err(ClipboardError::NotSupported));
+                    } else {
+                        let _ = clipboard.get_text();
+                    }
+                }
+            }
+        }
+
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "Linux deferred clipboard test should finish promptly, took {:?}",
+            start.elapsed()
+        );
+    }
+}

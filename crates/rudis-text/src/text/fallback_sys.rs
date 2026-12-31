@@ -120,3 +120,71 @@ fn candidate_paths() -> Vec<PathBuf> {
 fn candidate_paths() -> Vec<PathBuf> {
     Vec::new()
 }
+
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_system_fallback_finds_segoeui_and_loads_font() {
+        let mut sys = SystemFallbackFonts::new();
+        assert!(!sys.is_empty(), "expected Windows system fallback fonts");
+        assert!(
+            sys.paths().iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("segoeui.ttf"))
+            }),
+            "expected segoeui.ttf in Windows fallback paths: {:?}",
+            sys.paths()
+        );
+        let font = sys.load(0).expect("load first Windows fallback font");
+        assert!(!font.bytes().is_empty());
+        assert!(
+            FontRef::from_index(font.bytes(), 0).is_some(),
+            "loaded Windows fallback font must parse"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_fallback_finds_helvetica_and_loads_font() {
+        let mut sys = SystemFallbackFonts::new();
+        assert!(!sys.is_empty(), "expected macOS system fallback fonts");
+        assert!(
+            sys.paths().iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "Helvetica.ttc")
+            }),
+            "expected Helvetica.ttc in macOS fallback paths: {:?}",
+            sys.paths()
+        );
+        let font = sys.load(0).expect("load first macOS fallback font");
+        assert!(!font.bytes().is_empty());
+        assert!(
+            FontRef::from_index(font.bytes(), 0).is_some(),
+            "loaded macOS fallback font must parse"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_fallback_finds_installed_font_and_loads() {
+        let mut sys = SystemFallbackFonts::new();
+        assert!(
+            !sys.is_empty(),
+            "expected installed Linux system fallback fonts"
+        );
+        let font = sys.load(0).expect("load first Linux fallback font");
+        assert!(!font.bytes().is_empty());
+        assert!(
+            FontRef::from_index(font.bytes(), 0).is_some(),
+            "loaded Linux fallback font must parse"
+        );
+    }
+}

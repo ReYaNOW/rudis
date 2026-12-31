@@ -335,3 +335,55 @@ fn system_emoji_candidates() -> Vec<PathBuf> {
 fn system_emoji_candidates() -> Vec<PathBuf> {
     Vec::new()
 }
+
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    fn assert_system_emoji_renders(raster: &mut BitmapEmojiRaster, cluster: &str) {
+        assert!(
+            !raster.has_bundled(cluster),
+            "{cluster:?} should exercise system emoji fallback"
+        );
+        let bmp = raster
+            .raster(cluster, 32)
+            .unwrap_or_else(|| panic!("system emoji font must rasterize {cluster:?}"));
+        assert!(bmp.w > 0 && bmp.h > 0, "empty bitmap dims for {cluster:?}");
+        assert_eq!(
+            bmp.rgba_premul.len(),
+            (bmp.w as usize) * (bmp.h as usize) * 4
+        );
+        assert!(
+            bmp.rgba_premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
+            "transparent system emoji bitmap for {cluster:?}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_system_emoji_font_present_and_renders_non_bundled_and_zwj() {
+        let font = system_emoji_font().expect("Windows seguiemj.ttf must be loaded");
+        assert!(!font.is_empty());
+        assert!(FontRef::from_index(font, 0).is_some());
+
+        let mut raster = BitmapEmojiRaster::new();
+        assert_system_emoji_renders(&mut raster, "🦄");
+        assert_system_emoji_renders(&mut raster, "👩\u{200D}💻");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_emoji_font_present_and_renders_non_bundled_and_zwj() {
+        let font = system_emoji_font().expect("macOS Apple Color Emoji.ttc must be loaded");
+        assert!(!font.is_empty());
+        assert!(FontRef::from_index(font, 0).is_some());
+
+        let mut raster = BitmapEmojiRaster::new();
+        assert_system_emoji_renders(&mut raster, "🦄");
+        assert_system_emoji_renders(&mut raster, "👩\u{200D}💻");
+    }
+}

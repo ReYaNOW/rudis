@@ -191,6 +191,135 @@ fn classify_stream_stop(accept_video: bool, accept_audio: bool, detail: &str) ->
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn convert_bgra_to_rgba_rows(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let Some(row_bytes) = width.checked_mul(4) else {
+        dst.clear();
+        return false;
+    };
+    if width == 0 || height == 0 || src_stride < row_bytes {
+        dst.clear();
+        return false;
+    }
+    let Some(required_src) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|offset| offset.checked_add(row_bytes))
+    else {
+        dst.clear();
+        return false;
+    };
+    if src.len() < required_src {
+        dst.clear();
+        return false;
+    }
+    let Some(total_bytes) = row_bytes.checked_mul(height) else {
+        dst.clear();
+        return false;
+    };
+    dst.resize(total_bytes, 0);
+    for y in 0..height {
+        let src_start = y * src_stride;
+        let src_row = &src[src_start..src_start + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn f32_to_i16(sample: f32) -> i16 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_pcm_buffers_to_mono_i16(
+    buffers: &[&[u8]],
+    is_float: bool,
+    is_non_interleaved: bool,
+    channels: usize,
+) -> Vec<i16> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    let Some(&buf0) = buffers.first() else {
+        return Vec::new();
+    };
+    let read_f32 = |b: &[u8; 4]| f32::from_ne_bytes(*b);
+    let read_i16 = |b: &[u8; 2]| i16::from_ne_bytes(*b);
+
+    if is_float && is_non_interleaved {
+        if let Some(&buf1) = buffers.get(1) {
+            return buf0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(buf1.as_chunks::<4>().0)
+                .map(|(l, r)| f32_to_i16(0.5 * (read_f32(l) + read_f32(r))))
+                .collect();
+        }
+        return buf0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32_to_i16(read_f32(b)))
+            .collect();
+    }
+    if is_float {
+        let floats: Vec<f32> = buf0.as_chunks::<4>().0.iter().map(read_f32).collect();
+        if channels == 1 {
+            return floats.into_iter().map(f32_to_i16).collect();
+        }
+        return floats
+            .chunks_exact(channels)
+            .map(|f| f32_to_i16(0.5 * (f[0] + f[1])))
+            .collect();
+    }
+    if is_non_interleaved {
+        if let Some(&buf1) = buffers.get(1) {
+            return buf0
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(buf1.as_chunks::<2>().0)
+                .map(|(l, r)| ((i32::from(read_i16(l)) + i32::from(read_i16(r))) / 2) as i16)
+                .collect();
+        }
+        return buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
+    }
+    let samples: Vec<i16> = buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
+    if channels == 1 {
+        return samples;
+    }
+    if channels == 2 {
+        let mut mono = Vec::with_capacity(samples.len() / 2);
+        crate::screen_capture::downmix_stereo_to_mono_i16(&samples, &mut mono);
+        return mono;
+    }
+    samples
+        .chunks_exact(channels)
+        .map(|f| ((i32::from(f[0]) + i32::from(f[1])) / 2) as i16)
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
@@ -223,10 +352,11 @@ mod imp {
     use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
     use crate::screen_capture::{
         CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
-        downmix_stereo_to_mono_i16, fit_even_dimensions, target_bounding_box,
+        fit_even_dimensions, target_bounding_box,
     };
 
     const TCC_PERMISSION_ERROR: &str = "Нет разрешения на запись экрана (macOS Screen Recording). Откройте Системные настройки → Конфиденциальность и безопасность → Запись экрана и разрешите доступ Rudis.";
+    const SC_STREAM_ERROR_USER_DECLINED: NSInteger = -3801;
     const BGRA_PIXEL_FORMAT: u32 = 0x4247_5241; // kCVPixelFormatType_32BGRA ('BGRA')
     const K_CVPIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
     const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
@@ -358,9 +488,10 @@ mod imp {
         }
     }
 
-    fn classify_tcc_error(err: &str) -> MediaEngineError {
+    fn classify_tcc_error(code: Option<NSInteger>, err: &str) -> MediaEngineError {
         let lower = err.to_ascii_lowercase();
-        if lower.contains("declined")
+        if code == Some(SC_STREAM_ERROR_USER_DECLINED)
+            || lower.contains("declined")
             || lower.contains("permission")
             || lower.contains("tcc")
             || lower.contains("not authorized")
@@ -381,18 +512,22 @@ mod imp {
             )));
         }
 
-        let (tx, rx) = sync_channel::<Result<SendRetained<SCShareableContent>, String>>(1);
+        type ContentError = (Option<NSInteger>, String);
+        let (tx, rx) = sync_channel::<Result<SendRetained<SCShareableContent>, ContentError>>(1);
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 if !error.is_null() {
                     // SAFETY: `error` is a valid NSError pointer passed by ScreenCaptureKit.
-                    let desc = unsafe { (&*error).localizedDescription().to_string() };
-                    let _ = tx.send(Err(desc));
+                    let (code, desc) = unsafe {
+                        let err = &*error;
+                        (Some(err.code()), err.localizedDescription().to_string())
+                    };
+                    let _ = tx.send(Err((code, desc)));
                     return;
                 }
                 // SAFETY: `content` is a valid SCShareableContent pointer (or null) passed by ScreenCaptureKit.
                 let Some(retained) = (unsafe { Retained::retain(content) }) else {
-                    let _ = tx.send(Err("SCShareableContent returned nil".to_string()));
+                    let _ = tx.send(Err((None, "SCShareableContent returned nil".to_string())));
                     return;
                 };
                 let _ = tx.send(Ok(SendRetained(retained)));
@@ -410,7 +545,7 @@ mod imp {
 
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(SendRetained(content))) => Ok(content),
-            Ok(Err(desc)) => Err(classify_tcc_error(&desc)),
+            Ok(Err((code, desc))) => Err(classify_tcc_error(code, &desc)),
             Err(_) => Err(MediaEngineError::Unavailable(
                 "Таймаут перечисления источников ScreenCaptureKit".to_string(),
             )),
@@ -422,12 +557,15 @@ mod imp {
         op_name: &str,
         invoke: impl FnOnce(&DynBlock<dyn Fn(*mut NSError)>),
     ) -> Result<(), MediaEngineError> {
-        let (tx, rx) = sync_channel::<Result<(), String>>(1);
+        let (tx, rx) = sync_channel::<Result<(), (NSInteger, String)>>(1);
         let block = RcBlock::new(move |error: *mut NSError| {
             if !error.is_null() {
                 // SAFETY: `error` is a valid NSError pointer passed by ScreenCaptureKit.
-                let desc = unsafe { (&*error).localizedDescription().to_string() };
-                let _ = tx.send(Err(desc));
+                let (code, desc) = unsafe {
+                    let err = &*error;
+                    (err.code(), err.localizedDescription().to_string())
+                };
+                let _ = tx.send(Err((code, desc)));
             } else {
                 let _ = tx.send(Ok(()));
             }
@@ -435,7 +573,7 @@ mod imp {
         invoke(&block);
         match rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(desc)) => Err(classify_tcc_error(&desc)),
+            Ok(Err((code, desc))) => Err(classify_tcc_error(Some(code), &desc)),
             Err(_) => Err(MediaEngineError::OperationFailed(format!(
                 "Таймаут ScreenCaptureKit ({op_name})"
             ))),
@@ -527,13 +665,6 @@ mod imp {
         Ok(apps)
     }
 
-    fn f32_to_i16(sample: f32) -> i16 {
-        if !sample.is_finite() {
-            return 0;
-        }
-        (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
-    }
-
     fn extract_video_frame(
         sample_buffer: &CMSampleBuffer,
         started_at: Instant,
@@ -571,26 +702,12 @@ mod imp {
         if bytes_per_row < row_bytes {
             return None;
         }
-        let total_bytes = row_bytes.checked_mul(height)?;
-        let mut rgba = vec![0_u8; total_bytes];
-
-        for y in 0..height {
-            let src_offset = y.checked_mul(bytes_per_row)?;
-            // SAFETY: `base_ptr` is valid for `height * bytes_per_row` bytes while locked.
-            let src_row =
-                unsafe { std::slice::from_raw_parts(base_ptr.add(src_offset), row_bytes) };
-            let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0)
-            {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = src_px[3];
-            }
+        let src_total = height.checked_mul(bytes_per_row)?;
+        // SAFETY: `base_ptr` is valid for `height * bytes_per_row` bytes while locked.
+        let src_bytes = unsafe { std::slice::from_raw_parts(base_ptr, src_total) };
+        let mut rgba = Vec::new();
+        if !super::convert_bgra_to_rgba_rows(src_bytes, bytes_per_row, width, height, &mut rgba) {
+            return None;
         }
 
         let timestamp_us = i64::try_from(started_at.elapsed().as_micros()).unwrap_or(i64::MAX);
@@ -653,76 +770,28 @@ mod imp {
             (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0 && asbd.bits_per_channel == 32;
         let is_i16 =
             (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) == 0 && asbd.bits_per_channel == 16;
+        if !is_float && !is_i16 {
+            return Vec::new();
+        }
         let is_non_interleaved = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
         let channels = (asbd.channels_per_frame as usize).max(1);
 
-        let read_f32 = |b: &[u8; 4]| f32::from_ne_bytes(*b);
-        let read_i16 = |b: &[u8; 2]| i16::from_ne_bytes(*b);
         let Some(buf0) = buffer_bytes(&abl.buffers[0], &block_guard) else {
             return Vec::new();
         };
-
-        if is_float && is_non_interleaved {
-            if abl.number_buffers >= 2 {
-                let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
-                    return Vec::new();
-                };
-                return buf0
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(buf1.as_chunks::<4>().0)
-                    .map(|(l, r)| f32_to_i16(0.5 * (read_f32(l) + read_f32(r))))
-                    .collect();
-            }
-            return buf0
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32_to_i16(read_f32(b)))
-                .collect();
+        if is_non_interleaved && abl.number_buffers >= 2 {
+            let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
+                return Vec::new();
+            };
+            super::decode_pcm_buffers_to_mono_i16(
+                &[buf0, buf1],
+                is_float,
+                is_non_interleaved,
+                channels,
+            )
+        } else {
+            super::decode_pcm_buffers_to_mono_i16(&[buf0], is_float, is_non_interleaved, channels)
         }
-        if is_float {
-            let floats: Vec<f32> = buf0.as_chunks::<4>().0.iter().map(read_f32).collect();
-            if channels == 1 {
-                return floats.into_iter().map(f32_to_i16).collect();
-            }
-            return floats
-                .chunks_exact(channels)
-                .map(|f| f32_to_i16(0.5 * (f[0] + f[1])))
-                .collect();
-        }
-        if is_i16 && is_non_interleaved {
-            if abl.number_buffers >= 2 {
-                let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
-                    return Vec::new();
-                };
-                return buf0
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(buf1.as_chunks::<2>().0)
-                    .map(|(l, r)| ((i32::from(read_i16(l)) + i32::from(read_i16(r))) / 2) as i16)
-                    .collect();
-            }
-            return buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
-        }
-        if is_i16 {
-            let samples: Vec<i16> = buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
-            if channels == 1 {
-                return samples;
-            }
-            if channels == 2 {
-                let mut mono = Vec::with_capacity(samples.len() / 2);
-                downmix_stereo_to_mono_i16(&samples, &mut mono);
-                return mono;
-            }
-            return samples
-                .chunks_exact(channels)
-                .map(|f| ((i32::from(f[0]) + i32::from(f[1])) / 2) as i16)
-                .collect();
-        }
-        Vec::new()
     }
 
     struct SharedCaptureState {
@@ -1084,7 +1153,9 @@ mod imp {
         let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(output);
         // SAFETY: `proto` implements `SCStreamOutput` and `queue` is a valid serial queue.
         unsafe { stream.addStreamOutput_type_sampleHandlerQueue_error(proto, kind, Some(queue)) }
-            .map_err(|err| classify_tcc_error(&err.localizedDescription().to_string()))
+            .map_err(|err| {
+                classify_tcc_error(Some(err.code()), &err.localizedDescription().to_string())
+            })
     }
 
     fn update_stream_config(
@@ -1477,6 +1548,88 @@ mod imp {
             self.state.video_cond.notify_all();
         }
     }
+
+    #[cfg(test)]
+    mod macos_tests {
+        use std::time::{Duration, Instant};
+
+        use rudis_core::traits::MediaEngineError;
+
+        use super::{
+            SC_STREAM_ERROR_USER_DECLINED, TCC_PERMISSION_ERROR, audio_selectors_available,
+            classify_tcc_error, current_macos_version, list_video_sources,
+        };
+
+        #[test]
+        fn macos_classify_tcc_error_recognizes_user_declined_code() {
+            let err = classify_tcc_error(
+                Some(SC_STREAM_ERROR_USER_DECLINED),
+                "Пользователь отклонил запись экрана",
+            );
+            assert_eq!(
+                err,
+                MediaEngineError::Unavailable(TCC_PERMISSION_ERROR.to_string())
+            );
+            let other = classify_tcc_error(Some(-3802), "unexpected failure");
+            assert!(matches!(other, MediaEngineError::OperationFailed(_)));
+        }
+
+        #[test]
+        fn macos_version_and_audio_selectors_supported() {
+            let ver = current_macos_version();
+            assert!(ver.major >= 13, "expected macOS 13+, got {ver:?}");
+            assert!(ver.supports_screencapturekit());
+            assert!(ver.supports_audio());
+            assert!(audio_selectors_available());
+        }
+
+        #[test]
+        fn macos_list_video_sources_returns_valid_or_tcc_error_without_hang() {
+            let started = Instant::now();
+            let result = list_video_sources();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "list_video_sources took too long ({elapsed:?}), possible RcBlock hang"
+            );
+            let self_pid = std::process::id();
+            match result {
+                Ok(sources) => {
+                    for src in &sources {
+                        assert!(!src.id.is_empty(), "macOS source id must be non-empty");
+                        assert!(
+                            !src.title.is_empty(),
+                            "macOS source title must be non-empty"
+                        );
+                        assert!(
+                            src.width > 0 && src.height > 0,
+                            "macOS source {} has invalid dimensions {}x{}",
+                            src.id,
+                            src.width,
+                            src.height
+                        );
+                        assert_ne!(
+                            src.pid,
+                            Some(self_pid),
+                            "macOS source {} must exclude self PID {}",
+                            src.id,
+                            self_pid
+                        );
+                    }
+                }
+                Err(MediaEngineError::Unavailable(msg))
+                | Err(MediaEngineError::OperationFailed(msg)) => {
+                    assert!(
+                        !msg.trim().is_empty(),
+                        "error message from list_video_sources must be non-empty"
+                    );
+                }
+                Err(other) => {
+                    panic!("expected Ok(sources), Unavailable, or OperationFailed, got {other:?}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1484,7 +1637,26 @@ pub use imp::{MacOsScreenCapture, list_audio_app_sources, list_video_sources};
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamStopEffect, classify_stream_stop};
+    use super::{
+        StreamStopEffect, classify_stream_stop, convert_bgra_to_rgba_rows,
+        decode_pcm_buffers_to_mono_i16,
+    };
+
+    fn pack_f32(samples: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn pack_i16(samples: &[i16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_ne_bytes());
+        }
+        bytes
+    }
 
     #[test]
     fn delegate_stop_routes_video_and_helper_audio_correctly() {
@@ -1504,5 +1676,97 @@ mod tests {
             classify_stream_stop(false, false, "Stale helper stop"),
             StreamStopEffect::Ignore
         );
+    }
+
+    #[test]
+    fn convert_bgra_to_rgba_rows_handles_padded_stride_and_short_buffers() {
+        // 2x2 BGRA with 4-byte non-zero padding per row (`src_stride = 12`, `row_bytes = 8`).
+        let src = [
+            10, 20, 30, 255, 40, 50, 60, 128, 0xEE, 0xEE, 0xEE, 0xEE, // row 0 + padding
+            70, 80, 90, 64, 100, 110, 120, 0, 0xDD, 0xDD, 0xDD, 0xDD, // row 1 + padding
+        ];
+        let mut dst = vec![99_u8; 4];
+        assert!(convert_bgra_to_rgba_rows(&src, 12, 2, 2, &mut dst));
+        assert_eq!(
+            dst,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 128, // row 0 RGBA
+                90, 80, 70, 64, 120, 110, 100, 0, // row 1 RGBA
+            ]
+        );
+
+        // Short, empty, zero-dimension, and invalid-stride inputs degrade without panicking.
+        assert!(!convert_bgra_to_rgba_rows(&[], 8, 2, 2, &mut dst));
+        assert!(dst.is_empty());
+        assert!(!convert_bgra_to_rgba_rows(&src[..19], 12, 2, 2, &mut dst));
+        assert!(dst.is_empty());
+        assert!(!convert_bgra_to_rgba_rows(&src, 12, 0, 2, &mut dst));
+        assert!(!convert_bgra_to_rgba_rows(&src, 12, 2, 0, &mut dst));
+        assert!(!convert_bgra_to_rgba_rows(&src, 4, 2, 2, &mut dst));
+    }
+
+    #[test]
+    fn decode_pcm_buffers_handles_all_four_layouts_and_edge_cases() {
+        // 1. Planar f32 (stereo & mono), including NaN/Inf and +/-2.0 clamping.
+        let l_f32 = pack_f32(&[0.5, 2.0, -2.0, f32::NAN, 1.0]);
+        let r_f32 = pack_f32(&[0.5, 2.0, -2.0, 0.5, -1.0]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&l_f32, &r_f32], true, true, 2),
+            vec![16_384, 32_767, -32_767, 0, 0]
+        );
+        let mono_f32 = pack_f32(&[0.0, 1.0, -1.0, 2.0, -2.0, f32::NAN, f32::INFINITY]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&mono_f32], true, true, 1),
+            vec![0, 32_767, -32_767, 32_767, -32_767, 0, 0]
+        );
+
+        // 2. Interleaved f32 (stereo & mono).
+        let inter_f32_stereo = pack_f32(&[1.0, -1.0, 2.0, 2.0, -2.0, -2.0, f32::NAN, 0.0]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&inter_f32_stereo], true, false, 2),
+            vec![0, 32_767, -32_767, 0]
+        );
+        let inter_f32_mono = pack_f32(&[0.0, 1.0, -2.0]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&inter_f32_mono], true, false, 1),
+            vec![0, 32_767, -32_767]
+        );
+
+        // 3. Planar i16 (stereo & mono), including `i16::MIN` without overflow.
+        let l_i16 = pack_i16(&[i16::MIN, i16::MAX, 1_000, -1_000]);
+        let r_i16 = pack_i16(&[i16::MIN, i16::MAX, 3_000, 1_000]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&l_i16, &r_i16], false, true, 2),
+            vec![i16::MIN, i16::MAX, 2_000, 0]
+        );
+        let mono_i16 = pack_i16(&[i16::MIN, 0, i16::MAX]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, true, 1),
+            vec![i16::MIN, 0, i16::MAX]
+        );
+
+        // 4. Interleaved i16 (stereo & mono), including `i16::MIN` without overflow.
+        let inter_i16_stereo = pack_i16(&[i16::MIN, i16::MIN, i16::MAX, i16::MAX, 100, -100]);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&inter_i16_stereo], false, false, 2),
+            vec![i16::MIN, i16::MAX, 0]
+        );
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, false, 1),
+            vec![i16::MIN, 0, i16::MAX]
+        );
+
+        // Edge cases: empty buffers, odd/truncated byte slices, and zero channels.
+        assert!(decode_pcm_buffers_to_mono_i16(&[], true, true, 2).is_empty());
+        assert!(decode_pcm_buffers_to_mono_i16(&[&[]], false, false, 2).is_empty());
+        assert!(decode_pcm_buffers_to_mono_i16(&[&[1, 2, 3]], true, false, 1).is_empty());
+        assert!(decode_pcm_buffers_to_mono_i16(&[&[1]], false, false, 1).is_empty());
+        let mut odd_i16_stereo = pack_i16(&[200, 400]);
+        odd_i16_stereo.push(0xFF);
+        assert_eq!(
+            decode_pcm_buffers_to_mono_i16(&[&odd_i16_stereo], false, false, 2),
+            vec![300]
+        );
+        assert!(decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, false, 0).is_empty());
     }
 }

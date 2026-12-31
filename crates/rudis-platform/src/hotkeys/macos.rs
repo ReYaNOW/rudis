@@ -1307,4 +1307,169 @@ mod tests {
         );
         assert!(macos_supports_hotkey_key(PlatformHotkeyKey::Mouse5));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hotkey_backend_graceful_status_and_drop() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+
+        for iteration in 0..3usize {
+            let initial_config = PlatformHotkeysConfig {
+                push_to_talk: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyV,
+                    modifiers: PlatformModifierSet::default(),
+                }),
+                toggle_mute: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyM,
+                    modifiers: PlatformModifierSet {
+                        super_key: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+                toggle_deafen: None,
+            };
+
+            enum InitialState {
+                Active,
+                PermissionRequired,
+                Unavailable,
+            }
+
+            let mut backend = MacosHotkeyBackend::new(initial_config.clone());
+            let initial_status = backend.status();
+            let initial_state = match &initial_status {
+                PlatformHotkeyBackendStatus::PermissionRequired { reason } => {
+                    assert!(
+                        !reason.is_empty(),
+                        "PermissionRequired status should include a non-empty reason"
+                    );
+                    InitialState::PermissionRequired
+                }
+                PlatformHotkeyBackendStatus::Unavailable => {
+                    assert!(
+                        backend.worker.is_none(),
+                        "Unavailable macOS hotkey backend must not keep a worker thread"
+                    );
+                    InitialState::Unavailable
+                }
+                PlatformHotkeyBackendStatus::Active {
+                    backend: backend_name,
+                    bound_actions,
+                } => {
+                    assert_eq!(backend_name, MACOS_BACKEND_NAME);
+                    assert_eq!(bound_actions, &macos_bound_actions(&initial_config));
+                    InitialState::Active
+                }
+                other => panic!(
+                    "unexpected initial macOS hotkey backend status on iteration {iteration}: {other:?}"
+                ),
+            };
+
+            let updated_config = PlatformHotkeysConfig {
+                push_to_talk: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::Mouse4,
+                    modifiers: PlatformModifierSet::default(),
+                }),
+                toggle_mute: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyM,
+                    modifiers: PlatformModifierSet {
+                        super_key: true,
+                        shift: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+                toggle_deafen: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyD,
+                    modifiers: PlatformModifierSet {
+                        super_key: true,
+                        shift: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+            };
+            backend.update_config(updated_config.clone());
+            backend.set_paused(true);
+            backend.set_paused(false);
+            let events = backend.poll_events();
+
+            match initial_state {
+                InitialState::Active => {
+                    assert_eq!(
+                        backend.status(),
+                        PlatformHotkeyBackendStatus::Active {
+                            backend: MACOS_BACKEND_NAME.to_string(),
+                            bound_actions: macos_bound_actions(&updated_config),
+                        }
+                    );
+                    assert!(
+                        events.iter().any(|event| matches!(
+                            event,
+                            PlatformHotkeyEvent::StatusChanged(
+                                PlatformHotkeyBackendStatus::Active { bound_actions, .. }
+                            ) if bound_actions.len() == 3
+                        )),
+                        "update_config on an active macOS backend should emit StatusChanged"
+                    );
+                }
+                InitialState::PermissionRequired => {
+                    assert!(
+                        matches!(
+                            backend.status(),
+                            PlatformHotkeyBackendStatus::PermissionRequired { reason }
+                                if !reason.is_empty()
+                        ),
+                        "status should remain PermissionRequired after update_config"
+                    );
+                    assert!(events.is_empty());
+                }
+                InitialState::Unavailable => {
+                    assert_eq!(
+                        backend.status(),
+                        PlatformHotkeyBackendStatus::Unavailable,
+                        "status should remain Unavailable after update_config"
+                    );
+                    assert!(
+                        backend.worker.is_none(),
+                        "Unavailable macOS hotkey backend must still have no worker thread"
+                    );
+                    assert_eq!(
+                        events,
+                        vec![PlatformHotkeyEvent::StatusChanged(
+                            PlatformHotkeyBackendStatus::Unavailable
+                        )],
+                        "Unavailable macOS hotkey backend should only report initial Unavailable status"
+                    );
+                    assert!(
+                        backend.poll_events().is_empty(),
+                        "Unavailable macOS hotkey backend should have no further events"
+                    );
+                }
+            }
+
+            let worker = backend.worker.take();
+            drop(backend);
+
+            if let Some(worker) = worker {
+                while !worker.is_finished() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "MacosHotkeyBackend worker thread did not exit within 10s on iteration {iteration}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                worker
+                    .join()
+                    .expect("MacosHotkeyBackend worker thread should exit cleanly");
+            }
+        }
+
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "3 MacosHotkeyBackend create/update/drop cycles took {:?}",
+            start.elapsed()
+        );
+    }
 }
