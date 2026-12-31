@@ -7,6 +7,7 @@
 
 pub mod egl;
 pub mod layout_audit;
+pub mod stage2_scenes;
 pub mod telemetry_scenes;
 pub mod update_scenes;
 #[cfg(all(test, target_os = "linux"))]
