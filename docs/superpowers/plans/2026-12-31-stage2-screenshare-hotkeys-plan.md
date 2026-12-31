@@ -14,7 +14,7 @@
 ## Global Constraints
 
 - **Очередь сборок (мандат пользователя):** все команды `cargo` запускать строго через `flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo ...` (для headless/EGL добавлять `LIBGL_ALWAYS_SOFTWARE=1`).
-- **Dormant media engine:** захват экрана/звука и `rudis-media-worker` не стартуют до входа в звонок; `rudis-server` и `rudis-desktop --no-default-features` не линкуют `libpipewire`, `ashpd`, `x11rb`, `windows-capture`, `wasapi`, `objc2-screen-capture-kit`, `libwebrtc`.
+- **Dormant media engine:** захват экрана/звука и `rudis-media-worker` не стартуют до входа в звонок; `rudis-server` не зависит ни от `window`-крейтов (`winit`, `ashpd`, `x11rb`), ни от `worker`-крейтов; `rudis-desktop --no-default-features` не линкует захватные/WebRTC крейты `rudis-rtc` (`livekit`, `libwebrtc`, `libpipewire`, `windows-capture`, `wasapi`, `objc2-screen-capture-kit`).
 - **Граница платформы:** `rudis-core` не зависит от `rudis-platform`/`winit`/`glow`/`livekit`; `rudis-platform` не зависит от `rudis-core`. Никаких `std::process::Command` или `std::env::{set_var,remove_var}` вне `rudis-platform`; персистентность настроек — только атомарно через `rudis-platform`.
 - **Безопасность Rust:** ноль `.unwrap()` / `.expect()` в продакшен-коде (разрешены только в `#[cfg(test)]`); ноль `#[allow(...)]` ради обхода `clippy::all`.
 - **Пиксельная стабильность и лимит файлов:** все **новые** исходники строго `< 1500` строк; существующие файлы, уже превышающие 1500 строк до Этапа 2 (`rudis-core/src/runtime.rs`, `rudis-ui/src/lib.rs`, `rudis-ui/src/settings_modal.rs`, `rudis-headless/src/lib.rs`), не раздувать — выносить новую логику в выделенные модули (`screen_share.rs`, `pulse_linux/screen_audio.rs`, `call_panel_screen.rs`, `screen_share_picker.rs`, `settings_hotkeys_tab.rs`, `hotkeys_bridge.rs`, `stage2_scenes.rs`). Никаких блокирующих I/O на render-потоке; округление координат/высот и `contain` без обрезки для видео демки.
@@ -36,11 +36,11 @@
 | `crates/rudis-core/src/traits.rs` | `VideoSlot::{LocalScreen, RemoteScreen(Uuid)}`, `ScreenResolution`, `ScreenFrameRate`, `ScreenContentType`, `ScreenSourceKind`, `ScreenAudioMode`, `ScreenSourceInfo`, `AudioAppSourceInfo`, `ScreenShareConfig`, `ScreenShareDefaults`, `LocalScreenShareState`, `RemoteScreenState`, `GlobalHotkeyAction`, `ModifierSet`, `HotkeyKey`, `HotkeyBinding`, `GlobalHotkeysConfig`, `GlobalHotkeyBackendStatus`, `MediaEvent::{ScreenSourcesUpdated, ScreenShareStarted, ScreenShareUpdated, ScreenShareStopped, ScreenAudioUnavailable, RemoteScreenShareChanged, RemoteScreenAudioChanged}`, расширенный `MediaEvent::ConnectionQualityChanged`, `MediaEngine::{refresh_screen_sources, start_screen_share, update_screen_share, stop_screen_share, set_screen_share_volume, force_ptt_release}` | Task 2 | Tasks 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 |
 | `crates/rudis-core/src/ui_contract.rs` | `CoreCommand::{RefreshScreenSources, StartScreenShare, UpdateScreenShare, StopScreenShare, DismissScreenAudioWarning, SetScreenShareVolume, ForcePttRelease, UpdateGlobalHotkeyStatus}`, `ConnectionQuality` (`screen_codec`, `screen_hw_encoder`, `screen_bitrate_kbps`), `AppStateSnapshot` (`screen_sources`, `screen_audio_sources`, `global_hotkey_status`), `ActiveCallState::local_screen_share`, `CallParticipantView` (`screen_sharing`, `screen_width`, `screen_height`, `screen_fps`, `screen_audio_active`, `screen_local_volume`), `ClientSettingsView` (`ptt_key` default, `hotkeys`, `call_panel_height_dp`, `screen_volumes`, `screen_share_defaults`) | Task 2 | Tasks 3, 10, 11, 12, 13, 14, 15, 16 |
 | `crates/rudis-platform/src/window_host.rs` | `WindowHost::set_fullscreen(&self, fullscreen: bool)`, `HeadlessWindow::is_fullscreen(&self) -> bool` | Task 4 | Tasks 15, 16 |
-| `crates/rudis-platform/src/hotkeys/mod.rs` | `#[cfg(feature = "window")] pub mod hotkeys`: `PlatformHotkeyAction`, `PlatformModifierSet`, `PlatformHotkeyKey`, `PlatformHotkeyBinding`, `PlatformHotkeysConfig`, `PlatformHotkeyBackendStatus`, `PlatformHotkeyEvent::{Pressed, Released, StatusChanged, ForcePttRelease}`, `trait GlobalHotkeyBackend`, `create_global_hotkey_backend(...)`, `HeadlessHotkeyBackend` | Tasks 4, 5 | Task 15 |
+| `crates/rudis-platform/src/hotkeys/mod.rs` | `#[cfg(feature = "window")] pub mod hotkeys`: `PlatformHotkeyAction`, `PlatformModifierSet`, `PlatformHotkeyKey`, `PlatformHotkeyBinding`, `PlatformHotkeysConfig`, `PlatformHotkeyBackendStatus`, `PlatformHotkeyEvent::{Pressed, Released, StatusChanged, ForcePttRelease}`, `trait GlobalHotkeyBackend { update_config(&mut self, cfg: PlatformHotkeysConfig), set_paused(&mut self, paused: bool), poll_events(&mut self) -> Vec<PlatformHotkeyEvent>, configure_shortcuts(&mut self, window: Option<&WindowHost>), request_permission(&mut self), status(&self) -> PlatformHotkeyBackendStatus }`, `create_global_hotkey_backend(...)`, `HeadlessHotkeyBackend` | Tasks 4, 5 | Task 15 |
 | `crates/rudis-rtc/src/ipc.rs` | `SLOT_KIND_LOCAL_SCREEN=2`, `SLOT_KIND_REMOTE_SCREEN=3`, `DEFAULT_SHM_SLOT_COUNT=12`, `DEFAULT_SHM_SLOT_CAPACITY=1920*1080*4`, `WorkerCommand::{ListScreenSources, StartScreenShare, UpdateScreenShare, StopScreenShare, SetScreenShareVolume, ForcePttRelease}`, `WorkerEvent::{ScreenSourcesUpdated, ScreenShareStarted, ScreenShareUpdated, ScreenShareStopped, ScreenAudioUnavailable, RemoteScreenShareChanged, RemoteScreenAudioChanged}`, расширенный `WorkerEvent::ConnectionQualityChanged` | Task 6 | Tasks 7, 8, 9 |
 | `crates/rudis-rtc/src/screen_capture/mod.rs` | `trait ScreenCaptureSession`, `CapturedVideoFrame`, `ScreenAudioPacket`, `list_video_sources()`, `list_audio_app_sources()`, `open_capture_session(...)`, `scale_rgba_fit(...)`, `rgba_to_i420(...)`, `i420_to_abgr(...)` | Tasks 7, 8 | Task 9 |
 | `crates/rudis-text/src/icons/icons.txt` | `Icon::Monitor` | Task 10 | Tasks 11, 12, 13 |
-| `crates/rudis-ui/src/lib.rs` | `UiCursor::NsResize`, `MouseButtonKind::{Back, Forward}`, `UiInputEvent::KeyDown`/`KeyUp { physical_key: Option<HotkeyKey>, .. }`, `UiAction::{SetWindowFullscreen(bool), ConfigureSystemHotkeys, RequestHotkeyPermission}`, `UiApp::is_capturing_hotkey() -> bool` | Tasks 10, 14 | Tasks 11, 12, 13, 15, 16 |
+| `crates/rudis-ui/src/lib.rs` | `UiCursor::NsResize`, `MouseButtonKind::{Back, Forward}`, `UiInputEvent::KeyDown`/`KeyUp { physical_key: Option<HotkeyKey>, .. }`, `UiAction::{SetWindowFullscreen(bool), ConfigureSystemHotkeys, RequestHotkeyPermission}`, `UiApp::{is_capturing_hotkey, is_call_fullscreen, exit_call_fullscreen}` | Tasks 10, 12, 14 | Tasks 11, 12, 13, 15, 16 |
 
 ---
 
@@ -70,14 +70,14 @@
   - В `crates/rudis-rtc/Cargo.toml`:
     - `rudis-platform = { path = "../rudis-platform", default-features = false }`.
     - `libwebrtc = { workspace = true, optional = true }` и target-specific optional зависимости строго под `feature = "worker"`:
-      - `[target.'cfg(windows)'.dependencies]`: `windows-capture = { workspace = true, optional = true }`, `wasapi = { workspace = true, optional = true }`;
+      - `[target.'cfg(windows)'.dependencies]`: `windows-capture = { workspace = true, optional = true }`, `wasapi = { workspace = true, optional = true }`, `windows-sys = { version = "0.60.2", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }`;
       - `[target.'cfg(target_os = "linux")'.dependencies]`: `ashpd = { workspace = true, optional = true, features = ["screencast"] }`, `pipewire = { workspace = true, optional = true }`, `x11rb = { workspace = true, optional = true, features = ["shm", "composite", "randr"] }`;
       - `[target.'cfg(target_os = "macos")'.dependencies]`: `objc2-screen-capture-kit = { workspace = true, optional = true }`.
-    - В `[features]`: `worker = ["dep:livekit", "dep:libwebrtc", "dep:windows-capture", "dep:wasapi", "dep:ashpd", "dep:pipewire", "dep:x11rb", "dep:objc2-screen-capture-kit"]`.
+    - В `[features]`: `worker = ["dep:livekit", "dep:libwebrtc", "dep:windows-capture", "dep:wasapi", "dep:windows-sys", "dep:ashpd", "dep:pipewire", "dep:x11rb", "dep:objc2-screen-capture-kit"]`.
   - В `crates/rudis-platform/Cargo.toml`:
     - На Linux `winit` включает `["rwh_06", "wayland", "x11"]`.
-    - `[target.'cfg(target_os = "linux")'.dependencies]`: optional `ashpd = { workspace = true, optional = true, features = ["global_shortcuts"] }`, `x11rb = { workspace = true, optional = true, features = ["xinput"] }`, `tokio = { workspace = true, optional = true, features = ["rt", "sync", "time"] }`.
-    - `[target.'cfg(windows)'.dependencies]`: добавить в `windows-sys` фичи `Win32_UI_Input_KeyboardAndMouse` и `Win32_UI_WindowsAndMessaging` (для `WH_KEYBOARD_LL`/`WH_MOUSE_LL`/`GetAsyncKeyState`).
+    - `[target.'cfg(target_os = "linux")'.dependencies]`: optional `ashpd = { workspace = true, optional = true, features = ["global_shortcuts"] }`, `x11rb = { workspace = true, optional = true, features = ["xinput"] }`, `tokio = { workspace = true, optional = true }`.
+    - `[target.'cfg(windows)'.dependencies]`: добавить в `windows-sys` фичу `Win32_UI_Input_KeyboardAndMouse` (`Win32_UI_WindowsAndMessaging` уже включена на `:61`; нужны для `WH_KEYBOARD_LL`/`WH_MOUSE_LL`/`GetAsyncKeyState`).
     - В `[features]`: `window = ["dep:winit", "dep:ashpd", "dep:x11rb", "dep:tokio"]` (на macOS `CGEventTap` идёт через прямой `CoreGraphics`/`CoreFoundation` FFI без новых крейтов).
   - В `crates/rudis-desktop/Cargo.toml`:
     - На Linux в `winit`/`glutin`/`glutin-winit` включить `x11` и `glx` в дефолтные Linux-зависимости (Q7); оставить `linux-x11 = []` как no-op алиас обратной совместимости.
@@ -88,7 +88,7 @@
   - В обоих workflow добавить `libpipewire-0.3-dev` и `libspa-0.2-dev` в блок `apt-get install` для `ubuntu-24.04`.
 
 - [ ] **Step 3: Обновить `scripts/build_macos.py` и его `--self-test`**
-  - Поднять дефолтный `--minimum-system` (`MACOSX_DEPLOYMENT_TARGET`) с `"12.0"` до `"12.3"`.
+  - Поднять дефолтный `--minimum-system` (`MACOSX_DEPLOYMENT_TARGET`) с `"12.0"` до `"12.3"`, включая захардкоженные вызовы `"12.0"` в `self_test()` (`scripts/build_macos.py:703,801`).
   - Добавить `NSScreenCaptureUsageDescription` в генерацию `Info.plist`.
   - Добавить `verify_macos_macho_links(desktop_otool_l, worker_otool_l_load_cmds)`: `rudis-desktop` не ссылается на `ScreenCaptureKit`, `rudis-media-worker` имеет `minos >= 12.3`; вызывать в darwin-шаге упаковки после сборки.
   - В `--self-test` проверить `NSScreenCaptureUsageDescription`, `LSMinimumSystemVersion == 12.3`, позитивный и негативный кейсы `verify_macos_macho_links`.
@@ -117,11 +117,15 @@
 **Files:**
 - Modify: `crates/rudis-core/src/traits.rs`
 - Modify: `crates/rudis-core/src/ui_contract.rs`
-- Modify: `crates/rudis-core/src/store.rs` (`AppStateSnapshot` literal `:1360`)
+- Modify: `crates/rudis-core/src/store.rs` (`AppStateSnapshot` literal `:1360`, по паттерну `:1393-1395` отдаёт пустые `screen_sources`/`screen_audio_sources` и `Unavailable` для `global_hotkey_status`, которые заполняет `CoreRuntime::build_snapshot`)
+- Modify: `crates/rudis-core/src/call_fsm.rs` (минимальные заглушки для `MediaEvent::ConnectionQualityChanged`, `ConnectionQuality`, `ActiveCallState`, `CallParticipantView` на `:682, :688, :1141, :1386` до Task 3)
+- Modify: `crates/rudis-core/src/runtime.rs` (минимальные заглушки match-веток для новых `MediaEvent` и `CoreCommand` на `:880-933, :1504+` до Task 3)
 - Modify: `crates/rudis-core/src/call_fsm_tests.rs` (`:200, :212, :222`)
-- Modify: `crates/rudis-ui/tests/call_settings.rs` (`:66, :128, :134, :146`)
-- Modify: `crates/rudis-ui/tests/widgets_auth.rs` (`:301, :358`)
-- Modify: `crates/rudis-headless/src/lib.rs` (`:198, :523, :645, :651, :663`)
+- Modify: `crates/rudis-rtc/src/ipc.rs` (`:166-175` `MediaEvent::ConnectionQualityChanged` + `:409-412` заглушки `VideoSlot::{LocalScreen, RemoteScreen}` до Task 6)
+- Modify: `crates/rudis-rtc/tests/rtc_unit.rs` (`:425-435` `match meta.slot`)
+- Modify: `crates/rudis-ui/src/sidebar_voice.rs` (`:757-769` литерал `ActiveCallState`)
+- Modify: `crates/rudis-ui/tests/call_settings.rs` (`:128, :134, :146-166, :357, :690, :701, :784, :928, :940-960`)
+- Modify: `crates/rudis-headless/src/lib.rs` (`:645, :651, :663, :673, :683`)
 - Modify: `crates/rudis-headless/tests/social_scenes.rs` (`:396`)
 
 **Interfaces:**
@@ -137,12 +141,12 @@
     - `trait MediaEngine`: 6 новых методов (§3.5) с дефолтными `Ok(())` no-op реализациями.
   - В `ui_contract.rs`:
     - Расширить `ConnectionQuality`, `CoreCommand`, `AppStateSnapshot`, `ActiveCallState`, `CallParticipantView`, `ClientSettingsView` (с `#[serde(default = "default_ptt_key")]` на `ptt_key` и `#[serde(default)]` на все новые поля).
-  - Обновить исчерпывающие литералы в `store.rs`, `call_fsm_tests.rs`, `rudis-ui/tests/{call_settings,widgets_auth}.rs`, `rudis-headless/{src/lib.rs,tests/social_scenes.rs}` (и если есть wildcard/arms в `runtime.rs`/`call_fsm.rs` для `MediaEvent`/`CoreCommand` — добавить минимальные заглушки до Task 3).
+  - Обновить исчерпывающие литералы и match-ветки во всех перечисленных в `Files` файлах (`store.rs`, `call_fsm.rs`, `runtime.rs`, `call_fsm_tests.rs`, `rudis-rtc/src/ipc.rs`, `rudis-rtc/tests/rtc_unit.rs`, `rudis-ui/src/sidebar_voice.rs`, `rudis-ui/tests/call_settings.rs`, `rudis-headless/{src/lib.rs,tests/social_scenes.rs}`) минимальными дефолтами/заглушками до Tasks 3 и 6.
 
 - [ ] **Step 2: Проверить компиляцию всего workspace и закоммитить**
   - Run: `flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check --workspace --all-targets`
   - Expected: `rc=0`.
-  - `git add crates/rudis-core/ crates/rudis-ui/tests/ crates/rudis-headless/ && git commit -m "feat(core): add Stage 2 screenshare and global hotkeys POD contracts"`
+  - `git add crates/rudis-core/ crates/rudis-rtc/ crates/rudis-ui/src/sidebar_voice.rs crates/rudis-ui/tests/call_settings.rs crates/rudis-headless/ && git commit -m "feat(core): add Stage 2 screenshare and global hotkeys POD contracts"`
 
 ---
 
@@ -154,6 +158,7 @@
 
 **Files:**
 - Modify: `crates/rudis-core/src/call_fsm.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/call_fsm.rs-map.md`, разделы `CallFsm`, `set_ptt_active`, `set_muted`/`set_deafened`, `apply_call_updated`, `build_participant_views`)
+- Create: `crates/rudis-core/src/call_fsm_screen.rs` (вынесенные методы screen-share для `CallFsm`, чтобы `call_fsm.rs` оставался `< 1500` строк)
 - Modify: `crates/rudis-core/src/runtime.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/runtime.rs-map.md`, разделы `sanitize_settings`, `handle_command`, `handle_media_event`, `build_snapshot`)
 - Modify: `crates/rudis-core/src/call_fsm_tests.rs`
 
@@ -175,8 +180,12 @@
   - В `call_fsm.rs`: отдельная карта `remote_screens: HashMap<Uuid, RemoteScreenState>` и `local_screen_share: Option<LocalScreenShareState>` с мержем в `build_participant_views`; защита `set_ptt_active` и `force_ptt_release` проверкой `matches!(voice_mode, VoiceMode::PushToTalk { .. })`; `SetScreenShareVolume` с клампом `0.0..=2.0`.
   - В `runtime.rs`: однократная миграция `ptt_key` → `hotkeys` при `hotkeys.is_none()`, расширение `sanitize_settings`, маршрутизация всех новых `CoreCommand` и `MediaEvent`, сброс `local_screen_share`/`remote_screens`/screen-полей `connection_quality` при `LeaveCall`/`Disconnected`.
 
-- [ ] **Step 3: Проверить тесты `rudis-core` и закоммитить**
-  - Run: `flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core`
+- [ ] **Step 3: Проверить тесты `rudis-core` и лимит строк `call_fsm.rs` (< 1500) и закоммитить**
+  - Run:
+    ```bash
+    flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core
+    wc -l crates/rudis-core/src/call_fsm.rs crates/rudis-core/src/call_fsm_screen.rs
+    ```
   - `git add crates/rudis-core/src/ && git commit -m "feat(core): implement settings migration, CallFsm remote_screens and ForcePttRelease"`
 
 ---
@@ -210,7 +219,7 @@
 - [ ] **Step 2: Реализовать `window_host.rs`, `hotkeys/{mod,matcher,headless}.rs` и `lib.rs`**
   - В `window_host.rs`: добавить поле `fullscreen: AtomicBool` в `HeadlessWindow`, методы `WindowHost::set_fullscreen(&self, fullscreen: bool)` (`Fullscreen::Borderless(None)` / `None` на `Native`) и `HeadlessWindow::is_fullscreen(&self) -> bool`.
   - В `lib.rs`: экспортировать строго под `#[cfg(feature = "window")] pub mod hotkeys;` (рядом с `window_host`).
-  - В `hotkeys/{mod,matcher,headless}.rs`: самодостаточные зеркальные типы, `PlatformHotkeyEvent::ForcePttRelease`, `HotkeyMatcher` (раздельный трекинг левых/правых модификаторов, subset PTT, exact Mute/Deafen без автоповтора, `failsafe_reset()`), `HeadlessHotkeyBackend`.
+  - В `hotkeys/{mod,matcher,headless}.rs`: самодостаточные зеркальные типы, `PlatformHotkeyEvent::ForcePttRelease`, `trait GlobalHotkeyBackend: Send + Sync` с точными методами `update_config(&mut self, cfg: PlatformHotkeysConfig)`, `set_paused(&mut self, paused: bool)`, `poll_events(&mut self) -> Vec<PlatformHotkeyEvent>`, `configure_shortcuts(&mut self, window: Option<&WindowHost>)`, `request_permission(&mut self)`, `status(&self) -> PlatformHotkeyBackendStatus`, `HotkeyMatcher` (раздельный трекинг левых/правых модификаторов, subset PTT, exact Mute/Deafen без автоповтора, `failsafe_reset()`), `HeadlessHotkeyBackend`.
 
 - [ ] **Step 3: Проверить тесты `rudis-platform` (с `window` и `--no-default-features`) и закоммитить**
   - Run:
@@ -290,11 +299,15 @@
 - [ ] **Step 2: Реализовать изменения в `ipc.rs`, `audio.rs`, `lib.rs` и минимальные заглушки в `media_worker.rs`**
   - В `ipc.rs`: `DEFAULT_SHM_SLOT_COUNT = 12`, `DEFAULT_SHM_SLOT_CAPACITY = 1920 * 1080 * 4`, `SLOT_KIND_LOCAL_SCREEN = 2`, `SLOT_KIND_REMOTE_SCREEN = 3`, копирование исключительно через `AtomicU64` с zero-padding последнего слова, 2-проходный `read_new_frames` (Проход 1 — заголовки + max `seq` на `VideoSlot`; Проход 2 — payload победителей по возрастанию `seq` + `last_read_seq` только после финальной проверки seqlock), 6 `WorkerCommand`, 7 `WorkerEvent`, опциональные `screen_*` поля в `WorkerEvent::ConnectionQualityChanged` + `into_media_event`.
   - В `audio.rs`: `VoiceGate::force_release(&mut self)` (сбрасывает `self.last_active_ms = None` и флаг активности PTT, не трогая `VoiceMode::Vad`).
-  - В `lib.rs`: `screen_volumes: HashMap<Uuid, f32>`, `active_high_fps_screen: AtomicBool` (`SHM_POLL_INTERVAL` `4 ms`/`8 ms`), 6 методов `MediaEngine` (вне звонка и при `RUDIS_SYNTHETIC_MEDIA=1` `refresh_screen_sources()` немедленно эмитит `MediaEvent::ScreenSourcesUpdated` без спавна воркера).
+  - В `lib.rs`: `screen_volumes: HashMap<Uuid, f32>`, производный расчёт `SHM_POLL_INTERVAL` (`4 ms` если `local_screen_high_fps || !remote_screen_high_fps.is_empty()`, иначе `8 ms`, с полным сбросом при `Disconnected`/выходе воркера — без гонки одиночного флага при 2+ активных 60 FPS демках), 6 методов `MediaEngine` (вне звонка и при `RUDIS_SYNTHETIC_MEDIA=1` `refresh_screen_sources()` немедленно эмитит `MediaEvent::ScreenSourcesUpdated` без спавна воркера).
   - В `media_worker.rs`: добавить минимальные match-ветки для новых `WorkerCommand` (пока no-op/log до Task 9) и `None` для 3 полей в `ConnectionQualityChanged`, чтобы `cargo test -p rudis-rtc` собирался целиком.
 
-- [ ] **Step 3: Проверить тесты `rudis-rtc` и закоммитить**
-  - Run: `flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-rtc`
+- [ ] **Step 3: Проверить тесты `rudis-rtc` (включая `--no-default-features`) и закоммитить**
+  - Run:
+    ```bash
+    flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-rtc
+    flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check -p rudis-rtc --no-default-features
+    ```
   - `git add crates/rudis-rtc/src/ && git commit -m "feat(rtc): upgrade ShmVideoRing to 12x1080p AtomicU64, add screenshare IPC and VoiceGate force_release"`
 
 ---
@@ -399,11 +412,11 @@
   - `screen_publish_options_match_spec_presets_and_flexfec`: все 4 пресета (`720p30/60`, `1080p30/60`), `simulcast == false`, `fec == FecProtection::adaptive()`, `DegradationPreference`, `H264+Hardware` vs `VP8+Auto`, имя трека `"screen:720p60"` и парсер номинального FPS.
   - `update_screen_share_publish_error_tears_down_video_and_audio`: при ошибке `publish_track` нового видео останавливается и `CaptureSession`, и локальный аудио-захват, и снимается `screen_audio_sid` (Review Focus F1).
   - `local_track_republished_filters_by_source_and_checks_video_audio_sid_independently`: фильтр `TrackSource::{Screenshare, ScreenshareAudio}`, независимая сверка `previous_sid` для видео и аудио, снятие устаревшего `publication.sid()` (Review Focus F2).
-  - `track_sid_routing_isolates_camera_screen_voice_and_screen_audio`: `TrackUnsubscribed` видео не удаляет голосовые очереди; `TrackSource::Unknown` видео принимается как `Camera` только при отсутствии активной камеры; невалидный UUID пропускается; `ParticipantDisconnected` чистит все `TrackSid` пира и эмитит `active: false`.
+  - `track_sid_routing_isolates_camera_screen_voice_and_screen_audio`: `TrackUnsubscribed` и `TrackUnpublished` видео не удаляют голосовые очереди и эмитят `RemoteScreenShareChanged { active: false }` только при исчезновении последнего трека `Screenshare` пира; `TrackSource::Unknown` видео принимается как `Camera` только при отсутствии активной камеры; невалидный UUID пропускается; `ParticipantDisconnected` чистит все `TrackSid` пира; динамическое обновление `(width, height)` и сглаженного бакета FPS (`15/30/60`, ≤ 1 раз / 2 с) + даунскейл входящего кадра `> 1920x1080` (2560×1440 → 1920×1080).
   - `screen_gen_stale_async_outcome_drops_without_publishing`.
-  - `audio_io_mixes_voice_and_screen_audio_with_independent_volumes_and_deafen`: в ветке `SYNTHETIC_AUDIO_OUTPUT_ID` дренируются `voice_queues` (`peer_volumes`) и `screen_audio_queues` (`screen_volumes`), суммируются до `soft_clip` и `apm.process_reverse_stream`, `deafened = true` глушит оба.
+  - `audio_io_mixes_voice_and_screen_audio_with_independent_volumes_and_deafen`: в ветке `SYNTHETIC_AUDIO_OUTPUT_ID` дренируются `voice_queues` (`peer_volumes`) и `screen_audio_queues` (`screen_volumes`), суммируются до `soft_clip` и `apm.process_reverse_stream`, `deafened = true` глушит оба (также обновить существующий юнит-тест `audio_io.rs:550-615`).
   - `screen_audio_unavailable_keeps_video_active_without_system_fallback` (`rudis:synthetic:screen-audio-fail`).
-  - `stats_extracts_active_screen_codec_hw_and_bitrate`.
+  - `stats_extracts_active_screen_codec_hw_and_bitrate`: `stats::extract_screen_stats(&[RtcStats], &mut ScreenBitrateTracker)` считает дельту `bytes_sent`/`timestamp` в `kbps`, извлекает `CodecStats.mime_type` и `power_efficient_encoder`/`encoder_implementation`.
 
 - [ ] **Step 2: Реализовать `media_worker/screen_share.rs`, `media_worker.rs`, `audio_io.rs` и `stats.rs`**
   - В `media_worker/screen_share.rs`:
@@ -411,9 +424,12 @@
     - Однократная кэшированная проба HW H264: `PeerConnectionFactory::default().video_encoder_codecs(VideoEncoderBackend::Hardware)` содержит `libwebrtc::video_codec::VideoCodec::H264` → `livekit::options::VideoCodec::H264` + `livekit::options::VideoEncoderBackend::Hardware` (откат на `VP8` + `Auto` при ошибке `publish_track`); иначе сразу `VP8` + `Auto`.
     - Пайплайн кадров: `DropOldest(2)` + монотонный пейсер (проверяет `bool`-возврат `capture_frame`), локальное превью `VideoSlot::LocalScreen` в SHM ограничено `<= 1280x720 @ 30 FPS`.
     - `UpdateScreenShare`: audio-only не трогает видео; при смене видео `*sink = None` до `unpublish_track(old_sid)`, без перезапуска `CaptureSession`; при ошибке `publish_track` — полный teardown видео + аудио (`stop` + `unpublish` `screen_audio_sid`) + `ScreenShareStopped { reason: Some(...) }`.
-  - В `media_worker.rs`: асинхронный отменяемый запуск с `screen_gen: u64`, `ListScreenSources` в `spawn_blocking`, делегирование `TrackSid`-таблиц и `LocalTrackRepublished` в `screen_share.rs`, `WorkerCommand::ForcePttRelease` → `VoiceGate::force_release()`, полная очистка в `teardown_room_streams` / `Disconnected`.
-  - В `audio_io.rs`: дренаж `voice_queues` + `screen_audio_queues` с `screen_volumes` (включая `SYNTHETIC_AUDIO_OUTPUT_ID`) до `soft_clip` и `apm.process_reverse_stream`, `deafened` глушит оба.
-  - В `stats.rs`: извлечение `screen_codec`, `screen_hw_encoder`, `screen_bitrate_kbps` из `SessionStats` при активном `screen_video_sid`.
+  - В `media_worker.rs`:
+    - Асинхронный отменяемый запуск с `screen_gen: u64`, `ListScreenSources` в `spawn_blocking`, делегирование `TrackSid`-таблиц, `RoomEvent::TrackUnpublished` (наряду с `TrackUnsubscribed`) и `LocalTrackRepublished` в `screen_share.rs`, `WorkerCommand::ForcePttRelease` → `VoiceGate::force_release()`, полная очистка в `teardown_room_streams` / `Disconnected`.
+    - При `TrackSubscribed` для `(TrackSource::Screenshare, RemoteTrack::Video)`: вызывать `publication.set_fec_protection(FecProtection::adaptive())`, парсить номинальный FPS из имени трека `"screen:..."` и обновлять `RemoteScreenShareChanged` при смене фактического `(width, height)` или сглаженного бакета FPS (`15/30/60`, не чаще раза в 2 с).
+    - В `pump_remote_video_stream`: перевести декодирование на SIMD `i420_to_abgr` и при входящем кадре `> 1920x1080` масштабировать через `scale_rgba_fit(..., 1920, 1080, ...)` (чётные размеры) до записи в `ShmVideoRing`.
+  - В `audio_io.rs`: дренаж `voice_queues` + `screen_audio_queues` с `screen_volumes` (включая `SYNTHETIC_AUDIO_OUTPUT_ID`) до `soft_clip` и `apm.process_reverse_stream`, `deafened` глушит оба; обновить существующий тест `audio_io.rs:550-615`.
+  - В `stats.rs` и `media_worker.rs`: при активном `screen_video_publisher` запрашивать статистику напрямую через `screen_video_publisher.track.get_stats().await` (таймаут 1500 мс) и разбирать `Vec<RtcStats>` через `stats::extract_screen_stats(&[RtcStats], &mut ScreenBitrateTracker)` (дельта `bytes_sent`/`timestamp`, `CodecStats.mime_type`, `power_efficient_encoder`/`encoder_implementation`), сбрасывая `ScreenBitrateTracker` при старте/обновлении/остановке демки.
 
 - [ ] **Step 3: Проверить тесты, clippy и лимит строк `media_worker.rs` (< 1500) и закоммитить**
   - Run:
@@ -434,6 +450,7 @@
 
 **Files:**
 - Modify: `crates/rudis-text/src/icons/icons.txt`
+- Modify: `crates/rudis-text/src/icons.rs` (юнит-тест `icon_monitor_exists_and_parses`)
 - Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md`, `:91-97, :127-131, :205-209, :236-255, :1016`)
 - Modify: `crates/rudis-ui/src/widgets.rs` (`:921`)
 - Modify: `crates/rudis-ui/src/auth_screen.rs` (`:374`)
@@ -470,12 +487,13 @@
 
 **Объём:** результатов 3 · тестов 5 · вход ~34k · дифф ~340 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
-**Снимки:** `stage2_grid_splitter_default`, `stage2_grid_splitter_dragged`
+**Снимки:** нет (сводный рендер всех 8 QHD PNG выполняется в Task 16)
 
 **Files:**
+- Create: `crates/rudis-ui/src/call_panel_screen.rs` (логика и рендер 6dp шторки и HUD демки, чтобы `call_panel.rs` оставался `< 1500` строк)
 - Modify: `crates/rudis-ui/src/sidebar_voice.rs`
 - Modify: `crates/rudis-ui/src/call_panel.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/call_panel.rs-map.md`, разделы `desired_top_height_dp`, `render_active_call` HUD)
-- Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md`, `active_video_slots`, проброс drag шторки)
+- Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md`, `active_video_slots`, `split_center_column:1058` с учётом 6dp шторки)
 - Create: `crates/rudis-ui/tests/stage2_screenshare_ui.rs`
 
 **Interfaces:**
@@ -504,13 +522,13 @@
 
 **Объём:** результатов 3 · тестов 7 · вход ~42k · дифф ~720 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-high` — `high: task review UI state transitions Focus Fullscreen and Esc priority`
-**Снимки:** `stage2_grid_splitter_default`, `stage2_focus_banner_volume`, `stage2_fullscreen`
+**Снимки:** нет (сводный рендер всех 8 QHD PNG выполняется в Task 16)
 
 **Files:**
-- Create: `crates/rudis-ui/src/call_panel_screen.rs`
+- Modify: `crates/rudis-ui/src/call_panel_screen.rs` (создан в Task 11)
 - Modify: `crates/rudis-ui/src/call_panel.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/call_panel.rs-map.md`, разделы `CallButton`, `CallPanelState`, `compute_call_layout`, `VolumePopoverState`)
 - Modify: `crates/rudis-ui/src/call_panel_overlay.rs`
-- Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md` — приоритет `Esc` и полноэкранное скрытие сайдбара/чата)
+- Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md` — приоритет `Esc`, `apply_snapshot` сброс fullscreen, `is_call_fullscreen`/`exit_call_fullscreen`)
 - Modify: `crates/rudis-ui/tests/stage2_screenshare_ui.rs`
 
 **Interfaces:**
@@ -529,7 +547,7 @@
 - [ ] **Step 2: Реализовать `call_panel_screen.rs` и интегрировать в `call_panel.rs`, `call_panel_overlay.rs`, `lib.rs`**
   - В `call_panel_screen.rs`: `CallTile`, `CallViewMode`, раскладка `Focus` (главная сцена + верхняя строка «Экран <Имя>»/«Сетка»/«На весь экран» + сворачиваемая лента миниатюр), debounce `1500 ms`, `contain`-прямоугольник, бейджи, баннер `audio_warning`, меню активной демки («Изменить качество / звук», «Остановить эфир»).
   - В `call_panel.rs` и `call_panel_overlay.rs`: `VolumeTarget::{Voice(Uuid), Screen(Uuid)}` в `VolumePopoverState` (сохранив `pub fn open_volume_popover(user_id, ...)` как обёртку над `VolumeTarget::Voice(user_id)`), `CallButton::ScreenShare` с адаптивным сжатием подписей при `snapped.w < total_w + 24.0`.
-  - В `lib.rs`: при `call_panel.is_fullscreen()` отдавать панели звонка весь viewport (скрывая сайдбар/чат/участников), реализовать приоритет `Esc` `(1) modal/popover/capture -> (2) Fullscreen->Focus -> (3) normal`, автовыход при `LeaveCall`/`MinimizeToTray`.
+  - В `lib.rs`: при `call_panel.is_fullscreen()` отдавать панели звонка весь viewport (скрывая сайдбар/чат/участников), реализовать приоритет `Esc` `(1) modal/popover/capture -> (2) Fullscreen->Focus -> (3) normal`, добавить `pub fn is_call_fullscreen(&self) -> bool` и `pub fn exit_call_fullscreen(&mut self)`, сбрасывать fullscreen при `active_call.is_none()` в `apply_snapshot`, при истечении 1500 мс debounce сфокусированной демки и при `LeaveCall`/`MinimizeToTray`.
 
 - [ ] **Step 3: Проверить тесты `rudis-ui` и закоммитить**
   - Run: `flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-ui`
@@ -541,7 +559,7 @@
 
 **Объём:** результатов 1 · тестов 6 · вход ~32k · дифф ~480 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
-**Снимки:** `stage2_picker_start`, `stage2_picker_update`
+**Снимки:** нет (сводный рендер всех 8 QHD PNG выполняется в Task 16)
 
 **Files:**
 - Create: `crates/rudis-ui/src/screen_share_picker.rs`
@@ -578,11 +596,12 @@
 
 **Объём:** результатов 2 · тестов 7 · вход ~34k · дифф ~540 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-high` — `high: task review hotkey anti-double and PTT capture failsafe`
-**Снимки:** `stage2_settings_hotkeys`, `stage2_settings_hotkeys_capture`
+**Снимки:** нет (сводный рендер всех 8 QHD PNG выполняется в Task 16)
 
 **Files:**
 - Create: `crates/rudis-ui/src/settings_hotkeys_tab.rs`
-- Modify: `crates/rudis-ui/src/settings_modal.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/settings_modal.rs-map.md`, разделы `SettingsTab`, `AudioVideo` PTT row)
+- Modify: `crates/rudis-ui/src/settings_modal.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/settings_modal.rs-map.md`, разделы `SettingsTab`)
+- Modify: `crates/rudis-ui/src/settings_tabs.rs` (`:524-529` — синхронизация отображения и захвата PTT на вкладке `AudioVideo` с `hotkeys.push_to_talk`)
 - Modify: `crates/rudis-ui/src/lib.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/rudis_ui_lib.rs-map.md`, `handle_in_focus_hotkeys`)
 - Create: `crates/rudis-ui/tests/stage2_hotkeys_ui.rs`
 
@@ -621,8 +640,8 @@
 - Modify: `crates/rudis-desktop/src/main.rs` (карта: `/home/reyan/projects/rudis/.superpowers/sdd/2026-12-31-stage2-screenshare-hotkeys-plan/facts/desktop_main.rs-map.md`, разделы `active_video_streaming`, `detect_ui_zoom_shortcut`, `WindowEvent::KeyboardInput`/`MouseInput`, `UiAction` dispatch)
 
 **Interfaces:**
-- Consumes: `HotkeyKey`, `GlobalHotkeysConfig`, `GlobalHotkeyBackendStatus`, `CoreCommand::{SetPttActive, ForcePttRelease, ToggleMute, ToggleDeafen, UpdateGlobalHotkeyStatus}` (Task 2); `PlatformHotkey*`, `PlatformHotkeyEvent`, `GlobalHotkeyBackend`, `WindowHost::set_fullscreen` (Tasks 4–5); `UiInputEvent::KeyDown/KeyUp { physical_key }`, `MouseButtonKind::{Back, Forward}`, `UiAction::{SetWindowFullscreen, ConfigureSystemHotkeys, RequestHotkeyPermission}`, `UiApp::is_capturing_hotkey()` (Tasks 10, 14).
-- Produces: полная связка глобальных хоткеев, физических клавиш, `Mouse4`/`Mouse5`, `Fullscreen` и `active_video_streaming` в `rudis-desktop`.
+- Consumes: `HotkeyKey`, `GlobalHotkeysConfig`, `GlobalHotkeyBackendStatus`, `CoreCommand::{SetPttActive, ForcePttRelease, SetMuted, SetDeafened, UpdateGlobalHotkeyStatus}` (Task 2); `PlatformHotkey*`, `PlatformHotkeyEvent`, `GlobalHotkeyBackend`, `WindowHost::set_fullscreen` (Tasks 4–5); `UiInputEvent::KeyDown/KeyUp { physical_key }`, `MouseButtonKind::{Back, Forward}`, `UiAction::{SetWindowFullscreen, ConfigureSystemHotkeys, RequestHotkeyPermission}`, `UiApp::{is_capturing_hotkey, is_call_fullscreen, exit_call_fullscreen}` (Tasks 10, 12, 14).
+- Produces: полная связка глобальных хоткеев, физических клавиш, `Mouse4`/`Mouse5`, `Fullscreen` (включая `CloseRequested -> MinimizeToTray`) и `active_video_streaming` в `rudis-desktop` (при сохранении `main.rs < 1500` строк за счёт выноса контроллера хоткеев в `hotkeys_bridge.rs`).
 
 - [ ] **Step 1: Написать 6 падающих юнит-тестов в `crates/rudis-desktop/src/hotkeys_bridge.rs`**
   - `bridge_roundtrip_platform_and_core_hotkey_types`.
@@ -630,17 +649,18 @@
   - `bridge_translates_force_ptt_release_one_to_one` (`PlatformHotkeyEvent::ForcePttRelease` → `CoreCommand::ForcePttRelease`).
   - `bridge_text_input_suppresses_unmodified_printable_pressed_only` (Review Focus F4).
   - `bridge_paused_during_capture_drops_pressed_and_allows_status`.
-  - `bridge_mute_deafen_dispatch_does_not_play_duplicate_desktop_sound`.
+  - `bridge_mute_deafen_dispatch_toggles_from_snapshot_without_duplicate_sound`: `Pressed(ToggleMute)` / `Pressed(ToggleDeafen)` принимает `(muted, deafened)` из последнего `AppStateSnapshot` (`snapshot.is_muted()` / `snapshot.is_deafened()`, работает до и во время звонка) и эмитит ровно `CoreCommand::SetMuted(!muted)` / `CoreCommand::SetDeafened(!deafened)` без дублирования звука на десктопе.
 
 - [ ] **Step 2: Реализовать `hotkeys_bridge.rs` и интегрировать в `crates/rudis-desktop/src/main.rs`**
-  - В `hotkeys_bridge.rs`: 1:1 конвертация `PlatformHotkey*` ↔ `rudis-core`, `winit::keyboard::PhysicalKey` ↔ `HotkeyKey`, трансляция `PlatformHotkeyEvent` → `Option<CoreCommand>` с фильтром текстового фокуса (`Pressed`-only) и паузой записи.
-  - В `main.rs`: инициализация `GlobalHotkeyBackend`, синхронизация `settings.hotkeys` и `set_paused(ui.is_capturing_hotkey())`, `StatusChanged` → `CoreCommand::UpdateGlobalHotkeyStatus`, заполнение `physical_key` в `KeyboardInput`, отключение `detect_ui_zoom_shortcut` при `is_capturing_hotkey()`, проброс `MouseButton::{Back, Forward}`, реальная обработка `UiAction::{SetWindowFullscreen, ConfigureSystemHotkeys, RequestHotkeyPermission}`, расширение `active_video_streaming()` на локальную и удалённые демки.
+  - В `hotkeys_bridge.rs`: 1:1 конвертация `PlatformHotkey*` ↔ `rudis-core`, `winit::keyboard::PhysicalKey` ↔ `HotkeyKey`, трансляция `PlatformHotkeyEvent` → `Option<CoreCommand>` (принимая текущие `(muted, deafened)` из `snapshot`, фильтр текстового фокуса `Pressed`-only и паузу записи), плюс обёртка `DesktopHotkeyController` и вынос `detect_ui_zoom_shortcut`, чтобы удержать `main.rs < 1500` строк.
+  - В `main.rs`: инициализация `DesktopHotkeyController`, синхронизация `settings.hotkeys` и `set_paused(ui.is_capturing_hotkey())`, `StatusChanged` → `CoreCommand::UpdateGlobalHotkeyStatus`, заполнение `physical_key` в `KeyboardInput`, отключение `detect_ui_zoom_shortcut` при `is_capturing_hotkey()`, проброс `MouseButton::{Back, Forward}`, синхронизация `WindowHost::set_fullscreen(self.ui.is_call_fullscreen())` через `last_fullscreen: bool` (как `last_cursor`) + явный сброс `self.ui.exit_call_fullscreen()` и `window.set_fullscreen(false)` в `minimize_to_tray_or_exit` (`CloseAction::MinimizeToTray`, `:774-786`), вызов `configure_shortcuts(Some(&window_host))` и `request_permission()`, расширение `active_video_streaming()` на локальную и удалённые демки.
 
-- [ ] **Step 3: Проверить тесты и сборку `rudis-desktop` (с `rtc` и `--no-default-features`) и закоммитить**
+- [ ] **Step 3: Проверить тесты, сборку `rudis-desktop` и лимит строк `main.rs` (< 1500) и закоммитить**
   - Run:
     ```bash
     flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-desktop
     flock /tmp/rudis-stage2-cargo.lock env CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check -p rudis-desktop --no-default-features
+    wc -l crates/rudis-desktop/src/main.rs crates/rudis-desktop/src/hotkeys_bridge.rs
     ```
   - `git add crates/rudis-desktop/src/ && git commit -m "feat(desktop): wire hotkeys_bridge, Mouse4/5, fullscreen and screenshare streaming"`
 
