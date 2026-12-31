@@ -431,6 +431,9 @@ fn base_stage2_call_app(
                 screen_fps: 60,
                 screen_audio_active: true,
                 screen_local_volume: 0.85,
+                rtt_ms: Some(34),
+                vad_threshold_db: Some(-40.0),
+                mic_gain: Some(1.15),
             },
             CallParticipantView {
                 user_id: ALEX_ID,
@@ -447,6 +450,9 @@ fn base_stage2_call_app(
                 screen_fps: 0,
                 screen_audio_active: false,
                 screen_local_volume: 1.0,
+                rtt_ms: Some(42),
+                vad_threshold_db: Some(-44.0),
+                mic_gain: Some(1.0),
             },
             CallParticipantView {
                 user_id: ME_ID,
@@ -463,6 +469,9 @@ fn base_stage2_call_app(
                 screen_fps: if has_local_screen { 60 } else { 0 },
                 screen_audio_active: false,
                 screen_local_volume: 1.0,
+                rtt_ms: Some(16),
+                vad_threshold_db: Some(-38.0),
+                mic_gain: Some(1.0),
             },
         ],
     });

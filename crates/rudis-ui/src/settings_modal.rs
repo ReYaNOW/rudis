@@ -5,7 +5,7 @@
 //! - Notifications & Tray tab (minimize-to-tray, notifications, sounds)
 //! - Admin tab (strictly gated on `me.is_admin == true`)
 
-use rudis_core::traits::{DeviceId, GlobalHotkeyAction, MediaDevice, VoiceMode};
+use rudis_core::traits::{DeviceId, GlobalHotkeyAction, VoiceMode};
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, ClientSettingsView, CoreCommand};
 use rudis_draw::{Color, Rect, palette};
 use rudis_proto::UserKind;
@@ -43,7 +43,7 @@ pub enum SettingsTab {
 }
 
 fn is_admin_tab(tab: SettingsTab) -> bool {
-    matches!(tab, SettingsTab::Admin | SettingsTab::Metrics)
+    matches!(tab, SettingsTab::Admin)
 }
 
 /// Which device dropdown is currently expanded on the Audio & Video tab.
@@ -79,11 +79,14 @@ pub struct SettingsModalLayout {
     pub upgrade_display_name_rect: Option<Rect>,
     pub upgrade_submit_rect: Option<Rect>,
 
+    pub audio_viewport_rect: Option<Rect>,
     pub refresh_devices_rect: Option<Rect>,
     pub audio_in_rect: Option<Rect>,
     pub audio_out_rect: Option<Rect>,
     pub camera_rect: Option<Rect>,
     pub dropdown_items: Vec<(DeviceDropdownKind, Option<DeviceId>, Rect)>,
+    pub mic_gain_slider_rect: Option<Rect>,
+    pub master_output_slider_rect: Option<Rect>,
     pub vad_mode_rect: Option<Rect>,
     pub ptt_mode_rect: Option<Rect>,
     pub vad_slider_rect: Option<Rect>,
@@ -107,6 +110,7 @@ pub struct SettingsModalLayout {
     pub admin_users_viewport_rect: Option<Rect>,
     pub admin_user_actions: Vec<(AdminUserAction, Rect)>,
 
+    pub metrics_viewport_rect: Option<Rect>,
     pub metrics_period_1h_rect: Option<Rect>,
     pub metrics_period_24h_rect: Option<Rect>,
     pub metrics_period_7d_rect: Option<Rect>,
@@ -148,10 +152,14 @@ pub struct SettingsModalState {
     pub upgrade_success: Option<String>,
     pub open_dropdown: Option<DeviceDropdownKind>,
     pub dragging_vad: bool,
+    pub dragging_mic_gain: bool,
+    pub dragging_master_output: bool,
     pub capturing_hotkey: Option<GlobalHotkeyAction>,
     pub hotkey_duplicate_warning: Option<String>,
     pub profile_scroll: ScrollArea,
+    pub audio_scroll: ScrollArea,
     pub admin_users_scroll: ScrollArea,
+    pub metrics_scroll: ScrollArea,
     synced_user_id: Option<Uuid>,
     synced_user_kind: Option<UserKind>,
     pointer_pos: Option<(f32, f32)>,
@@ -189,10 +197,14 @@ impl SettingsModalState {
             upgrade_success: None,
             open_dropdown: None,
             dragging_vad: false,
+            dragging_mic_gain: false,
+            dragging_master_output: false,
             capturing_hotkey: None,
             hotkey_duplicate_warning: None,
             profile_scroll: ScrollArea::new(),
+            audio_scroll: ScrollArea::new(),
             admin_users_scroll: ScrollArea::new(),
+            metrics_scroll: ScrollArea::new(),
             synced_user_id: None,
             synced_user_kind: None,
             pointer_pos: None,
@@ -322,11 +334,15 @@ impl SettingsModalState {
         self.pointer_down = false;
         self.open_dropdown = None;
         self.dragging_vad = false;
+        self.dragging_mic_gain = false;
+        self.dragging_master_output = false;
         self.capturing_hotkey = None;
         self.hotkey_duplicate_warning = None;
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
+        self.audio_scroll.set_offset_dp(0.0, 1.0);
+        self.metrics_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
     }
@@ -348,11 +364,15 @@ impl SettingsModalState {
         self.pointer_down = false;
         self.open_dropdown = None;
         self.dragging_vad = false;
+        self.dragging_mic_gain = false;
+        self.dragging_master_output = false;
         self.capturing_hotkey = None;
         self.hotkey_duplicate_warning = None;
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
+        self.audio_scroll.set_offset_dp(0.0, 1.0);
+        self.metrics_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
     }
@@ -369,6 +389,8 @@ impl SettingsModalState {
             self.pointer_down = false;
             self.open_dropdown = None;
             self.dragging_vad = false;
+            self.dragging_mic_gain = false;
+            self.dragging_master_output = false;
             self.capturing_hotkey = None;
             self.hotkey_duplicate_warning = None;
             self.unfocus_all_inputs();
@@ -403,6 +425,8 @@ impl SettingsModalState {
         self.active_tab = target;
         self.open_dropdown = None;
         self.dragging_vad = false;
+        self.dragging_mic_gain = false;
+        self.dragging_master_output = false;
         self.capturing_hotkey = None;
         self.hotkey_duplicate_warning = None;
         self.unfocus_all_inputs();
@@ -435,10 +459,14 @@ impl SettingsModalState {
         self.upgrade_success = None;
         self.open_dropdown = None;
         self.dragging_vad = false;
+        self.dragging_mic_gain = false;
+        self.dragging_master_output = false;
         self.capturing_hotkey = None;
         self.hotkey_duplicate_warning = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
+        self.audio_scroll.set_offset_dp(0.0, 1.0);
         self.admin_users_scroll.set_offset_dp(0.0, 1.0);
+        self.metrics_scroll.set_offset_dp(0.0, 1.0);
         self.synced_user_id = None;
         self.synced_user_kind = None;
         self.unfocus_all_inputs();
@@ -529,14 +557,21 @@ impl SettingsModalState {
                 self.pointer_down = *state == ElementState::Pressed;
                 if *state == ElementState::Released {
                     self.profile_scroll.handle_mouse_up();
+                    self.audio_scroll.handle_mouse_up();
                     self.admin_users_scroll.handle_mouse_up();
+                    self.metrics_scroll.handle_mouse_up();
                 }
             }
             UiInputEvent::FocusChanged(false) => {
                 self.pointer_down = false;
                 self.cancel_hotkey_capture();
+                self.dragging_vad = false;
+                self.dragging_mic_gain = false;
+                self.dragging_master_output = false;
                 self.profile_scroll.handle_mouse_up();
+                self.audio_scroll.handle_mouse_up();
                 self.admin_users_scroll.handle_mouse_up();
+                self.metrics_scroll.handle_mouse_up();
             }
             _ => {}
         }
@@ -563,25 +598,8 @@ impl SettingsModalState {
             return self.close(snapshot);
         }
 
-        if self.dragging_vad {
-            match event {
-                UiInputEvent::MouseMove { x_dp, .. } => {
-                    if let Some(slider) = self.layout.vad_slider_rect {
-                        let db = slider_x_to_vad_db(*x_dp, slider);
-                        actions.push(UiAction::Core(CoreCommand::SetVadThreshold(db)));
-                    }
-                    return actions;
-                }
-                UiInputEvent::MouseButton {
-                    button: MouseButtonKind::Left,
-                    state: ElementState::Released,
-                    ..
-                } => {
-                    self.dragging_vad = false;
-                    return actions;
-                }
-                _ => {}
-            }
+        if self.handle_audio_slider_drag(event, &mut actions) {
+            return actions;
         }
 
         if self.active_tab == SettingsTab::Profile
@@ -605,6 +623,31 @@ impl SettingsModalState {
                 .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
         {
             self.profile_scroll.scroll_by(*delta_y_dp, s);
+            return actions;
+        }
+
+        if self.active_tab == SettingsTab::AudioVideo
+            && let Some(vp) = self.layout.audio_viewport_rect
+            && let UiInputEvent::MouseMove { x_dp, y_dp } = event
+            && self.audio_scroll.handle_mouse_move(*x_dp, *y_dp, vp, s)
+        {
+            return actions;
+        }
+
+        if let UiInputEvent::Scroll {
+            delta_y_dp,
+            x_dp,
+            y_dp,
+            ..
+        } = event
+            && self.active_tab == SettingsTab::AudioVideo
+            && self
+                .layout
+                .audio_viewport_rect
+                .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+        {
+            self.open_dropdown = None;
+            self.audio_scroll.scroll_by(*delta_y_dp, s);
             return actions;
         }
 
@@ -633,6 +676,30 @@ impl SettingsModalState {
                 .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
         {
             self.admin_users_scroll.scroll_by(*delta_y_dp, s);
+            return actions;
+        }
+
+        if self.active_tab == SettingsTab::Metrics
+            && let Some(vp) = self.layout.metrics_viewport_rect
+            && let UiInputEvent::MouseMove { x_dp, y_dp } = event
+            && self.metrics_scroll.handle_mouse_move(*x_dp, *y_dp, vp, s)
+        {
+            return actions;
+        }
+
+        if let UiInputEvent::Scroll {
+            delta_y_dp,
+            x_dp,
+            y_dp,
+            ..
+        } = event
+            && self.active_tab == SettingsTab::Metrics
+            && self
+                .layout
+                .metrics_viewport_rect
+                .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+        {
+            self.metrics_scroll.scroll_by(*delta_y_dp, s);
             return actions;
         }
 
@@ -689,7 +756,14 @@ impl SettingsModalState {
                     self.handle_profile_click(event, snapshot, ts, s, &mut actions)
                 }
                 SettingsTab::AudioVideo => {
-                    self.handle_audio_video_click(*x_dp, *y_dp, snapshot, &mut actions)
+                    if self
+                        .layout
+                        .audio_viewport_rect
+                        .is_some_and(|vp| self.audio_scroll.handle_mouse_down(*x_dp, *y_dp, vp, s))
+                    {
+                        return actions;
+                    }
+                    self.handle_audio_video_click(*x_dp, *y_dp, snapshot, &mut actions);
                 }
                 SettingsTab::Hotkeys => {
                     self.handle_hotkeys_click(*x_dp, *y_dp, snapshot, &mut actions)
@@ -706,10 +780,15 @@ impl SettingsModalState {
                     }
                     self.handle_admin_click(*x_dp, *y_dp, snapshot, &mut actions);
                 }
-                SettingsTab::Metrics if is_admin_user(snapshot) => {
+                SettingsTab::Metrics => {
+                    if self.layout.metrics_viewport_rect.is_some_and(|vp| {
+                        self.metrics_scroll.handle_mouse_down(*x_dp, *y_dp, vp, s)
+                    }) {
+                        return actions;
+                    }
                     self.handle_metrics_click(*x_dp, *y_dp, snapshot, &mut actions);
                 }
-                SettingsTab::Admin | SettingsTab::Metrics => {}
+                SettingsTab::Admin => {}
             }
             return actions;
         }
@@ -868,163 +947,6 @@ impl SettingsModalState {
             password,
             display_name,
         }));
-    }
-
-    fn handle_audio_video_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        snapshot: &AppStateSnapshot,
-        actions: &mut Vec<UiAction>,
-    ) {
-        if self
-            .layout
-            .refresh_devices_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            actions.push(UiAction::Core(CoreCommand::RefreshDevices));
-        } else if self
-            .layout
-            .audio_in_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && (!snapshot.audio_inputs.is_empty()
-                || snapshot.settings.selected_audio_input.is_some())
-        {
-            self.open_dropdown = Some(DeviceDropdownKind::AudioInput);
-        } else if self
-            .layout
-            .audio_out_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && (!snapshot.audio_outputs.is_empty()
-                || snapshot.settings.selected_audio_output.is_some())
-        {
-            self.open_dropdown = Some(DeviceDropdownKind::AudioOutput);
-        } else if self
-            .layout
-            .camera_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && !snapshot.cameras.is_empty()
-        {
-            self.open_dropdown = Some(DeviceDropdownKind::Camera);
-        } else if self
-            .layout
-            .vad_mode_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            let db = snapshot
-                .settings
-                .vad_threshold
-                .clamp(VAD_MIN_DB, VAD_MAX_DB);
-            actions.push(UiAction::Core(CoreCommand::SetVoiceMode(VoiceMode::Vad {
-                threshold_db: db,
-            })));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
-                synced_settings_with_vad(&snapshot.settings, db),
-            ))));
-        } else if self
-            .layout
-            .ptt_mode_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            let mode = VoiceMode::PushToTalk { active: false };
-            let mut next = snapshot.settings.clone();
-            next.voice_mode = mode;
-            actions.push(UiAction::Core(CoreCommand::SetVoiceMode(mode)));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
-                next,
-            ))));
-        } else if let Some(slider) = self.layout.vad_slider_rect
-            && rect_contains(
-                Rect::new(
-                    slider.x - 6.0,
-                    slider.y - 10.0,
-                    slider.w + 12.0,
-                    slider.h + 20.0,
-                ),
-                x,
-                y,
-            )
-        {
-            self.dragging_vad = true;
-            let db = slider_x_to_vad_db(x, slider);
-            actions.push(UiAction::Core(CoreCommand::SetVadThreshold(db)));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
-                synced_settings_with_vad(&snapshot.settings, db),
-            ))));
-        } else if self
-            .layout
-            .ptt_capture_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            if self.capturing_hotkey == Some(GlobalHotkeyAction::PushToTalk) {
-                self.capturing_hotkey = None;
-                self.hotkey_duplicate_warning = None;
-            } else {
-                self.start_hotkey_capture(GlobalHotkeyAction::PushToTalk, actions);
-            }
-        } else if self
-            .layout
-            .mic_test_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && (!snapshot.audio_inputs.is_empty() || snapshot.mic_test_active)
-        {
-            actions.push(UiAction::Core(CoreCommand::SetMicTest(
-                !snapshot.mic_test_active,
-            )));
-        } else if self
-            .layout
-            .camera_preview_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            && (!snapshot.cameras.is_empty() || snapshot.camera_preview_active)
-        {
-            actions.push(UiAction::Core(CoreCommand::SetCameraPreview(
-                !snapshot.camera_preview_active,
-            )));
-        }
-    }
-
-    fn handle_notifications_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        snapshot: &AppStateSnapshot,
-        actions: &mut Vec<UiAction>,
-    ) {
-        let mut next = snapshot.settings.clone();
-        if self
-            .layout
-            .toggle_tray_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            next.minimize_to_tray = !next.minimize_to_tray;
-        } else if self
-            .layout
-            .toggle_notifications_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            next.notifications_enabled = !next.notifications_enabled;
-        } else if self
-            .layout
-            .toggle_sounds_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            next.sounds_enabled = !next.sounds_enabled;
-        } else if self
-            .layout
-            .toggle_telemetry_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-            || self
-                .layout
-                .toggle_telemetry_row_rect
-                .is_some_and(|r| rect_contains(r, x, y))
-        {
-            next.telemetry_enabled = !next.telemetry_enabled;
-        } else {
-            return;
-        }
-        actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
-            next,
-        ))));
     }
 
     /// Renders the Settings modal overlay when open or animating closed.
@@ -1198,10 +1120,10 @@ impl SettingsModalState {
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 self.render_admin_tab(ctx, snapshot, body, s, &mut cursor);
             }
-            SettingsTab::Metrics if is_admin_user(snapshot) => {
+            SettingsTab::Metrics => {
                 self.render_metrics_tab(ctx, snapshot, body, s, &mut cursor);
             }
-            SettingsTab::Admin | SettingsTab::Metrics => {}
+            SettingsTab::Admin => {}
         }
 
         self.desired_cursor = if self.open { cursor } else { UiCursor::Default };
@@ -1239,8 +1161,8 @@ impl SettingsModalState {
         ];
         if is_admin_user(snapshot) {
             tabs.push(SettingsTab::Admin);
-            tabs.push(SettingsTab::Metrics);
         }
+        tabs.push(SettingsTab::Metrics);
         for (i, tab) in tabs.into_iter().enumerate() {
             layout.nav_tabs.push((
                 tab,
@@ -1327,132 +1249,15 @@ impl SettingsModalState {
                 }
             }
             SettingsTab::AudioVideo => {
-                let dev_y = cy + if snapshot.livekit_degraded { 40.0 } else { 0.0 };
-                let sel_w = (cw - 32.0).max(160.0);
-                layout.refresh_devices_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 44.0, dev_y + 10.0, 28.0, 28.0),
-                    s,
-                ));
-                let r_in = snap_rect(Rect::new(cx + 16.0, dev_y + 52.0, sel_w, 34.0), s);
-                let r_out = snap_rect(Rect::new(cx + 16.0, dev_y + 110.0, sel_w, 34.0), s);
-                let r_cam = snap_rect(Rect::new(cx + 16.0, dev_y + 168.0, sel_w, 34.0), s);
-                layout.audio_in_rect = Some(r_in);
-                layout.audio_out_rect = Some(r_out);
-                layout.camera_rect = Some(r_cam);
-
-                if let Some(kind) = self.open_dropdown {
-                    let (anchor, devices, has_system_row): (Rect, &[MediaDevice], bool) = match kind
-                    {
-                        DeviceDropdownKind::AudioInput => (r_in, &snapshot.audio_inputs, true),
-                        DeviceDropdownKind::AudioOutput => (r_out, &snapshot.audio_outputs, true),
-                        DeviceDropdownKind::Camera => (r_cam, &snapshot.cameras, false),
-                    };
-                    let mut row_idx = 0usize;
-                    if has_system_row {
-                        layout.dropdown_items.push((
-                            kind,
-                            None,
-                            snap_rect(
-                                Rect::new(anchor.x, anchor.bottom() + 4.0, anchor.w, 30.0),
-                                s,
-                            ),
-                        ));
-                        row_idx = 1;
-                    }
-                    for dev in devices {
-                        layout.dropdown_items.push((
-                            kind,
-                            Some(dev.id.clone()),
-                            snap_rect(
-                                Rect::new(
-                                    anchor.x,
-                                    anchor.bottom() + 4.0 + row_idx as f32 * 30.0,
-                                    anchor.w,
-                                    30.0,
-                                ),
-                                s,
-                            ),
-                        ));
-                        row_idx += 1;
-                    }
-                }
-
-                let voice_y = dev_y + 226.0;
-                let seg_w = (cw - 36.0) * 0.5;
-                layout.vad_mode_rect = Some(snap_rect(
-                    Rect::new(cx + 16.0, voice_y + 38.0, seg_w, 32.0),
-                    s,
-                ));
-                layout.ptt_mode_rect = Some(snap_rect(
-                    Rect::new(cx + 20.0 + seg_w, voice_y + 38.0, seg_w, 32.0),
-                    s,
-                ));
-                match snapshot.settings.voice_mode {
-                    VoiceMode::Vad { .. } => {
-                        layout.vad_slider_rect = Some(snap_rect(
-                            Rect::new(cx + 16.0, voice_y + 106.0, cw - 32.0, 10.0),
-                            s,
-                        ));
-                    }
-                    VoiceMode::PushToTalk { .. } => {
-                        let ptt_w = btn_w(ts, "Назначить", None, ButtonStyle::Secondary, s)
-                            .max(btn_w(ts, "Нажмите...", None, ButtonStyle::Primary, s))
-                            .max(120.0)
-                            .min((cw - 120.0).max(110.0));
-                        layout.ptt_capture_rect = Some(snap_rect(
-                            Rect::new(cx + cw - 16.0 - ptt_w, voice_y + 88.0, ptt_w, 32.0),
-                            s,
-                        ));
-                    }
-                }
-                let btn_y = voice_y + 146.0;
-                let mut mic_w = btn_w(
+                let body_h = (card.h - 76.0).max(160.0);
+                crate::settings_audio_tab::compute_audio_video_layout(
+                    self,
+                    &mut layout,
+                    snapshot,
+                    Rect::new(cx, cy, cw, body_h),
                     ts,
-                    "Проверить микрофон",
-                    Some(Icon::Mic),
-                    ButtonStyle::Secondary,
                     s,
-                )
-                .max(btn_w(
-                    ts,
-                    "Остановить тест",
-                    Some(Icon::Mic),
-                    ButtonStyle::Danger,
-                    s,
-                ))
-                .max(196.0);
-                let mut cam_w = btn_w(
-                    ts,
-                    "Проверить камеру",
-                    Some(Icon::Video),
-                    ButtonStyle::Secondary,
-                    s,
-                )
-                .max(btn_w(
-                    ts,
-                    "Остановить превью",
-                    Some(Icon::Video),
-                    ButtonStyle::Danger,
-                    s,
-                ))
-                .max(188.0);
-                let avail_row = (cw - 42.0).max(200.0);
-                if mic_w + cam_w > avail_row {
-                    let ratio = avail_row / (mic_w + cam_w);
-                    mic_w = (mic_w * ratio).floor();
-                    cam_w = (avail_row - mic_w).max(80.0);
-                }
-                layout.mic_test_rect = Some(snap_rect(Rect::new(cx + 16.0, btn_y, mic_w, 34.0), s));
-                layout.camera_preview_rect = Some(snap_rect(
-                    Rect::new(cx + 16.0 + mic_w + 10.0, btn_y, cam_w, 34.0),
-                    s,
-                ));
-                if snapshot.camera_preview_active {
-                    layout.camera_preview_frame_rect = Some(snap_rect(
-                        Rect::new(cx + 16.0, btn_y + 44.0, 192.0, 108.0),
-                        s,
-                    ));
-                }
+                );
             }
             SettingsTab::Hotkeys => {
                 self.compute_hotkeys_layout(
@@ -1582,10 +1387,18 @@ impl SettingsModalState {
                     layout.admin_user_actions.push((second, right_r));
                 }
             }
-            SettingsTab::Metrics if is_admin_user(snapshot) => {
-                crate::settings_metrics_tab::compute_metrics_layout(&mut layout, cx, cy, cw, ts, s);
+            SettingsTab::Metrics => {
+                let body_h = (card.h - 76.0).max(160.0);
+                crate::settings_metrics_tab::compute_metrics_layout(
+                    self,
+                    &mut layout,
+                    snapshot,
+                    Rect::new(cx, cy, cw, body_h),
+                    ts,
+                    s,
+                );
             }
-            SettingsTab::Admin | SettingsTab::Metrics => {}
+            SettingsTab::Admin => {}
         }
         self.layout = layout;
     }
@@ -1609,14 +1422,6 @@ fn open_card_y(viewport: Viewport) -> f32 {
 
 fn closed_card_y(viewport: Viewport) -> f32 {
     viewport.height_dp() + 100.0
-}
-
-fn slider_x_to_vad_db(x_dp: f32, slider: Rect) -> f32 {
-    if slider.w <= 0.0 || !x_dp.is_finite() {
-        return -42.0;
-    }
-    let frac = ((x_dp - slider.x) / slider.w).clamp(0.0, 1.0);
-    (VAD_MIN_DB + frac * (VAD_MAX_DB - VAD_MIN_DB)).round()
 }
 
 fn profile_content_height(is_guest: bool, has_error: bool, has_success: bool) -> f32 {

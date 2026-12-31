@@ -263,6 +263,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes_calls::update_call_state),
         )
         .route(
+            "/api/v1/calls/{call_id}/participants/{user_id}/audio-control",
+            post(routes_calls::update_remote_audio),
+        )
+        .route(
             "/api/v1/telemetry",
             post(routes_telemetry::ingest_telemetry),
         )

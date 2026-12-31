@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
+use rudis_core::CoreRuntime;
 use rudis_core::traits::{
-    MediaEngine, NotificationSink, SecretStore, SecretStoreError, StateStorage, StorageError,
-    StoredFileEntry, UiWaker,
+    FrameSink, MediaEngine, NotificationSink, SecretStore, SecretStoreError, StateStorage,
+    StorageError, StoredFileEntry, UiVideoFrame, UiWaker,
 };
 use rudis_core::ui_contract::AttachmentLoadState;
 use rudis_platform::notify::DesktopNotifier;
@@ -590,6 +591,32 @@ pub fn create_media_engine() -> Arc<dyn MediaEngine> {
 #[cfg(not(feature = "rtc"))]
 pub fn create_media_engine() -> Arc<dyn MediaEngine> {
     Arc::new(rudis_core::MockMediaEngine::new())
+}
+
+/// Polls pending video frames into `sink` and returns the start [`Instant`]
+/// when at least one frame was delivered on this tick.
+pub(crate) fn poll_video_frames_timed(
+    core: &CoreRuntime,
+    sink: &mut dyn FrameSink,
+) -> Option<Instant> {
+    struct CountingSink<'a> {
+        inner: &'a mut dyn FrameSink,
+        count: usize,
+    }
+    impl FrameSink for CountingSink<'_> {
+        fn on_frame(&mut self, frame: &UiVideoFrame) {
+            self.count = self.count.saturating_add(1);
+            self.inner.on_frame(frame);
+        }
+    }
+
+    let started_at = Instant::now();
+    let mut counting = CountingSink {
+        inner: sink,
+        count: 0,
+    };
+    core.poll_video_frames(&mut counting);
+    (counting.count > 0).then_some(started_at)
 }
 
 #[cfg(test)]

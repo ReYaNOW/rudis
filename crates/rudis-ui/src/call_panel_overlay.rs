@@ -6,26 +6,32 @@ use std::collections::{HashMap, HashSet};
 use rudis_core::traits::{UiVideoFrame, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, IncomingCallState,
+    RemoteAudioOverrideView,
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_proto::CallSummaryDto;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use uuid::Uuid;
 
 use super::{
-    CALL_VIDEO_TEX_BASE, CallButton, CallPanelLayout, CallPanelOutcome, CallRenderCtx, CallTile,
+    CallButton, CallPanelLayout, CallPanelOutcome, CallPanelState, CallRenderCtx, CallTile,
     CallViewMode, ControlBarDensity, GroupCallBannerLayout, IncomingCallLayout, VolumePopoverState,
-    VolumeTarget, draw_text, layout_para, plural_participants, slider_x_to_gain, srect,
+    VolumeTarget, active_group_banner_summary, draw_text, effective_mic_gain, group_banner_label,
+    is_visible_call_participant, layout_para, slider_x_to_gain, srect,
 };
+use crate::call_context_menu::context_menu_cursor;
 use crate::call_panel_screen::{
     AudioWarningBannerInfo, FocusTopBarInfo, ScreenTileRenderInfo, format_screen_quality_badge,
     render_audio_warning_banner, render_focus_top_bar, render_screen_tile,
 };
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
 use crate::widgets::{
-    Button, ButtonState, ButtonStyle, draw_button, draw_card, draw_card_with_fill, rect_contains,
-    round_px, safe_scale, snap_dp, snap_rect,
+    Button, ButtonState, ButtonStyle, apply_pointer_cursor, draw_button, draw_card,
+    draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
 };
-use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiInputEvent};
+use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputEvent};
+
+const CALL_VIDEO_TEX_BASE: u32 = 0x5000_0000;
 
 /// Reusable GPU texture pool for call video slots (zero per-frame allocations).
 #[derive(Clone, Debug)]
@@ -94,6 +100,7 @@ pub(super) struct TileRenderInfo<'a> {
     pub(super) tile: Rect,
     pub(super) participant: &'a CallParticipantView,
     pub(super) is_self: bool,
+    pub(super) effective_mic_gain: f32,
     pub(super) voice_tag: &'a str,
     pub(super) frame: Option<&'a UiVideoFrame>,
     pub(super) vol_rect: Option<Rect>,
@@ -153,12 +160,31 @@ pub(super) fn render_participant_tile(
                 list,
                 ts,
                 (tile.x + 10.0, tile.y + 8.0),
-                tile.w - 16.0,
+                (tile.w - 116.0).max(60.0),
                 "Вы · превью",
                 st,
                 s,
             );
         }
+    }
+
+    if info.is_self {
+        let tag_p = layout_para(
+            ts,
+            info.voice_tag,
+            TextStyle::sans(10.5, palette::TEXT_SECONDARY),
+            110.0,
+            s,
+        );
+        let tag_w = (tag_p.max_line_width_px() / s + 12.0).clamp(36.0, 116.0);
+        let tag_r = srect(tile.right() - tag_w - 8.0, tile.y + 8.0, tag_w, 20.0, s);
+        list.rounded_rect(tag_r, [6.0; 4], badge_bg);
+        let tx = snap_dp(
+            tag_r.x + ((tag_r.w - tag_p.max_line_width_px() / s) * 0.5).max(4.0),
+            s,
+        );
+        let ty = snap_dp(tag_r.y + ((tag_r.h - tag_p.height_dp()) * 0.5).max(2.0), s);
+        ts.draw_paragraph(list, &tag_p, tx, ty);
     }
 
     let label = if info.is_self {
@@ -202,53 +228,39 @@ pub(super) fn render_participant_tile(
     }
 
     if let Some(vr) = info.vol_rect {
-        let vol_bg = if !info.is_self && info.vol_hovered {
+        let vol_bg = if info.vol_hovered {
             Color::hex(0x3B3E4D).with_alpha(0.92)
         } else {
             badge_bg
         };
         list.rounded_rect(vr, [6.0; 4], vol_bg);
-        if info.is_self {
-            let vp = layout_para(
-                ts,
-                info.voice_tag,
-                TextStyle::sans(11.0, palette::TEXT_SECONDARY),
-                vr.w - 8.0,
-                s,
-            );
-            let vx = snap_dp(
-                vr.x + ((vr.w - vp.max_line_width_px() / s) * 0.5).max(4.0),
-                s,
-            );
-            let vy = snap_dp(vr.y + ((vr.h - vp.height_dp()) * 0.5).max(2.0), s);
-            ts.draw_paragraph(list, &vp, vx, vy);
+        let fg = if info.vol_hovered {
+            palette::TEXT
         } else {
-            let fg = if info.vol_hovered {
-                palette::TEXT
-            } else {
-                palette::TEXT_SECONDARY
-            };
-            ts.draw_icon(
-                list,
-                icons,
-                Icon::Volume,
-                srect(vr.x + 6.0, vr.y + 5.0, 14.0, 14.0, s),
-                fg,
-            );
-            let pct = format!(
-                "{}%",
-                (p.local_volume.clamp(0.0, 2.0) * 100.0).round() as u32
-            );
-            draw_text(
-                list,
-                ts,
-                (vr.x + 24.0, vr.y + 5.0),
-                vr.w - 24.0,
-                &pct,
-                TextStyle::sans(11.5, fg),
-                s,
-            );
-        }
+            palette::TEXT_SECONDARY
+        };
+        let (icon, gain) = if info.is_self {
+            (Icon::Mic, info.effective_mic_gain.clamp(0.0, 2.0))
+        } else {
+            (Icon::Volume, p.local_volume.clamp(0.0, 2.0))
+        };
+        ts.draw_icon(
+            list,
+            icons,
+            icon,
+            srect(vr.x + 6.0, vr.y + 5.0, 14.0, 14.0, s),
+            fg,
+        );
+        let pct = format!("{}%", (gain * 100.0).round() as u32);
+        draw_text(
+            list,
+            ts,
+            (vr.x + 24.0, vr.y + 5.0),
+            vr.w - 24.0,
+            &pct,
+            TextStyle::sans(11.5, fg),
+            s,
+        );
     }
 
     let (bw, bc) = if speaking {
@@ -259,15 +271,102 @@ pub(super) fn render_participant_tile(
     list.rounded_rect_border(tile, [10.0; 4], bw, bc);
 }
 
+pub(super) struct RemoteOverrideBannerView<'a> {
+    pub(super) banner_rect: Rect,
+    pub(super) reset_rect: Rect,
+    pub(super) override_view: &'a RemoteAudioOverrideView,
+    pub(super) hovered: bool,
+    pub(super) pressed: bool,
+    pub(super) scale: f32,
+}
+
+pub(super) fn render_remote_override_banner(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    view: RemoteOverrideBannerView<'_>,
+) {
+    let RemoteOverrideBannerView {
+        banner_rect,
+        reset_rect,
+        override_view,
+        hovered,
+        pressed,
+        scale,
+    } = view;
+    let s = safe_scale(scale);
+    draw_card_with_fill(
+        list,
+        banner_rect,
+        6.0,
+        palette::WARNING.with_alpha(0.14),
+        palette::WARNING.with_alpha(0.75),
+        s,
+    );
+    let mut text = if override_view.actor_display_name.trim().is_empty() {
+        "Микрофон настроен админом".to_string()
+    } else {
+        format!(
+            "Микрофон настроен админом ({})",
+            override_view.actor_display_name.trim()
+        )
+    };
+    if let Some(db) = override_view.vad_threshold_db {
+        text.push_str(&format!(" · VAD {db:.0} дБ"));
+    }
+    if let Some(gain) = override_view.mic_gain {
+        text.push_str(&format!(
+            " · {}%",
+            (gain.clamp(0.0, 2.0) * 100.0).round() as u32
+        ));
+    }
+    let text_w = (reset_rect.x - banner_rect.x - 18.0).max(60.0);
+    let p = layout_para(
+        ts,
+        &text,
+        TextStyle::sans(11.5, palette::WARNING).ellipsis(),
+        text_w,
+        s,
+    );
+    let ty = snap_dp(
+        banner_rect.y + ((banner_rect.h - p.height_dp()) * 0.5).max(2.0),
+        s,
+    );
+    ts.draw_paragraph(list, &p, snap_dp(banner_rect.x + 10.0, s), ty);
+
+    let btn = Button {
+        label: "Сбросить",
+        icon: None,
+        style: ButtonStyle::Secondary,
+        state: ButtonState {
+            hovered,
+            pressed,
+            disabled: false,
+        },
+    };
+    draw_button(list, ts, icons, reset_rect, btn, s);
+}
+
+pub(super) struct VolumePopoverView<'a> {
+    pub(super) pop_rect: Rect,
+    pub(super) slider_rect: Rect,
+    pub(super) title: &'a str,
+    pub(super) gain: f32,
+    pub(super) scale: f32,
+}
+
 pub(super) fn render_volume_popover(
     list: &mut DrawList,
     ts: &mut TextSystem,
-    pop_rect: Rect,
-    slider_rect: Rect,
-    title: &str,
-    gain: f32,
-    scale: f32,
+    view: VolumePopoverView<'_>,
 ) {
+    let VolumePopoverView {
+        pop_rect,
+        slider_rect,
+        title,
+        gain,
+        scale,
+    } = view;
     let s = safe_scale(scale);
     draw_card_with_fill(list, pop_rect, 10.0, palette::SURFACE, palette::BORDER, s);
 
@@ -364,18 +463,12 @@ pub(super) fn render_group_banner(
     );
     list.rounded_rect(dot, [5.0; 4], palette::SUCCESS);
 
-    let count = info.summary.participants.len().max(1);
+    let label = group_banner_label(info.summary);
     let tx = snap_dp(dot.right() + 10.0, s);
     let text_w = (info.layout.join_audio_rect.x - 10.0 - tx).max(0.0);
     if text_w >= 8.0 {
         let mut p = Paragraph::new(Wrap::Words);
-        p.push(
-            &format!(
-                "Идёт групповой звонок · {count} {}",
-                plural_participants(count)
-            ),
-            TextStyle::sans_bold(13.5, palette::TEXT).ellipsis(),
-        );
+        p.push(&label, TextStyle::sans_bold(13.5, palette::TEXT).ellipsis());
         if info.snapshot.livekit_degraded {
             p.push(
                 " · LiveKit ограничен",
@@ -523,10 +616,14 @@ pub(super) fn render_incoming_overlay(
 pub(super) fn handle_volume_popover_event(
     volume_popover: &mut Option<VolumePopoverState>,
     layout: &CallPanelLayout,
+    me_id: Option<Uuid>,
     event: &UiInputEvent,
     actions: &mut Vec<UiAction>,
 ) -> bool {
     let emit_volume = |target: VolumeTarget, gain: f32, actions: &mut Vec<UiAction>| match target {
+        VolumeTarget::Voice(user_id) if me_id == Some(user_id) => {
+            actions.push(UiAction::Core(CoreCommand::SetMicGain(gain)));
+        }
         VolumeTarget::Voice(user_id) => {
             actions.push(UiAction::Core(CoreCommand::SetPeerVolume { user_id, gain }));
         }
@@ -545,7 +642,13 @@ pub(super) fn handle_volume_popover_event(
             *volume_popover = None;
             true
         }
-        UiInputEvent::MouseMove { x_dp, .. } => {
+        UiInputEvent::FocusChanged(false) => {
+            if let Some(pop) = volume_popover.as_mut() {
+                pop.dragging = false;
+            }
+            false
+        }
+        UiInputEvent::MouseMove { x_dp, y_dp } => {
             let dragging = volume_popover.as_ref().is_some_and(|p| p.dragging);
             if dragging
                 && let (Some(slider), Some(pop)) =
@@ -554,7 +657,15 @@ pub(super) fn handle_volume_popover_event(
                 emit_volume(pop.target, slider_x_to_gain(*x_dp, slider), actions);
                 return true;
             }
-            false
+            layout
+                .popover_rect
+                .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+        }
+        UiInputEvent::Scroll { x_dp, y_dp, .. } => {
+            volume_popover.as_ref().is_some_and(|p| p.dragging)
+                || layout
+                    .popover_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
         }
         UiInputEvent::MouseButton {
             button: MouseButtonKind::Left,
@@ -589,6 +700,8 @@ pub(super) fn handle_volume_popover_event(
         UiInputEvent::MouseButton {
             button: MouseButtonKind::Left,
             state: ElementState::Released,
+            x_dp,
+            y_dp,
             ..
         } => {
             if let Some(pop) = volume_popover.as_mut()
@@ -597,7 +710,9 @@ pub(super) fn handle_volume_popover_event(
                 pop.dragging = false;
                 return true;
             }
-            false
+            layout
+                .popover_rect
+                .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
         }
         _ => false,
     }
@@ -721,11 +836,32 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
     let snapshot = info.snapshot;
     let layout = info.layout;
     let me_id = snapshot.me.as_ref().map(|m| m.id);
+    let self_mic_gain = effective_mic_gain(snapshot);
     let voice_tag = match snapshot.settings.voice_mode {
         VoiceMode::Vad { .. } => "VAD",
         VoiceMode::PushToTalk { active: true } => "PTT · в эфире",
         VoiceMode::PushToTalk { active: false } => "PTT",
     };
+
+    if let (Some(ov), Some(banner_rect), Some(reset_rect)) = (
+        snapshot.remote_audio_override.as_ref(),
+        layout.remote_override_banner_rect,
+        layout.remote_override_reset_rect,
+    ) {
+        render_remote_override_banner(
+            list,
+            ts,
+            icons,
+            RemoteOverrideBannerView {
+                banner_rect,
+                reset_rect,
+                override_view: ov,
+                hovered: info.hovered_button == Some(CallButton::ResetRemoteOverride),
+                pressed: info.pressed_button == Some(CallButton::ResetRemoteOverride),
+                scale: s,
+            },
+        );
+    }
 
     if let (CallViewMode::Focus(focused), Some(bar_rect), Some(grid_btn), Some(fs_btn)) = (
         info.view_mode,
@@ -799,7 +935,11 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
         let compact = focused_in_strip(idx);
         match tile_id {
             CallTile::Participant(uid) => {
-                let Some(p) = call.participants.iter().find(|p| p.user_id == uid) else {
+                let Some(p) = call
+                    .participants
+                    .iter()
+                    .find(|p| p.user_id == uid && is_visible_call_participant(p))
+                else {
                     continue;
                 };
                 let is_self = me_id == Some(p.user_id);
@@ -829,6 +969,7 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
                         tile,
                         participant: p,
                         is_self,
+                        effective_mic_gain: self_mic_gain,
                         voice_tag,
                         frame: ctx.video_frames.get(&slot),
                         vol_rect,
@@ -1040,4 +1181,134 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
         };
         draw_icon_pill(list, ts, icons, r, Icon::Settings, style);
     }
+}
+
+/// Computes the desired cursor over the active call top zone or group call banner.
+pub(crate) fn call_panel_top_cursor(
+    panel: &CallPanelState,
+    snapshot: &AppStateSnapshot,
+    pointer: Option<(f32, f32)>,
+) -> UiCursor {
+    let mut cursor = UiCursor::Default;
+    let call_layout = panel.call_layout();
+    if let Some(call) = snapshot.active_call.as_ref()
+        && call_layout.panel_rect.w > 0.0
+        && call_layout.panel_rect.h > 0.0
+    {
+        apply_pointer_cursor(call_layout.collapse_btn_rect, pointer, false, &mut cursor);
+        for rect in [
+            call_layout.remote_override_reset_rect,
+            call_layout.focus_grid_btn_rect,
+            call_layout.focus_fullscreen_btn_rect,
+            call_layout.focus_strip_toggle_btn_rect,
+            call_layout.audio_warning_enable_btn_rect,
+            call_layout.audio_warning_dismiss_btn_rect,
+            call_layout.mute_btn_rect,
+            call_layout.deafen_btn_rect,
+            call_layout.screen_share_btn_rect,
+            call_layout.settings_btn_rect,
+            call_layout.leave_btn_rect,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if let Some(rect) = call_layout.camera_btn_rect {
+            let disabled = snapshot.cameras.is_empty() && !call.camera_on;
+            apply_pointer_cursor(rect, pointer, disabled, &mut cursor);
+        }
+        for (_, rect) in &call_layout.target_volume_btn_rects {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (tile, rect) in &call_layout.call_tile_rects {
+            let is_focused_stage =
+                matches!(panel.view_mode(), CallViewMode::Focus(focused) if focused == *tile);
+            apply_pointer_cursor(*rect, pointer, is_focused_stage, &mut cursor);
+        }
+    } else if active_group_banner_summary(snapshot).is_some()
+        && panel.banner_layout().banner_rect.w > 0.0
+        && panel.banner_layout().banner_rect.h > 0.0
+    {
+        let banner = panel.banner_layout();
+        apply_pointer_cursor(
+            banner.join_audio_rect,
+            pointer,
+            snapshot.livekit_degraded,
+            &mut cursor,
+        );
+        apply_pointer_cursor(
+            banner.join_video_rect,
+            pointer,
+            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
+            &mut cursor,
+        );
+    }
+    cursor
+}
+
+/// Returns `Some(cursor)` when `pointer` lies over a floating call overlay
+/// (incoming DM call card, participant context menu, volume popover, or screen menu).
+pub(crate) fn call_panel_overlay_cursor(
+    panel: &CallPanelState,
+    snapshot: &AppStateSnapshot,
+    pointer: Option<(f32, f32)>,
+) -> Option<UiCursor> {
+    let (x, y) = pointer?;
+    let incoming = panel.incoming_layout();
+    if snapshot.incoming_call.is_some() && rect_contains(incoming.card_rect, x, y) {
+        let mut cursor = UiCursor::Default;
+        apply_pointer_cursor(
+            incoming.accept_audio_rect,
+            pointer,
+            snapshot.livekit_degraded,
+            &mut cursor,
+        );
+        apply_pointer_cursor(
+            incoming.accept_video_rect,
+            pointer,
+            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
+            &mut cursor,
+        );
+        apply_pointer_cursor(incoming.decline_rect, pointer, false, &mut cursor);
+        return Some(cursor);
+    }
+    let call_layout = panel.call_layout();
+    if snapshot.active_call.is_some() {
+        if panel.context_menu.is_some()
+            && let Some(menu_layout) = call_layout.context_menu_layout.as_ref()
+            && let Some(c) = context_menu_cursor(menu_layout, pointer)
+        {
+            return Some(c);
+        }
+        if panel.volume_popover.is_some()
+            && call_layout
+                .popover_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            let mut cursor = UiCursor::Default;
+            if let Some(slider) = call_layout.popover_slider_rect {
+                apply_pointer_cursor(slider, pointer, false, &mut cursor);
+            }
+            return Some(cursor);
+        }
+        if panel.is_screen_menu_open()
+            && call_layout
+                .screen_menu_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            let mut cursor = UiCursor::Default;
+            for rect in [
+                call_layout.screen_menu_update_rect,
+                call_layout.screen_menu_stop_rect,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                apply_pointer_cursor(rect, pointer, false, &mut cursor);
+            }
+            return Some(cursor);
+        }
+    }
+    None
 }

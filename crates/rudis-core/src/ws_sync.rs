@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use rudis_proto::{
     CallSummaryDto, ChatDto, ChatSyncSummary, ClientWsFrame, MessagesPageResponse, MessagesQuery,
-    ServerWsFrame, WS_CAP_USER_UPDATED,
+    ServerWsFrame, WS_CAP_CALL_TELEMETRY, WS_CAP_USER_UPDATED,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -130,7 +130,7 @@ pub enum WsSyncEvent {
     AuthFailed(String),
 }
 
-/// Handle to send outgoing WS frames (`Typing`, `Ping`) and stop [`WsSyncClient`].
+/// Handle to send outgoing WS frames (`Typing`, `Ping`, `CallPeerTelemetry`) and stop [`WsSyncClient`].
 #[derive(Clone, Debug)]
 pub struct WsSyncHandle {
     outbound_tx: mpsc::UnboundedSender<ClientWsFrame>,
@@ -138,9 +138,25 @@ pub struct WsSyncHandle {
 }
 
 impl WsSyncHandle {
-    /// Queues an outgoing [`ClientWsFrame`] (`Typing` or `Ping`).
+    /// Queues an outgoing [`ClientWsFrame`] (`Typing`, `Ping`, or `CallPeerTelemetry`).
     pub fn send_frame(&self, frame: ClientWsFrame) -> bool {
         self.outbound_tx.send(frame).is_ok()
+    }
+
+    /// Queues a [`ClientWsFrame::CallPeerTelemetry`] frame for the active call.
+    pub fn send_call_peer_telemetry(
+        &self,
+        call_id: Uuid,
+        rtt_ms: u32,
+        vad_threshold_db_tenths: Option<i16>,
+        mic_gain_permille: Option<u16>,
+    ) -> bool {
+        self.send_frame(ClientWsFrame::CallPeerTelemetry {
+            call_id,
+            rtt_ms,
+            vad_threshold_db_tenths,
+            mic_gain_permille,
+        })
     }
 
     /// Signals the WS sync loop to stop cleanly.
@@ -318,7 +334,10 @@ impl WsSyncClient {
         let hello = ClientWsFrame::Hello {
             ticket,
             cursors: cursors.clone(),
-            capabilities: vec![WS_CAP_USER_UPDATED.to_owned()],
+            capabilities: vec![
+                WS_CAP_USER_UPDATED.to_owned(),
+                WS_CAP_CALL_TELEMETRY.to_owned(),
+            ],
         };
         let hello_json = match serde_json::to_string(&hello) {
             Ok(json) => json,

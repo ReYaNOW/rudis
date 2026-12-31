@@ -227,6 +227,9 @@ impl CallFsm {
                     screen_fps,
                     screen_audio_active,
                     screen_local_volume,
+                    rtt_ms: None,
+                    vad_threshold_db: None,
+                    mic_gain: None,
                 }
             })
             .collect()

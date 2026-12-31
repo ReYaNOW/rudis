@@ -16,9 +16,10 @@ use futures_util::future::BoxFuture;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rudis_proto::{
-    ApiError, CallKind, CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto,
-    ChatSyncSummary, ClientWsFrame, ErrorCode, ServerWsFrame, WS_CAP_USER_UPDATED,
-    WsTicketResponse,
+    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallKind, CallParticipantDto, CallParticipantState,
+    CallStatus, CallSummaryDto, ChatSyncSummary, ClientWsFrame, ErrorCode, MIC_GAIN_MAX_PERMILLE,
+    ServerWsFrame, VAD_THRESHOLD_MAX_TENTHS, VAD_THRESHOLD_MIN_TENTHS, WS_CAP_CALL_TELEMETRY,
+    WS_CAP_USER_UPDATED, WsTicketResponse,
 };
 use sqlx::{PgConnection, PgPool, Row};
 use tokio::sync::{mpsc, watch};
@@ -37,6 +38,8 @@ const WS_TICKET_MAX_ENTRIES: usize = 50_000;
 pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
 /// Outbound per-connection channel capacity.
 const CONN_CHANNEL_CAPACITY: usize = 512;
+/// Minimum interval between inbound `CallPeerTelemetry` frames per session.
+const CALL_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Timing configuration for [`WsHub`] (defaults match Stage 1 spec).
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +118,7 @@ struct ConnEntry {
     user_id: Uuid,
     session_id: Uuid,
     supports_user_updated: bool,
+    supports_call_telemetry: bool,
     tx: mpsc::Sender<ServerWsFrame>,
     close_tx: watch::Sender<Option<CloseReason>>,
     chats: HashSet<Uuid>,
@@ -132,8 +136,10 @@ struct PresenceEntry {
 struct HubInner {
     connections: HashMap<u64, ConnEntry>,
     user_conns: HashMap<Uuid, HashSet<u64>>,
+    session_conns: HashMap<Uuid, HashSet<u64>>,
     chat_conns: HashMap<Uuid, HashSet<u64>>,
     presence: HashMap<Uuid, PresenceEntry>,
+    call_telemetry_last_at: HashMap<Uuid, Instant>,
 }
 
 /// Real in-memory WebSocket fan-out hub, ticket store, and presence tracker.
@@ -230,6 +236,7 @@ impl WsHub {
         user_id: Uuid,
         session_id: Uuid,
         supports_user_updated: bool,
+        supports_call_telemetry: bool,
     ) -> Option<RegisteredConn> {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
@@ -243,6 +250,7 @@ impl WsHub {
                     user_id,
                     session_id,
                     supports_user_updated,
+                    supports_call_telemetry,
                     tx,
                     close_tx,
                     chats: HashSet::new(),
@@ -250,6 +258,11 @@ impl WsHub {
                 },
             );
             guard.user_conns.entry(user_id).or_default().insert(conn_id);
+            guard
+                .session_conns
+                .entry(session_id)
+                .or_default()
+                .insert(conn_id);
 
             let pres = guard.presence.entry(user_id).or_default();
             pres.active_conns = pres.active_conns.saturating_add(1);
@@ -305,6 +318,58 @@ impl WsHub {
                     .map(|c| c.chats.contains(&chat_id))
             })
             .unwrap_or(false)
+    }
+
+    /// Enforces [`CALL_TELEMETRY_MIN_INTERVAL`] per `session_id` across all WS connections
+    /// belonging to that session.
+    #[must_use]
+    pub fn allow_call_peer_telemetry(&self, session_id: Uuid, now: Instant) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard
+            .call_telemetry_last_at
+            .get(&session_id)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < CALL_TELEMETRY_MIN_INTERVAL)
+        {
+            return false;
+        }
+        guard.call_telemetry_last_at.insert(session_id, now);
+        true
+    }
+
+    /// Sends an ephemeral frame best-effort only to connections belonging to `session_id`
+    /// (optionally requiring `WS_CAP_CALL_TELEMETRY`). Full or closed channels are ignored
+    /// without marking the client as a slow consumer.
+    #[must_use]
+    pub fn send_to_session_best_effort(
+        &self,
+        session_id: Uuid,
+        require_call_telemetry_cap: bool,
+        frame: ServerWsFrame,
+    ) -> bool {
+        let targets: Vec<mpsc::Sender<ServerWsFrame>> = {
+            let Ok(guard) = self.inner.lock() else {
+                return false;
+            };
+            let Some(conn_ids) = guard.session_conns.get(&session_id) else {
+                return false;
+            };
+            conn_ids
+                .iter()
+                .filter_map(|cid| guard.connections.get(cid))
+                .filter(|conn| !require_call_telemetry_cap || conn.supports_call_telemetry)
+                .map(|conn| conn.tx.clone())
+                .collect()
+        };
+
+        let mut delivered = false;
+        for tx in targets {
+            if tx.try_send(frame.clone()).is_ok() {
+                delivered = true;
+            }
+        }
+        delivered
     }
 
     /// Broadcasts an ephemeral frame to every connected client.
@@ -390,6 +455,13 @@ impl WsHub {
                 set.remove(&conn_id);
                 if set.is_empty() {
                     guard.user_conns.remove(&conn.user_id);
+                }
+            }
+            if let Some(set) = guard.session_conns.get_mut(&conn.session_id) {
+                set.remove(&conn_id);
+                if set.is_empty() {
+                    guard.session_conns.remove(&conn.session_id);
+                    guard.call_telemetry_last_at.remove(&conn.session_id);
                 }
             }
 
@@ -755,6 +827,105 @@ struct HelloPayload {
     ticket: String,
     cursors: BTreeMap<Uuid, i64>,
     supports_user_updated: bool,
+    supports_call_telemetry: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CallPeerTelemetryInput {
+    call_id: Uuid,
+    rtt_ms: u32,
+    vad_threshold_db_tenths: Option<i16>,
+    mic_gain_permille: Option<u16>,
+}
+
+fn is_valid_call_peer_telemetry(
+    rtt_ms: u32,
+    vad_threshold_db_tenths: Option<i16>,
+    mic_gain_permille: Option<u16>,
+) -> bool {
+    rtt_ms <= CALL_TELEMETRY_MAX_RTT_MS
+        && vad_threshold_db_tenths
+            .is_none_or(|v| (VAD_THRESHOLD_MIN_TENTHS..=VAD_THRESHOLD_MAX_TENTHS).contains(&v))
+        && mic_gain_permille.is_none_or(|g| g <= MIC_GAIN_MAX_PERMILLE)
+}
+
+fn build_call_peer_telemetry_frame(
+    sender_user_id: Uuid,
+    input: CallPeerTelemetryInput,
+    recipient_is_admin: bool,
+) -> ServerWsFrame {
+    ServerWsFrame::CallPeerTelemetry {
+        call_id: input.call_id,
+        user_id: sender_user_id,
+        rtt_ms: input.rtt_ms,
+        vad_threshold_db_tenths: if recipient_is_admin {
+            input.vad_threshold_db_tenths
+        } else {
+            None
+        },
+        mic_gain_permille: if recipient_is_admin {
+            input.mic_gain_permille
+        } else {
+            None
+        },
+    }
+}
+
+async fn relay_call_peer_telemetry(
+    pool: &PgPool,
+    hub: &WsHub,
+    sender_user_id: Uuid,
+    sender_session_id: Uuid,
+    input: CallPeerTelemetryInput,
+) {
+    let rows = match sqlx::query(
+        "SELECT cp.session_id, u.is_admin \
+         FROM calls c \
+         JOIN call_participants sender \
+           ON sender.call_id = c.id \
+          AND sender.user_id = $2 \
+          AND sender.state = 'joined' \
+          AND sender.session_id = $3 \
+         JOIN call_participants cp \
+           ON cp.call_id = c.id \
+          AND cp.state = 'joined' \
+          AND cp.user_id <> $2 \
+          AND cp.session_id IS NOT NULL \
+         JOIN users u \
+           ON u.id = cp.user_id \
+          AND u.disabled_at IS NULL \
+          AND u.deleted_at IS NULL \
+         WHERE c.id = $1 \
+           AND c.status = 'active'",
+    )
+    .bind(input.call_id)
+    .bind(sender_user_id)
+    .bind(sender_session_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::debug!(
+                call_id = %input.call_id,
+                user_id = %sender_user_id,
+                error = %err,
+                "call peer telemetry lookup failed"
+            );
+            return;
+        }
+    };
+
+    for row in rows {
+        let Ok(Some(recipient_session_id)) = row.try_get::<Option<Uuid>, _>("session_id") else {
+            continue;
+        };
+        let Ok(is_admin) = row.try_get::<bool, _>("is_admin") else {
+            continue;
+        };
+        let frame = build_call_peer_telemetry_frame(sender_user_id, input, is_admin);
+        let _ = hub.send_to_session_best_effort(recipient_session_id, true, frame);
+    }
 }
 
 async fn recv_hello_frame(
@@ -788,10 +959,13 @@ async fn recv_hello_frame(
                     } => {
                         let supports_user_updated =
                             capabilities.iter().any(|c| c == WS_CAP_USER_UPDATED);
+                        let supports_call_telemetry =
+                            capabilities.iter().any(|c| c == WS_CAP_CALL_TELEMETRY);
                         return Ok(HelloPayload {
                             ticket,
                             cursors,
                             supports_user_updated,
+                            supports_call_telemetry,
                         });
                     }
                     _ => return Err((ErrorCode::BadRequest, "first frame must be hello")),
@@ -1089,6 +1263,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         ticket,
         cursors,
         supports_user_updated,
+        supports_call_telemetry,
     } = hello;
 
     // 2. Consume single-use ticket & verify active session/user in Postgres.
@@ -1108,9 +1283,12 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     }
 
     // 3. STRICT ORDERING: subscribe(buffer) BEFORE DB snapshot!
-    let Some((conn_id, mut rx, mut close_rx, became_online)) =
-        hub.register_connection(user_id, session_id, supports_user_updated)
-    else {
+    let Some((conn_id, mut rx, mut close_rx, became_online)) = hub.register_connection(
+        user_id,
+        session_id,
+        supports_user_updated,
+        supports_call_telemetry,
+    ) else {
         send_ws_error_and_close(&mut socket, ErrorCode::InternalError, "ws hub unavailable").await;
         return;
     };
@@ -1308,6 +1486,46 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                                     ).await;
                                 }
                             }
+                            Ok(ClientWsFrame::CallPeerTelemetry {
+                                call_id,
+                                rtt_ms,
+                                vad_threshold_db_tenths,
+                                mic_gain_permille,
+                            }) => {
+                                if hub.allow_call_peer_telemetry(session_id, Instant::now()) {
+                                    if is_valid_call_peer_telemetry(
+                                        rtt_ms,
+                                        vad_threshold_db_tenths,
+                                        mic_gain_permille,
+                                    ) {
+                                        let input = CallPeerTelemetryInput {
+                                            call_id,
+                                            rtt_ms,
+                                            vad_threshold_db_tenths,
+                                            mic_gain_permille,
+                                        };
+                                        relay_call_peer_telemetry(
+                                            &state.pool,
+                                            &hub,
+                                            user_id,
+                                            session_id,
+                                            input,
+                                        )
+                                        .await;
+                                    } else {
+                                        let _ = send_ws_frame(
+                                            &mut socket,
+                                            &ServerWsFrame::Error {
+                                                error: ApiError::new(
+                                                    ErrorCode::BadRequest,
+                                                    "invalid call telemetry payload",
+                                                ),
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                             Ok(ClientWsFrame::Hello { .. }) => {
                                 let _ = send_ws_frame(
                                     &mut socket,
@@ -1458,8 +1676,9 @@ mod tests {
             .unwrap();
         let hub = Arc::new(WsHub::new(pool));
         let (user_id, session_id, chat_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let (conn_id, _rx, mut close_rx, _) =
-            hub.register_connection(user_id, session_id, false).unwrap();
+        let (conn_id, _rx, mut close_rx, _) = hub
+            .register_connection(user_id, session_id, false, false)
+            .unwrap();
         hub.subscribe_conn_chats(conn_id, &[chat_id]);
 
         for seq in 1..=CONN_CHANNEL_CAPACITY {
@@ -1524,10 +1743,10 @@ mod tests {
         let hub = Arc::new(WsHub::with_config(pool, cfg));
         let (user_a, user_b) = (Uuid::new_v4(), Uuid::new_v4());
         let (_, mut obs_rx, _, _) = hub
-            .register_connection(user_b, Uuid::new_v4(), false)
+            .register_connection(user_b, Uuid::new_v4(), false, false)
             .unwrap();
         let (conn_a1, _, _, _) = hub
-            .register_connection(user_a, Uuid::new_v4(), false)
+            .register_connection(user_a, Uuid::new_v4(), false, false)
             .unwrap();
 
         hub.unregister_connection(conn_a1);
@@ -1535,7 +1754,7 @@ mod tests {
             .await
             .unwrap();
         let (_, _, _, became_online) = hub
-            .register_connection(user_a, Uuid::new_v4(), false)
+            .register_connection(user_a, Uuid::new_v4(), false, false)
             .unwrap();
         assert!(became_online);
         release_sql.notify_one();
@@ -1555,10 +1774,10 @@ mod tests {
             .unwrap();
         let hub = Arc::new(WsHub::new(pool));
         let (_, mut legacy_rx, _, _) = hub
-            .register_connection(Uuid::new_v4(), Uuid::new_v4(), false)
+            .register_connection(Uuid::new_v4(), Uuid::new_v4(), false, false)
             .unwrap();
         let (_, mut capable_rx, _, _) = hub
-            .register_connection(Uuid::new_v4(), Uuid::new_v4(), true)
+            .register_connection(Uuid::new_v4(), Uuid::new_v4(), true, false)
             .unwrap();
 
         let updated = ServerWsFrame::UserUpdated {
@@ -1579,5 +1798,194 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert_eq!(capable_rx.try_recv().ok(), Some(updated));
+    }
+
+    #[tokio::test]
+    async fn send_to_session_best_effort_targets_only_matching_capable_session_and_never_closes_slow_consumer()
+     {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = Arc::new(WsHub::new(pool));
+        let user_id = Uuid::new_v4();
+        let target_session = Uuid::new_v4();
+        let other_session = Uuid::new_v4();
+        let legacy_session = Uuid::new_v4();
+
+        let (_, mut target_rx, mut target_close_rx, _) = hub
+            .register_connection(user_id, target_session, false, true)
+            .unwrap();
+        let (_, mut other_rx, _, _) = hub
+            .register_connection(user_id, other_session, false, true)
+            .unwrap();
+        let (_, mut legacy_rx, _, _) = hub
+            .register_connection(user_id, legacy_session, false, false)
+            .unwrap();
+
+        let frame = ServerWsFrame::CallRemoteAudioControl {
+            call_id: Uuid::new_v4(),
+            actor_user_id: Uuid::new_v4(),
+            target_user_id: user_id,
+            vad_threshold_db_tenths: Some(-350),
+            mic_gain_permille: Some(1250),
+        };
+
+        assert!(hub.send_to_session_best_effort(target_session, true, frame.clone()));
+        assert_eq!(target_rx.try_recv().ok(), Some(frame.clone()));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Legacy session without call_telemetry capability is skipped when cap is required.
+        assert!(!hub.send_to_session_best_effort(legacy_session, true, frame.clone()));
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        // Delivering without requiring the capability reaches the legacy session.
+        assert!(hub.send_to_session_best_effort(legacy_session, false, frame.clone()));
+        assert_eq!(legacy_rx.try_recv().ok(), Some(frame.clone()));
+
+        // Fill target_rx to capacity and verify best-effort drops without marking SlowConsumer.
+        for _ in 0..CONN_CHANNEL_CAPACITY {
+            assert!(hub.send_to_session_best_effort(target_session, true, frame.clone()));
+        }
+        assert_eq!(poll_close_reason(&mut target_close_rx), None);
+        assert!(!hub.send_to_session_best_effort(target_session, true, frame));
+        assert_eq!(poll_close_reason(&mut target_close_rx), None);
+    }
+
+    #[test]
+    fn call_peer_telemetry_validation_and_admin_redaction() {
+        assert!(is_valid_call_peer_telemetry(0, None, None));
+        assert!(is_valid_call_peer_telemetry(
+            CALL_TELEMETRY_MAX_RTT_MS,
+            Some(VAD_THRESHOLD_MIN_TENTHS),
+            Some(0),
+        ));
+        assert!(is_valid_call_peer_telemetry(
+            42,
+            Some(VAD_THRESHOLD_MAX_TENTHS),
+            Some(MIC_GAIN_MAX_PERMILLE),
+        ));
+
+        assert!(!is_valid_call_peer_telemetry(
+            CALL_TELEMETRY_MAX_RTT_MS + 1,
+            None,
+            None,
+        ));
+        assert!(!is_valid_call_peer_telemetry(
+            42,
+            Some(VAD_THRESHOLD_MIN_TENTHS - 1),
+            None,
+        ));
+        assert!(!is_valid_call_peer_telemetry(
+            42,
+            Some(VAD_THRESHOLD_MAX_TENTHS + 1),
+            None,
+        ));
+        assert!(!is_valid_call_peer_telemetry(
+            42,
+            None,
+            Some(MIC_GAIN_MAX_PERMILLE + 1),
+        ));
+
+        let call_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let input = CallPeerTelemetryInput {
+            call_id,
+            rtt_ms: 55,
+            vad_threshold_db_tenths: Some(-420),
+            mic_gain_permille: Some(1100),
+        };
+
+        assert_eq!(
+            build_call_peer_telemetry_frame(sender_id, input, true),
+            ServerWsFrame::CallPeerTelemetry {
+                call_id,
+                user_id: sender_id,
+                rtt_ms: 55,
+                vad_threshold_db_tenths: Some(-420),
+                mic_gain_permille: Some(1100),
+            }
+        );
+        assert_eq!(
+            build_call_peer_telemetry_frame(sender_id, input, false),
+            ServerWsFrame::CallPeerTelemetry {
+                call_id,
+                user_id: sender_id,
+                rtt_ms: 55,
+                vad_threshold_db_tenths: None,
+                mic_gain_permille: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn call_peer_telemetry_throttle_is_shared_per_session_and_cleaned_on_last_disconnect() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = Arc::new(WsHub::new(pool));
+        let user_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let other_session_id = Uuid::new_v4();
+
+        let (conn_1, _rx1, _close1, _) = hub
+            .register_connection(user_id, session_id, false, true)
+            .unwrap();
+        let (conn_2, _rx2, _close2, _) = hub
+            .register_connection(user_id, session_id, false, true)
+            .unwrap();
+        let (other_conn, _rx3, _close3, _) = hub
+            .register_connection(user_id, other_session_id, false, true)
+            .unwrap();
+
+        let t0 = Instant::now();
+        // First frame from conn_1 succeeds; immediate follow-up from parallel conn_2 is throttled.
+        assert!(hub.allow_call_peer_telemetry(session_id, t0));
+        assert!(!hub.allow_call_peer_telemetry(session_id, t0 + Duration::from_millis(500)));
+        assert!(!hub.allow_call_peer_telemetry(session_id, t0 + Duration::from_millis(1499)));
+
+        // Another session has an independent throttle window.
+        assert!(hub.allow_call_peer_telemetry(other_session_id, t0 + Duration::from_millis(500)));
+
+        // Once CALL_TELEMETRY_MIN_INTERVAL elapses, the shared session window opens again.
+        let t1 = t0 + CALL_TELEMETRY_MIN_INTERVAL;
+        assert!(hub.allow_call_peer_telemetry(session_id, t1));
+
+        // Closing one of two connections keeps the throttle entry active for the remaining conn.
+        hub.unregister_connection(conn_1);
+        assert!(
+            hub.inner
+                .lock()
+                .unwrap()
+                .call_telemetry_last_at
+                .contains_key(&session_id)
+        );
+        assert!(!hub.allow_call_peer_telemetry(session_id, t1 + Duration::from_millis(100)));
+
+        // Closing the second (last) connection removes the throttle entry for session_id.
+        hub.unregister_connection(conn_2);
+        assert!(
+            !hub.inner
+                .lock()
+                .unwrap()
+                .call_telemetry_last_at
+                .contains_key(&session_id)
+        );
+        assert!(
+            hub.inner
+                .lock()
+                .unwrap()
+                .call_telemetry_last_at
+                .contains_key(&other_session_id)
+        );
+        hub.unregister_connection(other_conn);
     }
 }

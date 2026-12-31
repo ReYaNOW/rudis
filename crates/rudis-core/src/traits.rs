@@ -740,6 +740,39 @@ impl GlobalHotkeyBackendStatus {
     }
 }
 
+/// Real-time audio/video pipeline latency and xrun telemetry reported by [`MediaEngine`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallPipelineTelemetry {
+    // Audio pipeline latencies (ms); None = unmeasured (never fake 0.0)
+    pub audio_capture_ms: Option<f32>,
+    pub audio_capture_queue_ms: Option<f32>,
+    pub audio_encode_ms: Option<f32>,
+    pub network_rtt_ms: Option<u32>,
+    pub audio_jitter_ms: Option<u32>,
+    pub audio_jitter_buffer_ms: Option<f32>,
+    pub audio_playout_delay_ms: Option<f32>,
+    pub audio_playout_queue_ms: Option<f32>,
+    pub audio_decode_ms: Option<f32>,
+    pub audio_loss_pct: Option<f32>,
+    // Audio xruns / queue drops / backend errors (cumulative counters)
+    pub capture_overflow_events: u64,
+    pub capture_dropped_samples: u64,
+    pub mixer_overflow_events: u64,
+    pub mixer_dropped_samples: u64,
+    pub playout_overflow_events: u64,
+    pub playout_dropped_samples: u64,
+    pub playout_underrun_events: u64,
+    pub audio_backend_errors: u64,
+    pub actual_callback_ms: Option<f32>,
+    // Video pipeline latencies (ms) + drops
+    pub video_capture_ms: Option<f32>,
+    pub video_encode_ms: Option<f32>,
+    pub video_jitter_buffer_ms: Option<f32>,
+    pub video_decode_ms: Option<f32>,
+    pub video_render_ms: Option<f32>,
+    pub video_dropped_frames: u64,
+}
+
 /// Events emitted asynchronously by [`MediaEngine`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaEvent {
@@ -766,6 +799,7 @@ pub enum MediaEvent {
         screen_hw_encoder: Option<bool>,
         screen_bitrate_kbps: Option<u32>,
     },
+    PipelineTelemetry(CallPipelineTelemetry),
     AudioInputSwitched(Option<DeviceId>),
     AudioOutputSwitched(Option<DeviceId>),
     ScreenSourcesUpdated {
@@ -840,6 +874,13 @@ pub trait MediaEngine: Send + Sync + 'static {
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError>;
 
     fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError>;
+    fn start_mic_test_loopback(
+        &self,
+        input_device_id: Option<DeviceId>,
+        _output_device_id: Option<DeviceId>,
+    ) -> Result<(), MediaEngineError> {
+        self.start_mic_test(input_device_id)
+    }
     fn stop_mic_test(&self) -> Result<(), MediaEngineError>;
 
     fn start_camera_preview(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError>;
@@ -852,6 +893,12 @@ pub trait MediaEngine: Send + Sync + 'static {
     fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError>;
     fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError>;
     fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError>;
+    fn set_input_gain(&self, _gain: f32) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_master_output_volume(&self, _gain: f32) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError>;
     fn set_camera_enabled(
         &self,
@@ -1064,7 +1111,7 @@ impl UiWaker for CountingUiWaker {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MockMediaState {
     audio_inputs: Vec<MediaDevice>,
     audio_outputs: Vec<MediaDevice>,
@@ -1072,6 +1119,7 @@ struct MockMediaState {
     selected_audio_input: Option<DeviceId>,
     selected_audio_output: Option<DeviceId>,
     mic_test_active: bool,
+    mic_test_output_device: Option<DeviceId>,
     camera_preview_active: bool,
     active_room: Option<JoinParams>,
     refreshed_tokens: Vec<String>,
@@ -1079,11 +1127,41 @@ struct MockMediaState {
     muted: bool,
     deafened: bool,
     voice_mode: VoiceMode,
+    input_gain: f32,
+    master_output_volume: f32,
     peer_volumes: HashMap<Uuid, f32>,
     camera_enabled: bool,
     selected_camera: Option<DeviceId>,
     frames: Vec<UiVideoFrame>,
     fail_join_error: Option<String>,
+}
+
+impl Default for MockMediaState {
+    fn default() -> Self {
+        Self {
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            cameras: Vec::new(),
+            selected_audio_input: None,
+            selected_audio_output: None,
+            mic_test_active: false,
+            mic_test_output_device: None,
+            camera_preview_active: false,
+            active_room: None,
+            refreshed_tokens: Vec::new(),
+            leave_count: 0,
+            muted: false,
+            deafened: false,
+            voice_mode: VoiceMode::default(),
+            input_gain: 1.0,
+            master_output_volume: 1.0,
+            peer_volumes: HashMap::new(),
+            camera_enabled: false,
+            selected_camera: None,
+            frames: Vec::new(),
+            fail_join_error: None,
+        }
+    }
 }
 
 /// Snapshot of recorded [`MockMediaEngine`] state for assertions in tests.
@@ -1093,6 +1171,7 @@ pub struct MockMediaSnapshot {
     pub selected_audio_output: Option<DeviceId>,
     pub selected_camera: Option<DeviceId>,
     pub mic_test_active: bool,
+    pub mic_test_output_device: Option<DeviceId>,
     pub camera_preview_active: bool,
     pub active_room: Option<JoinParams>,
     pub refreshed_tokens: Vec<String>,
@@ -1100,6 +1179,8 @@ pub struct MockMediaSnapshot {
     pub muted: bool,
     pub deafened: bool,
     pub voice_mode: VoiceMode,
+    pub input_gain: f32,
+    pub master_output_volume: f32,
     pub peer_volumes: HashMap<Uuid, f32>,
     pub camera_enabled: bool,
 }
@@ -1159,6 +1240,7 @@ impl MockMediaEngine {
             selected_audio_output: st.selected_audio_output.clone(),
             selected_camera: st.selected_camera.clone(),
             mic_test_active: st.mic_test_active,
+            mic_test_output_device: st.mic_test_output_device.clone(),
             camera_preview_active: st.camera_preview_active,
             active_room: st.active_room.clone(),
             refreshed_tokens: st.refreshed_tokens.clone(),
@@ -1166,6 +1248,8 @@ impl MockMediaEngine {
             muted: st.muted,
             deafened: st.deafened,
             voice_mode: st.voice_mode,
+            input_gain: st.input_gain,
+            master_output_volume: st.master_output_volume,
             peer_volumes: st.peer_volumes.clone(),
             camera_enabled: st.camera_enabled,
         }
@@ -1205,6 +1289,20 @@ impl MediaEngine for MockMediaEngine {
         if device_id.is_some() {
             st.selected_audio_input = device_id;
         }
+        st.mic_test_active = true;
+        Ok(())
+    }
+
+    fn start_mic_test_loopback(
+        &self,
+        input_device_id: Option<DeviceId>,
+        output_device_id: Option<DeviceId>,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if input_device_id.is_some() {
+            st.selected_audio_input = input_device_id;
+        }
+        st.mic_test_output_device = output_device_id;
         st.mic_test_active = true;
         Ok(())
     }
@@ -1290,6 +1388,28 @@ impl MediaEngine for MockMediaEngine {
     fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.voice_mode = mode;
+        Ok(())
+    }
+
+    fn set_input_gain(&self, gain: f32) -> Result<(), MediaEngineError> {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
+            return Err(MediaEngineError::InvalidArgument(
+                "input gain must be in 0.0..=2.0".to_string(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.input_gain = gain;
+        Ok(())
+    }
+
+    fn set_master_output_volume(&self, gain: f32) -> Result<(), MediaEngineError> {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
+            return Err(MediaEngineError::InvalidArgument(
+                "master output volume must be in 0.0..=2.0".to_string(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.master_output_volume = gain;
         Ok(())
     }
 

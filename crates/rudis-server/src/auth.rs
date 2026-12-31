@@ -56,8 +56,12 @@ pub const GIF_CATALOG_RPM: u32 = 60;
 pub const GIF_PROXY_RPM: u32 = 120;
 /// Per-user rate limit for `POST /api/v1/telemetry` (requests per minute).
 pub const TELEMETRY_INGEST_RPM: u32 = 20;
+/// Per-`(actor, target)` rate limit for `POST /api/v1/calls/{call_id}/participants/{user_id}/audio-control`
+/// (requests per second).
+pub const REMOTE_AUDIO_CONTROL_RPS: u32 = 4;
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const REMOTE_AUDIO_CONTROL_WINDOW: Duration = Duration::from_secs(1);
 const RATE_LIMIT_ENTRY_TTL: Duration = Duration::from_secs(5 * 60);
 const SESSION_CACHE_MAX_ENTRIES: usize = 50_000;
 
@@ -602,6 +606,7 @@ pub struct RateLimiter {
     ip_update_manifest: Mutex<BoundedBuckets<IpAddr>>,
     ip_update_artifact: Mutex<BoundedBuckets<IpAddr>>,
     user_buckets: Mutex<BoundedBuckets<(Uuid, UserRateScope)>>,
+    remote_audio_control: Mutex<BoundedBuckets<(Uuid, Uuid)>>,
     auth_rpm: u32,
 }
 
@@ -620,6 +625,7 @@ impl RateLimiter {
             ip_update_manifest: Mutex::new(BoundedBuckets::new(max_entries)),
             ip_update_artifact: Mutex::new(BoundedBuckets::new(max_entries)),
             user_buckets: Mutex::new(BoundedBuckets::new(max_entries)),
+            remote_audio_control: Mutex::new(BoundedBuckets::new(max_entries)),
             auth_rpm,
         }
     }
@@ -712,6 +718,41 @@ impl RateLimiter {
             ))
         }
     }
+
+    /// Checks and consumes 1 token for remote audio control scoped to `(actor_user_id, target_user_id)`.
+    pub fn check_remote_audio_control(
+        &self,
+        actor_user_id: Uuid,
+        target_user_id: Uuid,
+    ) -> Result<(), AppError> {
+        self.check_remote_audio_control_at(actor_user_id, target_user_id, Instant::now())
+    }
+
+    /// Checks and consumes 1 token for remote audio control at an explicit timestamp.
+    pub fn check_remote_audio_control_at(
+        &self,
+        actor_user_id: Uuid,
+        target_user_id: Uuid,
+        now: Instant,
+    ) -> Result<(), AppError> {
+        let allowed = match self.remote_audio_control.lock() {
+            Ok(mut guard) => guard.allow(
+                (actor_user_id, target_user_id),
+                REMOTE_AUDIO_CONTROL_RPS,
+                REMOTE_AUDIO_CONTROL_WINDOW,
+                now,
+            ),
+            Err(_) => true,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(AppError::new(
+                ErrorCode::RateLimited,
+                "too many remote audio control requests; please retry shortly",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -775,6 +816,62 @@ mod tests {
         assert!(limiter.check_auth_ip_at(ip3, t1).is_ok());
         assert!(limiter.check_auth_ip_at(ip4, t1).is_ok());
         let len = limiter.ip_auth.lock().unwrap().map.len();
+        assert!(len <= 3);
+    }
+
+    #[test]
+    fn rate_limiter_enforces_remote_audio_control_per_actor_target_pair() {
+        let limiter = RateLimiter::new(3, AUTH_MUTATION_RPM);
+        let t0 = Instant::now();
+        let actor_a = Uuid::new_v4();
+        let actor_b = Uuid::new_v4();
+        let target_1 = Uuid::new_v4();
+        let target_2 = Uuid::new_v4();
+
+        for _ in 0..REMOTE_AUDIO_CONTROL_RPS {
+            assert!(
+                limiter
+                    .check_remote_audio_control_at(actor_a, target_1, t0)
+                    .is_ok()
+            );
+        }
+        let err = limiter
+            .check_remote_audio_control_at(actor_a, target_1, t0)
+            .unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::RateLimited);
+
+        // Independent (actor, target) pairs must not be affected.
+        assert!(
+            limiter
+                .check_remote_audio_control_at(actor_a, target_2, t0)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_remote_audio_control_at(actor_b, target_1, t0)
+                .is_ok()
+        );
+
+        // Refills within the 1-second window (4 req/s => +1 token after 250 ms).
+        let t1 = t0 + Duration::from_millis(250);
+        assert!(
+            limiter
+                .check_remote_audio_control_at(actor_a, target_1, t1)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_remote_audio_control_at(actor_a, target_1, t1)
+                .is_err()
+        );
+
+        // Bounded map evicts LRU when exceeding max_entries (3).
+        assert!(
+            limiter
+                .check_remote_audio_control_at(actor_b, target_2, t1)
+                .is_ok()
+        );
+        let len = limiter.remote_audio_control.lock().unwrap().map.len();
         assert!(len <= 3);
     }
 

@@ -15,8 +15,11 @@ mod win_polish_scenes;
 
 pub use egl::HeadlessGl;
 pub use telemetry_scenes::{
-    scene_settings_metrics_empty, scene_settings_metrics_filled,
-    scene_settings_notifications_telemetry,
+    sample_call_pipeline_telemetry, scene_call_context_menu_admin, scene_call_context_menu_dm_user,
+    scene_call_left_filtered_self_mic, scene_settings_audio_controls,
+    scene_settings_metrics_admin_combined, scene_settings_metrics_admin_scrolled,
+    scene_settings_metrics_client_live, scene_settings_metrics_empty,
+    scene_settings_metrics_filled, scene_settings_notifications_telemetry,
 };
 pub use update_scenes::{
     SceneFactory, UPDATE_SCENES, scene_update_downloading, scene_update_error,
@@ -678,6 +681,9 @@ pub fn scene_call_active_grid() -> UiApp {
                 screen_fps: 0,
                 screen_audio_active: false,
                 screen_local_volume: 1.0,
+                rtt_ms: Some(34),
+                vad_threshold_db: Some(-40.0),
+                mic_gain: Some(1.15),
             },
             CallParticipantView {
                 user_id: alex_id,
@@ -694,6 +700,9 @@ pub fn scene_call_active_grid() -> UiApp {
                 screen_fps: 0,
                 screen_audio_active: false,
                 screen_local_volume: 1.0,
+                rtt_ms: Some(42),
+                vad_threshold_db: Some(-44.0),
+                mic_gain: Some(1.0),
             },
             CallParticipantView {
                 user_id: me_id,
@@ -710,6 +719,9 @@ pub fn scene_call_active_grid() -> UiApp {
                 screen_fps: 0,
                 screen_audio_active: false,
                 screen_local_volume: 1.0,
+                rtt_ms: Some(14),
+                vad_threshold_db: Some(-38.0),
+                mic_gain: Some(1.0),
             },
         ],
     });
@@ -1162,6 +1174,13 @@ pub const NAMED_SCENES: &[&str] = &[
     "settings-notifications-telemetry",
     "settings-metrics-filled",
     "settings-metrics-empty",
+    "settings-audio-controls",
+    "call-left-filtered-self-mic",
+    "call-context-menu-admin",
+    "call-context-menu-dm-user",
+    "settings-metrics-client-live",
+    "settings-metrics-admin-combined",
+    "settings-metrics-admin-scrolled",
     "create-group",
     "update-optional",
     "update-mandatory",
@@ -1196,6 +1215,13 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "settings-notifications-telemetry" => Ok(scene_settings_notifications_telemetry()),
         "settings-metrics-filled" => Ok(scene_settings_metrics_filled()),
         "settings-metrics-empty" => Ok(scene_settings_metrics_empty()),
+        "settings-audio-controls" => Ok(scene_settings_audio_controls()),
+        "call-left-filtered-self-mic" => Ok(scene_call_left_filtered_self_mic()),
+        "call-context-menu-admin" => Ok(scene_call_context_menu_admin()),
+        "call-context-menu-dm-user" => Ok(scene_call_context_menu_dm_user()),
+        "settings-metrics-client-live" => Ok(scene_settings_metrics_client_live()),
+        "settings-metrics-admin-combined" => Ok(scene_settings_metrics_admin_combined()),
+        "settings-metrics-admin-scrolled" => Ok(scene_settings_metrics_admin_scrolled()),
         "create-group" => Ok(scene_create_group_modal()),
         "update-optional" => Ok(scene_update_optional()),
         "update-mandatory" => Ok(scene_update_mandatory()),

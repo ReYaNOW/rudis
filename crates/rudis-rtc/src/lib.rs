@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -38,7 +38,7 @@ use rudis_platform::process::ManagedChild;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::audio::{MicTestSession, clamp_peer_gain};
+use crate::audio::{MicTestSession, clamp_peer_gain, validate_audio_gain};
 use crate::ipc::{
     DEFAULT_SHM_SLOT_CAPACITY, DEFAULT_SHM_SLOT_COUNT, MAX_IPC_LINE_BYTES, ShmVideoRing,
     WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
@@ -149,6 +149,73 @@ impl Drop for WorkerSession {
     }
 }
 
+type MicTestDevicePair = (Option<DeviceId>, Option<DeviceId>);
+
+struct ActiveMicTest<S = MicTestSession> {
+    session: S,
+    input_device_id: Option<DeviceId>,
+    output_device_id: Option<DeviceId>,
+    loopback: bool,
+}
+
+fn replace_active_mic_test<S, TargetFn, StartFn, StopFn, EmitZeroFn>(
+    slot: &mut Option<ActiveMicTest<S>>,
+    target_devices: TargetFn,
+    mut start: StartFn,
+    mut stop_for_replacement: StopFn,
+    mut emit_zero: EmitZeroFn,
+) -> Result<(), MediaEngineError>
+where
+    TargetFn: FnOnce(&ActiveMicTest<S>) -> Option<MicTestDevicePair>,
+    StartFn: FnMut(Option<DeviceId>, Option<DeviceId>, bool) -> Result<S, MediaEngineError>,
+    StopFn: FnMut(&mut S),
+    EmitZeroFn: FnMut(),
+{
+    let Some((next_input, next_output)) = slot.as_ref().and_then(target_devices) else {
+        return Ok(());
+    };
+    let Some(mut prev) = slot.take() else {
+        return Ok(());
+    };
+    let prev_input = prev.input_device_id;
+    let prev_output = prev.output_device_id;
+    let loopback = prev.loopback;
+
+    stop_for_replacement(&mut prev.session);
+    drop(prev.session);
+
+    match start(next_input.clone(), next_output.clone(), loopback) {
+        Ok(session) => {
+            *slot = Some(ActiveMicTest {
+                session,
+                input_device_id: next_input,
+                output_device_id: next_output,
+                loopback,
+            });
+            Ok(())
+        }
+        Err(err) => {
+            match start(prev_input.clone(), prev_output.clone(), loopback) {
+                Ok(restored) => {
+                    *slot = Some(ActiveMicTest {
+                        session: restored,
+                        input_device_id: prev_input,
+                        output_device_id: prev_output,
+                        loopback,
+                    });
+                }
+                Err(restore_err) => {
+                    tracing::warn!(
+                        "failed to restore previous mic test after device switch error ({err}): {restore_err}"
+                    );
+                    emit_zero();
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Dormant-by-default [`MediaEngine`] implementation backed by an isolated `rudis-media-worker`
 /// child process (Fallback O2).
 pub struct LiveKitMediaEngine {
@@ -156,9 +223,11 @@ pub struct LiveKitMediaEngine {
     video_buffer: Arc<VideoFrameDoubleBuffer>,
     config: Arc<Mutex<EngineConfig>>,
     shm_high_fps: Arc<AtomicBool>,
+    input_gain: Arc<AtomicU32>,
+    master_output_volume: Arc<AtomicU32>,
     lifecycle: tokio::sync::Mutex<()>,
     worker: Mutex<Option<WorkerSession>>,
-    mic_test: Mutex<Option<MicTestSession>>,
+    mic_test: Mutex<Option<ActiveMicTest>>,
     camera_preview: Mutex<Option<CameraPreviewSession>>,
     worker_binary_override: Option<PathBuf>,
     synthetic_media_override: Option<bool>,
@@ -180,6 +249,8 @@ impl LiveKitMediaEngine {
             video_buffer: Arc::new(VideoFrameDoubleBuffer::new()),
             config: Arc::new(Mutex::new(EngineConfig::default())),
             shm_high_fps: Arc::new(AtomicBool::new(false)),
+            input_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            master_output_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             lifecycle: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
             mic_test: Mutex::new(None),
@@ -239,6 +310,18 @@ impl LiveKitMediaEngine {
     #[must_use]
     pub fn video_buffer(&self) -> Arc<VideoFrameDoubleBuffer> {
         Arc::clone(&self.video_buffer)
+    }
+
+    /// Return the configured microphone input gain multiplier (defaults to `1.0`).
+    #[must_use]
+    pub fn input_gain(&self) -> f32 {
+        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+    }
+
+    /// Return the configured master output volume multiplier (defaults to `1.0`).
+    #[must_use]
+    pub fn master_output_volume(&self) -> f32 {
+        f32::from_bits(self.master_output_volume.load(Ordering::Relaxed))
     }
 
     /// Return the last clamped per-peer gain configured for `user_id` (defaults to `1.0`).
@@ -312,9 +395,9 @@ impl LiveKitMediaEngine {
 
     fn stop_local_previews(&self) {
         if let Ok(mut guard) = self.mic_test.lock()
-            && let Some(mut session) = guard.take()
+            && let Some(mut active) = guard.take()
         {
-            session.stop();
+            active.session.stop();
         }
         if let Ok(mut guard) = self.camera_preview.lock()
             && let Some(mut session) = guard.take()
@@ -371,6 +454,9 @@ impl LiveKitMediaEngine {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(root) = rudis_platform::app_root_override() {
+            cmd.env("RUDIS_APP_ROOT", root);
+        }
 
         let mut child = ManagedChild::spawn(&mut cmd).map_err(|err| {
             MediaEngineError::Unavailable(format!(
@@ -447,6 +533,8 @@ impl LiveKitMediaEngine {
             voice_mode,
             mic_muted,
             deafened,
+            input_gain: self.input_gain(),
+            master_output_volume: self.master_output_volume(),
         };
         if let Err(err) = session.send_command(&join_cmd) {
             session.shutdown();
@@ -556,13 +644,25 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
-        if let Ok(mut guard) = self.mic_test.lock()
-            && guard.is_some()
-        {
-            let replacement = MicTestSession::start(device_id.clone(), self.event_tx.clone())?;
-            if let Some(mut previous) = guard.replace(replacement) {
-                previous.stop();
-            }
+        if let Ok(mut guard) = self.mic_test.lock() {
+            replace_active_mic_test(
+                &mut guard,
+                |active| Some((device_id.clone(), active.output_device_id.clone())),
+                |in_id, out_id, loopback| {
+                    MicTestSession::start_with_options(
+                        in_id,
+                        out_id,
+                        loopback,
+                        self.event_tx.clone(),
+                        Arc::clone(&self.input_gain),
+                        Arc::clone(&self.master_output_volume),
+                    )
+                },
+                MicTestSession::stop_without_zero_emit,
+                || {
+                    let _ = self.event_tx.send(MediaEvent::LocalMicLevel(0.0));
+                },
+            )?;
         }
         let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioInput {
             device_id: device_id.clone(),
@@ -582,6 +682,30 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        if let Ok(mut guard) = self.mic_test.lock() {
+            replace_active_mic_test(
+                &mut guard,
+                |active| {
+                    active
+                        .loopback
+                        .then(|| (active.input_device_id.clone(), device_id.clone()))
+                },
+                |in_id, out_id, loopback| {
+                    MicTestSession::start_with_options(
+                        in_id,
+                        out_id,
+                        loopback,
+                        self.event_tx.clone(),
+                        Arc::clone(&self.input_gain),
+                        Arc::clone(&self.master_output_volume),
+                    )
+                },
+                MicTestSession::stop_without_zero_emit,
+                || {
+                    let _ = self.event_tx.send(MediaEvent::LocalMicLevel(0.0));
+                },
+            )?;
+        }
         let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioOutput {
             device_id: device_id.clone(),
         })?;
@@ -604,10 +728,47 @@ impl MediaEngine for LiveKitMediaEngine {
             MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
         })?;
         if let Some(mut existing) = guard.take() {
-            existing.stop();
+            existing.session.stop();
         }
-        let session = MicTestSession::start(device_id, self.event_tx.clone())?;
-        *guard = Some(session);
+        let session = MicTestSession::start(
+            device_id.clone(),
+            self.event_tx.clone(),
+            Arc::clone(&self.input_gain),
+            Arc::clone(&self.master_output_volume),
+        )?;
+        *guard = Some(ActiveMicTest {
+            session,
+            input_device_id: device_id,
+            output_device_id: None,
+            loopback: false,
+        });
+        Ok(())
+    }
+
+    fn start_mic_test_loopback(
+        &self,
+        input_device_id: Option<DeviceId>,
+        output_device_id: Option<DeviceId>,
+    ) -> Result<(), MediaEngineError> {
+        let mut guard = self.mic_test.lock().map_err(|_| {
+            MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
+        })?;
+        if let Some(mut existing) = guard.take() {
+            existing.session.stop();
+        }
+        let session = MicTestSession::start_loopback(
+            input_device_id.clone(),
+            output_device_id.clone(),
+            self.event_tx.clone(),
+            Arc::clone(&self.input_gain),
+            Arc::clone(&self.master_output_volume),
+        )?;
+        *guard = Some(ActiveMicTest {
+            session,
+            input_device_id,
+            output_device_id,
+            loopback: true,
+        });
         Ok(())
     }
 
@@ -616,7 +777,7 @@ impl MediaEngine for LiveKitMediaEngine {
             MediaEngineError::OperationFailed("mic test mutex poisoned".to_string())
         })?;
         if let Some(mut existing) = guard.take() {
-            existing.stop();
+            existing.session.stop();
         }
         Ok(())
     }
@@ -749,6 +910,20 @@ impl MediaEngine for LiveKitMediaEngine {
             cfg.voice_mode = mode;
         }
         self.forward_to_worker(&WorkerCommand::SetVoiceMode { mode })
+    }
+
+    fn set_input_gain(&self, gain: f32) -> Result<(), MediaEngineError> {
+        let validated = validate_audio_gain(gain, "input gain")?;
+        self.input_gain
+            .store(validated.to_bits(), Ordering::Relaxed);
+        self.forward_to_worker(&WorkerCommand::SetInputGain { gain: validated })
+    }
+
+    fn set_master_output_volume(&self, gain: f32) -> Result<(), MediaEngineError> {
+        let validated = validate_audio_gain(gain, "master output volume")?;
+        self.master_output_volume
+            .store(validated.to_bits(), Ordering::Relaxed);
+        self.forward_to_worker(&WorkerCommand::SetMasterOutputVolume { gain: validated })
     }
 
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
@@ -1397,5 +1572,220 @@ mod tests {
             engine.config.lock().unwrap().voice_mode,
             VoiceMode::PushToTalk { active: false }
         );
+    }
+
+    use std::cell::RefCell;
+
+    #[derive(Debug)]
+    struct FakeMicSession {
+        in_dev: Option<DeviceId>,
+        out_dev: Option<DeviceId>,
+    }
+
+    #[test]
+    fn mic_test_hot_switch_stops_old_before_starting_replacement_without_zero_emit() {
+        let log: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let held_in: RefCell<Option<String>> = RefCell::new(Some("mic-a".to_string()));
+        let held_out: RefCell<Option<String>> = RefCell::new(Some("spk-a".to_string()));
+        let mut zero_emits = 0usize;
+
+        let mut slot = Some(ActiveMicTest {
+            session: FakeMicSession {
+                in_dev: Some("mic-a".to_string()),
+                out_dev: Some("spk-a".to_string()),
+            },
+            input_device_id: Some("mic-a".to_string()),
+            output_device_id: Some("spk-a".to_string()),
+            loopback: true,
+        });
+
+        // Switch input while loopback output ("spk-a") stays unchanged: old session must stop
+        // first so "spk-a" is not opened twice concurrently.
+        replace_active_mic_test(
+            &mut slot,
+            |active| Some((Some("mic-b".to_string()), active.output_device_id.clone())),
+            |in_id, out_id, loopback| {
+                assert!(loopback);
+                assert!(
+                    held_in.borrow().is_none() && held_out.borrow().is_none(),
+                    "previous session must release devices before replacement starts"
+                );
+                log.borrow_mut().push(format!("start:{in_id:?}:{out_id:?}"));
+                *held_in.borrow_mut() = in_id.clone();
+                *held_out.borrow_mut() = out_id.clone();
+                Ok(FakeMicSession {
+                    in_dev: in_id,
+                    out_dev: out_id,
+                })
+            },
+            |session| {
+                log.borrow_mut().push(format!(
+                    "stop_no_zero:{:?}:{:?}",
+                    session.in_dev, session.out_dev
+                ));
+                *held_in.borrow_mut() = None;
+                *held_out.borrow_mut() = None;
+            },
+            || zero_emits += 1,
+        )
+        .expect("input switch should succeed");
+
+        let active = slot.as_ref().expect("mic test remains active");
+        assert_eq!(active.input_device_id.as_deref(), Some("mic-b"));
+        assert_eq!(active.output_device_id.as_deref(), Some("spk-a"));
+        assert_eq!(zero_emits, 0);
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "stop_no_zero:Some(\"mic-a\"):Some(\"spk-a\")",
+                "start:Some(\"mic-b\"):Some(\"spk-a\")",
+            ]
+        );
+
+        // Now switch output while input ("mic-b") stays unchanged.
+        replace_active_mic_test(
+            &mut slot,
+            |active| {
+                active
+                    .loopback
+                    .then(|| (active.input_device_id.clone(), Some("spk-b".to_string())))
+            },
+            |in_id, out_id, loopback| {
+                assert!(loopback);
+                assert!(held_in.borrow().is_none() && held_out.borrow().is_none());
+                log.borrow_mut().push(format!("start:{in_id:?}:{out_id:?}"));
+                *held_in.borrow_mut() = in_id.clone();
+                *held_out.borrow_mut() = out_id.clone();
+                Ok(FakeMicSession {
+                    in_dev: in_id,
+                    out_dev: out_id,
+                })
+            },
+            |session| {
+                log.borrow_mut().push(format!(
+                    "stop_no_zero:{:?}:{:?}",
+                    session.in_dev, session.out_dev
+                ));
+                *held_in.borrow_mut() = None;
+                *held_out.borrow_mut() = None;
+            },
+            || zero_emits += 1,
+        )
+        .expect("output switch should succeed");
+
+        let active = slot.as_ref().expect("mic test remains active");
+        assert_eq!(active.input_device_id.as_deref(), Some("mic-b"));
+        assert_eq!(active.output_device_id.as_deref(), Some("spk-b"));
+        assert_eq!(zero_emits, 0);
+    }
+
+    #[test]
+    fn mic_test_hot_switch_rolls_back_on_error_and_cleans_up_if_rollback_fails() {
+        let mut zero_emits = 0usize;
+        let mut stop_calls = 0usize;
+        let mut slot = Some(ActiveMicTest {
+            session: FakeMicSession {
+                in_dev: Some("mic-a".to_string()),
+                out_dev: Some("spk-a".to_string()),
+            },
+            input_device_id: Some("mic-a".to_string()),
+            output_device_id: Some("spk-a".to_string()),
+            loopback: true,
+        });
+
+        // Replacement fails, rollback to ("mic-a", "spk-a") succeeds.
+        let err = replace_active_mic_test(
+            &mut slot,
+            |active| {
+                Some((
+                    Some("mic-broken".to_string()),
+                    active.output_device_id.clone(),
+                ))
+            },
+            |in_id, out_id, _| {
+                if in_id.as_deref() == Some("mic-broken") {
+                    return Err(MediaEngineError::Unavailable("broken mic".to_string()));
+                }
+                Ok(FakeMicSession {
+                    in_dev: in_id,
+                    out_dev: out_id,
+                })
+            },
+            |_| stop_calls += 1,
+            || zero_emits += 1,
+        )
+        .expect_err("broken mic switch must return error");
+        assert!(err.to_string().contains("broken mic"));
+        assert_eq!(stop_calls, 1);
+        assert_eq!(zero_emits, 0);
+        let restored = slot.as_ref().expect("previous mic test should be restored");
+        assert_eq!(restored.input_device_id.as_deref(), Some("mic-a"));
+        assert_eq!(restored.output_device_id.as_deref(), Some("spk-a"));
+
+        // Replacement fails AND rollback fails -> slot cleared, LocalMicLevel(0.0) emitted once.
+        let err = replace_active_mic_test(
+            &mut slot,
+            |active| {
+                active.loopback.then(|| {
+                    (
+                        active.input_device_id.clone(),
+                        Some("spk-broken".to_string()),
+                    )
+                })
+            },
+            |_, _, _| {
+                Err(MediaEngineError::Unavailable(
+                    "audio subsystem gone".to_string(),
+                ))
+            },
+            |_| stop_calls += 1,
+            || zero_emits += 1,
+        )
+        .expect_err("failed switch must return error");
+        assert!(err.to_string().contains("audio subsystem gone"));
+        assert_eq!(stop_calls, 2);
+        assert!(
+            slot.is_none(),
+            "mic test slot must be cleared on rollback failure"
+        );
+        assert_eq!(zero_emits, 1);
+    }
+
+    #[test]
+    fn mic_test_output_switch_does_not_restart_meter_only_session() {
+        let mut restarts = 0usize;
+        let mut slot = Some(ActiveMicTest {
+            session: FakeMicSession {
+                in_dev: Some("mic-a".to_string()),
+                out_dev: None,
+            },
+            input_device_id: Some("mic-a".to_string()),
+            output_device_id: None,
+            loopback: false,
+        });
+
+        let mut stops = 0usize;
+        let mut zeros = 0usize;
+        replace_active_mic_test(
+            &mut slot,
+            |active| {
+                active
+                    .loopback
+                    .then(|| (active.input_device_id.clone(), Some("spk-b".to_string())))
+            },
+            |_, _, _| {
+                restarts += 1;
+                Err(MediaEngineError::OperationFailed(
+                    "unexpected restart".to_string(),
+                ))
+            },
+            |_| stops += 1,
+            || zeros += 1,
+        )
+        .expect("meter-only output switch should be a no-op");
+        assert_eq!(restarts, 0);
+        assert_eq!(stops, 0);
+        assert_eq!(zeros, 0);
+        assert!(slot.is_some());
     }
 }

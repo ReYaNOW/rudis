@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::traits::{
-    AudioAppSourceInfo, DeviceId, GlobalHotkeyBackendStatus, GlobalHotkeysConfig,
-    LocalScreenShareState, MediaDevice, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
-    ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo, VoiceMode,
+    AudioAppSourceInfo, CallPipelineTelemetry, DeviceId, GlobalHotkeyBackendStatus,
+    GlobalHotkeysConfig, LocalScreenShareState, MediaDevice, ScreenAudioMode, ScreenContentType,
+    ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo,
+    VoiceMode,
 };
 
 /// High-level authentication lifecycle phase rendered by the UI.
@@ -123,6 +124,19 @@ pub struct CallParticipantView {
     pub screen_fps: u32,
     pub screen_audio_active: bool,
     pub screen_local_volume: f32,
+    pub rtt_ms: Option<u32>,
+    pub vad_threshold_db: Option<f32>,
+    pub mic_gain: Option<f32>,
+}
+
+/// Active temporary remote audio override applied by a server administrator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAudioOverrideView {
+    pub call_id: Uuid,
+    pub actor_user_id: Uuid,
+    pub actor_display_name: String,
+    pub vad_threshold_db: Option<f32>,
+    pub mic_gain: Option<f32>,
 }
 
 /// State of the single active voice/video call joined by this client.
@@ -162,6 +176,10 @@ fn default_telemetry_enabled() -> bool {
 
 fn default_ptt_key() -> String {
     "KeyV".to_string()
+}
+
+fn default_unit_gain() -> f32 {
+    1.0
 }
 
 /// Live media transport telemetry for the active call.
@@ -207,6 +225,10 @@ pub struct ClientSettingsView {
     pub screen_volumes: HashMap<Uuid, f32>,
     #[serde(default)]
     pub screen_share_defaults: ScreenShareDefaults,
+    #[serde(default = "default_unit_gain")]
+    pub mic_gain: f32,
+    #[serde(default = "default_unit_gain")]
+    pub master_output_volume: f32,
 }
 
 impl Default for ClientSettingsView {
@@ -230,6 +252,8 @@ impl Default for ClientSettingsView {
             call_panel_height_dp: None,
             screen_volumes: HashMap::new(),
             screen_share_defaults: ScreenShareDefaults::default(),
+            mic_gain: 1.0,
+            master_output_volume: 1.0,
         }
     }
 }
@@ -323,6 +347,9 @@ pub struct AppStateSnapshot {
     pub local_deafened: bool,
     pub local_mic_level: f32,
     pub connection_quality: ConnectionQuality,
+    pub call_pipeline_telemetry: CallPipelineTelemetry,
+    pub client_log_path: Option<String>,
+    pub remote_audio_override: Option<RemoteAudioOverrideView>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
     pub camera_preview_active: bool,
@@ -387,6 +414,9 @@ impl Default for AppStateSnapshot {
             local_deafened: false,
             local_mic_level: 0.0,
             connection_quality: ConnectionQuality::default(),
+            call_pipeline_telemetry: CallPipelineTelemetry::default(),
+            client_log_path: None,
+            remote_audio_override: None,
             livekit_degraded: false,
             mic_test_active: false,
             camera_preview_active: false,
@@ -614,10 +644,19 @@ pub enum CoreCommand {
     SetVoiceMode(VoiceMode),
     SetVadThreshold(f32),
     SetPttActive(bool),
+    SetMicGain(f32),
+    SetMasterOutputVolume(f32),
     SetPeerVolume {
         user_id: Uuid,
         gain: f32,
     },
+    AdminSetRemoteMic {
+        call_id: Uuid,
+        target_user_id: Uuid,
+        vad_threshold_db: Option<f32>,
+        mic_gain: Option<f32>,
+    },
+    ClearRemoteAudioOverride,
     RefreshDevices,
     SelectDevices {
         audio_in: Option<DeviceId>,

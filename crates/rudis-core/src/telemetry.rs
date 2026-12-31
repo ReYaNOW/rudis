@@ -8,6 +8,9 @@ use rudis_proto::{
     MAX_TELEMETRY_BATCH_EVENTS, MAX_TELEMETRY_ERROR_CODE_LEN, MAX_TELEMETRY_META_LEN,
     MAX_TELEMETRY_MS, TelemetryBatchRequest, TelemetryEventInput, TelemetryEventKind,
 };
+use uuid::Uuid;
+
+use crate::traits::CallPipelineTelemetry;
 
 /// Maximum number of telemetry events buffered in memory before oldest events are dropped.
 pub const MAX_BUFFERED_EVENTS: usize = MAX_TELEMETRY_BATCH_EVENTS;
@@ -15,6 +18,157 @@ pub const MAX_BUFFERED_EVENTS: usize = MAX_TELEMETRY_BATCH_EVENTS;
 pub const CALL_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(15);
 /// Periodic background flush interval for buffered telemetry events.
 pub const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(45);
+/// Periodic interval for `tracing::info!` call pipeline latency summaries during an active call.
+pub const PIPELINE_LOG_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Positive deltas between consecutive [`CallPipelineTelemetry`] snapshots for xrun/drop/error counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineCounterDeltas {
+    pub capture_overflow_events: u64,
+    pub capture_dropped_samples: u64,
+    pub mixer_overflow_events: u64,
+    pub mixer_dropped_samples: u64,
+    pub playout_overflow_events: u64,
+    pub playout_dropped_samples: u64,
+    pub playout_underrun_events: u64,
+    pub audio_backend_errors: u64,
+    pub video_dropped_frames: u64,
+}
+
+impl PipelineCounterDeltas {
+    /// Returns `true` when at least one error/drop/xrun counter increased since the last snapshot.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.capture_overflow_events > 0
+            || self.capture_dropped_samples > 0
+            || self.mixer_overflow_events > 0
+            || self.mixer_dropped_samples > 0
+            || self.playout_overflow_events > 0
+            || self.playout_dropped_samples > 0
+            || self.playout_underrun_events > 0
+            || self.audio_backend_errors > 0
+            || self.video_dropped_frames > 0
+    }
+}
+
+/// Tracks previous [`CallPipelineTelemetry`] counters and summary log throttling for an active call.
+#[derive(Clone, Debug, Default)]
+pub struct PipelineTelemetryTracker {
+    prev: Option<CallPipelineTelemetry>,
+    last_summary_logged_at: Option<Instant>,
+}
+
+impl PipelineTelemetryTracker {
+    /// Creates an empty [`PipelineTelemetryTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears tracked counters and summary throttling state (called when leaving a call).
+    pub fn reset(&mut self) {
+        self.prev = None;
+        self.last_summary_logged_at = None;
+    }
+
+    /// Observes a [`CallPipelineTelemetry`] snapshot, emitting immediate `tracing::warn!` on counter
+    /// increases and throttled `tracing::info!` latency summaries every ~10 seconds during a call.
+    pub fn observe(
+        &mut self,
+        call_id: Option<Uuid>,
+        stats: &CallPipelineTelemetry,
+    ) -> (PipelineCounterDeltas, bool) {
+        self.observe_at(call_id, stats, Instant::now())
+    }
+
+    /// Observes a [`CallPipelineTelemetry`] snapshot at an explicit monotonic timestamp (for testing).
+    pub fn observe_at(
+        &mut self,
+        call_id: Option<Uuid>,
+        stats: &CallPipelineTelemetry,
+        now: Instant,
+    ) -> (PipelineCounterDeltas, bool) {
+        let prev = self.prev.as_ref();
+        let deltas = PipelineCounterDeltas {
+            capture_overflow_events: stats
+                .capture_overflow_events
+                .saturating_sub(prev.map_or(0, |p| p.capture_overflow_events)),
+            capture_dropped_samples: stats
+                .capture_dropped_samples
+                .saturating_sub(prev.map_or(0, |p| p.capture_dropped_samples)),
+            mixer_overflow_events: stats
+                .mixer_overflow_events
+                .saturating_sub(prev.map_or(0, |p| p.mixer_overflow_events)),
+            mixer_dropped_samples: stats
+                .mixer_dropped_samples
+                .saturating_sub(prev.map_or(0, |p| p.mixer_dropped_samples)),
+            playout_overflow_events: stats
+                .playout_overflow_events
+                .saturating_sub(prev.map_or(0, |p| p.playout_overflow_events)),
+            playout_dropped_samples: stats
+                .playout_dropped_samples
+                .saturating_sub(prev.map_or(0, |p| p.playout_dropped_samples)),
+            playout_underrun_events: stats
+                .playout_underrun_events
+                .saturating_sub(prev.map_or(0, |p| p.playout_underrun_events)),
+            audio_backend_errors: stats
+                .audio_backend_errors
+                .saturating_sub(prev.map_or(0, |p| p.audio_backend_errors)),
+            video_dropped_frames: stats
+                .video_dropped_frames
+                .saturating_sub(prev.map_or(0, |p| p.video_dropped_frames)),
+        };
+
+        if deltas.has_any() {
+            tracing::warn!(
+                call_id = ?call_id,
+                capture_overflow_delta = deltas.capture_overflow_events,
+                capture_dropped_delta = deltas.capture_dropped_samples,
+                mixer_overflow_delta = deltas.mixer_overflow_events,
+                mixer_dropped_delta = deltas.mixer_dropped_samples,
+                playout_overflow_delta = deltas.playout_overflow_events,
+                playout_dropped_delta = deltas.playout_dropped_samples,
+                playout_underrun_delta = deltas.playout_underrun_events,
+                audio_backend_errors_delta = deltas.audio_backend_errors,
+                video_dropped_frames_delta = deltas.video_dropped_frames,
+                actual_callback_ms = ?stats.actual_callback_ms,
+                "call pipeline xrun/drop/error counters increased"
+            );
+        }
+
+        let summary_logged = call_id.is_some()
+            && self.last_summary_logged_at.is_none_or(|prev_at| {
+                now.saturating_duration_since(prev_at) >= PIPELINE_LOG_SUMMARY_INTERVAL
+            });
+        if summary_logged {
+            self.last_summary_logged_at = Some(now);
+            tracing::info!(
+                call_id = ?call_id,
+                audio_capture_ms = ?stats.audio_capture_ms,
+                audio_capture_queue_ms = ?stats.audio_capture_queue_ms,
+                audio_encode_ms = ?stats.audio_encode_ms,
+                network_rtt_ms = ?stats.network_rtt_ms,
+                audio_jitter_ms = ?stats.audio_jitter_ms,
+                audio_jitter_buffer_ms = ?stats.audio_jitter_buffer_ms,
+                audio_playout_delay_ms = ?stats.audio_playout_delay_ms,
+                audio_playout_queue_ms = ?stats.audio_playout_queue_ms,
+                audio_decode_ms = ?stats.audio_decode_ms,
+                audio_loss_pct = ?stats.audio_loss_pct,
+                actual_callback_ms = ?stats.actual_callback_ms,
+                video_capture_ms = ?stats.video_capture_ms,
+                video_encode_ms = ?stats.video_encode_ms,
+                video_jitter_buffer_ms = ?stats.video_jitter_buffer_ms,
+                video_decode_ms = ?stats.video_decode_ms,
+                video_render_ms = ?stats.video_render_ms,
+                video_dropped_frames = stats.video_dropped_frames,
+                "call pipeline latency summary"
+            );
+        }
+
+        self.prev = Some(stats.clone());
+        (deltas, summary_logged)
+    }
+}
 
 /// Bounded in-memory telemetry collector for `CoreRuntime`.
 #[derive(Clone, Debug)]
@@ -442,5 +596,49 @@ mod tests {
             normalize_rtc_error_code("unexpected internal failure"),
             "rtc_media_error"
         );
+    }
+
+    #[test]
+    fn pipeline_telemetry_tracker_detects_counter_deltas_and_throttles_summaries() {
+        let mut tracker = PipelineTelemetryTracker::new();
+        let call_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        let s1 = CallPipelineTelemetry {
+            audio_capture_ms: Some(10.0),
+            playout_underrun_events: 2,
+            video_dropped_frames: 1,
+            ..CallPipelineTelemetry::default()
+        };
+        let (d1, logged1) = tracker.observe_at(Some(call_id), &s1, t0);
+        assert!(d1.has_any());
+        assert_eq!(d1.playout_underrun_events, 2);
+        assert_eq!(d1.video_dropped_frames, 1);
+        assert!(logged1);
+
+        // Same counters within 10s -> no delta, no summary log
+        let (d2, logged2) = tracker.observe_at(Some(call_id), &s1, t0 + Duration::from_secs(5));
+        assert!(!d2.has_any());
+        assert!(!logged2);
+
+        // Counter increase at +10s -> exact delta, summary logs again
+        let s3 = CallPipelineTelemetry {
+            audio_capture_ms: Some(11.0),
+            playout_underrun_events: 5,
+            audio_backend_errors: 1,
+            video_dropped_frames: 1,
+            ..CallPipelineTelemetry::default()
+        };
+        let (d3, logged3) = tracker.observe_at(Some(call_id), &s3, t0 + Duration::from_secs(10));
+        assert!(d3.has_any());
+        assert_eq!(d3.playout_underrun_events, 3);
+        assert_eq!(d3.audio_backend_errors, 1);
+        assert_eq!(d3.video_dropped_frames, 0);
+        assert!(logged3);
+
+        tracker.reset();
+        let (d4, logged4) = tracker.observe_at(None, &CallPipelineTelemetry::default(), t0);
+        assert!(!d4.has_any());
+        assert!(!logged4);
     }
 }

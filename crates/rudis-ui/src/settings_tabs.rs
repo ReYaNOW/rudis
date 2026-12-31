@@ -1,7 +1,6 @@
 //! Tab rendering helpers for [`SettingsModalState`]:
-//! Profile, Audio & Video, Notifications & Tray, and Admin tabs.
+//! Profile, Notifications & Tray, and Admin tabs.
 
-use rudis_core::traits::{MediaDevice, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserDto, UserKind};
@@ -11,11 +10,10 @@ use uuid::Uuid;
 use crate::call_panel::{CallRenderCtx, draw_text};
 use crate::chat_overlays::format_bytes;
 use crate::settings_modal::{
-    AdminUserAction, DeviceDropdownKind, PROFILE_CARD_H, PROFILE_SECOND_CARD_Y,
-    PROFILE_UPGRADE_CARD_H, PROFILE_UPGRADE_CARD_H_ERR, SettingsModalState, VAD_MAX_DB, VAD_MIN_DB,
-    is_admin_user,
+    AdminUserAction, PROFILE_CARD_H, PROFILE_SECOND_CARD_Y, PROFILE_UPGRADE_CARD_H,
+    PROFILE_UPGRADE_CARD_H_ERR, SettingsModalState, is_admin_user,
 };
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
+use crate::sidebar::draw_avatar;
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, apply_button_cursor, apply_pointer_cursor, apply_text_cursor,
     draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -247,398 +245,48 @@ impl SettingsModalState {
         }
     }
 
-    pub(crate) fn render_audio_video_tab(
-        &self,
-        ctx: &mut CallRenderCtx<'_>,
+    pub(crate) fn handle_notifications_click(
+        &mut self,
+        x: f32,
+        y: f32,
         snapshot: &AppStateSnapshot,
-        rect: Rect,
-        scale: f32,
-        cursor: &mut UiCursor,
+        actions: &mut Vec<UiAction>,
     ) {
-        let list = &mut *ctx.list;
-        let ts = &mut *ctx.ts;
-        let icons = &mut *ctx.icons;
-        let s = safe_scale(scale);
-        let pointer = self.pointer_pos();
-        let dropdown_menu_rect = self.open_dropdown.and_then(|_| {
-            let (_, _, first) = self.layout.dropdown_items.first()?;
-            let (_, _, last) = self.layout.dropdown_items.last()?;
-            Some(snap_rect(
-                Rect::new(first.x, first.y, first.w, last.bottom() - first.y),
-                s,
-            ))
-        });
-        let pointer_in_dropdown = dropdown_menu_rect
-            .is_some_and(|mr| pointer.is_some_and(|(x, y)| rect_contains(mr, x, y)));
-        let bg_pointer = if pointer_in_dropdown { None } else { pointer };
-        let bg_btn_state = |r: Rect, disabled: bool| {
-            let hovered = !disabled && !pointer_in_dropdown && self.open && self.is_hovered(r);
-            ButtonState {
-                hovered,
-                pressed: hovered && self.is_pressed(r),
-                disabled,
-            }
-        };
-        let mut top_y = rect.y;
-
-        if snapshot.livekit_degraded {
-            let warn = snap_rect(Rect::new(rect.x, top_y, rect.w, 32.0), s);
-            draw_card_with_fill(
-                list,
-                warn,
-                8.0,
-                palette::WARNING.with_alpha(0.14),
-                palette::WARNING,
-                s,
-            );
-            draw_text(
-                list,
-                ts,
-                (snap_dp(warn.x + 12.0, s), snap_dp(warn.y + 8.0, s)),
-                warn.w - 24.0,
-                "Голосовой сервер (LiveKit) в режиме деградации — звонки временно ограничены",
-                TextStyle::sans(12.0, palette::WARNING),
-                s,
-            );
-            top_y += 40.0;
-        }
-
-        let dev_card = snap_rect(Rect::new(rect.x, top_y, rect.w, 214.0), s);
-        draw_card_with_fill(list, dev_card, 10.0, palette::BG, palette::BORDER, s);
-        draw_text(
-            list,
-            ts,
-            (snap_dp(dev_card.x + 16.0, s), snap_dp(dev_card.y + 14.0, s)),
-            200.0,
-            "УСТРОЙСТВА",
-            TextStyle::sans_bold(11.0, palette::TEXT_MUTED),
-            s,
-        );
-        if let Some(r) = self.layout.refresh_devices_rect {
-            let hovered = !pointer_in_dropdown && self.open && self.is_hovered(r);
-            let pressed = hovered && self.is_pressed(r);
-            if hovered {
-                apply_pointer_cursor(r, bg_pointer, false, cursor);
-            }
-            draw_icon_pill(
-                list,
-                ts,
-                icons,
-                r,
-                Icon::Refresh,
-                IconPillStyle {
-                    hovered,
-                    pressed,
-                    color: if hovered || pressed {
-                        palette::TEXT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    },
-                },
-            );
-        }
-
-        let selectors = [
-            (
-                self.layout.audio_in_rect,
-                "Микрофон",
-                &snapshot.audio_inputs,
-                snapshot.settings.selected_audio_input.as_deref(),
-                "Микрофон не найден",
-                true,
-            ),
-            (
-                self.layout.audio_out_rect,
-                "Вывод звука",
-                &snapshot.audio_outputs,
-                snapshot.settings.selected_audio_output.as_deref(),
-                "Устройство вывода не найдено",
-                true,
-            ),
-            (
-                self.layout.camera_rect,
-                "Вебкамера",
-                &snapshot.cameras,
-                snapshot.settings.selected_camera.as_deref(),
-                "Камера не найдена",
-                false,
-            ),
-        ];
-        for (rect_opt, label, devs, sel, empty_msg, is_audio) in selectors {
-            if let Some(r) = rect_opt {
-                let disabled = if is_audio {
-                    devs.is_empty() && sel.is_none()
-                } else {
-                    devs.is_empty()
-                };
-                let hovered = !disabled && !pointer_in_dropdown && self.open && self.is_hovered(r);
-                let pressed = hovered && self.is_pressed(r);
-                if hovered {
-                    apply_pointer_cursor(r, bg_pointer, disabled, cursor);
-                }
-                let cur = if is_audio {
-                    resolve_audio_device_label(devs, sel, empty_msg)
-                } else {
-                    resolve_device_label(devs, sel, empty_msg)
-                };
-                draw_device_selector(
-                    list,
-                    ts,
-                    icons,
-                    DeviceSelectorView {
-                        rect: r,
-                        label,
-                        value: &cur,
-                        disabled,
-                        hovered,
-                        pressed,
-                        scale: s,
-                    },
-                );
-            }
-        }
-
-        let voice_y = top_y + 226.0;
-        let voice_h = if snapshot.camera_preview_active {
-            310.0
+        let mut next = snapshot.settings.clone();
+        if self
+            .layout
+            .toggle_tray_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.minimize_to_tray = !next.minimize_to_tray;
+        } else if self
+            .layout
+            .toggle_notifications_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.notifications_enabled = !next.notifications_enabled;
+        } else if self
+            .layout
+            .toggle_sounds_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.sounds_enabled = !next.sounds_enabled;
+        } else if self
+            .layout
+            .toggle_telemetry_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            || self
+                .layout
+                .toggle_telemetry_row_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.telemetry_enabled = !next.telemetry_enabled;
         } else {
-            196.0
-        };
-        let voice_card = snap_rect(Rect::new(rect.x, voice_y, rect.w, voice_h), s);
-        draw_card_with_fill(list, voice_card, 10.0, palette::BG, palette::BORDER, s);
-        draw_text(
-            list,
-            ts,
-            (
-                snap_dp(voice_card.x + 16.0, s),
-                snap_dp(voice_card.y + 14.0, s),
-            ),
-            220.0,
-            "ПЕРЕДАЧА ГОЛОСА",
-            TextStyle::sans_bold(11.0, palette::TEXT_MUTED),
-            s,
-        );
-
-        let is_vad = matches!(snapshot.settings.voice_mode, VoiceMode::Vad { .. });
-        if let Some(r) = self.layout.vad_mode_rect {
-            let st = if is_vad {
-                ButtonStyle::Primary
-            } else {
-                ButtonStyle::Secondary
-            };
-            let btn_st = bg_btn_state(r, false);
-            apply_button_cursor(btn_st, cursor);
-            draw_button(
-                list,
-                ts,
-                icons,
-                r,
-                flat_btn("Активация по голосу (VAD)", None, st, btn_st),
-                s,
-            );
+            return;
         }
-        if let Some(r) = self.layout.ptt_mode_rect {
-            let st = if !is_vad {
-                ButtonStyle::Primary
-            } else {
-                ButtonStyle::Secondary
-            };
-            let btn_st = bg_btn_state(r, false);
-            apply_button_cursor(btn_st, cursor);
-            draw_button(
-                list,
-                ts,
-                icons,
-                r,
-                flat_btn("Push-to-Talk (в фокусе)", None, st, btn_st),
-                s,
-            );
-        }
-
-        if is_vad {
-            let db = snapshot
-                .settings
-                .vad_threshold
-                .clamp(VAD_MIN_DB, VAD_MAX_DB);
-            draw_text(
-                list,
-                ts,
-                (snap_dp(voice_card.x + 16.0, s), snap_dp(voice_y + 82.0, s)),
-                260.0,
-                "Порог чувствительности VAD",
-                TextStyle::sans(12.5, palette::TEXT_SECONDARY),
-                s,
-            );
-            let mut db_p = Paragraph::new(Wrap::Words);
-            db_p.push(
-                &format!("{db:.0} dB"),
-                TextStyle::sans_bold(12.5, palette::TEXT),
-            );
-            db_p.layout(ts, 70.0, s);
-            ts.draw_paragraph(
-                list,
-                &db_p,
-                snap_dp(voice_card.right() - 16.0 - db_p.max_line_width_px() / s, s),
-                snap_dp(voice_y + 82.0, s),
-            );
-            if let Some(slider) = self.layout.vad_slider_rect {
-                let slider_hit = Rect::new(
-                    slider.x - 6.0,
-                    slider.y - 10.0,
-                    slider.w + 12.0,
-                    slider.h + 20.0,
-                );
-                let slider_hovered = self.dragging_vad
-                    || (!pointer_in_dropdown && self.open && self.is_hovered(slider_hit));
-                if slider_hovered {
-                    *cursor = UiCursor::Pointer;
-                }
-                list.rounded_rect(slider, [5.0; 4], palette::CODE_BG);
-                let lw = (slider.w * snapshot.local_mic_level.clamp(0.0, 1.0)).max(0.0);
-                if lw > 0.0 {
-                    list.rounded_rect(
-                        snap_rect(Rect::new(slider.x, slider.y, lw, slider.h), s),
-                        [5.0; 4],
-                        palette::SUCCESS,
-                    );
-                }
-                let frac = ((db - VAD_MIN_DB) / (VAD_MAX_DB - VAD_MIN_DB)).clamp(0.0, 1.0);
-                let mx = round_px(slider.x + slider.w * frac - 2.0, s) / s;
-                let marker_col = if slider_hovered {
-                    palette::TEXT
-                } else {
-                    palette::WARNING
-                };
-                list.rounded_rect(
-                    snap_rect(Rect::new(mx, slider.y - 3.0, 4.0, slider.h + 6.0), s),
-                    [2.0; 4],
-                    marker_col,
-                );
-            }
-        } else {
-            draw_text(
-                list,
-                ts,
-                (snap_dp(voice_card.x + 16.0, s), snap_dp(voice_y + 94.0, s)),
-                voice_card.w - 160.0,
-                &format!(
-                    "Клавиша PTT: {}",
-                    crate::settings_hotkeys_tab::ptt_binding_label(&snapshot.settings)
-                ),
-                TextStyle::sans(13.0, palette::TEXT),
-                s,
-            );
-            if let Some(r) = self.layout.ptt_capture_rect {
-                let (lbl, st) = if self.is_capturing_ptt_key() {
-                    ("Нажмите...", ButtonStyle::Primary)
-                } else {
-                    ("Назначить", ButtonStyle::Secondary)
-                };
-                let btn_st = bg_btn_state(r, false);
-                apply_button_cursor(btn_st, cursor);
-                draw_button(list, ts, icons, r, flat_btn(lbl, None, st, btn_st), s);
-            }
-        }
-
-        if let Some(r) = self.layout.mic_test_rect {
-            let (lbl, st) = if snapshot.mic_test_active {
-                ("Остановить тест", ButtonStyle::Danger)
-            } else {
-                ("Проверить микрофон", ButtonStyle::Secondary)
-            };
-            let dis = snapshot.audio_inputs.is_empty() && !snapshot.mic_test_active;
-            let btn_st = bg_btn_state(r, dis);
-            apply_button_cursor(btn_st, cursor);
-            draw_button(
-                list,
-                ts,
-                icons,
-                r,
-                flat_btn(lbl, Some(Icon::Mic), st, btn_st),
-                s,
-            );
-        }
-        if let Some(r) = self.layout.camera_preview_rect {
-            let (lbl, st) = if snapshot.camera_preview_active {
-                ("Остановить превью", ButtonStyle::Danger)
-            } else {
-                ("Проверить камеру", ButtonStyle::Secondary)
-            };
-            let dis = snapshot.cameras.is_empty() && !snapshot.camera_preview_active;
-            let btn_st = bg_btn_state(r, dis);
-            apply_button_cursor(btn_st, cursor);
-            draw_button(
-                list,
-                ts,
-                icons,
-                r,
-                flat_btn(lbl, Some(Icon::Video), st, btn_st),
-                s,
-            );
-        }
-        if let Some(pr) = self.layout.camera_preview_frame_rect {
-            draw_card_with_fill(list, pr, 8.0, palette::CODE_BG, palette::BORDER, s);
-            if let Some(frame) = ctx.video_frames.get(&VideoSlot::LocalPreview)
-                && frame.width > 0
-                && frame.height > 0
-            {
-                let tid = ctx.video_textures.bind_frame(list, frame);
-                list.image(pr, tid, [0.0, 0.0, 1.0, 1.0], 8.0, 1.0);
-            } else {
-                draw_text(
-                    list,
-                    ts,
-                    (snap_dp(pr.x + 12.0, s), snap_dp(pr.y + 44.0, s)),
-                    pr.w - 16.0,
-                    "Ожидание кадра...",
-                    TextStyle::sans(12.0, palette::TEXT_MUTED),
-                    s,
-                );
-            }
-        }
-
-        if let Some(kind) = self.open_dropdown {
-            let devices: &[MediaDevice] = match kind {
-                DeviceDropdownKind::AudioInput => &snapshot.audio_inputs,
-                DeviceDropdownKind::AudioOutput => &snapshot.audio_outputs,
-                DeviceDropdownKind::Camera => &snapshot.cameras,
-            };
-            if let Some(menu_r) = dropdown_menu_rect {
-                draw_card_with_fill(list, menu_r, 8.0, palette::SURFACE, palette::BORDER, s);
-                for (_, dev_id, r) in &self.layout.dropdown_items {
-                    let item_label = match dev_id {
-                        None => SYSTEM_DEVICE_LABEL,
-                        Some(id) => devices
-                            .iter()
-                            .find(|d| d.id == *id)
-                            .map_or(id.as_str(), |d| d.name.as_str()),
-                    };
-                    let hovered = self.open && self.is_hovered(*r);
-                    if hovered {
-                        apply_pointer_cursor(*r, pointer, false, cursor);
-                        let item_bg = if self.is_pressed(*r) {
-                            palette::BG
-                        } else {
-                            palette::CODE_BG
-                        };
-                        list.rounded_rect(
-                            snap_rect(Rect::new(r.x + 2.0, r.y + 1.0, r.w - 4.0, r.h - 2.0), s),
-                            [6.0; 4],
-                            item_bg,
-                        );
-                    }
-                    draw_text(
-                        list,
-                        ts,
-                        (snap_dp(r.x + 10.0, s), snap_dp(r.y + 7.0, s)),
-                        r.w - 20.0,
-                        item_label,
-                        TextStyle::sans(12.5, palette::TEXT).ellipsis(),
-                        s,
-                    );
-                }
-            }
-        }
+        actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+            next,
+        ))));
     }
 
     pub(crate) fn render_notifications_tab(
@@ -1149,96 +797,6 @@ pub(crate) fn flat_btn(
     }
 }
 
-struct DeviceSelectorView<'a> {
-    rect: Rect,
-    label: &'a str,
-    value: &'a str,
-    disabled: bool,
-    hovered: bool,
-    pressed: bool,
-    scale: f32,
-}
-
-fn draw_device_selector(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    view: DeviceSelectorView<'_>,
-) {
-    let DeviceSelectorView {
-        rect,
-        label,
-        value,
-        disabled,
-        hovered,
-        pressed,
-        scale,
-    } = view;
-    let s = safe_scale(scale);
-    draw_text(
-        list,
-        ts,
-        (snap_dp(rect.x, s), snap_dp(rect.y - 18.0, s)),
-        rect.w,
-        label,
-        TextStyle::sans(12.0, palette::TEXT_SECONDARY),
-        s,
-    );
-    let fill = if disabled {
-        palette::CODE_BG.with_alpha(0.6)
-    } else if pressed {
-        palette::BG
-    } else if hovered {
-        Color::hex(0x363948)
-    } else {
-        palette::CODE_BG
-    };
-    let border = if disabled {
-        palette::BORDER
-    } else if pressed {
-        palette::ACCENT_FOCUS
-    } else if hovered {
-        palette::TEXT_MUTED
-    } else {
-        palette::BORDER
-    };
-    draw_card_with_fill(list, rect, 8.0, fill, border, s);
-    let col = if disabled {
-        palette::TEXT_MUTED
-    } else {
-        palette::TEXT
-    };
-    draw_text(
-        list,
-        ts,
-        (snap_dp(rect.x + 12.0, s), snap_dp(rect.y + 8.0, s)),
-        (rect.w - 36.0).max(40.0),
-        value,
-        TextStyle::sans(13.0, col).ellipsis(),
-        s,
-    );
-    let chev_col = if !disabled && (hovered || pressed) {
-        palette::TEXT
-    } else {
-        palette::TEXT_MUTED
-    };
-    ts.draw_icon(
-        list,
-        icons,
-        Icon::Chevd,
-        snap_rect(
-            Rect::new(
-                rect.right() - 24.0,
-                rect.y + (rect.h - 14.0) * 0.5,
-                14.0,
-                14.0,
-            ),
-            s,
-        ),
-        chev_col,
-    );
-}
-
 struct ToggleRowView<'a> {
     label_x: f32,
     sw: Rect,
@@ -1445,49 +1003,12 @@ fn render_admin_user_row(
     }
 }
 
-const SYSTEM_DEVICE_LABEL: &str = "Система";
-const UNAVAILABLE_DEVICE_LABEL: &str = "Устройство недоступно";
-
-fn resolve_audio_device_label(
-    devices: &[MediaDevice],
-    selected: Option<&str>,
-    empty_fallback: &str,
-) -> String {
-    if devices.is_empty() && selected.is_none() {
-        return empty_fallback.to_string();
-    }
-    let Some(id) = selected else {
-        return SYSTEM_DEVICE_LABEL.to_string();
-    };
-    if matches!(id, "default" | "pipewire" | "pulse") {
-        return SYSTEM_DEVICE_LABEL.to_string();
-    }
-    if let Some(dev) = devices.iter().find(|d| d.id == id) {
-        return dev.name.clone();
-    }
-    UNAVAILABLE_DEVICE_LABEL.to_string()
-}
-
-fn resolve_device_label(
-    devices: &[MediaDevice],
-    selected: Option<&str>,
-    empty_fallback: &str,
-) -> String {
-    if devices.is_empty() {
-        return empty_fallback.to_string();
-    }
-    if let Some(id) = selected
-        && let Some(dev) = devices.iter().find(|d| d.id == id)
-    {
-        return dev.name.clone();
-    }
-    devices
-        .iter()
-        .find(|d| d.is_default)
-        .or_else(|| devices.first())
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| empty_fallback.to_string())
-}
+#[cfg(test)]
+use crate::settings_audio_tab::{
+    SYSTEM_DEVICE_LABEL, UNAVAILABLE_DEVICE_LABEL, resolve_audio_device_label,
+};
+#[cfg(test)]
+use rudis_core::traits::MediaDevice;
 
 #[cfg(test)]
 #[path = "settings_tabs_tests.rs"]

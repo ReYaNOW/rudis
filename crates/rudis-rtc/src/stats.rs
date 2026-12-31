@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use livekit::rtc_engine::SessionStats;
 use livekit::webrtc::stats::{IceCandidatePairState, RtcStats};
+use rudis_core::traits::CallPipelineTelemetry;
 use uuid::Uuid;
 
 const MAX_QUALITY_MS: f64 = 60_000.0;
@@ -299,6 +300,358 @@ pub fn extract_screen_stats(
         codec,
         hw_encoder,
         bitrate_kbps,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CumulativeRatioSample {
+    sum: f64,
+    count: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct KeyedDeltaRatioTracker {
+    prev_by_key: HashMap<String, CumulativeRatioSample>,
+}
+
+impl KeyedDeltaRatioTracker {
+    fn reset(&mut self) {
+        self.prev_by_key.clear();
+    }
+
+    /// Updates all observed `(key, sum_seconds, count)` pairs for a stats tick and computes the
+    /// sample-weighted interval average `1000.0 * Δsum / Δcount` in milliseconds.
+    ///
+    /// Returns `None` on the first snapshot, on counter resets/regressions, on non-finite or
+    /// non-positive cumulative sums (absent default `0.0` WebRTC fields), or when `Δcount == 0`.
+    fn update_tick_ms(&mut self, observations: &[(String, f64, u64)]) -> Option<f32> {
+        let mut seen_keys = HashSet::with_capacity(observations.len());
+        let mut total_delta_sum = 0.0_f64;
+        let mut total_delta_count = 0_u64;
+
+        for (key, sum, count) in observations {
+            if !sum.is_finite() || *sum <= 0.0 || *count == 0 {
+                continue;
+            }
+            seen_keys.insert(key.as_str());
+            if let Some(prev) = self.prev_by_key.insert(
+                key.clone(),
+                CumulativeRatioSample {
+                    sum: *sum,
+                    count: *count,
+                },
+            ) && *sum >= prev.sum
+                && *count > prev.count
+            {
+                let d_sum = *sum - prev.sum;
+                let d_count = count.saturating_sub(prev.count);
+                if d_sum.is_finite() && d_sum >= 0.0 && d_count > 0 {
+                    total_delta_sum += d_sum;
+                    total_delta_count = total_delta_count.saturating_add(d_count);
+                }
+            }
+        }
+
+        self.prev_by_key
+            .retain(|k, _| seen_keys.contains(k.as_str()));
+
+        if total_delta_count == 0 || !total_delta_sum.is_finite() || total_delta_sum < 0.0 {
+            return None;
+        }
+        let ms = (total_delta_sum / total_delta_count as f64) * 1000.0;
+        if !ms.is_finite() || ms < 0.0 {
+            return None;
+        }
+        Some(ms.clamp(0.0, MAX_QUALITY_MS) as f32)
+    }
+}
+
+fn stat_key(pc_tag: &str, rtc_id: &str, fallback_prefix: &str, ssrc: u32) -> String {
+    if !rtc_id.is_empty() {
+        format!("{pc_tag}:{rtc_id}")
+    } else {
+        format!("{pc_tag}:{fallback_prefix}:{ssrc}")
+    }
+}
+
+/// Stateful per-stage WebRTC telemetry extractor computing interval deltas (`1000 * Δsum / Δcount`)
+/// for audio and video pipeline stages without substituting `0.0` for missing metrics.
+#[derive(Clone, Debug, Default)]
+pub struct PipelineStatsTracker {
+    audio_jitter_buffer: KeyedDeltaRatioTracker,
+    audio_decode: KeyedDeltaRatioTracker,
+    audio_playout: KeyedDeltaRatioTracker,
+    audio_capture: KeyedDeltaRatioTracker,
+    video_encode: KeyedDeltaRatioTracker,
+    video_jitter_buffer: KeyedDeltaRatioTracker,
+    video_decode: KeyedDeltaRatioTracker,
+    remote_rtt: KeyedDeltaRatioTracker,
+    audio_inbound_loss: InboundLossTracker,
+    prev_video_frames_dropped: HashMap<String, u32>,
+    cumulative_webrtc_video_dropped: u64,
+}
+
+impl PipelineStatsTracker {
+    /// Creates an empty [`PipelineStatsTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets all stored interval baselines (e.g. on call teardown or reconnect).
+    pub fn reset(&mut self) {
+        self.audio_jitter_buffer.reset();
+        self.audio_decode.reset();
+        self.audio_playout.reset();
+        self.audio_capture.reset();
+        self.video_encode.reset();
+        self.video_jitter_buffer.reset();
+        self.video_decode.reset();
+        self.remote_rtt.reset();
+        self.audio_inbound_loss.reset();
+        self.prev_video_frames_dropped.clear();
+        self.cumulative_webrtc_video_dropped = 0;
+    }
+
+    /// Returns the monotonic cumulative WebRTC video dropped-frame count observed so far.
+    #[must_use]
+    pub fn cumulative_webrtc_video_dropped(&self) -> u64 {
+        self.cumulative_webrtc_video_dropped
+    }
+
+    /// Extracts WebRTC-sourced pipeline latency and drop telemetry from [`SessionStats`].
+    ///
+    /// Missing or first-tick delta metrics are left as `None` (never `Some(0.0)`).
+    #[must_use]
+    pub fn extract(&mut self, stats: &SessionStats) -> CallPipelineTelemetry {
+        let mut selected_pair_ids: HashSet<(&str, &str)> = HashSet::new();
+        for (pc_tag, stat) in stats
+            .publisher_stats
+            .iter()
+            .map(|s| ("pub", s))
+            .chain(stats.subscriber_stats.iter().map(|s| ("sub", s)))
+        {
+            if let RtcStats::Transport(t) = stat
+                && !t.transport.selected_candidate_pair_id.is_empty()
+            {
+                selected_pair_ids.insert((pc_tag, t.transport.selected_candidate_pair_id.as_str()));
+            }
+        }
+
+        let mut audio_jb_obs = Vec::new();
+        let mut audio_decode_obs = Vec::new();
+        let mut audio_playout_obs = Vec::new();
+        let mut audio_capture_obs = Vec::new();
+        let mut video_encode_obs = Vec::new();
+        let mut video_jb_obs = Vec::new();
+        let mut video_decode_obs = Vec::new();
+        let mut remote_rtt_obs = Vec::new();
+
+        let mut remote_rtt_inst_sum = 0.0_f64;
+        let mut remote_rtt_inst_count = 0_u32;
+        let mut selected_pair_rtt_sum = 0.0_f64;
+        let mut selected_pair_rtt_count = 0_u32;
+        let mut nominated_pair_rtt_sum = 0.0_f64;
+        let mut nominated_pair_rtt_count = 0_u32;
+        let mut succeeded_pair_rtt_sum = 0.0_f64;
+        let mut succeeded_pair_rtt_count = 0_u32;
+
+        let mut audio_max_jitter_sec = 0.0_f64;
+        let mut has_audio_jitter = false;
+        let mut audio_remote_loss_sum = 0.0_f64;
+        let mut audio_remote_loss_count = 0_u32;
+        let mut has_audio_inbound = false;
+        let mut audio_packets_received = 0_u64;
+        let mut audio_packets_lost = 0_u64;
+
+        let mut seen_video_inbound_keys: HashSet<String> = HashSet::new();
+
+        for (pc_tag, stat) in stats
+            .publisher_stats
+            .iter()
+            .map(|s| ("pub", s))
+            .chain(stats.subscriber_stats.iter().map(|s| ("sub", s)))
+        {
+            match stat {
+                RtcStats::InboundRtp(s) => {
+                    let key = stat_key(pc_tag, &s.rtc.id, "in", s.stream.ssrc);
+                    if s.stream.kind.eq_ignore_ascii_case("audio") {
+                        has_audio_inbound = true;
+                        let jitter = s.received.jitter;
+                        if jitter.is_finite() && jitter > 0.0 {
+                            audio_max_jitter_sec = audio_max_jitter_sec.max(jitter);
+                            has_audio_jitter = true;
+                        }
+                        audio_packets_received =
+                            audio_packets_received.saturating_add(s.received.packets_received);
+                        if let Ok(lost) = u64::try_from(s.received.packets_lost) {
+                            audio_packets_lost = audio_packets_lost.saturating_add(lost);
+                        }
+                        audio_jb_obs.push((
+                            key.clone(),
+                            s.inbound.jitter_buffer_delay,
+                            s.inbound.jitter_buffer_emitted_count,
+                        ));
+                        let proc_count = if s.inbound.frames_decoded > 0 {
+                            u64::from(s.inbound.frames_decoded)
+                        } else if s.inbound.jitter_buffer_emitted_count > 0 {
+                            s.inbound.jitter_buffer_emitted_count
+                        } else {
+                            s.inbound.total_samples_received
+                        };
+                        audio_decode_obs.push((key, s.inbound.total_processing_delay, proc_count));
+                    } else if s.stream.kind.eq_ignore_ascii_case("video") {
+                        video_jb_obs.push((
+                            key.clone(),
+                            s.inbound.jitter_buffer_delay,
+                            s.inbound.jitter_buffer_emitted_count,
+                        ));
+                        video_decode_obs.push((
+                            key.clone(),
+                            s.inbound.total_decode_time,
+                            u64::from(s.inbound.frames_decoded),
+                        ));
+                        let cur_dropped = s.inbound.frames_dropped;
+                        if let Some(prev_dropped) = self
+                            .prev_video_frames_dropped
+                            .insert(key.clone(), cur_dropped)
+                        {
+                            if cur_dropped > prev_dropped {
+                                self.cumulative_webrtc_video_dropped = self
+                                    .cumulative_webrtc_video_dropped
+                                    .saturating_add(u64::from(cur_dropped - prev_dropped));
+                            }
+                        } else if cur_dropped > 0 {
+                            self.cumulative_webrtc_video_dropped = self
+                                .cumulative_webrtc_video_dropped
+                                .saturating_add(u64::from(cur_dropped));
+                        }
+                        seen_video_inbound_keys.insert(key);
+                    }
+                }
+                RtcStats::OutboundRtp(s) if s.stream.kind.eq_ignore_ascii_case("video") => {
+                    let key = stat_key(pc_tag, &s.rtc.id, "out", s.stream.ssrc);
+                    video_encode_obs.push((
+                        key,
+                        s.outbound.total_encode_time,
+                        u64::from(s.outbound.frames_encoded),
+                    ));
+                }
+                RtcStats::MediaPlayout(s)
+                    if s.audio_playout.kind.is_empty()
+                        || s.audio_playout.kind.eq_ignore_ascii_case("audio") =>
+                {
+                    let key = stat_key(pc_tag, &s.rtc.id, "playout", 0);
+                    audio_playout_obs.push((
+                        key,
+                        s.audio_playout.total_playout_delay,
+                        s.audio_playout.total_samples_count,
+                    ));
+                }
+                RtcStats::MediaSource(s) if s.source.kind.eq_ignore_ascii_case("audio") => {
+                    let key = stat_key(pc_tag, &s.rtc.id, "source", 0);
+                    audio_capture_obs.push((
+                        key,
+                        s.audio.total_capture_delay,
+                        s.audio.total_samples_captured,
+                    ));
+                }
+                RtcStats::RemoteInboundRtp(s) => {
+                    let key = stat_key(pc_tag, &s.rtc.id, "remote_in", s.stream.ssrc);
+                    remote_rtt_obs.push((
+                        key,
+                        s.remote_inbound.total_round_trip_time,
+                        s.remote_inbound.round_trip_time_measurements,
+                    ));
+                    let rtt = s.remote_inbound.round_trip_time;
+                    if rtt.is_finite() && rtt > 0.0 {
+                        remote_rtt_inst_sum += rtt;
+                        remote_rtt_inst_count = remote_rtt_inst_count.saturating_add(1);
+                    }
+                    if s.stream.kind.eq_ignore_ascii_case("audio") {
+                        let frac = s.remote_inbound.fraction_lost;
+                        if frac.is_finite() && frac >= 0.0 {
+                            audio_remote_loss_sum += frac;
+                            audio_remote_loss_count = audio_remote_loss_count.saturating_add(1);
+                        }
+                    }
+                }
+                RtcStats::CandidatePair(s) => {
+                    let cp = &s.candidate_pair;
+                    let rtt = cp.current_round_trip_time;
+                    if rtt.is_finite() && rtt > 0.0 {
+                        if !s.rtc.id.is_empty()
+                            && selected_pair_ids.contains(&(pc_tag, s.rtc.id.as_str()))
+                        {
+                            selected_pair_rtt_sum += rtt;
+                            selected_pair_rtt_count = selected_pair_rtt_count.saturating_add(1);
+                        } else if cp.nominated {
+                            nominated_pair_rtt_sum += rtt;
+                            nominated_pair_rtt_count = nominated_pair_rtt_count.saturating_add(1);
+                        } else if cp.state == Some(IceCandidatePairState::Succeeded) {
+                            succeeded_pair_rtt_sum += rtt;
+                            succeeded_pair_rtt_count = succeeded_pair_rtt_count.saturating_add(1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.prev_video_frames_dropped
+            .retain(|k, _| seen_video_inbound_keys.contains(k));
+
+        let audio_inbound_delta_loss = if has_audio_inbound {
+            self.audio_inbound_loss
+                .update(audio_packets_received, audio_packets_lost)
+        } else {
+            None
+        };
+
+        let remote_rtt_delta_ms = self.remote_rtt.update_tick_ms(&remote_rtt_obs);
+        let network_rtt_ms = if let Some(ms) = remote_rtt_delta_ms {
+            Some(ms.round().clamp(0.0, MAX_QUALITY_MS as f32) as u32)
+        } else if remote_rtt_inst_count > 0 {
+            Some(seconds_to_clamped_ms(
+                remote_rtt_inst_sum / f64::from(remote_rtt_inst_count),
+            ))
+        } else if selected_pair_rtt_count > 0 {
+            Some(seconds_to_clamped_ms(
+                selected_pair_rtt_sum / f64::from(selected_pair_rtt_count),
+            ))
+        } else if nominated_pair_rtt_count > 0 {
+            Some(seconds_to_clamped_ms(
+                nominated_pair_rtt_sum / f64::from(nominated_pair_rtt_count),
+            ))
+        } else if succeeded_pair_rtt_count > 0 {
+            Some(seconds_to_clamped_ms(
+                succeeded_pair_rtt_sum / f64::from(succeeded_pair_rtt_count),
+            ))
+        } else {
+            None
+        };
+
+        let audio_loss_pct = if audio_remote_loss_count > 0 {
+            let avg = audio_remote_loss_sum / f64::from(audio_remote_loss_count);
+            Some((avg * 100.0).clamp(0.0, 100.0) as f32)
+        } else {
+            audio_inbound_delta_loss
+        };
+
+        CallPipelineTelemetry {
+            audio_capture_ms: self.audio_capture.update_tick_ms(&audio_capture_obs),
+            audio_jitter_ms: has_audio_jitter.then(|| seconds_to_clamped_ms(audio_max_jitter_sec)),
+            audio_jitter_buffer_ms: self.audio_jitter_buffer.update_tick_ms(&audio_jb_obs),
+            audio_playout_delay_ms: self.audio_playout.update_tick_ms(&audio_playout_obs),
+            audio_decode_ms: self.audio_decode.update_tick_ms(&audio_decode_obs),
+            audio_loss_pct,
+            network_rtt_ms,
+            video_encode_ms: self.video_encode.update_tick_ms(&video_encode_obs),
+            video_jitter_buffer_ms: self.video_jitter_buffer.update_tick_ms(&video_jb_obs),
+            video_decode_ms: self.video_decode.update_tick_ms(&video_decode_obs),
+            video_dropped_frames: self.cumulative_webrtc_video_dropped,
+            ..CallPipelineTelemetry::default()
+        }
     }
 }
 
@@ -702,5 +1055,416 @@ mod tests {
             &mut tracker,
         );
         assert_eq!(s5.bitrate_kbps, None);
+    }
+
+    #[test]
+    fn pipeline_stats_tracker_computes_deltas_handles_regressions_and_separates_audio_video() {
+        use livekit::webrtc::stats::{
+            CandidatePairStats, InboundRtpStats, MediaPlayoutStats, MediaSourceStats,
+            OutboundRtpStats, RemoteInboundRtpStats, TransportStats, dictionaries,
+        };
+
+        let mut tracker = PipelineStatsTracker::new();
+
+        let make_tick = |jb_delay_a: f64,
+                         jb_cnt_a: u64,
+                         proc_delay_a: f64,
+                         play_delay: f64,
+                         play_cnt: u64,
+                         cap_delay: f64,
+                         cap_cnt: u64,
+                         v_enc_time: f64,
+                         v_enc_frames: u32,
+                         v_jb_delay: f64,
+                         v_jb_cnt: u64,
+                         v_dec_time: f64,
+                         v_dec_frames: u32,
+                         v_dropped: u32| {
+            SessionStats {
+                publisher_stats: vec![
+                    RtcStats::MediaSource(MediaSourceStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "src-audio".to_string(),
+                            timestamp: 1,
+                        },
+                        source: dictionaries::MediaSourceStats {
+                            kind: "audio".to_string(),
+                            ..Default::default()
+                        },
+                        audio: dictionaries::AudioSourceStats {
+                            total_capture_delay: cap_delay,
+                            total_samples_captured: cap_cnt,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    RtcStats::OutboundRtp(OutboundRtpStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "out-video".to_string(),
+                            timestamp: 1,
+                        },
+                        stream: dictionaries::RtpStreamStats {
+                            kind: "video".to_string(),
+                            ..Default::default()
+                        },
+                        outbound: dictionaries::OutboundRtpStreamStats {
+                            total_encode_time: v_enc_time,
+                            frames_encoded: v_enc_frames,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    RtcStats::Transport(TransportStats {
+                        transport: dictionaries::TransportStats {
+                            selected_candidate_pair_id: "pair-selected".to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    RtcStats::CandidatePair(CandidatePairStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "pair-selected".to_string(),
+                            timestamp: 1,
+                        },
+                        candidate_pair: dictionaries::CandidatePairStats {
+                            current_round_trip_time: 0.032,
+                            nominated: false,
+                            ..Default::default()
+                        },
+                    }),
+                    RtcStats::CandidatePair(CandidatePairStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "pair-other".to_string(),
+                            timestamp: 1,
+                        },
+                        candidate_pair: dictionaries::CandidatePairStats {
+                            current_round_trip_time: 0.200,
+                            nominated: true,
+                            ..Default::default()
+                        },
+                    }),
+                ],
+                subscriber_stats: vec![
+                    RtcStats::InboundRtp(InboundRtpStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "in-audio".to_string(),
+                            timestamp: 1,
+                        },
+                        stream: dictionaries::RtpStreamStats {
+                            kind: "audio".to_string(),
+                            ..Default::default()
+                        },
+                        received: dictionaries::ReceivedRtpStreamStats {
+                            packets_received: 100,
+                            packets_lost: 0,
+                            jitter: 0.007,
+                        },
+                        inbound: dictionaries::InboundRtpStreamStats {
+                            jitter_buffer_delay: jb_delay_a,
+                            jitter_buffer_emitted_count: jb_cnt_a,
+                            total_processing_delay: proc_delay_a,
+                            ..Default::default()
+                        },
+                    }),
+                    RtcStats::InboundRtp(InboundRtpStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "in-video".to_string(),
+                            timestamp: 1,
+                        },
+                        stream: dictionaries::RtpStreamStats {
+                            kind: "video".to_string(),
+                            ..Default::default()
+                        },
+                        inbound: dictionaries::InboundRtpStreamStats {
+                            jitter_buffer_delay: v_jb_delay,
+                            jitter_buffer_emitted_count: v_jb_cnt,
+                            total_decode_time: v_dec_time,
+                            frames_decoded: v_dec_frames,
+                            frames_dropped: v_dropped,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    RtcStats::MediaPlayout(MediaPlayoutStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "playout-audio".to_string(),
+                            timestamp: 1,
+                        },
+                        audio_playout: dictionaries::AudioPlayoutStats {
+                            kind: "audio".to_string(),
+                            total_playout_delay: play_delay,
+                            total_samples_count: play_cnt,
+                            ..Default::default()
+                        },
+                    }),
+                ],
+            }
+        };
+
+        // Tick 1: baseline snapshot -> all delta latencies MUST be None (never fake 0.0).
+        let t1 = tracker.extract(&make_tick(
+            1.0, 100, 0.2, 2.0, 100, 0.5, 100, 0.1, 10, 0.4, 10, 0.05, 10, 2,
+        ));
+        assert_eq!(t1.audio_jitter_buffer_ms, None);
+        assert_eq!(t1.audio_decode_ms, None);
+        assert_eq!(t1.audio_playout_delay_ms, None);
+        assert_eq!(t1.audio_capture_ms, None);
+        assert_eq!(t1.video_encode_ms, None);
+        assert_eq!(t1.video_jitter_buffer_ms, None);
+        assert_eq!(t1.video_decode_ms, None);
+        // Selected candidate pair RTT (32 ms) must beat unselected nominated pair (200 ms).
+        assert_eq!(t1.network_rtt_ms, Some(32));
+        assert_eq!(t1.audio_jitter_ms, Some(7));
+        assert_eq!(t1.video_dropped_frames, 2);
+
+        // Tick 2: exact interval deltas in ms.
+        let t2 = tracker.extract(&make_tick(
+            3.5, 200, // Δ = 2.5 / 100 = 25.0 ms
+            0.7, // Δ = 0.5 / 100 = 5.0 ms
+            5.0, 200, // Δ = 3.0 / 100 = 30.0 ms
+            1.7, 200, // Δ = 1.2 / 100 = 12.0 ms
+            0.25, 20, // Δ = 0.15 / 10 = 15.0 ms
+            0.85, 20, // Δ = 0.45 / 10 = 45.0 ms
+            0.13, 20, // Δ = 0.08 / 10 = 8.0 ms
+            5,  // +3 dropped frames -> cumulative 5
+        ));
+        assert!((t2.audio_jitter_buffer_ms.expect("audio jb") - 25.0).abs() < 1e-3);
+        assert!((t2.audio_decode_ms.expect("audio decode") - 5.0).abs() < 1e-3);
+        assert!((t2.audio_playout_delay_ms.expect("playout") - 30.0).abs() < 1e-3);
+        assert!((t2.audio_capture_ms.expect("capture") - 12.0).abs() < 1e-3);
+        assert!((t2.video_encode_ms.expect("video encode") - 15.0).abs() < 1e-3);
+        assert!((t2.video_jitter_buffer_ms.expect("video jb") - 45.0).abs() < 1e-3);
+        assert!((t2.video_decode_ms.expect("video decode") - 8.0).abs() < 1e-3);
+        assert_eq!(t2.video_dropped_frames, 5);
+
+        // Tick 3: counter regression -> all regressed delta metrics return None, dropped stays monotonic.
+        let t3 = tracker.extract(&make_tick(
+            0.5, 50, 0.1, 0.5, 50, 0.2, 50, 0.02, 2, 0.04, 2, 0.01, 2, 1,
+        ));
+        assert_eq!(t3.audio_jitter_buffer_ms, None);
+        assert_eq!(t3.audio_decode_ms, None);
+        assert_eq!(t3.audio_playout_delay_ms, None);
+        assert_eq!(t3.audio_capture_ms, None);
+        assert_eq!(t3.video_encode_ms, None);
+        assert_eq!(t3.video_jitter_buffer_ms, None);
+        assert_eq!(t3.video_decode_ms, None);
+        assert_eq!(t3.video_dropped_frames, 5);
+
+        // RemoteInboundRtp audio loss does not leak video-only stats and overrides candidate pair RTT.
+        let remote_stats = SessionStats {
+            publisher_stats: vec![RtcStats::RemoteInboundRtp(RemoteInboundRtpStats {
+                rtc: dictionaries::RtcStats {
+                    id: "rem-audio".to_string(),
+                    timestamp: 2,
+                },
+                stream: dictionaries::RtpStreamStats {
+                    kind: "audio".to_string(),
+                    ..Default::default()
+                },
+                remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
+                    round_trip_time: 0.018,
+                    fraction_lost: 0.03,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })],
+            subscriber_stats: Vec::new(),
+        };
+        let t4 = tracker.extract(&remote_stats);
+        assert_eq!(t4.network_rtt_ms, Some(18));
+        assert!((t4.audio_loss_pct.expect("audio loss") - 3.0).abs() < 1e-3);
+        assert_eq!(t4.video_encode_ms, None);
+        assert_eq!(t4.video_decode_ms, None);
+    }
+
+    #[test]
+    fn pipeline_stats_tracker_preserves_cumulative_webrtc_video_dropped() {
+        use crate::audio::AudioIoMetrics;
+        use livekit::webrtc::stats::{InboundRtpStats, dictionaries};
+        use std::sync::atomic::Ordering;
+
+        let mut tracker = PipelineStatsTracker::new();
+        assert_eq!(tracker.cumulative_webrtc_video_dropped(), 0);
+
+        let make_video_stats = |dropped: u32| SessionStats {
+            publisher_stats: Vec::new(),
+            subscriber_stats: vec![RtcStats::InboundRtp(InboundRtpStats {
+                rtc: dictionaries::RtcStats {
+                    id: "in-video".to_string(),
+                    timestamp: 1,
+                },
+                stream: dictionaries::RtpStreamStats {
+                    kind: "video".to_string(),
+                    ..Default::default()
+                },
+                inbound: dictionaries::InboundRtpStreamStats {
+                    frames_dropped: dropped,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })],
+        };
+
+        let _ = tracker.extract(&make_video_stats(3));
+        assert_eq!(tracker.cumulative_webrtc_video_dropped(), 3);
+        let _ = tracker.extract(&make_video_stats(7));
+        assert_eq!(tracker.cumulative_webrtc_video_dropped(), 7);
+
+        // Simulate `room.get_stats()` timeout (`stats.is_none()`): seeding from
+        // `cumulative_webrtc_video_dropped()` keeps total monotonic alongside local drops.
+        let local_metrics = AudioIoMetrics::new();
+        local_metrics
+            .video_dropped_frames
+            .store(2, Ordering::Relaxed);
+        let mut fallback_telemetry = CallPipelineTelemetry {
+            video_dropped_frames: tracker.cumulative_webrtc_video_dropped(),
+            ..CallPipelineTelemetry::default()
+        };
+        local_metrics.apply_to_telemetry(&mut fallback_telemetry);
+        assert_eq!(fallback_telemetry.video_dropped_frames, 9);
+
+        tracker.reset();
+        assert_eq!(tracker.cumulative_webrtc_video_dropped(), 0);
+    }
+
+    #[test]
+    fn pipeline_stats_tracker_separates_publisher_and_subscriber_stat_keys() {
+        use livekit::webrtc::stats::{
+            CandidatePairStats, MediaPlayoutStats, TransportStats, dictionaries,
+        };
+
+        let mut tracker = PipelineStatsTracker::new();
+
+        let make_stats =
+            |pub_delay: f64, pub_cnt: u64, sub_delay: f64, sub_cnt: u64| SessionStats {
+                publisher_stats: vec![
+                    RtcStats::MediaPlayout(MediaPlayoutStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "AP".to_string(),
+                            timestamp: 1,
+                        },
+                        audio_playout: dictionaries::AudioPlayoutStats {
+                            kind: "audio".to_string(),
+                            total_playout_delay: pub_delay,
+                            total_samples_count: pub_cnt,
+                            ..Default::default()
+                        },
+                    }),
+                    RtcStats::Transport(TransportStats {
+                        transport: dictionaries::TransportStats {
+                            selected_candidate_pair_id: "CP0".to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    RtcStats::CandidatePair(CandidatePairStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "CP0".to_string(),
+                            timestamp: 1,
+                        },
+                        candidate_pair: dictionaries::CandidatePairStats {
+                            current_round_trip_time: 0.020,
+                            nominated: false,
+                            ..Default::default()
+                        },
+                    }),
+                ],
+                subscriber_stats: vec![
+                    RtcStats::MediaPlayout(MediaPlayoutStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "AP".to_string(),
+                            timestamp: 1,
+                        },
+                        audio_playout: dictionaries::AudioPlayoutStats {
+                            kind: "audio".to_string(),
+                            total_playout_delay: sub_delay,
+                            total_samples_count: sub_cnt,
+                            ..Default::default()
+                        },
+                    }),
+                    RtcStats::CandidatePair(CandidatePairStats {
+                        rtc: dictionaries::RtcStats {
+                            id: "CP0".to_string(),
+                            timestamp: 1,
+                        },
+                        candidate_pair: dictionaries::CandidatePairStats {
+                            current_round_trip_time: 0.200,
+                            nominated: false,
+                            ..Default::default()
+                        },
+                    }),
+                ],
+            };
+
+        // Tick 1: baseline; only publisher's selected CP0 (20 ms) should be used, not subscriber's
+        // unselected CP0 (200 ms).
+        let t1 = tracker.extract(&make_stats(1.0, 100, 5.0, 100));
+        assert_eq!(t1.audio_playout_delay_ms, None);
+        assert_eq!(t1.network_rtt_ms, Some(20));
+
+        // Tick 2: pub Δ = 1.0/100 (10 ms), sub Δ = 4.0/100 (40 ms) => weighted avg 25.0 ms.
+        let t2 = tracker.extract(&make_stats(2.0, 200, 9.0, 200));
+        assert!((t2.audio_playout_delay_ms.expect("playout delta") - 25.0).abs() < 1e-3);
+        assert_eq!(t2.network_rtt_ms, Some(20));
+    }
+
+    #[test]
+    fn pipeline_stats_tracker_clears_baseline_on_zero_counter_reset() {
+        use livekit::webrtc::stats::{MediaPlayoutStats, dictionaries};
+
+        let mut tracker = PipelineStatsTracker::new();
+        let make_playout = |delay: f64, cnt: u64| SessionStats {
+            publisher_stats: Vec::new(),
+            subscriber_stats: vec![RtcStats::MediaPlayout(MediaPlayoutStats {
+                rtc: dictionaries::RtcStats {
+                    id: "AP".to_string(),
+                    timestamp: 1,
+                },
+                audio_playout: dictionaries::AudioPlayoutStats {
+                    kind: "audio".to_string(),
+                    total_playout_delay: delay,
+                    total_samples_count: cnt,
+                    ..Default::default()
+                },
+            })],
+        };
+
+        // Tick 1: baseline (1.0, 100).
+        assert_eq!(
+            tracker
+                .extract(&make_playout(1.0, 100))
+                .audio_playout_delay_ms,
+            None
+        );
+        // Tick 2: valid delta (2.0 / 100 = 20.0 ms).
+        let t2 = tracker
+            .extract(&make_playout(3.0, 200))
+            .audio_playout_delay_ms
+            .expect("valid tick 2 delta");
+        assert!((t2 - 20.0).abs() < 1e-3);
+
+        // Tick 3: counter resets to (0.0, 0) -> must evict stale (3.0, 200) baseline.
+        assert_eq!(
+            tracker
+                .extract(&make_playout(0.0, 0))
+                .audio_playout_delay_ms,
+            None
+        );
+
+        // Tick 4: resumes at (4.0, 250) (> old 3.0, 200) -> must re-baseline (None), NOT diff
+        // against the evicted pre-reset baseline.
+        assert_eq!(
+            tracker
+                .extract(&make_playout(4.0, 250))
+                .audio_playout_delay_ms,
+            None
+        );
+
+        // Tick 5: next valid delta from fresh baseline (1.5 / 50 = 30.0 ms).
+        let t5 = tracker
+            .extract(&make_playout(5.5, 300))
+            .audio_playout_delay_ms
+            .expect("valid post-reset delta");
+        assert!((t5 - 30.0).abs() < 1e-3);
     }
 }
