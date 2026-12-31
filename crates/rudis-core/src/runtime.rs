@@ -5,19 +5,22 @@
 //! state changes or a media event / video frame arrives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AddFavoriteGifRequest, AppVersion, AuthResponse, AuthTokensDto, ChatDto,
-    ClientWsFrame, CreateDmRequest, CreateGroupRequest, DependencyStatus, EditMessageRequest,
-    FavoriteGifDto, GifSearchResponse, GuestLoginRequest, ImportGifRequest, LinkPreviewDto,
-    LoginRequest, MarkReadRequest, MessageDto, MessagesPageResponse, MessagesQuery,
-    MuteChatRequest, RegisterRequest, SearchMessagesQuery, SendMessageRequest, ServerWsFrame,
-    TelemetryEventKind, UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest,
-    UpgradeGuestRequest,
+    AddChatMemberRequest, AddFavoriteGifRequest, AppVersion, AuthResponse, AuthTokensDto,
+    CALL_TELEMETRY_MAX_RTT_MS, ChatDto, ClientWsFrame, CreateDmRequest, CreateGroupRequest,
+    DependencyStatus, EditMessageRequest, FavoriteGifDto, GifSearchResponse, GuestLoginRequest,
+    ImportGifRequest, LinkPreviewDto, LoginRequest, MIC_GAIN_MAX, MIC_GAIN_MIN, MarkReadRequest,
+    MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
+    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, TelemetryEventKind,
+    UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest,
+    UpdateRemoteAudioResponse, UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB,
+    mic_gain_to_permille, vad_db_to_tenths,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -25,11 +28,14 @@ use uuid::Uuid;
 #[path = "runtime_update.rs"]
 mod runtime_update;
 
-use crate::call_fsm::{CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_vad_threshold};
+use crate::call_fsm::{
+    CallFsm, CallFsmConfig, clamp_peer_volume, sanitize_audio_gain, sanitize_vad_threshold,
+};
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
 use crate::telemetry::{
-    TELEMETRY_FLUSH_INTERVAL, TelemetryCollector, normalize_rtc_error_code, normalize_ws_error_code,
+    PipelineTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
+    normalize_rtc_error_code, normalize_ws_error_code,
 };
 use crate::traits::{
     FrameSink, MediaDevice, MediaEngine, MediaEvent, NoopUpdateInstaller, NotificationSink,
@@ -37,7 +43,7 @@ use crate::traits::{
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, GifPreviewState, OutboxStatus, WsConnectionState,
+    CoreCommand, GifPreviewState, OutboxStatus, RemoteAudioOverrideView, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -51,8 +57,176 @@ const DEFAULT_GIF_PER_PAGE: u32 = 24;
 const DEFAULT_GIF_LOCALE: &str = "ru_RU";
 const MAX_CONCURRENT_GIF_PREVIEWS: usize = 4;
 const TYPING_SEND_THROTTLE: Duration = Duration::from_secs(3);
+const PEER_TELEMETRY_SEND_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_TRACKED_LINK_PREVIEW_URLS: usize = 512;
 const LINK_PREVIEW_BATCH_SIZE: usize = 5;
+
+#[derive(Debug)]
+struct SharedRenderTelemetry {
+    video_render_ms_bits: AtomicU32,
+}
+
+impl Default for SharedRenderTelemetry {
+    fn default() -> Self {
+        Self {
+            video_render_ms_bits: AtomicU32::new(f32::NAN.to_bits()),
+        }
+    }
+}
+
+impl SharedRenderTelemetry {
+    fn store(&self, ms: f32) {
+        let bits = if ms.is_finite() && ms >= 0.0 {
+            ms.to_bits()
+        } else {
+            f32::NAN.to_bits()
+        };
+        self.video_render_ms_bits.store(bits, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> Option<f32> {
+        let value = f32::from_bits(self.video_render_ms_bits.load(Ordering::Relaxed));
+        (value.is_finite() && value >= 0.0).then_some(value)
+    }
+
+    fn clear(&self) {
+        self.video_render_ms_bits
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+    }
+}
+
+struct RemoteAudioControlResult {
+    session_epoch: u64,
+    call_id: Uuid,
+    target_user_id: Uuid,
+    seq: u64,
+    result: Result<UpdateRemoteAudioResponse, HttpError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingRemoteAudioUpdate {
+    seq: u64,
+    vad_threshold_db: Option<f32>,
+    mic_gain: Option<f32>,
+}
+
+impl PendingRemoteAudioUpdate {
+    fn merge(&mut self, seq: u64, vad_threshold_db: Option<f32>, mic_gain: Option<f32>) {
+        self.seq = seq;
+        if let Some(vad) = vad_threshold_db {
+            self.vad_threshold_db = Some(vad);
+        }
+        if let Some(gain) = mic_gain {
+            self.mic_gain = Some(gain);
+        }
+    }
+
+    fn into_request(self) -> UpdateRemoteAudioRequest {
+        UpdateRemoteAudioRequest {
+            vad_threshold_db: self.vad_threshold_db,
+            mic_gain: self.mic_gain,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RemoteAudioSlot {
+    in_flight_seq: Option<u64>,
+    latest_seq: u64,
+    pending: Option<PendingRemoteAudioUpdate>,
+}
+
+#[derive(Debug, PartialEq)]
+struct RemoteAudioDispatch {
+    seq: u64,
+    req: UpdateRemoteAudioRequest,
+}
+
+#[derive(Debug, PartialEq)]
+struct RemoteAudioCompletion {
+    apply_result: bool,
+    next: Option<RemoteAudioDispatch>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteAudioControlQueue {
+    slots: HashMap<(Uuid, Uuid), RemoteAudioSlot>,
+}
+
+impl RemoteAudioControlQueue {
+    fn enqueue(
+        &mut self,
+        call_id: Uuid,
+        target_user_id: Uuid,
+        vad_threshold_db: Option<f32>,
+        mic_gain: Option<f32>,
+    ) -> Option<RemoteAudioDispatch> {
+        let slot = self.slots.entry((call_id, target_user_id)).or_default();
+        slot.latest_seq = slot.latest_seq.saturating_add(1);
+        let seq = slot.latest_seq;
+        if slot.in_flight_seq.is_some() {
+            match slot.pending.as_mut() {
+                Some(pending) => pending.merge(seq, vad_threshold_db, mic_gain),
+                None => {
+                    slot.pending = Some(PendingRemoteAudioUpdate {
+                        seq,
+                        vad_threshold_db,
+                        mic_gain,
+                    });
+                }
+            }
+            return None;
+        }
+        slot.in_flight_seq = Some(seq);
+        Some(RemoteAudioDispatch {
+            seq,
+            req: UpdateRemoteAudioRequest {
+                vad_threshold_db,
+                mic_gain,
+            },
+        })
+    }
+
+    fn complete(&mut self, call_id: Uuid, target_user_id: Uuid, seq: u64) -> RemoteAudioCompletion {
+        let Some(slot) = self.slots.get_mut(&(call_id, target_user_id)) else {
+            return RemoteAudioCompletion {
+                apply_result: false,
+                next: None,
+            };
+        };
+        if slot.in_flight_seq != Some(seq) {
+            return RemoteAudioCompletion {
+                apply_result: false,
+                next: None,
+            };
+        }
+        slot.in_flight_seq = None;
+        let apply_result = seq == slot.latest_seq && slot.pending.is_none();
+        let next = slot.pending.take().map(|pending| {
+            slot.in_flight_seq = Some(pending.seq);
+            RemoteAudioDispatch {
+                seq: pending.seq,
+                req: pending.into_request(),
+            }
+        });
+        RemoteAudioCompletion { apply_result, next }
+    }
+
+    fn clear_slot(&mut self, call_id: Uuid, target_user_id: Uuid) {
+        self.slots.remove(&(call_id, target_user_id));
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerTelemetryTrigger {
+    None,
+    Throttled,
+    Immediate,
+}
 
 struct GifBgEnvelope {
     session_epoch: u64,
@@ -134,6 +308,9 @@ pub struct CoreRuntime {
     shutdown_tx: watch::Sender<bool>,
     media: Arc<dyn MediaEngine>,
     waker: Arc<dyn UiWaker>,
+    render_telemetry: Arc<SharedRenderTelemetry>,
+    client_log_path: Arc<Mutex<Option<String>>>,
+    meta_notify_tx: mpsc::UnboundedSender<()>,
     worker_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -172,6 +349,8 @@ impl CoreRuntime {
             sanitize_settings(&mut settings);
             initial_state.settings = settings;
         }
+        let _ = media.set_input_gain(initial_state.settings.mic_gain);
+        let _ = media.set_master_output_volume(initial_state.settings.master_output_volume);
         if AppState::load_stored_session(secret_store.as_ref()).is_some() {
             initial_state.restoring_session = true;
         } else if let Some(default_url) = config.default_server_url.as_ref() {
@@ -182,9 +361,14 @@ impl CoreRuntime {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
+        let render_telemetry = Arc::new(SharedRenderTelemetry::default());
+        let client_log_path = Arc::new(Mutex::new(None));
 
         let worker_media = Arc::clone(&media);
         let worker_waker = Arc::clone(&waker);
+        let worker_render_telemetry = Arc::clone(&render_telemetry);
+        let worker_client_log_path = Arc::clone(&client_log_path);
 
         let handle = thread::Builder::new()
             .name("rudis-core".to_string())
@@ -207,6 +391,9 @@ impl CoreRuntime {
                             waker: worker_waker,
                             snapshot_tx,
                             cmd_rx,
+                            render_telemetry: worker_render_telemetry,
+                            client_log_path: worker_client_log_path,
+                            meta_notify_rx,
                         },
                         config,
                     );
@@ -221,6 +408,9 @@ impl CoreRuntime {
             shutdown_tx,
             media,
             waker,
+            render_telemetry,
+            client_log_path,
+            meta_notify_tx,
             worker_thread: Some(handle),
         })
     }
@@ -230,10 +420,33 @@ impl CoreRuntime {
         self.cmd_tx.send(command).is_ok()
     }
 
+    /// Records the client diagnostic log file path surfaced in [`AppStateSnapshot::client_log_path`].
+    pub fn set_client_log_path(&self, path: Option<String>) {
+        *self
+            .client_log_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = path;
+        let _ = self.meta_notify_tx.send(());
+    }
+
+    /// Records the latest UI video frame render duration (ms) without blocking the UI thread.
+    pub fn record_video_render_ms(&self, ms: f32) {
+        self.render_telemetry.store(ms);
+    }
+
     /// Returns a clone of the latest published [`AppStateSnapshot`] without blocking.
     #[must_use]
     pub fn snapshot(&self) -> AppStateSnapshot {
-        self.snapshot_rx.borrow().clone()
+        let mut snap = self.snapshot_rx.borrow().clone();
+        if let Some(render_ms) = self.render_telemetry.load() {
+            snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
+        }
+        snap.client_log_path = self
+            .client_log_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap
     }
 
     /// Returns a watch receiver for observing snapshot updates asynchronously.
@@ -276,6 +489,9 @@ struct WorkerDeps {
     waker: Arc<dyn UiWaker>,
     snapshot_tx: watch::Sender<AppStateSnapshot>,
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+    render_telemetry: Arc<SharedRenderTelemetry>,
+    client_log_path: Arc<Mutex<Option<String>>>,
+    meta_notify_rx: mpsc::UnboundedReceiver<()>,
 }
 
 type LinkPreviewFetchMsg = (u64, Vec<String>, Result<Vec<LinkPreviewDto>, ()>);
@@ -322,6 +538,16 @@ struct CoreWorker {
     gif_preview_sem: Arc<tokio::sync::Semaphore>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
+    render_telemetry: Arc<SharedRenderTelemetry>,
+    client_log_path: Arc<Mutex<Option<String>>>,
+    meta_notify_rx: mpsc::UnboundedReceiver<()>,
+    pipeline_tracker: PipelineTelemetryTracker,
+    last_peer_telemetry_sent: Option<Instant>,
+    peer_telemetry_dirty: bool,
+    peer_telemetry_retry_deadline: Option<tokio::time::Instant>,
+    remote_audio_queue: RemoteAudioControlQueue,
+    remote_audio_tx: mpsc::UnboundedSender<RemoteAudioControlResult>,
+    remote_audio_rx: mpsc::UnboundedReceiver<RemoteAudioControlResult>,
 }
 
 impl CoreWorker {
@@ -329,6 +555,7 @@ impl CoreWorker {
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
         let (gif_bg_tx, gif_bg_rx) = mpsc::unbounded_channel();
         let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
+        let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let call_fsm = CallFsm::with_config(config.call_fsm);
@@ -374,6 +601,16 @@ impl CoreWorker {
             gif_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_GIF_PREVIEWS)),
             telemetry,
             telemetry_flush_deadline: None,
+            render_telemetry: deps.render_telemetry,
+            client_log_path: deps.client_log_path,
+            meta_notify_rx: deps.meta_notify_rx,
+            pipeline_tracker: PipelineTelemetryTracker::new(),
+            last_peer_telemetry_sent: None,
+            peer_telemetry_dirty: false,
+            peer_telemetry_retry_deadline: None,
+            remote_audio_queue: RemoteAudioControlQueue::default(),
+            remote_audio_tx,
+            remote_audio_rx,
         }
     }
 
@@ -382,6 +619,7 @@ impl CoreWorker {
         self.gif_request_seq = self.gif_request_seq.saturating_add(1);
         self.gif_favorites_seq = self.gif_favorites_seq.saturating_add(1);
         self.in_flight_favorite_keys.clear();
+        self.remote_audio_queue.clear();
     }
 
     async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
@@ -411,6 +649,11 @@ impl CoreWorker {
                 .state
                 .next_typing_expiry()
                 .map(tokio::time::Instant::from_std);
+            let peer_rtt_expiry_deadline = self
+                .state
+                .next_peer_rtt_expiry()
+                .map(tokio::time::Instant::from_std);
+            let peer_telemetry_retry_deadline = self.peer_telemetry_retry_deadline;
 
             tokio::select! {
                 biased;
@@ -424,6 +667,23 @@ impl CoreWorker {
                     match maybe_cmd {
                         Some(cmd) => self.handle_command(cmd, &mut shutdown_rx).await,
                         None => break,
+                    }
+                }
+                maybe_meta = self.meta_notify_rx.recv() => {
+                    if maybe_meta.is_some() {
+                        self.state.client_log_path = self
+                            .client_log_path
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        self.commit();
+                    }
+                }
+                maybe_remote_audio = self.remote_audio_rx.recv() => {
+                    if let Some(ev) = maybe_remote_audio
+                        && ev.session_epoch == self.session_epoch
+                    {
+                        self.handle_remote_audio_result(ev);
                     }
                 }
                 maybe_update_ev = self.update.bg_event_rx.recv() => {
@@ -561,6 +821,27 @@ impl CoreWorker {
                         self.publish_snapshot();
                     }
                 }
+                () = async {
+                    match peer_rtt_expiry_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if self.state.prune_expired_peer_rtt(Instant::now()) {
+                        self.publish_snapshot();
+                    }
+                }
+                () = async {
+                    match peer_telemetry_retry_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.peer_telemetry_retry_deadline = None;
+                    if self.peer_telemetry_dirty {
+                        self.maybe_send_peer_telemetry(true);
+                    }
+                }
             }
         }
 
@@ -597,6 +878,7 @@ impl CoreWorker {
             }
         }
         self.telemetry.clear();
+        self.remote_audio_queue.clear();
 
         self.update.shutdown();
         if let Some(handle) = self.ws_handle.take() {
@@ -621,6 +903,14 @@ impl CoreWorker {
             return;
         }
         let mut snap = self.state.snapshot();
+        if let Some(render_ms) = self.render_telemetry.load() {
+            snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
+        }
+        snap.client_log_path = self
+            .client_log_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         snap.audio_inputs = self.audio_inputs.clone();
         snap.audio_outputs = self.audio_outputs.clone();
         snap.cameras = self.cameras.clone();
@@ -689,6 +979,166 @@ impl CoreWorker {
         )
     }
 
+    fn reset_call_telemetry_runtime_state(&mut self) {
+        self.pipeline_tracker.reset();
+        self.render_telemetry.clear();
+        self.last_peer_telemetry_sent = None;
+        self.peer_telemetry_dirty = false;
+        self.peer_telemetry_retry_deadline = None;
+        self.remote_audio_queue.clear();
+    }
+
+    fn spawn_remote_audio_request(
+        &self,
+        http: HttpClient,
+        call_id: Uuid,
+        target_user_id: Uuid,
+        dispatch: RemoteAudioDispatch,
+    ) {
+        let session_epoch = self.session_epoch;
+        let tx = self.remote_audio_tx.clone();
+        let seq = dispatch.seq;
+        let req = dispatch.req;
+        tokio::spawn(async move {
+            let result = http
+                .update_remote_audio(call_id, target_user_id, &req)
+                .await;
+            let _ = tx.send(RemoteAudioControlResult {
+                session_epoch,
+                call_id,
+                target_user_id,
+                seq,
+                result,
+            });
+        });
+    }
+
+    fn handle_remote_audio_result(&mut self, ev: RemoteAudioControlResult) {
+        if self
+            .state
+            .active_call
+            .as_ref()
+            .is_none_or(|c| c.call_id != ev.call_id)
+        {
+            self.remote_audio_queue
+                .clear_slot(ev.call_id, ev.target_user_id);
+            return;
+        }
+        let completion = self
+            .remote_audio_queue
+            .complete(ev.call_id, ev.target_user_id, ev.seq);
+        if completion.apply_result {
+            match ev.result {
+                Ok(resp) => {
+                    self.state.apply_admin_remote_audio_optimistic(
+                        resp.target_user_id,
+                        resp.vad_threshold_db,
+                        resp.mic_gain,
+                        Instant::now(),
+                    );
+                    self.publish_snapshot();
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        call_id = %ev.call_id,
+                        target_user_id = %ev.target_user_id,
+                        error = %err,
+                        "remote audio control request failed"
+                    );
+                    self.state.status_banner =
+                        Some(format!("Failed to update remote microphone: {err}"));
+                    self.commit();
+                }
+            }
+        } else if let Err(err) = ev.result {
+            tracing::debug!(
+                call_id = %ev.call_id,
+                target_user_id = %ev.target_user_id,
+                seq = ev.seq,
+                error = %err,
+                "ignoring superseded remote audio control error"
+            );
+        }
+
+        if let Some(next) = completion.next {
+            if let Some(http) = self.http.clone() {
+                self.spawn_remote_audio_request(http, ev.call_id, ev.target_user_id, next);
+            } else {
+                self.remote_audio_queue
+                    .clear_slot(ev.call_id, ev.target_user_id);
+            }
+        }
+    }
+
+    fn maybe_send_peer_telemetry(&mut self, force_if_allowed: bool) {
+        let Some(call_id) = self
+            .state
+            .active_call
+            .as_ref()
+            .filter(|call| call.connected)
+            .map(|call| call.call_id)
+        else {
+            self.peer_telemetry_dirty = false;
+            self.peer_telemetry_retry_deadline = None;
+            return;
+        };
+        let Some(ws) = self.ws_handle.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(last) = self.last_peer_telemetry_sent {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < PEER_TELEMETRY_SEND_INTERVAL {
+                if force_if_allowed {
+                    self.peer_telemetry_dirty = true;
+                    let remaining = PEER_TELEMETRY_SEND_INTERVAL.saturating_sub(elapsed);
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    if self
+                        .peer_telemetry_retry_deadline
+                        .is_none_or(|existing| deadline < existing)
+                    {
+                        self.peer_telemetry_retry_deadline = Some(deadline);
+                    }
+                }
+                return;
+            }
+        }
+        let rtt_ms = self
+            .state
+            .connection_quality
+            .rtt_ms
+            .or(self.state.call_pipeline_telemetry.network_rtt_ms)
+            .filter(|&rtt| rtt <= CALL_TELEMETRY_MAX_RTT_MS)
+            .unwrap_or(0);
+        let eff_vad = self
+            .state
+            .effective_vad_threshold_db()
+            .clamp(VAD_THRESHOLD_MIN_DB, VAD_THRESHOLD_MAX_DB);
+        let eff_gain = self.state.effective_mic_gain();
+        let vad_tenths = vad_db_to_tenths(eff_vad);
+        let gain_permille = mic_gain_to_permille(eff_gain);
+        if ws.send_call_peer_telemetry(call_id, rtt_ms, vad_tenths, gain_permille) {
+            self.last_peer_telemetry_sent = Some(now);
+            self.peer_telemetry_dirty = false;
+            self.peer_telemetry_retry_deadline = None;
+        }
+    }
+
+    fn restart_mic_test_loopback(&mut self) {
+        let _ = self.media.set_input_gain(self.state.effective_mic_gain());
+        let _ = self.media.set_master_output_volume(sanitize_audio_gain(
+            self.state.settings.master_output_volume,
+        ));
+        let _ = self.media.stop_mic_test();
+        if let Err(err) = self.media.start_mic_test_loopback(
+            self.state.settings.selected_audio_input.clone(),
+            self.state.settings.selected_audio_output.clone(),
+        ) {
+            self.state.mic_test_active = false;
+            self.state.status_banner = Some(format!("Mic test failed: {err}"));
+        }
+    }
+
     fn finish_call_telemetry_if_ended(
         &mut self,
         prev_call_id: Option<Uuid>,
@@ -698,6 +1148,7 @@ impl CoreWorker {
         if let Some(old_id) = prev_call_id
             && current_call_id != Some(old_id)
         {
+            self.reset_call_telemetry_runtime_state();
             self.record_call_ended_telemetry(last_quality);
         }
     }
@@ -777,7 +1228,9 @@ impl CoreWorker {
                 let call_frame = match &frame {
                     ServerWsFrame::CallRinging { .. }
                     | ServerWsFrame::CallUpdated { .. }
-                    | ServerWsFrame::CallEnded { .. } => Some(frame.clone()),
+                    | ServerWsFrame::CallEnded { .. }
+                    | ServerWsFrame::CallPeerTelemetry { .. }
+                    | ServerWsFrame::CallRemoteAudioControl { .. } => Some(frame.clone()),
                     _ => None,
                 };
 
@@ -790,10 +1243,17 @@ impl CoreWorker {
                     } else {
                         self.notifications.as_ref()
                     };
+                    let rev_before = self.state.revision;
                     self.call_fsm
                         .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                     self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                    if matches!(cf, ServerWsFrame::CallRemoteAudioControl { .. })
+                        && self.state.revision != rev_before
+                        && self.state.remote_audio_override.is_some()
+                    {
+                        self.maybe_send_peer_telemetry(true);
+                    }
                 }
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
                     self.maybe_notify_message(chat_id, sender_id, &body, has_attachments);
@@ -875,7 +1335,22 @@ impl CoreWorker {
         }
     }
 
-    async fn handle_media_event(&mut self, event: MediaEvent) {
+    async fn handle_media_event(&mut self, mut event: MediaEvent) {
+        let peer_telemetry_trigger = match &mut event {
+            MediaEvent::Connected => PeerTelemetryTrigger::Immediate,
+            MediaEvent::ConnectionQualityChanged { .. } => PeerTelemetryTrigger::Throttled,
+            MediaEvent::PipelineTelemetry(stats) => {
+                if let Some(render_ms) = self.render_telemetry.load() {
+                    stats.video_render_ms = Some(render_ms);
+                } else if stats.video_render_ms.is_none() {
+                    stats.video_render_ms = self.state.call_pipeline_telemetry.video_render_ms;
+                }
+                let call_id = self.state.active_call.as_ref().map(|c| c.call_id);
+                let _ = self.pipeline_tracker.observe(call_id, stats);
+                PeerTelemetryTrigger::Throttled
+            }
+            _ => PeerTelemetryTrigger::None,
+        };
         match &event {
             MediaEvent::Error(err) => {
                 if err.starts_with("failed to switch audio input:")
@@ -955,6 +1430,11 @@ impl CoreWorker {
             )
             .await;
         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+        match peer_telemetry_trigger {
+            PeerTelemetryTrigger::None => {}
+            PeerTelemetryTrigger::Throttled => self.maybe_send_peer_telemetry(false),
+            PeerTelemetryTrigger::Immediate => self.maybe_send_peer_telemetry(true),
+        }
         self.publish_snapshot();
     }
 
@@ -962,6 +1442,7 @@ impl CoreWorker {
         self.bump_session_epoch();
         self.telemetry.clear();
         self.telemetry_flush_deadline = None;
+        self.reset_call_telemetry_runtime_state();
         if let Some(handle) = self.ws_handle.take() {
             handle.stop();
         }
@@ -1622,6 +2103,7 @@ impl CoreWorker {
                     }
                     self.telemetry.clear();
                     self.telemetry_flush_deadline = None;
+                    self.reset_call_telemetry_runtime_state();
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
                     self.call_fsm
@@ -1635,6 +2117,7 @@ impl CoreWorker {
                 } else {
                     self.telemetry.clear();
                     self.telemetry_flush_deadline = None;
+                    self.reset_call_telemetry_runtime_state();
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
                     self.call_fsm
@@ -1653,7 +2136,38 @@ impl CoreWorker {
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
             CoreCommand::UpdateClientSettings(mut settings) => {
                 sanitize_settings(&mut settings);
-                let _ = self.media.set_voice_mode(settings.voice_mode);
+                let (vad_changed, voice_mode_kind_changed, mic_gain_changed) =
+                    update_remote_audio_override_for_settings(
+                        &self.state.settings,
+                        &settings,
+                        &mut self.state.remote_audio_override,
+                    );
+                let effective_voice_mode = match settings.voice_mode {
+                    VoiceMode::Vad { threshold_db } => {
+                        let effective_db = self
+                            .state
+                            .remote_audio_override
+                            .as_ref()
+                            .and_then(|ov| ov.vad_threshold_db)
+                            .unwrap_or(threshold_db);
+                        VoiceMode::Vad {
+                            threshold_db: effective_db,
+                        }
+                    }
+                    other => other,
+                };
+                let effective_mic_gain = self
+                    .state
+                    .remote_audio_override
+                    .as_ref()
+                    .and_then(|ov| ov.mic_gain)
+                    .unwrap_or(settings.mic_gain);
+                let _ = self.media.set_voice_mode(effective_voice_mode);
+                let _ = self.media.set_input_gain(effective_mic_gain);
+                let _ = self
+                    .media
+                    .set_master_output_volume(settings.master_output_volume);
+                let mut audio_devices_changed = false;
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {
                     match self
                         .media
@@ -1665,6 +2179,7 @@ impl CoreWorker {
                                 &self.state.settings.selected_audio_input,
                                 &settings.selected_audio_input,
                             );
+                            audio_devices_changed = true;
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1685,6 +2200,7 @@ impl CoreWorker {
                                 &self.state.settings.selected_audio_output,
                                 &settings.selected_audio_output,
                             );
+                            audio_devices_changed = true;
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1694,14 +2210,25 @@ impl CoreWorker {
                         }
                     }
                 }
+                let my_id = self.state.me.as_ref().map(|u| u.id);
                 for (&peer_id, &gain) in &settings.peer_volumes {
-                    let _ = self.media.set_peer_volume(peer_id, gain);
+                    if my_id != Some(peer_id) {
+                        let _ = self.media.set_peer_volume(peer_id, gain);
+                    }
                 }
                 self.telemetry.set_enabled(settings.telemetry_enabled);
                 if !settings.telemetry_enabled {
                     self.telemetry_flush_deadline = None;
                 }
                 self.state.settings = settings;
+                self.state
+                    .refresh_active_call_participant_telemetry(Instant::now());
+                if audio_devices_changed && self.state.mic_test_active {
+                    self.restart_mic_test_loopback();
+                }
+                if vad_changed || mic_gain_changed || voice_mode_kind_changed {
+                    self.maybe_send_peer_telemetry(true);
+                }
                 self.persist_settings();
                 self.commit();
             }
@@ -1758,7 +2285,10 @@ impl CoreWorker {
             | CoreCommand::SetVoiceMode(_)
             | CoreCommand::SetVadThreshold(_)
             | CoreCommand::SetPttActive(_)
-            | CoreCommand::SetPeerVolume { .. }) => {
+            | CoreCommand::SetMicGain(_)
+            | CoreCommand::SetMasterOutputVolume(_)
+            | CoreCommand::SetPeerVolume { .. }
+            | CoreCommand::ClearRemoteAudioOverride) => {
                 let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                 let http = self.http.clone();
                 let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
@@ -1766,6 +2296,22 @@ impl CoreWorker {
                 } else {
                     self.notifications.as_ref()
                 };
+                let had_vad_override = self
+                    .state
+                    .remote_audio_override
+                    .as_ref()
+                    .is_some_and(|ov| ov.vad_threshold_db.is_some());
+                let notify_peer_telemetry = matches!(
+                    cmd,
+                    CoreCommand::SetVoiceMode(_)
+                        | CoreCommand::SetVadThreshold(_)
+                        | CoreCommand::SetMicGain(_)
+                        | CoreCommand::ClearRemoteAudioOverride
+                ) || matches!(
+                    cmd,
+                    CoreCommand::SetPeerVolume { user_id, .. }
+                        if self.state.me.as_ref().is_some_and(|me| me.id == user_id)
+                );
                 if matches!(cmd, CoreCommand::LeaveCall) {
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
@@ -1783,6 +2329,15 @@ impl CoreWorker {
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
                 if should_persist {
                     self.persist_settings();
+                }
+                let vad_override_cleared = had_vad_override
+                    && self
+                        .state
+                        .remote_audio_override
+                        .as_ref()
+                        .is_none_or(|ov| ov.vad_threshold_db.is_none());
+                if notify_peer_telemetry || vad_override_cleared {
+                    self.maybe_send_peer_telemetry(true);
                 }
                 self.publish_snapshot();
             }
@@ -1804,6 +2359,7 @@ impl CoreWorker {
                 audio_out,
                 camera,
             } => {
+                let mut audio_devices_changed = false;
                 if audio_in != self.state.settings.selected_audio_input {
                     match self.media.set_audio_input(audio_in.clone()) {
                         Ok(()) => {
@@ -1813,6 +2369,7 @@ impl CoreWorker {
                                 &audio_in,
                             );
                             self.state.settings.selected_audio_input = audio_in;
+                            audio_devices_changed = true;
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1829,6 +2386,7 @@ impl CoreWorker {
                                 &audio_out,
                             );
                             self.state.settings.selected_audio_output = audio_out;
+                            audio_devices_changed = true;
                         }
                         Err(err) => {
                             self.state.status_banner =
@@ -1837,13 +2395,22 @@ impl CoreWorker {
                     }
                 }
                 self.state.settings.selected_camera = camera;
+                if audio_devices_changed && self.state.mic_test_active {
+                    self.restart_mic_test_loopback();
+                }
                 self.persist_settings();
                 self.commit();
             }
             CoreCommand::SetMicTest(active) => {
                 let res = if active {
-                    self.media
-                        .start_mic_test(self.state.settings.selected_audio_input.clone())
+                    let _ = self.media.set_input_gain(self.state.effective_mic_gain());
+                    let _ = self.media.set_master_output_volume(sanitize_audio_gain(
+                        self.state.settings.master_output_volume,
+                    ));
+                    self.media.start_mic_test_loopback(
+                        self.state.settings.selected_audio_input.clone(),
+                        self.state.settings.selected_audio_output.clone(),
+                    )
                 } else {
                     self.media.stop_mic_test()
                 };
@@ -2576,6 +3143,56 @@ impl CoreWorker {
                     Err(err) => self.handle_http_failure("Failed to delete user", err).await,
                 }
             }
+            CoreCommand::AdminSetRemoteMic {
+                call_id,
+                target_user_id,
+                vad_threshold_db,
+                mic_gain,
+            } => {
+                if !self.state.me.as_ref().is_some_and(|u| u.is_admin) {
+                    tracing::warn!(
+                        %call_id,
+                        %target_user_id,
+                        "ignoring AdminSetRemoteMic from non-admin user"
+                    );
+                    return;
+                }
+                if self
+                    .state
+                    .active_call
+                    .as_ref()
+                    .is_none_or(|c| c.call_id != call_id)
+                {
+                    tracing::warn!(
+                        %call_id,
+                        %target_user_id,
+                        "ignoring AdminSetRemoteMic for non-active call"
+                    );
+                    return;
+                }
+                let sanitized_vad = vad_threshold_db.and_then(|db| {
+                    db.is_finite()
+                        .then(|| db.clamp(VAD_THRESHOLD_MIN_DB, VAD_THRESHOLD_MAX_DB))
+                });
+                let sanitized_gain = mic_gain
+                    .and_then(|g| g.is_finite().then(|| g.clamp(MIC_GAIN_MIN, MIC_GAIN_MAX)));
+                if sanitized_vad.is_none() && sanitized_gain.is_none() {
+                    tracing::warn!(
+                        %call_id,
+                        %target_user_id,
+                        "ignoring AdminSetRemoteMic with no valid fields"
+                    );
+                    return;
+                }
+                if let Some(dispatch) = self.remote_audio_queue.enqueue(
+                    call_id,
+                    target_user_id,
+                    sanitized_vad,
+                    sanitized_gain,
+                ) {
+                    self.spawn_remote_audio_request(http, call_id, target_user_id, dispatch);
+                }
+            }
             _ => {}
         }
     }
@@ -2609,6 +3226,36 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
     }
 }
 
+fn update_remote_audio_override_for_settings(
+    prev_settings: &ClientSettingsView,
+    next_settings: &ClientSettingsView,
+    remote_audio_override: &mut Option<RemoteAudioOverrideView>,
+) -> (bool, bool, bool) {
+    let vad_changed =
+        (next_settings.vad_threshold - prev_settings.vad_threshold).abs() > f32::EPSILON;
+    let voice_mode_kind_changed = matches!(
+        (&prev_settings.voice_mode, &next_settings.voice_mode),
+        (VoiceMode::Vad { .. }, VoiceMode::PushToTalk { .. })
+            | (VoiceMode::PushToTalk { .. }, VoiceMode::Vad { .. })
+    );
+    let mic_gain_changed = (next_settings.mic_gain - prev_settings.mic_gain).abs() > f32::EPSILON;
+    if let Some(ov) = remote_audio_override.as_mut() {
+        if vad_changed
+            || voice_mode_kind_changed
+            || matches!(next_settings.voice_mode, VoiceMode::PushToTalk { .. })
+        {
+            ov.vad_threshold_db = None;
+        }
+        if mic_gain_changed {
+            ov.mic_gain = None;
+        }
+        if ov.vad_threshold_db.is_none() && ov.mic_gain.is_none() {
+            *remote_audio_override = None;
+        }
+    }
+    (vad_changed, voice_mode_kind_changed, mic_gain_changed)
+}
+
 fn sanitize_settings(settings: &mut ClientSettingsView) {
     let vad = sanitize_vad_threshold(settings.vad_threshold);
     settings.vad_threshold = vad;
@@ -2617,6 +3264,8 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
         settings.vad_threshold = db;
         settings.voice_mode = VoiceMode::Vad { threshold_db: db };
     }
+    settings.mic_gain = sanitize_audio_gain(settings.mic_gain);
+    settings.master_output_volume = sanitize_audio_gain(settings.master_output_volume);
     for gain in settings.peer_volumes.values_mut() {
         *gain = clamp_peer_volume(*gain);
     }
@@ -2698,5 +3347,273 @@ mod tests {
             serde_json::from_value(value).expect("legacy settings json without recent_emojis");
         assert!(parsed.recent_emojis.is_empty());
         assert!(!parsed.notifications_enabled);
+        assert!((parsed.mic_gain - 1.0).abs() < 1e-6);
+        assert!((parsed.master_output_volume - 1.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn runtime_persists_gains_runs_mic_test_loopback_and_tracks_pipeline_telemetry() {
+        use crate::traits::{
+            CallPipelineTelemetry, CountingUiWaker, InMemorySecretStore, InMemoryStorage,
+            MockMediaEngine, NoopNotificationSink,
+        };
+
+        let storage = Arc::new(InMemoryStorage::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let media = Arc::new(MockMediaEngine::new());
+        let notifications = Arc::new(NoopNotificationSink);
+        let waker = Arc::new(CountingUiWaker::new());
+
+        let runtime = CoreRuntime::new(
+            Arc::clone(&storage) as Arc<dyn StateStorage>,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            Arc::clone(&media) as Arc<dyn MediaEngine>,
+            notifications,
+            waker,
+        )
+        .expect("spawn runtime");
+
+        runtime.set_client_log_path(Some("/tmp/rudis-test.log".to_string()));
+        assert_eq!(
+            runtime.snapshot().client_log_path.as_deref(),
+            Some("/tmp/rudis-test.log")
+        );
+
+        let mut rx = runtime.subscribe_snapshots();
+        runtime.send_command(CoreCommand::SelectDevices {
+            audio_in: Some("mic-1".to_string()),
+            audio_out: Some("spk-1".to_string()),
+            camera: None,
+        });
+        runtime.send_command(CoreCommand::SetMicGain(1.4));
+        runtime.send_command(CoreCommand::SetMasterOutputVolume(0.8));
+        runtime.send_command(CoreCommand::SetMicTest(true));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = runtime.snapshot();
+            if snap.mic_test_active
+                && (snap.settings.mic_gain - 1.4).abs() < 1e-6
+                && (snap.settings.master_output_volume - 0.8).abs() < 1e-6
+            {
+                break;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, rx.changed())
+                    .await
+                    .is_ok(),
+                "timed out waiting for mic test and gains"
+            );
+        }
+
+        let msnap = media.snapshot();
+        assert!(msnap.mic_test_active);
+        assert_eq!(msnap.selected_audio_input.as_deref(), Some("mic-1"));
+        assert_eq!(msnap.mic_test_output_device.as_deref(), Some("spk-1"));
+        assert!((msnap.input_gain - 1.4).abs() < 1e-6);
+        assert!((msnap.master_output_volume - 0.8).abs() < 1e-6);
+
+        // Switching output device while mic test is active restarts loopback with new output
+        runtime.send_command(CoreCommand::SelectDevices {
+            audio_in: Some("mic-1".to_string()),
+            audio_out: Some("spk-2".to_string()),
+            camera: None,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if media.snapshot().mic_test_output_device.as_deref() == Some("spk-2") {
+                break;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, rx.changed())
+                    .await
+                    .is_ok(),
+                "timed out waiting for loopback device switch"
+            );
+        }
+
+        // Verify persistence in storage
+        let raw = storage
+            .read_file(SETTINGS_STORAGE_PATH)
+            .expect("read settings")
+            .expect("settings written");
+        let persisted: ClientSettingsView = serde_json::from_slice(&raw).expect("parse settings");
+        assert!((persisted.mic_gain - 1.4).abs() < 1e-6);
+        assert!((persisted.master_output_volume - 0.8).abs() < 1e-6);
+
+        // record_video_render_ms is preserved when PipelineTelemetry arrives
+        runtime.record_video_render_ms(3.5);
+        media.emit_event(MediaEvent::PipelineTelemetry(CallPipelineTelemetry {
+            audio_capture_ms: Some(12.0),
+            network_rtt_ms: Some(25),
+            video_decode_ms: Some(5.0),
+            video_render_ms: None,
+            ..CallPipelineTelemetry::default()
+        }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = runtime.snapshot();
+            if snap.call_pipeline_telemetry.network_rtt_ms == Some(25) {
+                assert_eq!(snap.call_pipeline_telemetry.audio_capture_ms, Some(12.0));
+                assert_eq!(snap.call_pipeline_telemetry.video_decode_ms, Some(5.0));
+                assert_eq!(snap.call_pipeline_telemetry.video_render_ms, Some(3.5));
+                break;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, rx.changed())
+                    .await
+                    .is_ok(),
+                "timed out waiting for pipeline telemetry snapshot"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_audio_control_queue_serializes_coalesces_and_drops_stale_seq() {
+        let call_id = Uuid::new_v4();
+        let target_a = Uuid::new_v4();
+        let target_b = Uuid::new_v4();
+        let mut queue = RemoteAudioControlQueue::default();
+
+        // First request dispatches immediately.
+        let d1 = queue.enqueue(call_id, target_a, Some(-35.0), None);
+        assert_eq!(
+            d1,
+            Some(RemoteAudioDispatch {
+                seq: 1,
+                req: UpdateRemoteAudioRequest {
+                    vad_threshold_db: Some(-35.0),
+                    mic_gain: None,
+                },
+            })
+        );
+
+        // Subsequent updates while seq=1 is in flight do not spawn parallel HTTP and coalesce fields.
+        assert_eq!(queue.enqueue(call_id, target_a, None, Some(1.4)), None);
+        assert_eq!(queue.enqueue(call_id, target_a, Some(-30.0), None), None);
+        assert_eq!(queue.enqueue(call_id, target_a, None, Some(1.8)), None);
+
+        // Another target in the same call runs independently.
+        let d_other = queue.enqueue(call_id, target_b, Some(-40.0), None);
+        assert_eq!(
+            d_other,
+            Some(RemoteAudioDispatch {
+                seq: 1,
+                req: UpdateRemoteAudioRequest {
+                    vad_threshold_db: Some(-40.0),
+                    mic_gain: None,
+                },
+            })
+        );
+
+        // Completing seq=1 while pending seq=4 exists suppresses stale apply and dispatches coalesced seq=4.
+        let c1 = queue.complete(call_id, target_a, 1);
+        assert_eq!(
+            c1,
+            RemoteAudioCompletion {
+                apply_result: false,
+                next: Some(RemoteAudioDispatch {
+                    seq: 4,
+                    req: UpdateRemoteAudioRequest {
+                        vad_threshold_db: Some(-30.0),
+                        mic_gain: Some(1.8),
+                    },
+                }),
+            }
+        );
+
+        // Out-of-order / stale seq completions are ignored without disturbing in-flight seq=4.
+        assert_eq!(
+            queue.complete(call_id, target_a, 1),
+            RemoteAudioCompletion {
+                apply_result: false,
+                next: None,
+            }
+        );
+        assert_eq!(
+            queue.complete(call_id, target_a, 2),
+            RemoteAudioCompletion {
+                apply_result: false,
+                next: None,
+            }
+        );
+
+        // Completing latest seq=4 with no pending applies result and clears in-flight state.
+        assert_eq!(
+            queue.complete(call_id, target_a, 4),
+            RemoteAudioCompletion {
+                apply_result: true,
+                next: None,
+            }
+        );
+
+        // Clearing queue (on call leave) drops in-flight slots so late completions are ignored.
+        queue.clear();
+        assert_eq!(
+            queue.complete(call_id, target_b, 1),
+            RemoteAudioCompletion {
+                apply_result: false,
+                next: None,
+            }
+        );
+    }
+
+    #[test]
+    fn update_client_settings_clears_remote_vad_override_on_voice_mode_transitions() {
+        let call_id = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+
+        // VAD -> PushToTalk clears vad_threshold_db and preserves mic_gain.
+        let prev = ClientSettingsView {
+            voice_mode: VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            vad_threshold: -42.0,
+            mic_gain: 1.0,
+            ..ClientSettingsView::default()
+        };
+        let next_ptt = ClientSettingsView {
+            voice_mode: VoiceMode::PushToTalk { active: false },
+            ..prev.clone()
+        };
+        let mut ov = Some(RemoteAudioOverrideView {
+            call_id,
+            actor_user_id: actor_id,
+            actor_display_name: "Admin".to_owned(),
+            vad_threshold_db: Some(-28.0),
+            mic_gain: Some(1.5),
+        });
+        let (vad_changed, mode_changed, gain_changed) =
+            update_remote_audio_override_for_settings(&prev, &next_ptt, &mut ov);
+        assert!(!vad_changed);
+        assert!(mode_changed);
+        assert!(!gain_changed);
+        assert_eq!(ov.as_ref().unwrap().vad_threshold_db, None);
+        assert_eq!(ov.as_ref().unwrap().mic_gain, Some(1.5));
+
+        // VAD-only override becomes None when switching VAD -> PushToTalk.
+        let mut ov_vad_only = Some(RemoteAudioOverrideView {
+            call_id,
+            actor_user_id: actor_id,
+            actor_display_name: "Admin".to_owned(),
+            vad_threshold_db: Some(-28.0),
+            mic_gain: None,
+        });
+        update_remote_audio_override_for_settings(&prev, &next_ptt, &mut ov_vad_only);
+        assert!(ov_vad_only.is_none());
+
+        // PushToTalk -> VAD also clears any stale vad_threshold_db.
+        let mut ov_stale = Some(RemoteAudioOverrideView {
+            call_id,
+            actor_user_id: actor_id,
+            actor_display_name: "Admin".to_owned(),
+            vad_threshold_db: Some(-28.0),
+            mic_gain: None,
+        });
+        let (_, mode_changed_back, _) =
+            update_remote_audio_override_for_settings(&next_ptt, &prev, &mut ov_stale);
+        assert!(mode_changed_back);
+        assert!(ov_stale.is_none());
     }
 }

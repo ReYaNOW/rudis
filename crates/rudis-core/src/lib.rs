@@ -33,33 +33,35 @@ pub fn current_target_platform() -> String {
 }
 
 pub use call_fsm::{
-    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, DEFAULT_RINGING_TIMEOUT, DEFAULT_VAD_THRESHOLD_DB,
-    MAX_PEER_VOLUME, MIN_PEER_VOLUME, SPEAKING_HOLD_DURATION, SPEAKING_LEVEL_THRESHOLD,
-    clamp_peer_volume, sanitize_vad_threshold,
+    CallFsm, CallFsmConfig, DEFAULT_MASTER_OUTPUT_VOLUME, DEFAULT_MIC_GAIN, DEFAULT_PEER_VOLUME,
+    DEFAULT_RINGING_TIMEOUT, DEFAULT_VAD_THRESHOLD_DB, MAX_PEER_VOLUME, MIN_PEER_VOLUME,
+    SPEAKING_HOLD_DURATION, SPEAKING_LEVEL_THRESHOLD, clamp_peer_volume, sanitize_audio_gain,
+    sanitize_vad_threshold,
 };
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
     AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
-    MAX_DECODED_IMAGE_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, SECRET_STORE_WARNING,
-    SESSION_SECRET_KEY, StoredSession,
+    MAX_DECODED_IMAGE_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, PEER_TELEMETRY_TTL,
+    PeerTelemetryEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
 };
 pub use telemetry::{
-    CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
+    CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, PIPELINE_LOG_SUMMARY_INTERVAL,
+    PipelineCounterDeltas, PipelineTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
 };
 pub use traits::{
-    BoxFuture, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess,
-    CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage, JoinParams,
-    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine, MockMediaSnapshot,
-    NoopNotificationSink, NoopUpdateInstaller, NotificationSink, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot,
-    VoiceMode,
+    BoxFuture, CallPipelineTelemetry, CorePreparedUpdate, CoreStagedArtifactKind, CoreUpdateError,
+    CoreUpdateTargetAccess, CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore,
+    InMemoryStorage, JoinParams, MediaDevice, MediaEngine, MediaEngineError, MediaEvent,
+    MockMediaEngine, MockMediaSnapshot, NoopNotificationSink, NoopUpdateInstaller,
+    NotificationSink, SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry,
+    UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot, VoiceMode,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, GifPreviewState,
-    IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView, UpdateUiState,
-    WsConnectionState,
+    IncomingCallState, OutboxItemView, OutboxStatus, RemoteAudioOverrideView, UpdateOfferView,
+    UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,

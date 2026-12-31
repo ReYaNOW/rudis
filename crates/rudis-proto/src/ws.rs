@@ -13,6 +13,10 @@ use crate::models::{CallSummaryDto, ChatDto, ChatMemberRole, MessageDto, UserSum
 /// [`ServerWsFrame::UserUpdated`] frames.
 pub const WS_CAP_USER_UPDATED: &str = "user_updated";
 
+/// Capability advertised by clients in [`ClientWsFrame::Hello`] that support
+/// [`ServerWsFrame::CallPeerTelemetry`] and [`ServerWsFrame::CallRemoteAudioControl`] frames.
+pub const WS_CAP_CALL_TELEMETRY: &str = "call_telemetry";
+
 /// Frames sent by a client over `/api/v1/ws`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,6 +36,18 @@ pub enum ClientWsFrame {
     Ping {
         #[serde(default)]
         seq: u64,
+    },
+    /// Ephemeral per-call telemetry reported by a joined participant.
+    CallPeerTelemetry {
+        call_id: Uuid,
+        /// Measured local WebRTC RTT to SFU in milliseconds (`1..=60_000`, or `0` if unavailable).
+        rtt_ms: u32,
+        /// Current VAD threshold in tenths of dBFS (`-600..=-100`, i.e. `-60.0..=-10.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vad_threshold_db_tenths: Option<i16>,
+        /// Current microphone input gain in permille (`0..=2000`, i.e. `0.0..=2.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mic_gain_permille: Option<u16>,
     },
 }
 
@@ -160,6 +176,27 @@ pub enum ServerWsFrame {
     UserUpdated {
         user: UserSummaryDto,
     },
+    /// Ephemeral per-call participant telemetry broadcast to joined participants.
+    /// `vad_threshold_db_tenths` and `mic_gain_permille` are included only for server admins.
+    CallPeerTelemetry {
+        call_id: Uuid,
+        user_id: Uuid,
+        rtt_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vad_threshold_db_tenths: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mic_gain_permille: Option<u16>,
+    },
+    /// Ephemeral admin remote microphone sensitivity override for a joined call participant.
+    CallRemoteAudioControl {
+        call_id: Uuid,
+        actor_user_id: Uuid,
+        target_user_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vad_threshold_db_tenths: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mic_gain_permille: Option<u16>,
+    },
 }
 
 impl ServerWsFrame {
@@ -200,7 +237,9 @@ impl ServerWsFrame {
             | Self::CallUpdated { .. }
             | Self::CallEnded { .. }
             | Self::SessionRevoked { .. }
-            | Self::UserUpdated { .. } => None,
+            | Self::UserUpdated { .. }
+            | Self::CallPeerTelemetry { .. }
+            | Self::CallRemoteAudioControl { .. } => None,
         }
     }
 }

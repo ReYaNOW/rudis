@@ -1,5 +1,7 @@
 use crate::{CURRENT_PLATFORM, PlatformKind};
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -11,6 +13,18 @@ pub struct AppPaths {
     pub data: PathBuf,
     pub cache: PathBuf,
     pub state: PathBuf,
+}
+
+impl AppPaths {
+    pub fn logs_dir(&self) -> PathBuf {
+        self.state.join("logs")
+    }
+
+    pub fn ensure_logs_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.logs_dir();
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
 }
 
 static APP_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -56,6 +70,19 @@ pub fn cache_dir() -> PathBuf {
 
 pub fn state_dir() -> PathBuf {
     app_paths().state
+}
+
+pub fn logs_dir() -> PathBuf {
+    if let Some(root) = app_root_override() {
+        return app_paths_for_root(root).logs_dir();
+    }
+    logs_dir_with(CURRENT_PLATFORM, |name| std::env::var_os(name))
+}
+
+pub fn ensure_logs_dir() -> io::Result<PathBuf> {
+    let dir = logs_dir();
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 pub fn user_home_dir() -> Option<PathBuf> {
@@ -172,6 +199,16 @@ pub(crate) fn app_paths_with(
     }
 
     paths
+}
+
+pub(crate) fn logs_dir_with(
+    platform: PlatformKind,
+    mut env_value: impl FnMut(&str) -> Option<OsString>,
+) -> PathBuf {
+    if let Some(logs) = non_empty_path(env_value("RUDIS_LOG_DIR")) {
+        return logs;
+    }
+    app_paths_with(platform, env_value).logs_dir()
 }
 
 #[cfg(test)]
@@ -294,6 +331,64 @@ mod tests {
         assert_eq!(paths.data, root.join("data"));
         assert_eq!(paths.cache, root.join("cache"));
         assert_eq!(paths.state, root.join("state"));
+        assert_eq!(paths.logs_dir(), root.join("state").join("logs"));
+    }
+
+    #[test]
+    fn logs_dir_defaults_under_state_and_honors_env_override() {
+        let values = HashMap::from([
+            ("HOME".to_string(), OsString::from("/home/user")),
+            (
+                "RUDIS_STATE_DIR".to_string(),
+                OsString::from("/custom/state"),
+            ),
+        ]);
+        assert_eq!(
+            logs_dir_with(PlatformKind::Linux, |name| values.get(name).cloned()),
+            PathBuf::from("/custom/state/logs")
+        );
+
+        let override_values = HashMap::from([
+            ("HOME".to_string(), OsString::from("/home/user")),
+            (
+                "RUDIS_STATE_DIR".to_string(),
+                OsString::from("/custom/state"),
+            ),
+            (
+                "RUDIS_LOG_DIR".to_string(),
+                OsString::from("/override/logs"),
+            ),
+        ]);
+        assert_eq!(
+            logs_dir_with(PlatformKind::Linux, |name| {
+                override_values.get(name).cloned()
+            }),
+            PathBuf::from("/override/logs")
+        );
+
+        let empty_override = HashMap::from([
+            ("HOME".to_string(), OsString::from("/home/user")),
+            ("RUDIS_LOG_DIR".to_string(), OsString::from("")),
+        ]);
+        assert_eq!(
+            logs_dir_with(PlatformKind::Linux, |name| {
+                empty_override.get(name).cloned()
+            }),
+            PathBuf::from("/home/user/.local/state/Rudis/logs")
+        );
+    }
+
+    #[test]
+    fn ensure_logs_dir_creates_logs_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "rudis-platform-logs-dir-test-{}",
+            crate::next_operation_id()
+        ));
+        let paths = app_paths_for_root(&root);
+        let created = paths.ensure_logs_dir().expect("create logs dir");
+        assert_eq!(created, root.join("state").join("logs"));
+        assert!(created.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

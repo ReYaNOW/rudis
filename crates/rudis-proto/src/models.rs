@@ -512,6 +512,89 @@ pub struct UpdateCallStateRequest {
     pub camera_on: Option<bool>,
 }
 
+/// Maximum valid WebRTC RTT reported in call peer telemetry (milliseconds).
+pub const CALL_TELEMETRY_MAX_RTT_MS: u32 = 60_000;
+/// Minimum allowed VAD threshold in dBFS.
+pub const VAD_THRESHOLD_MIN_DB: f32 = -60.0;
+/// Maximum allowed VAD threshold in dBFS.
+pub const VAD_THRESHOLD_MAX_DB: f32 = -10.0;
+/// Minimum allowed VAD threshold in tenths of dBFS (`-60.0 dBFS`).
+pub const VAD_THRESHOLD_MIN_TENTHS: i16 = -600;
+/// Maximum allowed VAD threshold in tenths of dBFS (`-10.0 dBFS`).
+pub const VAD_THRESHOLD_MAX_TENTHS: i16 = -100;
+/// Minimum allowed microphone input gain multiplier.
+pub const MIC_GAIN_MIN: f32 = 0.0;
+/// Maximum allowed microphone input gain multiplier.
+pub const MIC_GAIN_MAX: f32 = 2.0;
+/// Maximum allowed microphone input gain in permille (`2.0`).
+pub const MIC_GAIN_MAX_PERMILLE: u16 = 2000;
+
+/// Converts a VAD threshold in dBFS (`-60.0..=-10.0`) to tenths of dBFS (`-600..=-100`).
+/// Returns `None` for non-finite or out-of-range values.
+#[must_use]
+pub fn vad_db_to_tenths(db: f32) -> Option<i16> {
+    if !db.is_finite() || !(VAD_THRESHOLD_MIN_DB..=VAD_THRESHOLD_MAX_DB).contains(&db) {
+        return None;
+    }
+    let tenths = (db * 10.0).round() as i16;
+    if !(VAD_THRESHOLD_MIN_TENTHS..=VAD_THRESHOLD_MAX_TENTHS).contains(&tenths) {
+        return None;
+    }
+    Some(tenths)
+}
+
+/// Converts a VAD threshold in tenths of dBFS (`-600..=-100`) to dBFS (`-60.0..=-10.0`).
+/// Returns `None` for out-of-range values.
+#[must_use]
+pub fn vad_tenths_to_db(tenths: i16) -> Option<f32> {
+    if !(VAD_THRESHOLD_MIN_TENTHS..=VAD_THRESHOLD_MAX_TENTHS).contains(&tenths) {
+        return None;
+    }
+    Some(f32::from(tenths) / 10.0)
+}
+
+/// Converts a microphone gain multiplier (`0.0..=2.0`) to permille (`0..=2000`).
+/// Returns `None` for non-finite or out-of-range values.
+#[must_use]
+pub fn mic_gain_to_permille(gain: f32) -> Option<u16> {
+    if !gain.is_finite() || !(MIC_GAIN_MIN..=MIC_GAIN_MAX).contains(&gain) {
+        return None;
+    }
+    let permille = (gain * 1000.0).round() as u16;
+    if permille > MIC_GAIN_MAX_PERMILLE {
+        return None;
+    }
+    Some(permille)
+}
+
+/// Converts a microphone gain in permille (`0..=2000`) to a gain multiplier (`0.0..=2.0`).
+/// Returns `None` for out-of-range values.
+#[must_use]
+pub fn mic_gain_permille_to_f32(permille: u16) -> Option<f32> {
+    if permille > MIC_GAIN_MAX_PERMILLE {
+        return None;
+    }
+    Some(f32::from(permille) / 1000.0)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRemoteAudioRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_threshold_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_gain: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRemoteAudioResponse {
+    pub call_id: Uuid,
+    pub target_user_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_threshold_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_gain: Option<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // Admin
 // ---------------------------------------------------------------------------

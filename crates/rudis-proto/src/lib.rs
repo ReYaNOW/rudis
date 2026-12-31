@@ -10,19 +10,23 @@ pub use error::{ApiError, ErrorCode};
 pub use models::{
     AddChatMemberRequest, AddFavoriteGifRequest, AdminOverviewDto, AdminSettingsDto,
     AdminTelemetryErrorItemDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentKind,
-    AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto, CallDto, CallKind,
-    CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
-    ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
-    CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
-    FavoriteGifDto, GifItemDto, GifSearchResponse, GuestLoginRequest, HealthResponse,
-    ImportGifRequest, InviteDto, LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto,
-    LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
+    AttachmentUploadMode, AttachmentUploadQuery, AuthResponse, AuthTokensDto,
+    CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallParticipantDto, CallParticipantState,
+    CallStatus, CallSummaryDto, CallTokenResponse, ChatDto, ChatKind, ChatMemberDto,
+    ChatMemberRole, CreateDmRequest, CreateGroupRequest, CreateInviteRequest, CreateInviteResponse,
+    DependencyStatus, EditMessageRequest, FavoriteGifDto, GifItemDto, GifSearchResponse,
+    GuestLoginRequest, HealthResponse, ImportGifRequest, InviteDto, LinkPreviewBatchRequest,
+    LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest, MIC_GAIN_MAX,
+    MIC_GAIN_MAX_PERMILLE, MIC_GAIN_MIN, MarkReadRequest, MarkReadResponse, MessageDto,
     MessagesPageResponse, MessagesQuery, MuteChatRequest, ReactionDto, ReadyResponse,
     RefreshRequest, RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery,
     SearchMessagesResponse, SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEventInput, TelemetryEventKind,
     UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
-    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserKind, UserSummaryDto, WsTicketResponse,
+    UpdateProfileRequest, UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest,
+    UserDto, UserKind, UserSummaryDto, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MAX_TENTHS,
+    VAD_THRESHOLD_MIN_DB, VAD_THRESHOLD_MIN_TENTHS, WsTicketResponse, mic_gain_permille_to_f32,
+    mic_gain_to_permille, vad_db_to_tenths, vad_tenths_to_db,
 };
 pub use updates::{
     ALLOWED_TARGETS, AppVersion, LOCAL_ARTIFACT_PREFIX, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
@@ -44,7 +48,8 @@ pub use validation::{
     validate_reaction_emoji, validate_telemetry_batch,
 };
 pub use ws::{
-    ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame, WS_CAP_USER_UPDATED,
+    ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame, WS_CAP_CALL_TELEMETRY,
+    WS_CAP_USER_UPDATED,
 };
 
 #[cfg(test)]
@@ -744,6 +749,235 @@ mod tests {
                 events: vec![bad_ctrl]
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn call_telemetry_and_remote_audio_ws_frames_serde_and_cursor() {
+        let call_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let actor_user_id = Uuid::new_v4();
+        let target_user_id = Uuid::new_v4();
+
+        assert_eq!(WS_CAP_CALL_TELEMETRY, "call_telemetry");
+
+        // ClientWsFrame::CallPeerTelemetry with optional fields present and omitted.
+        let client_full = ClientWsFrame::CallPeerTelemetry {
+            call_id,
+            rtt_ms: 42,
+            vad_threshold_db_tenths: Some(-355),
+            mic_gain_permille: Some(1250),
+        };
+        let client_full_json = serde_json::to_string(&client_full).unwrap();
+        assert!(client_full_json.contains("\"type\":\"call_peer_telemetry\""));
+        assert!(client_full_json.contains("\"vad_threshold_db_tenths\":-355"));
+        assert!(client_full_json.contains("\"mic_gain_permille\":1250"));
+        assert_eq!(
+            serde_json::from_str::<ClientWsFrame>(&client_full_json).unwrap(),
+            client_full
+        );
+
+        let client_minimal = ClientWsFrame::CallPeerTelemetry {
+            call_id,
+            rtt_ms: 0,
+            vad_threshold_db_tenths: None,
+            mic_gain_permille: None,
+        };
+        let client_minimal_json = serde_json::to_string(&client_minimal).unwrap();
+        assert!(!client_minimal_json.contains("vad_threshold_db_tenths"));
+        assert!(!client_minimal_json.contains("mic_gain_permille"));
+        assert_eq!(
+            serde_json::from_str::<ClientWsFrame>(&client_minimal_json).unwrap(),
+            client_minimal
+        );
+
+        // Legacy/minimal JSON without optional fields deserializes cleanly.
+        let legacy_client_json =
+            format!(r#"{{"type":"call_peer_telemetry","call_id":"{call_id}","rtt_ms":17}}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientWsFrame>(&legacy_client_json).unwrap(),
+            ClientWsFrame::CallPeerTelemetry {
+                call_id,
+                rtt_ms: 17,
+                vad_threshold_db_tenths: None,
+                mic_gain_permille: None,
+            }
+        );
+
+        // ServerWsFrame::CallPeerTelemetry with and without optional fields.
+        let server_telemetry_full = ServerWsFrame::CallPeerTelemetry {
+            call_id,
+            user_id,
+            rtt_ms: 88,
+            vad_threshold_db_tenths: Some(-420),
+            mic_gain_permille: Some(1500),
+        };
+        let server_telemetry_full_json = serde_json::to_string(&server_telemetry_full).unwrap();
+        assert!(server_telemetry_full_json.contains("\"type\":\"call_peer_telemetry\""));
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&server_telemetry_full_json).unwrap(),
+            server_telemetry_full
+        );
+        assert_eq!(server_telemetry_full.persistent_event_cursor(), None);
+
+        let server_telemetry_min = ServerWsFrame::CallPeerTelemetry {
+            call_id,
+            user_id,
+            rtt_ms: 88,
+            vad_threshold_db_tenths: None,
+            mic_gain_permille: None,
+        };
+        let server_telemetry_min_json = serde_json::to_string(&server_telemetry_min).unwrap();
+        assert!(!server_telemetry_min_json.contains("vad_threshold_db_tenths"));
+        assert!(!server_telemetry_min_json.contains("mic_gain_permille"));
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&server_telemetry_min_json).unwrap(),
+            server_telemetry_min
+        );
+
+        let legacy_server_telemetry_json = format!(
+            r#"{{"type":"call_peer_telemetry","call_id":"{call_id}","user_id":"{user_id}","rtt_ms":55}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&legacy_server_telemetry_json).unwrap(),
+            ServerWsFrame::CallPeerTelemetry {
+                call_id,
+                user_id,
+                rtt_ms: 55,
+                vad_threshold_db_tenths: None,
+                mic_gain_permille: None,
+            }
+        );
+
+        // ServerWsFrame::CallRemoteAudioControl with and without optional fields.
+        let control_full = ServerWsFrame::CallRemoteAudioControl {
+            call_id,
+            actor_user_id,
+            target_user_id,
+            vad_threshold_db_tenths: Some(-250),
+            mic_gain_permille: Some(800),
+        };
+        let control_full_json = serde_json::to_string(&control_full).unwrap();
+        assert!(control_full_json.contains("\"type\":\"call_remote_audio_control\""));
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&control_full_json).unwrap(),
+            control_full
+        );
+        assert_eq!(control_full.persistent_event_cursor(), None);
+
+        let control_min = ServerWsFrame::CallRemoteAudioControl {
+            call_id,
+            actor_user_id,
+            target_user_id,
+            vad_threshold_db_tenths: None,
+            mic_gain_permille: None,
+        };
+        let control_min_json = serde_json::to_string(&control_min).unwrap();
+        assert!(!control_min_json.contains("vad_threshold_db_tenths"));
+        assert!(!control_min_json.contains("mic_gain_permille"));
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&control_min_json).unwrap(),
+            control_min
+        );
+
+        let legacy_control_json = format!(
+            r#"{{"type":"call_remote_audio_control","call_id":"{call_id}","actor_user_id":"{actor_user_id}","target_user_id":"{target_user_id}"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerWsFrame>(&legacy_control_json).unwrap(),
+            control_min
+        );
+    }
+
+    #[test]
+    fn call_audio_validation_helpers_boundaries_and_invalid() {
+        assert_eq!(CALL_TELEMETRY_MAX_RTT_MS, 60_000);
+
+        // VAD dB -> tenths
+        assert_eq!(vad_db_to_tenths(-60.0), Some(-600));
+        assert_eq!(vad_db_to_tenths(-10.0), Some(-100));
+        assert_eq!(vad_db_to_tenths(-35.5), Some(-355));
+        assert_eq!(vad_db_to_tenths(-60.1), None);
+        assert_eq!(vad_db_to_tenths(-9.9), None);
+        assert_eq!(vad_db_to_tenths(f32::NAN), None);
+        assert_eq!(vad_db_to_tenths(f32::INFINITY), None);
+        assert_eq!(vad_db_to_tenths(f32::NEG_INFINITY), None);
+
+        // VAD tenths -> dB
+        assert_eq!(vad_tenths_to_db(-600), Some(-60.0));
+        assert_eq!(vad_tenths_to_db(-100), Some(-10.0));
+        assert_eq!(vad_tenths_to_db(-355), Some(-35.5));
+        assert_eq!(vad_tenths_to_db(-601), None);
+        assert_eq!(vad_tenths_to_db(-99), None);
+        assert_eq!(vad_tenths_to_db(0), None);
+
+        // Mic gain -> permille
+        assert_eq!(mic_gain_to_permille(0.0), Some(0));
+        assert_eq!(mic_gain_to_permille(1.0), Some(1000));
+        assert_eq!(mic_gain_to_permille(2.0), Some(2000));
+        assert_eq!(mic_gain_to_permille(1.25), Some(1250));
+        assert_eq!(mic_gain_to_permille(-0.01), None);
+        assert_eq!(mic_gain_to_permille(2.01), None);
+        assert_eq!(mic_gain_to_permille(f32::NAN), None);
+        assert_eq!(mic_gain_to_permille(f32::INFINITY), None);
+        assert_eq!(mic_gain_to_permille(f32::NEG_INFINITY), None);
+
+        // Mic gain permille -> f32
+        assert_eq!(mic_gain_permille_to_f32(0), Some(0.0));
+        assert_eq!(mic_gain_permille_to_f32(1000), Some(1.0));
+        assert_eq!(mic_gain_permille_to_f32(2000), Some(2.0));
+        assert_eq!(mic_gain_permille_to_f32(2001), None);
+    }
+
+    #[test]
+    fn update_remote_audio_dto_serde_roundtrip() {
+        let req_full = UpdateRemoteAudioRequest {
+            vad_threshold_db: Some(-38.5),
+            mic_gain: Some(1.25),
+        };
+        let req_full_json = serde_json::to_string(&req_full).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UpdateRemoteAudioRequest>(&req_full_json).unwrap(),
+            req_full
+        );
+
+        let req_empty = UpdateRemoteAudioRequest {
+            vad_threshold_db: None,
+            mic_gain: None,
+        };
+        let req_empty_json = serde_json::to_string(&req_empty).unwrap();
+        assert_eq!(req_empty_json, "{}");
+        assert_eq!(
+            serde_json::from_str::<UpdateRemoteAudioRequest>("{}").unwrap(),
+            req_empty
+        );
+
+        let call_id = Uuid::new_v4();
+        let target_user_id = Uuid::new_v4();
+        let resp_full = UpdateRemoteAudioResponse {
+            call_id,
+            target_user_id,
+            vad_threshold_db: Some(-20.0),
+            mic_gain: Some(0.75),
+        };
+        let resp_full_json = serde_json::to_string(&resp_full).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UpdateRemoteAudioResponse>(&resp_full_json).unwrap(),
+            resp_full
+        );
+
+        let resp_min = UpdateRemoteAudioResponse {
+            call_id,
+            target_user_id,
+            vad_threshold_db: None,
+            mic_gain: None,
+        };
+        let resp_min_json = serde_json::to_string(&resp_min).unwrap();
+        assert!(!resp_min_json.contains("vad_threshold_db"));
+        assert!(!resp_min_json.contains("mic_gain"));
+        assert_eq!(
+            serde_json::from_str::<UpdateRemoteAudioResponse>(&resp_min_json).unwrap(),
+            resp_min
         );
     }
 }

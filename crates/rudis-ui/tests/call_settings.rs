@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use rudis_core::traits::{MediaDevice, VoiceMode};
+use rudis_core::traits::{CallPipelineTelemetry, MediaDevice, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, AuthPhase, CallParticipantView, ChatSummaryView,
-    ConnectionQuality, CoreCommand, IncomingCallState, WsConnectionState,
+    ConnectionQuality, CoreCommand, IncomingCallState, RemoteAudioOverrideView, WsConnectionState,
 };
 use rudis_draw::{DrawCmd, DrawList, QuadKind, Rect, palette};
 use rudis_media::DecodedRgba;
@@ -21,7 +21,7 @@ use rudis_proto::{
 use rudis_text::{IconRasterizer, TextSystem};
 use rudis_ui::{
     ElementState, KeyCode, Modifiers, MouseButtonKind, SettingsTab, UiAction, UiApp, UiInputEvent,
-    UiVideoFrame, VideoSlot, Viewport,
+    UiVideoFrame, VideoSlot, Viewport, is_visible_call_participant, route_ping_ms,
 };
 use uuid::Uuid;
 
@@ -152,6 +152,9 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: true,
                 speaking: true,
                 local_volume: 1.0,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
             CallParticipantView {
                 user_id: alex_id,
@@ -162,6 +165,9 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: true, // muted -> must NOT show speaking border
                 local_volume: 0.8,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
             CallParticipantView {
                 user_id: me_id,
@@ -172,6 +178,9 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
                 camera_on: false,
                 speaking: false,
                 local_volume: 1.0,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
         ],
     });
@@ -707,6 +716,9 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
             camera_on: true,
             speaking: false,
             local_volume: 1.0,
+            rtt_ms: None,
+            vad_threshold_db: None,
+            mic_gain: None,
         }],
     });
 
@@ -946,6 +958,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
             CallParticipantView {
                 user_id: anna_id,
@@ -956,6 +971,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
             CallParticipantView {
                 user_id: ivan_id,
@@ -966,6 +984,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
                 camera_on: true,
                 speaking: false,
                 local_volume: 1.0,
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
             },
         ],
     });
@@ -1325,7 +1346,7 @@ fn settings_notifications_telemetry_toggle_emits_update() {
 
 #[test]
 fn settings_metrics_tab_gating_and_period_refresh_commands() {
-    // 1. Non-admin: Metrics tab is hidden and select_tab(Metrics) forces Profile.
+    // 1. Non-admin: Metrics tab IS visible and selectable WITHOUT emitting AdminLoadTelemetry.
     let non_admin = base_snapshot(false, UserKind::Registered);
     let mut app = UiApp::new();
     app.apply_snapshot(non_admin.clone());
@@ -1335,26 +1356,37 @@ fn settings_metrics_tab_gating_and_period_refresh_commands() {
     let acts = app
         .settings_modal_mut()
         .select_tab(SettingsTab::Metrics, &non_admin);
-    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Metrics);
     assert!(
         !acts
             .iter()
-            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminLoadTelemetry { .. })))
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminLoadTelemetry { .. }))),
+        "non-admin opening Metrics must never emit AdminLoadTelemetry"
     );
     let _ = render_once(&mut app);
     assert!(
-        !app.settings_modal()
+        app.settings_modal()
             .layout()
             .nav_tabs
             .iter()
             .any(|(t, _)| *t == SettingsTab::Metrics),
-        "Metrics tab must be hidden for non-admin"
+        "Metrics tab must be visible for non-admin"
+    );
+    assert!(
+        app.settings_modal()
+            .layout()
+            .metrics_period_1h_rect
+            .is_none(),
+        "admin period buttons must be hidden for non-admin"
     );
 
     // 2. Admin: Metrics tab is visible right after Admin and emits AdminLoadTelemetry on open.
     let mut admin_snap = base_snapshot(true, UserKind::Registered);
     admin_snap.admin_telemetry_hours = 24;
     app.apply_snapshot(admin_snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .select_tab(SettingsTab::Profile, &admin_snap);
     let _ = render_once(&mut app);
     let nav_tabs = app.settings_modal().layout().nav_tabs.clone();
     let admin_idx = nav_tabs
@@ -1443,13 +1475,20 @@ fn settings_metrics_tab_gating_and_period_refresh_commands() {
     );
     admin_snap.admin_telemetry_loading = false;
 
-    // 4. Losing is_admin while on Metrics immediately switches back to Profile.
+    // 4. Losing is_admin while on Metrics keeps Metrics active (live client block), hiding admin buttons.
     let mut demoted = admin_snap;
     if let Some(me) = demoted.me.as_mut() {
         me.is_admin = false;
     }
     app.apply_snapshot(demoted);
-    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Profile);
+    let _ = render_once(&mut app);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Metrics);
+    assert!(
+        app.settings_modal()
+            .layout()
+            .metrics_period_1h_rect
+            .is_none()
+    );
 }
 
 #[test]
@@ -1549,5 +1588,924 @@ fn settings_audio_dropdowns_include_system_row_and_emit_none() {
             camera: None,
         })),
         "expected long HDMI sink selection, got {actions:?}"
+    );
+}
+
+#[test]
+fn call_panel_filters_left_and_declined_participants() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    let me_id = Uuid::from_u128(1);
+    let joined_id = Uuid::from_u128(2);
+    let ringing_id = Uuid::from_u128(3);
+    let left_id = Uuid::from_u128(4);
+    let declined_id = Uuid::from_u128(5);
+
+    let make_p = |user_id, name: &str, state| CallParticipantView {
+        user_id,
+        display_name: name.to_string(),
+        state,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        speaking: false,
+        local_volume: 1.0,
+        rtt_ms: Some(30),
+        vad_threshold_db: None,
+        mic_gain: None,
+    };
+
+    let p_left = make_p(left_id, "Ушедший", CallParticipantState::Left);
+    let p_declined = make_p(declined_id, "Отклонил", CallParticipantState::Declined);
+    assert!(!is_visible_call_participant(&p_left));
+    assert!(!is_visible_call_participant(&p_declined));
+
+    snap.active_call = Some(ActiveCallState {
+        call_id: Uuid::from_u128(501),
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            make_p(me_id, "Сергей", CallParticipantState::Joined),
+            make_p(joined_id, "Олег", CallParticipantState::Joined),
+            make_p(ringing_id, "Анна", CallParticipantState::Ringing),
+            p_left,
+            p_declined,
+        ],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    let layout = app.call_panel().call_layout();
+    assert_eq!(layout.tile_rects.len(), 3);
+    assert_eq!(layout.volume_btn_rects.len(), 3);
+    assert!(
+        layout
+            .tile_rects
+            .iter()
+            .all(|(uid, _)| *uid != left_id && *uid != declined_id)
+    );
+
+    // Open context menu on Олег, then transition Олег to Left -> context menu auto-closes.
+    let (_, oleg_tile) = layout
+        .tile_rects
+        .iter()
+        .find(|(uid, _)| *uid == joined_id)
+        .copied()
+        .expect("oleg tile");
+    let (ox, oy) = rect_center(oleg_tile);
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: ox,
+        y_dp: oy,
+        modifiers: Modifiers::default(),
+    });
+    assert!(app.call_panel().context_menu.is_some());
+
+    if let Some(call) = snap.active_call.as_mut()
+        && let Some(oleg) = call
+            .participants
+            .iter_mut()
+            .find(|p| p.user_id == joined_id)
+    {
+        oleg.state = CallParticipantState::Left;
+    }
+    app.apply_snapshot(snap);
+    assert!(
+        app.call_panel().context_menu.is_none(),
+        "context menu must close when participant transitions to Left"
+    );
+}
+
+#[test]
+fn call_panel_self_card_volume_emits_mic_gain_and_override_reset() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    let me_id = Uuid::from_u128(1);
+    let call_id = Uuid::from_u128(502);
+    snap.settings.mic_gain = 1.25;
+    snap.remote_audio_override = Some(RemoteAudioOverrideView {
+        call_id,
+        actor_user_id: Uuid::from_u128(99),
+        actor_display_name: "Админ".to_string(),
+        vad_threshold_db: Some(-36.0),
+        mic_gain: Some(1.6),
+    });
+    snap.active_call = Some(ActiveCallState {
+        call_id,
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![CallParticipantView {
+            user_id: me_id,
+            display_name: "Сергей".to_string(),
+            state: CallParticipantState::Joined,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            speaking: false,
+            local_volume: 1.0,
+            rtt_ms: Some(18),
+            vad_threshold_db: Some(-36.0),
+            mic_gain: Some(1.6),
+        }],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let _ = render_once(&mut app);
+
+    // 1. Click self volume pill -> open popover, then click 75% across slider -> emits SetMicGain, NOT SetPeerVolume.
+    let (_, self_vol_btn) = app
+        .call_panel()
+        .call_layout()
+        .volume_btn_rects
+        .iter()
+        .find(|(uid, _)| *uid == me_id)
+        .copied()
+        .expect("self volume button");
+    let (vx, vy) = rect_center(self_vol_btn);
+    let _ = click_at(&mut app, vx, vy);
+    assert!(app.call_panel().volume_popover.is_some());
+    let _ = render_once(&mut app);
+
+    let slider = app
+        .call_panel()
+        .call_layout()
+        .popover_slider_rect
+        .expect("popover slider");
+    let acts = click_at(
+        &mut app,
+        slider.x + slider.w * 0.75,
+        slider.y + slider.h * 0.5,
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::SetPeerVolume { .. }))),
+        "self card volume popover must NEVER emit SetPeerVolume"
+    );
+    let gain = acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::SetMicGain(g)) => Some(*g),
+            _ => None,
+        })
+        .expect("expected SetMicGain command");
+    assert!(
+        (gain - 1.5).abs() <= 0.02,
+        "expected ~1.5 mic gain, got {gain}"
+    );
+
+    // Close popover, then click remote override "Сбросить" -> emits ClearRemoteAudioOverride.
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    let reset_btn = app
+        .call_panel()
+        .call_layout()
+        .remote_override_reset_rect
+        .expect("remote override reset button");
+    let (rx, ry) = rect_center(reset_btn);
+    let reset_acts = click_at(&mut app, rx, ry);
+    assert!(reset_acts.contains(&UiAction::Core(CoreCommand::ClearRemoteAudioOverride)));
+}
+
+#[test]
+fn settings_audio_mic_gain_and_master_output_sliders_emit_commands() {
+    let snap = base_snapshot(false, UserKind::Registered);
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::AudioVideo, &snap);
+    let _ = render_once(&mut app);
+
+    let layout = app.settings_modal().layout().clone();
+    let mic_slider = layout.mic_gain_slider_rect.expect("mic gain slider");
+    let out_slider = layout
+        .master_output_slider_rect
+        .expect("master output slider");
+
+    // Drag mic gain slider to 75% (1.5).
+    let mic_acts = click_at(
+        &mut app,
+        mic_slider.x + mic_slider.w * 0.75,
+        mic_slider.y + mic_slider.h * 0.5,
+    );
+    let mic_gain = mic_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::SetMicGain(g)) => Some(*g),
+            _ => None,
+        })
+        .expect("SetMicGain from audio settings slider");
+    assert!(
+        (mic_gain - 1.5).abs() <= 0.02,
+        "expected ~1.5, got {mic_gain}"
+    );
+
+    // Drag master output slider to 25% (0.5).
+    let out_acts = click_at(
+        &mut app,
+        out_slider.x + out_slider.w * 0.25,
+        out_slider.y + out_slider.h * 0.5,
+    );
+    let out_gain = out_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::Core(CoreCommand::SetMasterOutputVolume(g)) => Some(*g),
+            _ => None,
+        })
+        .expect("SetMasterOutputVolume from audio settings slider");
+    assert!(
+        (out_gain - 0.5).abs() <= 0.02,
+        "expected ~0.5, got {out_gain}"
+    );
+}
+
+#[test]
+fn call_panel_right_click_context_menu_ping_volume_and_admin_controls() {
+    assert_eq!(route_ping_ms(Some(24), Some(38)), Some(62));
+    assert_eq!(route_ping_ms(Some(24), None), None);
+
+    let me_id = Uuid::from_u128(1);
+    let peer_id = Uuid::from_u128(2);
+    let call_id = Uuid::from_u128(503);
+
+    // 1. Non-admin right-clicks peer -> context menu opens, NO admin sliders.
+    let mut non_admin = base_snapshot(false, UserKind::Registered);
+    non_admin.connection_quality.rtt_ms = Some(25);
+    non_admin.active_call = Some(ActiveCallState {
+        call_id,
+        chat_id: Uuid::from_u128(10),
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: me_id,
+                display_name: "Сергей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(25),
+                vad_threshold_db: Some(-42.0),
+                mic_gain: Some(1.0),
+            },
+            CallParticipantView {
+                user_id: peer_id,
+                display_name: "Олег".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(45),
+                vad_threshold_db: Some(-40.0),
+                mic_gain: Some(1.2),
+            },
+        ],
+    });
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(non_admin.clone());
+    let _ = render_once(&mut app);
+
+    let (_, peer_tile) = app
+        .call_panel()
+        .call_layout()
+        .tile_rects
+        .iter()
+        .find(|(uid, _)| *uid == peer_id)
+        .copied()
+        .expect("peer tile");
+    let (px, py) = rect_center(peer_tile);
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: px,
+        y_dp: py,
+        modifiers: Modifiers::default(),
+    });
+    let _ = render_once(&mut app);
+    let menu_layout = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("context menu layout");
+    assert!(menu_layout.volume_slider_rect.is_some());
+    assert!(
+        menu_layout.admin_vad_slider_rect.is_none(),
+        "non-admin must NOT see admin remote mic sliders"
+    );
+    assert!(menu_layout.admin_mic_gain_slider_rect.is_none());
+
+    // 2. Admin right-clicks self -> NO admin sliders; volume slider emits SetMicGain.
+    let mut admin_snap = non_admin;
+    if let Some(me) = admin_snap.me.as_mut() {
+        me.is_admin = true;
+    }
+    app.apply_snapshot(admin_snap);
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    let _ = render_once(&mut app);
+
+    let (_, self_tile) = app
+        .call_panel()
+        .call_layout()
+        .tile_rects
+        .iter()
+        .find(|(uid, _)| *uid == me_id)
+        .copied()
+        .expect("self tile");
+    let (sx, sy) = rect_center(self_tile);
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: sx,
+        y_dp: sy,
+        modifiers: Modifiers::default(),
+    });
+    let _ = render_once(&mut app);
+    let self_menu = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("self context menu layout");
+    assert!(self_menu.admin_vad_slider_rect.is_none());
+    let self_vol_slider = self_menu.volume_slider_rect.expect("self vol slider");
+    let self_acts = click_at(
+        &mut app,
+        self_vol_slider.x + self_vol_slider.w * 0.5,
+        self_vol_slider.y + self_vol_slider.h * 0.5,
+    );
+    assert!(
+        self_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::SetMicGain(_))))
+    );
+
+    // 3. Admin right-clicks Joined peer -> admin sliders visible and emit AdminSetRemoteMic.
+    let _ = app.handle_event(UiInputEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    });
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: px,
+        y_dp: py,
+        modifiers: Modifiers::default(),
+    });
+    let _ = render_once(&mut app);
+    let admin_menu = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("admin context menu layout");
+    let vad_slider = admin_menu.admin_vad_slider_rect.expect("admin VAD slider");
+    let gain_slider = admin_menu
+        .admin_mic_gain_slider_rect
+        .expect("admin mic gain slider");
+
+    let vad_acts = click_at(
+        &mut app,
+        vad_slider.x + vad_slider.w * 0.5,
+        vad_slider.y + vad_slider.h * 0.5,
+    );
+    assert!(vad_acts.iter().any(|a| matches!(
+        a,
+        UiAction::Core(CoreCommand::AdminSetRemoteMic {
+            call_id: cid,
+            target_user_id,
+            vad_threshold_db: Some(db),
+            mic_gain: None,
+        }) if *cid == call_id && *target_user_id == peer_id && (-36.0..=-34.0).contains(db)
+    )));
+
+    let gain_acts = click_at(
+        &mut app,
+        gain_slider.x + gain_slider.w * 0.75,
+        gain_slider.y + gain_slider.h * 0.5,
+    );
+    assert!(gain_acts.iter().any(|a| matches!(
+        a,
+        UiAction::Core(CoreCommand::AdminSetRemoteMic {
+            call_id: cid,
+            target_user_id,
+            vad_threshold_db: None,
+            mic_gain: Some(g),
+        }) if *cid == call_id && *target_user_id == peer_id && (*g - 1.5).abs() <= 0.02
+    )));
+}
+
+#[test]
+fn settings_metrics_tab_renders_live_telemetry_for_non_admin_without_admin_rpc() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    snap.client_log_path = Some("/home/user/.local/share/rudis/logs/client.log".to_string());
+    snap.call_pipeline_telemetry = CallPipelineTelemetry {
+        audio_capture_ms: Some(10.2),
+        audio_encode_ms: Some(3.4),
+        network_rtt_ms: Some(24),
+        video_decode_ms: Some(5.1),
+        video_render_ms: Some(2.3),
+        playout_underrun_events: 2,
+        ..CallPipelineTelemetry::default()
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let init = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Metrics, &snap);
+    assert_eq!(app.settings_modal().active_tab(), SettingsTab::Metrics);
+    assert!(
+        !init
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminLoadTelemetry { .. })))
+    );
+
+    let list = render_once(&mut app);
+    assert!(!list.quads().is_empty());
+    assert!(
+        app.settings_modal()
+            .layout()
+            .metrics_viewport_rect
+            .is_some()
+    );
+    assert!(
+        app.settings_modal()
+            .layout()
+            .metrics_period_1h_rect
+            .is_none()
+    );
+}
+
+#[test]
+fn group_banner_counts_only_joined_participants_and_hides_inactive_calls() {
+    let mut snap = base_snapshot(false, UserKind::Registered);
+    let group_id = Uuid::from_u128(10);
+    let call_id = Uuid::from_u128(601);
+    let now = Utc::now();
+
+    let mk_part = |id: u128, state| CallParticipantDto {
+        user_id: Uuid::from_u128(id),
+        state,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        joined_at: Some(now),
+    };
+
+    // 1. Active group call with 2 Joined + 1 Left + 1 Declined -> banner counts only 2 Joined.
+    snap.active_calls_by_chat.insert(
+        group_id,
+        CallSummaryDto {
+            id: call_id,
+            chat_id: group_id,
+            kind: CallKind::Group,
+            status: CallStatus::Active,
+            started_by: Uuid::from_u128(2),
+            started_at: now,
+            participants: vec![
+                mk_part(2, CallParticipantState::Joined),
+                mk_part(3, CallParticipantState::Joined),
+                mk_part(4, CallParticipantState::Left),
+                mk_part(5, CallParticipantState::Declined),
+            ],
+        },
+    );
+    let summary = rudis_ui::active_group_banner_summary(&snap)
+        .expect("active group call with Joined participants must show banner");
+    assert_eq!(
+        rudis_ui::sidebar_voice::joined_participant_count(summary),
+        2
+    );
+    assert_eq!(
+        rudis_ui::call_panel::group_banner_label(summary),
+        "Идёт групповой звонок · 2 участника"
+    );
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+    assert!(app.call_panel().banner_layout().banner_rect.h > 0.0);
+
+    // 2. Only Left/Declined participants (0 Joined) -> banner must be hidden.
+    if let Some(s) = snap.active_calls_by_chat.get_mut(&group_id) {
+        s.participants = vec![
+            mk_part(4, CallParticipantState::Left),
+            mk_part(5, CallParticipantState::Declined),
+        ];
+    }
+    assert!(rudis_ui::active_group_banner_summary(&snap).is_none());
+    assert_eq!(
+        app.call_panel().desired_top_height_dp(&snap, 800.0, 600.0),
+        0.0
+    );
+
+    // 3. Ended or non-Group call -> banner must be hidden even if participants are Joined.
+    if let Some(s) = snap.active_calls_by_chat.get_mut(&group_id) {
+        s.status = CallStatus::Ended;
+        s.participants = vec![mk_part(2, CallParticipantState::Joined)];
+    }
+    assert!(rudis_ui::active_group_banner_summary(&snap).is_none());
+
+    if let Some(s) = snap.active_calls_by_chat.get_mut(&group_id) {
+        s.kind = CallKind::Dm;
+        s.status = CallStatus::Active;
+    }
+    assert!(rudis_ui::active_group_banner_summary(&snap).is_none());
+}
+
+#[test]
+fn call_overlays_close_on_direct_call_switch_and_guard_admin_drag_release() {
+    let me_id = Uuid::from_u128(1);
+    let peer_id = Uuid::from_u128(2);
+    let call_a = Uuid::from_u128(610);
+    let call_b = Uuid::from_u128(611);
+    let call_c = Uuid::from_u128(612);
+    let group_id = Uuid::from_u128(10);
+
+    let make_call = |call_id, peer_state| ActiveCallState {
+        call_id,
+        chat_id: group_id,
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: Utc::now(),
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: me_id,
+                display_name: "Сергей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(15),
+                vad_threshold_db: Some(-42.0),
+                mic_gain: Some(1.0),
+            },
+            CallParticipantView {
+                user_id: peer_id,
+                display_name: "Олег".to_string(),
+                state: peer_state,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(30),
+                vad_threshold_db: Some(-42.0),
+                mic_gain: Some(1.0),
+            },
+        ],
+    };
+
+    let mut snap = base_snapshot(true, UserKind::Registered);
+    snap.active_call = Some(make_call(call_a, CallParticipantState::Joined));
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // Open admin context menu on peer in call A.
+    let (_, peer_tile) = app
+        .call_panel()
+        .call_layout()
+        .tile_rects
+        .iter()
+        .find(|(uid, _)| *uid == peer_id)
+        .copied()
+        .expect("peer tile");
+    let (px, py) = rect_center(peer_tile);
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: px,
+        y_dp: py,
+        modifiers: Modifiers::default(),
+    });
+    let _ = render_once(&mut app);
+    let menu_layout = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("context menu layout");
+    let vad_slider = menu_layout.admin_vad_slider_rect.expect("admin vad slider");
+    let gain_slider = menu_layout
+        .admin_mic_gain_slider_rect
+        .expect("admin mic gain slider");
+
+    // 1a. Start dragging admin VAD slider, move (throttled draft), revoke admin -> release must NOT emit.
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Pressed,
+        x_dp: vad_slider.x + vad_slider.w * 0.25,
+        y_dp: vad_slider.y + vad_slider.h * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: vad_slider.x + vad_slider.w * 0.85,
+        y_dp: vad_slider.y + vad_slider.h * 0.5,
+    });
+    if let Some(me) = snap.me.as_mut() {
+        me.is_admin = false;
+    }
+    app.apply_snapshot(snap.clone());
+    let release_acts = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: vad_slider.x + vad_slider.w * 0.85,
+        y_dp: vad_slider.y + vad_slider.h * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    assert!(
+        !release_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminSetRemoteMic { .. }))),
+        "revoked admin must not emit AdminSetRemoteMic on release"
+    );
+    assert!(
+        app.call_panel()
+            .context_menu
+            .as_ref()
+            .expect("context menu stays open")
+            .dragging
+            .is_none()
+    );
+
+    // 1b. Re-enable admin, drag mic gain, transition peer to Ringing -> FocusChanged(false) must NOT emit.
+    if let Some(me) = snap.me.as_mut() {
+        me.is_admin = true;
+    }
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+    let _ = app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Pressed,
+        x_dp: gain_slider.x + gain_slider.w * 0.3,
+        y_dp: gain_slider.y + gain_slider.h * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: gain_slider.x + gain_slider.w * 0.9,
+        y_dp: gain_slider.y + gain_slider.h * 0.5,
+    });
+    snap.active_call = Some(make_call(call_a, CallParticipantState::Ringing));
+    app.apply_snapshot(snap.clone());
+    let blur_acts = app.handle_event(UiInputEvent::FocusChanged(false));
+    assert!(
+        !blur_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::Core(CoreCommand::AdminSetRemoteMic { .. }))),
+        "non-Joined target must not emit AdminSetRemoteMic on focus loss"
+    );
+    assert!(
+        app.call_panel()
+            .context_menu
+            .as_ref()
+            .expect("context menu")
+            .dragging
+            .is_none()
+    );
+
+    // 2a. Direct active_call switch call_a -> call_b with same peer_id closes context_menu.
+    assert_eq!(
+        app.call_panel()
+            .context_menu
+            .as_ref()
+            .expect("menu open on call A")
+            .call_id,
+        call_a
+    );
+    snap.active_call = Some(make_call(call_b, CallParticipantState::Joined));
+    app.apply_snapshot(snap.clone());
+    assert!(
+        app.call_panel().context_menu.is_none(),
+        "context menu must close when active_call switches directly to another call_id"
+    );
+
+    // 2b. Direct active_call switch call_b -> call_c with same peer_id closes volume_popover.
+    let _ = render_once(&mut app);
+    let (_, vol_rect) = app
+        .call_panel()
+        .call_layout()
+        .volume_btn_rects
+        .iter()
+        .find(|(uid, _)| *uid == peer_id)
+        .copied()
+        .expect("peer volume button");
+    let (vx, vy) = rect_center(vol_rect);
+    let _ = click_at(&mut app, vx, vy);
+    assert_eq!(
+        app.call_panel()
+            .volume_popover
+            .as_ref()
+            .expect("popover open on call B")
+            .call_id,
+        call_b
+    );
+    snap.active_call = Some(make_call(call_c, CallParticipantState::Joined));
+    app.apply_snapshot(snap);
+    assert!(
+        app.call_panel().volume_popover.is_none(),
+        "volume popover must close when active_call switches directly to another call_id"
+    );
+}
+
+#[test]
+fn call_context_menu_absorbs_mouse_move_and_scroll_inside_menu_rect() {
+    let me_id = Uuid::from_u128(1);
+    let peer_id = Uuid::from_u128(2);
+    let group_id = Uuid::from_u128(10);
+    let call_id = Uuid::from_u128(620);
+    let now = Utc::now();
+
+    let mut snap = base_snapshot(true, UserKind::Registered);
+    snap.messages = (1..=40)
+        .map(|seq| MessageDto {
+            id: Uuid::from_u128(9000 + seq as u128),
+            chat_id: group_id,
+            seq,
+            sender_id: me_id,
+            client_msg_id: Uuid::from_u128(9500 + seq as u128),
+            reply_to_id: None,
+            body: format!("Сообщение #{seq} для проверки прокрутки под контекстным меню"),
+            attachments: vec![],
+            reactions: vec![],
+            created_at: now,
+            edited_at: None,
+            deleted_at: None,
+        })
+        .collect();
+    snap.active_call = Some(ActiveCallState {
+        call_id,
+        chat_id: group_id,
+        kind: CallKind::Group,
+        status: CallStatus::Active,
+        started_at: now,
+        connected: true,
+        reconnecting: false,
+        muted: false,
+        deafened: false,
+        camera_on: false,
+        participants: vec![
+            CallParticipantView {
+                user_id: me_id,
+                display_name: "Сергей".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(15),
+                vad_threshold_db: Some(-42.0),
+                mic_gain: Some(1.0),
+            },
+            CallParticipantView {
+                user_id: peer_id,
+                display_name: "Олег".to_string(),
+                state: CallParticipantState::Joined,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                speaking: false,
+                local_volume: 1.0,
+                rtt_ms: Some(35),
+                vad_threshold_db: Some(-40.0),
+                mic_gain: Some(1.1),
+            },
+        ],
+    });
+
+    // Use a compact height (520dp) so the 248dp admin context menu extends over chat_feed.
+    let vp = Viewport::new(1000, 520, 1.0);
+    let mut app = UiApp::new();
+    app.apply_snapshot(snap);
+    let render_compact = |app: &mut UiApp| {
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut list = DrawList::new();
+        app.render(&mut list, &mut ts, &mut icons, vp);
+    };
+    render_compact(&mut app);
+
+    let max_scroll = app.chat_feed().scroll.max_scroll_dp();
+    assert!(
+        max_scroll > 50.0,
+        "expected scrollable chat feed, got max_scroll={max_scroll}"
+    );
+    let mid_scroll = max_scroll * 0.5;
+    app.chat_feed_mut().scroll.jump_to(mid_scroll);
+
+    // Open admin context menu anchored near bottom of call panel so it overlaps chat_feed.
+    let panel_rect = app.call_panel().call_layout().panel_rect;
+    app.call_panel_mut()
+        .open_context_menu(peer_id, (panel_rect.x + 24.0, panel_rect.bottom() - 40.0));
+    render_compact(&mut app);
+
+    let menu_rect = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("context menu layout")
+        .menu_rect;
+    let feed_rect = app.chat_feed().layout().feed_viewport_rect;
+    let overlap_x = menu_rect.x + menu_rect.w * 0.5;
+    let overlap_y = menu_rect.bottom() - 6.0;
+    assert!(
+        overlap_y >= feed_rect.y && overlap_y < feed_rect.bottom(),
+        "expected context menu ({menu_rect:?}) to overlap chat feed ({feed_rect:?})"
+    );
+    assert!(
+        app.call_panel()
+            .context_menu
+            .as_ref()
+            .expect("menu")
+            .dragging
+            .is_none()
+    );
+
+    // 1. Scroll inside menu_rect (even over chat_feed) must be absorbed and NOT scroll chat_feed.
+    let _ = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: -40.0,
+        x_dp: overlap_x,
+        y_dp: overlap_y,
+    });
+    assert!(
+        (app.chat_feed().scroll.target_dp() - mid_scroll).abs() < 0.01,
+        "scroll inside context menu leaked to chat_feed"
+    );
+
+    // 2. MouseMove inside menu_rect must be absorbed and must not activate panel divider cursor.
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: app.sidebar_width_dp(),
+        y_dp: feed_rect.bottom() - 20.0,
+    });
+    assert_eq!(app.desired_cursor(), rudis_ui::UiCursor::EwResize);
+
+    let _ = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: overlap_x,
+        y_dp: overlap_y,
+    });
+    render_compact(&mut app);
+    assert_ne!(
+        app.desired_cursor(),
+        rudis_ui::UiCursor::EwResize,
+        "MouseMove inside context menu must not keep divider resize hover"
+    );
+
+    // 3. Control check: Scroll in chat_feed outside menu_rect DOES scroll chat_feed.
+    let outside_x = (menu_rect.right() + 40.0).min(feed_rect.right() - 20.0);
+    let outside_y = feed_rect.bottom() - 20.0;
+    let _ = app.handle_event(UiInputEvent::Scroll {
+        delta_x_dp: 0.0,
+        delta_y_dp: -40.0,
+        x_dp: outside_x,
+        y_dp: outside_y,
+    });
+    assert!(
+        app.chat_feed().scroll.target_dp() < mid_scroll - 10.0,
+        "scroll outside context menu should still scroll chat_feed"
     );
 }

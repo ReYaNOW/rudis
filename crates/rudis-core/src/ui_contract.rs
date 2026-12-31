@@ -16,7 +16,7 @@ use rudis_proto::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::traits::{DeviceId, MediaDevice, VoiceMode};
+use crate::traits::{CallPipelineTelemetry, DeviceId, MediaDevice, VoiceMode};
 
 /// High-level authentication lifecycle phase rendered by the UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +113,19 @@ pub struct CallParticipantView {
     pub camera_on: bool,
     pub speaking: bool,
     pub local_volume: f32,
+    pub rtt_ms: Option<u32>,
+    pub vad_threshold_db: Option<f32>,
+    pub mic_gain: Option<f32>,
+}
+
+/// Active temporary remote audio override applied by a server administrator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAudioOverrideView {
+    pub call_id: Uuid,
+    pub actor_user_id: Uuid,
+    pub actor_display_name: String,
+    pub vad_threshold_db: Option<f32>,
+    pub mic_gain: Option<f32>,
 }
 
 /// State of the single active voice/video call joined by this client.
@@ -149,6 +162,10 @@ fn default_telemetry_enabled() -> bool {
     true
 }
 
+fn default_unit_gain() -> f32 {
+    1.0
+}
+
 /// Live media transport telemetry for the active call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionQuality {
@@ -180,6 +197,10 @@ pub struct ClientSettingsView {
     pub recent_emojis: Vec<String>,
     #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
+    #[serde(default = "default_unit_gain")]
+    pub mic_gain: f32,
+    #[serde(default = "default_unit_gain")]
+    pub master_output_volume: f32,
 }
 
 impl Default for ClientSettingsView {
@@ -199,6 +220,8 @@ impl Default for ClientSettingsView {
             members_width_dp: None,
             recent_emojis: Vec::new(),
             telemetry_enabled: true,
+            mic_gain: 1.0,
+            master_output_volume: 1.0,
         }
     }
 }
@@ -292,6 +315,9 @@ pub struct AppStateSnapshot {
     pub local_deafened: bool,
     pub local_mic_level: f32,
     pub connection_quality: ConnectionQuality,
+    pub call_pipeline_telemetry: CallPipelineTelemetry,
+    pub client_log_path: Option<String>,
+    pub remote_audio_override: Option<RemoteAudioOverrideView>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
     pub camera_preview_active: bool,
@@ -353,6 +379,9 @@ impl Default for AppStateSnapshot {
             local_deafened: false,
             local_mic_level: 0.0,
             connection_quality: ConnectionQuality::default(),
+            call_pipeline_telemetry: CallPipelineTelemetry::default(),
+            client_log_path: None,
+            remote_audio_override: None,
             livekit_degraded: false,
             mic_test_active: false,
             camera_preview_active: false,
@@ -577,10 +606,19 @@ pub enum CoreCommand {
     SetVoiceMode(VoiceMode),
     SetVadThreshold(f32),
     SetPttActive(bool),
+    SetMicGain(f32),
+    SetMasterOutputVolume(f32),
     SetPeerVolume {
         user_id: Uuid,
         gain: f32,
     },
+    AdminSetRemoteMic {
+        call_id: Uuid,
+        target_user_id: Uuid,
+        vad_threshold_db: Option<f32>,
+        mic_gain: Option<f32>,
+    },
+    ClearRemoteAudioOverride,
     RefreshDevices,
     SelectDevices {
         audio_in: Option<DeviceId>,

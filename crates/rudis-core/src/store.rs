@@ -18,11 +18,12 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::http_client::{HttpClient, SessionTokens};
-use crate::traits::{SecretStore, StateStorage, StorageError};
+use crate::traits::{CallPipelineTelemetry, SecretStore, StateStorage, StorageError};
 use crate::ui_contract::{
-    ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, ChatSummaryView,
-    ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS, GifPreviewState,
-    IncomingCallState, OutboxItemView, OutboxStatus, UpdateUiState, WsConnectionState,
+    ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
+    ChatSummaryView, ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS,
+    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, RemoteAudioOverrideView,
+    UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -42,9 +43,20 @@ pub const MAX_LINK_PREVIEW_CACHE_ENTRIES: usize = 256;
 pub const SESSION_SECRET_KEY: &str = "rudis_session_v1";
 /// Time-to-live for incoming typing indicators before they expire automatically.
 pub const TYPING_TTL: Duration = Duration::from_secs(5);
+/// Time-to-live for per-peer call RTT telemetry before it expires to `None`.
+pub const PEER_TELEMETRY_TTL: Duration = Duration::from_secs(6);
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
 pub const SECRET_STORE_WARNING: &str =
     "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска";
+
+/// Cached per-peer call telemetry reported over WebSocket or updated optimistically by an admin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerTelemetryEntry {
+    pub rtt_ms: Option<u32>,
+    pub vad_threshold_db: Option<f32>,
+    pub mic_gain: Option<f32>,
+    pub updated_at: Instant,
+}
 
 /// Persisted refresh session blob saved inside [`SecretStore`] (never written to [`StateStorage`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +498,10 @@ pub struct AppState {
     pub local_deafened: bool,
     pub local_mic_level: f32,
     pub connection_quality: ConnectionQuality,
+    pub call_pipeline_telemetry: CallPipelineTelemetry,
+    pub client_log_path: Option<String>,
+    pub remote_audio_override: Option<RemoteAudioOverrideView>,
+    pub peer_telemetry: HashMap<Uuid, PeerTelemetryEntry>,
     pub livekit_degraded: bool,
     pub mic_test_active: bool,
     pub camera_preview_active: bool,
@@ -559,6 +575,10 @@ impl AppState {
             local_deafened: false,
             local_mic_level: 0.0,
             connection_quality: ConnectionQuality::default(),
+            call_pipeline_telemetry: CallPipelineTelemetry::default(),
+            client_log_path: None,
+            remote_audio_override: None,
+            peer_telemetry: HashMap::new(),
             livekit_degraded: false,
             mic_test_active: false,
             camera_preview_active: false,
@@ -700,6 +720,9 @@ impl AppState {
         self.incoming_call = None;
         self.local_muted = false;
         self.local_deafened = false;
+        self.call_pipeline_telemetry = CallPipelineTelemetry::default();
+        self.remote_audio_override = None;
+        self.peer_telemetry.clear();
         self.admin_overview = None;
         self.admin_telemetry = None;
         self.admin_telemetry_loading = false;
@@ -1226,7 +1249,9 @@ impl AppState {
             }
             ServerWsFrame::HelloAck { .. }
             | ServerWsFrame::Pong { .. }
-            | ServerWsFrame::SessionRevoked { .. } => {}
+            | ServerWsFrame::SessionRevoked { .. }
+            | ServerWsFrame::CallPeerTelemetry { .. }
+            | ServerWsFrame::CallRemoteAudioControl { .. } => {}
         }
     }
 
@@ -1314,9 +1339,160 @@ impl AppState {
             .unwrap_or_else(|| "Пользователь".to_string())
     }
 
+    /// Returns the effective local VAD threshold (remote admin override if active, else saved setting).
+    #[must_use]
+    pub fn effective_vad_threshold_db(&self) -> f32 {
+        let raw = self
+            .remote_audio_override
+            .as_ref()
+            .and_then(|ov| ov.vad_threshold_db)
+            .unwrap_or(self.settings.vad_threshold);
+        crate::call_fsm::sanitize_vad_threshold(raw)
+    }
+
+    /// Returns the effective local microphone gain (remote admin override if active, else saved setting).
+    #[must_use]
+    pub fn effective_mic_gain(&self) -> f32 {
+        let raw = self
+            .remote_audio_override
+            .as_ref()
+            .and_then(|ov| ov.mic_gain)
+            .unwrap_or(self.settings.mic_gain);
+        crate::call_fsm::sanitize_audio_gain(raw)
+    }
+
+    /// Populates `rtt_ms`, `vad_threshold_db`, `mic_gain` (and own `local_volume`) on `participants`
+    /// using current local state and [`PEER_TELEMETRY_TTL`]-checked peer telemetry.
+    pub fn apply_peer_telemetry_to_participants(
+        &self,
+        participants: &mut [CallParticipantView],
+        now: Instant,
+    ) {
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let local_rtt = self.connection_quality.rtt_ms;
+        let eff_vad = self.effective_vad_threshold_db();
+        let eff_gain = self.effective_mic_gain();
+        apply_telemetry_to_participants_inner(
+            my_id,
+            local_rtt,
+            eff_vad,
+            eff_gain,
+            &self.peer_telemetry,
+            participants,
+            now,
+        );
+    }
+
+    /// Refreshes telemetry fields on `self.active_call.participants` in place.
+    pub fn refresh_active_call_participant_telemetry(&mut self, now: Instant) {
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let local_rtt = self.connection_quality.rtt_ms;
+        let eff_vad = self.effective_vad_threshold_db();
+        let eff_gain = self.effective_mic_gain();
+        if let Some(active) = self.active_call.as_mut() {
+            apply_telemetry_to_participants_inner(
+                my_id,
+                local_rtt,
+                eff_vad,
+                eff_gain,
+                &self.peer_telemetry,
+                &mut active.participants,
+                now,
+            );
+        }
+    }
+
+    /// Records per-peer telemetry received over WebSocket at `now` and refreshes active call views.
+    pub fn record_peer_telemetry_at(
+        &mut self,
+        user_id: Uuid,
+        rtt_ms: Option<u32>,
+        vad_threshold_db: Option<f32>,
+        mic_gain: Option<f32>,
+        now: Instant,
+    ) {
+        self.peer_telemetry.insert(
+            user_id,
+            PeerTelemetryEntry {
+                rtt_ms,
+                vad_threshold_db,
+                mic_gain,
+                updated_at: now,
+            },
+        );
+        self.refresh_active_call_participant_telemetry(now);
+        self.bump_revision();
+    }
+
+    /// Optimistically updates a peer's `vad_threshold_db`/`mic_gain` after an admin audio-control call.
+    pub fn apply_admin_remote_audio_optimistic(
+        &mut self,
+        target_user_id: Uuid,
+        vad_threshold_db: Option<f32>,
+        mic_gain: Option<f32>,
+        now: Instant,
+    ) {
+        let entry = self
+            .peer_telemetry
+            .entry(target_user_id)
+            .or_insert(PeerTelemetryEntry {
+                rtt_ms: None,
+                vad_threshold_db: None,
+                mic_gain: None,
+                updated_at: now,
+            });
+        if let Some(vad) = vad_threshold_db {
+            entry.vad_threshold_db = Some(vad);
+        }
+        if let Some(gain) = mic_gain {
+            entry.mic_gain = Some(gain);
+        }
+        self.refresh_active_call_participant_telemetry(now);
+        self.bump_revision();
+    }
+
+    /// Clears stale peer `rtt_ms` entries older than [`PEER_TELEMETRY_TTL`].
+    /// Returns `true` if any peer RTT expired.
+    pub fn prune_expired_peer_rtt(&mut self, now: Instant) -> bool {
+        let mut expired = false;
+        for entry in self.peer_telemetry.values_mut() {
+            if entry.rtt_ms.is_some()
+                && now.saturating_duration_since(entry.updated_at) > PEER_TELEMETRY_TTL
+            {
+                entry.rtt_ms = None;
+                expired = true;
+            }
+        }
+        if expired {
+            self.refresh_active_call_participant_telemetry(now);
+            self.bump_revision();
+        }
+        expired
+    }
+
+    /// Returns the earliest [`Instant`] at which a peer RTT entry will expire past [`PEER_TELEMETRY_TTL`].
+    #[must_use]
+    pub fn next_peer_rtt_expiry(&self) -> Option<Instant> {
+        self.active_call.as_ref()?;
+        self.peer_telemetry
+            .values()
+            .filter(|entry| entry.rtt_ms.is_some())
+            .map(|entry| entry.updated_at)
+            .min()
+            .and_then(|earliest| {
+                earliest.checked_add(PEER_TELEMETRY_TTL + Duration::from_millis(1))
+            })
+    }
+
     /// Builds an immutable [`AppStateSnapshot`] for `rudis-ui`.
     #[must_use]
     pub fn snapshot(&self) -> AppStateSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    /// Builds an immutable [`AppStateSnapshot`] evaluated at monotonic timestamp `now` (for testing).
+    #[must_use]
+    pub fn snapshot_at(&self, now: Instant) -> AppStateSnapshot {
         let chats: Vec<ChatSummaryView> = self
             .chat_order
             .iter()
@@ -1340,7 +1516,6 @@ impl AppState {
             .filter(|o| self.selected_chat_id.is_none_or(|id| o.chat_id == id))
             .map(OutboxEntry::to_view)
             .collect();
-        let now = Instant::now();
         let my_id = self.me.as_ref().map(|u| u.id);
         let mut typing_users: HashMap<Uuid, Vec<String>> = HashMap::new();
         for (&chat_id, users) in &self.typing_by_chat {
@@ -1355,6 +1530,10 @@ impl AppState {
                 names.sort();
                 typing_users.insert(chat_id, names);
             }
+        }
+        let mut active_call = self.active_call.clone();
+        if let Some(active) = active_call.as_mut() {
+            self.apply_peer_telemetry_to_participants(&mut active.participants, now);
         }
 
         AppStateSnapshot {
@@ -1382,12 +1561,15 @@ impl AppState {
             attachment_states: self.attachment_states.clone(),
             link_previews: self.link_previews.clone(),
             active_calls_by_chat: self.active_calls_by_chat.clone(),
-            active_call: self.active_call.clone(),
+            active_call,
             incoming_call: self.incoming_call.clone(),
             local_muted: self.local_muted,
             local_deafened: self.local_deafened,
             local_mic_level: self.local_mic_level,
             connection_quality: self.connection_quality.clone(),
+            call_pipeline_telemetry: self.call_pipeline_telemetry.clone(),
+            client_log_path: self.client_log_path.clone(),
+            remote_audio_override: self.remote_audio_override.clone(),
             livekit_degraded: self.livekit_degraded,
             mic_test_active: self.mic_test_active,
             camera_preview_active: self.camera_preview_active,
@@ -1624,6 +1806,34 @@ fn format_last_message_preview(
         format!("{name}: {content}")
     } else {
         content
+    }
+}
+
+fn apply_telemetry_to_participants_inner(
+    my_id: Option<Uuid>,
+    local_rtt: Option<u32>,
+    effective_vad_db: f32,
+    effective_mic_gain: f32,
+    peer_telemetry: &HashMap<Uuid, PeerTelemetryEntry>,
+    participants: &mut [CallParticipantView],
+    now: Instant,
+) {
+    for participant in participants {
+        if my_id == Some(participant.user_id) {
+            participant.rtt_ms = local_rtt;
+            participant.vad_threshold_db = Some(effective_vad_db);
+            participant.mic_gain = Some(effective_mic_gain);
+            participant.local_volume = effective_mic_gain;
+        } else if let Some(entry) = peer_telemetry.get(&participant.user_id) {
+            let fresh = now.saturating_duration_since(entry.updated_at) <= PEER_TELEMETRY_TTL;
+            participant.rtt_ms = if fresh { entry.rtt_ms } else { None };
+            participant.vad_threshold_db = entry.vad_threshold_db;
+            participant.mic_gain = entry.mic_gain;
+        } else {
+            participant.rtt_ms = None;
+            participant.vad_threshold_db = None;
+            participant.mic_gain = None;
+        }
     }
 }
 

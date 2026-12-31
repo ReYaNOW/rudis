@@ -9,14 +9,15 @@ use chrono::{DateTime, Utc};
 use rudis_proto::{
     ApiError, CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus,
     CallSummaryDto, CallTokenResponse, ChatKind, ErrorCode, ServerWsFrame, StartCallRequest,
-    StartCallResponse, UpdateCallStateRequest,
+    StartCallResponse, UpdateCallStateRequest, UpdateRemoteAudioRequest, UpdateRemoteAudioResponse,
+    mic_gain_permille_to_f32, mic_gain_to_permille, vad_db_to_tenths, vad_tenths_to_db,
 };
 use serde::de::DeserializeOwned;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{ApiJson, AppError, AuthUser};
+use crate::auth::{AdminUser, ApiJson, AppError, AuthUser};
 pub use crate::calls_reconciler::{
     CALL_ACTIVE_GRACE_SECS, CALL_RECONCILE_INTERVAL, CALL_RINGING_TIMEOUT_SECS, ReconcileReport,
     reconcile_calls_once, should_evict_missing_participant, spawn_call_reconciler,
@@ -908,6 +909,178 @@ pub async fn update_call_state(
     Ok(Json(call))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ValidatedRemoteAudio {
+    pub vad_threshold_db_tenths: Option<i16>,
+    pub normalized_vad_db: Option<f32>,
+    pub mic_gain_permille: Option<u16>,
+    pub normalized_mic_gain: Option<f32>,
+}
+
+pub(crate) fn validate_remote_audio_request(
+    actor_user_id: Uuid,
+    target_user_id: Uuid,
+    req: &UpdateRemoteAudioRequest,
+) -> Result<ValidatedRemoteAudio, AppError> {
+    if target_user_id == actor_user_id {
+        return Err(AppError::new(
+            ErrorCode::BadRequest,
+            "cannot remotely control own audio",
+        ));
+    }
+
+    if req.vad_threshold_db.is_none() && req.mic_gain.is_none() {
+        return Err(AppError::new(
+            ErrorCode::BadRequest,
+            "at least one of vad_threshold_db or mic_gain must be provided",
+        ));
+    }
+
+    let (vad_threshold_db_tenths, normalized_vad_db) = match req.vad_threshold_db {
+        Some(db) => {
+            let tenths = vad_db_to_tenths(db).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::BadRequest,
+                    "vad_threshold_db must be a finite number in -60.0..=-10.0",
+                )
+            })?;
+            let normalized = vad_tenths_to_db(tenths).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::BadRequest,
+                    "vad_threshold_db must be a finite number in -60.0..=-10.0",
+                )
+            })?;
+            (Some(tenths), Some(normalized))
+        }
+        None => (None, None),
+    };
+
+    let (mic_gain_permille, normalized_mic_gain) = match req.mic_gain {
+        Some(gain) => {
+            let permille = mic_gain_to_permille(gain).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::BadRequest,
+                    "mic_gain must be a finite number in 0.0..=2.0",
+                )
+            })?;
+            let normalized = mic_gain_permille_to_f32(permille).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::BadRequest,
+                    "mic_gain must be a finite number in 0.0..=2.0",
+                )
+            })?;
+            (Some(permille), Some(normalized))
+        }
+        None => (None, None),
+    };
+
+    Ok(ValidatedRemoteAudio {
+        vad_threshold_db_tenths,
+        normalized_vad_db,
+        mic_gain_permille,
+        normalized_mic_gain,
+    })
+}
+
+/// `POST /api/v1/calls/{call_id}/participants/{user_id}/audio-control` — allows a server admin
+/// joined in an active call to remotely adjust another joined participant's VAD threshold
+/// and/or microphone input gain.
+pub async fn update_remote_audio(
+    State(state): State<AppState>,
+    AdminUser(actor): AdminUser,
+    Path((call_id, target_user_id)): Path<(Uuid, Uuid)>,
+    ApiJson(req): ApiJson<UpdateRemoteAudioRequest>,
+) -> Result<Json<UpdateRemoteAudioResponse>, AppError> {
+    state
+        .rate_limiter
+        .check_remote_audio_control(actor.user_id, target_user_id)?;
+
+    let validated = validate_remote_audio_request(actor.user_id, target_user_id, &req)?;
+
+    let mut tx = state.pool.begin().await?;
+    let call_row = sqlx::query("SELECT chat_id, status FROM calls WHERE id = $1 FOR UPDATE")
+        .bind(call_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
+
+    let chat_id: Uuid = call_row.try_get("chat_id")?;
+    let status = parse_call_status(&call_row.try_get::<String, _>("status")?);
+    if status != CallStatus::Active {
+        return Err(AppError::new(
+            ErrorCode::CallNotActive,
+            "call is not active",
+        ));
+    }
+
+    let _ = require_active_member(&mut tx, chat_id, actor.user_id).await?;
+    let _ = require_active_member(&mut tx, chat_id, target_user_id).await?;
+    verify_joined_session(&mut tx, call_id, actor.user_id, actor.session_id).await?;
+
+    let target_row = sqlx::query(
+        "SELECT state, session_id \
+         FROM call_participants \
+         WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(call_id)
+    .bind(target_user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        AppError::new(
+            ErrorCode::Conflict,
+            "target participant is not joined in this call",
+        )
+    })?;
+
+    let target_state = parse_participant_state(&target_row.try_get::<String, _>("state")?);
+    let target_session_id: Option<Uuid> = target_row.try_get("session_id")?;
+    let target_session_id = match (target_state, target_session_id) {
+        (CallParticipantState::Joined, Some(sid)) => sid,
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "target participant is not joined in this call",
+            ));
+        }
+    };
+
+    tx.commit().await?;
+
+    deliver_remote_audio_control(
+        &state.ws_hub,
+        target_session_id,
+        ServerWsFrame::CallRemoteAudioControl {
+            call_id,
+            actor_user_id: actor.user_id,
+            target_user_id,
+            vad_threshold_db_tenths: validated.vad_threshold_db_tenths,
+            mic_gain_permille: validated.mic_gain_permille,
+        },
+    )?;
+
+    Ok(Json(UpdateRemoteAudioResponse {
+        call_id,
+        target_user_id,
+        vad_threshold_db: validated.normalized_vad_db,
+        mic_gain: validated.normalized_mic_gain,
+    }))
+}
+
+fn deliver_remote_audio_control(
+    ws_hub: &crate::ws_hub::WsHub,
+    target_session_id: Uuid,
+    frame: ServerWsFrame,
+) -> Result<(), AppError> {
+    if !ws_hub.send_to_session_best_effort(target_session_id, true, frame) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "target participant session is not reachable for remote audio control",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/calls/{call_id}/leave` — leaves an active call or cancels a ringing DM call.
 pub async fn leave_call(
     State(state): State<AppState>,
@@ -1292,5 +1465,118 @@ mod tests {
         assert!(!should_end_call(CallKind::Group, CallStatus::Active, 2));
         assert!(!should_end_call(CallKind::Group, CallStatus::Active, 1));
         assert!(should_end_call(CallKind::Group, CallStatus::Active, 0));
+    }
+
+    #[test]
+    fn validate_remote_audio_request_rejects_invalid_and_normalizes_valid_inputs() {
+        let actor = Uuid::new_v4();
+        let target = Uuid::new_v4();
+
+        let assert_bad_request = |a: Uuid, t: Uuid, req: UpdateRemoteAudioRequest| {
+            let err = validate_remote_audio_request(a, t, &req).unwrap_err();
+            assert_eq!(err.0.code, ErrorCode::BadRequest);
+        };
+
+        // Self-target.
+        assert_bad_request(
+            actor,
+            actor,
+            UpdateRemoteAudioRequest {
+                vad_threshold_db: Some(-35.0),
+                mic_gain: Some(1.0),
+            },
+        );
+        // Both None.
+        assert_bad_request(
+            actor,
+            target,
+            UpdateRemoteAudioRequest {
+                vad_threshold_db: None,
+                mic_gain: None,
+            },
+        );
+        // Non-finite and out-of-range VAD values.
+        for bad_vad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -61.0, -9.0] {
+            assert_bad_request(
+                actor,
+                target,
+                UpdateRemoteAudioRequest {
+                    vad_threshold_db: Some(bad_vad),
+                    mic_gain: None,
+                },
+            );
+        }
+        // Non-finite and out-of-range mic gain values.
+        for bad_gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 2.1] {
+            assert_bad_request(
+                actor,
+                target,
+                UpdateRemoteAudioRequest {
+                    vad_threshold_db: None,
+                    mic_gain: Some(bad_gain),
+                },
+            );
+        }
+
+        // Valid normalized values (both fields).
+        let valid_both = validate_remote_audio_request(
+            actor,
+            target,
+            &UpdateRemoteAudioRequest {
+                vad_threshold_db: Some(-35.54),
+                mic_gain: Some(1.2504),
+            },
+        )
+        .unwrap();
+        assert_eq!(valid_both.vad_threshold_db_tenths, Some(-355));
+        assert_eq!(valid_both.normalized_vad_db, Some(-35.5));
+        assert_eq!(valid_both.mic_gain_permille, Some(1250));
+        assert_eq!(valid_both.normalized_mic_gain, Some(1.25));
+
+        // Valid single-field requests at boundaries.
+        let valid_vad_only = validate_remote_audio_request(
+            actor,
+            target,
+            &UpdateRemoteAudioRequest {
+                vad_threshold_db: Some(-60.0),
+                mic_gain: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(valid_vad_only.vad_threshold_db_tenths, Some(-600));
+        assert_eq!(valid_vad_only.normalized_vad_db, Some(-60.0));
+        assert_eq!(valid_vad_only.mic_gain_permille, None);
+        assert_eq!(valid_vad_only.normalized_mic_gain, None);
+
+        let valid_gain_only = validate_remote_audio_request(
+            actor,
+            target,
+            &UpdateRemoteAudioRequest {
+                vad_threshold_db: None,
+                mic_gain: Some(2.0),
+            },
+        )
+        .unwrap();
+        assert_eq!(valid_gain_only.vad_threshold_db_tenths, None);
+        assert_eq!(valid_gain_only.normalized_vad_db, None);
+        assert_eq!(valid_gain_only.mic_gain_permille, Some(2000));
+        assert_eq!(valid_gain_only.normalized_mic_gain, Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn deliver_remote_audio_control_returns_conflict_when_session_unreachable() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = crate::ws_hub::WsHub::new(pool);
+        let frame = ServerWsFrame::CallRemoteAudioControl {
+            call_id: Uuid::new_v4(),
+            actor_user_id: Uuid::new_v4(),
+            target_user_id: Uuid::new_v4(),
+            vad_threshold_db_tenths: Some(-350),
+            mic_gain_permille: Some(1200),
+        };
+        let err = deliver_remote_audio_control(&hub, Uuid::new_v4(), frame).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::Conflict);
     }
 }

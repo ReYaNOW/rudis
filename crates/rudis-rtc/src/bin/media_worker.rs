@@ -6,6 +6,8 @@
 
 #[path = "media_worker/audio_io.rs"]
 mod audio_io;
+#[path = "media_worker/logging.rs"]
+mod logging;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
@@ -23,25 +25,27 @@ use livekit::prelude::{
 };
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
-use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
 use livekit::webrtc::native::apm::AudioProcessingModule;
 use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use nokhwa::pixel_format::RgbFormat;
-use rudis_core::traits::{DeviceId, VideoSlot, VoiceMode};
+use rudis_core::traits::{CallPipelineTelemetry, DeviceId, VideoSlot, VoiceMode};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use rudis_rtc::audio::{
-    FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain, compute_rms_and_db,
+    AudioIoMetrics, FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain,
 };
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
     decode_json_line, encode_json_line,
 };
-use rudis_rtc::stats::{InboundLossTracker, extract_webrtc_quality, update_active_speakers};
+use rudis_rtc::stats::{
+    InboundLossTracker, PipelineStatsTracker, extract_webrtc_quality, update_active_speakers,
+};
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
     MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, i420_to_premul_rgba, open_camera_720p,
@@ -50,11 +54,13 @@ use rudis_rtc::video::{
 
 use self::audio_io::{
     AudioSwitchKind, AudioSwitchOutcome, AudioSwitchTracker, discard_audio_switch_outcome,
-    spawn_audio_capture_thread, spawn_audio_playout_thread,
+    pump_remote_audio_stream, spawn_audio_capture_thread, spawn_audio_playout_thread,
 };
 
-const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
-const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 15;
+const TARGET_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 3;
+const MAX_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 8;
+const TARGET_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
+const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 6;
 const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
 const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
@@ -64,11 +70,15 @@ const SYNTHETIC_CAMERA_WIDTH: u32 = 320;
 const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 30;
+const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 4;
 
 struct SharedAudioState {
     voice_gate: VoiceGate,
     mic_muted: bool,
     deafened: bool,
+    input_gain: f32,
+    master_output_volume: f32,
     peer_volumes: HashMap<Uuid, f32>,
     peer_queues: HashMap<Uuid, VecDeque<i16>>,
     apm: AudioProcessingModule,
@@ -77,13 +87,21 @@ struct SharedAudioState {
 }
 
 impl SharedAudioState {
-    fn new(voice_mode: VoiceMode, mic_muted: bool, deafened: bool) -> Self {
+    fn new(
+        voice_mode: VoiceMode,
+        mic_muted: bool,
+        deafened: bool,
+        input_gain: f32,
+        master_output_volume: f32,
+    ) -> Self {
         let mut apm = AudioProcessingModule::new(true, true, true, true);
         let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
         Self {
             voice_gate: VoiceGate::new(voice_mode),
             mic_muted: mic_muted || deafened,
             deafened,
+            input_gain: clamp_peer_gain(input_gain),
+            master_output_volume: clamp_peer_gain(master_output_volume),
             peer_volumes: HashMap::new(),
             peer_queues: HashMap::new(),
             apm,
@@ -126,6 +144,7 @@ struct ActiveCall {
     audio_source: Option<NativeAudioSource>,
     active_speakers: HashSet<Uuid>,
     audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_metrics: Arc<AudioIoMetrics>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
     capture_stop_flag: Arc<AtomicBool>,
     playout_stop_flag: Arc<AtomicBool>,
@@ -138,6 +157,7 @@ struct ActiveCall {
     last_quality_transport: String,
     last_quality: Option<(u32, u32, f32)>,
     inbound_loss_tracker: InboundLossTracker,
+    pipeline_stats_tracker: PipelineStatsTracker,
 }
 
 impl ActiveCall {
@@ -173,6 +193,8 @@ impl ActiveCall {
         self.last_quality_transport.clear();
         self.last_quality = None;
         self.inbound_loss_tracker.reset();
+        self.pipeline_stats_tracker.reset();
+        self.audio_metrics.reset();
         if let Ok(mut state) = self.audio_state.lock() {
             state.peer_queues.clear();
         }
@@ -202,6 +224,7 @@ impl ActiveCall {
         let stop_for_task = Arc::clone(&stop_flag);
         let activate_for_task = Arc::clone(&activate_flag);
         let audio_state = Arc::clone(&self.audio_state);
+        let audio_metrics = Arc::clone(&self.audio_metrics);
         let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let result = if stop_for_task.load(Ordering::Acquire) {
@@ -211,6 +234,7 @@ impl ActiveCall {
                     device_id.clone(),
                     audio_source,
                     audio_state,
+                    audio_metrics,
                     Arc::clone(&stop_for_task),
                     Arc::clone(&activate_for_task),
                     rt_handle,
@@ -242,6 +266,7 @@ impl ActiveCall {
         let stop_for_task = Arc::clone(&stop_flag);
         let activate_for_task = Arc::clone(&activate_flag);
         let audio_state = Arc::clone(&self.audio_state);
+        let audio_metrics = Arc::clone(&self.audio_metrics);
         tokio::task::spawn_blocking(move || {
             let result = if stop_for_task.load(Ordering::Acquire) {
                 Err("superseded before open".to_string())
@@ -249,6 +274,7 @@ impl ActiveCall {
                 spawn_audio_playout_thread(
                     device_id.clone(),
                     audio_state,
+                    audio_metrics,
                     Arc::clone(&stop_for_task),
                     Arc::clone(&activate_for_task),
                 )
@@ -338,19 +364,23 @@ impl ActiveCall {
 
     async fn reconnect(&mut self) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
         self.teardown_room_streams().await;
-        let connected = connect_and_publish(
-            &self.url,
-            &self.latest_token,
-            self.audio_in.clone(),
-            self.camera_enabled,
-            self.camera_device.clone(),
-            Arc::clone(&self.audio_state),
-            Arc::clone(&self.shm_writer),
-        )
+        let connected = connect_and_publish(ConnectConfig {
+            url: &self.url,
+            token: &self.latest_token,
+            audio_in: self.audio_in.clone(),
+            camera_enabled: self.camera_enabled,
+            camera_device: self.camera_device.clone(),
+            audio_state: Arc::clone(&self.audio_state),
+            audio_metrics: Arc::clone(&self.audio_metrics),
+            shm_writer: Arc::clone(&self.shm_writer),
+        })
         .await?;
-        let (playout_stop_flag, playout_thread) =
-            open_initial_playout_thread(self.audio_out.clone(), Arc::clone(&self.audio_state))
-                .await;
+        let (playout_stop_flag, playout_thread) = open_initial_playout_thread(
+            self.audio_out.clone(),
+            Arc::clone(&self.audio_state),
+            Arc::clone(&self.audio_metrics),
+        )
+        .await;
         self.room = Some(connected.room);
         self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
@@ -376,6 +406,8 @@ fn emit_event(event: &WorkerEvent) {
 }
 
 fn main() {
+    let _ = logging::init_worker_logging();
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -425,6 +457,8 @@ async fn run_worker() {
                         voice_mode,
                         mic_muted,
                         deafened,
+                        input_gain,
+                        master_output_volume,
                     }) => {
                         room_events = None;
                         if let Some(prev) = active_call.take() {
@@ -441,6 +475,8 @@ async fn run_worker() {
                             voice_mode,
                             mic_muted,
                             deafened,
+                            input_gain,
+                            master_output_volume,
                         };
                         match start_call(cfg).await {
                             Ok((call, rx)) => {
@@ -503,18 +539,29 @@ async fn run_worker() {
                         .and_then(Result::ok),
                         None => None,
                     };
-                    if let Some(stats) = stats
-                        && let Some((rtt_ms, jitter_ms, loss_pct)) =
-                            extract_webrtc_quality(&stats, &mut call.inbound_loss_tracker)
-                    {
-                        call.last_quality = Some((rtt_ms, jitter_ms, loss_pct));
-                        emit_event(&WorkerEvent::ConnectionQualityChanged {
-                            rtt_ms,
-                            jitter_ms,
-                            loss_pct,
-                            transport: call.last_quality_transport.clone(),
-                        });
-                    }
+                    let mut telemetry = if let Some(stats) = stats.as_ref() {
+                        if let Some((rtt_ms, jitter_ms, loss_pct)) =
+                            extract_webrtc_quality(stats, &mut call.inbound_loss_tracker)
+                        {
+                            call.last_quality = Some((rtt_ms, jitter_ms, loss_pct));
+                            emit_event(&WorkerEvent::ConnectionQualityChanged {
+                                rtt_ms,
+                                jitter_ms,
+                                loss_pct,
+                                transport: call.last_quality_transport.clone(),
+                            });
+                        }
+                        call.pipeline_stats_tracker.extract(stats)
+                    } else {
+                        CallPipelineTelemetry {
+                            video_dropped_frames: call
+                                .pipeline_stats_tracker
+                                .cumulative_webrtc_video_dropped(),
+                            ..CallPipelineTelemetry::default()
+                        }
+                    };
+                    call.audio_metrics.apply_to_telemetry(&mut telemetry);
+                    emit_event(&WorkerEvent::PipelineTelemetry { telemetry });
                 }
             }
         }
@@ -619,6 +666,19 @@ struct JoinConfig {
     voice_mode: VoiceMode,
     mic_muted: bool,
     deafened: bool,
+    input_gain: f32,
+    master_output_volume: f32,
+}
+
+struct ConnectConfig<'a> {
+    url: &'a str,
+    token: &'a str,
+    audio_in: Option<DeviceId>,
+    camera_enabled: bool,
+    camera_device: Option<DeviceId>,
+    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_metrics: Arc<AudioIoMetrics>,
+    shm_writer: Arc<Mutex<ShmVideoRing>>,
 }
 
 struct ConnectedStreams {
@@ -630,21 +690,17 @@ struct ConnectedStreams {
     camera_handle: Option<CameraPublisherHandle>,
 }
 
-async fn connect_and_publish(
-    url: &str,
-    token: &str,
-    audio_in: Option<DeviceId>,
-    camera_enabled: bool,
-    camera_device: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-    shm_writer: Arc<Mutex<ShmVideoRing>>,
-) -> Result<ConnectedStreams, String> {
-    let (room, rx) = Room::connect(url, token, RoomOptions::default())
+async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams, String> {
+    let (room, rx) = Room::connect(cfg.url, cfg.token, RoomOptions::default())
         .await
         .map_err(|err| format!("LiveKit connect failed: {err}"))?;
 
-    let audio_source =
-        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 200);
+    let audio_source = NativeAudioSource::new(
+        AudioSourceOptions::default(),
+        TARGET_SAMPLE_RATE,
+        1,
+        NATIVE_AUDIO_SOURCE_QUEUE_MS,
+    );
     let local_audio = LocalAudioTrack::create_audio_track(
         "microphone",
         RtcAudioSource::Native(audio_source.clone()),
@@ -665,12 +721,14 @@ async fn connect_and_publish(
     let capture_stop_flag = Arc::new(AtomicBool::new(false));
     let capture_stop_for_open = Arc::clone(&capture_stop_flag);
     let audio_source_for_open = audio_source.clone();
+    let audio_metrics_for_cap = Arc::clone(&cfg.audio_metrics);
     let rt_handle = tokio::runtime::Handle::current();
     let capture_thread = match tokio::task::spawn_blocking(move || {
         spawn_audio_capture_thread(
-            audio_in,
+            cfg.audio_in,
             audio_source_for_open,
-            audio_state,
+            cfg.audio_state,
+            audio_metrics_for_cap,
             capture_stop_for_open,
             Arc::new(AtomicBool::new(true)),
             rt_handle,
@@ -689,8 +747,15 @@ async fn connect_and_publish(
         }
     };
 
-    let camera_handle = if camera_enabled {
-        match start_camera_publisher(&room, camera_device, shm_writer).await {
+    let camera_handle = if cfg.camera_enabled {
+        match start_camera_publisher(
+            &room,
+            cfg.camera_device,
+            cfg.shm_writer,
+            Arc::clone(&cfg.audio_metrics),
+        )
+        .await
+        {
             Ok(handle) => Some(handle),
             Err(msg) => {
                 emit_event(&WorkerEvent::Error { message: msg });
@@ -714,6 +779,7 @@ async fn connect_and_publish(
 async fn open_initial_playout_thread(
     audio_out: Option<DeviceId>,
     audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_metrics: Arc<AudioIoMetrics>,
 ) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
     let playout_stop_flag = Arc::new(AtomicBool::new(false));
     let playout_stop_for_open = Arc::clone(&playout_stop_flag);
@@ -721,6 +787,7 @@ async fn open_initial_playout_thread(
         spawn_audio_playout_thread(
             audio_out,
             audio_state,
+            audio_metrics,
             playout_stop_for_open,
             Arc::new(AtomicBool::new(true)),
         )
@@ -754,27 +821,39 @@ async fn start_call(
         voice_mode,
         mic_muted,
         deafened,
+        input_gain,
+        master_output_volume,
     } = cfg;
     let shm_ring = ShmVideoRing::open(Path::new(&shm_path))
         .map_err(|err| format!("failed to open shm video ring '{shm_path}': {err}"))?;
     let shm_writer = Arc::new(Mutex::new(shm_ring));
 
     let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
-        voice_mode, mic_muted, deafened,
+        voice_mode,
+        mic_muted,
+        deafened,
+        input_gain,
+        master_output_volume,
     )));
-    let connected = connect_and_publish(
-        &url,
-        &token,
-        audio_in.clone(),
-        with_video,
-        camera.clone(),
-        Arc::clone(&audio_state),
-        Arc::clone(&shm_writer),
-    )
+    let audio_metrics = Arc::new(AudioIoMetrics::new());
+    let connected = connect_and_publish(ConnectConfig {
+        url: &url,
+        token: &token,
+        audio_in: audio_in.clone(),
+        camera_enabled: with_video,
+        camera_device: camera.clone(),
+        audio_state: Arc::clone(&audio_state),
+        audio_metrics: Arc::clone(&audio_metrics),
+        shm_writer: Arc::clone(&shm_writer),
+    })
     .await?;
 
-    let (playout_stop_flag, playout_thread) =
-        open_initial_playout_thread(audio_out.clone(), Arc::clone(&audio_state)).await;
+    let (playout_stop_flag, playout_thread) = open_initial_playout_thread(
+        audio_out.clone(),
+        Arc::clone(&audio_state),
+        Arc::clone(&audio_metrics),
+    )
+    .await;
 
     Ok((
         ActiveCall {
@@ -789,6 +868,7 @@ async fn start_call(
             audio_source: Some(connected.audio_source),
             active_speakers: HashSet::new(),
             audio_state,
+            audio_metrics,
             shm_writer,
             capture_stop_flag: connected.capture_stop_flag,
             playout_stop_flag,
@@ -801,6 +881,7 @@ async fn start_call(
             last_quality_transport: String::new(),
             last_quality: None,
             inbound_loss_tracker: InboundLossTracker::default(),
+            pipeline_stats_tracker: PipelineStatsTracker::new(),
         },
         connected.rx,
     ))
@@ -849,6 +930,16 @@ async fn handle_runtime_command(
                 state.voice_gate.set_mode(mode);
             }
         }
+        WorkerCommand::SetInputGain { gain } => {
+            if let Ok(mut state) = call.audio_state.lock() {
+                state.input_gain = clamp_peer_gain(gain);
+            }
+        }
+        WorkerCommand::SetMasterOutputVolume { gain } => {
+            if let Ok(mut state) = call.audio_state.lock() {
+                state.master_output_volume = clamp_peer_gain(gain);
+            }
+        }
         WorkerCommand::SetPeerVolume { user_id, gain } => {
             if let Ok(mut state) = call.audio_state.lock() {
                 state.peer_volumes.insert(user_id, clamp_peer_gain(gain));
@@ -866,8 +957,13 @@ async fn handle_runtime_command(
                 }
             }
             if enabled && let Some(room) = call.room.as_ref() {
-                match start_camera_publisher(room, resolved_device, Arc::clone(&call.shm_writer))
-                    .await
+                match start_camera_publisher(
+                    room,
+                    resolved_device,
+                    Arc::clone(&call.shm_writer),
+                    Arc::clone(&call.audio_metrics),
+                )
+                .await
                 {
                     Ok(handle) => call.camera_handle = Some(handle),
                     Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
@@ -947,22 +1043,27 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
             let peer_id = Uuid::parse_str(participant.identity().as_str()).unwrap_or_default();
             match track {
                 RemoteTrack::Audio(audio_track) => {
-                    let stream = NativeAudioStream::new(
+                    let stream = NativeAudioStream::with_options(
                         audio_track.rtc_track(),
                         TARGET_SAMPLE_RATE as i32,
                         1,
+                        NativeAudioStreamOptions {
+                            queue_size_frames: Some(NATIVE_AUDIO_STREAM_QUEUE_FRAMES),
+                        },
                     );
                     let audio_state = Arc::clone(&call.audio_state);
+                    let audio_metrics = Arc::clone(&call.audio_metrics);
                     let task = tokio::spawn(async move {
-                        pump_remote_audio_stream(peer_id, stream, audio_state).await;
+                        pump_remote_audio_stream(peer_id, stream, audio_state, audio_metrics).await;
                     });
                     call.remote_tasks.push(task);
                 }
                 RemoteTrack::Video(video_track) => {
                     let stream = NativeVideoStream::new(video_track.rtc_track());
                     let shm_writer = Arc::clone(&call.shm_writer);
+                    let audio_metrics = Arc::clone(&call.audio_metrics);
                     let task = tokio::spawn(async move {
-                        pump_remote_video_stream(peer_id, stream, shm_writer).await;
+                        pump_remote_video_stream(peer_id, stream, shm_writer, audio_metrics).await;
                     });
                     call.remote_tasks.push(task);
                 }
@@ -994,51 +1095,11 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
     None
 }
 
-async fn pump_remote_audio_stream(
-    peer_id: Uuid,
-    mut stream: NativeAudioStream,
-    audio_state: Arc<Mutex<SharedAudioState>>,
-) {
-    let mut last_level_emit: Option<Instant> = None;
-    let mut peak_rms = 0.0_f32;
-    let mut last_emitted_active = false;
-    while let Some(frame) = stream.next().await {
-        let samples = frame.data.as_ref();
-        let (rms, _) = compute_rms_and_db(samples);
-        peak_rms = peak_rms.max(rms);
-        let now = Instant::now();
-        let onset = !last_emitted_active && rms >= 0.05;
-        let interval_due = last_level_emit
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
-        if onset || interval_due {
-            emit_event(&WorkerEvent::RemoteAudioLevel {
-                user_id: peer_id,
-                level: peak_rms,
-            });
-            last_level_emit = Some(now);
-            last_emitted_active = onset || peak_rms >= 0.01;
-            peak_rms = 0.0;
-        }
-        if let Ok(mut state) = audio_state.lock() {
-            let queue = state.peer_queues.entry(peer_id).or_default();
-            for &sample in samples {
-                if queue.len() >= MAX_MIXER_BUFFER_SAMPLES {
-                    let _ = queue.pop_front();
-                }
-                queue.push_back(sample);
-            }
-        }
-    }
-    emit_event(&WorkerEvent::RemoteAudioLevel {
-        user_id: peer_id,
-        level: 0.0,
-    });
-}
-
 async fn pump_remote_video_stream(
     peer_id: Uuid,
     mut stream: NativeVideoStream,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
+    audio_metrics: Arc<AudioIoMetrics>,
 ) {
     let mut queue: DropOldestFrameQueue<I420Buffer> =
         DropOldestFrameQueue::new(MAX_FRAME_QUEUE_DEPTH);
@@ -1046,7 +1107,11 @@ async fn pump_remote_video_stream(
 
     while let Some(frame) = stream.next().await {
         let i420 = frame.buffer.to_i420();
-        let _ = queue.push(i420);
+        if queue.push(i420) {
+            audio_metrics
+                .video_dropped_frames
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         while let Some(buf) = queue.pop() {
             let width = buf.width();
@@ -1125,6 +1190,7 @@ async fn start_camera_publisher(
     room: &Room,
     device_id: Option<DeviceId>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
+    audio_metrics: Arc<AudioIoMetrics>,
 ) -> Result<CameraPublisherHandle, String> {
     let is_synthetic = device_id.as_deref() == Some(SYNTHETIC_CAMERA_ID);
     let (init_w, init_h) = if is_synthetic {
@@ -1159,6 +1225,7 @@ async fn start_camera_publisher(
                 let mut rgb_buf = Vec::new();
                 let mut frame_idx = 0_u64;
                 while !stop_for_thread.load(Ordering::Acquire) {
+                    let t_cap = Instant::now();
                     generate_synthetic_rgb24_frame(
                         SYNTHETIC_CAMERA_WIDTH,
                         SYNTHETIC_CAMERA_HEIGHT,
@@ -1173,6 +1240,10 @@ async fn start_camera_publisher(
                         &source_for_thread,
                         &shm_writer,
                         &mut scratch,
+                    );
+                    AudioIoMetrics::store_opt_ms(
+                        &audio_metrics.video_capture_ms_bits,
+                        t_cap.elapsed().as_secs_f32() * 1000.0,
                     );
                     thread::sleep(SYNTHETIC_CAMERA_FRAME_INTERVAL);
                 }
@@ -1195,6 +1266,7 @@ async fn start_camera_publisher(
             while !stop_for_thread.load(Ordering::Acquire) {
                 match camera.frame() {
                     Ok(frame) => {
+                        let t_cap = Instant::now();
                         let res = frame.resolution();
                         if let Ok(decoded) = frame.decode_image::<RgbFormat>() {
                             publish_rgb24_frame(
@@ -1205,6 +1277,14 @@ async fn start_camera_publisher(
                                 &shm_writer,
                                 &mut scratch,
                             );
+                            AudioIoMetrics::store_opt_ms(
+                                &audio_metrics.video_capture_ms_bits,
+                                t_cap.elapsed().as_secs_f32() * 1000.0,
+                            );
+                        } else {
+                            audio_metrics
+                                .video_dropped_frames
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     Err(_) => {
@@ -1339,7 +1419,10 @@ mod tests {
                     VoiceMode::default(),
                     false,
                     false,
+                    1.0,
+                    1.0,
                 ))),
+                audio_metrics: Arc::new(AudioIoMetrics::new()),
                 shm_writer: Arc::new(Mutex::new(shm_ring)),
                 capture_stop_flag: Arc::new(AtomicBool::new(false)),
                 playout_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -1352,6 +1435,7 @@ mod tests {
                 last_quality_transport: String::new(),
                 last_quality: None,
                 inbound_loss_tracker: InboundLossTracker::default(),
+                pipeline_stats_tracker: PipelineStatsTracker::new(),
             };
 
             let (in_gen, in_stop, in_act) = call.capture_switch.start(Some("mic-B".to_string()));

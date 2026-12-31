@@ -6,6 +6,7 @@
 //! windowing, OpenGL, LiveKit, disk I/O, or networking.
 
 pub mod auth_screen;
+pub mod call_context_menu;
 pub mod call_panel;
 pub mod chat_feed;
 pub mod chat_mentions;
@@ -16,12 +17,14 @@ pub mod emoji_catalog;
 pub mod gif_emoji_picker;
 pub mod members_search;
 pub mod scroll;
+mod settings_audio_tab;
 mod settings_metrics_tab;
 pub mod settings_modal;
 mod settings_tabs;
 pub mod sidebar;
 pub mod sidebar_voice;
 pub mod update_modal;
+mod welcome_card;
 pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
@@ -30,14 +33,21 @@ use rudis_core::traits::VoiceMode;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::CallParticipantState;
-use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
+pub use call_context_menu::{
+    CallContextMenuLayout, CallContextMenuState, ContextMenuSliderKind,
+    format_route_breakdown_line, format_route_ping_line, format_self_rtt_line,
+    is_admin_remote_mic_visible, local_rtt_ms, route_ping_color, route_ping_ms,
+};
 pub use call_panel::{
     CallPanelLayout, CallPanelOutcome, CallPanelState, CallRenderCtx, GroupCallBannerLayout,
     IncomingCallLayout, VideoTexturePool, VolumePopoverState, active_group_banner_summary,
+    effective_mic_gain, is_visible_call_participant,
 };
+use call_panel::{call_panel_overlay_cursor, call_panel_top_cursor};
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
     HoverActionHit, HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock,
@@ -67,6 +77,7 @@ pub use update_modal::{
     UpdateModalButtonKind, UpdateModalButtonLayout, UpdateModalLayout, UpdateModalState,
     truncate_path_middle,
 };
+pub use welcome_card::draw_welcome_card;
 pub use widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputGeometry, TextInputOutcome,
     apply_button_cursor, apply_pointer_cursor, apply_text_cursor, draw_button, draw_card,
@@ -424,7 +435,9 @@ impl UiApp {
         let settings_changed = settings_was_active && dt_secs.is_finite() && dt_secs > 0.0;
         let auth_changed = self.auth.tick_animations(dt_secs);
         let profile_scroll_changed = self.settings_modal.profile_scroll.tick(dt_secs);
+        let audio_scroll_changed = self.settings_modal.audio_scroll.tick(dt_secs);
         let admin_scroll_changed = self.settings_modal.admin_users_scroll.tick(dt_secs);
+        let metrics_scroll_changed = self.settings_modal.metrics_scroll.tick(dt_secs);
         let feed_changed = self.chat_feed.tick_animations(dt_secs);
         let sidebar_changed = self.sidebar.scroll.tick(dt_secs);
         let members_changed = self.members_search.members_scroll.tick(dt_secs);
@@ -434,7 +447,9 @@ impl UiApp {
         settings_changed
             || auth_changed
             || profile_scroll_changed
+            || audio_scroll_changed
             || admin_scroll_changed
+            || metrics_scroll_changed
             || feed_changed
             || sidebar_changed
             || members_changed
@@ -454,7 +469,9 @@ impl UiApp {
         self.settings_modal.has_active_animation()
             || self.auth.is_animating()
             || self.settings_modal.profile_scroll.is_animating()
+            || self.settings_modal.audio_scroll.is_animating()
             || self.settings_modal.admin_users_scroll.is_animating()
+            || self.settings_modal.metrics_scroll.is_animating()
             || self.chat_feed.has_smooth_animations()
             || self.sidebar.scroll.is_animating()
             || self.members_search.members_scroll.is_animating()
@@ -507,7 +524,9 @@ impl UiApp {
         self.settings_modal.settle_animation();
         self.auth.settle_animations();
         self.settings_modal.profile_scroll.settle();
+        self.settings_modal.audio_scroll.settle();
         self.settings_modal.admin_users_scroll.settle();
+        self.settings_modal.metrics_scroll.settle();
         self.chat_feed.scroll.settle();
         self.chat_feed.composer.settle_animations();
         self.chat_feed.picker.settle_animations();
@@ -798,6 +817,16 @@ impl UiApp {
                     ..
                 }
         ) {
+            if self.call_panel.is_dragging_overlay() {
+                let (_, call_actions, _) = self.call_panel.handle_panel_event(
+                    &event,
+                    &self.snapshot,
+                    call_top_rect,
+                    self.viewport,
+                );
+                actions.extend(call_actions);
+                return actions;
+            }
             if self.sidebar.scroll.is_dragging() {
                 let (side_actions, _) = self.sidebar.handle_event(
                     &event,
@@ -868,6 +897,23 @@ impl UiApp {
             );
             actions.extend(feed_actions);
             return actions;
+        }
+
+        if self.call_panel.has_open_overlay() {
+            let (consumed, call_actions, _) = self.call_panel.handle_panel_event(
+                &event,
+                &self.snapshot,
+                call_top_rect,
+                self.viewport,
+            );
+            actions.extend(call_actions);
+            if consumed {
+                if matches!(event, UiInputEvent::MouseMove { .. }) {
+                    self.hover_resize_left = false;
+                    self.hover_resize_right = false;
+                }
+                return actions;
+            }
         }
 
         // Panel divider hover & drag initiation (±4dp around sidebar/members borders).
@@ -1210,7 +1256,9 @@ impl UiApp {
 
             let dividers_interactive = !self.settings_modal.is_visible()
                 && !self.members_search.has_open_modal()
-                && !self.chat_feed.has_blocking_overlay();
+                && !self.chat_feed.has_blocking_overlay()
+                && call_panel_overlay_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+                    .is_none();
             if dividers_interactive {
                 self.update_resize_hover(
                     self.pointer_pos.map(|(x, _)| x),
@@ -1296,100 +1344,6 @@ impl UiApp {
     }
 }
 
-/// Computes the desired cursor over the active call top zone or group call banner.
-fn call_panel_top_cursor(
-    panel: &CallPanelState,
-    snapshot: &AppStateSnapshot,
-    pointer: Option<(f32, f32)>,
-) -> UiCursor {
-    let mut cursor = UiCursor::Default;
-    let call_layout = panel.call_layout();
-    if let Some(call) = snapshot.active_call.as_ref()
-        && call_layout.panel_rect.w > 0.0
-        && call_layout.panel_rect.h > 0.0
-    {
-        apply_pointer_cursor(call_layout.collapse_btn_rect, pointer, false, &mut cursor);
-        for rect in [
-            call_layout.mute_btn_rect,
-            call_layout.deafen_btn_rect,
-            call_layout.settings_btn_rect,
-            call_layout.leave_btn_rect,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            apply_pointer_cursor(rect, pointer, false, &mut cursor);
-        }
-        if let Some(rect) = call_layout.camera_btn_rect {
-            let disabled = snapshot.cameras.is_empty() && !call.camera_on;
-            apply_pointer_cursor(rect, pointer, disabled, &mut cursor);
-        }
-        for (_, rect) in &call_layout.volume_btn_rects {
-            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
-        }
-    } else if active_group_banner_summary(snapshot).is_some()
-        && panel.banner_layout().banner_rect.w > 0.0
-        && panel.banner_layout().banner_rect.h > 0.0
-    {
-        let banner = panel.banner_layout();
-        apply_pointer_cursor(
-            banner.join_audio_rect,
-            pointer,
-            snapshot.livekit_degraded,
-            &mut cursor,
-        );
-        apply_pointer_cursor(
-            banner.join_video_rect,
-            pointer,
-            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
-            &mut cursor,
-        );
-    }
-    cursor
-}
-
-/// Returns `Some(cursor)` when `pointer` lies over a floating call overlay
-/// (incoming DM call card or per-peer volume popover).
-fn call_panel_overlay_cursor(
-    panel: &CallPanelState,
-    snapshot: &AppStateSnapshot,
-    pointer: Option<(f32, f32)>,
-) -> Option<UiCursor> {
-    let (x, y) = pointer?;
-    let incoming = panel.incoming_layout();
-    if snapshot.incoming_call.is_some() && rect_contains(incoming.card_rect, x, y) {
-        let mut cursor = UiCursor::Default;
-        apply_pointer_cursor(
-            incoming.accept_audio_rect,
-            pointer,
-            snapshot.livekit_degraded,
-            &mut cursor,
-        );
-        apply_pointer_cursor(
-            incoming.accept_video_rect,
-            pointer,
-            snapshot.livekit_degraded || snapshot.cameras.is_empty(),
-            &mut cursor,
-        );
-        apply_pointer_cursor(incoming.decline_rect, pointer, false, &mut cursor);
-        return Some(cursor);
-    }
-    let call_layout = panel.call_layout();
-    if snapshot.active_call.is_some()
-        && panel.volume_popover.is_some()
-        && call_layout
-            .popover_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-    {
-        let mut cursor = UiCursor::Default;
-        if let Some(slider) = call_layout.popover_slider_rect {
-            apply_pointer_cursor(slider, pointer, false, &mut cursor);
-        }
-        return Some(cursor);
-    }
-    None
-}
-
 /// Collects the set of video slots that are currently active for `snapshot`.
 fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
     let mut slots = HashSet::new();
@@ -1442,116 +1396,5 @@ pub fn key_matches_binding(key: KeyCode, binding: &str) -> bool {
             }
         }
         _ => false,
-    }
-}
-
-/// Records the Stage 0 Rudis welcome card into `list` using `rudis-ui` widgets
-/// and pixel-snapped baselines.
-pub fn draw_welcome_card(
-    width: u32,
-    height: u32,
-    scale: f32,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    list: &mut DrawList,
-) {
-    let s = safe_scale(scale);
-    icons.set_scale(s);
-    list.begin(width, height, s, Some(palette::BG));
-    ts.begin_frame(list);
-
-    let view_w = width as f32 / s;
-    let view_h = height as f32 / s;
-    let card_w = 400.0f32.min((view_w - 32.0).max(160.0));
-    let card_h = 200.0f32.min((view_h - 32.0).max(120.0));
-    let cx = round_px((view_w - card_w) * 0.5, s) / s;
-    let cy = round_px((view_h - card_h) * 0.5, s) / s;
-
-    let card = snap_rect(Rect::new(cx, cy, card_w, card_h), s);
-    draw_card(list, card, 16.0, s);
-
-    let pad = 24.0;
-    let badge = snap_rect(Rect::new(card.x + pad, card.y + pad, 40.0, 40.0), s);
-    list.rounded_rect(badge, [12.0; 4], palette::ACCENT);
-    ts.draw_icon(
-        list,
-        icons,
-        Icon::Send,
-        snap_rect(Rect::new(badge.x + 10.0, badge.y + 10.0, 20.0, 20.0), s),
-        palette::TEXT,
-    );
-
-    let text_x = badge.right() + 14.0;
-    let header_w = (card.right() - pad - text_x).max(60.0);
-    let mut title = Paragraph::new(Wrap::Words);
-    title.push("Rudis — Stage 0", TextStyle::sans_bold(20.0, palette::TEXT));
-    title.layout(ts, header_w, s);
-    ts.draw_paragraph(
-        list,
-        &title,
-        round_px(text_x, s) / s,
-        round_px(card.y + pad - 2.0, s) / s,
-    );
-
-    let mut subtitle = Paragraph::new(Wrap::Words);
-    subtitle.push(
-        "Чистый фундамент UI и графики",
-        TextStyle::sans(13.0, palette::TEXT_SECONDARY),
-    );
-    subtitle.layout(ts, header_w, s);
-    ts.draw_paragraph(
-        list,
-        &subtitle,
-        round_px(text_x, s) / s,
-        round_px(card.y + pad + 26.0, s) / s,
-    );
-
-    let body_w = (card.w - pad * 2.0).max(80.0);
-    let mut body = Paragraph::new(Wrap::Words);
-    body.push(
-        "Привет, Rudis! Rendering rounded cards, Cyrillic & ASCII typography, and vector icons on OpenGL.",
-        TextStyle::sans(13.5, palette::TEXT),
-    );
-    body.layout(ts, body_w, s);
-    ts.draw_paragraph(
-        list,
-        &body,
-        round_px(card.x + pad, s) / s,
-        round_px(card.y + 84.0, s) / s,
-    );
-
-    let footer_y = card.bottom() - pad - 28.0;
-    let pill = snap_rect(Rect::new(card.x + pad, footer_y, 188.0, 28.0), s);
-    draw_card_with_fill(list, pill, 8.0, palette::CODE_BG, palette::BORDER, s);
-
-    let mut tag = Paragraph::new(Wrap::Words);
-    tag.push(
-        "rudis-gl · GLES/Core",
-        TextStyle::mono(11.5, palette::SYN_KEYWORD),
-    );
-    tag.layout(ts, pill.w - 16.0, s);
-    let tag_y = round_px(footer_y + ((pill.h - tag.height_dp()) * 0.5).max(0.0), s) / s;
-    ts.draw_paragraph(list, &tag, round_px(pill.x + 12.0, s) / s, tag_y);
-
-    let footer_icons = [
-        (Icon::Mic, palette::SUCCESS),
-        (Icon::Video, palette::TEXT),
-        (Icon::Settings, palette::TEXT_SECONDARY),
-    ];
-    let btn = 28.0;
-    let gap = 8.0;
-    let group_w = footer_icons.len() as f32 * btn + (footer_icons.len() - 1) as f32 * gap;
-    let start_x = card.right() - pad - group_w;
-    for (idx, (icon, color)) in footer_icons.into_iter().enumerate() {
-        let bx = start_x + idx as f32 * (btn + gap);
-        let box_rect = snap_rect(Rect::new(bx, footer_y, btn, btn), s);
-        draw_card_with_fill(list, box_rect, 8.0, palette::CODE_BG, palette::BORDER, s);
-        ts.draw_icon(
-            list,
-            icons,
-            icon,
-            snap_rect(Rect::new(box_rect.x + 6.0, box_rect.y + 6.0, 16.0, 16.0), s),
-            color,
-        );
     }
 }

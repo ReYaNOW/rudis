@@ -2,6 +2,7 @@
 
 mod clipboard_worker;
 mod gl_runtime;
+mod logging;
 mod platform_bridges;
 mod update_bridge;
 
@@ -15,7 +16,7 @@ use platform_bridges::{
     DesktopUserEvent, EventLoopUiWaker, PendingAttachmentSave, PlatformNotificationSink,
     PlatformSecretStore, PlatformStateStorage, SaveRegistrationOutcome,
     collect_completed_attachment_saves, create_media_engine, dispatch_dialog_then_background,
-    register_pending_save,
+    poll_video_frames_timed, register_pending_save,
 };
 use rudis_core::ui_contract::CoreCommand;
 use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
@@ -845,7 +846,7 @@ impl RudisDesktopApp {
 
     fn render_frame(&mut self) {
         self.sync_snapshot_from_core();
-        self.core.poll_video_frames(&mut self.ui);
+        let video_render_start = poll_video_frames_timed(&self.core, &mut self.ui);
 
         let scale = self.current_scale();
         let Some(size) = self.runtime.as_ref().map(|r| r.window.inner_size()) else {
@@ -871,6 +872,10 @@ impl RudisDesktopApp {
             self.last_cursor = desired_cursor;
         }
         runtime.executor.execute(&self.draw_list);
+        if let Some(started_at) = video_render_start {
+            self.core
+                .record_video_render_ms(started_at.elapsed().as_secs_f32() * 1000.0);
+        }
         if let Err(error) = runtime.surface.swap_buffers(&runtime.context) {
             tracing::warn!("Rudis swap_buffers failed: {error}");
         }
@@ -1328,22 +1333,16 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     }
 }
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
-
 enum DesktopSessionOutcome {
     Exited,
     RestartForUpdate(PreparedUpdate),
     Failed(String),
 }
 
-fn run_desktop_session(config: DesktopConfig) -> DesktopSessionOutcome {
+fn run_desktop_session(
+    config: DesktopConfig,
+    client_log_path: Option<PathBuf>,
+) -> DesktopSessionOutcome {
     let event_loop = match EventLoop::<DesktopUserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -1380,6 +1379,7 @@ fn run_desktop_session(config: DesktopConfig) -> DesktopSessionOutcome {
             ));
         }
     };
+    core.set_client_log_path(client_log_path.map(|p| p.display().to_string()));
 
     let mut app = RudisDesktopApp::new(config, core, storage_root, proxy);
     if let Err(error) = event_loop.run_app(&mut app) {
@@ -1405,7 +1405,7 @@ fn main() -> std::process::ExitCode {
         let _ = rudis_platform::set_app_root_override(PathBuf::from(root));
     }
 
-    init_tracing();
+    let client_log_path = logging::init_desktop_logging();
 
     let launch_mode = match parse_cli_args(std::env::args_os()) {
         Ok(mode) => mode,
@@ -1477,7 +1477,7 @@ fn main() -> std::process::ExitCode {
 
     rudis_platform::initialize_gui_application();
 
-    match run_desktop_session(config) {
+    match run_desktop_session(config, client_log_path) {
         DesktopSessionOutcome::Exited => std::process::ExitCode::SUCCESS,
         DesktopSessionOutcome::RestartForUpdate(prepared) => {
             if let Err(error) = rudis_platform::updater::finalize_and_restart(prepared) {

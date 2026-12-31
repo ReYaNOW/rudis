@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod desktop_request;
 pub mod dirs;
+pub mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod notify;
@@ -28,7 +29,12 @@ pub use desktop_request::{
 };
 pub use dirs::{
     APP_DIR_NAME, AppPaths, app_paths, app_paths_for_root, app_root_override, cache_dir,
-    config_dir, data_dir, set_app_root_override, state_dir, user_cache_root, user_home_dir,
+    config_dir, data_dir, ensure_logs_dir, logs_dir, set_app_root_override, state_dir,
+    user_cache_root, user_home_dir,
+};
+pub use logging::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, RotatingLogConfig, RotatingLogWriter,
+    install_panic_hook,
 };
 pub use process::{
     ManagedChild, ProcessOutputStream, ProcessTree, StreamedOutput, command_for_executable,

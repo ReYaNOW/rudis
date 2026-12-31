@@ -16,7 +16,8 @@ use rudis_proto::{
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
     StartCallRequest, StartCallResponse, TelemetryBatchRequest, TelemetryBatchResponse,
     UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
-    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
+    UpdateProfileRequest, UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest,
+    UserDto, UserSummaryDto, WsTicketResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -812,6 +813,26 @@ impl HttpClient {
         let call_seg = call_id.to_string();
         let url = self.endpoint(&["api", "v1", "calls", &call_seg, "state"])?;
         self.send_authed_empty(Method::POST, url, Some(req)).await
+    }
+
+    pub async fn update_remote_audio(
+        &self,
+        call_id: Uuid,
+        target_user_id: Uuid,
+        req: &UpdateRemoteAudioRequest,
+    ) -> Result<UpdateRemoteAudioResponse, HttpError> {
+        let call_seg = call_id.to_string();
+        let user_seg = target_user_id.to_string();
+        let url = self.endpoint(&[
+            "api",
+            "v1",
+            "calls",
+            &call_seg,
+            "participants",
+            &user_seg,
+            "audio-control",
+        ])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
     }
 
     // -----------------------------------------------------------------------

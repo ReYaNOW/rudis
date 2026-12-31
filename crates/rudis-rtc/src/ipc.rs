@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use memmap2::{MmapMut, MmapOptions};
-use rudis_core::traits::{DeviceId, MediaEvent, VideoSlot, VoiceMode};
+use rudis_core::traits::{CallPipelineTelemetry, DeviceId, MediaEvent, VideoSlot, VoiceMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -59,6 +59,10 @@ pub enum IpcError {
     FrameTooLarge { actual: usize, capacity: usize },
 }
 
+fn default_unit_gain() -> f32 {
+    1.0
+}
+
 /// Control commands sent from `LiveKitMediaEngine` to `rudis-media-worker` (JSON-lines on stdin).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -75,6 +79,10 @@ pub enum WorkerCommand {
         voice_mode: VoiceMode,
         mic_muted: bool,
         deafened: bool,
+        #[serde(default = "default_unit_gain")]
+        input_gain: f32,
+        #[serde(default = "default_unit_gain")]
+        master_output_volume: f32,
     },
     RefreshToken {
         token: String,
@@ -94,6 +102,12 @@ pub enum WorkerCommand {
     },
     SetVoiceMode {
         mode: VoiceMode,
+    },
+    SetInputGain {
+        gain: f32,
+    },
+    SetMasterOutputVolume {
+        gain: f32,
     },
     SetPeerVolume {
         user_id: Uuid,
@@ -136,6 +150,9 @@ pub enum WorkerEvent {
         loss_pct: f32,
         transport: String,
     },
+    PipelineTelemetry {
+        telemetry: CallPipelineTelemetry,
+    },
     AudioInputSwitched {
         device_id: Option<DeviceId>,
     },
@@ -174,6 +191,7 @@ impl WorkerEvent {
                 loss_pct,
                 transport,
             }),
+            Self::PipelineTelemetry { telemetry } => Some(MediaEvent::PipelineTelemetry(telemetry)),
             Self::AudioInputSwitched { device_id } => {
                 Some(MediaEvent::AudioInputSwitched(device_id))
             }
