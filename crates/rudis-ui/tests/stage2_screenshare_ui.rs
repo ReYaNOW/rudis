@@ -1507,3 +1507,209 @@ fn small_call_panel_480x360_grid_and_focus_do_not_overlap_warning_or_controls() 
         assert!(focus_app.call_panel().volume_popover.is_none());
     }
 }
+
+#[test]
+fn fullscreen_context_menu_slider_drag_uses_fullscreen_rect() {
+    let peer_id = Uuid::from_u128(2);
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, false));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    let normal_panel_rect = app.call_panel().call_layout().panel_rect;
+
+    // Enter Focus on the peer participant tile, then Fullscreen.
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == CallTile::Participant(peer_id))
+        .map(|(_, r)| *r)
+        .expect("peer participant tile");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    render_vp(&mut app, vp);
+
+    let fs_btn = app
+        .call_panel()
+        .call_layout()
+        .focus_fullscreen_btn_rect
+        .expect("fullscreen button");
+    let (fx, fy) = rect_center(fs_btn);
+    click_at(&mut app, fx, fy);
+    assert!(app.is_call_fullscreen());
+    render_vp(&mut app, vp);
+
+    // Right-click near the bottom-right edge of the fullscreen peer tile, outside normal call_top_rect.
+    let peer_tile = app
+        .call_panel()
+        .call_layout()
+        .tile_rects
+        .iter()
+        .find(|(uid, _)| *uid == peer_id)
+        .map(|(_, r)| *r)
+        .expect("fullscreen peer tile");
+    let anchor_x = peer_tile.right() - 10.0;
+    let anchor_y = peer_tile.bottom() - 10.0;
+    assert!(
+        anchor_x > normal_panel_rect.right() && anchor_y > normal_panel_rect.bottom(),
+        "anchor ({anchor_x}, {anchor_y}) must lie outside normal call_top_rect {normal_panel_rect:?}"
+    );
+
+    app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Right,
+        state: ElementState::Pressed,
+        x_dp: anchor_x,
+        y_dp: anchor_y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(app.call_panel().context_menu.is_some());
+    let menu_layout = app
+        .call_panel()
+        .call_layout()
+        .context_menu_layout
+        .clone()
+        .expect("context menu layout");
+    assert!(
+        menu_layout.menu_rect.right() > normal_panel_rect.right()
+            && menu_layout.menu_rect.bottom() > normal_panel_rect.bottom(),
+        "fullscreen context menu {:?} must stay positioned outside normal call_top_rect {:?}",
+        menu_layout.menu_rect,
+        normal_panel_rect
+    );
+
+    // Start dragging the volume slider at 50% (gain ~ 1.0) and drag to 25% (gain ~ 0.5).
+    let slider = menu_layout
+        .volume_slider_rect
+        .expect("context menu volume slider");
+    let start_x = slider.x + slider.w * 0.5;
+    let start_y = slider.y + slider.h * 0.5;
+    app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Pressed,
+        x_dp: start_x,
+        y_dp: start_y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(app.call_panel().is_dragging_overlay());
+
+    let drag_x = slider.x + slider.w * 0.25;
+    let drag_actions = app.handle_event(UiInputEvent::MouseMove {
+        x_dp: drag_x,
+        y_dp: start_y,
+    });
+    assert!(
+        drag_actions.iter().any(|a| matches!(
+            a,
+            UiAction::Core(CoreCommand::SetPeerVolume { user_id, gain })
+                if *user_id == peer_id && (*gain - 0.5).abs() <= 0.05
+        )),
+        "fullscreen slider drag must compute gain (~0.5) against fullscreen rect, got {drag_actions:?}"
+    );
+    assert_eq!(
+        app.call_panel()
+            .call_layout()
+            .context_menu_layout
+            .as_ref()
+            .map(|l| l.menu_rect),
+        Some(menu_layout.menu_rect),
+        "fullscreen context menu must not shift into call_top_rect during drag"
+    );
+
+    app.handle_event(UiInputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        state: ElementState::Released,
+        x_dp: drag_x,
+        y_dp: start_y,
+        modifiers: Modifiers::default(),
+    });
+    assert!(!app.call_panel().is_dragging_overlay());
+    assert_eq!(
+        app.call_panel()
+            .call_layout()
+            .context_menu_layout
+            .as_ref()
+            .map(|l| l.menu_rect),
+        Some(menu_layout.menu_rect)
+    );
+}
+
+#[test]
+fn screen_volume_popover_closes_when_peer_leaves_with_stale_screen_flags() {
+    let peer_id = Uuid::from_u128(2);
+    let remote_screen = CallTile::ScreenShare {
+        user_id: peer_id,
+        is_local: false,
+    };
+
+    let mut app = UiApp::new();
+    app.apply_snapshot(make_snapshot_with_call(false, true));
+    let vp = Viewport::new(1600, 960, 1.0);
+    render_vp(&mut app, vp);
+
+    // Focus the remote screen share so we also cover the 1500ms focus-debounce window.
+    let tile_rect = app
+        .call_panel()
+        .call_layout()
+        .call_tile_rects
+        .iter()
+        .find(|(t, _)| *t == remote_screen)
+        .map(|(_, r)| *r)
+        .expect("remote screen tile");
+    let (tx, ty) = rect_center(tile_rect);
+    click_at(&mut app, tx, ty);
+    render_vp(&mut app, vp);
+
+    // Open VolumeTarget::Screen(peer_id) popover.
+    let vol_btn = app
+        .call_panel()
+        .call_layout()
+        .target_volume_btn_rects
+        .iter()
+        .find(|(t, _)| *t == VolumeTarget::Screen(peer_id))
+        .map(|(_, r)| *r)
+        .expect("remote screen volume button");
+    let (vx, vy) = rect_center(vol_btn);
+    click_at(&mut app, vx, vy);
+    assert_eq!(
+        app.call_panel().volume_popover.as_ref().map(|p| p.target),
+        Some(VolumeTarget::Screen(peer_id))
+    );
+    assert!(app.call_panel().has_open_overlay());
+    render_vp(&mut app, vp);
+    assert!(app.call_panel().call_layout().popover_rect.is_some());
+
+    // Peer transitions to Left while retaining screen_sharing=true, screen_audio_active=true.
+    let mut left_snap = make_snapshot_with_call(false, true);
+    if let Some(call) = left_snap.active_call.as_mut()
+        && let Some(p) = call.participants.iter_mut().find(|p| p.user_id == peer_id)
+    {
+        p.state = CallParticipantState::Left;
+        p.screen_sharing = true;
+        p.screen_audio_active = true;
+    }
+    app.apply_snapshot(left_snap);
+
+    assert!(
+        app.call_panel().volume_popover.is_none(),
+        "screen volume popover must close immediately when peer leaves"
+    );
+    assert!(
+        !app.call_panel().has_open_overlay(),
+        "no ghost overlay must remain after peer leaves"
+    );
+    assert!(app.call_panel().call_layout().popover_rect.is_none());
+    assert!(app.call_panel().call_layout().popover_slider_rect.is_none());
+
+    // Re-rendering during focus debounce must not expose a screen volume button for the Left peer.
+    render_vp(&mut app, vp);
+    assert!(
+        !app.call_panel()
+            .call_layout()
+            .target_volume_btn_rects
+            .iter()
+            .any(|(t, _)| *t == VolumeTarget::Screen(peer_id)),
+        "Left peer must not expose VolumeTarget::Screen button"
+    );
+}

@@ -372,10 +372,12 @@ impl CallPanelState {
                         .any(|p| p.user_id == uid && is_visible_call_participant(p)),
                     VolumeTarget::Screen(uid) => {
                         me_id != Some(uid)
-                            && call
-                                .participants
-                                .iter()
-                                .any(|p| p.user_id == uid && p.screen_sharing && p.screen_audio_active)
+                            && call.participants.iter().any(|p| {
+                                p.user_id == uid
+                                    && p.state == CallParticipantState::Joined
+                                    && p.screen_sharing
+                                    && p.screen_audio_active
+                            })
                     }
                 };
             if !valid {
@@ -966,10 +968,17 @@ impl CallPanelState {
                 self.call_layout.popover_rect,
                 self.call_layout.popover_slider_rect,
             )
-            && let Some(p) = call
-                .participants
-                .iter()
-                .find(|p| p.user_id == pop.user_id && is_visible_call_participant(p))
+            && let Some(p) = call.participants.iter().find(|p| {
+                p.user_id == pop.user_id
+                    && match pop.target {
+                        VolumeTarget::Voice(_) => is_visible_call_participant(p),
+                        VolumeTarget::Screen(_) => {
+                            p.state == CallParticipantState::Joined
+                                && p.screen_sharing
+                                && p.screen_audio_active
+                        }
+                    }
+            })
         {
             let is_self = snapshot.me.as_ref().is_some_and(|m| m.id == pop.user_id);
             let (title, gain) = match pop.target {
@@ -1159,10 +1168,12 @@ impl CallPanelState {
                     }
                     CallTile::ScreenShare { user_id, is_local } => {
                         if !compact && !is_local && tile.h >= 32.0 && tile.w >= 76.0 {
-                            let has_audio = call
-                                .participants
-                                .iter()
-                                .any(|p| p.user_id == user_id && p.screen_audio_active);
+                            let has_audio = call.participants.iter().any(|p| {
+                                p.user_id == user_id
+                                    && p.state == CallParticipantState::Joined
+                                    && p.screen_sharing
+                                    && p.screen_audio_active
+                            });
                             if has_audio {
                                 let vol_r =
                                     srect(tile.right() - 76.0, tile.bottom() - 32.0, 68.0, 24.0, s);
@@ -1446,8 +1457,11 @@ impl CallPanelState {
                 TextStyle::sans(12.0, color),
             );
         }
-        let screen_active =
-            call.local_screen_share.is_some() || call.participants.iter().any(|p| p.screen_sharing);
+        let screen_active = call.local_screen_share.is_some()
+            || call
+                .participants
+                .iter()
+                .any(|p| p.state == CallParticipantState::Joined && p.screen_sharing);
         if screen_active && let Some(screen_hud) = format_screen_hud_stats(q) {
             header_p.push(
                 &format!("   {screen_hud}"),

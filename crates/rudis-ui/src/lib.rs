@@ -926,10 +926,20 @@ impl UiApp {
                 }
         ) {
             if self.call_panel.is_dragging_overlay() {
+                let panel_rect = if self.call_panel.is_fullscreen() {
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        self.viewport.width_dp(),
+                        self.viewport.height_dp(),
+                    )
+                } else {
+                    call_top_rect
+                };
                 let (_, call_actions, _) = self.call_panel.handle_panel_event(
                     &event,
                     &self.snapshot,
-                    call_top_rect,
+                    panel_rect,
                     self.viewport,
                 );
                 actions.extend(call_actions);
