@@ -1,13 +1,13 @@
 //! Participant video/avatar tile and per-peer local volume popover rendering
 //! helpers for [`super::CallPanelState`].
 
-use rudis_core::traits::UiVideoFrame;
-use rudis_core::ui_contract::CallParticipantView;
+use rudis_core::traits::VideoSlot;
+use rudis_core::ui_contract::{AppStateSnapshot, CallParticipantView};
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_text::{Icon, IconRasterizer, TextStyle, TextSystem};
+use rudis_text::{Icon, TextStyle, TextSystem};
 
-use super::{VideoTexturePool, draw_text, layout_para, srect};
-use crate::sidebar::draw_avatar;
+use super::{CallRenderCtx, draw_text, layout_para, srect};
+use crate::avatar_cache::{UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash};
 use crate::widgets::{draw_card_with_fill, round_px, safe_scale, snap_dp};
 
 pub(super) struct TileRenderInfo<'a> {
@@ -15,26 +15,30 @@ pub(super) struct TileRenderInfo<'a> {
     pub(super) participant: &'a CallParticipantView,
     pub(super) is_self: bool,
     pub(super) voice_tag: &'a str,
-    pub(super) frame: Option<&'a UiVideoFrame>,
+    pub(super) slot: VideoSlot,
     pub(super) vol_rect: Option<Rect>,
     pub(super) vol_hovered: bool,
     pub(super) scale: f32,
 }
 
 pub(super) fn render_participant_tile(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    video_textures: &mut VideoTexturePool,
+    ctx: &mut CallRenderCtx<'_>,
+    snapshot: &AppStateSnapshot,
     info: TileRenderInfo<'_>,
 ) {
+    let list = &mut *ctx.list;
+    let ts = &mut *ctx.ts;
+    let icons = &mut *ctx.icons;
+    let video_textures = &mut *ctx.video_textures;
+    let avatars = &mut *ctx.avatars;
+    let frame = ctx.video_frames.get(&info.slot);
     let (tile, p, s) = (info.tile, info.participant, safe_scale(info.scale));
     let speaking = p.speaking && !p.muted;
     let badge_bg = Color::hex(0x161820).with_alpha(0.78);
 
     list.rounded_rect(tile, [10.0; 4], palette::CODE_BG);
     if p.camera_on
-        && let Some(frame) = info.frame
+        && let Some(frame) = frame
         && frame.width > 0
         && frame.height > 0
     {
@@ -58,14 +62,21 @@ pub(super) fn render_participant_tile(
         let av_sz = (tile.h * 0.36).clamp(40.0, 64.0);
         let ax = tile.x + (tile.w - av_sz) * 0.5;
         let ay = tile.y + (tile.h - av_sz) * 0.46;
-        draw_avatar(
+        let chat_id = snapshot.active_call.as_ref().map(|c| c.chat_id);
+        let av_hash = resolve_user_avatar_hash(snapshot, chat_id, p.user_id);
+        draw_user_avatar(
             list,
             ts,
-            srect(ax, ay, av_sz, av_sz, s),
-            &p.display_name,
-            p.user_id,
-            true,
-            s,
+            avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: srect(ax, ay, av_sz, av_sz, s),
+                display_name: &p.display_name,
+                user_id: p.user_id,
+                avatar_hash: av_hash,
+                is_group: false,
+                scale: s,
+            },
         );
         if info.is_self {
             let st = TextStyle::sans(11.0, palette::TEXT_MUTED);

@@ -35,6 +35,7 @@ fn make_user(id: Uuid, username: &str, display_name: &str) -> UserDto {
         disabled_at: None,
         created_at: Utc::now(),
         last_seen_at: None,
+        avatar_hash: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn make_chat_dto(id: Uuid, title: &str, last_event_seq: i64, user_id: Uuid) -> C
             online: true,
             joined_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }],
         last_msg_seq: last_event_seq,
         last_event_seq,
@@ -168,6 +170,7 @@ async fn refresh_mutex_coalesces_concurrent_401() {
                         kind: UserKind::Registered,
                         online: true,
                         last_seen_at: None,
+                        avatar_hash: None,
                     }])
                     .into_response()
                 },

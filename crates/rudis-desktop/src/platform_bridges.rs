@@ -42,6 +42,11 @@ pub enum DesktopUserEvent {
         mime_type: String,
         bytes: Vec<u8>,
     },
+    AvatarPicked {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    AvatarPickFailed(String),
     SaveFileChosen {
         attachment_id: Uuid,
         dest_path: PathBuf,

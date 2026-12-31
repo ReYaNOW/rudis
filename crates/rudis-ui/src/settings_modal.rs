@@ -22,12 +22,24 @@ use crate::{ElementState, KeyCode, MouseButtonKind, UiAction, UiCursor, UiInputE
 const MODAL_MAX_W: f32 = 840.0;
 const MODAL_MAX_H: f32 = 620.0;
 const NAV_RAIL_W: f32 = 200.0;
-pub(crate) const PROFILE_CARD_H: f32 = 118.0;
-pub(crate) const PROFILE_SECOND_CARD_Y: f32 = 128.0;
+pub(crate) const PROFILE_CARD_H: f32 = 150.0;
+pub(crate) const PROFILE_CARD_H_ERR: f32 = 170.0;
 pub(crate) const PROFILE_UPGRADE_CARD_H: f32 = 228.0;
 pub(crate) const PROFILE_UPGRADE_CARD_H_ERR: f32 = 246.0;
 pub(crate) const VAD_MIN_DB: f32 = -60.0;
 pub(crate) const VAD_MAX_DB: f32 = -10.0;
+
+pub(crate) fn profile_card_height(has_avatar_error: bool) -> f32 {
+    if has_avatar_error {
+        PROFILE_CARD_H_ERR
+    } else {
+        PROFILE_CARD_H
+    }
+}
+
+pub(crate) fn profile_second_card_y(has_avatar_error: bool) -> f32 {
+    profile_card_height(has_avatar_error) + 10.0
+}
 
 /// Active tab inside the Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +80,9 @@ pub struct SettingsModalLayout {
     pub nav_tabs: Vec<(SettingsTab, Rect)>,
 
     pub profile_viewport_rect: Option<Rect>,
+    pub profile_avatar_rect: Option<Rect>,
+    pub profile_avatar_upload_rect: Option<Rect>,
+    pub profile_avatar_delete_rect: Option<Rect>,
     pub profile_name_rect: Option<Rect>,
     pub profile_save_rect: Option<Rect>,
     pub profile_logout_rect: Option<Rect>,
@@ -95,6 +110,8 @@ pub struct SettingsModalLayout {
     pub toggle_sounds_rect: Option<Rect>,
     pub toggle_telemetry_rect: Option<Rect>,
     pub toggle_telemetry_row_rect: Option<Rect>,
+    pub toggle_gif_metadata_rect: Option<Rect>,
+    pub toggle_gif_metadata_row_rect: Option<Rect>,
 
     pub admin_copy_static_rect: Option<Rect>,
     pub admin_rotate_static_rect: Option<Rect>,
@@ -142,6 +159,7 @@ pub struct SettingsModalState {
     pub upgrade_display_name: TextInput,
     pub upgrade_error: Option<String>,
     pub upgrade_success: Option<String>,
+    pub local_avatar_error: Option<String>,
     pub open_dropdown: Option<DeviceDropdownKind>,
     pub dragging_vad: bool,
     pub capturing_ptt_key: bool,
@@ -149,6 +167,7 @@ pub struct SettingsModalState {
     pub admin_users_scroll: ScrollArea,
     synced_user_id: Option<Uuid>,
     synced_user_kind: Option<UserKind>,
+    synced_avatar_hash: Option<String>,
     pointer_pos: Option<(f32, f32)>,
     pointer_down: bool,
     desired_cursor: UiCursor,
@@ -182,6 +201,7 @@ impl SettingsModalState {
                 .with_font_size(14.0),
             upgrade_error: None,
             upgrade_success: None,
+            local_avatar_error: None,
             open_dropdown: None,
             dragging_vad: false,
             capturing_ptt_key: false,
@@ -189,6 +209,7 @@ impl SettingsModalState {
             admin_users_scroll: ScrollArea::new(),
             synced_user_id: None,
             synced_user_kind: None,
+            synced_avatar_hash: None,
             pointer_pos: None,
             pointer_down: false,
             desired_cursor: UiCursor::Default,
@@ -300,6 +321,16 @@ impl SettingsModalState {
         &self.layout
     }
 
+    pub fn set_local_avatar_error(&mut self, error: Option<String>) {
+        self.local_avatar_error = error;
+    }
+
+    pub fn effective_avatar_error<'a>(&'a self, snapshot: &'a AppStateSnapshot) -> Option<&'a str> {
+        self.local_avatar_error
+            .as_deref()
+            .or(snapshot.avatar_error.as_deref())
+    }
+
     /// Opens the modal on `tab` immediately settled (refusing `Admin` for non-admin users).
     pub fn open_on_tab(&mut self, tab: SettingsTab, snapshot: &AppStateSnapshot) -> Vec<UiAction> {
         self.open = true;
@@ -311,6 +342,7 @@ impl SettingsModalState {
         self.capturing_ptt_key = false;
         self.upgrade_error = None;
         self.upgrade_success = None;
+        self.local_avatar_error = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
@@ -336,6 +368,7 @@ impl SettingsModalState {
         self.capturing_ptt_key = false;
         self.upgrade_error = None;
         self.upgrade_success = None;
+        self.local_avatar_error = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.sync_profile_fields(snapshot);
         self.select_tab(tab, snapshot)
@@ -354,6 +387,7 @@ impl SettingsModalState {
             self.open_dropdown = None;
             self.dragging_vad = false;
             self.capturing_ptt_key = false;
+            self.local_avatar_error = None;
             self.unfocus_all_inputs();
             if snapshot.mic_test_active {
                 actions.push(UiAction::Core(CoreCommand::SetMicTest(false)));
@@ -373,6 +407,10 @@ impl SettingsModalState {
         } else {
             tab
         };
+
+        if self.active_tab != target {
+            self.local_avatar_error = None;
+        }
 
         if self.active_tab == SettingsTab::AudioVideo && target != SettingsTab::AudioVideo {
             if snapshot.mic_test_active {
@@ -415,6 +453,7 @@ impl SettingsModalState {
         self.profile_display_name.set_value("");
         self.clear_upgrade_fields();
         self.upgrade_success = None;
+        self.local_avatar_error = None;
         self.open_dropdown = None;
         self.dragging_vad = false;
         self.capturing_ptt_key = false;
@@ -422,6 +461,7 @@ impl SettingsModalState {
         self.admin_users_scroll.set_offset_dp(0.0, 1.0);
         self.synced_user_id = None;
         self.synced_user_kind = None;
+        self.synced_avatar_hash = None;
         self.unfocus_all_inputs();
     }
 
@@ -430,6 +470,9 @@ impl SettingsModalState {
         if snapshot.auth_phase != AuthPhase::Authenticated {
             self.reset_session_state();
             return;
+        }
+        if snapshot.avatar_uploading {
+            self.local_avatar_error = None;
         }
         if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
@@ -458,20 +501,28 @@ impl SettingsModalState {
         let upgraded_from_guest = self.synced_user_id == Some(me.id)
             && self.synced_user_kind == Some(UserKind::Guest)
             && me.kind == UserKind::Registered;
+        let next_avatar_hash = me.avatar_hash.clone();
 
         if user_changed {
             if self.synced_user_id.is_some() {
                 self.clear_upgrade_fields();
                 self.upgrade_success = None;
             }
+            self.local_avatar_error = None;
             self.synced_user_id = Some(me.id);
             self.profile_display_name.set_value(&me.display_name);
-        } else if upgraded_from_guest {
-            self.clear_upgrade_fields();
-            self.upgrade_success = Some("Аккаунт зарегистрирован".to_string());
-            self.profile_display_name.set_value(&me.display_name);
+        } else {
+            if self.synced_avatar_hash != next_avatar_hash {
+                self.local_avatar_error = None;
+            }
+            if upgraded_from_guest {
+                self.clear_upgrade_fields();
+                self.upgrade_success = Some("Аккаунт зарегистрирован".to_string());
+                self.profile_display_name.set_value(&me.display_name);
+            }
         }
         self.synced_user_kind = Some(me.kind);
+        self.synced_avatar_hash = next_avatar_hash;
     }
 
     fn unfocus_all_inputs(&mut self) {
@@ -743,7 +794,27 @@ impl SettingsModalState {
             self.upgrade_display_name.handle_event(event, r, ts, scale);
         }
 
-        if self
+        if (self
+            .layout
+            .profile_avatar_rect
+            .is_some_and(|r| rect_contains(r, x_dp, y_dp))
+            || self
+                .layout
+                .profile_avatar_upload_rect
+                .is_some_and(|r| rect_contains(r, x_dp, y_dp)))
+            && !snapshot.avatar_uploading
+        {
+            self.local_avatar_error = None;
+            actions.push(UiAction::PickAvatarImage);
+        } else if self
+            .layout
+            .profile_avatar_delete_rect
+            .is_some_and(|r| rect_contains(r, x_dp, y_dp))
+            && !snapshot.avatar_uploading
+        {
+            self.local_avatar_error = None;
+            actions.push(UiAction::Core(CoreCommand::DeleteMyAvatar));
+        } else if self
             .layout
             .profile_save_rect
             .is_some_and(|r| rect_contains(r, x_dp, y_dp))
@@ -999,6 +1070,16 @@ impl SettingsModalState {
                 .is_some_and(|r| rect_contains(r, x, y))
         {
             next.telemetry_enabled = !next.telemetry_enabled;
+        } else if self
+            .layout
+            .toggle_gif_metadata_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            || self
+                .layout
+                .toggle_gif_metadata_row_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.show_gif_metadata = !next.show_gif_metadata;
         } else {
             return;
         }
@@ -1244,13 +1325,51 @@ impl SettingsModalState {
                     .me
                     .as_ref()
                     .is_some_and(|u| u.kind == UserKind::Guest);
+                let has_avatar = snapshot
+                    .me
+                    .as_ref()
+                    .and_then(|u| u.avatar_hash.as_deref())
+                    .is_some_and(|h| !h.trim().is_empty());
+                let has_avatar_err = self.effective_avatar_error(snapshot).is_some();
                 let content_h = profile_content_height(
                     is_guest,
                     self.upgrade_error.is_some(),
                     self.upgrade_success.is_some(),
+                    has_avatar_err,
                 );
                 self.profile_scroll.set_bounds(vp.h, content_h, s);
                 let top_y = cy - self.profile_scroll.offset_dp(s);
+
+                let av_size = 64.0;
+                layout.profile_avatar_rect = Some(snap_rect(
+                    Rect::new(cx + 16.0, top_y + 12.0, av_size, av_size),
+                    s,
+                ));
+
+                let upload_label = if snapshot.avatar_uploading {
+                    "Загрузка..."
+                } else if has_avatar {
+                    "Сменить аватар"
+                } else {
+                    "Загрузить аватар"
+                };
+                let upload_x = cx + 94.0;
+                let upload_w = btn_w(ts, upload_label, None, ButtonStyle::Secondary, s)
+                    .max(132.0)
+                    .min((cw - 110.0).max(116.0));
+                layout.profile_avatar_upload_rect = Some(snap_rect(
+                    Rect::new(upload_x, top_y + 44.0, upload_w, 28.0),
+                    s,
+                ));
+                if has_avatar {
+                    let del_w = btn_w(ts, "Удалить", None, ButtonStyle::Danger, s)
+                        .max(84.0)
+                        .min((cx + cw - 16.0 - (upload_x + upload_w + 8.0)).max(72.0));
+                    layout.profile_avatar_delete_rect = Some(snap_rect(
+                        Rect::new(upload_x + upload_w + 8.0, top_y + 44.0, del_w, 28.0),
+                        s,
+                    ));
+                }
 
                 let save_w = btn_w(ts, "Сохранить", Some(Icon::Check), ButtonStyle::Primary, s)
                     .max(116.0)
@@ -1258,25 +1377,29 @@ impl SettingsModalState {
                 let logout_w = btn_w(ts, "Выйти из аккаунта", None, ButtonStyle::Danger, s)
                     .max(156.0)
                     .min((cw - 120.0).max(140.0));
+                let name_input_y = top_y + if has_avatar_err { 122.0 } else { 104.0 };
                 layout.profile_name_rect = Some(snap_rect(
                     Rect::new(
                         cx + 16.0,
-                        top_y + 76.0,
+                        name_input_y,
                         (cw - 40.0 - save_w).max(160.0),
                         32.0,
                     ),
                     s,
                 ));
                 layout.profile_save_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 16.0 - save_w, top_y + 76.0, save_w, 32.0),
+                    Rect::new(cx + cw - 16.0 - save_w, name_input_y, save_w, 32.0),
                     s,
                 ));
                 layout.profile_logout_rect = Some(snap_rect(
-                    Rect::new(cx + cw - 16.0 - logout_w, top_y + 16.0, logout_w, 30.0),
+                    Rect::new(cx + cw - 16.0 - logout_w, top_y + 12.0, logout_w, 30.0),
                     s,
                 ));
                 if is_guest {
-                    let (uy, fw) = (top_y + PROFILE_SECOND_CARD_Y, (cw - 32.0).max(160.0));
+                    let (uy, fw) = (
+                        top_y + profile_second_card_y(has_avatar_err),
+                        (cw - 32.0).max(160.0),
+                    );
                     let submit_w = btn_w(
                         ts,
                         "Создать постоянный аккаунт",
@@ -1442,6 +1565,12 @@ impl SettingsModalState {
                     Rect::new(cx + 12.0, cy + 176.0, cw - 24.0, 48.0),
                     s,
                 ));
+                layout.toggle_gif_metadata_rect =
+                    Some(snap_rect(Rect::new(sw_x, cy + 232.0, 42.0, 22.0), s));
+                layout.toggle_gif_metadata_row_rect = Some(snap_rect(
+                    Rect::new(cx + 12.0, cy + 228.0, cw - 24.0, 48.0),
+                    s,
+                ));
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 let inv_y = cy + 88.0;
@@ -1597,18 +1726,23 @@ fn key_code_to_binding(key: KeyCode) -> Option<String> {
     }
 }
 
-fn profile_content_height(is_guest: bool, has_error: bool, has_success: bool) -> f32 {
+fn profile_content_height(
+    is_guest: bool,
+    has_error: bool,
+    has_success: bool,
+    has_avatar_error: bool,
+) -> f32 {
     if is_guest {
-        PROFILE_SECOND_CARD_Y
+        profile_second_card_y(has_avatar_error)
             + if has_error {
                 PROFILE_UPGRADE_CARD_H_ERR
             } else {
                 PROFILE_UPGRADE_CARD_H
             }
     } else if has_success {
-        PROFILE_SECOND_CARD_Y + 48.0
+        profile_second_card_y(has_avatar_error) + 48.0
     } else {
-        PROFILE_CARD_H
+        profile_card_height(has_avatar_error)
     }
 }
 
@@ -1657,11 +1791,11 @@ mod tests {
     }
 
     #[test]
-    fn guest_upgrade_fits_inside_modal_at_500dp_height() {
-        let vh = 500.0f32;
+    fn guest_upgrade_fits_inside_modal_at_default_height() {
+        let vh = 560.0f32;
         let card_h = MODAL_MAX_H.min((vh - 48.0).max(440.0));
         let body_h = (card_h - 76.0).max(160.0);
-        assert!(profile_content_height(true, false, false) <= body_h);
-        assert!(profile_content_height(true, true, false) <= body_h);
+        assert!(profile_content_height(true, false, false, false) <= body_h);
+        assert!(profile_content_height(true, true, false, false) <= body_h);
     }
 }

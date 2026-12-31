@@ -269,7 +269,7 @@ async fn load_chat_members(
 ) -> Result<Vec<ChatMemberDto>, AppError> {
     let rows = sqlx::query(
         "SELECT cm.user_id, u.username, u.display_name, u.kind, cm.role, \
-                cm.joined_at, u.last_seen_at \
+                cm.joined_at, u.last_seen_at, u.avatar_hash \
          FROM chat_members cm \
          JOIN users u ON u.id = cm.user_id \
          WHERE cm.chat_id = $1 AND cm.left_at IS NULL \
@@ -293,6 +293,7 @@ async fn load_chat_members(
             online: online_ids.contains(&user_id),
             joined_at: row.try_get("joined_at")?,
             last_seen_at: row.try_get("last_seen_at")?,
+            avatar_hash: row.try_get("avatar_hash")?,
         });
     }
     Ok(members)

@@ -270,7 +270,8 @@ pub async fn list_users(
     _admin: AdminUser,
 ) -> Result<Json<Vec<UserDto>>, AppError> {
     let rows = sqlx::query(
-        "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at \
+        "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                last_seen_at, avatar_hash \
          FROM users WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC",
     )
     .fetch_all(&state.pool)
@@ -332,7 +333,8 @@ pub async fn patch_user(
          SET is_admin = $2, \
              disabled_at = CASE WHEN $3 THEN COALESCE(disabled_at, now()) ELSE NULL END \
          WHERE id = $1 \
-         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at",
+         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                   last_seen_at, avatar_hash",
     )
     .bind(target_id)
     .bind(next_is_admin)

@@ -11,10 +11,11 @@ use rudis_ui::FilePickMode;
 use uuid::Uuid;
 use winit::event_loop::EventLoopProxy;
 
-use crate::platform_bridges::DesktopUserEvent;
+use crate::platform_bridges::{DesktopUserEvent, dispatch_dialog_then_background};
 
 const MAX_PASTE_FILES: usize = MAX_ATTACHMENTS_PER_MSG;
 const MAX_DROP_QUEUE: usize = MAX_ATTACHMENTS_PER_MSG;
+const MAX_AVATAR_PICK_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn file_pick_mode_for_path(path: &Path) -> FilePickMode {
     let ext = path
@@ -77,6 +78,107 @@ pub(crate) fn effective_upload_limit(mode: FilePickMode, max_attachment_bytes: u
         FilePickMode::Image => max_attachment_bytes.min(MAX_IMAGE_UPLOAD_BYTES),
         FilePickMode::File => max_attachment_bytes,
     }
+}
+
+pub(crate) fn spawn_pick_file_dialog(
+    sink: ExternalRequestSink,
+    proxy: EventLoopProxy<DesktopUserEvent>,
+    error_tx: mpsc::Sender<String>,
+    mode: FilePickMode,
+    max_attachment_bytes: u64,
+    target_chat_id: Uuid,
+) {
+    dispatch_dialog_then_background(
+        rudis_platform::native_dialog_requires_main_thread(),
+        "rudis-pick-file",
+        move || open_pick_file_dialog(&sink, mode),
+        move |path| match read_picked_file_event(
+            mode,
+            &path,
+            max_attachment_bytes,
+            Some(target_chat_id),
+        ) {
+            Ok(event) => {
+                let _ = proxy.send_event(event);
+            }
+            Err(message) => {
+                let _ = error_tx.send(message);
+                let _ = proxy.send_event(DesktopUserEvent::CoreWake);
+            }
+        },
+    );
+}
+
+pub(crate) fn spawn_pick_avatar_image(
+    sink: ExternalRequestSink,
+    proxy: EventLoopProxy<DesktopUserEvent>,
+) {
+    dispatch_dialog_then_background(
+        rudis_platform::native_dialog_requires_main_thread(),
+        "rudis-pick-avatar",
+        move || open_pick_file_dialog(&sink, FilePickMode::Image),
+        move |path| match read_picked_avatar_event(&path) {
+            Ok(event) => {
+                let _ = proxy.send_event(event);
+            }
+            Err(message) => {
+                tracing::warn!(error = %message, "avatar image pick failed");
+                let _ = proxy.send_event(DesktopUserEvent::AvatarPickFailed(message));
+            }
+        },
+    );
+}
+
+fn is_supported_avatar_image(bytes: &[u8]) -> bool {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+    bytes.starts_with(PNG_MAGIC)
+        || bytes.starts_with(JPEG_MAGIC)
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()))
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+}
+
+pub(crate) fn read_picked_avatar_event(path: &Path) -> Result<DesktopUserEvent, String> {
+    let pre_meta =
+        std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать аватар: {err}"))?;
+    if !pre_meta.is_file() {
+        return Err("Аватар должен быть обычным файлом".to_string());
+    }
+    let file =
+        std::fs::File::open(path).map_err(|err| format!("Не удалось открыть аватар: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Не удалось прочитать метаданные аватара: {err}"))?;
+    if !meta.is_file() {
+        return Err("Аватар должен быть обычным файлом".to_string());
+    }
+    let size = meta.len();
+    if size > MAX_AVATAR_PICK_BYTES {
+        return Err(format!(
+            "Файл аватара слишком большой ({size} байт; максимум {MAX_AVATAR_PICK_BYTES})"
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(MAX_AVATAR_PICK_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Не удалось прочитать аватар: {err}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_AVATAR_PICK_BYTES {
+        return Err("Некорректный размер файла аватара".to_string());
+    }
+    if !is_supported_avatar_image(&bytes) {
+        return Err(
+            "Неподдерживаемый формат файла аватара (поддерживаются PNG, JPEG, WebP, GIF)"
+                .to_string(),
+        );
+    }
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("avatar.png")
+        .to_string();
+    Ok(DesktopUserEvent::AvatarPicked { filename, bytes })
 }
 
 pub(crate) fn read_picked_file_event(
@@ -369,5 +471,84 @@ fn handle_clipboard_paste(
 
     if let Ok(text) = clipboard.get_text() {
         let _ = proxy.send_event(DesktopUserEvent::ClipboardText(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_picked_avatar_event_accepts_supported_magic_bytes() {
+        let dir = std::env::temp_dir().join(format!("rudis-avatar-ok-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &[u8])] = &[
+            ("a.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"),
+            ("a.jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            ("a.webp", b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            ("a.gif", b"GIF89a\x01\x00\x01\x00"),
+            ("b.gif", b"GIF87a\x01\x00\x01\x00"),
+        ];
+
+        for (name, payload) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, payload).unwrap();
+            let ev = read_picked_avatar_event(&path)
+                .unwrap_or_else(|e| panic!("expected {name} to succeed, got: {e}"));
+            match ev {
+                DesktopUserEvent::AvatarPicked { filename, bytes } => {
+                    assert_eq!(filename, *name);
+                    assert_eq!(bytes.as_slice(), *payload);
+                }
+                other => panic!("unexpected event for {name}: {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_picked_avatar_event_rejects_unsupported_empty_and_oversized() {
+        let dir = std::env::temp_dir().join(format!("rudis-avatar-err-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_path = dir.join("empty.png");
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_err = read_picked_avatar_event(&empty_path).expect_err("empty file must fail");
+        assert!(
+            empty_err.contains("размер"),
+            "unexpected empty file error: {empty_err}"
+        );
+
+        let text_path = dir.join("fake.png");
+        std::fs::write(&text_path, b"not an image at all").unwrap();
+        let text_err =
+            read_picked_avatar_event(&text_path).expect_err("unsupported format must fail");
+        assert!(
+            text_err.contains("Неподдерживаемый формат"),
+            "unexpected format error: {text_err}"
+        );
+
+        let riff_wav_path = dir.join("sound.webp");
+        std::fs::write(&riff_wav_path, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        let riff_err = read_picked_avatar_event(&riff_wav_path)
+            .expect_err("RIFF/WAVE must not be accepted as WebP");
+        assert!(
+            riff_err.contains("Неподдерживаемый формат"),
+            "unexpected RIFF error: {riff_err}"
+        );
+
+        let big_path = dir.join("huge.png");
+        let mut big_bytes = vec![0u8; (MAX_AVATAR_PICK_BYTES as usize) + 1];
+        big_bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        std::fs::write(&big_path, &big_bytes).unwrap();
+        let big_err = read_picked_avatar_event(&big_path).expect_err(">8 MiB avatar must fail");
+        assert!(
+            big_err.contains("слишком большой"),
+            "unexpected oversized error: {big_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

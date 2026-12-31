@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rudis_media::{DecodedRgba, MediaError};
+use rudis_media::{DecodedFirstFrame, DecodedRgba, MediaError};
 use rudis_proto::{
     AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentKind, AuthResponse,
     CallSummaryDto, ChatDto, ChatKind, ChatMemberChangeKind, ChatMemberDto, ChatMemberRole,
-    FavoriteGifDto, GifItemDto, InviteDto, LinkPreviewDto, MessageDto, MessagesPageResponse,
-    ReactionDto, ServerInfoDto, ServerWsFrame, UserDto, UserSummaryDto,
+    FavoriteGifDto, GifCategoryDto, GifItemDto, InviteDto, LinkPreviewDto, MessageDto,
+    MessagesPageResponse, ReactionDto, ServerInfoDto, ServerWsFrame, StickerItemDto, UserDto,
+    UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,16 +27,20 @@ use crate::ui_contract::{
 };
 use crate::ws_sync::WsSyncEvent;
 
+pub use crate::picker_cache::{
+    AvatarImageCache, GifPreviewCache, MAX_AVATAR_IMAGE_BYTES, MAX_AVATAR_IMAGE_COUNT,
+    MAX_GIF_ANIMATED_BYTES, MAX_GIF_ANIMATED_COUNT, MAX_GIF_COMPACT_BYTES, MAX_GIF_COMPACT_COUNT,
+    dedup_favorite_gifs, find_matching_favorite_key, is_valid_avatar_hash, normalize_gif_url_key,
+};
+
 /// Default per-account disk budget for [`AttachmentCache`] (256 MiB).
 pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// In-memory budget for decoded full-resolution images (64 MiB).
 pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of simultaneously cached decoded images.
 pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
-/// Maximum number of simultaneously cached GIF picker preview states.
-pub const MAX_GIF_PREVIEW_COUNT: usize = 120;
-/// In-memory budget for decoded GIF picker previews (96 MiB).
-pub const MAX_GIF_PREVIEW_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum number of simultaneously cached GIF picker preview states (Level 1 compact cap).
+pub const MAX_GIF_PREVIEW_COUNT: usize = MAX_GIF_COMPACT_COUNT;
 /// Maximum number of cached link previews retained in memory.
 pub const MAX_LINK_PREVIEW_CACHE_ENTRIES: usize = 256;
 /// Key under which the serialized session refresh token is stored in [`SecretStore`].
@@ -225,6 +230,75 @@ impl AttachmentCache {
         .map(Arc::new)
     }
 
+    /// Decodes only the first frame of an image into premultiplied RGBA8 on a blocking thread.
+    pub async fn decode_first_frame_background(
+        bytes: Arc<Vec<u8>>,
+    ) -> Result<DecodedFirstFrame, MediaError> {
+        tokio::task::spawn_blocking(move || rudis_media::decode_image_first_frame_premul(&bytes))
+            .await
+            .map_err(|_| MediaError::DecodeFailed)?
+    }
+
+    /// Returns the relative file path for a cached user avatar if `avatar_hash` is valid ASCII hex.
+    #[must_use]
+    pub fn avatar_rel_path_for(&self, user_id: Uuid, avatar_hash: &str) -> Option<String> {
+        if !is_valid_avatar_hash(avatar_hash) {
+            return None;
+        }
+        Some(format!(
+            "{}/avatars/{user_id}_{}.webp",
+            self.scope_dir,
+            avatar_hash.to_ascii_lowercase()
+        ))
+    }
+
+    /// Reads a cached user avatar from disk and updates its LRU recency.
+    ///
+    /// Returns `Ok(None)` if `avatar_hash` is not valid ASCII hex or the entry is absent.
+    pub fn get_avatar(
+        &self,
+        user_id: Uuid,
+        avatar_hash: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
+            return Ok(None);
+        };
+        let data = self.storage.read_file(&rel_path)?;
+        if data.is_some() {
+            self.touch(&rel_path);
+        }
+        Ok(data)
+    }
+
+    /// Writes a user avatar to the scoped cache and evicts oldest entries above `budget_bytes`.
+    pub fn put_avatar(
+        &self,
+        user_id: Uuid,
+        avatar_hash: &str,
+        bytes: &[u8],
+    ) -> Result<Option<String>, StorageError> {
+        let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
+            return Ok(None);
+        };
+        self.storage.write_file(&rel_path, bytes)?;
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(Some(rel_path))
+    }
+
+    /// Writes a user avatar and runs LRU eviction on a blocking thread off the UI/async worker.
+    pub async fn put_avatar_background(
+        &self,
+        user_id: Uuid,
+        avatar_hash: String,
+        bytes: Vec<u8>,
+    ) -> Result<Option<String>, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put_avatar(user_id, &avatar_hash, &bytes))
+            .await
+            .map_err(|err| StorageError::Io(format!("avatar cache task failed: {err}")))?
+    }
+
     /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
     pub fn clear(&self) -> Result<(), StorageError> {
         if let Ok(mut map) = self.last_access.lock() {
@@ -360,93 +434,6 @@ impl DecodedImageLru {
     }
 }
 
-/// Bounded in-memory LRU cache for GIF picker preview states
-/// (≤ [`MAX_GIF_PREVIEW_COUNT`] entries and ≤ [`MAX_GIF_PREVIEW_BYTES`] bytes).
-#[derive(Clone, Debug)]
-struct GifPreviewCache {
-    entries: HashMap<String, (GifPreviewState, u64)>,
-    total_bytes: usize,
-    clock: u64,
-    max_count: usize,
-    max_bytes: usize,
-}
-
-impl Default for GifPreviewCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            total_bytes: 0,
-            clock: 0,
-            max_count: MAX_GIF_PREVIEW_COUNT,
-            max_bytes: MAX_GIF_PREVIEW_BYTES,
-        }
-    }
-}
-
-fn gif_preview_bytes(state: &GifPreviewState) -> usize {
-    match state {
-        GifPreviewState::Ready(decoded) => decoded.approx_bytes(),
-        GifPreviewState::Idle | GifPreviewState::Loading | GifPreviewState::Failed(_) => 0,
-    }
-}
-
-impl GifPreviewCache {
-    fn insert(&mut self, key: String, state: GifPreviewState) {
-        let (state, new_bytes) = {
-            let bytes = gif_preview_bytes(&state);
-            if bytes > self.max_bytes {
-                (
-                    GifPreviewState::Failed("GIF preview exceeds memory budget".to_string()),
-                    0,
-                )
-            } else {
-                (state, bytes)
-            }
-        };
-        if let Some((prev, _)) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(gif_preview_bytes(&prev));
-        }
-        self.clock = self.clock.saturating_add(1);
-        self.entries.insert(key.clone(), (state, self.clock));
-        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
-
-        while self.entries.len() > self.max_count || self.total_bytes > self.max_bytes {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key.as_str())
-                .min_by_key(|(_, (_, tick))| *tick)
-                .map(|(k, _)| k.clone());
-            let Some(evict_key) = oldest else {
-                break;
-            };
-            if let Some((removed, _)) = self.entries.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(gif_preview_bytes(&removed));
-            }
-        }
-    }
-
-    fn get(&self, key: &str) -> Option<&GifPreviewState> {
-        self.entries.get(key).map(|(state, _)| state)
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
-    }
-
-    fn as_map(&self) -> HashMap<String, GifPreviewState> {
-        self.entries
-            .iter()
-            .map(|(k, (state, _))| (k.clone(), state.clone()))
-            .collect()
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
 /// Core client state store shared between network sync, outbox, cache, and UI snapshots.
 #[derive(Debug)]
 pub struct AppState {
@@ -507,9 +494,28 @@ pub struct AppState {
     pub gif_error: Option<String>,
     pub gif_query: String,
     pub gif_items: Vec<GifItemDto>,
+    pub gif_has_next: bool,
+    pub gif_next_page: u32,
+    pub gif_loading_more: bool,
+    pub gif_active_query: String,
+    pub gif_categories: Vec<GifCategoryDto>,
+    pub gif_categories_loading: bool,
+    pub gif_categories_loaded: bool,
+    pub gif_categories_error: Option<String>,
     pub gif_favorites: Vec<FavoriteGifDto>,
     pub gif_favorites_loaded: bool,
     gif_previews: GifPreviewCache,
+    pub sticker_configured: bool,
+    pub sticker_items: Vec<StickerItemDto>,
+    pub sticker_loading: bool,
+    pub sticker_loading_more: bool,
+    pub sticker_has_next: bool,
+    pub sticker_next_page: u32,
+    pub sticker_error: Option<String>,
+    pub sticker_active_query: String,
+    avatar_images: AvatarImageCache,
+    pub avatar_uploading: bool,
+    pub avatar_error: Option<String>,
 }
 
 impl Default for AppState {
@@ -580,9 +586,28 @@ impl AppState {
             gif_error: None,
             gif_query: String::new(),
             gif_items: Vec::new(),
+            gif_has_next: false,
+            gif_next_page: 0,
+            gif_loading_more: false,
+            gif_active_query: String::new(),
+            gif_categories: Vec::new(),
+            gif_categories_loading: false,
+            gif_categories_loaded: false,
+            gif_categories_error: None,
             gif_favorites: Vec::new(),
             gif_favorites_loaded: false,
             gif_previews: GifPreviewCache::default(),
+            sticker_configured: true,
+            sticker_items: Vec::new(),
+            sticker_loading: false,
+            sticker_loading_more: false,
+            sticker_has_next: false,
+            sticker_next_page: 0,
+            sticker_error: None,
+            sticker_active_query: String::new(),
+            avatar_images: AvatarImageCache::default(),
+            avatar_uploading: false,
+            avatar_error: None,
         }
     }
 
@@ -715,9 +740,28 @@ impl AppState {
         self.gif_error = None;
         self.gif_query.clear();
         self.gif_items.clear();
+        self.gif_has_next = false;
+        self.gif_next_page = 0;
+        self.gif_loading_more = false;
+        self.gif_active_query.clear();
+        self.gif_categories.clear();
+        self.gif_categories_loading = false;
+        self.gif_categories_loaded = false;
+        self.gif_categories_error = None;
         self.gif_favorites.clear();
         self.gif_favorites_loaded = false;
         self.gif_previews.clear();
+        self.sticker_configured = true;
+        self.sticker_items.clear();
+        self.sticker_loading = false;
+        self.sticker_loading_more = false;
+        self.sticker_has_next = false;
+        self.sticker_next_page = 0;
+        self.sticker_error = None;
+        self.sticker_active_query.clear();
+        self.avatar_images.clear();
+        self.avatar_uploading = false;
+        self.avatar_error = None;
         self.typing_by_chat.clear();
         self.bump_revision();
     }
@@ -869,15 +913,46 @@ impl AppState {
         self.decoded_images.entries.len()
     }
 
-    /// Looks up the cached GIF preview state for `key`.
+    /// Looks up the cached GIF/sticker preview state for `key`.
     #[must_use]
-    pub fn gif_preview_state(&self, key: &str) -> Option<&GifPreviewState> {
-        self.gif_previews.get(key)
+    pub fn gif_preview_state(&self, key: &str) -> GifPreviewState {
+        self.gif_previews.state(key)
     }
 
-    /// Updates the bounded GIF preview cache (≤ [`MAX_GIF_PREVIEW_COUNT`] entries).
-    pub fn set_gif_preview(&mut self, key: String, state: GifPreviewState) {
-        self.gif_previews.insert(key, state);
+    /// Returns the Level 1 compressed bytes for `key`, if available for animation promotion.
+    #[must_use]
+    pub fn gif_preview_compressed(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.gif_previews.get_compressed(key)
+    }
+
+    /// Marks `key` as `Loading` in the GIF preview cache.
+    pub fn set_gif_preview_loading(&mut self, key: String) {
+        self.gif_previews.set_loading(key);
+        self.bump_revision();
+    }
+
+    /// Marks `key` as `Failed` in the GIF preview cache (without overwriting a ready entry).
+    pub fn set_gif_preview_failed(&mut self, key: String, message: String) {
+        self.gif_previews.set_failed(key, message);
+        self.bump_revision();
+    }
+
+    /// Inserts a Level 1 compact GIF/sticker preview (compressed bytes + first frame).
+    pub fn insert_gif_preview_compact(
+        &mut self,
+        key: String,
+        compressed_bytes: Arc<Vec<u8>>,
+        first_frame: Arc<DecodedRgba>,
+        is_animated: bool,
+    ) {
+        self.gif_previews
+            .insert_compact(key, compressed_bytes, first_frame, is_animated);
+        self.bump_revision();
+    }
+
+    /// Inserts a Level 2 fully decoded animated GIF preview.
+    pub fn insert_gif_preview_animated(&mut self, key: String, decoded: Arc<DecodedRgba>) {
+        self.gif_previews.insert_animated(key, decoded);
         self.bump_revision();
     }
 
@@ -885,6 +960,51 @@ impl AppState {
     #[must_use]
     pub fn gif_preview_count(&self) -> usize {
         self.gif_previews.len()
+    }
+
+    /// Returns `true` if a decoded avatar for `(user_id, avatar_hash)` is cached in memory.
+    #[must_use]
+    pub fn has_avatar_image(&self, user_id: Uuid, avatar_hash: &str) -> bool {
+        self.avatar_images.contains(user_id, avatar_hash)
+    }
+
+    /// Inserts a decoded user avatar into the bounded in-memory LRU cache.
+    pub fn insert_avatar_image(
+        &mut self,
+        user_id: Uuid,
+        avatar_hash: String,
+        image: Arc<DecodedRgba>,
+    ) {
+        self.avatar_images.insert(user_id, avatar_hash, image);
+        self.bump_revision();
+    }
+
+    /// Applies an updated `UserDto` for the current user across `me`, `directory_users`,
+    /// and all cached `chat_members`.
+    pub fn apply_me_updated(&mut self, user: UserDto) {
+        if let Some(existing) = self.directory_users.iter_mut().find(|u| u.id == user.id) {
+            existing.username = user.username.clone();
+            existing.display_name = user.display_name.clone();
+            existing.kind = user.kind;
+            existing.avatar_hash = user.avatar_hash.clone();
+        }
+        for members in self.chat_members.values_mut() {
+            for member in members {
+                if member.user_id == user.id {
+                    member.username = user.username.clone();
+                    member.display_name = user.display_name.clone();
+                    member.kind = user.kind;
+                    member.avatar_hash = user.avatar_hash.clone();
+                }
+            }
+        }
+        for chat in self.chats.values_mut() {
+            if chat.kind == ChatKind::Dm && chat.peer_user_id == Some(user.id) {
+                chat.title = user.display_name.clone();
+            }
+        }
+        self.me = Some(user);
+        self.bump_revision();
     }
 
     /// Returns the total unread count across all chats.
@@ -1207,6 +1327,7 @@ impl AppState {
                             member.username = user.username.clone();
                             member.display_name = user.display_name.clone();
                             member.kind = user.kind;
+                            member.avatar_hash = user.avatar_hash.clone();
                         }
                     }
                 }
@@ -1221,6 +1342,7 @@ impl AppState {
                     me.username = user.username.clone();
                     me.display_name = user.display_name.clone();
                     me.kind = user.kind;
+                    me.avatar_hash = user.avatar_hash.clone();
                 }
                 self.bump_revision();
             }
@@ -1412,9 +1534,28 @@ impl AppState {
             gif_error: self.gif_error.clone(),
             gif_query: self.gif_query.clone(),
             gif_items: self.gif_items.clone(),
+            gif_has_next: self.gif_has_next,
+            gif_next_page: self.gif_next_page,
+            gif_loading_more: self.gif_loading_more,
+            gif_active_query: self.gif_active_query.clone(),
+            gif_categories: self.gif_categories.clone(),
+            gif_categories_loading: self.gif_categories_loading,
+            gif_categories_loaded: self.gif_categories_loaded,
+            gif_categories_error: self.gif_categories_error.clone(),
             gif_favorites: self.gif_favorites.clone(),
             gif_favorites_loaded: self.gif_favorites_loaded,
-            gif_previews: self.gif_previews.as_map(),
+            gif_previews: self.gif_previews.snapshot_map(),
+            sticker_configured: self.sticker_configured,
+            sticker_items: self.sticker_items.clone(),
+            sticker_loading: self.sticker_loading,
+            sticker_loading_more: self.sticker_loading_more,
+            sticker_has_next: self.sticker_has_next,
+            sticker_next_page: self.sticker_next_page,
+            sticker_error: self.sticker_error.clone(),
+            sticker_active_query: self.sticker_active_query.clone(),
+            avatar_images: self.avatar_images.snapshot_map(),
+            avatar_uploading: self.avatar_uploading,
+            avatar_error: self.avatar_error.clone(),
         }
     }
 
@@ -1641,85 +1782,45 @@ mod tests {
         assert_eq!(state.gif_preview_count(), 0);
 
         for i in 0..(MAX_GIF_PREVIEW_COUNT + 5) {
-            state.set_gif_preview(format!("k{i}"), GifPreviewState::Loading);
+            state.set_gif_preview_loading(format!("k{i}"));
         }
         assert_eq!(state.gif_preview_count(), MAX_GIF_PREVIEW_COUNT);
-        assert!(state.gif_preview_state("k0").is_none());
-        assert!(state.gif_preview_state("k4").is_none());
-        assert_eq!(
-            state.gif_preview_state("k5"),
-            Some(&GifPreviewState::Loading)
-        );
+        assert_eq!(state.gif_preview_state("k0"), GifPreviewState::Idle);
+        assert_eq!(state.gif_preview_state("k4"), GifPreviewState::Idle);
+        assert_eq!(state.gif_preview_state("k5"), GifPreviewState::Loading);
         let last_key = format!("k{}", MAX_GIF_PREVIEW_COUNT + 4);
-        assert_eq!(
-            state.gif_preview_state(&last_key),
-            Some(&GifPreviewState::Loading)
-        );
+        assert_eq!(state.gif_preview_state(&last_key), GifPreviewState::Loading);
 
         let snap = state.snapshot();
         assert_eq!(snap.gif_previews.len(), MAX_GIF_PREVIEW_COUNT);
         assert!(snap.gif_configured);
 
         // Updating an existing key refreshes its recency and keeps size bounded.
-        state.set_gif_preview("k5".to_string(), GifPreviewState::Failed("err".into()));
-        state.set_gif_preview("k_extra".to_string(), GifPreviewState::Loading);
+        state.set_gif_preview_failed("k5".to_string(), "err".into());
+        state.set_gif_preview_loading("k_extra".to_string());
         assert_eq!(state.gif_preview_count(), MAX_GIF_PREVIEW_COUNT);
         assert_eq!(
             state.gif_preview_state("k5"),
-            Some(&GifPreviewState::Failed("err".into()))
+            GifPreviewState::Failed("err".into())
         );
-        assert!(state.gif_preview_state("k6").is_none());
+        assert_eq!(state.gif_preview_state("k6"), GifPreviewState::Idle);
 
-        // Logout resets GIF state and preview cache.
+        // Logout resets GIF, sticker, and avatar state and preview cache.
         state.gif_configured = false;
         state.gif_query = "cats".to_string();
+        state.gif_active_query = "cats".to_string();
         state.gif_favorites_loaded = true;
+        state.sticker_configured = false;
+        state.avatar_uploading = true;
         let secrets = InMemorySecretStore::new();
         state.clear_local_session(&secrets);
         assert!(state.gif_configured);
+        assert!(state.sticker_configured);
         assert!(state.gif_query.is_empty());
+        assert!(state.gif_active_query.is_empty());
         assert!(!state.gif_favorites_loaded);
+        assert!(!state.avatar_uploading);
         assert_eq!(state.gif_preview_count(), 0);
-    }
-
-    #[test]
-    fn gif_preview_cache_evicts_oldest_above_byte_limit() {
-        let mut cache = GifPreviewCache {
-            entries: HashMap::new(),
-            total_bytes: 0,
-            clock: 0,
-            max_count: 100,
-            max_bytes: 1000,
-        };
-        let make_ready = |size: usize| {
-            GifPreviewState::Ready(Arc::new(DecodedRgba {
-                w: 1,
-                h: 1,
-                has_alpha: true,
-                rgba: vec![0u8; size],
-                frames: Vec::new(),
-            }))
-        };
-
-        cache.insert("a".to_string(), make_ready(400));
-        cache.insert("b".to_string(), make_ready(400));
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.total_bytes, 800);
-
-        // Inserting 400 more bytes exceeds 1000 -> evicts oldest ("a").
-        cache.insert("c".to_string(), make_ready(400));
-        assert!(cache.get("a").is_none());
-        assert!(cache.get("b").is_some());
-        assert!(cache.get("c").is_some());
-        assert_eq!(cache.total_bytes, 800);
-
-        // Single entry exceeding max_bytes is stored as Failed with 0 bytes.
-        cache.insert("huge".to_string(), make_ready(2000));
-        assert!(matches!(
-            cache.get("huge"),
-            Some(GifPreviewState::Failed(_))
-        ));
-        assert_eq!(cache.total_bytes, 800);
     }
 
     fn make_user(id: Uuid, display_name: &str) -> UserDto {
@@ -1732,6 +1833,7 @@ mod tests {
             disabled_at: None,
             created_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }
     }
 
@@ -1745,6 +1847,7 @@ mod tests {
             online: true,
             joined_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }
     }
 
@@ -1880,6 +1983,7 @@ mod tests {
             disabled_at: None,
             created_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         });
         state.directory_users = vec![
             UserSummaryDto {
@@ -1889,6 +1993,7 @@ mod tests {
                 kind: UserKind::Guest,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: None,
             },
             UserSummaryDto {
                 id: peer_id,
@@ -1897,6 +2002,7 @@ mod tests {
                 kind: UserKind::Guest,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: None,
             },
         ];
         state.chat_members.insert(
@@ -1911,6 +2017,7 @@ mod tests {
                     online: true,
                     joined_at: Utc::now(),
                     last_seen_at: None,
+                    avatar_hash: None,
                 },
                 ChatMemberDto {
                     user_id: peer_id,
@@ -1921,6 +2028,7 @@ mod tests {
                     online: true,
                     joined_at: Utc::now(),
                     last_seen_at: None,
+                    avatar_hash: None,
                 },
             ],
         );
@@ -1954,6 +2062,7 @@ mod tests {
                 kind: UserKind::Registered,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: Some("aabbccdd".to_string()),
             },
         });
         state.apply_server_ws_frame(ServerWsFrame::UserUpdated {
@@ -1964,6 +2073,7 @@ mod tests {
                 kind: UserKind::Registered,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: Some("11223344".to_string()),
             },
         });
 
@@ -1971,6 +2081,7 @@ mod tests {
         assert_eq!(me.kind, UserKind::Registered);
         assert_eq!(me.username.as_deref(), Some("sergey"));
         assert_eq!(me.display_name, "Сергей");
+        assert_eq!(me.avatar_hash.as_deref(), Some("aabbccdd"));
 
         let dir_me = state
             .directory_users
@@ -1979,6 +2090,7 @@ mod tests {
             .expect("me in directory");
         assert_eq!(dir_me.kind, UserKind::Registered);
         assert_eq!(dir_me.username.as_deref(), Some("sergey"));
+        assert_eq!(dir_me.avatar_hash.as_deref(), Some("aabbccdd"));
 
         let members = state.chat_members.get(&dm_id).expect("dm members");
         let me_member = members
@@ -1988,6 +2100,12 @@ mod tests {
         assert_eq!(me_member.kind, UserKind::Registered);
         assert_eq!(me_member.username.as_deref(), Some("sergey"));
         assert_eq!(me_member.display_name, "Сергей");
+        assert_eq!(me_member.avatar_hash.as_deref(), Some("aabbccdd"));
+        let peer_member = members
+            .iter()
+            .find(|m| m.user_id == peer_id)
+            .expect("peer member");
+        assert_eq!(peer_member.avatar_hash.as_deref(), Some("11223344"));
 
         let dm = state.chats.get(&dm_id).expect("dm summary");
         assert_eq!(dm.title, "Алиса");

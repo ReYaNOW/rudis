@@ -137,6 +137,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 0),
                 last_seen_at: Some(ts(18, 45)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: ids.alice_id,
@@ -147,6 +148,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 5),
                 last_seen_at: Some(ts(18, 44)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: ids.bob_id,
@@ -157,6 +159,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 10),
                 last_seen_at: Some(ts(18, 43)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: ids.carl_id,
@@ -167,6 +170,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 15),
                 last_seen_at: Some(ts(18, 42)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: ids.dima_id,
@@ -177,6 +181,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: false,
                 joined_at: ts(9, 20),
                 last_seen_at: Some(ts(17, 10)),
+                avatar_hash: None,
             },
         ],
     );
@@ -196,6 +201,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 0),
                 last_seen_at: Some(ts(18, 45)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: ids.alice_id,
@@ -206,6 +212,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
                 online: true,
                 joined_at: ts(9, 5),
                 last_seen_at: Some(ts(18, 44)),
+                avatar_hash: None,
             },
         ],
     );
@@ -409,6 +416,7 @@ fn social_snapshot(ids: &SocialIds, user_kind: UserKind) -> AppStateSnapshot {
             disabled_at: None,
             created_at: ts(8, 0),
             last_seen_at: Some(ts(18, 45)),
+            avatar_hash: None,
         }),
         chats,
         selected_chat_id: Some(ids.group_id),

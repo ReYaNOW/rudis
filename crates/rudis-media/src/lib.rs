@@ -63,8 +63,10 @@ pub use jxl::{
     decode_jxl_premul, decode_jxl_straight, decode_jxl_straight_with_limits, is_jxl_magic,
 };
 pub use raster::{
-    ImageFormat, MAX_GIF_DECODED_BYTES, MAX_GIF_FRAMES, ProcessedImage, ValidatedGif,
-    decode_image_premul, detect_image_format, transcode_to_webp, validate_gif_and_thumbhash,
+    AVATAR_MAX_DIM, DecodedFirstFrame, ImageFormat, MAX_GIF_DECODED_BYTES, MAX_GIF_FRAMES,
+    ProcessedAvatar, ProcessedImage, ValidatedGif, decode_image_first_frame_premul,
+    decode_image_first_frame_premul_with_limits, decode_image_premul, detect_image_format,
+    process_avatar_image, transcode_to_webp, validate_gif_and_thumbhash,
 };
 pub use thumbhash::{decode_thumbhash_premul, encode_thumbhash};
 

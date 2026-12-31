@@ -75,6 +75,7 @@ fn make_user(id: Uuid, username: &str, display_name: &str) -> UserDto {
         disabled_at: None,
         created_at: Utc::now(),
         last_seen_at: None,
+        avatar_hash: None,
     }
 }
 
@@ -93,6 +94,7 @@ fn make_dm_chat(id: Uuid, me: &UserDto, peer: &UserDto) -> ChatDto {
                 online: true,
                 joined_at: Utc::now(),
                 last_seen_at: None,
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: peer.id,
@@ -103,6 +105,7 @@ fn make_dm_chat(id: Uuid, me: &UserDto, peer: &UserDto) -> ChatDto {
                 online: true,
                 joined_at: Utc::now(),
                 last_seen_at: None,
+                avatar_hash: None,
             },
         ],
         last_msg_seq: 0,
@@ -239,6 +242,7 @@ async fn handle_users(State(st): State<Arc<RegressionServerState>>) -> impl Into
                 kind: st.me.kind,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: None,
             },
             UserSummaryDto {
                 id: st.peer.id,
@@ -247,6 +251,7 @@ async fn handle_users(State(st): State<Arc<RegressionServerState>>) -> impl Into
                 kind: st.peer.kind,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: None,
             },
         ]),
     )

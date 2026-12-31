@@ -281,6 +281,7 @@ impl MockUpdateServer {
             disabled_at: None,
             last_seen_at: Some(now),
             created_at: now,
+            avatar_hash: None,
         };
         let peer = UserDto {
             id: Uuid::new_v4(),
@@ -291,6 +292,7 @@ impl MockUpdateServer {
             disabled_at: None,
             last_seen_at: Some(now),
             created_at: now,
+            avatar_hash: None,
         };
         let dm_chat = ChatDto {
             id: Uuid::new_v4(),
@@ -306,6 +308,7 @@ impl MockUpdateServer {
                     online: true,
                     joined_at: now,
                     last_seen_at: Some(now),
+                    avatar_hash: None,
                 },
                 ChatMemberDto {
                     user_id: peer.id,
@@ -316,6 +319,7 @@ impl MockUpdateServer {
                     online: true,
                     joined_at: now,
                     last_seen_at: Some(now),
+                    avatar_hash: None,
                 },
             ],
             last_event_seq: 0,

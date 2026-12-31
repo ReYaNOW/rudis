@@ -1569,6 +1569,7 @@ mod tests {
                 kind: rudis_proto::UserKind::Registered,
                 online: true,
                 last_seen_at: None,
+                avatar_hash: None,
             },
         };
         let hub_trait: Arc<dyn EventHub> = hub.clone();

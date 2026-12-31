@@ -11,7 +11,10 @@ use rudis_proto::CallSummaryDto;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
+use crate::avatar_cache::{
+    AvatarTextureCache, RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash,
+};
+use crate::sidebar::{IconPillStyle, draw_icon_pill};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, draw_button, draw_card, rect_contains, safe_scale, snap_dp,
     snap_rect,
@@ -109,6 +112,7 @@ pub struct CallRenderCtx<'a> {
     pub icons: &'a mut IconRasterizer,
     pub video_frames: &'a HashMap<VideoSlot, UiVideoFrame>,
     pub video_textures: &'a mut VideoTexturePool,
+    pub avatars: &'a mut AvatarTextureCache,
 }
 
 /// Active local volume popover state for a remote participant.
@@ -643,9 +647,7 @@ impl CallPanelState {
     /// Renders floating call overlays (volume popover and incoming DM card).
     pub fn render_overlays(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
@@ -664,12 +666,20 @@ impl CallPanelState {
                 .map(|p| p.local_volume)
                 .unwrap_or(1.0)
                 .clamp(0.0, 2.0);
-            render_volume_popover(list, ts, pop_rect, slider_rect, &pop.display_name, gain, s);
+            render_volume_popover(
+                ctx.list,
+                ctx.ts,
+                pop_rect,
+                slider_rect,
+                &pop.display_name,
+                gain,
+                s,
+            );
         }
 
         if let Some(incoming) = snapshot.incoming_call.as_ref() {
             self.compute_incoming_layout(viewport);
-            self.render_incoming_overlay(list, ts, icons, snapshot, incoming, s);
+            self.render_incoming_overlay(ctx, snapshot, incoming, s);
         }
     }
 
@@ -954,13 +964,17 @@ impl CallPanelState {
                 participant: p,
                 is_self,
                 voice_tag,
-                frame: ctx.video_frames.get(&slot),
+                slot,
                 vol_rect: self.call_layout.volume_btn_rects.get(idx).map(|(_, r)| *r),
                 vol_hovered,
                 scale: s,
             };
-            render_participant_tile(list, ts, icons, ctx.video_textures, info);
+            render_participant_tile(ctx, snapshot, info);
         }
+
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
 
         let no_camera = snapshot.cameras.is_empty();
         let toggle_style = |active, on_style| {
@@ -1115,26 +1129,34 @@ impl CallPanelState {
 
     fn render_incoming_overlay(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         incoming: &IncomingCallState,
         scale: f32,
     ) {
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
         let s = safe_scale(scale);
         let card = self.incoming_layout.card_rect;
         draw_card(list, card, 12.0, s);
 
         let av = srect(card.x + 14.0, card.y + 14.0, 38.0, 38.0, s);
-        draw_avatar(
+        let av_hash =
+            resolve_user_avatar_hash(snapshot, Some(incoming.chat_id), incoming.caller_id);
+        draw_user_avatar(
             list,
             ts,
-            av,
-            &incoming.caller_name,
-            incoming.caller_id,
-            true,
-            s,
+            ctx.avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: av,
+                display_name: &incoming.caller_name,
+                user_id: incoming.caller_id,
+                avatar_hash: av_hash,
+                is_group: false,
+                scale: s,
+            },
         );
 
         let tx = av.right() + 12.0;

@@ -1338,3 +1338,58 @@ fn draw_paragraph_skips_inline_fragments() {
         .sum();
     assert_eq!(drawn, own, "the inline run is not drawn twice");
 }
+
+#[test]
+fn emoji_scroll_steps_one_pixel_without_jitter() {
+    for scale in [1.0_f32, 1.25, 1.333, 1.5, 2.0] {
+        let (fallback, _) = CountingFallback::new(vec![]);
+        let (emoji, _) = CountingEmoji::new();
+        let mut ts = TextSystem::new(
+            Box::new(fallback),
+            Box::new(emoji),
+            rudis_draw::TextureIds::new(),
+        );
+        let mut p = Paragraph::new(Wrap::Words);
+        p.push("привет 😀 мир", TextStyle::sans(16.0, Color::hex(0xFFFFFF)));
+        p.layout(&mut ts, 600.0, scale);
+
+        let mut list = DrawList::new();
+        let mut prev_y: Option<f32> = None;
+        let mut expected_h: Option<f32> = None;
+        for y_px in 100..120 {
+            list.begin(800, 400, scale, Some(Color::hex(0x000000)));
+            ts.begin_frame(&mut list);
+            ts.draw_paragraph(&mut list, &p, 0.0, y_px as f32 / scale);
+            let images: Vec<_> = list
+                .quads()
+                .iter()
+                .filter(|q| q.kind() == QuadKind::Image)
+                .collect();
+            assert_eq!(
+                images.len(),
+                1,
+                "scale {scale}, y_px {y_px}: expected one emoji image quad"
+            );
+            let rect = images[0].rect;
+            let y = rect[1];
+            let h = rect[3];
+            if let Some(py) = prev_y {
+                assert_eq!(
+                    y - py,
+                    1.0,
+                    "scale {scale}, y_px {y_px}: expected +1.0 px step, got {py} -> {y}"
+                );
+            }
+            if let Some(eh) = expected_h {
+                assert_eq!(
+                    h, eh,
+                    "scale {scale}, y_px {y_px}: emoji height changed from {eh} to {h}"
+                );
+            } else {
+                assert!(h > 0.0, "scale {scale}: emoji height must be positive");
+                expected_h = Some(h);
+            }
+            prev_y = Some(y);
+        }
+    }
+}

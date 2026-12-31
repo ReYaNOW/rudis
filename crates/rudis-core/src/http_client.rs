@@ -9,14 +9,15 @@ use rudis_proto::{
     AdminTelemetrySummaryDto, ApiError, AttachmentDto, AttachmentUploadMode, AuthResponse,
     AuthTokensDto, CallTokenResponse, ChatDto, CreateDmRequest, CreateGroupRequest,
     CreateInviteRequest, CreateInviteResponse, EditMessageRequest, ErrorCode, FavoriteGifDto,
-    GifSearchResponse, GuestLoginRequest, HealthResponse, ImportGifRequest, InviteDto,
-    LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
-    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery,
-    MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
-    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
-    StartCallRequest, StartCallResponse, TelemetryBatchRequest, TelemetryBatchResponse,
-    UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
-    UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
+    GifCategoriesResponse, GifSearchResponse, GuestLoginRequest, HealthResponse, ImportGifRequest,
+    ImportStickerRequest, InviteDto, LinkPreviewBatchRequest, LinkPreviewBatchResponse,
+    LinkPreviewDto, LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest,
+    RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse,
+    SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse, StickerSearchResponse,
+    TelemetryBatchRequest, TelemetryBatchResponse, UpdateAdminSettingsRequest,
+    UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest,
+    UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -27,6 +28,9 @@ use uuid::Uuid;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_AVATAR_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PICKER_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Error returned by [`HttpClient`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -711,11 +715,11 @@ impl HttpClient {
             .send_authed_raw(|token| {
                 self.client
                     .get(endpoint.clone())
-                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                    .timeout(DEFAULT_REQUEST_TIMEOUT)
                     .bearer_auth(token)
             })
             .await?;
-        parse_bytes_response(resp).await
+        parse_bytes_response_capped(resp, MAX_PICKER_MEDIA_BYTES).await
     }
 
     pub async fn gif_favorites(&self) -> Result<Vec<FavoriteGifDto>, HttpError> {
@@ -747,6 +751,125 @@ impl HttpClient {
         let chat_seg = chat_id.to_string();
         let url = self.endpoint(&["api", "v1", "chats", &chat_seg, "gifs", "import"])?;
         self.send_authed_json(Method::POST, url, Some(req)).await
+    }
+
+    pub async fn gif_categories(&self, locale: &str) -> Result<GifCategoriesResponse, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "gifs", "categories"])?;
+        url.query_pairs_mut().append_pair("locale", locale);
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Stickers (Klipy proxy & import)
+    // -----------------------------------------------------------------------
+
+    pub async fn sticker_trending(
+        &self,
+        page: u32,
+        per_page: u32,
+        locale: &str,
+    ) -> Result<StickerSearchResponse, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "stickers", "trending"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("per_page", &per_page.to_string());
+            pairs.append_pair("locale", locale);
+        }
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn sticker_search(
+        &self,
+        query: &str,
+        page: u32,
+        per_page: u32,
+        locale: &str,
+    ) -> Result<StickerSearchResponse, HttpError> {
+        let mut url = self.endpoint(&["api", "v1", "stickers", "search"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("per_page", &per_page.to_string());
+            pairs.append_pair("locale", locale);
+        }
+        self.send_authed_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn sticker_proxy_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError> {
+        let mut endpoint = self.endpoint(&["api", "v1", "stickers", "proxy"])?;
+        endpoint.query_pairs_mut().append_pair("url", url);
+        let resp = self
+            .send_authed_raw(|token| {
+                self.client
+                    .get(endpoint.clone())
+                    .timeout(DEFAULT_REQUEST_TIMEOUT)
+                    .bearer_auth(token)
+            })
+            .await?;
+        parse_bytes_response_capped(resp, MAX_PICKER_MEDIA_BYTES).await
+    }
+
+    pub async fn sticker_import(
+        &self,
+        chat_id: Uuid,
+        req: &ImportStickerRequest,
+    ) -> Result<AttachmentDto, HttpError> {
+        let chat_seg = chat_id.to_string();
+        let url = self.endpoint(&["api", "v1", "chats", &chat_seg, "stickers", "import"])?;
+        self.send_authed_json(Method::POST, url, Some(req)).await
+    }
+
+    // -----------------------------------------------------------------------
+    // User avatars
+    // -----------------------------------------------------------------------
+
+    pub async fn upload_avatar(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+    ) -> Result<UserDto, HttpError> {
+        let url = self.endpoint(&["api", "v1", "me", "avatar"])?;
+        let payload = Arc::new(bytes);
+        let filename_owned = filename.to_string();
+
+        let resp = self
+            .send_authed_raw(|token| {
+                let part = reqwest::multipart::Part::bytes((*payload).clone())
+                    .file_name(filename_owned.clone());
+                let form = reqwest::multipart::Form::new().part("file", part);
+                self.client
+                    .put(url.clone())
+                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                    .bearer_auth(token)
+                    .multipart(form)
+            })
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn delete_avatar(&self) -> Result<UserDto, HttpError> {
+        let url = self.endpoint(&["api", "v1", "me", "avatar"])?;
+        self.send_authed_json(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn download_avatar(&self, user_id: Uuid) -> Result<Vec<u8>, HttpError> {
+        let user_seg = user_id.to_string();
+        let url = self.endpoint(&["api", "v1", "users", &user_seg, "avatar"])?;
+        let resp = self
+            .send_authed_raw(|token| {
+                self.client
+                    .get(url.clone())
+                    .timeout(DEFAULT_REQUEST_TIMEOUT)
+                    .bearer_auth(token)
+            })
+            .await?;
+        parse_bytes_response_capped(resp, MAX_AVATAR_DOWNLOAD_BYTES).await
     }
 
     // -----------------------------------------------------------------------
@@ -1144,6 +1267,59 @@ async fn parse_bytes_response(resp: Response) -> Result<Vec<u8>, HttpError> {
     Ok(bytes.to_vec())
 }
 
+async fn parse_bytes_response_capped(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let mut err_buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| HttpError::Transport(err.to_string()))?
+        {
+            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            err_buf.extend_from_slice(&chunk[..take]);
+        }
+        return Err(decode_error_body(status, &err_buf));
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(HttpError::Transport(format!(
+            "response body exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(256 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| HttpError::Transport(err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HttpError::Transport(format!(
+                "response body exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn validate_gif_key(gif_key: &str) -> Result<(), HttpError> {
     if gif_key.is_empty()
         || gif_key.len() > 128
@@ -1176,6 +1352,22 @@ fn decode_error_body(status: StatusCode, bytes: &[u8]) -> HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::get;
+    use futures_util::stream;
+    use tokio::net::TcpListener;
+
+    async fn spawn_test_server(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
 
     #[tokio::test]
     async fn gif_remove_favorite_rejects_invalid_keys() {
@@ -1190,5 +1382,96 @@ mod tests {
                 "expected Validation for {bad:?}, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn parse_bytes_response_capped_enforces_limit_on_content_length_and_stream() {
+        let app = Router::new()
+            .route("/exact", get(|| async { vec![0x42u8; 64] }))
+            .route("/over-cl", get(|| async { vec![0x42u8; 65] }))
+            .route(
+                "/over-stream",
+                get(|| async {
+                    let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                        vec![Ok(vec![0x11u8; 40]), Ok(vec![0x22u8; 40])];
+                    Body::from_stream(stream::iter(chunks))
+                }),
+            )
+            .route(
+                "/not-found",
+                get(|| async { (axum::http::StatusCode::NOT_FOUND, "missing") }),
+            );
+        let base = spawn_test_server(app).await;
+        let raw = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+
+        let resp = raw
+            .get(format!("{base}/exact"))
+            .send()
+            .await
+            .expect("exact request");
+        let bytes = parse_bytes_response_capped(resp, 64)
+            .await
+            .expect("exact limit must succeed");
+        assert_eq!(bytes.len(), 64);
+
+        let resp = raw
+            .get(format!("{base}/over-cl"))
+            .send()
+            .await
+            .expect("over-cl request");
+        let err = parse_bytes_response_capped(resp, 64)
+            .await
+            .expect_err("oversized content-length must fail");
+        assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
+
+        let resp = raw
+            .get(format!("{base}/over-stream"))
+            .send()
+            .await
+            .expect("over-stream request");
+        let err = parse_bytes_response_capped(resp, 64)
+            .await
+            .expect_err("oversized streamed body must fail");
+        assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
+
+        let resp = raw
+            .get(format!("{base}/not-found"))
+            .send()
+            .await
+            .expect("not-found request");
+        let err = parse_bytes_response_capped(resp, 64)
+            .await
+            .expect_err("404 must return HttpStatus");
+        assert!(
+            matches!(err, HttpError::HttpStatus { status: 404, .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_avatar_rejects_oversized_response() {
+        let app = Router::new().route(
+            "/api/v1/users/{id}/avatar",
+            get(|| async { vec![0xABu8; MAX_AVATAR_DOWNLOAD_BYTES + 1] }),
+        );
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).expect("valid client");
+        client
+            .set_tokens(Some(SessionTokens {
+                access_token: "tok".to_string(),
+                refresh_token: "ref".to_string(),
+                session_id: Uuid::new_v4(),
+                expires_in_secs: 3600,
+            }))
+            .await;
+
+        let err = client
+            .download_avatar(Uuid::new_v4())
+            .await
+            .expect_err("avatar > 2 MiB must be rejected");
+        assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
     }
 }

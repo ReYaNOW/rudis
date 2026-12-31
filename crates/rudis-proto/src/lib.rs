@@ -14,12 +14,13 @@ pub use models::{
     CallParticipantDto, CallParticipantState, CallStatus, CallSummaryDto, CallTokenResponse,
     ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, CreateDmRequest, CreateGroupRequest,
     CreateInviteRequest, CreateInviteResponse, DependencyStatus, EditMessageRequest,
-    FavoriteGifDto, GifItemDto, GifSearchResponse, GuestLoginRequest, HealthResponse,
-    ImportGifRequest, InviteDto, LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto,
-    LoginRequest, LogoutRequest, MarkReadRequest, MarkReadResponse, MessageDto,
-    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReactionDto, ReadyResponse,
-    RefreshRequest, RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery,
-    SearchMessagesResponse, SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse,
+    FavoriteGifDto, GifCategoriesResponse, GifCategoryDto, GifItemDto, GifSearchResponse,
+    GuestLoginRequest, HealthResponse, ImportGifRequest, ImportStickerRequest, InviteDto,
+    LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
+    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery,
+    MuteChatRequest, ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest,
+    RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest,
+    ServerInfoDto, StartCallRequest, StartCallResponse, StickerItemDto, StickerSearchResponse,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEventInput, TelemetryEventKind,
     UpdateAdminSettingsRequest, UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest,
     UpdateProfileRequest, UpgradeGuestRequest, UserDto, UserKind, UserSummaryDto, WsTicketResponse,
@@ -193,6 +194,7 @@ mod tests {
                 online: true,
                 joined_at: ts,
                 last_seen_at: Some(ts),
+                avatar_hash: None,
             }],
             last_msg_seq: 10,
             last_event_seq: 12,
@@ -744,6 +746,202 @@ mod tests {
                 events: vec![bad_ctrl]
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn avatar_and_gif_metadata_backward_compat_serde() {
+        let user_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let attachment_id = Uuid::new_v4();
+        let ts = sample_ts();
+        let ts_json = serde_json::to_string(&ts).unwrap();
+
+        // Legacy UserDto without avatar_hash deserializes cleanly and omits field when None.
+        let legacy_user_json = format!(
+            r#"{{"id":"{user_id}","username":"alice","display_name":"Alice","kind":"registered","is_admin":false,"disabled_at":null,"created_at":{ts_json},"last_seen_at":null}}"#
+        );
+        let user: UserDto = serde_json::from_str(&legacy_user_json).unwrap();
+        assert_eq!(user.avatar_hash, None);
+        let serialized_user = serde_json::to_string(&user).unwrap();
+        assert!(!serialized_user.contains("avatar_hash"));
+
+        let user_with_avatar = UserDto {
+            avatar_hash: Some("deadbeef".to_owned()),
+            ..user
+        };
+        let roundtrip_user: UserDto =
+            serde_json::from_str(&serde_json::to_string(&user_with_avatar).unwrap()).unwrap();
+        assert_eq!(roundtrip_user, user_with_avatar);
+
+        // Legacy UserSummaryDto without avatar_hash.
+        let legacy_summary_json = format!(
+            r#"{{"id":"{user_id}","username":"alice","display_name":"Alice","kind":"registered","online":true,"last_seen_at":{ts_json}}}"#
+        );
+        let summary: UserSummaryDto = serde_json::from_str(&legacy_summary_json).unwrap();
+        assert_eq!(summary.avatar_hash, None);
+        assert!(
+            !serde_json::to_string(&summary)
+                .unwrap()
+                .contains("avatar_hash")
+        );
+
+        let summary_with_avatar = UserSummaryDto {
+            avatar_hash: Some("cafe0123".to_owned()),
+            ..summary
+        };
+        let roundtrip_summary: UserSummaryDto =
+            serde_json::from_str(&serde_json::to_string(&summary_with_avatar).unwrap()).unwrap();
+        assert_eq!(roundtrip_summary, summary_with_avatar);
+
+        // Legacy ChatMemberDto without avatar_hash.
+        let legacy_member_json = format!(
+            r#"{{"user_id":"{user_id}","username":"alice","display_name":"Alice","kind":"registered","role":"owner","online":true,"joined_at":{ts_json},"last_seen_at":null}}"#
+        );
+        let member: ChatMemberDto = serde_json::from_str(&legacy_member_json).unwrap();
+        assert_eq!(member.avatar_hash, None);
+        assert!(
+            !serde_json::to_string(&member)
+                .unwrap()
+                .contains("avatar_hash")
+        );
+
+        let member_with_avatar = ChatMemberDto {
+            avatar_hash: Some("9988aabb".to_owned()),
+            ..member
+        };
+        let roundtrip_member: ChatMemberDto =
+            serde_json::from_str(&serde_json::to_string(&member_with_avatar).unwrap()).unwrap();
+        assert_eq!(roundtrip_member, member_with_avatar);
+
+        // Legacy FavoriteGifDto without content_sha256.
+        let legacy_fav_json = format!(
+            r#"{{"gif_key":"klipy:1","title":"Cat","attachment_id":null,"gif_url":"https://example.com/a.gif","preview_url":"https://example.com/p.gif","width":320,"height":240,"created_at":{ts_json}}}"#
+        );
+        let fav: FavoriteGifDto = serde_json::from_str(&legacy_fav_json).unwrap();
+        assert_eq!(fav.content_sha256, None);
+        assert!(
+            !serde_json::to_string(&fav)
+                .unwrap()
+                .contains("content_sha256")
+        );
+
+        let fav_with_hash = FavoriteGifDto {
+            content_sha256: Some("abc123def456".to_owned()),
+            ..fav
+        };
+        let roundtrip_fav: FavoriteGifDto =
+            serde_json::from_str(&serde_json::to_string(&fav_with_hash).unwrap()).unwrap();
+        assert_eq!(roundtrip_fav, fav_with_hash);
+
+        // Legacy AttachmentDto without sha256 and source_gif_key.
+        let legacy_att_json = format!(
+            r#"{{"id":"{attachment_id}","chat_id":"{chat_id}","uploader_id":"{user_id}","kind":"image","original_filename":"cat.gif","mime_type":"image/gif","size_bytes":1024,"width":320,"height":240,"created_at":{ts_json}}}"#
+        );
+        let att: AttachmentDto = serde_json::from_str(&legacy_att_json).unwrap();
+        assert_eq!(att.thumbhash, None);
+        assert_eq!(att.sha256, None);
+        assert_eq!(att.source_gif_key, None);
+        let serialized_att = serde_json::to_string(&att).unwrap();
+        assert!(!serialized_att.contains("sha256"));
+        assert!(!serialized_att.contains("source_gif_key"));
+
+        let att_with_meta = AttachmentDto {
+            sha256: Some("0123456789abcdef".to_owned()),
+            source_gif_key: Some("klipy:1".to_owned()),
+            ..att
+        };
+        let roundtrip_att: AttachmentDto =
+            serde_json::from_str(&serde_json::to_string(&att_with_meta).unwrap()).unwrap();
+        assert_eq!(roundtrip_att, att_with_meta);
+
+        // Legacy ImportGifRequest without gif_key.
+        let legacy_import: ImportGifRequest =
+            serde_json::from_str(r#"{"gif_url":"https://example.com/a.gif","title":"Cat"}"#)
+                .unwrap();
+        assert_eq!(legacy_import.gif_key, None);
+        assert_eq!(legacy_import.attachment_id, None);
+
+        let import_with_key = ImportGifRequest {
+            gif_url: Some("https://example.com/a.gif".to_owned()),
+            attachment_id: Some(attachment_id),
+            title: Some("Cat".to_owned()),
+            gif_key: Some("klipy:1".to_owned()),
+        };
+        let roundtrip_import: ImportGifRequest =
+            serde_json::from_str(&serde_json::to_string(&import_with_key).unwrap()).unwrap();
+        assert_eq!(roundtrip_import, import_with_key);
+    }
+
+    #[test]
+    fn gif_categories_and_stickers_serde_roundtrip() {
+        let categories = GifCategoriesResponse {
+            configured: true,
+            categories: vec![GifCategoryDto {
+                name: "Reactions".to_owned(),
+                query: "reactions".to_owned(),
+                preview_url: "https://example.com/reactions.gif".to_owned(),
+            }],
+        };
+        let roundtrip_categories: GifCategoriesResponse =
+            serde_json::from_str(&serde_json::to_string(&categories).unwrap()).unwrap();
+        assert_eq!(roundtrip_categories, categories);
+
+        let stickers = StickerSearchResponse {
+            configured: true,
+            items: vec![StickerItemDto {
+                id: "stk-1".to_owned(),
+                title: "Wave".to_owned(),
+                sticker_url: "https://example.com/wave.webp".to_owned(),
+                preview_url: "https://example.com/wave-preview.webp".to_owned(),
+                width: 256,
+                height: 256,
+            }],
+            has_next: true,
+            next_page: 2,
+        };
+        let roundtrip_stickers: StickerSearchResponse =
+            serde_json::from_str(&serde_json::to_string(&stickers).unwrap()).unwrap();
+        assert_eq!(roundtrip_stickers, stickers);
+
+        // Minimal StickerSearchResponse / StickerItemDto rely on #[serde(default)].
+        let minimal_stickers: StickerSearchResponse = serde_json::from_str(
+            r#"{"configured":true,"items":[{"id":"stk-2","sticker_url":"https://example.com/s.png"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            minimal_stickers,
+            StickerSearchResponse {
+                configured: true,
+                items: vec![StickerItemDto {
+                    id: "stk-2".to_owned(),
+                    title: String::new(),
+                    sticker_url: "https://example.com/s.png".to_owned(),
+                    preview_url: String::new(),
+                    width: 0,
+                    height: 0,
+                }],
+                has_next: false,
+                next_page: 0,
+            }
+        );
+
+        let import_sticker = ImportStickerRequest {
+            sticker_url: "https://example.com/wave.webp".to_owned(),
+            title: Some("Wave".to_owned()),
+        };
+        let roundtrip_import_sticker: ImportStickerRequest =
+            serde_json::from_str(&serde_json::to_string(&import_sticker).unwrap()).unwrap();
+        assert_eq!(roundtrip_import_sticker, import_sticker);
+
+        let minimal_import_sticker: ImportStickerRequest =
+            serde_json::from_str(r#"{"sticker_url":"https://example.com/wave.webp"}"#).unwrap();
+        assert_eq!(
+            minimal_import_sticker,
+            ImportStickerRequest {
+                sticker_url: "https://example.com/wave.webp".to_owned(),
+                title: None,
+            }
         );
     }
 }

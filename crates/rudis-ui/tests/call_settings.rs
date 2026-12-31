@@ -79,6 +79,7 @@ fn base_snapshot(is_admin: bool, kind: UserKind) -> AppStateSnapshot {
             disabled_at: None,
             created_at: now,
             last_seen_at: Some(now),
+            avatar_hash: None,
         }),
         chats: vec![ChatSummaryView {
             id: group_id,
@@ -1132,6 +1133,8 @@ fn logout_clears_modals_sensitive_fields_chat_feed_and_frees_textures() {
             width: Some(4),
             height: Some(4),
             thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
             created_at: now,
         }],
         reactions: vec![],
@@ -1243,6 +1246,7 @@ fn admin_users_scroll_uses_positive_delta_for_scroll_down() {
             disabled_at: None,
             created_at: now,
             last_seen_at: Some(now),
+            avatar_hash: None,
         })
         .collect();
 

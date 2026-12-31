@@ -63,6 +63,7 @@ fn make_state_with_me(me_id: Uuid) -> AppState {
         disabled_at: None,
         created_at: Utc::now(),
         last_seen_at: None,
+        avatar_hash: None,
     });
     state
 }
