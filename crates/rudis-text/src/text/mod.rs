@@ -875,7 +875,7 @@ impl TextSystem {
         }
         let rect = Rect::new(
             x.round(),
-            (baseline - e.bitmap.h as f32).round(),
+            (baseline - e.bitmap.h as f32 * 0.8).round(),
             e.bitmap.w as f32,
             e.bitmap.h as f32,
         );

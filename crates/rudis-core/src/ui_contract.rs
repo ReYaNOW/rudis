@@ -259,6 +259,8 @@ pub struct ClientSettingsView {
     pub master_output_volume: f32,
     #[serde(default)]
     pub show_gif_metadata: bool,
+    #[serde(default)]
+    pub autoscroll_on_typing: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -285,6 +287,7 @@ impl Default for ClientSettingsView {
             mic_gain: 1.0,
             master_output_volume: 1.0,
             show_gif_metadata: false,
+            autoscroll_on_typing: false,
         }
     }
 }
@@ -356,6 +359,7 @@ pub struct AppStateSnapshot {
     pub server_info: Option<ServerInfoDto>,
     pub auth_error: Option<String>,
     pub status_banner: Option<String>,
+    pub status_banner_seq: u64,
     pub me: Option<UserDto>,
     pub directory_users: Vec<UserSummaryDto>,
     pub chats: Vec<ChatSummaryView>,
@@ -443,6 +447,7 @@ impl Default for AppStateSnapshot {
             server_info: None,
             auth_error: None,
             status_banner: None,
+            status_banner_seq: 0,
             me: None,
             directory_users: Vec::new(),
             chats: Vec::new(),
@@ -644,6 +649,10 @@ pub enum CoreCommand {
         chat_id: Uuid,
         seq: i64,
     },
+    JumpToLatest {
+        chat_id: Uuid,
+    },
+    ClearAroundSeq,
     UploadAttachment {
         chat_id: Uuid,
         filename: String,

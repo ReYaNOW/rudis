@@ -14,6 +14,7 @@ use crate::avatar_cache::{
 };
 use crate::chat_feed::{ChatFeedLayout, HoverActionKind};
 use crate::gif_emoji_picker::draw_composer_gif_button;
+use crate::members_search::resolve_sender_name;
 use crate::sidebar::{IconPillStyle, draw_icon_pill, draw_icon_pill_sized};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, TextInput, apply_pointer_cursor, apply_text_cursor,
@@ -928,7 +929,67 @@ pub(crate) fn estimate_message_height(msg: &MessageDto, is_grouped: bool) -> f32
     if !msg.reactions.is_empty() {
         h += 28.0;
     }
-    if is_grouped { h.max(24.0) } else { h.max(46.0) }
+    if is_grouped { h.max(34.0) } else { h.max(46.0) }
+}
+
+fn is_gif_attachment(att: &AttachmentDto) -> bool {
+    att.kind == AttachmentKind::Image
+        && (att.mime_type.eq_ignore_ascii_case("image/gif")
+            || att.original_filename.to_ascii_lowercase().ends_with(".gif"))
+}
+
+pub(crate) fn format_reply_preview(msg: &MessageDto) -> (Option<Icon>, String) {
+    if msg.deleted_at.is_some() {
+        return (None, "Сообщение удалено".to_string());
+    }
+    if !msg.body.trim().is_empty() {
+        let collapsed = msg
+            .body
+            .replace("\r\n", "\n")
+            .split(['\n', '\r'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (None, collapsed);
+    }
+    if msg.attachments.is_empty() {
+        return (None, "Вложение".to_string());
+    }
+    if msg.attachments.iter().all(is_gif_attachment) {
+        return (Some(Icon::Image), "GIF".to_string());
+    }
+    if msg
+        .attachments
+        .iter()
+        .all(|a| a.kind == AttachmentKind::Image)
+    {
+        let label = if msg.attachments.len() == 1 {
+            "Изображение".to_string()
+        } else {
+            format!("Изображения ({})", msg.attachments.len())
+        };
+        return (Some(Icon::Image), label);
+    }
+    if msg
+        .attachments
+        .iter()
+        .all(|a| a.kind == AttachmentKind::File)
+    {
+        let label = match msg.attachments.as_slice() {
+            [att] => {
+                let name = att.original_filename.trim();
+                if name.is_empty() {
+                    "Файл".to_string()
+                } else {
+                    format!("Файл: {name}")
+                }
+            }
+            atts => format!("Файлы ({})", atts.len()),
+        };
+        return (Some(Icon::File), label);
+    }
+    (None, "Вложение".to_string())
 }
 
 pub(crate) fn find_attachment(snapshot: &AppStateSnapshot, att_id: Uuid) -> Option<&AttachmentDto> {
@@ -940,14 +1001,7 @@ pub(crate) fn find_attachment(snapshot: &AppStateSnapshot, att_id: Uuid) -> Opti
 }
 
 pub(crate) fn format_bytes(bytes: i64) -> String {
-    let b = bytes.max(0) as f64;
-    if b >= 1_048_576.0 {
-        format!("{:.1} МБ", b / 1_048_576.0)
-    } else if b >= 1024.0 {
-        format!("{:.0} КБ", b / 1024.0)
-    } else {
-        format!("{:.0} Б", b)
-    }
+    rudis_core::format_human_bytes(bytes.max(0) as u64)
 }
 
 pub(crate) struct ComposerRenderState<'a> {
@@ -980,20 +1034,25 @@ pub(crate) fn render_composer_bar(
 
     let banner_y = rect.y + 8.0;
     let banner_info = if let Some(err) = state.local_error {
-        Some((err.to_string(), palette::ERROR))
+        Some((None, err.to_string(), palette::ERROR))
     } else if state.editing_message_id.is_some() {
         Some((
+            None,
             "Редактирование сообщения".to_string(),
             palette::TEXT_SECONDARY,
         ))
     } else if let Some(reply_id) = state.reply_to {
-        let snippet = snapshot
+        let (icon, text) = snapshot
             .messages
             .iter()
             .find(|m| m.id == reply_id)
-            .map(|m| m.body.as_str())
-            .unwrap_or("сообщение");
-        Some((format!("Ответ: {snippet}"), palette::TEXT_SECONDARY))
+            .map(|m| {
+                let who = resolve_sender_name(snapshot, chat_id, m.sender_id);
+                let (icon, preview) = format_reply_preview(m);
+                (icon, format!("Ответ: {who} — {preview}"))
+            })
+            .unwrap_or_else(|| (None, "Ответ: сообщение".to_string()));
+        Some((icon, text, palette::TEXT_SECONDARY))
     } else {
         let pending_count = snapshot
             .pending_uploads
@@ -1002,6 +1061,7 @@ pub(crate) fn render_composer_bar(
             .count();
         if pending_count > 0 {
             Some((
+                None,
                 format!("Прикреплено файлов: {pending_count}"),
                 palette::TEXT_SECONDARY,
             ))
@@ -1011,16 +1071,23 @@ pub(crate) fn render_composer_bar(
     };
 
     let has_banner = banner_info.is_some();
-    if let Some((txt, txt_color)) = banner_info {
+    if let Some((icon_opt, txt, txt_color)) = banner_info {
         let br = snap_rect(
             Rect::new(rect.x + 16.0, banner_y, (rect.w - 32.0).max(80.0), 24.0),
             s,
         );
         draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
+        let (tx, tw) = if let Some(icon) = icon_opt {
+            let ir = snap_rect(Rect::new(br.x + 8.0, br.y + 5.0, 14.0, 14.0), s);
+            ts.draw_icon(list, icons, icon, ir, txt_color);
+            (snap_dp(br.x + 26.0, s), (br.w - 54.0).max(40.0))
+        } else {
+            (snap_dp(br.x + 8.0, s), (br.w - 36.0).max(40.0))
+        };
         let mut bp = Paragraph::new(Wrap::Words);
         bp.push(&txt, TextStyle::sans(12.0, txt_color).ellipsis());
-        bp.layout(ts, (br.w - 36.0).max(40.0), s);
-        ts.draw_paragraph(list, &bp, snap_dp(br.x + 8.0, s), snap_dp(br.y + 4.0, s));
+        bp.layout(ts, tw, s);
+        ts.draw_paragraph(list, &bp, tx, snap_dp(br.y + 4.0, s));
 
         let close_r = snap_rect(Rect::new(br.right() - 22.0, br.y + 2.0, 20.0, 20.0), s);
         state.layout.banner_close_rect = Some(close_r);
@@ -1215,4 +1282,154 @@ pub(crate) fn chat_overlays_desired_cursor(
         }
     }
     cursor
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn sample_msg(body: &str, attachments: Vec<AttachmentDto>, deleted: bool) -> MessageDto {
+        MessageDto {
+            id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            seq: 1,
+            sender_id: Uuid::new_v4(),
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: body.to_string(),
+            attachments,
+            reactions: Vec::new(),
+            created_at: Utc::now(),
+            edited_at: None,
+            deleted_at: deleted.then(Utc::now),
+        }
+    }
+
+    fn sample_att(kind: AttachmentKind, filename: &str, mime_type: &str) -> AttachmentDto {
+        AttachmentDto {
+            id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            uploader_id: Uuid::new_v4(),
+            kind,
+            original_filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            size_bytes: 1024,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn format_reply_preview_covers_text_deleted_and_attachments() {
+        assert_eq!(
+            format_reply_preview(&sample_msg("Привет", vec![], false)),
+            (None, "Привет".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "  строка 1\r\nстрока 2\n  строка 3  ",
+                vec![],
+                false
+            )),
+            (None, "строка 1 строка 2 строка 3".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "текст",
+                vec![sample_att(AttachmentKind::Image, "a.gif", "image/gif")],
+                true
+            )),
+            (None, "Сообщение удалено".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![sample_att(AttachmentKind::Image, "anim.webp", "IMAGE/GIF")],
+                false
+            )),
+            (Some(Icon::Image), "GIF".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "   ",
+                vec![sample_att(
+                    AttachmentKind::Image,
+                    "cat.GIF",
+                    "application/octet-stream"
+                )],
+                false
+            )),
+            (Some(Icon::Image), "GIF".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![sample_att(AttachmentKind::Image, "photo.png", "image/png")],
+                false
+            )),
+            (Some(Icon::Image), "Изображение".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![
+                    sample_att(AttachmentKind::Image, "1.png", "image/png"),
+                    sample_att(AttachmentKind::Image, "2.jpg", "image/jpeg"),
+                ],
+                false
+            )),
+            (Some(Icon::Image), "Изображения (2)".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![sample_att(
+                    AttachmentKind::File,
+                    "report.pdf",
+                    "application/pdf"
+                )],
+                false
+            )),
+            (Some(Icon::File), "Файл: report.pdf".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![sample_att(
+                    AttachmentKind::File,
+                    "   ",
+                    "application/octet-stream"
+                )],
+                false
+            )),
+            (Some(Icon::File), "Файл".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg(
+                "",
+                vec![
+                    sample_att(AttachmentKind::File, "a.txt", "text/plain"),
+                    sample_att(AttachmentKind::File, "b.txt", "text/plain"),
+                ],
+                false
+            )),
+            (Some(Icon::File), "Файлы (2)".to_string())
+        );
+        assert_eq!(
+            format_reply_preview(&sample_msg("", vec![], false)),
+            (None, "Вложение".to_string())
+        );
+    }
+
+    #[test]
+    fn estimate_grouped_message_height_is_at_least_34() {
+        let msg = sample_msg("ok", vec![], false);
+        assert!(estimate_message_height(&msg, true) >= 34.0);
+    }
 }

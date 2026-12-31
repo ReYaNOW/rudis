@@ -149,25 +149,34 @@ pub(super) fn render_participant_tile(
             s,
         );
     } else {
-        let av_sz = (tile.h * 0.36).clamp(40.0, 64.0);
-        let ax = tile.x + (tile.w - av_sz) * 0.5;
-        let ay = tile.y + (tile.h - av_sz) * 0.46;
-        let chat_id = snapshot.active_call.as_ref().map(|c| c.chat_id);
-        let av_hash = resolve_user_avatar_hash(snapshot, chat_id, p.user_id);
-        draw_user_avatar(
-            list,
-            ts,
-            avatars,
-            snapshot,
-            UserAvatarSpec {
-                rect: srect(ax, ay, av_sz, av_sz, s),
-                display_name: &p.display_name,
-                user_id: p.user_id,
-                avatar_hash: av_hash,
-                is_group: false,
-                scale: s,
-            },
-        );
+        let av_top_pad = 4.0;
+        let av_bottom_limit = (tile.bottom() - 34.0).max(tile.y + av_top_pad);
+        let max_av = (av_bottom_limit - (tile.y + av_top_pad))
+            .min(tile.w - 16.0)
+            .max(0.0);
+        let av_sz = (tile.h * 0.36).clamp(40.0, 64.0).min(max_av);
+        if av_sz >= 18.0 {
+            let ax = tile.x + (tile.w - av_sz) * 0.5;
+            let ay = (tile.y + (tile.h - av_sz) * 0.46)
+                .min(av_bottom_limit - av_sz)
+                .max(tile.y + av_top_pad);
+            let chat_id = snapshot.active_call.as_ref().map(|c| c.chat_id);
+            let av_hash = resolve_user_avatar_hash(snapshot, chat_id, p.user_id);
+            draw_user_avatar(
+                list,
+                ts,
+                avatars,
+                snapshot,
+                UserAvatarSpec {
+                    rect: srect(ax, ay, av_sz, av_sz, s),
+                    display_name: &p.display_name,
+                    user_id: p.user_id,
+                    avatar_hash: av_hash,
+                    is_group: false,
+                    scale: s,
+                },
+            );
+        }
         if info.is_self {
             let st = TextStyle::sans(11.0, palette::TEXT_MUTED);
             draw_text(

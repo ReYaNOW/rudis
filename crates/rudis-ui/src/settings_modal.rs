@@ -113,6 +113,7 @@ pub struct SettingsModalLayout {
     pub toggle_tray_rect: Option<Rect>,
     pub toggle_notifications_rect: Option<Rect>,
     pub toggle_sounds_rect: Option<Rect>,
+    pub toggle_autoscroll_rect: Option<Rect>,
     pub toggle_telemetry_rect: Option<Rect>,
     pub toggle_telemetry_row_rect: Option<Rect>,
     pub toggle_gif_metadata_rect: Option<Rect>,
@@ -1389,16 +1390,18 @@ impl SettingsModalState {
                     Some(snap_rect(Rect::new(sw_x, cy + 92.0, 42.0, 22.0), s));
                 layout.toggle_sounds_rect =
                     Some(snap_rect(Rect::new(sw_x, cy + 136.0, 42.0, 22.0), s));
-                layout.toggle_telemetry_rect =
+                layout.toggle_autoscroll_rect =
                     Some(snap_rect(Rect::new(sw_x, cy + 180.0, 42.0, 22.0), s));
+                layout.toggle_telemetry_rect =
+                    Some(snap_rect(Rect::new(sw_x, cy + 224.0, 42.0, 22.0), s));
                 layout.toggle_telemetry_row_rect = Some(snap_rect(
-                    Rect::new(cx + 12.0, cy + 176.0, cw - 24.0, 48.0),
+                    Rect::new(cx + 12.0, cy + 220.0, cw - 24.0, 48.0),
                     s,
                 ));
                 layout.toggle_gif_metadata_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 232.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 276.0, 42.0, 22.0), s));
                 layout.toggle_gif_metadata_row_rect = Some(snap_rect(
-                    Rect::new(cx + 12.0, cy + 228.0, cw - 24.0, 48.0),
+                    Rect::new(cx + 12.0, cy + 272.0, cw - 24.0, 48.0),
                     s,
                 ));
             }

@@ -1652,15 +1652,31 @@ fn load_older_messages_only_on_upward_scroll_and_deduplicated() {
         ..AppStateSnapshot::default()
     };
 
+    let mut initial_snap = snap.clone();
+    initial_snap.has_older_messages = false;
+
     let mut app = UiApp::new();
-    app.apply_snapshot(snap.clone());
+    app.apply_snapshot(initial_snap);
     let _ = render_once(&mut app);
 
     let vp = app.chat_feed().layout().feed_viewport_rect;
     let cx = vp.x + vp.w * 0.5;
     let cy = vp.y + vp.h * 0.5;
 
-    // Start at the very top (offset == 0). Scrolling DOWN must NOT trigger LoadOlderMessages.
+    // Chat opens pinned at the bottom; scroll to the very top before enabling has_older_messages.
+    for _ in 0..30 {
+        let _ = app.handle_event(UiInputEvent::Scroll {
+            delta_x_dp: 0.0,
+            delta_y_dp: -500.0,
+            x_dp: cx,
+            y_dp: cy,
+        });
+        app.settle_animations();
+    }
+    app.apply_snapshot(snap.clone());
+    let _ = render_once(&mut app);
+
+    // At the very top (offset == 0). Scrolling DOWN must NOT trigger LoadOlderMessages.
     let acts_down = app.handle_event(UiInputEvent::Scroll {
         delta_x_dp: 0.0,
         delta_y_dp: 40.0,

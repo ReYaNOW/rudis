@@ -1428,3 +1428,151 @@ async fn ws_chat_created_tracks_cursor_and_hello_ack_removes_absent_chats() {
     assert!(!app_state.chat_cursors.contains_key(&chat_cursor_only));
     assert_eq!(app_state.selected_chat_id, None);
 }
+
+#[test]
+fn ws_message_created_does_not_corrupt_historical_window_with_has_newer() {
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+
+    let mut state = AppState::new();
+    state.me = Some(make_user(alice_id, "alice", "Alice"));
+    let mut chat_dto = make_chat_dto(chat_id, "General", 200, alice_id);
+    chat_dto.last_msg_seq = 200;
+    chat_dto.last_read_seq = 200;
+    chat_dto.unread_count = 0;
+    state.replace_chats(vec![chat_dto]);
+
+    // Load historical window [1..=50] with has_more_after = true.
+    let historical: Vec<MessageDto> = (1..=50)
+        .map(|seq| make_message(chat_id, bob_id, seq, Uuid::new_v4(), &format!("msg-{seq}")))
+        .collect();
+    let msg_25_id = historical[24].id;
+    let msg_10 = historical[9].clone();
+    state.replace_chat_messages(
+        chat_id,
+        MessagesPageResponse {
+            messages: historical,
+            has_more_before: false,
+            has_more_after: true,
+        },
+    );
+    assert_eq!(state.has_newer_by_chat.get(&chat_id), Some(&true));
+    assert_eq!(state.messages_by_chat[&chat_id].len(), 50);
+
+    // Incoming WS MessageCreated #201 beyond historical window must NOT be appended to [1..=50],
+    // while chat preview, last_msg_seq, unread_count, and revision still update.
+    let rev_before = state.revision;
+    let incoming_201 = make_message(chat_id, bob_id, 201, Uuid::new_v4(), "latest from bob");
+    state.apply_ws_sync_event(WsSyncEvent::Frame(ServerWsFrame::MessageCreated {
+        chat_id,
+        event_seq: 201,
+        message: Box::new(incoming_201),
+    }));
+
+    let msgs = &state.messages_by_chat[&chat_id];
+    assert_eq!(msgs.len(), 50);
+    assert_eq!(msgs.first().map(|m| m.seq), Some(1));
+    assert_eq!(msgs.last().map(|m| m.seq), Some(50));
+    assert_eq!(state.has_newer_by_chat.get(&chat_id), Some(&true));
+    assert!(state.revision > rev_before);
+
+    let chat = &state.chats[&chat_id];
+    assert_eq!(chat.last_msg_seq, 201);
+    assert_eq!(chat.unread_count, 1);
+    assert!(
+        chat.last_message_preview
+            .as_deref()
+            .is_some_and(|p| p.contains("latest from bob"))
+    );
+
+    // Editing #25 inside the historical window still updates #25 in place.
+    let edited_at = Utc::now();
+    state.apply_ws_sync_event(WsSyncEvent::Frame(ServerWsFrame::MessageEdited {
+        chat_id,
+        event_seq: 202,
+        message_id: msg_25_id,
+        body: "edited-25".to_string(),
+        edited_at,
+    }));
+    let msg_25 = state.messages_by_chat[&chat_id]
+        .iter()
+        .find(|m| m.id == msg_25_id)
+        .expect("#25 must remain in historical window");
+    assert_eq!(msg_25.body, "edited-25");
+    assert_eq!(msg_25.edited_at, Some(edited_at));
+
+    // In-window upsert (same id as #10) still updates #10 in place without growing the window.
+    let mut updated_10 = msg_10;
+    updated_10.body = "updated-10".to_string();
+    state.on_send_message_ack(updated_10);
+    assert_eq!(state.messages_by_chat[&chat_id].len(), 50);
+    assert_eq!(state.messages_by_chat[&chat_id][9].body, "updated-10");
+
+    // Own send ack (#202) beyond historical window still clears outbox and advances last_msg_seq
+    // without injecting a gap into [1..=50].
+    let own_client_id = Uuid::new_v4();
+    state.enqueue_outbox(OutboxEntry::new(
+        own_client_id,
+        chat_id,
+        "own latest".to_string(),
+        None,
+        Vec::new(),
+    ));
+    assert_eq!(state.outbox.len(), 1);
+    let ack_202 = make_message(chat_id, alice_id, 202, own_client_id, "own latest");
+    state.on_send_message_ack(ack_202);
+    assert!(state.outbox.is_empty());
+    assert_eq!(state.messages_by_chat[&chat_id].len(), 50);
+    assert_eq!(
+        state.messages_by_chat[&chat_id].last().map(|m| m.seq),
+        Some(50)
+    );
+    assert_eq!(state.chats[&chat_id].last_msg_seq, 202);
+}
+
+#[test]
+fn set_status_banner_increments_seq_on_repeated_identical_errors() {
+    let mut state = AppState::new();
+    assert_eq!(state.status_banner, None);
+    assert_eq!(state.status_banner_seq, 0);
+    assert_eq!(state.snapshot().status_banner_seq, 0);
+
+    let rev0 = state.revision;
+    state.set_status_banner(Some("Failed to jump to latest messages".to_string()));
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Failed to jump to latest messages")
+    );
+    assert_eq!(state.status_banner_seq, 1);
+    assert!(state.revision > rev0);
+    let snap1 = state.snapshot();
+    assert_eq!(snap1.status_banner_seq, 1);
+    assert_eq!(
+        snap1.status_banner.as_deref(),
+        Some("Failed to jump to latest messages")
+    );
+
+    // Identical second error must still increment status_banner_seq and revision.
+    let rev1 = state.revision;
+    state.set_status_banner(Some("Failed to jump to latest messages".to_string()));
+    assert_eq!(state.status_banner_seq, 2);
+    assert!(state.revision > rev1);
+    assert_eq!(state.snapshot().status_banner_seq, 2);
+
+    // Clearing the banner bumps revision without incrementing status_banner_seq.
+    let rev2 = state.revision;
+    state.set_status_banner(None);
+    assert_eq!(state.status_banner, None);
+    assert_eq!(state.status_banner_seq, 2);
+    assert!(state.revision > rev2);
+    assert_eq!(state.snapshot().status_banner_seq, 2);
+
+    // WS error paths also route through set_status_banner and increment status_banner_seq.
+    state.apply_ws_sync_event(WsSyncEvent::ProtocolError("ws err".to_string()));
+    assert_eq!(state.status_banner_seq, 3);
+    state.apply_server_ws_frame(ServerWsFrame::Error {
+        error: ApiError::new(ErrorCode::InternalError, "server err"),
+    });
+    assert_eq!(state.status_banner_seq, 4);
+}

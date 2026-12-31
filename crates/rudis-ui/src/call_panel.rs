@@ -44,9 +44,9 @@ use overlay::{
 };
 pub(crate) use overlay::{call_panel_overlay_cursor, call_panel_top_cursor};
 
-const CALL_HEADER_H: f32 = 38.0;
+const CALL_HEADER_H: f32 = 41.0;
 const OVERRIDE_BANNER_H: f32 = 28.0;
-const CALL_CONTROLS_H: f32 = 46.0;
+const CALL_CONTROLS_H: f32 = 53.0;
 const GROUP_BANNER_H: f32 = 48.0;
 const INCOMING_CARD_W: f32 = 348.0;
 const INCOMING_CARD_H: f32 = 114.0;
@@ -330,6 +330,10 @@ impl CallPanelState {
         self.context_menu = None;
     }
 
+    pub fn has_open_popover(&self) -> bool {
+        self.volume_popover.is_some()
+    }
+
     pub fn has_open_overlay(&self) -> bool {
         self.volume_popover.is_some() || self.context_menu.is_some() || self.screen_menu_open
     }
@@ -591,31 +595,43 @@ impl CallPanelState {
             }
         }
 
-        if self.volume_popover.is_some()
-            && let Some(call) = snapshot.active_call.as_ref()
-        {
-            if self
-                .volume_popover
-                .as_ref()
-                .is_some_and(|p| p.call_id != call.call_id)
-            {
+        if self.volume_popover.is_some() {
+            if matches!(
+                event,
+                UiInputEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                }
+            ) {
                 self.volume_popover = None;
                 self.call_layout.popover_rect = None;
                 self.call_layout.popover_slider_rect = None;
-            } else {
-                self.compute_call_layout(snapshot, call, top_rect, viewport);
-                if handle_volume_popover_event(
-                    &mut self.volume_popover,
-                    &self.call_layout,
-                    snapshot.me.as_ref().map(|m| m.id),
-                    event,
-                    &mut actions,
-                ) {
-                    if matches!(event, UiInputEvent::MouseMove { .. }) {
-                        self.hovered_button = None;
-                        self.hovered_volume_target = None;
+                return (true, actions, outcome);
+            }
+            if let Some(call) = snapshot.active_call.as_ref() {
+                if self
+                    .volume_popover
+                    .as_ref()
+                    .is_some_and(|p| p.call_id != call.call_id)
+                {
+                    self.volume_popover = None;
+                    self.call_layout.popover_rect = None;
+                    self.call_layout.popover_slider_rect = None;
+                } else {
+                    self.compute_call_layout(snapshot, call, top_rect, viewport);
+                    if handle_volume_popover_event(
+                        &mut self.volume_popover,
+                        &self.call_layout,
+                        snapshot.me.as_ref().map(|m| m.id),
+                        event,
+                        &mut actions,
+                    ) {
+                        if matches!(event, UiInputEvent::MouseMove { .. }) {
+                            self.hovered_button = None;
+                            self.hovered_volume_target = None;
+                        }
+                        return (true, actions, outcome);
                     }
-                    return (true, actions, outcome);
                 }
             }
         }
@@ -1083,9 +1099,18 @@ impl CallPanelState {
     ) {
         let s = safe_scale(viewport.scale);
         let snapped = snap_rect(rect, s);
+        let usable_header_h = CALL_HEADER_H - 1.0;
+        let collapse_btn_h = 26.0;
+        let collapse_btn_y = snap_dp(snapped.y + (usable_header_h - collapse_btn_h) * 0.5, s);
         let mut layout = CallPanelLayout {
             panel_rect: snapped,
-            collapse_btn_rect: srect(snapped.right() - 126.0, snapped.y + 6.0, 112.0, 26.0, s),
+            collapse_btn_rect: srect(
+                snapped.right() - 126.0,
+                collapse_btn_y,
+                112.0,
+                collapse_btn_h,
+                s,
+            ),
             ..CallPanelLayout::default()
         };
 
@@ -1102,12 +1127,14 @@ impl CallPanelState {
                 .and_then(|st| st.audio_warning.as_deref())
                 .is_some_and(|w| !w.is_empty());
 
-            let ctrl_y = snapped.bottom() - CALL_CONTROLS_H + 6.0;
-            let warn_y = snapped.bottom() - CALL_CONTROLS_H - AUDIO_WARNING_BANNER_H - 2.0;
+            let controls_top = snapped.bottom() - CALL_CONTROLS_H;
+            let usable_ctrl_h = CALL_CONTROLS_H - 1.0;
+            let ctrl_y = snap_dp(controls_top + (usable_ctrl_h - 34.0) * 0.5, s);
+            let warn_y = controls_top - AUDIO_WARNING_BANNER_H - 2.0;
             let grid_bottom_limit = if has_warning {
                 warn_y - 4.0
             } else {
-                ctrl_y - 4.0
+                controls_top
             };
 
             let grid_y = if snapshot.remote_audio_override.is_some() {
@@ -1483,8 +1510,9 @@ impl CallPanelState {
             (self.call_layout.collapse_btn_rect.x - rect.x - 24.0).max(80.0),
             s,
         );
+        let usable_header_h = CALL_HEADER_H - 1.0;
         let hy = snap_dp(
-            rect.y + ((CALL_HEADER_H - header_p.height_dp()) * 0.5).max(4.0),
+            rect.y + ((usable_header_h - header_p.height_px() as f32 / s) * 0.5).max(2.0),
             s,
         );
         ts.draw_paragraph(list, &header_p, snap_dp(rect.x + 14.0, s), hy);

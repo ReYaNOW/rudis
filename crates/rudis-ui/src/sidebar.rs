@@ -133,6 +133,10 @@ impl SidebarState {
         &self.layout
     }
 
+    pub(crate) fn blur_search(&mut self) {
+        self.search_input.set_focused(false);
+    }
+
     pub fn filtered_chats<'a>(&self, snapshot: &'a AppStateSnapshot) -> Vec<&'a ChatSummaryView> {
         let query = self.search_input.value().trim().to_lowercase();
         snapshot

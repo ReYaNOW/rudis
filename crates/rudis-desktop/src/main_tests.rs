@@ -494,6 +494,9 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
     let err = read_picked_file_event(FilePickMode::File, &big_path, 16, Some(chat_id))
         .expect_err("oversized file must be rejected before reading");
     assert!(err.contains("слишком большой"), "unexpected error: {err}");
+    assert!(err.contains("32 Б"), "unexpected error: {err}");
+    assert!(err.contains("16 Б"), "unexpected error: {err}");
+    assert!(!err.contains("байт"), "unexpected raw bytes suffix: {err}");
 
     let missing_path = dir.join("does-not-exist.bin");
     let missing_err = read_picked_file_event(FilePickMode::File, &missing_path, 16, Some(chat_id))
@@ -594,6 +597,52 @@ fn read_picked_file_event_caps_image_uploads_at_max_image_upload_bytes() {
         err.contains("слишком большой"),
         "unexpected error for oversized image: {err}"
     );
+    assert!(
+        err.contains("МБ") && !err.contains("байт"),
+        "oversized image error should use human units: {err}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_picked_file_event_formats_large_file_sizes_in_human_units() {
+    let dir = std::env::temp_dir().join(format!("rudis-human-size-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big_file = dir.join("archive.zip");
+    let file = std::fs::File::create(&big_file).unwrap();
+    file.set_len(144_542_436).unwrap();
+    drop(file);
+
+    let chat_id = Uuid::new_v4();
+    let err = read_picked_file_event(
+        FilePickMode::File,
+        &big_file,
+        DEFAULT_MAX_ATTACHMENT_BYTES,
+        Some(chat_id),
+    )
+    .expect_err("137.8 MiB file must exceed 100 MiB limit");
+    assert!(err.contains("слишком большой"), "unexpected error: {err}");
+    assert!(err.contains("137.8 МБ"), "expected human file size: {err}");
+    assert!(err.contains("100 МБ"), "expected human server limit: {err}");
+    assert!(
+        !err.contains("144542436") && !err.contains("104857600") && !err.contains("байт"),
+        "error must not contain raw byte counts: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encode_clipboard_image_event_formats_size_limit_error_in_human_units() {
+    let chat_id = Uuid::new_v4();
+    let rgba = [255u8; 16];
+    let err = crate::clipboard_worker::encode_clipboard_image_event(2, 2, &rgba, 10, Some(chat_id))
+        .expect_err("encoded 2x2 PNG must exceed 10-byte limit");
+    assert!(
+        err.contains("Изображение из буфера слишком большое"),
+        "unexpected error: {err}"
+    );
+    assert!(err.contains("10 Б"), "expected human limit: {err}");
+    assert!(!err.contains("байт"), "unexpected raw bytes suffix: {err}");
 }

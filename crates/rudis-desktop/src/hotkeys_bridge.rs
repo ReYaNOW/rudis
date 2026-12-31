@@ -64,6 +64,7 @@ pub fn translate_key(event: &KeyEvent) -> Option<UiKeyCode> {
             NamedKey::Home => Some(UiKeyCode::Home),
             NamedKey::End => Some(UiKeyCode::End),
             NamedKey::Space => Some(UiKeyCode::Space),
+            NamedKey::F1 => Some(UiKeyCode::F1),
             _ => None,
         };
         if mapped.is_some() {
@@ -90,6 +91,7 @@ pub fn translate_key(event: &KeyEvent) -> Option<UiKeyCode> {
             WinitPhysicalKey::KeyV => UiKeyCode::V,
             WinitPhysicalKey::KeyX => UiKeyCode::X,
             WinitPhysicalKey::Space => UiKeyCode::Space,
+            WinitPhysicalKey::F1 => UiKeyCode::F1,
             other => UiKeyCode::Other(other as u32),
         });
     }

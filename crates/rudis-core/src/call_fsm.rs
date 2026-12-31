@@ -398,15 +398,14 @@ impl CallFsm {
                         }
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
                             self.leave_call(http, media, notifications, state).await;
-                            state.status_banner =
-                                Some("Media worker crashed repeatedly; call ended".to_string());
-                            state.bump_revision();
+                            state.set_status_banner(Some(
+                                "Media worker crashed repeatedly; call ended".to_string(),
+                            ));
                             return Err(msg);
                         }
                     }
-                    state.status_banner = Some(msg.clone());
+                    state.set_status_banner(Some(msg.clone()));
                     self.token_refresh_deadline = Some(Instant::now() + self.retry_refresh_delay());
-                    state.bump_revision();
                     return Err(msg);
                 }
                 self.token_refresh_deadline =
@@ -734,9 +733,9 @@ impl CallFsm {
                                 let _ = media.leave_room().await;
                                 self.clear_active_call_local(media, notifications, state);
                             }
-                            state.status_banner =
-                                Some("Media worker crashed repeatedly; call ended".to_string());
-                            state.bump_revision();
+                            state.set_status_banner(Some(
+                                "Media worker crashed repeatedly; call ended".to_string(),
+                            ));
                             return;
                         }
                         self.worker_exit_recoveries = self.worker_exit_recoveries.saturating_add(1);
@@ -862,8 +861,7 @@ impl CallFsm {
                 self.on_screen_media_event(event, state);
             }
             MediaEvent::Error(err) => {
-                state.status_banner = Some(err);
-                state.bump_revision();
+                state.set_status_banner(Some(err));
             }
         }
     }
@@ -880,8 +878,7 @@ impl CallFsm {
     ) {
         let prev_muted = state.local_muted;
         if let Err(err) = media.set_mic_muted(muted) {
-            state.status_banner = Some(format!("Failed to update mute: {err}"));
-            state.bump_revision();
+            state.set_status_banner(Some(format!("Failed to update mute: {err}")));
             return;
         }
         // Unmuting while deafened also clears deafen so audio state stays consistent.
@@ -935,8 +932,7 @@ impl CallFsm {
     ) {
         let prev_deafened = state.local_deafened;
         if let Err(err) = media.set_deafened(deafened) {
-            state.status_banner = Some(format!("Failed to update deafen: {err}"));
-            state.bump_revision();
+            state.set_status_banner(Some(format!("Failed to update deafen: {err}")));
             return;
         }
         state.local_deafened = deafened;
@@ -979,8 +975,7 @@ impl CallFsm {
     ) {
         let camera = state.settings.selected_camera.clone();
         if let Err(err) = media.set_camera_enabled(enabled, camera) {
-            state.status_banner = Some(format!("Failed to update camera: {err}"));
-            state.bump_revision();
+            state.set_status_banner(Some(format!("Failed to update camera: {err}")));
             return;
         }
         if let Some(active) = state.active_call.as_mut() {
@@ -1016,7 +1011,7 @@ impl CallFsm {
         clear_override_vad(state);
         state.settings.voice_mode = sanitized;
         if let Err(err) = media.set_voice_mode(sanitized) {
-            state.status_banner = Some(format!("Failed to update voice mode: {err}"));
+            state.set_status_banner(Some(format!("Failed to update voice mode: {err}")));
         }
         state.refresh_active_call_participant_telemetry(std::time::Instant::now());
         state.bump_revision();
@@ -1036,7 +1031,7 @@ impl CallFsm {
             let mode = VoiceMode::Vad { threshold_db: db };
             state.settings.voice_mode = mode;
             if let Err(err) = media.set_voice_mode(mode) {
-                state.status_banner = Some(format!("Failed to update VAD threshold: {err}"));
+                state.set_status_banner(Some(format!("Failed to update VAD threshold: {err}")));
             }
         }
         state.refresh_active_call_participant_telemetry(std::time::Instant::now());
@@ -1054,7 +1049,7 @@ impl CallFsm {
         clear_override_vad(state);
         state.settings.voice_mode = mode;
         if let Err(err) = media.set_voice_mode(mode) {
-            state.status_banner = Some(format!("Failed to update PTT state: {err}"));
+            state.set_status_banner(Some(format!("Failed to update PTT state: {err}")));
         }
         state.refresh_active_call_participant_telemetry(std::time::Instant::now());
         state.bump_revision();
@@ -1071,7 +1066,7 @@ impl CallFsm {
         state.settings.mic_gain = sanitized;
         clear_override_mic_gain(state);
         if let Err(err) = media.set_input_gain(sanitized) {
-            state.status_banner = Some(format!("Failed to update microphone gain: {err}"));
+            state.set_status_banner(Some(format!("Failed to update microphone gain: {err}")));
         }
         state.refresh_active_call_participant_telemetry(std::time::Instant::now());
         state.bump_revision();
@@ -1088,7 +1083,7 @@ impl CallFsm {
         let sanitized = sanitize_audio_gain(gain);
         state.settings.master_output_volume = sanitized;
         if let Err(err) = media.set_master_output_volume(sanitized) {
-            state.status_banner = Some(format!("Failed to update master output volume: {err}"));
+            state.set_status_banner(Some(format!("Failed to update master output volume: {err}")));
         }
         state.bump_revision();
         sanitized
@@ -1130,7 +1125,7 @@ impl CallFsm {
             }
         }
         if let Err(err) = media.set_peer_volume(user_id, clamped) {
-            state.status_banner = Some(format!("Failed to set peer volume: {err}"));
+            state.set_status_banner(Some(format!("Failed to set peer volume: {err}")));
         }
         state.bump_revision();
         clamped
@@ -1190,8 +1185,7 @@ impl CallFsm {
                         .start_call(chat_id, with_video, client, media, notifications, state)
                         .await;
                 } else {
-                    state.status_banner = Some("Not authenticated".to_string());
-                    state.bump_revision();
+                    state.set_status_banner(Some("Not authenticated".to_string()));
                 }
                 false
             }
@@ -1204,8 +1198,7 @@ impl CallFsm {
                         .accept_call(call_id, with_video, client, media, notifications, state)
                         .await;
                 } else {
-                    state.status_banner = Some("Not authenticated".to_string());
-                    state.bump_revision();
+                    state.set_status_banner(Some("Not authenticated".to_string()));
                 }
                 false
             }
@@ -1215,8 +1208,7 @@ impl CallFsm {
                         .decline_call(call_id, client, notifications, state)
                         .await;
                 } else {
-                    state.status_banner = Some("Not authenticated".to_string());
-                    state.bump_revision();
+                    state.set_status_banner(Some("Not authenticated".to_string()));
                 }
                 false
             }
@@ -1229,8 +1221,7 @@ impl CallFsm {
                         .join_call(call_id, with_video, client, media, notifications, state)
                         .await;
                 } else {
-                    state.status_banner = Some("Not authenticated".to_string());
-                    state.bump_revision();
+                    state.set_status_banner(Some("Not authenticated".to_string()));
                 }
                 false
             }
@@ -1340,8 +1331,7 @@ impl CallFsm {
     ) -> Result<(), String> {
         let Some(local_user_id) = state.me.as_ref().map(|u| u.id) else {
             let msg = "Cannot join call without authenticated user".to_string();
-            state.status_banner = Some(msg.clone());
-            state.bump_revision();
+            state.set_status_banner(Some(msg.clone()));
             return Err(msg);
         };
 
@@ -1361,8 +1351,7 @@ impl CallFsm {
             let _ = http.leave_call(resp.call.id).await;
             reset_ptt_if_active(state, media);
             let msg = format!("Failed to connect to media room: {err}");
-            state.status_banner = Some(msg.clone());
-            state.bump_revision();
+            state.set_status_banner(Some(msg.clone()));
             return Err(msg);
         }
 
@@ -1620,8 +1609,7 @@ impl CallFsm {
             state.livekit_degraded = true;
         }
         let msg = format!("{prefix}: {err}");
-        state.status_banner = Some(msg.clone());
-        state.bump_revision();
+        state.set_status_banner(Some(msg.clone()));
         msg
     }
 }

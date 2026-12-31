@@ -457,6 +457,7 @@ pub struct AppState {
     pub server_info: Option<ServerInfoDto>,
     pub auth_error: Option<String>,
     pub status_banner: Option<String>,
+    pub status_banner_seq: u64,
     pub me: Option<UserDto>,
     pub session_id: Option<Uuid>,
     pub directory_users: Vec<UserSummaryDto>,
@@ -553,6 +554,7 @@ impl AppState {
             server_info: None,
             auth_error: None,
             status_banner: None,
+            status_banner_seq: 0,
             me: None,
             session_id: None,
             directory_users: Vec::new(),
@@ -634,6 +636,16 @@ impl AppState {
     /// Bumps the state revision counter.
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Updates the transient status banner, bumping `status_banner_seq` on every `Some(_)` so
+    /// repeated identical errors remain distinguishable, and bumps the state revision.
+    pub fn set_status_banner(&mut self, banner: Option<String>) {
+        if banner.is_some() {
+            self.status_banner_seq = self.status_banner_seq.wrapping_add(1);
+        }
+        self.status_banner = banner;
+        self.bump_revision();
     }
 
     /// Returns the user's current microphone mute state (both in-call and outside a call).
@@ -1100,8 +1112,7 @@ impl AppState {
                 self.apply_server_ws_frame(frame);
             }
             WsSyncEvent::ResyncError(err) | WsSyncEvent::ProtocolError(err) => {
-                self.status_banner = Some(err);
-                self.bump_revision();
+                self.set_status_banner(Some(err));
             }
             WsSyncEvent::AuthFailed(err) => {
                 self.auth_error = Some(err);
@@ -1332,8 +1343,7 @@ impl AppState {
                 self.bump_revision();
             }
             ServerWsFrame::Error { error } => {
-                self.status_banner = Some(error.to_string());
-                self.bump_revision();
+                self.set_status_banner(Some(error.to_string()));
             }
             ServerWsFrame::Typing { chat_id, user_id } => {
                 self.record_typing_at(chat_id, user_id, Instant::now());
@@ -1667,6 +1677,7 @@ impl AppState {
             server_info: self.server_info.clone(),
             auth_error: self.auth_error.clone(),
             status_banner: self.status_banner.clone(),
+            status_banner_seq: self.status_banner_seq,
             me: self.me.clone(),
             directory_users: self.directory_users.clone(),
             chats,
@@ -1802,6 +1813,11 @@ impl AppState {
         let msg_preview = format_last_message_preview(&message, chat_kind, my_id, sender_name);
         let msg_created_at = message.created_at;
 
+        let has_newer = self
+            .has_newer_by_chat
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(false);
         let msgs = self.messages_by_chat.entry(chat_id).or_default();
         let existing_idx = msgs.iter().position(|m| {
             m.id == message.id
@@ -1814,7 +1830,7 @@ impl AppState {
 
         if let Some(idx) = existing_idx {
             msgs[idx] = message;
-        } else {
+        } else if !has_newer || msgs.last().is_some_and(|last| msg_seq <= last.seq) {
             let insert_pos = msgs
                 .binary_search_by_key(&msg_seq, |m| m.seq)
                 .unwrap_or_else(|pos| pos);

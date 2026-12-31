@@ -25,8 +25,7 @@ impl CallFsm {
             return;
         }
         if let Err(err) = media.start_screen_share(config.clone()) {
-            state.status_banner = Some(format!("Failed to start screen share: {err}"));
-            state.bump_revision();
+            state.set_status_banner(Some(format!("Failed to start screen share: {err}")));
             return;
         }
         if let Some(active) = state.active_call.as_mut() {
@@ -59,8 +58,7 @@ impl CallFsm {
         if let Err(err) =
             media.update_screen_share(resolution, fps, content_type, audio_mode.clone())
         {
-            state.status_banner = Some(format!("Failed to update screen share: {err}"));
-            state.bump_revision();
+            state.set_status_banner(Some(format!("Failed to update screen share: {err}")));
             return;
         }
         if let Some(active) = state.active_call.as_mut()
@@ -78,7 +76,7 @@ impl CallFsm {
     /// Stops the active local screen share and clears screen-specific telemetry stats.
     pub fn stop_screen_share(&mut self, media: &dyn MediaEngine, state: &mut AppState) {
         if let Err(err) = media.stop_screen_share() {
-            state.status_banner = Some(format!("Failed to stop screen share: {err}"));
+            state.set_status_banner(Some(format!("Failed to stop screen share: {err}")));
         }
         if let Some(active) = state.active_call.as_mut() {
             active.local_screen_share = None;
@@ -115,7 +113,7 @@ impl CallFsm {
             }
         }
         if let Err(err) = media.set_screen_share_volume(user_id, clamped) {
-            state.status_banner = Some(format!("Failed to set screen share volume: {err}"));
+            state.set_status_banner(Some(format!("Failed to set screen share volume: {err}")));
         }
         state.bump_revision();
         clamped
@@ -131,10 +129,10 @@ impl CallFsm {
         let mode = VoiceMode::PushToTalk { active: false };
         state.settings.voice_mode = mode;
         if let Err(err) = media.force_ptt_release() {
-            state.status_banner = Some(format!("Failed to force-release PTT: {err}"));
+            state.set_status_banner(Some(format!("Failed to force-release PTT: {err}")));
         }
         if let Err(err) = media.set_voice_mode(mode) {
-            state.status_banner = Some(format!("Failed to update PTT state: {err}"));
+            state.set_status_banner(Some(format!("Failed to update PTT state: {err}")));
         }
         self.clear_local_speaking(state);
         state.bump_revision();
@@ -300,7 +298,7 @@ impl CallFsm {
                 if let Some(msg) = reason
                     && !msg.is_empty()
                 {
-                    state.status_banner = Some(msg);
+                    state.set_status_banner(Some(msg));
                 }
                 state.bump_revision();
             }

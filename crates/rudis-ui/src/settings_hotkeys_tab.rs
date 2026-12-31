@@ -127,6 +127,7 @@ pub const fn key_code_to_hotkey_key(key: KeyCode) -> Option<HotkeyKey> {
         KeyCode::M => Some(HotkeyKey::KeyM),
         KeyCode::V => Some(HotkeyKey::KeyV),
         KeyCode::X => Some(HotkeyKey::KeyX),
+        KeyCode::F1 => Some(HotkeyKey::F1),
         KeyCode::Space => Some(HotkeyKey::Space),
         KeyCode::Tab => Some(HotkeyKey::Tab),
         KeyCode::Delete => Some(HotkeyKey::Delete),

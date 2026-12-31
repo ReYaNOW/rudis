@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rudis_core::ui_contract::{AppStateSnapshot, ChatSummaryView, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::{ChatKind, ChatMemberDto, ChatMemberRole, MessageDto, UserKind};
@@ -11,7 +12,7 @@ use rudis_text::{Icon, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::avatar_cache::{RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash};
-use crate::sidebar::{IconPillStyle, draw_icon_pill, draw_section_header, format_short_time};
+use crate::sidebar::{IconPillStyle, draw_icon_pill, draw_section_header};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome,
     apply_pointer_cursor, apply_text_cursor, draw_button, draw_card_with_fill, rect_contains,
@@ -111,6 +112,7 @@ pub struct MembersSearchState {
     hovered_panel_btn: Option<PanelButton>,
     hovered_modal_close: bool,
     hovered_modal_submit: bool,
+    pending_jumped_seq: Option<(Uuid, i64)>,
     panel_layout: MembersPanelLayout,
     modal_layout: ModalLayout,
     confirm_modal: confirm_modal::ConfirmModalState,
@@ -145,6 +147,7 @@ impl MembersSearchState {
             hovered_panel_btn: None,
             hovered_modal_close: false,
             hovered_modal_submit: false,
+            pending_jumped_seq: None,
             panel_layout: MembersPanelLayout::default(),
             modal_layout: ModalLayout::default(),
             confirm_modal: confirm_modal::ConfirmModalState::default(),
@@ -169,6 +172,10 @@ impl MembersSearchState {
 
     pub fn has_open_modal(&self) -> bool {
         self.modal != ActiveModal::None || self.confirm_modal.is_open()
+    }
+
+    pub fn take_jumped_seq(&mut self) -> Option<(Uuid, i64)> {
+        self.pending_jumped_seq.take()
     }
 
     fn reset_search_tracking(&mut self) {
@@ -926,10 +933,12 @@ impl MembersSearchState {
                 if self.modal == ActiveModal::Search {
                     for (chat_id, seq, r) in &self.modal_layout.search_result_rows {
                         if rect_contains(*r, *x_dp, *y_dp) {
+                            let target = (*chat_id, *seq);
                             actions.push(UiAction::Core(CoreCommand::JumpAroundSeq {
-                                chat_id: *chat_id,
-                                seq: *seq,
+                                chat_id: target.0,
+                                seq: target.1,
                             }));
+                            self.pending_jumped_seq = Some(target);
                             self.close_modal();
                             return (true, actions);
                         }
@@ -1456,6 +1465,7 @@ impl MembersSearchState {
             return;
         }
 
+        let today_utc = Utc::now().date_naive();
         let row_h = 62.0;
         let mut cy = vp.y - self.search_scroll.offset_dp(s);
         for (idx, msg) in results.iter().enumerate() {
@@ -1470,10 +1480,9 @@ impl MembersSearchState {
 
                 let sender = resolve_sender_name(snapshot, msg.chat_id, msg.sender_id);
                 let meta = format!(
-                    "{} · {} · #{}",
+                    "{} · {}",
                     sender,
-                    format_short_time(msg.created_at),
-                    msg.seq
+                    format_search_timestamp(msg.created_at, today_utc)
                 );
                 let mut mp = Paragraph::new(Wrap::Words);
                 mp.push(
@@ -1812,11 +1821,47 @@ fn search_results_sig(results: &[MessageDto]) -> Vec<Uuid> {
     results.iter().map(|m| m.id).collect()
 }
 
+pub(crate) fn format_search_timestamp(created_at: DateTime<Utc>, today_utc: NaiveDate) -> String {
+    let date = created_at.date_naive();
+    if date == today_utc {
+        created_at.format("%H:%M").to_string()
+    } else if date.year() == today_utc.year() {
+        created_at.format("%d.%m %H:%M").to_string()
+    } else {
+        created_at.format("%d.%m.%Y %H:%M").to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-
     use super::*;
+
+    #[test]
+    fn format_search_timestamp_formats_today_same_year_and_past_year_without_seq() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        let dt_today = today.and_hms_opt(14, 5, 0).unwrap().and_utc();
+        let dt_same_year = NaiveDate::from_ymd_opt(2026, 2, 3)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap()
+            .and_utc();
+        let dt_prev_year = NaiveDate::from_ymd_opt(2025, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 0)
+            .unwrap()
+            .and_utc();
+
+        let s_today = format_search_timestamp(dt_today, today);
+        let s_same_year = format_search_timestamp(dt_same_year, today);
+        let s_prev_year = format_search_timestamp(dt_prev_year, today);
+
+        assert_eq!(s_today, "14:05");
+        assert_eq!(s_same_year, "03.02 09:30");
+        assert_eq!(s_prev_year, "31.12.2025 23:59");
+        assert!(!s_today.contains('#'));
+        assert!(!s_same_year.contains('#'));
+        assert!(!s_prev_year.contains('#'));
+    }
 
     fn sample_message(chat_id: Uuid, seq: i64, body: &str, deleted: bool) -> MessageDto {
         MessageDto {

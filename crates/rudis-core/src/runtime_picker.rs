@@ -1010,8 +1010,20 @@ impl CoreWorker {
             }
             PickerBgEvent::GifSent { result } => match result {
                 Ok(msg) => {
+                    let chat_id = msg.chat_id;
                     self.state.on_send_message_ack(msg);
-                    self.publish_snapshot();
+                    if self
+                        .state
+                        .has_newer_by_chat
+                        .get(&chat_id)
+                        .copied()
+                        .unwrap_or(false)
+                        && let Some(http) = self.http.clone()
+                    {
+                        self.jump_to_latest(&http, chat_id).await;
+                    } else {
+                        self.publish_snapshot();
+                    }
                 }
                 Err(err) => {
                     self.handle_http_failure("Failed to send GIF", err).await;
@@ -1107,8 +1119,20 @@ impl CoreWorker {
             }
             PickerBgEvent::StickerSent { result } => match result {
                 Ok(msg) => {
+                    let chat_id = msg.chat_id;
                     self.state.on_send_message_ack(msg);
-                    self.publish_snapshot();
+                    if self
+                        .state
+                        .has_newer_by_chat
+                        .get(&chat_id)
+                        .copied()
+                        .unwrap_or(false)
+                        && let Some(http) = self.http.clone()
+                    {
+                        self.jump_to_latest(&http, chat_id).await;
+                    } else {
+                        self.publish_snapshot();
+                    }
                 }
                 Err(err) => {
                     self.handle_http_failure("Failed to send sticker", err)
