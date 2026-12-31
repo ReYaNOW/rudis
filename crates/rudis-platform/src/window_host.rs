@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use winit::dpi::{PhysicalSize, Size};
 use winit::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-use winit::window::{Cursor, CursorIcon, Window, WindowId};
+use winit::window::{Cursor, CursorIcon, Fullscreen, Window, WindowId};
 
 pub enum WindowHost {
     Native(Arc<Window>),
@@ -14,6 +14,7 @@ pub struct HeadlessWindow {
     scale_factor: Mutex<f64>,
     title: Mutex<String>,
     maximized: AtomicBool,
+    fullscreen: AtomicBool,
     ime_allowed: AtomicBool,
     cursor_icon: Mutex<CursorIcon>,
     redraw_requested: AtomicBool,
@@ -28,6 +29,7 @@ impl HeadlessWindow {
             scale_factor: Mutex::new(scale_factor),
             title: Mutex::new(String::new()),
             maximized: AtomicBool::new(false),
+            fullscreen: AtomicBool::new(false),
             ime_allowed: AtomicBool::new(false),
             cursor_icon: Mutex::new(CursorIcon::Default),
             redraw_requested: AtomicBool::new(false),
@@ -75,6 +77,10 @@ impl HeadlessWindow {
 
     pub fn ime_allowed(&self) -> bool {
         self.ime_allowed.load(Ordering::Relaxed)
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.load(Ordering::Relaxed)
     }
 }
 
@@ -147,6 +153,23 @@ impl WindowHost {
         match self {
             Self::Native(window) => window.is_maximized(),
             Self::Headless(window) => window.maximized.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        match self {
+            Self::Native(window) => {
+                let mode = fullscreen.then_some(Fullscreen::Borderless(None));
+                window.set_fullscreen(mode);
+            }
+            Self::Headless(window) => window.fullscreen.store(fullscreen, Ordering::Relaxed),
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        match self {
+            Self::Native(window) => window.fullscreen().is_some(),
+            Self::Headless(window) => window.is_fullscreen(),
         }
     }
 
@@ -260,5 +283,21 @@ mod tests {
         host.focus_window();
         let _ = host.id();
         assert!(host.window_handle().is_err());
+    }
+
+    #[test]
+    fn window_host_headless_fullscreen_toggle() {
+        let host = WindowHost::Headless(HeadlessWindow::new(PhysicalSize::new(1280, 720), 1.0));
+        let headless = host.headless().unwrap();
+        assert!(!headless.is_fullscreen());
+        assert!(!host.is_fullscreen());
+
+        host.set_fullscreen(true);
+        assert!(headless.is_fullscreen());
+        assert!(host.is_fullscreen());
+
+        host.set_fullscreen(false);
+        assert!(!headless.is_fullscreen());
+        assert!(!host.is_fullscreen());
     }
 }
