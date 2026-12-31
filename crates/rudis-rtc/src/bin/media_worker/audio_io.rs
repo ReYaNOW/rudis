@@ -290,10 +290,11 @@ pub(super) fn mix_playout_frame_10ms(
     mixed_10ms: &mut Vec<i16>,
 ) -> bool {
     peer_chunks.clear();
-    let deafened = if let Ok(mut state) = audio_state.lock() {
+    let deafened = if let Ok(mut guard) = audio_state.lock() {
+        let state = &mut *guard;
         let deaf = state.deafened;
-        let voice_volumes = state.peer_volumes.clone();
-        let screen_volumes = state.screen_volumes.clone();
+        let voice_volumes = &state.peer_volumes;
+        let screen_volumes = &state.screen_volumes;
 
         for ((peer_id, _sid), queue) in state.voice_queues.iter_mut() {
             if queue.is_empty() {
@@ -467,6 +468,7 @@ pub(super) async fn pump_remote_audio_stream(
     mut stream: NativeAudioStream,
     audio_state: Arc<Mutex<SharedAudioState>>,
     is_screen_audio: bool,
+    cancelled: Arc<AtomicBool>,
 ) {
     let mut last_level_emit: Option<Instant> = None;
     let mut peak_rms = 0.0_f32;
@@ -474,6 +476,9 @@ pub(super) async fn pump_remote_audio_stream(
     let queue_key = (peer_id, track_sid);
 
     while let Some(frame) = stream.next().await {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let samples = frame.data.as_ref();
         if !is_screen_audio {
             let (rms, _) = compute_rms_and_db(samples);
@@ -493,6 +498,9 @@ pub(super) async fn pump_remote_audio_stream(
             }
         }
         if let Ok(mut state) = audio_state.lock() {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
             let queue = if is_screen_audio {
                 state
                     .screen_audio_queues
@@ -509,7 +517,7 @@ pub(super) async fn pump_remote_audio_stream(
             }
         }
     }
-    if !is_screen_audio {
+    if !is_screen_audio && !cancelled.load(Ordering::Acquire) {
         emit_event(&WorkerEvent::RemoteAudioLevel {
             user_id: peer_id,
             level: 0.0,

@@ -364,8 +364,10 @@ async fn run_worker() {
                             probe_hw_h264_encoder(),
                         )
                         .await;
-                    call.screen_bitrate_tracker.reset();
-                    call.last_screen_stats = ScreenEncoderStats::default();
+                    if !events.is_empty() {
+                        call.screen_bitrate_tracker.reset();
+                        call.last_screen_stats = ScreenEncoderStats::default();
+                    }
                     for ev in events {
                         emit_event(&ev);
                     }
@@ -963,7 +965,17 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
             let is_video = matches!(track, RemoteTrack::Video(_));
             let kind = call.remote_tracks.classify(peer_id, source, is_video)?;
             match (track, kind) {
-                (RemoteTrack::Audio(audio_track), RemoteTrackKind::VoiceAudio) => {
+                (
+                    RemoteTrack::Audio(audio_track),
+                    RemoteTrackKind::VoiceAudio | RemoteTrackKind::ScreenAudio,
+                ) => {
+                    let is_screen = matches!(kind, RemoteTrackKind::ScreenAudio);
+                    if is_screen {
+                        emit_event(&WorkerEvent::RemoteScreenAudioChanged {
+                            user_id: peer_id,
+                            active: true,
+                        });
+                    }
                     let stream = NativeAudioStream::new(
                         audio_track.rtc_track(),
                         TARGET_SAMPLE_RATE as i32,
@@ -971,41 +983,21 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                     );
                     let audio_state = Arc::clone(&call.audio_state);
                     let sid_for_task = sid.clone();
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_for_task = Arc::clone(&cancelled);
                     let task = tokio::spawn(async move {
-                        pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, false)
-                            .await;
+                        pump_remote_audio_stream(
+                            peer_id,
+                            sid_for_task,
+                            stream,
+                            audio_state,
+                            is_screen,
+                            cancelled_for_task,
+                        )
+                        .await;
                     });
-                    call.remote_tracks.register(
-                        sid,
-                        peer_id,
-                        kind,
-                        Arc::new(AtomicBool::new(false)),
-                        Some(task),
-                    );
-                }
-                (RemoteTrack::Audio(audio_track), RemoteTrackKind::ScreenAudio) => {
-                    emit_event(&WorkerEvent::RemoteScreenAudioChanged {
-                        user_id: peer_id,
-                        active: true,
-                    });
-                    let stream = NativeAudioStream::new(
-                        audio_track.rtc_track(),
-                        TARGET_SAMPLE_RATE as i32,
-                        1,
-                    );
-                    let audio_state = Arc::clone(&call.audio_state);
-                    let sid_for_task = sid.clone();
-                    let task = tokio::spawn(async move {
-                        pump_remote_audio_stream(peer_id, sid_for_task, stream, audio_state, true)
-                            .await;
-                    });
-                    call.remote_tracks.register(
-                        sid,
-                        peer_id,
-                        kind,
-                        Arc::new(AtomicBool::new(false)),
-                        Some(task),
-                    );
+                    call.remote_tracks
+                        .register(sid, peer_id, kind, cancelled, Some(task));
                 }
                 (RemoteTrack::Video(video_track), RemoteTrackKind::CameraVideo) => {
                     let stream = NativeVideoStream::new(video_track.rtc_track());

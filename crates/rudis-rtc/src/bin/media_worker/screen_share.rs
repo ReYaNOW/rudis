@@ -729,11 +729,11 @@ impl ScreenShareManager {
         let (mut audio_pub, mut audio_src) = (None, None);
         if session.is_audio_active() {
             match publish_screen_audio(room).await {
-                Ok((p, s)) => {
-                    audio_pub = Some(p);
-                    audio_src = Some(s);
+                Ok((p, s)) => (audio_pub, audio_src) = (Some(p), Some(s)),
+                Err(err) => {
+                    let _ = session.update_audio_mode(ScreenAudioMode::None);
+                    events.push(WorkerEvent::ScreenAudioUnavailable { reason: err });
                 }
-                Err(err) => events.push(WorkerEvent::ScreenAudioUnavailable { reason: err }),
             }
         }
         if let Some(reason) = session.take_audio_unavailable_reason() {
@@ -853,6 +853,10 @@ impl ScreenShareManager {
                                 active.audio = Some(audio_pub);
                             }
                             Err(err) => {
+                                let _ = active
+                                    .capture
+                                    .update_audio_mode(ScreenAudioMode::None)
+                                    .await;
                                 events.push(WorkerEvent::ScreenAudioUnavailable { reason: err });
                             }
                         }
