@@ -7,9 +7,11 @@ description = "LiveKit voice and webcam video integration for Rudis"
 
 [features]
 default = ["worker"]
-worker = [
-    "dep:livekit",
-    "dep:libwebrtc",
+local-media = [
+    "dep:cpal",
+    "dep:nokhwa",
+]
+screen-capture = [
     "dep:windows-capture",
     "dep:wasapi",
     "dep:windows-sys",
@@ -23,19 +25,28 @@ worker = [
     "dep:dispatch2",
     "dep:objc2-screen-capture-kit",
 ]
+worker = [
+    "local-media",
+    "screen-capture",
+    "dep:livekit",
+    "dep:libwebrtc",
+]
 
 [[bin]]
 name = "rudis-media-worker"
 path = "src/bin/media_worker.rs"
 required-features = ["worker"]
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
-cpal = { workspace = true }
+cpal = { workspace = true, optional = true }
 futures-util = { workspace = true }
 libwebrtc = { workspace = true, optional = true }
 livekit = { workspace = true, optional = true }
 memmap2 = { workspace = true }
-nokhwa = { workspace = true }
+nokhwa = { workspace = true, optional = true }
 rudis-core = { path = "../rudis-core" }
 rudis-platform = { path = "../rudis-platform", default-features = false }
 rudis-proto = { path = "../rudis-proto" }

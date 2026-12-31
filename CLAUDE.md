@@ -23,8 +23,11 @@ Parallel tracks and narrow builds:
 
 Build and test resource hygiene:
 
-- Run heavy `cargo`/`make` commands under `nice -n 19 ionice -c 3` with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4` (or `--test-threads=4` for direct `cargo test` binaries; raise `CARGO_BUILD_JOBS` only on explicit user request).
-- Intermediate build artifacts go through the global Cargo `build-dir = "/media/Storage/cargo-build/{workspace-path-hash}"` (configured in `~/.local/share/cargo/config.toml`), while final binaries live in `<repo>/target/`. Do not export `CARGO_TARGET_DIR` and do not wrap builds in `/tmp/rudis-cargo-build.lock` (each worktree has its own isolated `build-dir`).
+- Serialize all local `cargo` and `make` builds, checks, clippy, and test runs across parallel sessions/worktrees with `/tmp/rudis-cargo-build.lock` so only one compilation/test batch runs at a time on the host. On Linux (where `flock`/`ionice` are available), wrap local `cargo` and `make` commands with:
+  `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 <cargo|make> ...`
+  (or pass `--test-threads=4` to direct test binaries; raise `CARGO_BUILD_JOBS` only on explicit user request).
+- Never wrap `make` in an outer `flock /tmp/rudis-cargo-build.lock` without `RUDIS_CARGO_LOCKED=1` (prevents self-deadlock once `Makefile` cargo targets acquire the lock themselves outside `CI` when `flock`/`ionice` are available).
+- Intermediate build artifacts still go through the global Cargo `build-dir = "/media/Storage/cargo-build/{workspace-path-hash}"` (configured in `~/.local/share/cargo/config.toml`), while final binaries live in `<repo>/target/`. Do not export `CARGO_TARGET_DIR` (each worktree keeps its own isolated `build-dir`, while `flock` only limits concurrent host CPU/RAM load).
 - When starting a build in a new worktree, warm its `build-dir` first with `cargo-warm-worktree <main> <worktree>` (instant btrfs reflink copy, 0 extra disk space).
 - Keep consistent fast-link debug flags across waves: `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only`, and `RUSTFLAGS="-C link-arg=-fuse-ld=mold"`.
 - Force software Mesa rendering (`LIBGL_ALWAYS_SOFTWARE=1`) for `rudis-headless` and all EGL tests so host GPU workloads are not disturbed.

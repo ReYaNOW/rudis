@@ -10,6 +10,7 @@ pub mod windows;
 
 use std::time::Duration;
 
+#[cfg(feature = "worker")]
 use libwebrtc::native::yuv_helper;
 use rudis_core::traits::{
     AudioAppSourceInfo, MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
@@ -17,6 +18,7 @@ use rudis_core::traits::{
 };
 use thiserror::Error;
 
+#[cfg(feature = "worker")]
 use crate::video::I420Planes;
 
 pub use self::synthetic::{SYNTHETIC_SCREEN_AUDIO_FAIL_ID, SyntheticScreenCapture};
@@ -624,6 +626,7 @@ pub fn scale_rgba_fit(
 ///
 /// Requires non-zero even `width` and `height` and `rgba.len() >= width * height * 4`.
 /// Returns `false` on invalid inputs without panicking.
+#[cfg(feature = "worker")]
 pub fn rgba_to_i420(
     rgba: &[u8],
     width: u32,
@@ -686,6 +689,7 @@ pub fn rgba_to_i420(
 ///
 /// Validates all dimensions, strides, and plane lengths before invoking libyuv so malformed
 /// inputs return `false` without panicking.
+#[cfg(feature = "worker")]
 pub fn i420_to_abgr(planes: &I420Planes<'_>, rgba_out: &mut Vec<u8>) -> bool {
     let width = planes.width;
     let height = planes.height;
@@ -796,6 +800,7 @@ mod tests {
         assert_eq!(scale_rgba_fit(&[0; 8], 2, 2, 1280, 720, &mut dst), None);
     }
 
+    #[cfg(feature = "worker")]
     #[test]
     fn simd_yuv_roundtrip_rgba_channel_order() {
         // 8x4 image split into four 2x4 vertical bands: pure Red, pure Green, pure Blue, White.

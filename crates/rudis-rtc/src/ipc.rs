@@ -357,7 +357,7 @@ pub struct ShmFrameMeta {
 pub struct ShmVideoRing {
     path: PathBuf,
     remove_on_drop: bool,
-    mmap: MmapMut,
+    mmap: Option<MmapMut>,
     slot_count: u32,
     slot_capacity: usize,
     slot_stride: usize,
@@ -417,7 +417,7 @@ impl ShmVideoRing {
         Ok(Self {
             path,
             remove_on_drop: true,
-            mmap,
+            mmap: Some(mmap),
             slot_count,
             slot_capacity,
             slot_stride,
@@ -486,7 +486,7 @@ impl ShmVideoRing {
         Ok(Self {
             path: path.to_path_buf(),
             remove_on_drop: false,
-            mmap,
+            mmap: Some(mmap),
             slot_count,
             slot_capacity,
             slot_stride,
@@ -544,7 +544,12 @@ impl ShmVideoRing {
         let seq_after = seq_before.saturating_add(1);
 
         let base = self.slot_offset(slot_idx);
-        let base_ptr = self.mmap.as_mut_ptr();
+        let Some(mmap) = self.mmap.as_mut() else {
+            return Err(IpcError::CorruptHeader(
+                "shm mapping unavailable".to_string(),
+            ));
+        };
+        let base_ptr = mmap.as_mut_ptr();
         let (kind, uuid_bytes) = match slot {
             VideoSlot::LocalPreview => (SLOT_KIND_LOCAL, [0_u8; 16]),
             VideoSlot::Remote(id) => (SLOT_KIND_REMOTE, *id.as_bytes()),
@@ -600,7 +605,12 @@ impl ShmVideoRing {
             payload_len: usize,
         }
 
-        let base_ptr = self.mmap.as_ptr();
+        let Some(mmap) = self.mmap.as_ref() else {
+            return Err(IpcError::CorruptHeader(
+                "shm mapping unavailable".to_string(),
+            ));
+        };
+        let base_ptr = mmap.as_ptr();
         fence(Ordering::Acquire);
         let mut magic = [0_u8; 4];
         // SAFETY: `self.mmap` is at least `SHM_HEADER_SIZE` bytes and 8-byte aligned.
@@ -791,6 +801,9 @@ impl ShmVideoRing {
 
 impl Drop for ShmVideoRing {
     fn drop(&mut self) {
+        // Unmap before removing the backing file so Windows does not fail with
+        // ERROR_USER_MAPPED_FILE.
+        drop(self.mmap.take());
         if self.remove_on_drop {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -1043,7 +1056,7 @@ mod tests {
         // Negative: invalid slot_kind in SHM header returns CorruptFrame.
         let bad_slot_base = writer.slot_offset(4);
         unsafe {
-            let ptr = writer.mmap.as_mut_ptr();
+            let ptr = writer.mmap.as_mut().expect("writer mmap").as_mut_ptr();
             atomic_u64_store(ptr, bad_slot_base, 99, Ordering::Release);
             atomic_u32_store(ptr, bad_slot_base + 8, 99, Ordering::Relaxed);
             atomic_u32_store(ptr, bad_slot_base + 12, 2, Ordering::Relaxed);
@@ -1142,7 +1155,7 @@ mod tests {
         // SAFETY: `slot0_base` is 8-byte aligned and in-bounds for slot 0.
         unsafe {
             atomic_u64_store(
-                reader.mmap.as_mut_ptr(),
+                reader.mmap.as_mut().expect("reader mmap").as_mut_ptr(),
                 slot0_base + 40,
                 24,
                 Ordering::Release,
@@ -1163,7 +1176,7 @@ mod tests {
         // SAFETY: `slot0_base` is 8-byte aligned and in-bounds for slot 0.
         unsafe {
             atomic_u64_store(
-                reader.mmap.as_mut_ptr(),
+                reader.mmap.as_mut().expect("reader mmap").as_mut_ptr(),
                 slot0_base + 40,
                 26,
                 Ordering::Release,
@@ -1231,7 +1244,7 @@ mod tests {
         // Verify trailing 4 padding bytes of slot 0 (4-byte payload) were zero-padded.
         let tail_word = unsafe {
             atomic_u64_load(
-                reader.mmap.as_ptr(),
+                reader.mmap.as_ref().expect("reader mmap").as_ptr(),
                 reader.slot_offset(0) + SHM_SLOT_HEADER_SIZE,
                 Ordering::Acquire,
             )
@@ -1375,5 +1388,25 @@ mod tests {
             decode_json_line::<WorkerEvent>(r#"{"event":"nonexistent_event"}"#),
             Err(IpcError::Json(_))
         ));
+    }
+
+    #[test]
+    fn shm_ring_drop_unmaps_and_removes_file() {
+        let path = temp_shm_path("drop-unmaps-removes");
+        let owner = ShmVideoRing::create(path.clone(), 4, 64).expect("create ring");
+        assert!(path.exists(), "shm file must exist after create");
+
+        let reader = ShmVideoRing::open(&path).expect("open ring");
+        drop(reader);
+        assert!(
+            path.exists(),
+            "dropping non-owning reader must keep shm file"
+        );
+
+        drop(owner);
+        assert!(
+            !path.exists(),
+            "dropping owning ring must unmap and remove shm file"
+        );
     }
 }
