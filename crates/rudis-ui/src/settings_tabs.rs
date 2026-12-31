@@ -649,7 +649,7 @@ impl SettingsModalState {
     ) {
         let s = safe_scale(scale);
         let pointer = self.pointer_pos();
-        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 244.0), s);
+        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 288.0), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
             list,
@@ -675,6 +675,11 @@ impl SettingsModalState {
                 "Звуки уведомлений и входящего звонка",
                 snapshot.settings.sounds_enabled,
                 self.layout.toggle_sounds_rect,
+            ),
+            (
+                "Автоскролл вниз при наборе текста",
+                snapshot.settings.autoscroll_on_typing,
+                self.layout.toggle_autoscroll_rect,
             ),
         ];
         for (label, enabled, sw_opt) in rows {

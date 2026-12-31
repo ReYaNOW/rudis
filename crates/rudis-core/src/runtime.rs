@@ -1164,7 +1164,8 @@ impl CoreWorker {
         if let Some(http) = self.http.clone() {
             Some(http)
         } else {
-            self.state.status_banner = Some("Not authenticated".to_string());
+            self.state
+                .set_status_banner(Some("Not authenticated".to_string()));
             self.commit();
             None
         }
@@ -1175,7 +1176,8 @@ impl CoreWorker {
             self.handle_session_revoked(err.to_string()).await;
             return;
         }
-        self.state.status_banner = Some(format!("{context}: {err}"));
+        self.state
+            .set_status_banner(Some(format!("{context}: {err}")));
         self.commit();
     }
 
@@ -1263,6 +1265,36 @@ impl CoreWorker {
         }
     }
 
+    async fn jump_to_latest(&mut self, http: &HttpClient, chat_id: Uuid) {
+        let has_newer = self
+            .state
+            .has_newer_by_chat
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(false);
+        if !has_newer
+            && self.state.around_seq.is_none()
+            && self.state.history_loaded_chats.contains(&chat_id)
+        {
+            return;
+        }
+        self.state.around_seq = None;
+        let q = MessagesQuery {
+            limit: Some(50),
+            ..Default::default()
+        };
+        match http.get_messages(chat_id, &q).await {
+            Ok(page) => {
+                self.state.replace_chat_messages(chat_id, page);
+                self.commit();
+            }
+            Err(err) => {
+                self.handle_http_failure("Failed to jump to latest messages", err)
+                    .await;
+            }
+        }
+    }
+
     async fn send_outbox_request(
         &mut self,
         http: &HttpClient,
@@ -1281,7 +1313,17 @@ impl CoreWorker {
                         .pending_uploads
                         .retain(|u| !req.attachment_ids.contains(&u.id));
                 }
-                self.publish_snapshot();
+                if self
+                    .state
+                    .has_newer_by_chat
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    self.jump_to_latest(http, chat_id).await;
+                } else {
+                    self.publish_snapshot();
+                }
             }
             Err(err) if err.is_session_revoked() => {
                 self.handle_session_revoked(err.to_string()).await;
@@ -1463,8 +1505,20 @@ impl CoreWorker {
             }
             GifBgEvent::GifSent { result } => match result {
                 Ok(msg) => {
+                    let chat_id = msg.chat_id;
                     self.state.on_send_message_ack(msg);
-                    self.publish_snapshot();
+                    if self
+                        .state
+                        .has_newer_by_chat
+                        .get(&chat_id)
+                        .copied()
+                        .unwrap_or(false)
+                        && let Some(http) = self.http.clone()
+                    {
+                        self.jump_to_latest(&http, chat_id).await;
+                    } else {
+                        self.publish_snapshot();
+                    }
                 }
                 Err(err) => {
                     self.handle_http_failure("Failed to send GIF", err).await;
@@ -1651,6 +1705,12 @@ impl CoreWorker {
                 self.publish_snapshot();
             }
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
+            CoreCommand::ClearAroundSeq => {
+                if self.state.around_seq.is_some() {
+                    self.state.around_seq = None;
+                    self.commit();
+                }
+            }
             CoreCommand::UpdateClientSettings(mut settings) => {
                 sanitize_settings(&mut settings);
                 let _ = self.media.set_voice_mode(settings.voice_mode);
@@ -1667,8 +1727,9 @@ impl CoreWorker {
                             );
                         }
                         Err(err) => {
-                            self.state.status_banner =
-                                Some(format!("Failed to switch audio input: {err}"));
+                            self.state.set_status_banner(Some(format!(
+                                "Failed to switch audio input: {err}"
+                            )));
                             settings.selected_audio_input =
                                 self.state.settings.selected_audio_input.clone();
                         }
@@ -1687,8 +1748,9 @@ impl CoreWorker {
                             );
                         }
                         Err(err) => {
-                            self.state.status_banner =
-                                Some(format!("Failed to switch audio output: {err}"));
+                            self.state.set_status_banner(Some(format!(
+                                "Failed to switch audio output: {err}"
+                            )));
                             settings.selected_audio_output =
                                 self.state.settings.selected_audio_output.clone();
                         }
@@ -1815,8 +1877,9 @@ impl CoreWorker {
                             self.state.settings.selected_audio_input = audio_in;
                         }
                         Err(err) => {
-                            self.state.status_banner =
-                                Some(format!("Failed to switch audio input: {err}"));
+                            self.state.set_status_banner(Some(format!(
+                                "Failed to switch audio input: {err}"
+                            )));
                         }
                     }
                 }
@@ -1831,8 +1894,9 @@ impl CoreWorker {
                             self.state.settings.selected_audio_output = audio_out;
                         }
                         Err(err) => {
-                            self.state.status_banner =
-                                Some(format!("Failed to switch audio output: {err}"));
+                            self.state.set_status_banner(Some(format!(
+                                "Failed to switch audio output: {err}"
+                            )));
                         }
                     }
                 }
@@ -1849,7 +1913,10 @@ impl CoreWorker {
                 };
                 match res {
                     Ok(()) => self.state.mic_test_active = active,
-                    Err(err) => self.state.status_banner = Some(format!("Mic test failed: {err}")),
+                    Err(err) => {
+                        self.state
+                            .set_status_banner(Some(format!("Mic test failed: {err}")));
+                    }
                 }
                 self.commit();
             }
@@ -1863,7 +1930,8 @@ impl CoreWorker {
                 match res {
                     Ok(()) => self.state.camera_preview_active = active,
                     Err(err) => {
-                        self.state.status_banner = Some(format!("Camera preview failed: {err}"));
+                        self.state
+                            .set_status_banner(Some(format!("Camera preview failed: {err}")));
                     }
                 }
                 self.commit();
@@ -2222,6 +2290,31 @@ impl CoreWorker {
                 }
             }
             CoreCommand::JumpAroundSeq { chat_id, seq } => {
+                let in_loaded_window = self.state.history_loaded_chats.contains(&chat_id)
+                    && self
+                        .state
+                        .messages_by_chat
+                        .get(&chat_id)
+                        .is_some_and(|msgs| {
+                            let has_older = self
+                                .state
+                                .has_older_by_chat
+                                .get(&chat_id)
+                                .copied()
+                                .unwrap_or(false);
+                            let has_newer = self
+                                .state
+                                .has_newer_by_chat
+                                .get(&chat_id)
+                                .copied()
+                                .unwrap_or(false);
+                            is_seq_in_loaded_window(msgs, has_older, has_newer, seq)
+                        });
+                if in_loaded_window {
+                    self.state.around_seq = Some(seq);
+                    self.commit();
+                    return;
+                }
                 let q = MessagesQuery {
                     around_seq: Some(seq),
                     limit: Some(50),
@@ -2238,6 +2331,9 @@ impl CoreWorker {
                             .await
                     }
                 }
+            }
+            CoreCommand::JumpToLatest { chat_id } => {
+                self.jump_to_latest(&http, chat_id).await;
             }
             CoreCommand::UploadAttachment {
                 chat_id,
@@ -2581,6 +2677,23 @@ impl CoreWorker {
     }
 }
 
+fn is_seq_in_loaded_window(
+    msgs: &[MessageDto],
+    has_older: bool,
+    has_newer: bool,
+    seq: i64,
+) -> bool {
+    let (Some(first), Some(last)) = (msgs.first(), msgs.last()) else {
+        return false;
+    };
+    if !msgs.iter().any(|m| m.seq == seq) {
+        return false;
+    }
+    let not_clipped_older = !has_older || seq > first.seq;
+    let not_clipped_newer = !has_newer || seq < last.seq;
+    not_clipped_older && not_clipped_newer
+}
+
 fn record_pending_rollback(
     slot: &mut Option<Option<String>>,
     previous: &Option<String>,
@@ -2698,5 +2811,67 @@ mod tests {
             serde_json::from_value(value).expect("legacy settings json without recent_emojis");
         assert!(parsed.recent_emojis.is_empty());
         assert!(!parsed.notifications_enabled);
+        assert!(!parsed.autoscroll_on_typing);
+    }
+
+    #[test]
+    fn client_settings_deserializes_without_autoscroll_on_typing_field() {
+        let mut value = serde_json::to_value(ClientSettingsView {
+            autoscroll_on_typing: true,
+            ..ClientSettingsView::default()
+        })
+        .expect("serialize settings");
+        let obj = value.as_object_mut().expect("settings json object");
+        obj.remove("autoscroll_on_typing");
+        assert!(!obj.contains_key("autoscroll_on_typing"));
+
+        let parsed: ClientSettingsView = serde_json::from_value(value)
+            .expect("legacy settings json without autoscroll_on_typing");
+        assert!(!parsed.autoscroll_on_typing);
+    }
+
+    #[test]
+    fn is_seq_in_loaded_window_respects_clipped_edges() {
+        let chat_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let make_msg = |seq: i64| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("msg {seq}"),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: Utc::now(),
+            edited_at: None,
+            deleted_at: None,
+        };
+        let msgs = vec![make_msg(10), make_msg(11), make_msg(12)];
+
+        assert!(!is_seq_in_loaded_window(&[], false, false, 10));
+        assert!(!is_seq_in_loaded_window(&msgs, false, false, 9));
+        assert!(!is_seq_in_loaded_window(&msgs, false, false, 13));
+
+        // Full history: both edges are safe without refetch.
+        assert!(is_seq_in_loaded_window(&msgs, false, false, 10));
+        assert!(is_seq_in_loaded_window(&msgs, false, false, 11));
+        assert!(is_seq_in_loaded_window(&msgs, false, false, 12));
+
+        // Clipped older edge: seq == first.seq must refetch.
+        assert!(!is_seq_in_loaded_window(&msgs, true, false, 10));
+        assert!(is_seq_in_loaded_window(&msgs, true, false, 11));
+        assert!(is_seq_in_loaded_window(&msgs, true, false, 12));
+
+        // Clipped newer edge: seq == last.seq must refetch.
+        assert!(is_seq_in_loaded_window(&msgs, false, true, 10));
+        assert!(is_seq_in_loaded_window(&msgs, false, true, 11));
+        assert!(!is_seq_in_loaded_window(&msgs, false, true, 12));
+
+        // Both edges clipped: only interior messages are safe.
+        assert!(!is_seq_in_loaded_window(&msgs, true, true, 10));
+        assert!(is_seq_in_loaded_window(&msgs, true, true, 11));
+        assert!(!is_seq_in_loaded_window(&msgs, true, true, 12));
     }
 }

@@ -410,6 +410,54 @@ impl ScrollArea {
         self.state.jump_to(clamped);
     }
 
+    /// Smoothly animates the scroll offset to `target_dp`, clamped to `[0.0, max_scroll_dp()]`.
+    pub fn animate_to_dp(&mut self, target_dp: f32, scale: f32) {
+        if !target_dp.is_finite() {
+            return;
+        }
+        let clamped = target_dp.clamp(0.0, self.max_scroll_dp());
+        let s = safe_scale(scale);
+        if (clamped - self.state.current).abs() * s < 0.5 {
+            self.state.jump_to(clamped);
+        } else {
+            self.state.animate_to(clamped);
+        }
+    }
+
+    /// Shifts both `current` and `target` scroll offsets by `delta_dp` so prepended
+    /// content keeps the visible anchor pinned without a jump or animation restart.
+    pub fn shift_offset_dp(&mut self, delta_dp: f32, _scale: f32) {
+        if !delta_dp.is_finite() || delta_dp == 0.0 {
+            return;
+        }
+        let max = self.max_scroll_dp();
+        let cur = if self.state.current.is_finite() {
+            self.state.current
+        } else {
+            0.0
+        };
+        let tgt = if self.state.target.is_finite() {
+            self.state.target
+        } else {
+            cur
+        };
+        self.state.current = (cur + delta_dp).clamp(0.0, max);
+        self.state.target = (tgt + delta_dp).clamp(0.0, max);
+        if self.state.current == self.state.target {
+            self.state.velocity = 0.0;
+        }
+    }
+
+    /// Returns `true` when the current scroll offset is within `threshold_dp` of the bottom.
+    pub fn is_near_bottom(&self, threshold_dp: f32, scale: f32) -> bool {
+        let threshold = if threshold_dp.is_finite() {
+            threshold_dp.max(0.0)
+        } else {
+            0.0
+        };
+        (self.max_scroll_dp() - self.offset_dp(scale)) <= threshold
+    }
+
     /// Instantly sets the scroll offset in dp (alias for [`Self::jump_to`]).
     pub fn set_offset(&mut self, offset_dp: f32) {
         self.jump_to(offset_dp);

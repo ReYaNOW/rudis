@@ -93,6 +93,7 @@ pub struct SettingsModalLayout {
     pub toggle_tray_rect: Option<Rect>,
     pub toggle_notifications_rect: Option<Rect>,
     pub toggle_sounds_rect: Option<Rect>,
+    pub toggle_autoscroll_rect: Option<Rect>,
     pub toggle_telemetry_rect: Option<Rect>,
     pub toggle_telemetry_row_rect: Option<Rect>,
 
@@ -991,6 +992,12 @@ impl SettingsModalState {
             next.sounds_enabled = !next.sounds_enabled;
         } else if self
             .layout
+            .toggle_autoscroll_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.autoscroll_on_typing = !next.autoscroll_on_typing;
+        } else if self
+            .layout
             .toggle_telemetry_rect
             .is_some_and(|r| rect_contains(r, x, y))
             || self
@@ -1436,10 +1443,12 @@ impl SettingsModalState {
                     Some(snap_rect(Rect::new(sw_x, cy + 92.0, 42.0, 22.0), s));
                 layout.toggle_sounds_rect =
                     Some(snap_rect(Rect::new(sw_x, cy + 136.0, 42.0, 22.0), s));
-                layout.toggle_telemetry_rect =
+                layout.toggle_autoscroll_rect =
                     Some(snap_rect(Rect::new(sw_x, cy + 180.0, 42.0, 22.0), s));
+                layout.toggle_telemetry_rect =
+                    Some(snap_rect(Rect::new(sw_x, cy + 224.0, 42.0, 22.0), s));
                 layout.toggle_telemetry_row_rect = Some(snap_rect(
-                    Rect::new(cx + 12.0, cy + 176.0, cw - 24.0, 48.0),
+                    Rect::new(cx + 12.0, cy + 220.0, cw - 24.0, 48.0),
                     s,
                 ));
             }

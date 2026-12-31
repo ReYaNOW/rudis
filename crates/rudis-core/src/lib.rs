@@ -1,6 +1,7 @@
 //! Platform-independent client core for Rudis.
 
 pub mod call_fsm;
+pub mod format;
 pub mod http_client;
 pub mod runtime;
 pub mod store;
@@ -37,6 +38,7 @@ pub use call_fsm::{
     MAX_PEER_VOLUME, MIN_PEER_VOLUME, SPEAKING_HOLD_DURATION, SPEAKING_LEVEL_THRESHOLD,
     clamp_peer_volume, sanitize_vad_threshold,
 };
+pub use format::format_human_bytes;
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
@@ -225,6 +227,7 @@ mod tests {
         assert!(snap.settings.minimize_to_tray);
         assert!(snap.settings.notifications_enabled);
         assert!(snap.settings.sounds_enabled);
+        assert!(!snap.settings.autoscroll_on_typing);
 
         let chat_id = Uuid::new_v4();
         let user_id = Uuid::new_v4();

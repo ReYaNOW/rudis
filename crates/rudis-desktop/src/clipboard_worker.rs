@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+use rudis_core::format_human_bytes;
 use rudis_platform::{Clipboard, ExternalRequestSink};
 use rudis_proto::validation::{
     MAX_ATTACHMENTS_PER_MSG, MAX_IMAGE_UPLOAD_BYTES, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS,
@@ -61,17 +62,6 @@ pub(crate) fn open_pick_file_dialog(
     }
 }
 
-pub(crate) fn format_attachment_limit(bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= MIB && bytes.is_multiple_of(MIB) {
-        format!("{} МБ", bytes / MIB)
-    } else if bytes >= MIB {
-        format!("{:.1} МБ", bytes as f64 / MIB as f64)
-    } else {
-        format!("{bytes} байт")
-    }
-}
-
 pub(crate) fn effective_upload_limit(mode: FilePickMode, max_attachment_bytes: u64) -> u64 {
     match mode {
         FilePickMode::Image => max_attachment_bytes.min(MAX_IMAGE_UPLOAD_BYTES),
@@ -102,9 +92,9 @@ pub(crate) fn read_picked_file_event(
     let size = meta.len();
     if size > effective_limit {
         return Err(format!(
-            "Файл слишком большой ({} байт; лимит сервера — {})",
-            size,
-            format_attachment_limit(effective_limit)
+            "Файл слишком большой ({}; лимит сервера — {})",
+            format_human_bytes(size),
+            format_human_bytes(effective_limit)
         ));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(size.min(effective_limit)).unwrap_or(0));
@@ -113,9 +103,9 @@ pub(crate) fn read_picked_file_event(
         .map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
     if bytes.len() as u64 > effective_limit {
         return Err(format!(
-            "Файл слишком большой ({} байт; лимит сервера — {})",
-            bytes.len(),
-            format_attachment_limit(effective_limit)
+            "Файл слишком большой ({}; лимит сервера — {})",
+            format_human_bytes(bytes.len() as u64),
+            format_human_bytes(effective_limit)
         ));
     }
     let filename = path
@@ -161,9 +151,9 @@ pub(crate) fn encode_clipboard_image_event(
     let image_limit = effective_upload_limit(FilePickMode::Image, max_attachment_bytes);
     if bytes.len() as u64 > image_limit {
         return Err(format!(
-            "Изображение из буфера слишком большое ({} байт; лимит сервера — {})",
-            bytes.len(),
-            format_attachment_limit(image_limit)
+            "Изображение из буфера слишком большое ({}; лимит сервера — {})",
+            format_human_bytes(bytes.len() as u64),
+            format_human_bytes(image_limit)
         ));
     }
     Ok(DesktopUserEvent::FilePicked {

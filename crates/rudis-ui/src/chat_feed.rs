@@ -25,9 +25,9 @@ use crate::chat_mentions::{
 use crate::chat_overlays::{
     ChatButton, ComposerRenderState, OverlayDrawCtx, ViewerImage, chat_feed_desired_cursor,
     chat_overlays_desired_cursor, estimate_message_height, find_attachment, format_bytes,
-    hit_attach_button, hit_chat_button, hit_empty_button, hit_viewer_button, image_preview_size,
-    render_attach_menu, render_chat_header, render_composer_bar, render_file_card,
-    render_image_viewer_shell, render_no_chat_selected,
+    format_reply_preview, hit_attach_button, hit_chat_button, hit_empty_button, hit_viewer_button,
+    image_preview_size, render_attach_menu, render_chat_header, render_composer_bar,
+    render_file_card, render_image_viewer_shell, render_no_chat_selected,
 };
 pub use crate::chat_overlays::{
     InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock, VENDORED_EMOJIS, can_delete_message,
@@ -106,6 +106,13 @@ pub struct HoverActionHit {
     pub rect: Rect,
 }
 
+/// Recorded hit-box for a clickable reply quote header on a message row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplyHeaderHit {
+    pub rect: Rect,
+    pub target_message_id: Uuid,
+}
+
 /// Recorded hit-box for a `★` favorite button on a GIF attachment in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GifAttachmentStarHit {
@@ -132,7 +139,9 @@ pub struct ChatFeedLayout {
     pub image_hits: Vec<(Uuid, Rect)>,
     pub gif_star_hits: Vec<GifAttachmentStarHit>,
     pub file_hits: Vec<(Uuid, String, Rect)>,
+    pub reply_hits: Vec<ReplyHeaderHit>,
     pub hover_actions: Vec<HoverActionHit>,
+    pub scroll_down_btn_rect: Option<Rect>,
     pub composer_rect: Rect,
     pub attach_btn_rect: Rect,
     pub attach_photo_rect: Option<Rect>,
@@ -165,9 +174,51 @@ struct GifAnimState {
     frame_delays: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JumpHighlight {
+    message_id: Uuid,
+    elapsed_s: f32,
+    duration_s: f32,
+}
+
+impl JumpHighlight {
+    fn new(message_id: Uuid) -> Self {
+        Self {
+            message_id,
+            elapsed_s: 0.0,
+            duration_s: 1.6,
+        }
+    }
+
+    fn intensity(&self) -> f32 {
+        let e = self.elapsed_s.max(0.0);
+        if e >= self.duration_s {
+            return 0.0;
+        }
+        if e < 0.15 {
+            (e / 0.15).clamp(0.0, 1.0)
+        } else if e < 0.45 {
+            1.0
+        } else {
+            let fade_dur = (self.duration_s - 0.45).max(0.001);
+            let t = ((e - 0.45) / fade_dur).clamp(0.0, 1.0);
+            (1.0 - t).powi(3)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingReplyJump {
+    chat_id: Uuid,
+    target_message_id: Uuid,
+    remaining_loads: u8,
+    last_oldest_seq: Option<i64>,
+}
+
 /// Local UI state for the center chat feed, composer, emoji picker, and viewer.
 pub struct ChatFeedState {
     pub scroll: ScrollArea,
+    pub stick_to_bottom: bool,
     pub composer: TextInput,
     pub reply_to: Option<Uuid>,
     pub editing_message_id: Option<Uuid>,
@@ -185,10 +236,27 @@ pub struct ChatFeedState {
     prev_text_blocks: Vec<RenderedTextBlock>,
     hovered_btn: Option<ChatButton>,
     hovered_file_id: Option<Uuid>,
+    pointer_pos: Option<(f32, f32)>,
     last_chat_id: Option<Uuid>,
     last_load_older_seq: Option<i64>,
+    last_load_newer_seq: Option<i64>,
+    jump_to_latest_in_flight: bool,
+    pending_scroll_to_bottom: bool,
+    needs_extra_frame: bool,
+    jump_highlight: Option<JumpHighlight>,
+    pending_reply_jump: Option<PendingReplyJump>,
+    pending_scroll_to_message: Option<(Uuid, bool)>,
+    pending_jump_seq: Option<(Uuid, i64)>,
+    pending_jump_window_replaced: bool,
+    last_around_seq: Option<i64>,
+    active_search_highlight_seq: Option<i64>,
+    search_highlight_dismissed_seq: Option<i64>,
+    last_window_first_id: Option<Uuid>,
+    last_window_last_id: Option<Uuid>,
+    pending_prepend_anchor: Option<Uuid>,
     cached_heights: HashMap<(Uuid, u32, bool, usize), f32>,
     y_offsets: Vec<f32>,
+    msg_heights: Vec<f32>,
     next_tex_id: u32,
     thumbhash_textures: HashMap<Uuid, Option<CachedTexture>>,
     decoded_textures: HashMap<Uuid, (TextureId, usize)>,
@@ -200,6 +268,7 @@ pub struct ChatFeedState {
     in_flight_uploads: usize,
     last_seen_pending_uploads: usize,
     last_status_banner: Option<String>,
+    last_status_banner_seq: u64,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -215,6 +284,7 @@ impl ChatFeedState {
     pub fn new() -> Self {
         Self {
             scroll: ScrollArea::new(),
+            stick_to_bottom: true,
             composer: TextInput::multiline("Написать сообщение...")
                 .with_font_size(COMPOSER_FONT_SIZE)
                 .with_padding(COMPOSER_TEXT_PAD_X, COMPOSER_TEXT_PAD_Y),
@@ -234,10 +304,27 @@ impl ChatFeedState {
             prev_text_blocks: Vec::new(),
             hovered_btn: None,
             hovered_file_id: None,
+            pointer_pos: None,
             last_chat_id: None,
             last_load_older_seq: None,
+            last_load_newer_seq: None,
+            jump_to_latest_in_flight: false,
+            pending_scroll_to_bottom: true,
+            needs_extra_frame: false,
+            jump_highlight: None,
+            pending_reply_jump: None,
+            pending_scroll_to_message: None,
+            pending_jump_seq: None,
+            pending_jump_window_replaced: false,
+            last_around_seq: None,
+            active_search_highlight_seq: None,
+            search_highlight_dismissed_seq: None,
+            last_window_first_id: None,
+            last_window_last_id: None,
+            pending_prepend_anchor: None,
             cached_heights: HashMap::new(),
             y_offsets: Vec::new(),
+            msg_heights: Vec::new(),
             next_tex_id: UI_TEX_BASE,
             thumbhash_textures: HashMap::new(),
             decoded_textures: HashMap::new(),
@@ -249,6 +336,7 @@ impl ChatFeedState {
             in_flight_uploads: 0,
             last_seen_pending_uploads: 0,
             last_status_banner: None,
+            last_status_banner_seq: 0,
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
@@ -263,11 +351,85 @@ impl ChatFeedState {
         self.last_rendered_messages
     }
 
-    /// Advances smooth scroll, composer animations, and visible animated GIFs.
-    /// Returns `true` if any animation progressed or a GIF frame changed.
+    /// Focuses the message composer input.
+    pub fn focus_composer(&mut self) {
+        self.composer.set_focused(true);
+    }
+
+    /// Closes all active feed overlays and popovers at once.
+    pub fn dismiss_overlays(&mut self) {
+        self.image_viewer_attachment = None;
+        if self.emoji_picker.is_some() {
+            self.emoji_picker = None;
+            self.picker.on_close();
+        }
+        self.mention_popup.clear();
+        self.attach_menu_open = false;
+        self.file_drag_hover = None;
+        self.hovered_btn = None;
+    }
+
+    /// Requests scrolling to and highlighting a search-jumped message sequence.
+    pub fn request_jump_to_seq(&mut self, chat_id: Uuid, seq: i64) {
+        self.pending_jump_seq = Some((chat_id, seq));
+        self.pending_jump_window_replaced = false;
+        self.pending_reply_jump = None;
+        self.jump_to_latest_in_flight = false;
+        self.active_search_highlight_seq = Some(seq);
+        self.search_highlight_dismissed_seq = None;
+        self.stick_to_bottom = false;
+        self.pending_scroll_to_bottom = false;
+    }
+
+    /// Immediately clears the purple search jump highlight locally.
+    pub fn clear_search_highlight(&mut self) {
+        self.search_highlight_dismissed_seq = self
+            .active_search_highlight_seq
+            .or(self.last_around_seq)
+            .or(Some(i64::MIN));
+        self.active_search_highlight_seq = None;
+        self.pending_jump_seq = None;
+        self.pending_jump_window_replaced = false;
+    }
+
+    /// Returns `true` when a search-jump highlight is currently active.
+    pub fn has_search_highlight(&self) -> bool {
+        self.active_search_highlight_seq.is_some()
+            && self.search_highlight_dismissed_seq != self.active_search_highlight_seq
+    }
+
+    /// Returns `true` when any feed animation (scroll, jump highlight, extra frame,
+    /// GIF, composer, or picker) is active.
+    pub fn is_animating(&self) -> bool {
+        self.has_active_animations()
+    }
+
+    /// Immediately settles all running feed animations and one-shot redraw flags.
+    pub fn settle_animations(&mut self) {
+        self.scroll.settle();
+        self.composer.settle_animations();
+        self.picker.settle_animations();
+        self.jump_highlight = None;
+        self.needs_extra_frame = false;
+    }
+
+    /// Advances smooth scroll, jump highlight, composer animations, and visible animated GIFs.
+    /// Returns `true` if any animation progressed, a GIF frame changed, or an extra frame was requested.
     pub fn tick_animations(&mut self, dt_secs: f32) -> bool {
         let scroll_active = self.scroll.tick(dt_secs);
         let composer_active = self.composer.tick_animations(dt_secs);
+        let mut highlight_active = false;
+        if dt_secs.is_finite()
+            && dt_secs > 0.0
+            && let Some(hl) = &mut self.jump_highlight
+        {
+            hl.elapsed_s += dt_secs.min(0.1);
+            highlight_active = true;
+            if hl.elapsed_s >= hl.duration_s {
+                self.jump_highlight = None;
+            }
+        }
+        let extra_frame = std::mem::take(&mut self.needs_extra_frame);
         let mut gif_frame_changed = false;
         if dt_secs.is_finite() && dt_secs > 0.0 && !self.visible_animated_gifs.is_empty() {
             let dt_ms = (dt_secs * 1000.0).min(1000.0);
@@ -303,19 +465,27 @@ impl ChatFeedState {
             }
         }
         let picker_active = self.picker.tick_animations(dt_secs);
-        scroll_active || composer_active || gif_frame_changed || picker_active
+        scroll_active
+            || composer_active
+            || highlight_active
+            || extra_frame
+            || gif_frame_changed
+            || picker_active
     }
 
-    /// Returns `true` when smooth scroll, composer, picker, or any visible animated GIF is active.
+    /// Returns `true` when smooth scroll, jump highlight, composer, picker, or any visible animated GIF is active.
     pub fn has_active_animations(&self) -> bool {
         self.has_smooth_animations()
             || !self.visible_animated_gifs.is_empty()
             || self.picker.has_active_animations()
     }
 
-    /// Returns `true` when smooth scroll or composer/picker scroll animation is active (excludes GIFs).
+    /// Returns `true` when smooth frame-by-frame animations (scroll, jump highlight,
+    /// composer/picker scroll, or pending extra layout frame) are active, excluding GIF timers.
     pub fn has_smooth_animations(&self) -> bool {
         self.scroll.is_animating()
+            || self.jump_highlight.is_some()
+            || self.needs_extra_frame
             || self.composer.is_animating()
             || self.picker.has_smooth_animations()
     }
@@ -428,6 +598,24 @@ impl ChatFeedState {
         if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
             return UiCursor::Text;
         }
+        if let Some((x_dp, y_dp)) = pointer {
+            if self
+                .layout
+                .scroll_down_btn_rect
+                .is_some_and(|r| rect_contains(r, x_dp, y_dp))
+            {
+                return UiCursor::Pointer;
+            }
+            if rect_contains(self.layout.feed_viewport_rect, x_dp, y_dp)
+                && self
+                    .layout
+                    .reply_hits
+                    .iter()
+                    .any(|h| rect_contains(h.rect, x_dp, y_dp))
+            {
+                return UiCursor::Pointer;
+            }
+        }
         let cursor = chat_feed_desired_cursor(&self.layout, pointer);
         if cursor == UiCursor::Default
             && let Some((x_dp, y_dp)) = pointer
@@ -484,11 +672,15 @@ impl ChatFeedState {
                 .filter(|a| a.chat_id == chat_id)
                 .count()
         });
+        let prev_first_id = self.last_window_first_id;
+        let prev_last_id = self.last_window_last_id;
         let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
         if chat_changed {
             self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
             self.last_load_older_seq = None;
+            self.last_load_newer_seq = None;
+            self.jump_to_latest_in_flight = false;
             self.reply_to = None;
             self.editing_message_id = None;
             self.local_error = None;
@@ -508,9 +700,42 @@ impl ChatFeedState {
             self.requested_preview_urls.clear();
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
+            self.needs_extra_frame = false;
+            self.jump_highlight = None;
+            self.pending_reply_jump = None;
+            self.pending_scroll_to_message = None;
+            self.pending_prepend_anchor = None;
+            self.last_around_seq = snapshot.around_seq;
+            self.search_highlight_dismissed_seq = None;
+            let keep_pending_jump = self
+                .pending_jump_seq
+                .is_some_and(|(cid, _)| Some(cid) == snapshot.selected_chat_id);
+            if keep_pending_jump {
+                self.pending_jump_window_replaced = true;
+                self.stick_to_bottom = false;
+                self.pending_scroll_to_bottom = false;
+            } else if let (Some(cid), Some(seq)) = (snapshot.selected_chat_id, snapshot.around_seq)
+            {
+                self.active_search_highlight_seq = Some(seq);
+                self.pending_jump_seq = Some((cid, seq));
+                self.pending_jump_window_replaced = true;
+                self.stick_to_bottom = false;
+                self.pending_scroll_to_bottom = false;
+            } else {
+                self.active_search_highlight_seq = None;
+                self.pending_jump_seq = None;
+                self.pending_jump_window_replaced = false;
+                self.stick_to_bottom = true;
+                self.pending_scroll_to_bottom = true;
+            }
         } else {
             let error_arrived = snapshot.status_banner.is_some()
-                && snapshot.status_banner != self.last_status_banner;
+                && (snapshot.status_banner != self.last_status_banner
+                    || snapshot.status_banner_seq != self.last_status_banner_seq);
+            if error_arrived {
+                self.pending_reply_jump = None;
+                self.jump_to_latest_in_flight = false;
+            }
             if error_arrived || (pending_len == 0 && self.last_seen_pending_uploads > 0) {
                 self.in_flight_uploads = 0;
             } else if pending_len > self.last_seen_pending_uploads {
@@ -521,9 +746,60 @@ impl ChatFeedState {
             if self.requested_preview_urls.len() > 512 {
                 self.requested_preview_urls.clear();
             }
+
+            let window_replaced = prev_first_id.is_some()
+                && !snapshot.messages.is_empty()
+                && !snapshot
+                    .messages
+                    .iter()
+                    .any(|m| Some(m.id) == prev_first_id || Some(m.id) == prev_last_id);
+            let around_changed = snapshot.around_seq != self.last_around_seq;
+            if around_changed {
+                self.last_around_seq = snapshot.around_seq;
+                if let Some(seq) = snapshot.around_seq {
+                    self.search_highlight_dismissed_seq = None;
+                    self.active_search_highlight_seq = Some(seq);
+                    self.pending_reply_jump = None;
+                    self.jump_to_latest_in_flight = false;
+                    if let Some(cid) = snapshot.selected_chat_id {
+                        self.pending_jump_seq = Some((cid, seq));
+                    }
+                    self.pending_jump_window_replaced =
+                        self.pending_jump_window_replaced || window_replaced;
+                    self.stick_to_bottom = false;
+                    self.pending_scroll_to_bottom = false;
+                    self.pending_prepend_anchor = None;
+                } else {
+                    self.search_highlight_dismissed_seq = None;
+                    self.active_search_highlight_seq = None;
+                }
+            } else if window_replaced && self.pending_jump_seq.is_some() {
+                self.pending_jump_window_replaced = true;
+                self.pending_prepend_anchor = None;
+            }
+
+            if !around_changed
+                && !window_replaced
+                && self.pending_jump_seq.is_none()
+                && self.pending_scroll_to_message.is_none()
+                && let Some(prev_first) = prev_first_id
+                && let Some(k) = snapshot.messages.iter().position(|m| m.id == prev_first)
+                && k > 0
+                && self.pending_prepend_anchor.is_none()
+            {
+                self.pending_prepend_anchor = Some(prev_first);
+            }
+            if let Some(anchor_id) = self.pending_prepend_anchor
+                && !snapshot.messages.iter().any(|m| m.id == anchor_id)
+            {
+                self.pending_prepend_anchor = None;
+            }
         }
+        self.last_window_first_id = snapshot.messages.first().map(|m| m.id);
+        self.last_window_last_id = snapshot.messages.last().map(|m| m.id);
         self.last_seen_pending_uploads = pending_len;
         self.last_status_banner = snapshot.status_banner.clone();
+        self.last_status_banner_seq = snapshot.status_banner_seq;
         let Some(chat_id) = snapshot.selected_chat_id else {
             return;
         };
@@ -533,6 +809,57 @@ impl ChatFeedState {
         ) && cur_first < last_seq
         {
             self.last_load_older_seq = None;
+        }
+        if !snapshot.has_newer_messages {
+            self.last_load_newer_seq = None;
+            self.jump_to_latest_in_flight = false;
+        } else if let (Some(last_seq), Some(cur_last)) = (
+            self.last_load_newer_seq,
+            Self::newest_message_seq(snapshot, chat_id),
+        ) && cur_last > last_seq
+        {
+            self.last_load_newer_seq = None;
+        }
+
+        if let Some(mut pending) = self.pending_reply_jump {
+            if pending.chat_id != chat_id {
+                self.pending_reply_jump = None;
+            } else if snapshot
+                .messages
+                .iter()
+                .any(|m| m.id == pending.target_message_id)
+            {
+                self.pending_reply_jump = None;
+                self.pending_prepend_anchor = None;
+                self.pending_scroll_to_message = Some((pending.target_message_id, true));
+                self.jump_highlight = Some(JumpHighlight::new(pending.target_message_id));
+                self.stick_to_bottom = false;
+                self.pending_scroll_to_bottom = false;
+            } else if !snapshot.has_older_messages {
+                self.pending_reply_jump = None;
+            } else {
+                let cur_oldest = Self::oldest_message_seq(snapshot, chat_id);
+                let loaded_page = match (cur_oldest, pending.last_oldest_seq) {
+                    (Some(cur), Some(prev)) => cur < prev,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if loaded_page {
+                    if pending.remaining_loads == 0 {
+                        self.pending_reply_jump = None;
+                    } else {
+                        pending.remaining_loads = pending.remaining_loads.saturating_sub(1);
+                        pending.last_oldest_seq = cur_oldest;
+                        self.pending_reply_jump = Some(pending);
+                        let key = cur_oldest.unwrap_or(i64::MAX);
+                        if self.last_load_older_seq != Some(key) {
+                            self.last_load_older_seq = Some(key);
+                            self.pending_commands
+                                .push(CoreCommand::LoadOlderMessages { chat_id });
+                        }
+                    }
+                }
+            }
         }
         let recent_imgs = snapshot
             .messages
@@ -597,13 +924,32 @@ impl ChatFeedState {
         self.prev_text_blocks.clear();
         self.hovered_btn = None;
         self.hovered_file_id = None;
+        self.pointer_pos = None;
         self.last_chat_id = None;
         self.last_load_older_seq = None;
+        self.last_load_newer_seq = None;
+        self.jump_to_latest_in_flight = false;
+        self.stick_to_bottom = true;
+        self.pending_scroll_to_bottom = true;
+        self.needs_extra_frame = false;
+        self.jump_highlight = None;
+        self.pending_reply_jump = None;
+        self.pending_scroll_to_message = None;
+        self.pending_jump_seq = None;
+        self.pending_jump_window_replaced = false;
+        self.last_around_seq = None;
+        self.active_search_highlight_seq = None;
+        self.search_highlight_dismissed_seq = None;
+        self.last_window_first_id = None;
+        self.last_window_last_id = None;
+        self.pending_prepend_anchor = None;
         self.in_flight_uploads = 0;
         self.last_seen_pending_uploads = 0;
         self.last_status_banner = None;
+        self.last_status_banner_seq = 0;
         self.cached_heights.clear();
         self.y_offsets.clear();
+        self.msg_heights.clear();
         self.gif_anims.clear();
         self.visible_animated_gifs.clear();
         self.requested_attachments.clear();
@@ -648,6 +994,15 @@ impl ChatFeedState {
             .min()
     }
 
+    fn newest_message_seq(snapshot: &AppStateSnapshot, chat_id: Uuid) -> Option<i64> {
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| m.chat_id == chat_id)
+            .map(|m| m.seq)
+            .max()
+    }
+
     fn maybe_request_load_older(
         &mut self,
         snapshot: &AppStateSnapshot,
@@ -663,6 +1018,95 @@ impl ChatFeedState {
         }
         self.last_load_older_seq = Some(key);
         actions.push(UiAction::Core(CoreCommand::LoadOlderMessages { chat_id }));
+    }
+
+    fn maybe_request_load_newer(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        chat_id: Uuid,
+        s: f32,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !snapshot.has_newer_messages {
+            return;
+        }
+        let max_scroll = self.scroll.max_scroll_dp();
+        let scroll_off = self.scroll.offset_dp(s).max(self.scroll.target_dp());
+        if (max_scroll - scroll_off) >= 240.0 {
+            return;
+        }
+        let key = Self::newest_message_seq(snapshot, chat_id).unwrap_or(i64::MIN);
+        if self.last_load_newer_seq == Some(key) {
+            return;
+        }
+        self.last_load_newer_seq = Some(key);
+        actions.push(UiAction::Core(CoreCommand::LoadNewerMessages { chat_id }));
+    }
+
+    fn request_jump_to_latest(&mut self, chat_id: Uuid, actions: &mut Vec<UiAction>) {
+        if !self.jump_to_latest_in_flight {
+            self.jump_to_latest_in_flight = true;
+            actions.push(UiAction::Core(CoreCommand::JumpToLatest { chat_id }));
+        }
+    }
+
+    fn scroll_to_latest_on_action(
+        &mut self,
+        chat_id: Uuid,
+        snapshot: &AppStateSnapshot,
+        s: f32,
+        animate: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let should_clear_around = self.has_search_highlight()
+            || (self.search_highlight_dismissed_seq.is_none() && snapshot.around_seq.is_some());
+        self.pending_reply_jump = None;
+        self.stick_to_bottom = true;
+        self.pending_scroll_to_bottom = !animate || snapshot.has_newer_messages;
+        self.clear_search_highlight();
+        if snapshot.has_newer_messages {
+            self.request_jump_to_latest(chat_id, actions);
+        } else {
+            if should_clear_around {
+                actions.push(UiAction::Core(CoreCommand::ClearAroundSeq));
+            }
+            if animate {
+                self.scroll.animate_to_dp(self.scroll.max_scroll_dp(), s);
+            } else {
+                self.scroll.jump_to(self.scroll.max_scroll_dp());
+            }
+        }
+    }
+
+    fn scroll_to_message_id(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        target_id: Uuid,
+        s: f32,
+        animate: bool,
+    ) {
+        let Some(idx) = snapshot.messages.iter().position(|m| m.id == target_id) else {
+            return;
+        };
+        let vp_h = self.layout.feed_viewport_rect.h;
+        if vp_h > 0.0 && idx < self.y_offsets.len() && idx < self.msg_heights.len() {
+            let msg_y = self.y_offsets.get(idx).copied().unwrap_or(16.0);
+            let msg_h = self.msg_heights.get(idx).copied().unwrap_or(46.0);
+            let max_scroll = self.scroll.max_scroll_dp();
+            let target_y = (msg_y - (vp_h - msg_h) * 0.42).clamp(0.0, max_scroll);
+            if animate {
+                self.scroll.animate_to_dp(target_y, s);
+            } else {
+                self.scroll.jump_to(target_y);
+            }
+            self.stick_to_bottom = (max_scroll - target_y) <= 32.0 && !snapshot.has_newer_messages;
+            self.pending_scroll_to_bottom = false;
+            self.needs_extra_frame = false;
+        } else {
+            self.pending_scroll_to_message = Some((target_id, animate));
+            self.stick_to_bottom = false;
+            self.pending_scroll_to_bottom = false;
+        }
     }
 
     /// Emits `DrawCmd::FreeTexture` for any queued reclaimed attachment textures.
@@ -691,6 +1135,20 @@ impl ChatFeedState {
         let mut actions = Vec::new();
         let mut outcome = ChatFeedOutcome::None;
         let s = safe_scale(viewport.scale);
+
+        match event {
+            UiInputEvent::MouseMove { x_dp, y_dp }
+            | UiInputEvent::MouseButton { x_dp, y_dp, .. }
+            | UiInputEvent::Scroll { x_dp, y_dp, .. }
+                if x_dp.is_finite() && y_dp.is_finite() =>
+            {
+                self.pointer_pos = Some((*x_dp, *y_dp));
+            }
+            UiInputEvent::FocusChanged(false) => {
+                self.pointer_pos = None;
+            }
+            _ => {}
+        }
 
         if let UiInputEvent::FileDragHover { filename } = event {
             if snapshot.selected_chat_id.is_some() {
@@ -743,6 +1201,7 @@ impl ChatFeedState {
                     FilePickMode::File => AttachmentUploadMode::File,
                 },
             }));
+            self.scroll_to_latest_on_action(chat_id, snapshot, s, true, &mut actions);
             return (actions, outcome);
         }
 
@@ -755,6 +1214,9 @@ impl ChatFeedState {
                 } => {
                     self.image_viewer_attachment = None;
                     self.hovered_btn = None;
+                    if snapshot.selected_chat_id.is_some() && snapshot.active_call.is_none() {
+                        self.composer.set_focused(true);
+                    }
                     return (actions, outcome);
                 }
                 UiInputEvent::MouseMove { x_dp, y_dp } => {
@@ -818,11 +1280,25 @@ impl ChatFeedState {
                 PickerEventOutcome::Close => {
                     self.emoji_picker = None;
                     self.picker.on_close();
+                    if matches!(
+                        event,
+                        UiInputEvent::KeyDown {
+                            key: KeyCode::Escape,
+                            ..
+                        }
+                    ) && snapshot.selected_chat_id.is_some()
+                        && snapshot.active_call.is_none()
+                    {
+                        self.composer.set_focused(true);
+                    }
                 }
                 PickerEventOutcome::GifSent => {
                     self.reply_to = None;
                     self.emoji_picker = None;
                     self.picker.on_close();
+                    if let Some(chat_id) = snapshot.selected_chat_id {
+                        self.scroll_to_latest_on_action(chat_id, snapshot, s, true, &mut actions);
+                    }
                 }
                 PickerEventOutcome::ToggleComposerTab(tab) => {
                     if self.picker.active_tab == tab {
@@ -871,6 +1347,17 @@ impl ChatFeedState {
         // Attach menu popover.
         if self.attach_menu_open {
             match event {
+                UiInputEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                } => {
+                    self.attach_menu_open = false;
+                    self.hovered_btn = None;
+                    if snapshot.selected_chat_id.is_some() && snapshot.active_call.is_none() {
+                        self.composer.set_focused(true);
+                    }
+                    return (actions, outcome);
+                }
                 UiInputEvent::MouseMove { x_dp, y_dp } => {
                     self.hovered_btn = hit_attach_button(&self.layout, *x_dp, *y_dp);
                     return (actions, outcome);
@@ -960,10 +1447,16 @@ impl ChatFeedState {
                     self.hovered_message_id = None;
                     self.hovered_file_id = None;
                     self.hovered_btn = None;
+                    self.pending_reply_jump = None;
+                    self.pending_scroll_to_bottom = false;
+                    self.needs_extra_frame = false;
+                    self.stick_to_bottom =
+                        self.scroll.is_near_bottom(32.0, s) && !snapshot.has_newer_messages;
                     let new_offset = self.scroll.offset_dp(s);
                     if prev_offset > 1.0 && new_offset <= 1.0 {
                         self.maybe_request_load_older(snapshot, chat_id, &mut actions);
                     }
+                    self.maybe_request_load_newer(snapshot, chat_id, s, &mut actions);
                     return (actions, outcome);
                 }
                 if self.text_selection.as_ref().is_some_and(|sel| sel.dragging) {
@@ -975,7 +1468,15 @@ impl ChatFeedState {
                     }
                     return (actions, outcome);
                 }
-                if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                let over_scroll_down = self
+                    .layout
+                    .scroll_down_btn_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp));
+                if over_scroll_down {
+                    self.hovered_message_id = None;
+                    self.hovered_image_id = None;
+                    self.hovered_gif_star_id = None;
+                } else if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.hovered_message_id = self
                         .layout
                         .message_rows
@@ -1024,10 +1525,22 @@ impl ChatFeedState {
             } => {
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
                     self.scroll.scroll_by(*delta_y_dp, s);
+                    self.pending_reply_jump = None;
+                    self.pending_scroll_to_bottom = false;
+                    self.needs_extra_frame = false;
+                    if *delta_y_dp < 0.0 && self.scroll.max_scroll_dp() > 0.5 {
+                        self.stick_to_bottom = false;
+                    } else {
+                        let near_bottom = self.scroll.is_near_bottom(32.0, s)
+                            || (self.scroll.max_scroll_dp() - self.scroll.target_dp()) <= 32.0;
+                        self.stick_to_bottom = near_bottom && !snapshot.has_newer_messages;
+                    }
                     if *delta_y_dp < 0.0
                         && (self.scroll.offset_dp(s) <= 1.0 || self.scroll.target_dp() <= 1.0)
                     {
                         self.maybe_request_load_older(snapshot, chat_id, &mut actions);
+                    } else if *delta_y_dp > 0.0 {
+                        self.maybe_request_load_newer(snapshot, chat_id, s, &mut actions);
                     }
                 } else if rect_contains(self.layout.composer_input_rect, *x_dp, *y_dp) {
                     self.composer
@@ -1066,10 +1579,24 @@ impl ChatFeedState {
                     .scroll
                     .handle_mouse_down(*x_dp, *y_dp, self.layout.feed_viewport_rect, s)
                 {
+                    self.pending_reply_jump = None;
+                    self.pending_scroll_to_bottom = false;
+                    self.needs_extra_frame = false;
+                    self.stick_to_bottom =
+                        self.scroll.is_near_bottom(32.0, s) && !snapshot.has_newer_messages;
                     let new_offset = self.scroll.offset_dp(s);
                     if prev_offset > 1.0 && new_offset <= 1.0 {
                         self.maybe_request_load_older(snapshot, chat_id, &mut actions);
                     }
+                    self.maybe_request_load_newer(snapshot, chat_id, s, &mut actions);
+                    return (actions, outcome);
+                }
+                if self
+                    .layout
+                    .scroll_down_btn_rect
+                    .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                {
+                    self.scroll_to_latest_on_action(chat_id, snapshot, s, true, &mut actions);
                     return (actions, outcome);
                 }
                 if self
@@ -1155,6 +1682,27 @@ impl ChatFeedState {
                 }
 
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    // Clickable reply quote headers jump to the referenced message.
+                    for hit in &self.layout.reply_hits {
+                        if rect_contains(hit.rect, *x_dp, *y_dp) {
+                            let target_id = hit.target_message_id;
+                            if snapshot.messages.iter().any(|m| m.id == target_id) {
+                                self.pending_reply_jump = None;
+                                self.scroll_to_message_id(snapshot, target_id, s, true);
+                                self.jump_highlight = Some(JumpHighlight::new(target_id));
+                            } else if snapshot.has_older_messages {
+                                self.pending_reply_jump = Some(PendingReplyJump {
+                                    chat_id,
+                                    target_message_id: target_id,
+                                    remaining_loads: 3,
+                                    last_oldest_seq: Self::oldest_message_seq(snapshot, chat_id),
+                                });
+                                self.maybe_request_load_older(snapshot, chat_id, &mut actions);
+                            }
+                            return (actions, outcome);
+                        }
+                    }
+
                     // Safe HTTP/HTTPS links.
                     for (r, url) in &self.layout.link_hits {
                         if rect_contains(*r, *x_dp, *y_dp) && is_safe_http_url(url) {
@@ -1306,6 +1854,17 @@ impl ChatFeedState {
                 ..
             } if self.text_selection.is_some() => {
                 self.text_selection = None;
+                if snapshot.active_call.is_none() {
+                    self.composer.set_focused(true);
+                }
+            }
+            UiInputEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } if !self.composer.is_focused() => {
+                if snapshot.active_call.is_none() {
+                    self.composer.set_focused(true);
+                }
             }
             UiInputEvent::KeyDown {
                 key: KeyCode::C,
@@ -1350,13 +1909,28 @@ impl ChatFeedState {
                             if !self.composer.value().trim().is_empty() {
                                 actions.push(UiAction::Core(CoreCommand::SendTyping { chat_id }));
                             }
+                            if snapshot.settings.autoscroll_on_typing
+                                && self.editing_message_id.is_none()
+                                && !self.composer.value().is_empty()
+                                && (snapshot.has_newer_messages
+                                    || !self.scroll.is_near_bottom(32.0, s))
+                            {
+                                self.pending_reply_jump = None;
+                                self.stick_to_bottom = true;
+                                if snapshot.has_newer_messages {
+                                    self.pending_scroll_to_bottom = true;
+                                    self.request_jump_to_latest(chat_id, &mut actions);
+                                } else {
+                                    self.scroll.animate_to_dp(self.scroll.max_scroll_dp(), s);
+                                }
+                            }
                             self.sync_mention_popup(snapshot, chat_id);
                         }
                         TextInputOutcome::Consumed => {
                             self.sync_mention_popup(snapshot, chat_id);
                         }
                         TextInputOutcome::Submitted => {
-                            self.submit_composer(chat_id, snapshot, &mut actions);
+                            self.submit_composer(chat_id, snapshot, s, &mut actions);
                         }
                         TextInputOutcome::CopyToClipboard(t) => {
                             actions.push(UiAction::CopyToClipboard(t));
@@ -1399,6 +1973,7 @@ impl ChatFeedState {
         &mut self,
         chat_id: Uuid,
         snapshot: &AppStateSnapshot,
+        s: f32,
         actions: &mut Vec<UiAction>,
     ) {
         self.mention_popup.clear();
@@ -1434,6 +2009,7 @@ impl ChatFeedState {
         }));
         self.reply_to = None;
         self.composer.set_value("");
+        self.scroll_to_latest_on_action(chat_id, snapshot, s, true, actions);
     }
 
     fn measure_composer_body_height(&self, ts: &mut TextSystem, area_w: f32, s: f32) -> f32 {
@@ -1717,6 +2293,8 @@ impl ChatFeedState {
         let width_bucket = (vp.w / 16.0).round().max(1.0) as u32;
         self.y_offsets.clear();
         self.y_offsets.reserve(snapshot.messages.len() + 1);
+        self.msg_heights.clear();
+        self.msg_heights.reserve(snapshot.messages.len());
         let mut previews: Vec<Option<(&str, &LinkPreviewDto)>> =
             if snapshot.link_previews.is_empty() {
                 Vec::new()
@@ -1756,12 +2334,96 @@ impl ChatFeedState {
                         s,
                     )
                 });
+            self.msg_heights.push(h);
             total_h += h;
         }
         self.y_offsets.push(total_h);
-        total_h += 16.0;
+        total_h += 20.0;
 
         self.scroll.set_bounds(vp.h, total_h, s);
+
+        // Compensate scroll offset when older messages were prepended above the previous anchor.
+        if let Some(anchor_id) = self.pending_prepend_anchor.take()
+            && !self.stick_to_bottom
+            && self.pending_jump_seq.is_none()
+            && self.pending_scroll_to_message.is_none()
+            && let Some(k) = snapshot.messages.iter().position(|m| m.id == anchor_id)
+            && k > 0
+        {
+            let prepended_h = (self.y_offsets.get(k).copied().unwrap_or(16.0) - 16.0).max(0.0);
+            if prepended_h > 0.01 {
+                self.scroll.shift_offset_dp(prepended_h, s);
+            }
+        }
+
+        // Scroll to a requested search jump sequence (centering into the 42% band).
+        if let Some((jump_chat_id, target_seq)) = self.pending_jump_seq {
+            if snapshot.selected_chat_id != Some(jump_chat_id) {
+                self.pending_jump_seq = None;
+                self.pending_jump_window_replaced = false;
+            } else if !snapshot.messages.is_empty() {
+                let exact_idx = snapshot.messages.iter().position(|m| m.seq == target_seq);
+                let target_idx = exact_idx.or_else(|| {
+                    if snapshot.around_seq == Some(target_seq) {
+                        snapshot
+                            .messages
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, m)| m.seq.abs_diff(target_seq))
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = target_idx {
+                    let msg_y = self.y_offsets.get(idx).copied().unwrap_or(16.0);
+                    let msg_h = self.msg_heights.get(idx).copied().unwrap_or(46.0);
+                    let max_scroll = self.scroll.max_scroll_dp();
+                    let target_y = (msg_y - (vp.h - msg_h) * 0.42).clamp(0.0, max_scroll);
+                    if self.pending_jump_window_replaced {
+                        self.scroll.jump_to(target_y);
+                    } else {
+                        self.scroll.animate_to_dp(target_y, s);
+                    }
+                    self.stick_to_bottom = false;
+                    self.pending_scroll_to_bottom = false;
+                    self.pending_jump_seq = None;
+                    self.pending_jump_window_replaced = false;
+                }
+            }
+        }
+
+        // Scroll to a reply target once it is present in the window.
+        if let Some((target_id, animate)) = self.pending_scroll_to_message.take()
+            && let Some(idx) = snapshot.messages.iter().position(|m| m.id == target_id)
+        {
+            let msg_y = self.y_offsets.get(idx).copied().unwrap_or(16.0);
+            let msg_h = self.msg_heights.get(idx).copied().unwrap_or(46.0);
+            let max_scroll = self.scroll.max_scroll_dp();
+            let target_y = (msg_y - (vp.h - msg_h) * 0.42).clamp(0.0, max_scroll);
+            if animate {
+                self.scroll.animate_to_dp(target_y, s);
+            } else {
+                self.scroll.jump_to(target_y);
+            }
+            self.stick_to_bottom = (max_scroll - target_y) <= 32.0 && !snapshot.has_newer_messages;
+            self.pending_scroll_to_bottom = false;
+        }
+
+        if self.stick_to_bottom && !snapshot.has_newer_messages {
+            let max_scroll = self.scroll.max_scroll_dp();
+            if self.pending_scroll_to_bottom {
+                self.scroll.jump_to(max_scroll);
+                self.pending_scroll_to_bottom = false;
+            } else if self.scroll.is_animating() {
+                if self.scroll.target_dp() < max_scroll - 0.5 {
+                    self.scroll.animate_to_dp(max_scroll, s);
+                }
+            } else {
+                self.scroll.jump_to(max_scroll);
+            }
+        }
+
         let scroll_off = self.scroll.offset_dp(s);
         let vis_top = (scroll_off - OVERSCAN_DP).max(0.0);
         let vis_bot = scroll_off + vp.h + OVERSCAN_DP;
@@ -1825,9 +2487,61 @@ impl ChatFeedState {
         if height_delta.abs() > 0.01 {
             self.scroll
                 .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
+            if self.stick_to_bottom && !snapshot.has_newer_messages && height_delta > 0.01 {
+                let new_max = self.scroll.max_scroll_dp();
+                if !self.scroll.is_animating() && (new_max - scroll_off).abs() > 0.5 {
+                    self.scroll.jump_to(new_max);
+                    self.needs_extra_frame = true;
+                } else if self.scroll.is_animating() && self.scroll.target_dp() < new_max - 0.5 {
+                    self.scroll.animate_to_dp(new_max, s);
+                }
+            }
         }
 
         self.scroll.draw_scrollbar(list, vp, s);
+
+        let show_scroll_down = !snapshot.messages.is_empty()
+            && (snapshot.has_newer_messages
+                || (self.scroll.max_scroll_dp() - self.scroll.offset_dp(s)) > 64.0);
+        if show_scroll_down {
+            let btn_w = 92.0;
+            let btn_h = 32.0;
+            let bx = (vp.right() - 18.0 - btn_w).max(vp.x + 8.0);
+            let by = (vp.bottom() - 14.0 - btn_h).max(vp.y + 8.0);
+            let btn_r = snap_rect(Rect::new(bx, by, btn_w, btn_h), s);
+            self.layout.scroll_down_btn_rect = Some(btn_r);
+            let hovered = self
+                .pointer_pos
+                .is_some_and(|(x, y)| rect_contains(btn_r, x, y));
+            let (fill, border) = if hovered {
+                (Color::hex(0x3B3E4D), palette::ACCENT_FOCUS)
+            } else {
+                (palette::SURFACE, palette::BORDER)
+            };
+            draw_card_with_fill(list, btn_r, 16.0, fill, border, s);
+            let mut bp = Paragraph::new(Wrap::Words);
+            bp.push("Вниз", TextStyle::sans_bold(12.5, palette::TEXT));
+            bp.layout(ts, btn_r.w - 24.0, s);
+            let tw = bp.max_line_width_px() / s;
+            let th = bp.height_px() as f32 / s;
+            let icon_sz = 14.0;
+            let gap = 4.0;
+            let content_w = tw + gap + icon_sz;
+            let start_x = round_px(btn_r.x + (btn_r.w - content_w) * 0.5, s) / s;
+            let text_y = round_px(btn_r.y + (btn_r.h - th) * 0.5, s) / s;
+            ts.draw_paragraph(list, &bp, start_x, text_y);
+            let icon_r = snap_rect(
+                Rect::new(
+                    start_x + tw + gap,
+                    btn_r.y + (btn_r.h - icon_sz) * 0.5,
+                    icon_sz,
+                    icon_sz,
+                ),
+                s,
+            );
+            ts.draw_icon(list, icons, Icon::Chevd, icon_r, palette::TEXT);
+        }
+
         list.pop_clip();
     }
 
@@ -1845,35 +2559,94 @@ impl ChatFeedState {
         let origin = ctx.origin;
         let is_grouped = ctx.is_grouped;
         let hovered = self.hovered_message_id == Some(msg.id);
-        let highlighted = snapshot.around_seq == Some(msg.seq);
+        let effective_around = snapshot.around_seq.filter(|&seq| {
+            self.search_highlight_dismissed_seq != Some(seq)
+                && self.search_highlight_dismissed_seq != Some(i64::MIN)
+        });
+        let highlighted = self.active_search_highlight_seq.or(effective_around) == Some(msg.seq);
         let av_size = 38.0;
         let av_gap = 14.0;
         let content_x = snap_dp(origin.x + av_size + av_gap, s);
         let content_w = (origin.w - av_size - av_gap).max(80.0);
 
-        let mut cy = snap_dp(origin.y + if is_grouped { 2.0 } else { 4.0 }, s);
+        let mut cy = snap_dp(origin.y + if is_grouped { 5.0 } else { 4.0 }, s);
 
         if !is_grouped {
-            // Reply quote line.
+            // Discord-style clickable reply quote header.
             if let Some(reply_id) = msg.reply_to_id {
-                let reply_text = snapshot
+                let (reply_icon, reply_text) = snapshot
                     .messages
                     .iter()
                     .find(|m| m.id == reply_id)
                     .map(|m| {
                         let who = resolve_sender_name(snapshot, msg.chat_id, m.sender_id);
-                        format!("{who}: {}", m.body)
+                        let (icon, preview) = format_reply_preview(m);
+                        (icon, format!("{who}: {preview}"))
                     })
-                    .unwrap_or_else(|| "Ответ на сообщение".to_string());
-                let bar = snap_rect(Rect::new(content_x, cy + 2.0, 2.0, 16.0), s);
-                list.rect(bar, palette::ACCENT);
+                    .unwrap_or_else(|| (None, "Ответ на сообщение".to_string()));
+                let icon_sz = 13.0;
+                let text_x = if reply_icon.is_some() {
+                    snap_dp(content_x + 8.0 + icon_sz + 5.0, s)
+                } else {
+                    snap_dp(content_x + 8.0, s)
+                };
+                let max_text_w = (content_x + content_w - text_x).max(40.0);
                 let mut rp = Paragraph::new(Wrap::Words);
                 rp.push(
                     &reply_text,
                     TextStyle::sans(12.0, palette::TEXT_MUTED).ellipsis(),
                 );
-                rp.layout(ts, (content_w - 10.0).max(40.0), s);
-                ts.draw_paragraph(list, &rp, snap_dp(content_x + 8.0, s), snap_dp(cy, s));
+                rp.layout(ts, max_text_w, s);
+                let hit_w = ((text_x - content_x) + (rp.max_line_width_px() / s))
+                    .min(content_w)
+                    .max(40.0);
+                let reply_rect = snap_rect(Rect::new(content_x, cy, hit_w, 20.0), s);
+                let reply_hovered = self
+                    .pointer_pos
+                    .is_some_and(|(x, y)| rect_contains(reply_rect, x, y));
+                if reply_hovered {
+                    rp = Paragraph::new(Wrap::Words);
+                    rp.push(&reply_text, TextStyle::sans(12.0, palette::TEXT).ellipsis());
+                    rp.layout(ts, max_text_w, s);
+                }
+                let bar = snap_rect(Rect::new(content_x, cy + 2.0, 2.0, 16.0), s);
+                list.rect(
+                    bar,
+                    if reply_hovered {
+                        palette::ACCENT_FOCUS
+                    } else {
+                        palette::ACCENT
+                    },
+                );
+                if let Some(icon) = reply_icon {
+                    let icon_r = snap_rect(
+                        Rect::new(
+                            content_x + 8.0,
+                            cy + (20.0 - icon_sz) * 0.5,
+                            icon_sz,
+                            icon_sz,
+                        ),
+                        s,
+                    );
+                    ts.draw_icon(
+                        list,
+                        icons,
+                        icon,
+                        icon_r,
+                        if reply_hovered {
+                            palette::TEXT
+                        } else {
+                            palette::TEXT_SECONDARY
+                        },
+                    );
+                }
+                let text_y =
+                    round_px(cy + ((20.0 - rp.height_px() as f32 / s) * 0.5).max(0.0), s) / s;
+                ts.draw_paragraph(list, &rp, text_x, text_y);
+                self.layout.reply_hits.push(ReplyHeaderHit {
+                    rect: reply_rect,
+                    target_message_id: reply_id,
+                });
                 cy = snap_dp(cy + 22.0, s);
             }
 
@@ -2073,7 +2846,7 @@ impl ChatFeedState {
             cy += pill_h + 4.0;
         }
 
-        let min_row_h = if is_grouped { 24.0 } else { av_size + 8.0 };
+        let min_row_h = if is_grouped { 34.0 } else { av_size + 8.0 };
         let total_h = (cy - origin.y).max(min_row_h);
         let row_rect = snap_rect(
             Rect::new(origin.x - 6.0, origin.y, origin.w + 12.0, total_h),
@@ -2092,6 +2865,20 @@ impl ChatFeedState {
                 s,
             );
             list.rounded_rect(bar, [1.5; 4], palette::ACCENT);
+        }
+        if let Some(hl) = self.jump_highlight
+            && hl.message_id == msg.id
+        {
+            let k = hl.intensity();
+            if k > 0.001 {
+                list.rounded_rect(row_rect, [8.0; 4], palette::ACCENT.with_alpha(0.22 * k));
+                list.rounded_rect_border(
+                    row_rect,
+                    [8.0; 4],
+                    1.5,
+                    palette::ACCENT_FOCUS.with_alpha(0.95 * k),
+                );
+            }
         }
         if highlighted {
             list.rounded_rect_border(row_rect, [8.0; 4], 1.5, palette::ACCENT_FOCUS);
@@ -2113,14 +2900,18 @@ impl ChatFeedState {
                 btns.push((HoverActionKind::Delete, Icon::Trash, palette::ERROR));
             }
             let bsz = 24.0;
+            let bar_h = 28.0;
             let bar_w = btns.len() as f32 * (bsz + 2.0) + 6.0;
+            let raw_bar_y = if row_rect.h <= bar_h + 12.0 {
+                row_rect.y + ((row_rect.h - bar_h) * 0.5).max(2.0)
+            } else {
+                row_rect.y + 6.0
+            };
+            let min_bar_y = row_rect.y + 2.0;
+            let max_bar_y = (row_rect.bottom() - bar_h - 2.0).max(min_bar_y);
+            let bar_y = snap_dp(raw_bar_y.clamp(min_bar_y, max_bar_y), s);
             let bar_r = snap_rect(
-                Rect::new(
-                    row_rect.right() - bar_w - 6.0,
-                    row_rect.y + 4.0,
-                    bar_w,
-                    28.0,
-                ),
+                Rect::new(row_rect.right() - bar_w - 6.0, bar_y, bar_w, bar_h),
                 s,
             );
             draw_card_with_fill(list, bar_r, 7.0, palette::SURFACE, palette::BORDER, s);
@@ -2502,7 +3293,7 @@ fn estimate_message_height_with_preview(
     viewport_w: f32,
     s: f32,
 ) -> f32 {
-    let base = estimate_message_height(msg, grouped);
+    let base = estimate_message_height(msg, grouped).max(if grouped { 34.0 } else { 46.0 });
     match preview {
         Some(dto) => {
             let content_w = (viewport_w - 32.0 - 38.0 - 14.0).max(80.0);

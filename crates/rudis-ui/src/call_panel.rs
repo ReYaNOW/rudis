@@ -24,8 +24,8 @@ mod overlay;
 use overlay::{TileRenderInfo, render_participant_tile, render_volume_popover};
 
 const CALL_VIDEO_TEX_BASE: u32 = 0x5000_0000;
-const CALL_HEADER_H: f32 = 38.0;
-const CALL_CONTROLS_H: f32 = 46.0;
+const CALL_HEADER_H: f32 = 41.0;
+const CALL_CONTROLS_H: f32 = 53.0;
 const GROUP_BANNER_H: f32 = 48.0;
 const INCOMING_CARD_W: f32 = 348.0;
 const INCOMING_CARD_H: f32 = 114.0;
@@ -230,6 +230,10 @@ impl CallPanelState {
         self.volume_popover = None;
     }
 
+    pub fn has_open_popover(&self) -> bool {
+        self.volume_popover.is_some()
+    }
+
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
         let Some(call) = snapshot.active_call.as_ref() else {
             self.volume_popover = None;
@@ -386,12 +390,22 @@ impl CallPanelState {
         let mut outcome = CallPanelOutcome::None;
         let s = safe_scale(viewport.scale);
 
-        if self.volume_popover.is_some()
-            && let Some(call) = snapshot.active_call.as_ref()
-        {
-            self.compute_call_layout(call, snapshot.cameras.is_empty(), top_rect, viewport);
-            if self.handle_popover_event(event, &mut actions) {
+        if self.volume_popover.is_some() {
+            if matches!(
+                event,
+                UiInputEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                }
+            ) {
+                self.volume_popover = None;
                 return (true, actions, outcome);
+            }
+            if let Some(call) = snapshot.active_call.as_ref() {
+                self.compute_call_layout(call, snapshot.cameras.is_empty(), top_rect, viewport);
+                if self.handle_popover_event(event, &mut actions) {
+                    return (true, actions, outcome);
+                }
             }
         }
 
@@ -682,15 +696,25 @@ impl CallPanelState {
     ) {
         let s = safe_scale(viewport.scale);
         let snapped = snap_rect(rect, s);
+        let usable_header_h = CALL_HEADER_H - 1.0;
+        let collapse_btn_h = 26.0;
+        let collapse_btn_y = snap_dp(snapped.y + (usable_header_h - collapse_btn_h) * 0.5, s);
         let mut layout = CallPanelLayout {
             panel_rect: snapped,
-            collapse_btn_rect: srect(snapped.right() - 126.0, snapped.y + 6.0, 112.0, 26.0, s),
+            collapse_btn_rect: srect(
+                snapped.right() - 126.0,
+                collapse_btn_y,
+                112.0,
+                collapse_btn_h,
+                s,
+            ),
             ..CallPanelLayout::default()
         };
 
         if !self.collapsed {
+            let controls_top = snapped.bottom() - CALL_CONTROLS_H;
             let grid_y = snapped.y + CALL_HEADER_H + 4.0;
-            let grid_h = (snapped.h - CALL_HEADER_H - CALL_CONTROLS_H - 8.0).max(80.0);
+            let grid_h = (snapped.h - CALL_HEADER_H - CALL_CONTROLS_H - 4.0).max(80.0);
             let grid_rect = srect(
                 snapped.x + 14.0,
                 grid_y,
@@ -720,8 +744,9 @@ impl CallPanelState {
                 layout.volume_btn_rects.push((p.user_id, vol_r));
             }
 
-            let ctrl_y = snapped.bottom() - CALL_CONTROLS_H + 6.0;
+            let usable_ctrl_h = CALL_CONTROLS_H - 1.0;
             let (btn_h, gap_b) = (34.0, 8.0);
+            let ctrl_y = snap_dp(controls_top + (usable_ctrl_h - btn_h) * 0.5, s);
             let cam_w = if no_camera && !call.camera_on {
                 134.0
             } else {
@@ -898,8 +923,9 @@ impl CallPanelState {
             (self.call_layout.collapse_btn_rect.x - rect.x - 24.0).max(80.0),
             s,
         );
+        let usable_header_h = CALL_HEADER_H - 1.0;
         let hy = snap_dp(
-            rect.y + ((CALL_HEADER_H - header_p.height_dp()) * 0.5).max(4.0),
+            rect.y + ((usable_header_h - header_p.height_px() as f32 / s) * 0.5).max(2.0),
             s,
         );
         ts.draw_paragraph(list, &header_p, snap_dp(rect.x + 14.0, s), hy);

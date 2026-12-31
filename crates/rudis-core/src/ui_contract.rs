@@ -180,6 +180,8 @@ pub struct ClientSettingsView {
     pub recent_emojis: Vec<String>,
     #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub autoscroll_on_typing: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -199,6 +201,7 @@ impl Default for ClientSettingsView {
             members_width_dp: None,
             recent_emojis: Vec::new(),
             telemetry_enabled: true,
+            autoscroll_on_typing: false,
         }
     }
 }
@@ -270,6 +273,7 @@ pub struct AppStateSnapshot {
     pub server_info: Option<ServerInfoDto>,
     pub auth_error: Option<String>,
     pub status_banner: Option<String>,
+    pub status_banner_seq: u64,
     pub me: Option<UserDto>,
     pub directory_users: Vec<UserSummaryDto>,
     pub chats: Vec<ChatSummaryView>,
@@ -332,6 +336,7 @@ impl Default for AppStateSnapshot {
             server_info: None,
             auth_error: None,
             status_banner: None,
+            status_banner_seq: 0,
             me: None,
             directory_users: Vec::new(),
             chats: Vec::new(),
@@ -508,6 +513,10 @@ pub enum CoreCommand {
         chat_id: Uuid,
         seq: i64,
     },
+    JumpToLatest {
+        chat_id: Uuid,
+    },
+    ClearAroundSeq,
     UploadAttachment {
         chat_id: Uuid,
         filename: String,

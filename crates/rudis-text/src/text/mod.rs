@@ -875,12 +875,9 @@ impl TextSystem {
         }
         let scale = list.scale();
         let (w, h) = (e.bitmap.w as f32 / scale, e.bitmap.h as f32 / scale);
-        let rect = Rect::new(
-            (x / scale).round(),
-            ((baseline - e.bitmap.h as f32) / scale).round(),
-            w,
-            h,
-        );
+        let x_px = x.round();
+        let y_px = (baseline - e.bitmap.h as f32 * 0.8).round();
+        let rect = Rect::new(x_px / scale, y_px / scale, w, h);
         list.image(rect, e.texture, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0);
     }
 

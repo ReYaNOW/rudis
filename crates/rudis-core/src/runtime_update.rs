@@ -1321,7 +1321,7 @@ impl CoreWorker {
         };
         if self.state.auth_phase == AuthPhase::Authenticated {
             if self.state.status_banner.is_none() {
-                self.state.status_banner = Some(err);
+                self.state.set_status_banner(Some(err));
                 self.update.last_error_in_status_banner = true;
                 self.commit();
             }
@@ -1341,7 +1341,7 @@ impl CoreWorker {
         }
         if self.update.last_error_in_status_banner {
             if self.state.status_banner.as_deref() == Some(err_msg) {
-                self.state.status_banner = None;
+                self.state.set_status_banner(None);
             }
             self.update.last_error_in_status_banner = false;
         }

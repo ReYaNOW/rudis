@@ -41,8 +41,8 @@ pub use call_panel::{
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
     HoverActionHit, HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock,
-    VENDORED_EMOJIS, can_delete_message, can_edit_message, is_message_grouped, is_safe_http_url,
-    parse_message_blocks,
+    ReplyHeaderHit, VENDORED_EMOJIS, can_delete_message, can_edit_message, is_message_grouped,
+    is_safe_http_url, parse_message_blocks,
 };
 pub use chat_selection::{ChatTextSelection, RenderedTextBlock, TextAnchor};
 pub use gif_emoji_picker::{
@@ -172,6 +172,7 @@ pub enum KeyCode {
     V,
     X,
     Space,
+    F1,
     Other(u32),
 }
 
@@ -508,9 +509,7 @@ impl UiApp {
         self.auth.settle_animations();
         self.settings_modal.profile_scroll.settle();
         self.settings_modal.admin_users_scroll.settle();
-        self.chat_feed.scroll.settle();
-        self.chat_feed.composer.settle_animations();
-        self.chat_feed.picker.settle_animations();
+        self.chat_feed.settle_animations();
         self.sidebar.scroll.settle();
         self.members_search.members_scroll.settle();
         self.members_search.search_scroll.settle();
@@ -687,6 +686,14 @@ impl UiApp {
             return actions;
         }
 
+        let is_escape = matches!(
+            event,
+            UiInputEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            }
+        );
+
         // Global update modal captures all remaining input while visible.
         if UpdateModalState::is_visible(&self.snapshot.update) {
             if self.resizing_left || self.resizing_right {
@@ -697,7 +704,14 @@ impl UiApp {
             let modal_actions =
                 self.update_modal
                     .handle_event(&event, &self.snapshot.update, self.viewport);
+            let dismissed_by_escape = is_escape
+                && modal_actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::Core(CoreCommand::DismissUpdate)));
             actions.extend(modal_actions);
+            if dismissed_by_escape {
+                self.focus_composer_if_ready();
+            }
             return actions;
         }
 
@@ -729,7 +743,50 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(modal_actions);
+            if is_escape && !self.settings_modal.is_open() {
+                self.focus_composer_if_ready();
+            }
             return actions;
+        }
+
+        // Global F1 hotkey opens Settings (Profile tab), closing open overlays first.
+        if let UiInputEvent::KeyDown {
+            key: KeyCode::F1,
+            modifiers,
+        } = &event
+            && !modifiers.primary()
+            && !modifiers.alt
+        {
+            if self.resizing_left || self.resizing_right {
+                self.finish_panel_resize(&mut actions);
+                self.hover_resize_left = false;
+                self.hover_resize_right = false;
+            }
+            self.sidebar.blur_search();
+            self.members_search.close_modal();
+            self.chat_feed.dismiss_overlays();
+            self.settings_modal.set_pointer_pos(self.pointer_pos);
+            let open_actions = self.settings_modal.open_on_tab_animated(
+                SettingsTab::Profile,
+                &self.snapshot,
+                self.viewport,
+            );
+            actions.extend(open_actions);
+            return actions;
+        }
+
+        // Any mouse click outside an open members/search modal clears search jump highlight.
+        if matches!(
+            event,
+            UiInputEvent::MouseButton {
+                state: ElementState::Pressed,
+                ..
+            }
+        ) && !self.members_search.has_open_modal()
+            && (self.snapshot.around_seq.is_some() || self.chat_feed.has_search_highlight())
+        {
+            self.chat_feed.clear_search_highlight();
+            actions.push(UiAction::Core(CoreCommand::ClearAroundSeq));
         }
 
         // In-focus PTT and Mute hotkeys (guarded against text inputs, modals, and key repeat).
@@ -853,6 +910,12 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(modal_actions);
+            if let Some((chat_id, seq)) = self.members_search.take_jumped_seq() {
+                self.chat_feed.request_jump_to_seq(chat_id, seq);
+            }
+            if is_escape && !self.members_search.has_open_modal() {
+                self.focus_composer_if_ready();
+            }
             if consumed {
                 return actions;
             }
@@ -867,6 +930,9 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(feed_actions);
+            if self.chat_feed.composer.is_focused() {
+                self.sidebar.blur_search();
+            }
             return actions;
         }
 
@@ -901,6 +967,7 @@ impl UiApp {
             _ => {}
         }
 
+        let was_call_popover_open = self.call_panel.has_open_popover();
         let (call_consumed, call_actions, call_outcome) = self.call_panel.handle_panel_event(
             &event,
             &self.snapshot,
@@ -908,6 +975,9 @@ impl UiApp {
             self.viewport,
         );
         actions.extend(call_actions);
+        if is_escape && was_call_popover_open && !self.call_panel.has_open_popover() {
+            self.focus_composer_if_ready();
+        }
         if call_outcome == CallPanelOutcome::OpenAudioSettings {
             self.settings_modal.set_pointer_pos(self.pointer_pos);
             let open_actions = self.settings_modal.open_on_tab_animated(
@@ -965,6 +1035,9 @@ impl UiApp {
                 self.viewport,
             );
             actions.extend(feed_actions);
+            if self.chat_feed.composer.is_focused() {
+                self.sidebar.blur_search();
+            }
             match feed_outcome {
                 ChatFeedOutcome::OpenSearch => self.members_search.open_search(),
                 ChatFeedOutcome::ToggleMembers => self.members_search.toggle_panel(),
@@ -987,8 +1060,25 @@ impl UiApp {
             self.viewport.scale,
         );
         actions.extend(panel_actions);
+        if let Some((chat_id, seq)) = self.members_search.take_jumped_seq() {
+            self.chat_feed.request_jump_to_seq(chat_id, seq);
+        }
 
         actions
+    }
+
+    fn focus_composer_if_ready(&mut self) {
+        if self.snapshot.auth_phase == AuthPhase::Authenticated
+            && self.snapshot.selected_chat_id.is_some()
+            && self.snapshot.active_call.is_none()
+            && !self.settings_modal.is_open()
+            && !self.members_search.has_open_modal()
+            && !self.call_panel.has_open_popover()
+            && !self.chat_feed.has_blocking_overlay()
+        {
+            self.sidebar.blur_search();
+            self.chat_feed.focus_composer();
+        }
     }
 
     fn handle_hotkey_key_up(&mut self, event: &UiInputEvent, actions: &mut Vec<UiAction>) -> bool {
