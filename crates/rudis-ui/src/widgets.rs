@@ -918,7 +918,7 @@ impl TextInput {
                 self.insert_str(&clean);
                 TextInputOutcome::Changed
             }
-            UiInputEvent::KeyDown { key, modifiers } => self.handle_key_down(*key, *modifiers),
+            UiInputEvent::KeyDown { key, modifiers, .. } => self.handle_key_down(*key, *modifiers),
             _ => TextInputOutcome::Ignored,
         }
     }

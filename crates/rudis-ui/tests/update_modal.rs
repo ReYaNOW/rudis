@@ -42,6 +42,7 @@ fn key_down(key: KeyCode) -> UiInputEvent {
     UiInputEvent::KeyDown {
         key,
         modifiers: Modifiers::default(),
+        physical_key: None,
     }
 }
 
@@ -250,6 +251,7 @@ fn ui_app_preserves_focus_and_keyup_before_modal_and_blocks_underlying_input() {
     let up_actions = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::Space,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(up_actions.contains(&UiAction::Core(CoreCommand::SetPttActive(false))));
 

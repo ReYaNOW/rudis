@@ -224,4 +224,13 @@ mod tests {
         r.reset();
         assert!(r.is_empty());
     }
+
+    #[test]
+    fn icon_monitor_exists_and_parses() {
+        assert_eq!(Icon::Monitor.key(), "monitor");
+        assert!(!Icon::Monitor.primitives().is_empty());
+        let r = rasterize(Icon::Monitor, 48);
+        assert_eq!(r.mask.len(), 48 * 48);
+        assert!(r.mask.iter().any(|&a| a > 0));
+    }
 }

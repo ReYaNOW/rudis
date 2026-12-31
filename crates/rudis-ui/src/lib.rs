@@ -26,7 +26,7 @@ pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
 
-use rudis_core::traits::VoiceMode;
+use rudis_core::traits::{HotkeyKey, VoiceMode};
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::CallParticipantState;
@@ -94,6 +94,7 @@ pub enum UiCursor {
     Pointer,
     Text,
     EwResize,
+    NsResize,
 }
 
 /// Render target viewport dimensions and HiDPI scale factor.
@@ -128,6 +129,8 @@ pub enum MouseButtonKind {
     Left,
     Right,
     Middle,
+    Back,
+    Forward,
 }
 
 /// Press/release state of a mouse button.
@@ -205,10 +208,12 @@ pub enum UiInputEvent {
     KeyDown {
         key: KeyCode,
         modifiers: Modifiers,
+        physical_key: Option<HotkeyKey>,
     },
     KeyUp {
         key: KeyCode,
         modifiers: Modifiers,
+        physical_key: Option<HotkeyKey>,
     },
     Text(String),
     ImePreedit {
@@ -250,6 +255,9 @@ pub enum UiAction {
     RevealPath(String),
     MinimizeToTray,
     Quit,
+    SetWindowFullscreen(bool),
+    ConfigureSystemHotkeys,
+    RequestHotkeyPermission,
 }
 
 /// Top-level UI state machine and renderer.
@@ -1013,7 +1021,7 @@ impl UiApp {
         event: &UiInputEvent,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let UiInputEvent::KeyDown { key, modifiers } = event else {
+        let UiInputEvent::KeyDown { key, modifiers, .. } = event else {
             return false;
         };
         if !self.window_focused
@@ -1087,7 +1095,9 @@ impl UiApp {
             next.members_width_dp = Some(self.members_width_dp);
             self.snapshot.settings.sidebar_width_dp = next.sidebar_width_dp;
             self.snapshot.settings.members_width_dp = next.members_width_dp;
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+                next,
+            ))));
         }
     }
 

@@ -536,7 +536,9 @@ impl SettingsModalState {
             {
                 let mut next = snapshot.settings.clone();
                 next.ptt_key = binding;
-                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+                actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+                    next,
+                ))));
             }
             return actions;
         }
@@ -905,9 +907,9 @@ impl SettingsModalState {
             actions.push(UiAction::Core(CoreCommand::SetVoiceMode(VoiceMode::Vad {
                 threshold_db: db,
             })));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
                 synced_settings_with_vad(&snapshot.settings, db),
-            )));
+            ))));
         } else if self
             .layout
             .ptt_mode_rect
@@ -917,7 +919,9 @@ impl SettingsModalState {
             let mut next = snapshot.settings.clone();
             next.voice_mode = mode;
             actions.push(UiAction::Core(CoreCommand::SetVoiceMode(mode)));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+                next,
+            ))));
         } else if let Some(slider) = self.layout.vad_slider_rect
             && rect_contains(
                 Rect::new(
@@ -933,9 +937,9 @@ impl SettingsModalState {
             self.dragging_vad = true;
             let db = slider_x_to_vad_db(x, slider);
             actions.push(UiAction::Core(CoreCommand::SetVadThreshold(db)));
-            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(
+            actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
                 synced_settings_with_vad(&snapshot.settings, db),
-            )));
+            ))));
         } else if self
             .layout
             .ptt_capture_rect
@@ -1002,7 +1006,9 @@ impl SettingsModalState {
         } else {
             return;
         }
-        actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(next)));
+        actions.push(UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+            next,
+        ))));
     }
 
     /// Renders the Settings modal overlay when open or animating closed.

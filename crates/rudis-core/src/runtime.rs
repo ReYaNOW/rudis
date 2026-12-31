@@ -1682,7 +1682,8 @@ impl CoreWorker {
                 self.publish_snapshot();
             }
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
-            CoreCommand::UpdateClientSettings(mut settings) => {
+            CoreCommand::UpdateClientSettings(settings) => {
+                let mut settings = *settings;
                 sanitize_settings(&mut settings);
                 let _ = self.media.set_voice_mode(settings.voice_mode);
                 if settings.selected_audio_input != self.state.settings.selected_audio_input {

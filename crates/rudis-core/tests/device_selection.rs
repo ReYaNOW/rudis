@@ -270,7 +270,7 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
     let mut updated = snap.settings.clone();
     updated.selected_audio_input = Some("pulse:source:dead_mic_2".to_string());
     updated.selected_audio_output = Some("pulse:sink:dead_spk_2".to_string());
-    assert!(handle.send_command(CoreCommand::UpdateClientSettings(updated)));
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(Box::new(updated))));
     tokio::time::sleep(Duration::from_millis(60)).await;
     let snap = handle.snapshot();
     assert_eq!(
@@ -397,12 +397,12 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
     let mut s_c = handle.snapshot().settings;
     s_c.selected_audio_input = Some("mic-C".to_string());
     s_c.selected_audio_output = Some("spk-C".to_string());
-    assert!(handle.send_command(CoreCommand::UpdateClientSettings(s_c.clone())));
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(Box::new(s_c.clone()))));
 
     let mut s_d = s_c;
     s_d.selected_audio_input = Some("mic-D".to_string());
     s_d.selected_audio_output = Some("spk-D".to_string());
-    assert!(handle.send_command(CoreCommand::UpdateClientSettings(s_d)));
+    assert!(handle.send_command(CoreCommand::UpdateClientSettings(Box::new(s_d))));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     media.emit_event(MediaEvent::Error(

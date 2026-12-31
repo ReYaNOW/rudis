@@ -262,6 +262,7 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(app.call_panel().volume_popover.is_none());
     let collapse = app.call_panel().call_layout().collapse_btn_rect;
@@ -397,16 +398,19 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let a1 = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(a1, vec![UiAction::Core(CoreCommand::SetPttActive(true))]);
     let a_repeat = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(a_repeat.is_empty(), "repeated KeyDown must not re-emit PTT");
     let a2 = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(a2, vec![UiAction::Core(CoreCommand::SetPttActive(false))]);
 
@@ -414,16 +418,19 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let m1 = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(m1, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
     let m_rep = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(m_rep.is_empty(), "repeated KeyDown M must be suppressed");
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 3. Negative case: when composer TextInput has focus, V and M do NOT fire hotkeys.
@@ -431,6 +438,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let blocked_v = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !blocked_v
@@ -441,6 +449,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let blocked_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         !blocked_m
@@ -454,6 +463,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     let blur = app.handle_event(UiInputEvent::FocusChanged(false));
     assert!(blur.contains(&UiAction::Core(CoreCommand::SetWindowFocused(false))));
@@ -461,6 +471,7 @@ fn in_focus_ptt_and_mute_hotkey_commands() {
     let unfocused_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(
         unfocused_m.is_empty(),
@@ -832,6 +843,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let down_v = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v,
@@ -846,6 +858,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let up_v = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         up_v,
@@ -857,12 +870,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(!app.settings_modal().is_open());
 
     let down_v_again = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_again,
@@ -872,12 +887,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 2. KeyDown M -> open Settings modal -> KeyUp M must clear mute_key_held.
     let down_m = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(down_m, vec![UiAction::Core(CoreCommand::SetMuted(true))]);
 
@@ -887,16 +904,19 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     let _ = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::Escape,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert!(!app.settings_modal().is_open());
 
     let down_m_again = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_m_again,
@@ -906,12 +926,14 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let _ = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::M,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
 
     // 3. KeyDown V -> open Search modal -> KeyUp V releases PTT.
     let down_v_search = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_search,
@@ -923,6 +945,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let up_v_search = app.handle_event(UiInputEvent::KeyUp {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         up_v_search,
@@ -935,6 +958,7 @@ fn held_ptt_and_mute_keys_release_on_key_up_while_modal_is_open() {
     let down_v_blur = app.handle_event(UiInputEvent::KeyDown {
         key: KeyCode::V,
         modifiers: Modifiers::default(),
+        physical_key: None,
     });
     assert_eq!(
         down_v_blur,
