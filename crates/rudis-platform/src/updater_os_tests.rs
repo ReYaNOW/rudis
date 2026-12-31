@@ -1,13 +1,18 @@
-use super::{WindowsSwapPaths, stage_windows_installer, swap_windows_staged_files};
+use super::{
+    WindowsSwapPaths, prepare_windows_update_in, stage_windows_installer,
+    swap_windows_staged_files, validate_apply_installer_paths, validate_apply_update_paths,
+};
 use crate::updater::{
     PE_MACHINE_AMD64, PE_MACHINE_I386, PreparedUpdatePayload, StagedArtifactKind, TargetPlatformOs,
 };
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -275,4 +280,462 @@ fn windows_installer_named_rudis_desktop_exe_does_not_collide_with_helper() {
             "--installer arg must point to rudis-setup.exe for {archive_name}"
         );
     }
+}
+
+fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = File::create(path).expect("create zip archive");
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default();
+    for (name, data) in entries {
+        if name.ends_with('/') {
+            writer
+                .add_directory(*name, options)
+                .expect("add zip directory");
+        } else {
+            writer.start_file(*name, options).expect("start zip entry");
+            writer.write_all(data).expect("write zip entry");
+        }
+    }
+    writer.finish().expect("finish zip archive");
+}
+
+#[test]
+fn windows_prepare_update_zip_and_installer() {
+    let dir = TempDir::new();
+    let cache_dir = dir.path().join("cache");
+    let install_dir = dir.path().join("install");
+    fs::create_dir_all(&install_dir).expect("create install dir");
+
+    let current_exe_bytes = make_pe_with_tag(PE_MACHINE_AMD64, b"current-win-client");
+    let current_exe = install_dir.join("rudis-desktop.exe");
+    fs::write(&current_exe, &current_exe_bytes).expect("write current exe");
+
+    // 1. Portable ZipArchive (with nested top-level directory and valid PE headers).
+    let run_zip_dir = cache_dir.join("updates").join("run-zip-1");
+    fs::create_dir_all(&run_zip_dir).expect("create run-zip dir");
+    let zip_path = run_zip_dir.join("rudis-windows-x86_64.zip");
+    let new_main_bytes = make_pe_with_tag(PE_MACHINE_AMD64, b"zip-new-main");
+    let new_worker_bytes = make_pe_with_tag(PE_MACHINE_AMD64, b"zip-new-worker");
+    write_test_zip(
+        &zip_path,
+        &[
+            ("rudis-v1/", b""),
+            ("rudis-v1/rudis-desktop.exe", &new_main_bytes),
+            ("rudis-v1/rudis-media-worker.exe", &new_worker_bytes),
+        ],
+    );
+
+    let prepared_zip = prepare_windows_update_in(
+        &zip_path,
+        StagedArtifactKind::ZipArchive,
+        "1.2.3",
+        TargetPlatformOs::WindowsX86_64,
+        &current_exe,
+        &cache_dir,
+    )
+    .expect("prepare Windows zip update");
+
+    assert_eq!(prepared_zip.version, "1.2.3");
+    assert!(
+        !run_zip_dir.exists(),
+        "consumed run-* archive directory must be removed"
+    );
+    let PreparedUpdatePayload::Windows {
+        helper_exe,
+        args,
+        stage_dir,
+        kind,
+    } = prepared_zip.payload
+    else {
+        panic!("expected Windows payload for zip archive");
+    };
+    assert_eq!(kind, StagedArtifactKind::ZipArchive);
+    assert_eq!(helper_exe, stage_dir.join("rudis-desktop.exe"));
+    assert_eq!(
+        fs::read(&helper_exe).expect("read staged zip main"),
+        new_main_bytes
+    );
+    assert_eq!(
+        fs::read(stage_dir.join("rudis-media-worker.exe")).expect("read staged zip worker"),
+        new_worker_bytes
+    );
+    assert!(args.iter().any(|arg| arg == OsStr::new("--apply-update")));
+    assert!(args.iter().any(|arg| arg == OsStr::new("--wait-stdin")));
+    assert!(args.iter().any(|arg| arg == OsStr::new("--relaunch")));
+    validate_apply_update_paths(
+        TargetPlatformOs::WindowsX86_64,
+        &helper_exe,
+        &cache_dir,
+        &stage_dir,
+        &install_dir,
+    )
+    .expect("prepared zip stage must pass apply-update path validation");
+
+    // 2. WindowsInstaller (valid 32-bit Inno Setup PE .exe).
+    let run_inst_dir = cache_dir.join("updates").join("run-inst-1");
+    fs::create_dir_all(&run_inst_dir).expect("create run-inst dir");
+    let installer_path = run_inst_dir.join("Rudis-1.2.3-setup.exe");
+    let installer_bytes = make_pe_with_tag(PE_MACHINE_I386, b"inno-setup-installer");
+    fs::write(&installer_path, &installer_bytes).expect("write installer exe");
+
+    let prepared_inst = prepare_windows_update_in(
+        &installer_path,
+        StagedArtifactKind::WindowsInstaller,
+        "1.2.3",
+        TargetPlatformOs::WindowsX86_64,
+        &current_exe,
+        &cache_dir,
+    )
+    .expect("prepare Windows installer update");
+
+    assert_eq!(prepared_inst.version, "1.2.3");
+    assert!(
+        !run_inst_dir.exists(),
+        "consumed installer run-* directory must be removed"
+    );
+    let PreparedUpdatePayload::Windows {
+        helper_exe: inst_helper,
+        args: inst_args,
+        stage_dir: inst_stage,
+        kind: inst_kind,
+    } = prepared_inst.payload
+    else {
+        panic!("expected Windows payload for installer");
+    };
+    let staged_setup = inst_stage.join("rudis-setup.exe");
+    assert_eq!(inst_kind, StagedArtifactKind::WindowsInstaller);
+    assert_eq!(inst_helper, inst_stage.join("rudis-desktop.exe"));
+    assert_eq!(
+        fs::read(&inst_helper).expect("read installer helper"),
+        current_exe_bytes
+    );
+    assert_eq!(
+        fs::read(&staged_setup).expect("read staged setup exe"),
+        installer_bytes
+    );
+    assert!(
+        inst_args
+            .iter()
+            .any(|arg| arg == OsStr::new("--apply-installer"))
+    );
+    assert!(
+        inst_args
+            .iter()
+            .any(|arg| arg == OsStr::new("--wait-stdin"))
+    );
+    assert!(inst_args.iter().any(|arg| arg == OsStr::new("--relaunch")));
+    validate_apply_installer_paths(&inst_helper, &cache_dir, &staged_setup, &install_dir)
+        .expect("prepared installer stage must pass apply-installer path validation");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_apply_portable_update_replaces_in_use_exe_on_ntfs() {
+    use super::apply_windows_portable_update_in;
+    use crate::updater::take_last_update_error_in;
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    let dir = TempDir::new();
+    let target_dir = dir.path().join("target");
+    let source_dir = dir.path().join("source");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    fs::create_dir_all(&source_dir).expect("create source dir");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+
+    let old_main = b"old-running-desktop-exe";
+    let old_worker = b"old-media-worker-exe";
+    let new_main = b"new-desktop-exe-v2";
+    let new_worker = b"new-media-worker-exe-v2";
+
+    fs::write(target_dir.join("rudis-desktop.exe"), old_main).expect("write old main");
+    fs::write(target_dir.join("rudis-media-worker.exe"), old_worker).expect("write old worker");
+    fs::write(source_dir.join("rudis-desktop.exe"), new_main).expect("write new main");
+    fs::write(source_dir.join("rudis-media-worker.exe"), new_worker).expect("write new worker");
+
+    // Hold an open handle with FILE_SHARE_READ | FILE_SHARE_DELETE to simulate a running .exe.
+    let mut in_use_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(target_dir.join("rudis-desktop.exe"))
+        .expect("open in-use desktop exe handle");
+
+    apply_windows_portable_update_in(&source_dir, &target_dir, &state_dir, false)
+        .expect("portable update must replace in-use exe on NTFS");
+    assert_eq!(take_last_update_error_in(&state_dir), None);
+
+    assert_eq!(
+        fs::read(target_dir.join("rudis-desktop.exe")).expect("read updated main"),
+        new_main
+    );
+    assert_eq!(
+        fs::read(target_dir.join("rudis-media-worker.exe")).expect("read updated worker"),
+        new_worker
+    );
+
+    // The previously opened handle must still remain valid and read the original bytes.
+    let mut old_bytes = Vec::new();
+    in_use_handle
+        .read_to_end(&mut old_bytes)
+        .expect("read from open handle to old exe");
+    assert_eq!(old_bytes, old_main);
+
+    drop(in_use_handle);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_apply_portable_update_rolls_back_when_file_exclusively_locked() {
+    use super::apply_windows_portable_update_in;
+    use crate::updater::{UpdateError, take_last_update_error_in};
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TempDir::new();
+    let target_dir = dir.path().join("target");
+    let source_dir = dir.path().join("source");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    fs::create_dir_all(&source_dir).expect("create source dir");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+
+    let old_main = b"old-main-before-rollback";
+    let old_worker = b"old-worker-before-rollback";
+    fs::write(target_dir.join("rudis-desktop.exe"), old_main).expect("write old main");
+    fs::write(target_dir.join("rudis-media-worker.exe"), old_worker).expect("write old worker");
+    fs::write(source_dir.join("rudis-desktop.exe"), b"new-main").expect("write new main");
+    fs::write(source_dir.join("rudis-media-worker.exe"), b"new-worker").expect("write new worker");
+
+    // Lock rudis-media-worker.exe exclusively (share_mode(0)) so rudis-desktop.exe moves to .bak
+    // first and must be rolled back on NTFS when worker rename fails with sharing violation.
+    let exclusive_lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(target_dir.join("rudis-media-worker.exe"))
+        .expect("acquire exclusive lock on worker exe");
+
+    let result = apply_windows_portable_update_in(&source_dir, &target_dir, &state_dir, false);
+    assert!(
+        matches!(result, Err(UpdateError::HelperFailed(_))),
+        "exclusive NTFS lock must fail portable update, got {result:?}"
+    );
+    let recorded_error = take_last_update_error_in(&state_dir);
+    assert!(
+        recorded_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("failed to swap Windows executables")),
+        "rollback must record update error in isolated state_dir, got {recorded_error:?}"
+    );
+
+    drop(exclusive_lock);
+
+    assert_eq!(
+        fs::read(target_dir.join("rudis-desktop.exe")).expect("read rolled-back main"),
+        old_main
+    );
+    assert_eq!(
+        fs::read(target_dir.join("rudis-media-worker.exe")).expect("read untouched worker"),
+        old_worker
+    );
+    for entry in fs::read_dir(&target_dir).expect("read target dir") {
+        let name = entry.expect("dir entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains(".new.") && !name.contains(".bak."),
+            "unexpected leftover swap artifact after NTFS rollback: {name}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_app_bundle_detection_rename_access_quarantine_and_swap() {
+    use super::{
+        apply_macos_bundle_update_in, check_macos_bundle_rename_access,
+        clear_macos_quarantine_xattrs, detect_macos_app_bundle,
+    };
+    use crate::updater::{
+        UpdateError, UpdateTargetAccess, check_install_target_for_dir, take_last_update_error_in,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = TempDir::new();
+    let apps_dir = dir.path().join("Applications");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let app_bundle = apps_dir.join("Rudis.app");
+    let new_app = apps_dir.join(".Rudis.app.new.test");
+
+    let populate_bundle = |bundle: &Path, main_bytes: &[u8], worker_bytes: &[u8]| {
+        let contents = bundle.join("Contents");
+        let macos = contents.join("MacOS");
+        fs::create_dir_all(&macos).expect("create bundle MacOS dir");
+        fs::write(contents.join("Info.plist"), b"<plist/>").expect("write Info.plist");
+        fs::write(macos.join("Rudis"), main_bytes).expect("write Rudis");
+        fs::write(macos.join("rudis-media-worker"), worker_bytes)
+            .expect("write rudis-media-worker");
+    };
+
+    populate_bundle(&app_bundle, b"old-macos-main", b"old-macos-worker");
+    populate_bundle(&new_app, b"new-macos-main", b"new-macos-worker");
+
+    // 1. detect_macos_app_bundle: valid bundle, symlink Info.plist, and non-.app path.
+    let valid_exe = app_bundle.join("Contents/MacOS/Rudis");
+    assert_eq!(
+        detect_macos_app_bundle(&valid_exe),
+        Some(app_bundle.clone())
+    );
+
+    let bare_exe = apps_dir.join("Rudis");
+    fs::write(&bare_exe, b"bare").expect("write bare exe");
+    assert_eq!(detect_macos_app_bundle(&bare_exe), None);
+
+    let symlink_plist_app = apps_dir.join("SymlinkPlist.app");
+    fs::create_dir_all(symlink_plist_app.join("Contents/MacOS")).expect("create symlink plist app");
+    std::os::unix::fs::symlink(
+        app_bundle.join("Contents/Info.plist"),
+        symlink_plist_app.join("Contents/Info.plist"),
+    )
+    .expect("symlink Info.plist");
+    fs::write(symlink_plist_app.join("Contents/MacOS/Rudis"), b"bin").expect("write exe");
+    assert_eq!(
+        detect_macos_app_bundle(&symlink_plist_app.join("Contents/MacOS/Rudis")),
+        None
+    );
+
+    // 2. Rename & writability access checks: normal writable, sticky bit (owned), missing/read-only.
+    assert_eq!(
+        check_macos_bundle_rename_access(&app_bundle, &apps_dir),
+        UpdateTargetAccess::Writable
+    );
+
+    let sticky_dir = dir.path().join("sticky-apps");
+    let sticky_bundle = sticky_dir.join("Rudis.app");
+    populate_bundle(&sticky_bundle, b"sticky-main", b"sticky-worker");
+    fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777))
+        .expect("set sticky bit on parent dir");
+    assert_eq!(
+        check_macos_bundle_rename_access(&sticky_bundle, &sticky_dir),
+        UpdateTargetAccess::Writable
+    );
+
+    let missing_parent = dir.path().join("missing-parent");
+    assert!(matches!(
+        check_macos_bundle_rename_access(&app_bundle, &missing_parent),
+        UpdateTargetAccess::ReadOnlyRequiresElevation { .. }
+    ));
+
+    if unsafe { libc::geteuid() } != 0 {
+        let ro_dir = dir.path().join("ro-apps");
+        fs::create_dir_all(&ro_dir).expect("create read-only dir");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555 read-only dir");
+        let ro_access = check_install_target_for_dir(&ro_dir);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore 0755 for cleanup");
+        assert!(matches!(
+            ro_access,
+            UpdateTargetAccess::ReadOnlyRequiresElevation { .. }
+        ));
+    }
+
+    // 3. Quarantine xattr set -> verify present -> clear_macos_quarantine_xattrs -> verify removed.
+    let xattr_targets = [
+        app_bundle.clone(),
+        app_bundle.join("Contents/MacOS/Rudis"),
+        app_bundle.join("Contents/MacOS/rudis-media-worker"),
+    ];
+    for target in &xattr_targets {
+        let mut set_cmd = Command::new("/usr/bin/xattr");
+        set_cmd
+            .args(["-w", "com.apple.quarantine", "0081;00000000;Safari;"])
+            .arg(target);
+        let out = crate::run_command_output(&mut set_cmd, Duration::from_secs(5))
+            .expect("set com.apple.quarantine xattr");
+        assert!(
+            out.status.success(),
+            "xattr -w failed for {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut check_cmd = Command::new("/usr/bin/xattr");
+        check_cmd.args(["-p", "com.apple.quarantine"]).arg(target);
+        let check_out = crate::run_command_output(&mut check_cmd, Duration::from_secs(5))
+            .expect("read com.apple.quarantine xattr before clear");
+        assert!(
+            check_out.status.success(),
+            "com.apple.quarantine must exist on {} before clear",
+            target.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&check_out.stdout).contains("0081;00000000;Safari;"),
+            "unexpected quarantine value on {}",
+            target.display()
+        );
+    }
+
+    clear_macos_quarantine_xattrs(&app_bundle);
+
+    for target in &xattr_targets {
+        let mut check_cmd = Command::new("/usr/bin/xattr");
+        check_cmd.args(["-p", "com.apple.quarantine"]).arg(target);
+        let check_out = crate::run_command_output(&mut check_cmd, Duration::from_secs(5))
+            .expect("read com.apple.quarantine xattr after clear");
+        assert!(
+            !check_out.status.success(),
+            "com.apple.quarantine must be removed from {}",
+            target.display()
+        );
+    }
+
+    // 4. apply_macos_bundle_update_in swaps bundles and cleans up .bak, and rolls back on failure.
+    let bak_app = apps_dir.join(format!(".Rudis.app.bak.{}", std::process::id()));
+    apply_macos_bundle_update_in(&new_app, &app_bundle, &state_dir, false)
+        .expect("apply_macos_bundle_update_in should swap bundles");
+    assert_eq!(take_last_update_error_in(&state_dir), None);
+    assert_eq!(
+        fs::read(app_bundle.join("Contents/MacOS/Rudis")).expect("read swapped Rudis"),
+        b"new-macos-main"
+    );
+    assert_eq!(
+        fs::read(app_bundle.join("Contents/MacOS/rudis-media-worker"))
+            .expect("read swapped worker"),
+        b"new-macos-worker"
+    );
+    assert!(!new_app.exists(), "staged new_app must be moved into place");
+    assert!(
+        !bak_app.exists(),
+        "backup bundle must be removed after swap"
+    );
+
+    // Rollback when source_dir is missing: target_dir is moved to .bak then restored.
+    let missing_source = apps_dir.join(".Rudis.app.new.missing");
+    let err = apply_macos_bundle_update_in(&missing_source, &app_bundle, &state_dir, false)
+        .expect_err("missing source_dir must fail bundle swap");
+    assert!(matches!(err, UpdateError::Io(_)));
+    let recorded_error = take_last_update_error_in(&state_dir);
+    assert!(
+        recorded_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("failed to move new app bundle into place")),
+        "rollback must record update error in isolated state_dir, got {recorded_error:?}"
+    );
+    assert_eq!(
+        fs::read(app_bundle.join("Contents/MacOS/Rudis")).expect("read restored Rudis"),
+        b"new-macos-main"
+    );
+    assert_eq!(
+        fs::read(app_bundle.join("Contents/MacOS/rudis-media-worker"))
+            .expect("read restored worker"),
+        b"new-macos-worker"
+    );
+    assert!(
+        !bak_app.exists(),
+        "backup bundle must be restored on rollback"
+    );
 }

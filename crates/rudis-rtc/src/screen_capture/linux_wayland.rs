@@ -956,6 +956,12 @@ mod imp {
     impl WaylandScreenCapture {
         /// Open a Wayland portal screencast session and connect PipeWire.
         pub fn open(config: &ScreenShareConfig) -> Result<Self, MediaEngineError> {
+            if config.source_id != WAYLAND_PORTAL_SOURCE_ID {
+                return Err(MediaEngineError::InvalidArgument(format!(
+                    "invalid Wayland screen source id: '{}'",
+                    config.source_id
+                )));
+            }
             let (max_w, max_h) = target_bounding_box(config.resolution);
             let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
             let pw_quit_tx = Arc::new(Mutex::new(None));
@@ -1137,5 +1143,72 @@ mod tests {
         assert_eq!(validate_memfd_slice_range(8192, 0, 64, 4096), None);
         // `file_len < map_end` by 1 byte.
         assert_eq!(validate_memfd_slice_range(4096, 128, 512, 4735), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_list_video_sources_returns_portal_without_dbus() {
+        use rudis_core::traits::ScreenSourceKind;
+
+        use super::{WAYLAND_PORTAL_SOURCE_ID, list_video_sources};
+
+        let sources = list_video_sources().expect("Wayland list_video_sources failed");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, WAYLAND_PORTAL_SOURCE_ID);
+        assert_eq!(sources[0].kind, ScreenSourceKind::Portal);
+        assert!(!sources[0].title.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_open_rejects_wrong_source_id() {
+        use rudis_core::traits::{
+            MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+            ScreenResolution, ScreenShareConfig, ScreenSourceKind,
+        };
+
+        use super::{WAYLAND_PORTAL_SOURCE_ID, WaylandScreenCapture};
+
+        for bad_id in ["", "invalid", "x11:monitor:0:DP-1", "wayland:unknown"] {
+            let cfg = ScreenShareConfig {
+                source_id: bad_id.to_string(),
+                source_kind: ScreenSourceKind::Portal,
+                resolution: ScreenResolution::P720,
+                fps: ScreenFrameRate::Fps30,
+                content_type: ScreenContentType::Smoothness,
+                audio_mode: ScreenAudioMode::None,
+            };
+            match WaylandScreenCapture::open(&cfg) {
+                Err(MediaEngineError::InvalidArgument(_)) => {}
+                Ok(_) => panic!("expected InvalidArgument for source_id '{bad_id}', got Ok"),
+                Err(other) => {
+                    panic!("expected InvalidArgument for source_id '{bad_id}', got Err({other:?})")
+                }
+            }
+        }
+
+        // Only probe portal unavailability when no D-Bus session bus is present so a live
+        // Wayland desktop never opens an interactive portal dialog during tests.
+        let has_dbus_env =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let has_runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| std::path::PathBuf::from(dir).join("bus").exists());
+        if !has_dbus_env && !has_runtime_bus {
+            let portal_cfg = ScreenShareConfig {
+                source_id: WAYLAND_PORTAL_SOURCE_ID.to_string(),
+                source_kind: ScreenSourceKind::Portal,
+                resolution: ScreenResolution::P720,
+                fps: ScreenFrameRate::Fps30,
+                content_type: ScreenContentType::Smoothness,
+                audio_mode: ScreenAudioMode::None,
+            };
+            match WaylandScreenCapture::open(&portal_cfg) {
+                Err(MediaEngineError::Unavailable(_)) => {}
+                Ok(_) => panic!("expected Unavailable without D-Bus session bus, got Ok"),
+                Err(other) => {
+                    panic!("expected Unavailable without D-Bus session bus, got Err({other:?})")
+                }
+            }
+        }
     }
 }

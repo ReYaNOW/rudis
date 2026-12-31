@@ -210,6 +210,25 @@ fn prepare_windows_update(
 ) -> Result<PreparedUpdate, UpdateError> {
     let current_exe = std::env::current_exe()
         .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
+    let cache_dir = crate::app_paths().cache;
+    prepare_windows_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        &current_exe,
+        &cache_dir,
+    )
+}
+
+fn prepare_windows_update_in(
+    staged_archive: &Path,
+    kind: StagedArtifactKind,
+    version: &str,
+    target: TargetPlatformOs,
+    current_exe: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
     let install_dir = current_exe
         .parent()
         .map(crate::canonicalize_or_absolutize)
@@ -219,7 +238,9 @@ fn prepare_windows_update(
             )
         })?;
 
-    let stage_dir = staging_root()?.join(format!("stage-{}", unique_staging_token()));
+    let stage_dir = cache_dir
+        .join("updates")
+        .join(format!("stage-{}", unique_staging_token()));
 
     let outcome = match kind {
         StagedArtifactKind::ZipArchive => {
@@ -255,7 +276,7 @@ fn prepare_windows_update(
         StagedArtifactKind::WindowsInstaller => stage_windows_installer(
             staged_archive,
             &stage_dir,
-            &current_exe,
+            current_exe,
             &install_dir,
             target,
         ),
@@ -268,7 +289,7 @@ fn prepare_windows_update(
             return Err(error);
         }
     };
-    cleanup_consumed_archive_dir(staged_archive);
+    cleanup_consumed_archive_dir_in(cache_dir, staged_archive);
     Ok(PreparedUpdate {
         version: version.to_string(),
         payload,
@@ -460,7 +481,10 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), UpdateError> {
 }
 
 fn cleanup_consumed_archive_dir(staged_archive: &Path) {
-    let cache_dir = &crate::app_paths().cache;
+    cleanup_consumed_archive_dir_in(&crate::app_paths().cache, staged_archive);
+}
+
+fn cleanup_consumed_archive_dir_in(cache_dir: &Path, staged_archive: &Path) {
     if let Some(parent) = staged_archive.parent()
         && parent
             .file_name()
@@ -478,7 +502,11 @@ fn cleanup_consumed_archive_dir(staged_archive: &Path) {
 
 fn record_last_update_error(message: &str) {
     let state_dir = crate::app_paths().state;
-    let _ = write_last_update_error_in(&state_dir, message);
+    record_last_update_error_in(&state_dir, message);
+}
+
+fn record_last_update_error_in(state_dir: &Path, message: &str) {
+    let _ = write_last_update_error_in(state_dir, message);
 }
 
 /// Finalizes a prepared update after all GUI, OpenGL, media, and core resources have been dropped.
@@ -1136,6 +1164,17 @@ fn apply_windows_portable_update(
     target_dir: &Path,
     relaunch: bool,
 ) -> Result<(), UpdateError> {
+    let state_dir = crate::app_paths().state;
+    apply_windows_portable_update_in(source_dir, target_dir, &state_dir, relaunch)
+}
+
+#[cfg(windows)]
+fn apply_windows_portable_update_in(
+    source_dir: &Path,
+    target_dir: &Path,
+    state_dir: &Path,
+    relaunch: bool,
+) -> Result<(), UpdateError> {
     let pid = std::process::id();
     let src_main = source_dir.join("rudis-desktop.exe");
     let src_worker = source_dir.join("rudis-media-worker.exe");
@@ -1158,7 +1197,7 @@ fn apply_windows_portable_update(
         let _ = fs::remove_file(&new_main);
         let _ = fs::remove_file(&new_worker);
         let message = format!("failed to copy staged Windows executables: {error}");
-        record_last_update_error(&message);
+        record_last_update_error_in(state_dir, &message);
         if relaunch {
             relaunch_windows_binary(&dst_main, None);
         }
@@ -1186,7 +1225,7 @@ fn apply_windows_portable_update(
             Ok(())
         }
         Err(message) => {
-            record_last_update_error(&message);
+            record_last_update_error_in(state_dir, &message);
             if relaunch {
                 relaunch_windows_binary(&dst_main, None);
             }
@@ -1307,6 +1346,17 @@ fn apply_macos_bundle_update(
     target_dir: &Path,
     relaunch: bool,
 ) -> Result<(), UpdateError> {
+    let state_dir = crate::app_paths().state;
+    apply_macos_bundle_update_in(source_dir, target_dir, &state_dir, relaunch)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_bundle_update_in(
+    source_dir: &Path,
+    target_dir: &Path,
+    state_dir: &Path,
+    relaunch: bool,
+) -> Result<(), UpdateError> {
     let parent = target_dir.parent().ok_or_else(|| {
         UpdateError::UnsupportedInstall("macOS target_dir has no parent".to_string())
     })?;
@@ -1315,7 +1365,7 @@ fn apply_macos_bundle_update(
 
     if let Err(error) = fs::rename(target_dir, &bak_app) {
         let message = format!("failed to move existing app bundle to backup: {error}");
-        record_last_update_error(&message);
+        record_last_update_error_in(state_dir, &message);
         if relaunch {
             relaunch_macos_bundle(target_dir);
         }
@@ -1325,7 +1375,7 @@ fn apply_macos_bundle_update(
     if let Err(error) = fs::rename(source_dir, target_dir) {
         let _ = fs::rename(&bak_app, target_dir);
         let message = format!("failed to move new app bundle into place: {error}");
-        record_last_update_error(&message);
+        record_last_update_error_in(state_dir, &message);
         if relaunch {
             relaunch_macos_bundle(target_dir);
         }

@@ -8,7 +8,7 @@ use super::matcher::{HotkeyMatcher, ModifierKey};
 use super::{PlatformHotkeyEvent, PlatformHotkeyKey};
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(target_os = "windows")]
@@ -486,6 +486,7 @@ pub(crate) fn create_backend(config: PlatformHotkeysConfig) -> Box<dyn GlobalHot
 struct WindowsHotkeyBackend {
     shared: Arc<Mutex<WindowsShared>>,
     thread_id: Arc<AtomicU32>,
+    stop_requested: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -513,12 +514,14 @@ impl WindowsHotkeyBackend {
             raw_rx,
         }));
         let thread_id = Arc::new(AtomicU32::new(0));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
         let thread_shared = Arc::clone(&shared);
         let thread_tid = Arc::clone(&thread_id);
+        let thread_stop = Arc::clone(&stop_requested);
         let Ok(worker) = crate::spawn_named("rudis-hotkeys-win", move || {
-            run_windows_hook_loop(thread_shared, thread_tid, ready_tx, generation);
+            run_windows_hook_loop(thread_shared, thread_tid, thread_stop, ready_tx, generation);
         }) else {
             let mut slot = hook_sender_slot()
                 .lock()
@@ -533,6 +536,7 @@ impl WindowsHotkeyBackend {
             Ok(true) => Some(Self {
                 shared,
                 thread_id,
+                stop_requested,
                 worker: Some(worker),
             }),
             _ => {
@@ -548,6 +552,7 @@ impl Drop for WindowsHotkeyBackend {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
+        self.stop_requested.store(true, Ordering::Release);
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
@@ -624,14 +629,16 @@ impl GlobalHotkeyBackend for WindowsHotkeyBackend {
 fn run_windows_hook_loop(
     shared: Arc<Mutex<WindowsShared>>,
     thread_id: Arc<AtomicU32>,
+    stop_requested: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<bool>,
     generation: u64,
 ) {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, HHOOK, KillTimer, MSG, SetTimer, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER,
+        DispatchMessageW, GetMessageW, HHOOK, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, SetTimer,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_TIMER,
     };
 
     let tid = unsafe { GetCurrentThreadId() };
@@ -667,10 +674,19 @@ fn run_windows_hook_loop(
     };
 
     let timer_id = unsafe { SetTimer(std::ptr::null_mut(), 0, WATCHDOG_INTERVAL_MS, None) };
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // Force creation of the Win32 thread message queue before signaling readiness so an immediate
+    // `PostThreadMessageW` from `Drop` or `update_config` cannot fail with
+    // `ERROR_INVALID_THREAD_ID`.
+    unsafe {
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
     let _ = ready_tx.send(true);
 
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
+        if stop_requested.load(Ordering::Acquire) {
+            break;
+        }
         let res = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if res < 0 {
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -685,7 +701,7 @@ fn run_windows_hook_loop(
             }
             break;
         }
-        if res == 0 {
+        if res == 0 || stop_requested.load(Ordering::Acquire) {
             break;
         }
         if msg.message == WM_TIMER {
@@ -945,5 +961,123 @@ mod tests {
             vec![PlatformHotkeyEvent::ForcePttRelease]
         );
         assert!(!matcher.is_ptt_active());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hotkey_backend_lifecycle_and_rapid_drop_no_deadlock() {
+        use std::time::{Duration, Instant};
+
+        let ptt_keys = [PlatformHotkeyKey::Mouse4, PlatformHotkeyKey::KeyV];
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+
+        for iteration in 0..10usize {
+            let initial_config = PlatformHotkeysConfig {
+                push_to_talk: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyV,
+                    modifiers: PlatformModifierSet::default(),
+                }),
+                toggle_mute: None,
+                toggle_deafen: None,
+            };
+
+            let Some(mut backend) = WindowsHotkeyBackend::try_new(initial_config) else {
+                panic!("WindowsHotkeyBackend::try_new returned None on iteration {iteration}");
+            };
+
+            assert_eq!(
+                backend.status(),
+                PlatformHotkeyBackendStatus::Active {
+                    backend: WINDOWS_BACKEND_NAME.to_string(),
+                    bound_actions: vec![PlatformHotkeyAction::PushToTalk],
+                }
+            );
+
+            // Exercise live config updates across both keyboard-only and mouse-hook bindings.
+            let updated_config = PlatformHotkeysConfig {
+                push_to_talk: Some(PlatformHotkeyBinding {
+                    key: ptt_keys[iteration & 1],
+                    modifiers: PlatformModifierSet {
+                        ctrl: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+                toggle_mute: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyM,
+                    modifiers: PlatformModifierSet {
+                        ctrl: true,
+                        shift: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+                toggle_deafen: Some(PlatformHotkeyBinding {
+                    key: PlatformHotkeyKey::KeyD,
+                    modifiers: PlatformModifierSet {
+                        ctrl: true,
+                        shift: true,
+                        ..PlatformModifierSet::default()
+                    },
+                }),
+            };
+            backend.update_config(updated_config);
+            assert_eq!(
+                backend.status(),
+                PlatformHotkeyBackendStatus::Active {
+                    backend: WINDOWS_BACKEND_NAME.to_string(),
+                    bound_actions: vec![
+                        PlatformHotkeyAction::PushToTalk,
+                        PlatformHotkeyAction::ToggleMute,
+                        PlatformHotkeyAction::ToggleDeafen,
+                    ],
+                }
+            );
+
+            backend.set_paused(true);
+            backend.set_paused(false);
+            let events = backend.poll_events();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    PlatformHotkeyEvent::StatusChanged(PlatformHotkeyBackendStatus::Active {
+                        bound_actions,
+                        ..
+                    }) if bound_actions.len() == 3
+                )),
+                "update_config should emit StatusChanged with all 3 bound actions"
+            );
+
+            // Detach the worker handle right before Drop so we observe actual thread exit
+            // instead of hiding a hung thread inside the background reaper.
+            let worker = backend
+                .worker
+                .take()
+                .expect("WindowsHotkeyBackend should own a live worker thread");
+            drop(backend);
+
+            while !worker.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "WindowsHotkeyBackend worker thread did not exit within 10s on iteration {iteration}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            worker
+                .join()
+                .expect("WindowsHotkeyBackend worker thread should exit cleanly");
+        }
+
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "10 WindowsHotkeyBackend create/update/drop cycles took {:?}",
+            start.elapsed()
+        );
+        let slot = hook_sender_slot()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            slot.tx.is_none(),
+            "hook sender slot should be cleared after final worker exits"
+        );
     }
 }

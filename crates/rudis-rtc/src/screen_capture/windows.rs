@@ -1051,6 +1051,118 @@ mod imp {
             }
         }
     }
+
+    #[cfg(test)]
+    mod windows_tests {
+        use std::sync::atomic::Ordering;
+
+        use rudis_core::traits::{
+            MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+            ScreenResolution, ScreenShareConfig, ScreenSourceKind,
+        };
+
+        use super::{
+            WasapiAudioWorker, WindowsScreenCapture, list_audio_app_sources, list_video_sources,
+        };
+
+        #[test]
+        fn windows_list_video_and_audio_sources_valid_and_exclude_self_pid() {
+            let self_pid = std::process::id();
+
+            let video_sources = list_video_sources().expect("list_video_sources failed");
+            for src in &video_sources {
+                assert!(!src.id.is_empty(), "video source id must be non-empty");
+                assert!(
+                    !src.title.is_empty(),
+                    "video source title must be non-empty"
+                );
+                assert!(
+                    src.width > 0 && src.height > 0,
+                    "video source {} has invalid dimensions {}x{}",
+                    src.id,
+                    src.width,
+                    src.height
+                );
+                if src.kind == ScreenSourceKind::Window {
+                    assert_ne!(
+                        src.pid,
+                        Some(self_pid),
+                        "self PID must be excluded from window sources"
+                    );
+                }
+            }
+
+            let audio_sources = list_audio_app_sources().expect("list_audio_app_sources failed");
+            for app in &audio_sources {
+                assert!(
+                    app.id.starts_with("win:pid:"),
+                    "unexpected Windows audio source id: {}",
+                    app.id
+                );
+                assert!(
+                    !app.label.is_empty(),
+                    "audio source label must be non-empty"
+                );
+                assert_ne!(
+                    app.pid,
+                    Some(self_pid),
+                    "self PID must be excluded from audio app sources"
+                );
+            }
+        }
+
+        #[test]
+        fn windows_screen_capture_open_rejects_invalid_source_ids() {
+            for invalid_id in [
+                "",
+                "invalid",
+                "win:monitor:0",
+                "win:window:0",
+                "win:monitor:notanumber",
+            ] {
+                let cfg = ScreenShareConfig {
+                    source_id: invalid_id.to_string(),
+                    source_kind: ScreenSourceKind::Monitor,
+                    resolution: ScreenResolution::P720,
+                    fps: ScreenFrameRate::Fps30,
+                    content_type: ScreenContentType::Smoothness,
+                    audio_mode: ScreenAudioMode::None,
+                };
+                match WindowsScreenCapture::open(&cfg) {
+                    Err(MediaEngineError::InvalidArgument(_)) => {}
+                    Ok(_) => {
+                        panic!("expected InvalidArgument for source_id '{invalid_id}', got Ok")
+                    }
+                    Err(other) => panic!(
+                        "expected InvalidArgument for source_id '{invalid_id}', got Err({other:?})"
+                    ),
+                }
+            }
+        }
+
+        #[test]
+        fn windows_wasapi_audio_worker_application_without_pid_is_unavailable() {
+            let mut worker = WasapiAudioWorker::start(ScreenAudioMode::Application {
+                pid: None,
+                stream_id: Some("win:pid:0".to_string()),
+                label: Some("missing-pid-test".to_string()),
+            });
+            assert!(
+                !worker.active.load(Ordering::Acquire),
+                "Application audio without PID must never become active or fall back to System"
+            );
+            let reason = worker
+                .unavailable_reason
+                .lock()
+                .expect("unavailable_reason mutex")
+                .take();
+            assert!(
+                reason.as_deref().is_some_and(|msg| !msg.is_empty()),
+                "expected non-empty unavailable_reason for Application audio without PID, got {reason:?}"
+            );
+            worker.stop();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

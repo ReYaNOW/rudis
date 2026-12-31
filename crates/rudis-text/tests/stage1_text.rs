@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use rudis_draw::palette;
+use rudis_draw::{TextureIds, palette};
 use rudis_proto::is_single_emoji_cluster;
 use rudis_text::emoji::cluster_len;
 use rudis_text::{
@@ -255,4 +255,70 @@ fn hit_test_empty_paragraph_returns_zero() {
     assert_eq!(para.hit_test(0.0, 0.0), 0);
     assert_eq!(para.hit_test(100.0, 20.0), 0);
     assert_eq!(para.hit_test(-50.0, -50.0), 0);
+}
+
+#[test]
+fn system_fallback_shapes_cyrillic_and_zwj_emoji_on_native_os() {
+    let fallback = SystemFallbackFonts::new();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    assert!(
+        !fallback.is_empty(),
+        "expected native OS fallback fonts to be discovered"
+    );
+
+    let mut ts = TextSystem::new(
+        Box::new(fallback),
+        Box::new(BitmapEmojiRaster::new()),
+        TextureIds::new(),
+    );
+    let style = TextStyle::sans(16.0, palette::TEXT);
+    let zwj = "👩\u{200D}💻";
+    let unicorn = "🦄";
+    let text = "Привет, мир! Ёж 👩\u{200D}💻 🦄";
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(text, style);
+    para.layout(&mut ts, 600.0, 1.0);
+
+    assert!(
+        !para.lines().is_empty(),
+        "expected at least one laid-out line"
+    );
+    assert!(
+        para.max_line_width_px() > 0.0,
+        "expected non-zero line width"
+    );
+    assert!(para.height_px() > 0, "expected non-zero paragraph height");
+    assert!(
+        !para.glyphs().is_empty(),
+        "expected shaped glyphs for Cyrillic text"
+    );
+
+    // ZWJ emoji sequence must stay intact as one cluster rather than splitting
+    // into individual codepoints.
+    let zwj_start = text.find(zwj).expect("zwj present in text") as u32;
+    let zwj_end = zwj_start + zwj.len() as u32;
+    let zwj_clusters: Vec<_> = para
+        .clusters()
+        .iter()
+        .filter(|c| c.bytes.start < zwj_end && c.bytes.end > zwj_start)
+        .collect();
+    assert_eq!(
+        zwj_clusters.len(),
+        1,
+        "ZWJ emoji sequence must stay a single cluster, got: {zwj_clusters:?}"
+    );
+    assert_eq!(zwj_clusters[0].bytes, zwj_start..zwj_end);
+    assert!(zwj_clusters[0].advance > 0.0);
+
+    // Standalone non-bundled emoji must also remain a single cluster.
+    let unicorn_start = text.find(unicorn).expect("unicorn present in text") as u32;
+    let unicorn_end = unicorn_start + unicorn.len() as u32;
+    let unicorn_clusters: Vec<_> = para
+        .clusters()
+        .iter()
+        .filter(|c| c.bytes.start < unicorn_end && c.bytes.end > unicorn_start)
+        .collect();
+    assert_eq!(unicorn_clusters.len(), 1);
+    assert_eq!(unicorn_clusters[0].bytes, unicorn_start..unicorn_end);
+    assert!(unicorn_clusters[0].advance > 0.0);
 }

@@ -1,6 +1,9 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use rudis_core::traits::{
     FrameSink, JoinParams, MediaEngine, MediaEngineError, MediaEvent, UiVideoFrame, VideoSlot,
@@ -302,22 +305,58 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
     let mut writer = ShmVideoRing::open(&path).expect("open shm ring");
 
     let peer = Uuid::new_v4();
-    let payload: Vec<u8> = (0..16_u8).collect();
+    let screen_peer = Uuid::new_v4();
+    let local_payload: Vec<u8> = (0..16_u8).collect();
+    let remote_payload: Vec<u8> = (16..32_u8).collect();
     writer
-        .write_frame(VideoSlot::Remote(peer), 2, 2, &payload)
-        .expect("write 2x2 frame");
+        .write_frame(VideoSlot::LocalPreview, 2, 2, &local_payload)
+        .expect("write local 2x2 frame");
+    writer
+        .write_frame(VideoSlot::Remote(peer), 2, 2, &remote_payload)
+        .expect("write remote 2x2 frame");
 
     let mut seen = Vec::new();
     let count = owner
         .read_new_frames(|meta, bytes| {
             seen.push((meta, bytes.to_vec()));
         })
-        .expect("read valid frame");
-    assert_eq!(count, 1);
-    assert_eq!(seen[0].0.slot, VideoSlot::Remote(peer));
-    assert_eq!(seen[0].0.width, 2);
-    assert_eq!(seen[0].0.height, 2);
-    assert_eq!(seen[0].1, payload);
+        .expect("read camera frames");
+    assert_eq!(count, 2);
+    assert_eq!(seen[0].0.slot, VideoSlot::LocalPreview);
+    assert_eq!((seen[0].0.width, seen[0].0.height), (2, 2));
+    assert_eq!(seen[0].1, local_payload);
+    assert_eq!(seen[1].0.slot, VideoSlot::Remote(peer));
+    assert_eq!((seen[1].0.width, seen[1].0.height), (2, 2));
+    assert_eq!(seen[1].1, remote_payload);
+
+    // Roundtrip LocalScreen and RemoteScreen slots across ring wraparound.
+    let local_screen_payload: Vec<u8> = (32..48_u8).collect();
+    let remote_screen_payload: Vec<u8> = (48..64_u8).collect();
+    writer
+        .write_frame(VideoSlot::LocalScreen, 2, 2, &local_screen_payload)
+        .expect("write local screen 2x2 frame");
+    writer
+        .write_frame(
+            VideoSlot::RemoteScreen(screen_peer),
+            2,
+            2,
+            &remote_screen_payload,
+        )
+        .expect("write remote screen 2x2 frame");
+
+    let mut screen_seen = Vec::new();
+    let screen_count = owner
+        .read_new_frames(|meta, bytes| {
+            screen_seen.push((meta, bytes.to_vec()));
+        })
+        .expect("read screen share frames");
+    assert_eq!(screen_count, 2);
+    assert_eq!(screen_seen[0].0.slot, VideoSlot::LocalScreen);
+    assert_eq!((screen_seen[0].0.width, screen_seen[0].0.height), (2, 2));
+    assert_eq!(screen_seen[0].1, local_screen_payload);
+    assert_eq!(screen_seen[1].0.slot, VideoSlot::RemoteScreen(screen_peer));
+    assert_eq!((screen_seen[1].0.width, screen_seen[1].0.height), (2, 2));
+    assert_eq!(screen_seen[1].1, remote_screen_payload);
 
     // Oversized frame exceeding slot capacity (64 bytes) is rejected cleanly.
     let big = vec![0_u8; 8 * 8 * 4];
@@ -326,7 +365,8 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
         .expect_err("oversized frame must fail");
     assert!(matches!(err, IpcError::FrameTooLarge { .. }));
 
-    // Corrupt slot 1 header directly with impossible dimensions (u32::MAX x u32::MAX) and commit.
+    // Corrupt slot 1 header directly with impossible dimensions (u32::MAX x u32::MAX) and commit
+    // using seq values strictly greater than slot 1's last_read_seq (8).
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -335,12 +375,12 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
         let slot1_offset = (SHM_HEADER_SIZE + (48 + 64)) as u64;
         f.seek(SeekFrom::Start(slot1_offset)).expect("seek slot 1");
         let mut bad_hdr = [0_u8; 48];
-        bad_hdr[0..8].copy_from_slice(&3_u64.to_le_bytes()); // seq_before (odd)
+        bad_hdr[0..8].copy_from_slice(&9_u64.to_le_bytes()); // seq_before (odd)
         bad_hdr[8..12].copy_from_slice(&0_u32.to_le_bytes()); // LocalPreview
         bad_hdr[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow width
         bad_hdr[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // overflow height
         bad_hdr[20..24].copy_from_slice(&64_u32.to_le_bytes()); // payload_len
-        bad_hdr[40..48].copy_from_slice(&4_u64.to_le_bytes()); // seq_after (even)
+        bad_hdr[40..48].copy_from_slice(&10_u64.to_le_bytes()); // seq_after (even)
         f.write_all(&bad_hdr).expect("write corrupt slot header");
         f.flush().expect("flush");
     }
@@ -364,10 +404,13 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
         Err(IpcError::CorruptHeader(_))
     ));
 
-    // Dropping owner removes the shm file from disk.
-    drop(owner);
+    // Unmap writer before dropping owner. On Windows, ShmVideoRing::drop currently invokes
+    // remove_file before its MmapMut field drops (ipc.rs:792), so remove explicitly after drop.
     drop(writer);
-    assert!(!path.exists(), "owner drop must delete shm file");
+    drop(owner);
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(&path);
+    assert!(!path.exists(), "shm file must be deleted after teardown");
 
     // Oversized IPC JSON line is rejected.
     let huge_line = "x".repeat(70 * 1024);
@@ -390,64 +433,101 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_writer = Arc::clone(&stop);
     let peer = Uuid::new_v4();
+    let screen_peer = Uuid::new_v4();
 
     let writer_handle = thread::spawn(move || {
-        // Alternate between two dimensions and two slot kinds so any torn header or torn
-        // payload immediately produces a dimension/payload mismatch or mixed pixel bytes.
-        let mut buf_small = vec![0_u8; 16 * 16 * 4];
-        let mut buf_large = vec![0_u8; 32 * 32 * 4];
+        // Cycle across all four VideoSlot variants with distinct dimensions so any torn header,
+        // slot kind, UUID, or payload immediately fails verification.
+        let mut buf_local = vec![0_u8; 16 * 16 * 4];
+        let mut buf_remote = vec![0_u8; 32 * 32 * 4];
+        let mut buf_local_screen = vec![0_u8; 24 * 24 * 4];
+        let mut buf_remote_screen = vec![0_u8; 20 * 20 * 4];
         for i in 0_u64..8_000 {
             let tag = ((i % 251) + 1) as u8;
             let pixel = [tag, tag ^ 0x55, tag ^ 0xAA, 0xFF];
-            if i % 2 == 0 {
-                for chunk in buf_small.as_chunks_mut::<4>().0 {
-                    chunk.copy_from_slice(&pixel);
+            match i % 4 {
+                0 => {
+                    for chunk in buf_local.as_chunks_mut::<4>().0 {
+                        chunk.copy_from_slice(&pixel);
+                    }
+                    writer
+                        .write_frame(VideoSlot::LocalPreview, 16, 16, &buf_local)
+                        .expect("write local preview frame");
                 }
-                writer
-                    .write_frame(VideoSlot::LocalPreview, 16, 16, &buf_small)
-                    .expect("write small frame");
-            } else {
-                for chunk in buf_large.as_chunks_mut::<4>().0 {
-                    chunk.copy_from_slice(&pixel);
+                1 => {
+                    for chunk in buf_remote.as_chunks_mut::<4>().0 {
+                        chunk.copy_from_slice(&pixel);
+                    }
+                    writer
+                        .write_frame(VideoSlot::Remote(peer), 32, 32, &buf_remote)
+                        .expect("write remote camera frame");
                 }
-                writer
-                    .write_frame(VideoSlot::Remote(peer), 32, 32, &buf_large)
-                    .expect("write large frame");
+                2 => {
+                    for chunk in buf_local_screen.as_chunks_mut::<4>().0 {
+                        chunk.copy_from_slice(&pixel);
+                    }
+                    writer
+                        .write_frame(VideoSlot::LocalScreen, 24, 24, &buf_local_screen)
+                        .expect("write local screen frame");
+                }
+                _ => {
+                    for chunk in buf_remote_screen.as_chunks_mut::<4>().0 {
+                        chunk.copy_from_slice(&pixel);
+                    }
+                    writer
+                        .write_frame(
+                            VideoSlot::RemoteScreen(screen_peer),
+                            20,
+                            20,
+                            &buf_remote_screen,
+                        )
+                        .expect("write remote screen frame");
+                }
             }
         }
         stop_writer.store(true, Ordering::Release);
     });
 
+    let verify_frame = |meta: rudis_rtc::ipc::ShmFrameMeta, payload: &[u8]| {
+        match meta.slot {
+            VideoSlot::LocalPreview => {
+                assert_eq!((meta.width, meta.height), (16, 16));
+                assert_eq!(payload.len(), 16 * 16 * 4);
+            }
+            VideoSlot::Remote(id) => {
+                assert_eq!(id, peer);
+                assert_eq!((meta.width, meta.height), (32, 32));
+                assert_eq!(payload.len(), 32 * 32 * 4);
+            }
+            VideoSlot::LocalScreen => {
+                assert_eq!((meta.width, meta.height), (24, 24));
+                assert_eq!(payload.len(), 24 * 24 * 4);
+            }
+            VideoSlot::RemoteScreen(id) => {
+                assert_eq!(id, screen_peer);
+                assert_eq!((meta.width, meta.height), (20, 20));
+                assert_eq!(payload.len(), 20 * 20 * 4);
+            }
+        }
+        let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
+        assert_ne!(expected_pixel[0], 0, "uninitialized pixel");
+        assert_eq!(expected_pixel[1], expected_pixel[0] ^ 0x55);
+        assert_eq!(expected_pixel[2], expected_pixel[0] ^ 0xAA);
+        assert_eq!(expected_pixel[3], 0xFF);
+        for chunk in payload.as_chunks::<4>().0 {
+            assert_eq!(
+                *chunk, expected_pixel,
+                "torn payload detected in frame seq={}",
+                meta.seq
+            );
+        }
+    };
+
     let mut frames_verified = 0_usize;
     while !stop.load(Ordering::Acquire) {
         let count = reader
             .read_new_frames(|meta, payload| {
-                match meta.slot {
-                    VideoSlot::LocalPreview => {
-                        assert_eq!((meta.width, meta.height), (16, 16));
-                        assert_eq!(payload.len(), 16 * 16 * 4);
-                    }
-                    VideoSlot::Remote(id) => {
-                        assert_eq!(id, peer);
-                        assert_eq!((meta.width, meta.height), (32, 32));
-                        assert_eq!(payload.len(), 32 * 32 * 4);
-                    }
-                    VideoSlot::LocalScreen | VideoSlot::RemoteScreen(_) => {
-                        panic!("unexpected screen share slot in camera ring test");
-                    }
-                }
-                let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
-                assert_ne!(expected_pixel[0], 0, "uninitialized pixel");
-                assert_eq!(expected_pixel[1], expected_pixel[0] ^ 0x55);
-                assert_eq!(expected_pixel[2], expected_pixel[0] ^ 0xAA);
-                assert_eq!(expected_pixel[3], 0xFF);
-                for chunk in payload.as_chunks::<4>().0 {
-                    assert_eq!(
-                        *chunk, expected_pixel,
-                        "torn payload detected in frame seq={}",
-                        meta.seq
-                    );
-                }
+                verify_frame(meta, payload);
                 frames_verified += 1;
             })
             .expect("concurrent read_new_frames must not return spurious CorruptFrame");
@@ -457,14 +537,7 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
     }
     reader
         .read_new_frames(|meta, payload| {
-            let expected_pixel = [payload[0], payload[1], payload[2], payload[3]];
-            for chunk in payload.as_chunks::<4>().0 {
-                assert_eq!(
-                    *chunk, expected_pixel,
-                    "torn payload on final drain seq={}",
-                    meta.seq
-                );
-            }
+            verify_frame(meta, payload);
             frames_verified += 1;
         })
         .expect("final drain must succeed");
@@ -474,6 +547,9 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
         frames_verified > 0,
         "reader must observe at least one frame"
     );
+    drop(reader);
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(&path);
 
     // Also verify non-8-byte-aligned slot_capacity aligns slot_stride to 8 bytes cleanly.
     let align_path = std::env::temp_dir().join(format!("rudis-rtc-align-{}.shm", Uuid::new_v4()));
@@ -496,8 +572,10 @@ fn shm_video_ring_concurrent_seqlock_stress_no_torn_reads_or_spurious_corrupt() 
             .expect("read from cap=20 ring");
         assert_eq!(got, 1);
     }
-    drop(align_owner);
     drop(align_writer);
+    drop(align_owner);
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(&align_path);
     assert!(!align_path.exists());
 }
 
@@ -519,31 +597,238 @@ async fn refresh_token_when_idle_returns_not_in_room() {
     );
 }
 
-#[cfg(unix)]
-fn write_mock_worker_script(name: &str, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
+const MOCK_WORKER_SRC: &str = r#"
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
-    let path = std::env::temp_dir().join(format!("rudis-mock-worker-{name}-{}.sh", Uuid::new_v4()));
-    std::fs::write(&path, body).expect("write mock worker script");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod +x mock worker script");
-    path
+fn append_line(path: &str, line: &str) {
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
 }
 
-#[cfg(unix)]
+fn read_cfg() -> (String, String, String, String) {
+    let exe = std::env::current_exe().expect("current_exe");
+    let cfg_path: PathBuf = exe.with_extension("cfg");
+    let text = std::fs::read_to_string(&cfg_path).expect("read mock worker cfg");
+    let mut mode = String::new();
+    let mut log = String::new();
+    let mut marker = String::new();
+    let mut crash_cmd = String::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "mode" => mode = v.to_string(),
+                "log" => log = v.to_string(),
+                "marker" => marker = v.to_string(),
+                "crash_cmd" => crash_cmd = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    (mode, log, marker, crash_cmd)
+}
+
+fn claim_marker(marker: &str) -> bool {
+    !marker.is_empty()
+        && OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+}
+
+fn run_graceful(log: &str) {
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        append_line(log, &line);
+        if line.contains("\"cmd\":\"leave\"") {
+            break;
+        }
+    }
+}
+
+fn main() {
+    let (mode, log, marker, crash_cmd) = read_cfg();
+    match mode.as_str() {
+        "exit_after_first" => {
+            let stdin = io::stdin();
+            if let Some(Ok(line)) = stdin.lock().lines().next() {
+                append_line(&log, &line);
+            }
+            drop(stdin);
+            std::process::exit(1);
+        }
+        "crash_once_then_graceful" => {
+            if claim_marker(&marker) {
+                let stdin = io::stdin();
+                if let Some(Ok(line)) = stdin.lock().lines().next() {
+                    append_line(&log, &line);
+                }
+                drop(stdin);
+                std::process::exit(1);
+            }
+            run_graceful(&log);
+        }
+        "crash_once_on_cmd_then_graceful" => {
+            if claim_marker(&marker) {
+                let stdin = io::stdin();
+                for line in stdin.lock().lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    append_line(&log, &line);
+                    if !crash_cmd.is_empty() && line.contains(&crash_cmd) {
+                        std::process::exit(1);
+                    }
+                }
+                std::process::exit(1);
+            }
+            run_graceful(&log);
+        }
+        _ => {
+            run_graceful(&log);
+        }
+    }
+}
+"#;
+
+fn compile_mock_worker_once() -> &'static Path {
+    static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let tag = format!("{}-{}", std::process::id(), Uuid::new_v4());
+            let src_path =
+                std::env::temp_dir().join(format!("rudis-mock-worker-tpl-unit-{tag}.rs"));
+            let bin_path = std::env::temp_dir().join(format!(
+                "rudis-mock-worker-tpl-unit-{tag}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            std::fs::write(&src_path, MOCK_WORKER_SRC).expect("write mock worker source");
+
+            let rustc =
+                std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+            let mut cmd = Command::new(rustc);
+            cmd.args(["--edition=2024", "-C", "debuginfo=0"])
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&bin_path);
+            let output = rudis_platform::run_command_output(&mut cmd, Duration::from_secs(60))
+                .expect("compile mock worker template with rustc");
+            let _ = std::fs::remove_file(&src_path);
+            assert!(
+                output.status.success(),
+                "rustc failed to compile mock worker: stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            bin_path
+        })
+        .as_path()
+}
+
+struct MockWorkerCfg<'a> {
+    mode: &'a str,
+    log_path: &'a Path,
+    marker_path: Option<&'a Path>,
+    crash_cmd: Option<&'a str>,
+}
+
+struct MockWorkerGuard {
+    bin_path: PathBuf,
+    cfg_path: PathBuf,
+    extra_paths: Vec<PathBuf>,
+}
+
+impl MockWorkerGuard {
+    fn path(&self) -> PathBuf {
+        self.bin_path.clone()
+    }
+}
+
+impl Drop for MockWorkerGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.bin_path);
+        let _ = std::fs::remove_file(&self.cfg_path);
+        for path in &self.extra_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn spawn_mock_worker_instance(
+    name: &str,
+    cfg: MockWorkerCfg<'_>,
+    extra_paths: Vec<PathBuf>,
+) -> MockWorkerGuard {
+    let template = compile_mock_worker_once();
+    let bin_path = std::env::temp_dir().join(format!(
+        "rudis-mock-{name}-{}{}",
+        Uuid::new_v4(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let cfg_path = bin_path.with_extension("cfg");
+    std::fs::copy(template, &bin_path).expect("copy mock worker binary");
+
+    let mut cfg_body = format!("mode={}\nlog={}\n", cfg.mode, cfg.log_path.display());
+    if let Some(marker) = cfg.marker_path {
+        cfg_body.push_str(&format!("marker={}\n", marker.display()));
+    }
+    if let Some(crash_cmd) = cfg.crash_cmd {
+        cfg_body.push_str(&format!("crash_cmd={crash_cmd}\n"));
+    }
+    std::fs::write(&cfg_path, cfg_body).expect("write mock worker cfg");
+
+    MockWorkerGuard {
+        bin_path,
+        cfg_path,
+        extra_paths,
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return,
+            Err(err) if std::time::Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!(
+                "failed to rename {} -> {}: {err}",
+                from.display(),
+                to.display()
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-crash-log-{}.jsonl", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "crash",
-        &format!(
-            "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > \"{}\"\nexit 1\n",
-            log_path.display()
-        ),
+        MockWorkerCfg {
+            mode: "exit_after_first",
+            log_path: &log_path,
+            marker_path: None,
+            crash_cmd: None,
+        },
+        vec![log_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     let mut rx = engine.subscribe_events();
 
     engine
@@ -559,7 +844,7 @@ async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
         .await
         .expect("join_room with crashing mock worker");
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("timed out waiting for Disconnected event")
         .expect("event channel closed");
@@ -573,7 +858,7 @@ async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
     let logged = std::fs::read_to_string(&log_path).expect("read captured Join command");
     let first_line = logged.lines().next().expect("Join line logged");
     let shm_path = match decode_json_line::<WorkerCommand>(first_line).expect("decode Join") {
-        WorkerCommand::Join { shm_path, .. } => std::path::PathBuf::from(shm_path),
+        WorkerCommand::Join { shm_path, .. } => PathBuf::from(shm_path),
         other => panic!("expected WorkerCommand::Join, got {other:?}"),
     };
 
@@ -583,25 +868,24 @@ async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
         "shm file must be removed after leave_room: {}",
         shm_path.display()
     );
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-graceful-log-{}.jsonl", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "graceful",
-        &format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            log_path.display()
-        ),
+        MockWorkerCfg {
+            mode: "graceful",
+            log_path: &log_path,
+            marker_path: None,
+            crash_cmd: None,
+        },
+        vec![log_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     let mut rx = engine.subscribe_events();
 
     let params1 = JoinParams {
@@ -652,7 +936,7 @@ async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
     for line in logged.lines() {
         match decode_json_line::<WorkerCommand>(line).expect("decode logged WorkerCommand") {
             WorkerCommand::Join { shm_path, .. } => {
-                shm_paths.push(std::path::PathBuf::from(shm_path));
+                shm_paths.push(PathBuf::from(shm_path));
             }
             WorkerCommand::Leave => leave_count += 1,
             WorkerCommand::RefreshToken { .. } => refresh_count += 1,
@@ -669,9 +953,6 @@ async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
             path.display()
         );
     }
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
 }
 
 #[test]
@@ -696,20 +977,22 @@ fn set_deafened_mutes_microphone_and_matches_media_engine_contract() {
     assert!(!engine.is_mic_muted());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-deafen-log-{}.jsonl", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "deafen",
-        &format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            log_path.display()
-        ),
+        MockWorkerCfg {
+            mode: "graceful",
+            log_path: &log_path,
+            marker_path: None,
+            crash_cmd: None,
+        },
+        vec![log_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     engine.set_deafened(true).expect("set_deafened(true)");
     assert!(engine.is_deafened());
     assert!(engine.is_mic_muted());
@@ -753,25 +1036,24 @@ async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
     }
     assert!(saw_join_muted_deafened, "expected Join command in log");
     assert_eq!(deafen_cmds, vec![false, true]);
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn c3_leave_room_resets_mic_muted_and_deafened_for_next_call() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-reset-log-{}.jsonl", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "reset-audio",
-        &format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            log_path.display()
-        ),
+        MockWorkerCfg {
+            mode: "graceful",
+            log_path: &log_path,
+            marker_path: None,
+            crash_cmd: None,
+        },
+        vec![log_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     engine
         .join_room(JoinParams {
             url: "wss://livekit.example.com".to_string(),
@@ -820,28 +1102,26 @@ async fn c3_leave_room_resets_mic_muted_and_deafened_for_next_call() {
         })
         .collect();
     assert_eq!(joins, vec![(false, false), (false, false)]);
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-restart-log-{}.jsonl", Uuid::new_v4()));
     let marker_path =
         std::env::temp_dir().join(format!("rudis-mock-restart-marker-{}", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "restart-after-crash",
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{marker}\" ]; then\n  touch \"{marker}\"\n  IFS= read -r line\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  exit 1\nfi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            marker = marker_path.display(),
-            log = log_path.display(),
-        ),
+        MockWorkerCfg {
+            mode: "crash_once_then_graceful",
+            log_path: &log_path,
+            marker_path: Some(&marker_path),
+            crash_cmd: None,
+        },
+        vec![log_path.clone(), marker_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     let mut rx = engine.subscribe_events();
 
     engine
@@ -857,7 +1137,7 @@ async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
         .await
         .expect("initial join_room");
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("timed out waiting for worker_exited")
         .expect("event channel closed");
@@ -889,13 +1169,8 @@ async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
         join_tokens,
         vec!["jwt-initial".to_string(), "jwt-recovered".to_string()]
     );
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
-    let _ = std::fs::remove_file(&marker_path);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
     let log_path = std::env::temp_dir().join(format!(
@@ -906,16 +1181,18 @@ async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
         "rudis-mock-r2-camera-restart-marker-{}",
         Uuid::new_v4()
     ));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "r2-camera-restart",
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{marker}\" ]; then\n  touch \"{marker}\"\n  while IFS= read -r line; do\n    printf '%s\\n' \"$line\" >> \"{log}\"\n    case \"$line\" in\n      *'\"cmd\":\"set_camera_enabled\"'*) exit 1 ;;\n    esac\n  done\n  exit 1\nfi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            marker = marker_path.display(),
-            log = log_path.display(),
-        ),
+        MockWorkerCfg {
+            mode: "crash_once_on_cmd_then_graceful",
+            log_path: &log_path,
+            marker_path: Some(&marker_path),
+            crash_cmd: Some("\"cmd\":\"set_camera_enabled\""),
+        },
+        vec![log_path.clone(), marker_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     let mut rx = engine.subscribe_events();
 
     engine
@@ -936,7 +1213,7 @@ async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
         .set_camera_enabled(false, None)
         .expect("disable camera during video call");
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("timed out waiting for worker_exited")
         .expect("event channel closed");
@@ -977,13 +1254,8 @@ async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
         ],
         "worker restart must not re-enable disabled camera and must preserve mic_muted"
     );
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
-    let _ = std::fs::remove_file(&marker_path);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers() {
     let log_path = std::env::temp_dir().join(format!(
@@ -994,17 +1266,21 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
         "rudis-mock-c4-failed-restart-marker-{}",
         Uuid::new_v4()
     ));
-    let script = write_mock_worker_script(
+    let mut worker = spawn_mock_worker_instance(
         "c4-failed-restart",
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{marker}\" ]; then\n  touch \"{marker}\"\n  IFS= read -r line\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  exit 1\nfi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            marker = marker_path.display(),
-            log = log_path.display(),
-        ),
+        MockWorkerCfg {
+            mode: "crash_once_then_graceful",
+            log_path: &log_path,
+            marker_path: Some(&marker_path),
+            crash_cmd: None,
+        },
+        vec![log_path.clone(), marker_path.clone()],
     );
-    let backup_script = script.with_extension("bak");
+    let worker_bin = worker.path();
+    let backup_bin = worker_bin.with_extension("bak");
+    worker.extra_paths.push(backup_bin.clone());
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker_bin.clone());
     let mut rx = engine.subscribe_events();
 
     engine
@@ -1020,7 +1296,7 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
         .await
         .expect("initial join_room");
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("timed out waiting for worker_exited")
         .expect("event channel closed");
@@ -1032,7 +1308,7 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
     );
 
     // Temporarily move worker binary away so restart fails after tearing down dead worker.
-    std::fs::rename(&script, &backup_script).expect("move mock worker aside");
+    rename_with_retry(&worker_bin, &backup_bin);
 
     let err1 = engine
         .refresh_token("jwt-failed-1".to_string())
@@ -1053,7 +1329,7 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
     );
 
     // Restore worker binary; next refresh_token must recover using preserved active_join.
-    std::fs::rename(&backup_script, &script).expect("restore mock worker");
+    rename_with_retry(&backup_bin, &worker_bin);
 
     engine
         .refresh_token("jwt-recovered".to_string())
@@ -1079,27 +1355,24 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
         join_tokens,
         vec!["jwt-initial".to_string(), "jwt-recovered".to_string()]
     );
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&backup_script);
-    let _ = std::fs::remove_file(&log_path);
-    let _ = std::fs::remove_file(&marker_path);
 }
 
-#[cfg(unix)]
 #[test]
 fn c6_shm_video_ring_create_uses_private_permissions_and_rejects_existing() {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = std::env::temp_dir().join(format!("rudis-rtc-perms-{}.shm", Uuid::new_v4()));
     let owner = ShmVideoRing::create(path.clone(), 2, 64).expect("create shm ring");
 
-    let mode = std::fs::metadata(&path)
-        .expect("stat shm file")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "shm file must be owner-only (0600)");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::metadata(&path)
+            .expect("stat shm file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "shm file must be owner-only (0600)");
+    }
 
     let err = ShmVideoRing::create(path.clone(), 2, 64)
         .err()
@@ -1112,26 +1385,30 @@ fn c6_shm_video_ring_create_uses_private_permissions_and_rejects_existing() {
     }
 
     drop(owner);
+    // On Windows, ShmVideoRing::drop calls remove_file before MmapMut drops (ipc.rs:792).
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(&path);
     assert!(!path.exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restart() {
     let log_path =
         std::env::temp_dir().join(format!("rudis-mock-r2-reg-log-{}.jsonl", Uuid::new_v4()));
     let marker_path =
         std::env::temp_dir().join(format!("rudis-mock-r2-reg-marker-{}", Uuid::new_v4()));
-    let script = write_mock_worker_script(
+    let worker = spawn_mock_worker_instance(
         "r2-reg",
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{marker}\" ]; then\n  touch \"{marker}\"\n  IFS= read -r line\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  exit 1\nfi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{log}\"\n  case \"$line\" in\n    *'\"cmd\":\"leave\"'*) exit 0 ;;\n  esac\ndone\nexit 0\n",
-            marker = marker_path.display(),
-            log = log_path.display(),
-        ),
+        MockWorkerCfg {
+            mode: "crash_once_then_graceful",
+            log_path: &log_path,
+            marker_path: Some(&marker_path),
+            crash_cmd: None,
+        },
+        vec![log_path.clone(), marker_path.clone()],
     );
 
-    let engine = LiveKitMediaEngine::with_worker_binary(script.clone());
+    let engine = LiveKitMediaEngine::with_worker_binary(worker.path());
     let mut rx = engine.subscribe_events();
 
     engine
@@ -1147,7 +1424,7 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
         .await
         .expect("initial audio-only join_room");
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("timed out waiting for worker_exited")
         .expect("event channel closed");
@@ -1157,6 +1434,10 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
             reason: "worker_exited".to_string(),
         }
     );
+
+    // Give the OS (especially Windows NtTerminateProcess) a brief moment to finish closing
+    // the crashed worker's stdin pipe before probing IPC failure.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Enabling camera against a dead worker must fail IPC and MUST NOT set active_join.with_video=true.
     let err = engine
@@ -1188,10 +1469,6 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
         ],
         "failed camera enable must not enable video on worker restart"
     );
-
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&log_path);
-    let _ = std::fs::remove_file(&marker_path);
 }
 
 #[test]

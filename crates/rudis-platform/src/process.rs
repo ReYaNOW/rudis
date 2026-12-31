@@ -948,10 +948,245 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_background_command_configuration_is_available() {
+    #[cfg(target_os = "windows")]
+    struct TempDirGuard(PathBuf);
+
+    #[cfg(target_os = "windows")]
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", crate::next_operation_id()));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    struct OwnedProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(target_os = "windows")]
+    unsafe impl Send for OwnedProcessHandle {}
+
+    #[cfg(target_os = "windows")]
+    impl OwnedProcessHandle {
+        fn open(pid: u32) -> io::Result<Self> {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            };
+
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+
+        fn wait(&self, timeout_ms: u32) -> u32 {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+            unsafe { WaitForSingleObject(self.0, timeout_ms) }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn write_grandchild_sleeper_script(dir: &Path) {
+        let script = concat!(
+            "$dst = $env:RUDIS_TEST_PID_FILE\r\n",
+            "$tmp = \"$dst.tmp\"\r\n",
+            "[System.IO.File]::WriteAllText($tmp, [string]$PID)\r\n",
+            "Move-Item -LiteralPath $tmp -Destination $dst -Force\r\n",
+            "Start-Sleep -Seconds 30\r\n",
+        );
+        std::fs::write(dir.join("grandchild.ps1"), script).expect("write grandchild.ps1");
+    }
+
+    #[cfg(target_os = "windows")]
+    fn build_grandchild_tree_command(dir: &Path, pid_file: &Path) -> Command {
         let mut command = Command::new("cmd.exe");
-        configure_background_command(&mut command);
+        command
+            .current_dir(dir)
+            .env("RUDIS_TEST_PID_FILE", pid_file)
+            .args([
+                "/C",
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "grandchild.ps1",
+            ]);
+        command
+    }
+
+    #[cfg(target_os = "windows")]
+    fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> Option<u32> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return Some(pid);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_managed_child_drop_kills_descendant_process_tree() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+
+        let root = TempDirGuard::new("rudis-win-job-drop");
+        write_grandchild_sleeper_script(root.path());
+        let pid_file = root.path().join("grandchild.pid");
+
+        let mut command = build_grandchild_tree_command(root.path(), &pid_file);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ManagedChild::spawn(&mut command).expect("spawn managed cmd tree");
+
+        let grandchild_pid = wait_for_pid_file(&pid_file, Duration::from_secs(10))
+            .expect("grandchild process should write its PID within 10s");
+        let grandchild =
+            OwnedProcessHandle::open(grandchild_pid).expect("open grandchild process handle");
+        assert_ne!(
+            grandchild.wait(0),
+            WAIT_OBJECT_0,
+            "grandchild must still be alive before ManagedChild drop"
+        );
+
+        drop(child);
+
+        assert_eq!(
+            grandchild.wait(5_000),
+            WAIT_OBJECT_0,
+            "dropping ManagedChild must kill descendant tree via Windows Job Object"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_managed_command_timeout_and_cancel_kill_tree() {
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+
+        // 1. Short timeout on a sleeping cmd.exe -> ping.exe tree must return TimedOut quickly
+        //    (otherwise the grandchild holding inherited stdout/stderr pipes would block join).
+        let mut timeout_cmd = Command::new("cmd.exe");
+        timeout_cmd.args(["/C", "ping.exe", "-n", "30", "127.0.0.1"]);
+        let started = Instant::now();
+        let error = run_command_output(&mut timeout_cmd, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must terminate descendant ping.exe promptly instead of waiting 29s"
+        );
+
+        // 2. Cancellation via AtomicBool must return Interrupted and terminate the grandchild.
+        let root = TempDirGuard::new("rudis-win-job-cancel");
+        write_grandchild_sleeper_script(root.path());
+        let pid_file = root.path().join("grandchild.pid");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
+        let pid_file_for_thread = pid_file.clone();
+        let trigger = thread::spawn(move || {
+            let handle = wait_for_pid_file(&pid_file_for_thread, Duration::from_secs(10))
+                .map(|pid| OwnedProcessHandle::open(pid).expect("open grandchild handle"));
+            cancel_for_thread.store(true, Ordering::Release);
+            handle
+        });
+
+        let mut cancel_cmd = build_grandchild_tree_command(root.path(), &pid_file);
+        let error =
+            run_command_output_cancelable(&mut cancel_cmd, Duration::from_secs(20), &cancel)
+                .unwrap_err();
+        let grandchild = trigger
+            .join()
+            .expect("cancel helper thread should not panic")
+            .expect("grandchild should write its PID within 10s");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            grandchild.wait(5_000),
+            WAIT_OBJECT_0,
+            "cancelling run_command_output_cancelable must kill descendant tree"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_spawn_detached_with_stdin_receives_eof() {
+        use std::io::Write;
+
+        let root = TempDirGuard::new("rudis-win-detached-eof");
+        let out_file = root.path().join("out.txt");
+        let script = concat!(
+            "@echo off\r\n",
+            "findstr \".\" > out.txt.tmp\r\n",
+            "move /Y out.txt.tmp out.txt >nul\r\n",
+        );
+        std::fs::write(root.path().join("helper.cmd"), script).expect("write helper.cmd");
+
+        let (read_end, mut write_end) = std::io::pipe().expect("create anonymous pipe");
+        let mut command = Command::new("cmd.exe");
+        command.current_dir(root.path()).args(["/C", "helper.cmd"]);
+
+        let pid =
+            spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
+        assert_ne!(pid, 0);
+
+        write_end
+            .write_all(b"rudis-win-eof-marker\r\n")
+            .expect("write marker to detached child stdin");
+        write_end.flush().expect("flush pipe write end");
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !out_file.exists(),
+            "detached child should keep waiting until stdin pipe reaches EOF"
+        );
+
+        drop(write_end);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&out_file)
+                .expect("read marker output after EOF")
+                .trim(),
+            "rudis-win-eof-marker"
+        );
     }
 }

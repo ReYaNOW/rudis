@@ -334,10 +334,20 @@ pub(crate) fn protect_user_secret(bytes: &[u8], purpose: &str) -> std::io::Resul
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let protected =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let protected = if output.cbData == 0 {
+        Vec::new()
+    } else if output.pbData.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DPAPI returned a null output buffer",
+        ));
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
     unsafe {
-        LocalFree(output.pbData.cast());
+        if !output.pbData.is_null() {
+            LocalFree(output.pbData.cast());
+        }
     }
     Ok(protected)
 }
@@ -380,15 +390,25 @@ pub(crate) fn unprotect_user_secret(bytes: &[u8], purpose: &str) -> std::io::Res
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let plain =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let plain = if output.cbData == 0 {
+        Ok(Vec::new())
+    } else if output.pbData.is_null() {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DPAPI returned a null output buffer",
+        ))
+    } else {
+        Ok(unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() })
+    };
     unsafe {
-        LocalFree(output.pbData.cast());
+        if !output.pbData.is_null() {
+            LocalFree(output.pbData.cast());
+        }
         if !description.is_null() {
             LocalFree(description.cast::<core::ffi::c_void>() as HLOCAL);
         }
     }
-    Ok(plain)
+    plain
 }
 
 pub(crate) fn current_process_memory_kb() -> Option<usize> {
@@ -485,5 +505,89 @@ mod tests {
             colorization_argb_to_rgba(0x7f7259af),
             [114.0 / 255.0, 89.0 / 255.0, 175.0 / 255.0, 1.0]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_roundtrip_empty_normal_and_large_secrets() {
+        let empty_protected = protect_user_secret(b"", "rudis:test:dpapi:empty").unwrap();
+        assert!(!empty_protected.is_empty());
+        assert_eq!(
+            unprotect_user_secret(&empty_protected, "rudis:test:dpapi:empty").unwrap(),
+            b""
+        );
+
+        let binary = [
+            0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, b'r', b'u', b'd', b'i', b's',
+        ];
+        let binary_protected = protect_user_secret(&binary, "rudis:test:dpapi:binary").unwrap();
+        assert_ne!(binary_protected.as_slice(), binary.as_slice());
+        assert_eq!(
+            unprotect_user_secret(&binary_protected, "rudis:test:dpapi:binary").unwrap(),
+            binary
+        );
+
+        let large: Vec<u8> = (0..(64 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let large_protected = protect_user_secret(&large, "rudis:test:dpapi:large").unwrap();
+        assert_ne!(large_protected, large);
+        assert_eq!(
+            unprotect_user_secret(&large_protected, "rudis:test:dpapi:large").unwrap(),
+            large
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_rejects_wrong_purpose_and_corrupted_blob() {
+        let secret = b"dpapi-secret-payload";
+        let protected = protect_user_secret(secret, "a").unwrap();
+
+        assert!(unprotect_user_secret(&protected, "b").is_err());
+
+        let mut flipped = protected.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0xff;
+        assert!(unprotect_user_secret(&flipped, "a").is_err());
+
+        let truncated = &protected[..protected.len() / 2];
+        assert!(unprotect_user_secret(truncated, "a").is_err());
+
+        assert!(unprotect_user_secret(b"not-a-valid-dpapi-blob", "a").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_rss_reports_nonzero_memory() {
+        let kb = current_process_memory_kb().expect("Windows process memory must be available");
+        assert!(kb > 0, "expected non-zero working set, got {kb} KiB");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_invariant_lowercase_handles_cyrillic_and_extended_paths() {
+        let upper: Vec<u16> = "ПРИВЕТ МИР ЁЖ".encode_utf16().collect();
+        let lowered = windows_invariant_lowercase(&upper);
+        assert_eq!(String::from_utf16(&lowered).unwrap(), "привет мир ёж");
+
+        let plain = Path::new(r"C:\Тест\Файл.txt");
+        let extended = Path::new(r"\\?\c:\тест\файл.txt");
+        assert_eq!(
+            normalized_path_bytes(plain),
+            normalized_path_bytes(extended)
+        );
+
+        let expected_plain_extended: Vec<u16> = r"\\?\C:\Тест\Файл.txt"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(extended_length_path(plain), expected_plain_extended);
+
+        let expected_already_extended: Vec<u16> = r"\\?\c:\тест\файл.txt"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(extended_length_path(extended), expected_already_extended);
     }
 }

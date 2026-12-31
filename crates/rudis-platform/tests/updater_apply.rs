@@ -660,3 +660,85 @@ fn cleanup_stale_staging_does_not_follow_symlink_updates_dir() {
         "updates symlink itself must remain untouched"
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_cleanup_update_retries_locked_file_and_rejects_junction() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::thread;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let tmp = TempDirGuard::new("rudis-win-cleanup-ntfs");
+    let cache_dir = tmp.path().join("cache");
+    let updates_dir = cache_dir.join("updates");
+    let stage_dir = updates_dir.join("stage-win-retry");
+    let install_dir = tmp.path().join("install");
+    let outside_dir = tmp.path().join("outside");
+
+    fs::create_dir_all(&stage_dir).expect("create stage dir");
+    fs::create_dir_all(&install_dir).expect("create install dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let locked_helper = stage_dir.join("rudis-desktop.exe");
+    fs::write(&locked_helper, make_pe(PE_MACHINE_AMD64)).expect("write staged helper");
+    fs::write(install_dir.join(".rudis-desktop.bak.4242"), b"old-main").expect("write main bak");
+    fs::write(
+        install_dir.join(".rudis-media-worker.bak.4242"),
+        b"old-worker",
+    )
+    .expect("write worker bak");
+    fs::write(
+        install_dir.join("rudis-desktop.exe"),
+        make_pe(PE_MACHINE_AMD64),
+    )
+    .expect("write live desktop exe");
+    fs::write(outside_dir.join("keep.txt"), b"must-survive").expect("write outside sentinel");
+
+    // 1. Reject an NTFS directory junction pointing outside <cache>/updates/.
+    let mut mklink = Command::new("cmd.exe");
+    mklink.current_dir(&updates_dir).args([
+        "/C",
+        "mklink",
+        "/J",
+        "stage-junction",
+        r"..\..\outside",
+    ]);
+    let mklink_out = rudis_platform::run_command_output(&mut mklink, Duration::from_secs(5))
+        .expect("run mklink /J");
+    assert!(
+        mklink_out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink_out.stderr)
+    );
+    let junction_stage = updates_dir.join("stage-junction");
+    let junction_err = run_cleanup_update_in(&cache_dir, Some(&install_dir), &junction_stage)
+        .expect_err("NTFS junction stage_dir must be rejected");
+    assert!(matches!(junction_err, UpdateError::PermissionDenied(_)));
+    assert!(
+        outside_dir.join("keep.txt").exists(),
+        "cleanup must never delete files behind an NTFS junction"
+    );
+    fs::remove_dir(&junction_stage).expect("remove test NTFS junction");
+
+    // 2. Hold a handle without FILE_SHARE_DELETE briefly, then release it so retry succeeds.
+    let lock_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&locked_helper)
+        .expect("lock staged helper without delete share");
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        drop(lock_handle);
+    });
+
+    run_cleanup_update_in(&cache_dir, Some(&install_dir), &stage_dir)
+        .expect("cleanup must retry until transient NTFS lock clears");
+    releaser.join().expect("lock releaser thread should finish");
+
+    assert!(!stage_dir.exists(), "stage_dir must be removed after retry");
+    assert!(!install_dir.join(".rudis-desktop.bak.4242").exists());
+    assert!(!install_dir.join(".rudis-media-worker.bak.4242").exists());
+    assert!(install_dir.join("rudis-desktop.exe").exists());
+}
