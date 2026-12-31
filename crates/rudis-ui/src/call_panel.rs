@@ -11,6 +11,9 @@ use rudis_proto::CallSummaryDto;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::call_panel_screen::{
+    CallSplitterState, clamp_call_panel_height_dp, format_screen_hud_stats,
+};
 use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, draw_button, draw_card, rect_contains, safe_scale, snap_dp,
@@ -185,6 +188,7 @@ impl CallButton {
 pub struct CallPanelState {
     pub collapsed: bool,
     pub volume_popover: Option<VolumePopoverState>,
+    splitter: CallSplitterState,
     hovered_button: Option<CallButton>,
     pressed_button: Option<CallButton>,
     hovered_volume_user: Option<Uuid>,
@@ -210,10 +214,23 @@ impl CallPanelState {
         &self.incoming_layout
     }
 
+    pub fn splitter(&self) -> &CallSplitterState {
+        &self.splitter
+    }
+
+    pub fn splitter_mut(&mut self) -> &mut CallSplitterState {
+        &mut self.splitter
+    }
+
+    pub fn splitter_rect(&self) -> Rect {
+        self.splitter.rect()
+    }
+
     pub fn set_collapsed(&mut self, collapsed: bool) {
         self.collapsed = collapsed;
         if collapsed {
             self.volume_popover = None;
+            self.splitter.clear_hover();
         }
     }
 
@@ -231,8 +248,11 @@ impl CallPanelState {
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
+        self.splitter
+            .sync_from_snapshot(snapshot.settings.call_panel_height_dp);
         let Some(call) = snapshot.active_call.as_ref() else {
             self.volume_popover = None;
+            self.splitter.reset_interaction();
             return;
         };
         if let Some(pop) = self.volume_popover.as_ref()
@@ -253,9 +273,17 @@ impl CallPanelState {
             if self.collapsed {
                 return CALL_HEADER_H;
             }
+            if let Some(custom_h) = self
+                .splitter
+                .custom_height_dp()
+                .or(snapshot.settings.call_panel_height_dp)
+                .filter(|h| h.is_finite() && *h > 0.0)
+            {
+                return clamp_call_panel_height_dp(custom_h, center_h).round();
+            }
             let max_h = (center_h * 0.44).clamp(180.0, 360.0);
             let preferred: f32 = if center_w >= 800.0 { 300.0 } else { 248.0 };
-            return preferred.min(max_h);
+            return clamp_call_panel_height_dp(preferred.min(max_h), center_h).round();
         }
         if active_group_banner_summary(snapshot).is_some() {
             return GROUP_BANNER_H;
@@ -885,6 +913,14 @@ impl CallPanelState {
             header_p.push(
                 &format!("   {rtt} ms · {:.0}% потерь · {transport}", q.loss_pct),
                 TextStyle::sans(12.0, color),
+            );
+        }
+        let screen_active =
+            call.local_screen_share.is_some() || call.participants.iter().any(|p| p.screen_sharing);
+        if screen_active && let Some(screen_hud) = format_screen_hud_stats(q) {
+            header_p.push(
+                &format!("   {screen_hud}"),
+                TextStyle::sans(12.0, palette::ACCENT),
             );
         }
         if snapshot.livekit_degraded {

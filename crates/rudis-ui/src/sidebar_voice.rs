@@ -329,6 +329,7 @@ pub fn render_voice_section(
                 muted: false,
                 deafened: false,
                 camera_on: false,
+                screen_sharing: false,
                 action_badge,
                 hovered,
                 scale: s,
@@ -374,6 +375,11 @@ pub fn render_voice_section(
         } else {
             live_view.map_or(participant.camera_on, |p| p.camera_on)
         };
+        let screen_sharing = if is_self {
+            active_matching.is_some_and(|ac| ac.local_screen_share.is_some())
+        } else {
+            live_view.is_some_and(|p| p.screen_sharing)
+        };
         let name = resolve_participant_name(snapshot, args.chat_id, participant.user_id);
         let spec = ParticipantRowSpec {
             rect: row_rect,
@@ -384,6 +390,7 @@ pub fn render_voice_section(
             muted,
             deafened,
             camera_on,
+            screen_sharing,
             action_badge: if idx == 0 { action_badge } else { None },
             hovered,
             scale: s,
@@ -419,6 +426,7 @@ struct ParticipantRowSpec<'a> {
     muted: bool,
     deafened: bool,
     camera_on: bool,
+    screen_sharing: bool,
     action_badge: Option<&'a str>,
     hovered: bool,
     scale: f32,
@@ -494,6 +502,38 @@ fn draw_participant_row(
 
     let icon_sz = 12.0;
     let icon_y = snap_dp(row.y + (row.h - icon_sz) * 0.5, s);
+    if spec.screen_sharing {
+        let mut lp = Paragraph::new(Wrap::Words);
+        lp.push("LIVE", TextStyle::sans_bold(9.5, palette::TEXT));
+        lp.layout(ts, 44.0, s);
+        let text_w = lp.max_line_width_px() / s;
+        let pill_w = (text_w + 8.0).max(28.0);
+        let pill_h = 15.0;
+        let pill = snap_rect(
+            Rect::new(
+                right_cursor - pill_w,
+                row.y + (row.h - pill_h) * 0.5,
+                pill_w,
+                pill_h,
+            ),
+            s,
+        );
+        list.rounded_rect(pill, [4.0; 4], palette::ERROR);
+        let tx = round_px(pill.x + (pill.w - text_w) * 0.5, s) / s;
+        let ty = round_px(pill.y + (pill.h - lp.height_px() as f32 / s) * 0.5, s) / s;
+        ts.draw_paragraph(list, &lp, tx, ty);
+        right_cursor = pill.x - 4.0;
+
+        let ix = snap_dp(right_cursor - icon_sz, s);
+        ts.draw_icon(
+            list,
+            icons,
+            Icon::Monitor,
+            Rect::new(ix, icon_y, icon_sz, icon_sz),
+            palette::ERROR,
+        );
+        right_cursor = ix - 4.0;
+    }
     if spec.camera_on {
         let ix = snap_dp(right_cursor - icon_sz, s);
         ts.draw_icon(
