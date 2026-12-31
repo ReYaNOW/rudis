@@ -78,36 +78,77 @@ pub(crate) struct LinuxScreenAudio {
     mode: ScreenAudioMode,
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     unavailable_reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    audio_tx: std::sync::mpsc::SyncSender<ScreenAudioPacket>,
-    audio_rx: std::sync::mpsc::Receiver<ScreenAudioPacket>,
+    audio_rx: Option<std::sync::mpsc::Receiver<ScreenAudioPacket>>,
     stream: Option<crate::pulse_linux::screen_audio::PulseScreenAudioStream>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxScreenAudio {
     pub(crate) fn new() -> Self {
-        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(32);
         Self {
             mode: ScreenAudioMode::None,
             active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unavailable_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            audio_tx,
-            audio_rx,
+            audio_rx: None,
             stream: None,
         }
     }
 
-    pub(crate) fn apply_mode(&mut self, mode: ScreenAudioMode) -> bool {
-        use std::sync::atomic::Ordering;
-
-        // Tear down any previous monitor stream first.
+    fn reset_for_mode(&mut self, mode: ScreenAudioMode) {
+        // Tear down any previous monitor stream and drop queued packets first.
         self.stream = None;
-        self.active.store(false, Ordering::Release);
-        self.mode = mode.clone();
+        self.audio_rx = None;
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.mode = mode;
 
         if let Ok(mut g) = self.unavailable_reason.lock() {
             *g = None;
         }
+    }
+
+    fn activate_stream<F>(&mut self, error_prefix: &str, start: F) -> bool
+    where
+        F: FnOnce(
+            std::sync::mpsc::SyncSender<ScreenAudioPacket>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        ) -> Result<
+            Option<crate::pulse_linux::screen_audio::PulseScreenAudioStream>,
+            String,
+        >,
+    {
+        use std::sync::atomic::Ordering;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        // Mark active before starting the backend so an early `on_unavailable` callback
+        // firing during stream setup is never overwritten back to `true`.
+        self.active.store(true, Ordering::Release);
+        let active_flag = std::sync::Arc::clone(&self.active);
+        let reason_slot = std::sync::Arc::clone(&self.unavailable_reason);
+
+        match start(tx, active_flag, reason_slot) {
+            Ok(stream) => {
+                if self.active.load(Ordering::Acquire) {
+                    self.stream = stream;
+                    self.audio_rx = Some(rx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                self.active.store(false, Ordering::Release);
+                if let Ok(mut g) = self.unavailable_reason.lock() {
+                    *g = Some(format!("{error_prefix}: {err}"));
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn apply_mode(&mut self, mode: ScreenAudioMode) -> bool {
+        self.reset_for_mode(mode.clone());
 
         match mode {
             ScreenAudioMode::None => false,
@@ -135,14 +176,44 @@ impl LinuxScreenAudio {
                     return false;
                 };
 
-                let tx = self.audio_tx.clone();
-                let mut accum = Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
-                let active_flag = std::sync::Arc::clone(&self.active);
-                let reason_slot = std::sync::Arc::clone(&self.unavailable_reason);
+                // Privacy invariant: NEVER fall back to System `.monitor` on Application failure.
+                self.activate_stream(
+                    "Изоляция звука приложения недоступна",
+                    |tx, active_flag, reason_slot| {
+                        use std::sync::atomic::Ordering;
 
-                match crate::pulse_linux::screen_audio::start_sink_input_monitor(
-                    idx,
-                    move |mono| {
+                        let mut accum =
+                            Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
+                        crate::pulse_linux::screen_audio::start_sink_input_monitor(
+                            idx,
+                            move |mono| {
+                                accum.extend_from_slice(mono);
+                                while accum.len() >= crate::audio::FRAME_SAMPLES_10MS {
+                                    let samples: Vec<i16> =
+                                        accum.drain(..crate::audio::FRAME_SAMPLES_10MS).collect();
+                                    let _ = tx.try_send(ScreenAudioPacket {
+                                        samples,
+                                        sample_rate: crate::audio::TARGET_SAMPLE_RATE,
+                                    });
+                                }
+                            },
+                            move |reason| {
+                                active_flag.store(false, Ordering::Release);
+                                if let Ok(mut g) = reason_slot.lock() {
+                                    *g = Some(reason);
+                                }
+                            },
+                        )
+                        .map(Some)
+                        .map_err(|err| err.to_string())
+                    },
+                )
+            }
+            ScreenAudioMode::System => self.activate_stream(
+                "Захват системного звука недоступен",
+                |tx, _active_flag, _reason_slot| {
+                    let mut accum = Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
+                    crate::pulse_linux::screen_audio::start_default_sink_monitor(move |mono| {
                         accum.extend_from_slice(mono);
                         while accum.len() >= crate::audio::FRAME_SAMPLES_10MS {
                             let samples: Vec<i16> =
@@ -152,55 +223,11 @@ impl LinuxScreenAudio {
                                 sample_rate: crate::audio::TARGET_SAMPLE_RATE,
                             });
                         }
-                    },
-                    move |reason| {
-                        active_flag.store(false, Ordering::Release);
-                        if let Ok(mut g) = reason_slot.lock() {
-                            *g = Some(reason);
-                        }
-                    },
-                ) {
-                    Ok(stream) => {
-                        self.stream = Some(stream);
-                        self.active.store(true, Ordering::Release);
-                        true
-                    }
-                    Err(err) => {
-                        // Privacy invariant: NEVER fall back to System `.monitor` on Application failure.
-                        if let Ok(mut g) = self.unavailable_reason.lock() {
-                            *g = Some(format!("Изоляция звука приложения недоступна: {err}"));
-                        }
-                        false
-                    }
-                }
-            }
-            ScreenAudioMode::System => {
-                let tx = self.audio_tx.clone();
-                let mut accum = Vec::<i16>::with_capacity(crate::audio::FRAME_SAMPLES_10MS * 2);
-                match crate::pulse_linux::screen_audio::start_default_sink_monitor(move |mono| {
-                    accum.extend_from_slice(mono);
-                    while accum.len() >= crate::audio::FRAME_SAMPLES_10MS {
-                        let samples: Vec<i16> =
-                            accum.drain(..crate::audio::FRAME_SAMPLES_10MS).collect();
-                        let _ = tx.try_send(ScreenAudioPacket {
-                            samples,
-                            sample_rate: crate::audio::TARGET_SAMPLE_RATE,
-                        });
-                    }
-                }) {
-                    Ok(stream) => {
-                        self.stream = Some(stream);
-                        self.active.store(true, Ordering::Release);
-                        true
-                    }
-                    Err(err) => {
-                        if let Ok(mut g) = self.unavailable_reason.lock() {
-                            *g = Some(format!("Захват системного звука недоступен: {err}"));
-                        }
-                        false
-                    }
-                }
-            }
+                    })
+                    .map(Some)
+                    .map_err(|err| err.to_string())
+                },
+            ),
         }
     }
 
@@ -222,13 +249,29 @@ impl LinuxScreenAudio {
                 .unwrap_or_else(|| "Звук экрана недоступен".to_string());
             return Err(ScreenCaptureError::AudioUnavailable(reason));
         }
-        match self.audio_rx.recv_timeout(timeout) {
+        let Some(rx) = self.audio_rx.as_ref() else {
+            self.active.store(false, Ordering::Release);
+            let reason = self
+                .unavailable_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Поток захвата звука экрана закрыт".to_string());
+            return Err(ScreenCaptureError::AudioUnavailable(reason));
+        };
+        match rx.recv_timeout(timeout) {
             Ok(pkt) => Ok(Some(pkt)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(ScreenCaptureError::AudioUnavailable(
-                    "Поток захвата звука экрана закрыт".to_string(),
-                ))
+                self.active.store(false, Ordering::Release);
+                self.audio_rx = None;
+                let reason = self
+                    .unavailable_reason
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Поток захвата звука экрана закрыт".to_string());
+                Err(ScreenCaptureError::AudioUnavailable(reason))
             }
         }
     }
@@ -243,6 +286,7 @@ impl LinuxScreenAudio {
 
     pub(crate) fn stop(&mut self) {
         self.stream = None;
+        self.audio_rx = None;
         self.active
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -1294,5 +1338,94 @@ mod tests {
             session.next_video_frame(Duration::from_millis(10)),
             Err(ScreenCaptureError::SourceClosed(_))
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_screen_audio_mode_switch_clears_queue_and_preserves_early_unavailable() {
+        use std::sync::atomic::Ordering;
+
+        let mut audio = LinuxScreenAudio::new();
+
+        // 1. Enqueue stale System packets, then switch to Application: old queue must be dropped.
+        let mut sys_tx_hold = None;
+        audio.reset_for_mode(ScreenAudioMode::System);
+        assert!(audio.activate_stream("sys", |tx, _, _| {
+            tx.try_send(ScreenAudioPacket {
+                samples: vec![111; 4],
+                sample_rate: 48_000,
+            })
+            .expect("send system packet");
+            sys_tx_hold = Some(tx);
+            Ok(None)
+        }));
+
+        let mut app_tx_hold = None;
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:7".to_string()),
+            label: None,
+        });
+        assert!(audio.activate_stream("app", |tx, _, _| {
+            tx.try_send(ScreenAudioPacket {
+                samples: vec![222; 4],
+                sample_rate: 48_000,
+            })
+            .expect("send app packet");
+            app_tx_hold = Some(tx);
+            Ok(None)
+        }));
+        drop(sys_tx_hold);
+
+        let pkt = audio
+            .next_audio_packet(Duration::from_millis(10))
+            .expect("app packet ok")
+            .expect("app packet some");
+        assert_eq!(pkt.samples, vec![222; 4]);
+
+        // 2. Dropping the callback sender makes `next_audio_packet` observe `Disconnected`.
+        drop(app_tx_hold);
+        assert!(matches!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(_))
+        ));
+        assert!(!audio.is_audio_active());
+
+        // 3. Early `on_unavailable` during stream setup must not be overwritten by `active = true`.
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:8".to_string()),
+            label: None,
+        });
+        let started = audio.activate_stream("app", |_tx, active_flag, reason_slot| {
+            active_flag.store(false, Ordering::Release);
+            *reason_slot.lock().expect("reason lock") =
+                Some("Поток приложения завершился при старте".to_string());
+            Ok(None)
+        });
+        assert!(!started);
+        assert!(!audio.is_audio_active());
+        assert_eq!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(
+                "Поток приложения завершился при старте".to_string()
+            ))
+        );
+
+        // 4. Backend `Err` resets `active` back to `false` and records the error reason.
+        audio.reset_for_mode(ScreenAudioMode::Application {
+            pid: Some(42),
+            stream_id: Some("sink-input:9".to_string()),
+            label: None,
+        });
+        let failed = audio.activate_stream("app", |_tx, _, _| Err("denied".to_string()));
+        assert!(!failed);
+        assert!(!audio.is_audio_active());
+        assert_eq!(
+            audio.next_audio_packet(Duration::from_millis(10)),
+            Err(ScreenCaptureError::AudioUnavailable(
+                "app: denied".to_string()
+            ))
+        );
     }
 }

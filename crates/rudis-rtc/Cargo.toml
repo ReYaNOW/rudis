@@ -16,6 +16,12 @@ worker = [
     "dep:ashpd",
     "dep:pipewire",
     "dep:x11rb",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-core-media",
+    "dep:objc2-core-video",
+    "dep:block2",
+    "dep:dispatch2",
     "dep:objc2-screen-capture-kit",
 ]
 
@@ -58,4 +64,10 @@ pipewire = { workspace = true, optional = true }
 x11rb = { workspace = true, optional = true, features = ["shm", "composite", "randr"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-core-media = { workspace = true, optional = true }
+objc2-core-video = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, optional = true }

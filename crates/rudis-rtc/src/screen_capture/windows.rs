@@ -5,7 +5,7 @@
 //! platforms so unit tests can verify the strict privacy invariant (no silent fallback from
 //! `Application` to `System`).
 
-use rudis_core::traits::ScreenAudioMode;
+use rudis_core::traits::{ScreenAudioMode, ScreenFrameRate};
 
 /// Minimum Windows build supporting WASAPI process-tree loopback (`ActivateAudioInterfaceAsync`
 /// with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` — Windows 10 Server 2022 / Windows 11).
@@ -77,6 +77,34 @@ pub fn resolve_windows_audio_plan(
     }
 }
 
+/// Convert [`ScreenFrameRate`] to its numeric frames-per-second target.
+#[must_use]
+pub fn screen_frame_rate_fps(fps: ScreenFrameRate) -> u32 {
+    match fps {
+        ScreenFrameRate::Fps30 => 30,
+        ScreenFrameRate::Fps60 => 60,
+    }
+}
+
+/// Decide whether a captured frame at `now_us` should be accepted for `target_fps` given the
+/// previously emitted frame timestamp `last_emitted_us`.
+///
+/// Frames arriving earlier than `1_000_000 / target_fps` microseconds after `last_emitted_us` are
+/// dropped so WGC can stay at a low capture interval while supporting dynamic `30 <-> 60 FPS`
+/// pacing. The first frame (`last_emitted_us == None`) is always accepted.
+#[must_use]
+pub fn should_accept_paced_frame(
+    last_emitted_us: Option<i64>,
+    now_us: i64,
+    target_fps: u32,
+) -> bool {
+    let Some(prev_us) = last_emitted_us else {
+        return true;
+    };
+    let min_interval_us = 1_000_000_i64 / i64::from(target_fps.max(1));
+    now_us.saturating_sub(prev_us) >= min_interval_us
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::{BTreeMap, VecDeque};
@@ -92,10 +120,10 @@ mod imp {
         ScreenResolution, ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind,
     };
     use wasapi::{
-        AudioClient, Direction, SampleType, ShareMode, StreamMode, WaveFormat, get_default_device,
-        initialize_mta,
+        AudioClient, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
+        get_default_device, initialize_mta,
     };
-    use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+    use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
     use windows_capture::graphics_capture_api::InternalCaptureControl;
     use windows_capture::monitor::Monitor;
@@ -114,7 +142,10 @@ mod imp {
         IsWindowVisible,
     };
 
-    use super::{WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, WindowsAudioPlan, resolve_windows_audio_plan};
+    use super::{
+        WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, WindowsAudioPlan, resolve_windows_audio_plan,
+        screen_frame_rate_fps, should_accept_paced_frame,
+    };
     use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
     use crate::screen_capture::{
         CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
@@ -302,11 +333,12 @@ mod imp {
         cond: Condvar,
         max_w: AtomicU32,
         max_h: AtomicU32,
+        target_fps: AtomicU32,
         stopped: AtomicBool,
     }
 
     impl SharedVideoState {
-        fn new(max_w: u32, max_h: u32) -> Self {
+        fn new(max_w: u32, max_h: u32, target_fps: u32) -> Self {
             Self {
                 slot: Mutex::new(VideoSlot {
                     latest: None,
@@ -315,6 +347,7 @@ mod imp {
                 cond: Condvar::new(),
                 max_w: AtomicU32::new(max_w),
                 max_h: AtomicU32::new(max_h),
+                target_fps: AtomicU32::new(target_fps),
                 stopped: AtomicBool::new(false),
             }
         }
@@ -337,6 +370,9 @@ mod imp {
         }
     }
 
+    type WgcError = Box<dyn std::error::Error + Send + Sync>;
+    type WgcCaptureControl = CaptureControl<WgcHandler, WgcError>;
+
     struct WgcFlags {
         video_state: Arc<SharedVideoState>,
         is_window: bool,
@@ -347,11 +383,12 @@ mod imp {
         is_window: bool,
         scaled_scratch: Vec<u8>,
         started_at: Instant,
+        last_emitted_us: Option<i64>,
     }
 
     impl GraphicsCaptureApiHandler for WgcHandler {
         type Flags = WgcFlags;
-        type Error = Box<dyn std::error::Error + Send + Sync>;
+        type Error = WgcError;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             Ok(Self {
@@ -359,6 +396,7 @@ mod imp {
                 is_window: ctx.flags.is_window,
                 scaled_scratch: Vec::new(),
                 started_at: Instant::now(),
+                last_emitted_us: None,
             })
         }
 
@@ -371,17 +409,36 @@ mod imp {
                 capture_control.stop();
                 return Ok(());
             }
+            let timestamp_us =
+                i64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(i64::MAX);
+            let target_fps = self.video_state.target_fps.load(Ordering::Acquire);
+            if !should_accept_paced_frame(self.last_emitted_us, timestamp_us, target_fps) {
+                return Ok(());
+            }
             let width = frame.width();
             let height = frame.height();
-            let mut buf = frame.buffer()?;
-            let raw = buf.as_nopadding_buffer()?;
+            let mut buf = match frame.buffer() {
+                Ok(buf) => buf,
+                Err(err) => {
+                    self.video_state
+                        .mark_closed(format!("Ошибка захвата кадра WGC: {err}"));
+                    return Err(Box::new(err));
+                }
+            };
+            let raw = match buf.as_nopadding_buffer() {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.video_state
+                        .mark_closed(format!("Ошибка чтения буфера кадра WGC: {err}"));
+                    return Err(Box::new(err));
+                }
+            };
             let max_w = self.video_state.max_w.load(Ordering::Acquire);
             let max_h = self.video_state.max_h.load(Ordering::Acquire);
             if let Some((out_w, out_h)) =
                 scale_rgba_fit(raw, width, height, max_w, max_h, &mut self.scaled_scratch)
             {
-                let timestamp_us =
-                    i64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(i64::MAX);
+                self.last_emitted_us = Some(timestamp_us);
                 self.video_state.push_frame(CapturedVideoFrame {
                     width: out_w,
                     height: out_h,
@@ -401,6 +458,35 @@ mod imp {
             self.video_state.mark_closed(reason);
             Ok(())
         }
+    }
+
+    impl Drop for WgcHandler {
+        fn drop(&mut self) {
+            let reason = if self.is_window {
+                "Окно закрыто".to_string()
+            } else {
+                "Источник экрана закрыт".to_string()
+            };
+            self.video_state.mark_closed(reason);
+        }
+    }
+
+    fn wasapi_stream_mode() -> StreamMode {
+        StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 200_000, // 20 ms
+        }
+    }
+
+    fn is_device_invalidated(err: &WasapiError) -> bool {
+        matches!(err, WasapiError::Windows(e) if e.code().0 == 0x8889_0004_u32 as i32)
+    }
+
+    fn open_system_render_loopback(wave_format: &WaveFormat) -> Result<AudioClient, WasapiError> {
+        let device = get_default_device(&Direction::Render)?;
+        let mut client = device.get_iaudioclient()?;
+        client.initialize_client(wave_format, Direction::Capture, wasapi_stream_mode(), None)?;
+        Ok(client)
     }
 
     struct WasapiAudioWorker {
@@ -454,12 +540,9 @@ mod imp {
                         2,
                         None,
                     );
-                    let stream_mode = StreamMode::EventsShared {
-                        autoconvert: true,
-                        buffer_duration_hns: 200_000, // 20 ms
-                    };
 
                     let mut client_opt: Option<AudioClient> = None;
+                    let mut is_render_loopback = false;
                     let self_pid = std::process::id();
 
                     match &mode {
@@ -484,12 +567,15 @@ mod imp {
                                 let _ = ready_tx.send(());
                                 return;
                             };
-                            match AudioClient::new_application_loopback_client(target_pid, true) {
+                            match AudioClient::new_application_loopback_client(target_pid, true)
+                                .join()
+                            {
                                 Ok(mut client) => {
                                     if let Err(err) = client.initialize_client(
                                         &wave_format,
-                                        &Direction::Capture,
-                                        &stream_mode,
+                                        Direction::Capture,
+                                        wasapi_stream_mode(),
+                                        None,
                                     ) {
                                         // Privacy invariant: NEVER fall back to System on Application failure.
                                         if let Ok(mut g) = unavail.lock() {
@@ -517,26 +603,18 @@ mod imp {
                         ScreenAudioMode::System => {
                             // Prefer exclude-self-PID process loopback to prevent call audio echo.
                             if let Ok(mut client) =
-                                AudioClient::new_application_loopback_client(self_pid, false)
+                                AudioClient::new_application_loopback_client(self_pid, false).join()
                                 && client
                                     .initialize_client(
                                         &wave_format,
-                                        &Direction::Capture,
-                                        &stream_mode,
+                                        Direction::Capture,
+                                        wasapi_stream_mode(),
+                                        None,
                                     )
                                     .is_ok()
                             {
                                 client_opt = Some(client);
-                            } else if let Ok(device) = get_default_device(&Direction::Render)
-                                && let Ok(mut client) = device.get_iaudioclient()
-                                && client
-                                    .initialize_client(
-                                        &wave_format,
-                                        &Direction::Capture,
-                                        &stream_mode,
-                                    )
-                                    .is_ok()
-                            {
+                            } else if let Ok(client) = open_system_render_loopback(&wave_format) {
                                 // Fallback only for explicit `System` selection on Windows < 20348.
                                 if let Ok(mut g) = unavail.lock() {
                                     *g = Some(
@@ -544,6 +622,7 @@ mod imp {
                                             .to_string(),
                                     );
                                 }
+                                is_render_loopback = true;
                                 client_opt = Some(client);
                             } else {
                                 if let Ok(mut g) = unavail.lock() {
@@ -555,82 +634,146 @@ mod imp {
                         }
                     }
 
-                    let Some(client) = client_opt else {
+                    let Some(mut client) = client_opt else {
                         let _ = ready_tx.send(());
                         return;
                     };
-                    let Ok(event_handle) = client.set_get_eventhandle() else {
-                        if let Ok(mut g) = unavail.lock() {
-                            *g = Some("WASAPI event handle unavailable".to_string());
-                        }
-                        let _ = ready_tx.send(());
-                        return;
-                    };
-                    let Ok(capture_client) = client.get_audiocaptureclient() else {
-                        if let Ok(mut g) = unavail.lock() {
-                            *g = Some("WASAPI capture client unavailable".to_string());
-                        }
-                        let _ = ready_tx.send(());
-                        return;
-                    };
-                    if let Err(err) = client.start_stream() {
-                        if let Ok(mut g) = unavail.lock() {
-                            *g = Some(format!("WASAPI start_stream failed: {err}"));
-                        }
-                        let _ = ready_tx.send(());
-                        return;
-                    }
 
-                    act.store(true, Ordering::Release);
-                    let _ = ready_tx.send(());
-
+                    let mut ready_tx = Some(ready_tx);
                     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(8192);
                     let mut stereo_scratch: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS * 2);
                     let mut mono_scratch: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS);
                     let mut mono_accum: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS * 2);
 
-                    while !sf.load(Ordering::Acquire) {
-                        let _ = event_handle.wait_for_event(50);
-                        if sf.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if capture_client.read_from_device_to_deque(&mut byte_queue).is_err() {
+                    loop {
+                        let Ok(event_handle) = client.set_get_eventhandle() else {
                             act.store(false, Ordering::Release);
                             if let Ok(mut g) = unavail.lock() {
-                                *g = Some("Поток захвата звука WASAPI прерван".to_string());
+                                *g = Some("WASAPI event handle unavailable".to_string());
+                            }
+                            if let Some(rtx) = ready_tx.take() {
+                                let _ = rtx.send(());
+                            }
+                            break;
+                        };
+                        let Ok(capture_client) = client.get_audiocaptureclient() else {
+                            act.store(false, Ordering::Release);
+                            if let Ok(mut g) = unavail.lock() {
+                                *g = Some("WASAPI capture client unavailable".to_string());
+                            }
+                            if let Some(rtx) = ready_tx.take() {
+                                let _ = rtx.send(());
+                            }
+                            break;
+                        };
+                        if let Err(err) = client.start_stream() {
+                            act.store(false, Ordering::Release);
+                            if let Ok(mut g) = unavail.lock() {
+                                *g = Some(format!("WASAPI start_stream failed: {err}"));
+                            }
+                            if let Some(rtx) = ready_tx.take() {
+                                let _ = rtx.send(());
                             }
                             break;
                         }
-                        let full_frames = byte_queue.len() / 4;
-                        if full_frames == 0 {
-                            continue;
+
+                        act.store(true, Ordering::Release);
+                        if let Some(rtx) = ready_tx.take() {
+                            let _ = rtx.send(());
                         }
-                        stereo_scratch.clear();
-                        for _ in 0..full_frames {
-                            let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
-                                byte_queue.pop_front(),
-                                byte_queue.pop_front(),
-                                byte_queue.pop_front(),
-                                byte_queue.pop_front(),
-                            ) else {
+
+                        let mut need_reopen = false;
+                        while !sf.load(Ordering::Acquire) {
+                            if let Err(err) = event_handle.wait_for_event(50)
+                                && is_device_invalidated(&err)
+                                && is_render_loopback
+                            {
+                                need_reopen = true;
                                 break;
-                            };
-                            stereo_scratch.push(i16::from_le_bytes([b0, b1]));
-                            stereo_scratch.push(i16::from_le_bytes([b2, b3]));
+                            }
+                            if sf.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(err) =
+                                capture_client.read_from_device_to_deque(&mut byte_queue)
+                            {
+                                if is_device_invalidated(&err) && is_render_loopback {
+                                    need_reopen = true;
+                                    break;
+                                }
+                                act.store(false, Ordering::Release);
+                                if let Ok(mut g) = unavail.lock() {
+                                    *g = Some("Поток захвата звука WASAPI прерван".to_string());
+                                }
+                                break;
+                            }
+                            let full_frames = byte_queue.len() / 4;
+                            if full_frames == 0 {
+                                continue;
+                            }
+                            stereo_scratch.clear();
+                            for _ in 0..full_frames {
+                                let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+                                    byte_queue.pop_front(),
+                                    byte_queue.pop_front(),
+                                    byte_queue.pop_front(),
+                                    byte_queue.pop_front(),
+                                ) else {
+                                    break;
+                                };
+                                stereo_scratch.push(i16::from_le_bytes([b0, b1]));
+                                stereo_scratch.push(i16::from_le_bytes([b2, b3]));
+                            }
+                            downmix_stereo_to_mono_i16(&stereo_scratch, &mut mono_scratch);
+                            mono_accum.extend_from_slice(&mono_scratch);
+                            while mono_accum.len() >= FRAME_SAMPLES_10MS {
+                                let samples: Vec<i16> =
+                                    mono_accum.drain(..FRAME_SAMPLES_10MS).collect();
+                                let _ = tx.try_send(ScreenAudioPacket {
+                                    samples,
+                                    sample_rate: TARGET_SAMPLE_RATE,
+                                });
+                            }
                         }
-                        downmix_stereo_to_mono_i16(&stereo_scratch, &mut mono_scratch);
-                        mono_accum.extend_from_slice(&mono_scratch);
-                        while mono_accum.len() >= FRAME_SAMPLES_10MS {
-                            let samples: Vec<i16> =
-                                mono_accum.drain(..FRAME_SAMPLES_10MS).collect();
-                            let _ = tx.try_send(ScreenAudioPacket {
-                                samples,
-                                sample_rate: TARGET_SAMPLE_RATE,
-                            });
+
+                        let _ = client.stop_stream();
+                        if !need_reopen || sf.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        // Reopen default render device after AUDCLNT_E_DEVICE_INVALIDATED on
+                        // Windows < 20348 System render-device loopback, with bounded backoff.
+                        byte_queue.clear();
+                        mono_accum.clear();
+                        let mut reopened: Option<AudioClient> = None;
+                        for _ in 0..10 {
+                            for _ in 0..4 {
+                                if sf.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            if sf.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Ok(new_client) = open_system_render_loopback(&wave_format) {
+                                reopened = Some(new_client);
+                                break;
+                            }
+                        }
+                        if let Some(new_client) = reopened {
+                            client = new_client;
+                        } else {
+                            act.store(false, Ordering::Release);
+                            if let Ok(mut g) = unavail.lock() {
+                                *g = Some(
+                                    "Не удалось переоткрыть устройство вывода WASAPI".to_string(),
+                                );
+                            }
+                            break;
                         }
                     }
 
-                    let _ = client.stop_stream();
                     act.store(false, Ordering::Release);
                 })
                 .ok();
@@ -664,7 +807,7 @@ mod imp {
     pub struct WindowsScreenCapture {
         source_id: String,
         video_state: Arc<SharedVideoState>,
-        wgc_thread: Option<JoinHandle<()>>,
+        wgc_control: Option<WgcCaptureControl>,
         audio_mode: ScreenAudioMode,
         audio: Option<WasapiAudioWorker>,
     }
@@ -673,16 +816,16 @@ mod imp {
         /// Open a Windows WGC + WASAPI screen-capture session for `config`.
         pub fn open(config: &ScreenShareConfig) -> Result<Self, MediaEngineError> {
             let (max_w, max_h) = target_bounding_box(config.resolution);
-            let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
-            let min_interval = match config.fps {
-                ScreenFrameRate::Fps30 => Duration::from_millis(33),
-                ScreenFrameRate::Fps60 => Duration::from_millis(16),
-            };
+            let target_fps = screen_frame_rate_fps(config.fps);
+            let video_state = Arc::new(SharedVideoState::new(max_w, max_h, target_fps));
+            // Keep WGC at 16 ms (~60 FPS) so `update_video_params` can switch `30 <-> 60 FPS`
+            // dynamically via `SharedVideoState::target_fps` without restarting the session.
+            let min_interval = MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16));
 
             let vs_clone = Arc::clone(&video_state);
             let source_id = config.source_id.clone();
 
-            let wgc_thread = if let Some(rest) = source_id.strip_prefix(WIN_MONITOR_PREFIX) {
+            let wgc_control = if let Some(rest) = source_id.strip_prefix(WIN_MONITOR_PREFIX) {
                 let raw = rest.parse::<isize>().map_err(|_| {
                     MediaEngineError::InvalidArgument(format!("invalid monitor id: {source_id}"))
                 })?;
@@ -692,7 +835,7 @@ mod imp {
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::Default,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(min_interval),
+                    min_interval,
                     DirtyRegionSettings::Default,
                     ColorFormat::Rgba8,
                     WgcFlags {
@@ -700,18 +843,12 @@ mod imp {
                         is_window: false,
                     },
                 );
-                thread::Builder::new()
-                    .name("rudis-wgc-monitor".to_string())
-                    .spawn(move || {
-                        if let Err(err) = WgcHandler::start(settings) {
-                            tracing::warn!(error = %err, "WGC monitor capture ended with error");
-                        }
-                    })
-                    .map_err(|err| {
-                        MediaEngineError::OperationFailed(format!(
-                            "failed to spawn WGC thread: {err}"
-                        ))
-                    })?
+                WgcHandler::start_free_threaded(settings).map_err(|err| {
+                    video_state.mark_closed(format!("Не удалось запустить захват монитора: {err}"));
+                    MediaEngineError::OperationFailed(format!(
+                        "failed to start WGC monitor capture: {err}"
+                    ))
+                })?
             } else if let Some(rest) = source_id.strip_prefix(WIN_WINDOW_PREFIX) {
                 let raw = rest.parse::<isize>().map_err(|_| {
                     MediaEngineError::InvalidArgument(format!("invalid window id: {source_id}"))
@@ -722,7 +859,7 @@ mod imp {
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::Default,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(min_interval),
+                    min_interval,
                     DirtyRegionSettings::Default,
                     ColorFormat::Rgba8,
                     WgcFlags {
@@ -730,18 +867,12 @@ mod imp {
                         is_window: true,
                     },
                 );
-                thread::Builder::new()
-                    .name("rudis-wgc-window".to_string())
-                    .spawn(move || {
-                        if let Err(err) = WgcHandler::start(settings) {
-                            tracing::warn!(error = %err, "WGC window capture ended with error");
-                        }
-                    })
-                    .map_err(|err| {
-                        MediaEngineError::OperationFailed(format!(
-                            "failed to spawn WGC thread: {err}"
-                        ))
-                    })?
+                WgcHandler::start_free_threaded(settings).map_err(|err| {
+                    video_state.mark_closed(format!("Не удалось запустить захват окна: {err}"));
+                    MediaEngineError::OperationFailed(format!(
+                        "failed to start WGC window capture: {err}"
+                    ))
+                })?
             } else {
                 return Err(MediaEngineError::InvalidArgument(format!(
                     "unsupported Windows screen source id: {source_id}"
@@ -757,7 +888,7 @@ mod imp {
             Ok(Self {
                 source_id,
                 video_state,
-                wgc_thread: Some(wgc_thread),
+                wgc_control: Some(wgc_control),
                 audio_mode: config.audio_mode.clone(),
                 audio,
             })
@@ -790,6 +921,16 @@ mod imp {
             if let Some(reason) = &guard.closed_reason {
                 return Err(ScreenCaptureError::SourceClosed(reason.clone()));
             }
+            if self
+                .wgc_control
+                .as_ref()
+                .is_some_and(CaptureControl::is_finished)
+            {
+                let reason = "Источник экрана закрыт".to_string();
+                guard.closed_reason = Some(reason.clone());
+                self.video_state.stopped.store(true, Ordering::Release);
+                return Err(ScreenCaptureError::SourceClosed(reason));
+            }
             let Ok((mut guard, _)) = self.video_state.cond.wait_timeout(guard, timeout) else {
                 return Err(ScreenCaptureError::Failed(
                     "WGC video condvar wait failed".to_string(),
@@ -800,6 +941,16 @@ mod imp {
             }
             if let Some(reason) = &guard.closed_reason {
                 return Err(ScreenCaptureError::SourceClosed(reason.clone()));
+            }
+            if self
+                .wgc_control
+                .as_ref()
+                .is_some_and(CaptureControl::is_finished)
+            {
+                let reason = "Источник экрана закрыт".to_string();
+                guard.closed_reason = Some(reason.clone());
+                self.video_state.stopped.store(true, Ordering::Release);
+                return Err(ScreenCaptureError::SourceClosed(reason));
             }
             Ok(None)
         }
@@ -849,12 +1000,15 @@ mod imp {
         fn update_video_params(
             &mut self,
             resolution: ScreenResolution,
-            _fps: ScreenFrameRate,
+            fps: ScreenFrameRate,
             _content_type: ScreenContentType,
         ) -> Result<(), MediaEngineError> {
             let (max_w, max_h) = target_bounding_box(resolution);
             self.video_state.max_w.store(max_w, Ordering::Release);
             self.video_state.max_h.store(max_h, Ordering::Release);
+            self.video_state
+                .target_fps
+                .store(screen_frame_rate_fps(fps), Ordering::Release);
             Ok(())
         }
 
@@ -881,8 +1035,8 @@ mod imp {
             if let Some(mut audio) = self.audio.take() {
                 audio.stop();
             }
-            if let Some(handle) = self.wgc_thread.take() {
-                let _ = handle.join();
+            if let Some(control) = self.wgc_control.take() {
+                let _ = control.stop();
             }
         }
     }
@@ -890,3 +1044,43 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{WindowsScreenCapture, list_audio_app_sources, list_video_sources};
+
+#[cfg(test)]
+mod tests {
+    use rudis_core::traits::ScreenFrameRate;
+
+    use super::{screen_frame_rate_fps, should_accept_paced_frame};
+
+    #[test]
+    fn dynamic_fps_pacing_switches_30_to_60_to_30() {
+        let mut target_fps = screen_frame_rate_fps(ScreenFrameRate::Fps30);
+        assert_eq!(target_fps, 30);
+
+        let mut last_emitted_us: Option<i64> = None;
+        let mut accept = |ts_us: i64, fps: u32| -> bool {
+            let ok = should_accept_paced_frame(last_emitted_us, ts_us, fps);
+            if ok {
+                last_emitted_us = Some(ts_us);
+            }
+            ok
+        };
+
+        // 30 FPS: ~33_333 us minimum interval.
+        assert!(accept(0, target_fps));
+        assert!(!accept(16_667, target_fps));
+        assert!(accept(33_333, target_fps));
+
+        // Switch 30 -> 60 FPS (~16_666 us minimum interval): takes effect immediately.
+        target_fps = screen_frame_rate_fps(ScreenFrameRate::Fps60);
+        assert_eq!(target_fps, 60);
+        assert!(!accept(42_000, target_fps));
+        assert!(accept(50_000, target_fps));
+        assert!(accept(66_667, target_fps));
+
+        // Switch 60 -> 30 FPS (~33_333 us minimum interval): drops 16.6 ms frames again.
+        target_fps = screen_frame_rate_fps(ScreenFrameRate::Fps30);
+        assert_eq!(target_fps, 30);
+        assert!(!accept(83_334, target_fps));
+        assert!(accept(100_000, target_fps));
+    }
+}

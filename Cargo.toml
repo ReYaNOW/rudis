@@ -64,6 +64,12 @@ wasapi = "0.29.0"
 ashpd = { version = "0.14", default-features = false, features = ["tokio"] }
 pipewire = "0.10"
 x11rb = { version = "0.13", default-features = false }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
 objc2-screen-capture-kit = "0.3"
 
 [profile.release]

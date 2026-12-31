@@ -74,6 +74,44 @@ pub const fn select_wayland_source_types(
     }
 }
 
+/// Validated byte range inside a PipeWire `MemFd` file for safe `mmap` slicing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemFdSliceRange {
+    /// Total bytes to map from offset 0 of the memfd (`map_offset + chunk_offset + chunk_size`).
+    pub map_len: usize,
+    /// Start offset of the chunk inside the mapping (`map_offset + chunk_offset`).
+    pub start: usize,
+    /// Exclusive end offset of the chunk inside the mapping (`== map_len`).
+    pub end: usize,
+}
+
+/// Compute and validate the `mmap` length and slice range for a PipeWire `MemFd` plane.
+///
+/// Returns `None` if `chunk_size == 0`, any offset/size addition overflows, or the
+/// backing file is shorter than the required end offset (`file_len < map_end`).
+#[must_use]
+pub fn validate_memfd_slice_range(
+    map_offset: usize,
+    chunk_offset: usize,
+    chunk_size: usize,
+    file_len: u64,
+) -> Option<MemFdSliceRange> {
+    if chunk_size == 0 {
+        return None;
+    }
+    let start = map_offset.checked_add(chunk_offset)?;
+    let end = start.checked_add(chunk_size)?;
+    let end_u64 = u64::try_from(end).ok()?;
+    if file_len < end_u64 {
+        return None;
+    }
+    Some(MemFdSliceRange {
+        map_len: end,
+        start,
+        end,
+    })
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::cell::RefCell;
@@ -110,7 +148,7 @@ mod imp {
 
     use super::{
         WaylandCursorCapabilities, WaylandCursorMode, WaylandSourceCapabilities,
-        select_wayland_cursor_mode, select_wayland_source_types,
+        select_wayland_cursor_mode, select_wayland_source_types, validate_memfd_slice_range,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, PORTAL_CANCELLED_ERR, ScreenAudioPacket,
@@ -649,9 +687,6 @@ mod imp {
                 };
 
                 let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCommand>();
-                if let Ok(mut guard) = pw_quit_tx_slot.lock() {
-                    *guard = Some(cmd_tx);
-                }
 
                 let mainloop_weak = Rc::new(RefCell::new(false));
                 let quit_flag = Rc::clone(&mainloop_weak);
@@ -668,6 +703,10 @@ mod imp {
                         }
                     }
                 });
+
+                if let Ok(mut guard) = pw_quit_tx_slot.lock() {
+                    *guard = Some(cmd_tx);
+                }
 
                 let process_state = StreamProcessState {
                     format: VideoInfoRaw::default(),
@@ -746,6 +785,7 @@ mod imp {
                         }
                         let plane = &mut datas[0];
                         let data_type = plane.type_();
+                        let map_offset = plane.as_raw().mapoffset as usize;
                         let chunk_offset = plane.chunk().offset() as usize;
                         let chunk_size = plane.chunk().size() as usize;
                         let stride = usize::try_from(plane.chunk().stride()).unwrap_or(0);
@@ -762,9 +802,12 @@ mod imp {
                         }
 
                         let converted = if let Some(mapped) = plane.data() {
-                            if chunk_offset.saturating_add(chunk_size) <= mapped.len() {
+                            if let Some(slice) = chunk_offset
+                                .checked_add(chunk_size)
+                                .and_then(|end| mapped.get(chunk_offset..end))
+                            {
                                 convert_video_bytes_to_rgba(
-                                    &mapped[chunk_offset..chunk_offset + chunk_size],
+                                    slice,
                                     width,
                                     height,
                                     stride,
@@ -784,14 +827,25 @@ mod imp {
                                     .try_clone_to_owned()
                                     .ok()
                                     .map(File::from);
-                                if let Some(file) = dup_file {
-                                    let map_len = chunk_offset.saturating_add(chunk_size);
-                                    // SAFETY: Read-only mapping of PipeWire MemFd buffer within callback.
+                                if let Some(file) = dup_file
+                                    && let Ok(meta) = file.metadata()
+                                    && let Some(range) = validate_memfd_slice_range(
+                                        map_offset,
+                                        chunk_offset,
+                                        chunk_size,
+                                        meta.len(),
+                                    )
+                                {
+                                    // SAFETY: Read-only mapping of PipeWire MemFd buffer within
+                                    // callback; `range.map_len` was validated against `meta.len()`.
                                     let mmap =
-                                        unsafe { MmapOptions::new().len(map_len).map(&file) };
-                                    if let Ok(mmap) = mmap {
+                                        unsafe { MmapOptions::new().len(range.map_len).map(&file) };
+                                    if let Ok(mmap) = mmap
+                                        && mmap.len() >= range.end
+                                        && let Some(slice) = mmap.get(range.start..range.end)
+                                    {
                                         convert_video_bytes_to_rgba(
-                                            &mmap[chunk_offset..chunk_offset + chunk_size],
+                                            slice,
                                             width,
                                             height,
                                             stride,
@@ -870,7 +924,9 @@ mod imp {
                 }
 
                 let _ = ready_tx.send(Ok(()));
-                mainloop.run();
+                if !video_state.stopped.load(Ordering::Acquire) {
+                    mainloop.run();
+                }
             })
             .map_err(|err| {
                 MediaEngineError::OperationFailed(format!("failed to spawn PipeWire thread: {err}"))
@@ -1038,3 +1094,48 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub use imp::{WAYLAND_PORTAL_SOURCE_ID, WaylandScreenCapture, list_video_sources};
+
+#[cfg(test)]
+mod tests {
+    use super::{MemFdSliceRange, validate_memfd_slice_range};
+
+    #[test]
+    fn validate_memfd_slice_range_accepts_valid_and_boundary_ranges() {
+        assert_eq!(
+            validate_memfd_slice_range(0, 64, 1024, 2048),
+            Some(MemFdSliceRange {
+                map_len: 1088,
+                start: 64,
+                end: 1088,
+            })
+        );
+        assert_eq!(
+            validate_memfd_slice_range(4096, 128, 512, 4736),
+            Some(MemFdSliceRange {
+                map_len: 4736,
+                start: 4224,
+                end: 4736,
+            })
+        );
+    }
+
+    #[test]
+    fn validate_memfd_slice_range_rejects_overflow_oob_and_empty() {
+        // Empty chunk.
+        assert_eq!(validate_memfd_slice_range(0, 0, 0, 4096), None);
+        // `map_offset + chunk_offset` overflow.
+        assert_eq!(
+            validate_memfd_slice_range(usize::MAX, 1, 16, u64::MAX),
+            None
+        );
+        // `start + chunk_size` overflow.
+        assert_eq!(
+            validate_memfd_slice_range(0, usize::MAX - 8, 16, u64::MAX),
+            None
+        );
+        // `mapoffset` itself exceeds file length.
+        assert_eq!(validate_memfd_slice_range(8192, 0, 64, 4096), None);
+        // `file_len < map_end` by 1 byte.
+        assert_eq!(validate_memfd_slice_range(4096, 128, 512, 4735), None);
+    }
+}

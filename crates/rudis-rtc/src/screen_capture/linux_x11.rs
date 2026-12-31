@@ -31,6 +31,22 @@ pub fn parse_x11_target_id(source_id: &str) -> Option<X11TargetId> {
     None
 }
 
+/// Decide whether MIT-SHM should be permanently disabled for the remainder of the session.
+///
+/// MIT-SHM is disabled only when buffer creation/attachment fails, or when `shm::get_image`
+/// fails while standard `conn.get_image` succeeds on the same drawable/rect. When both fail
+/// (for example, a transient `BadMatch`/`BadDrawable` during window resize or unmap), SHM
+/// stays enabled for subsequent ticks.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn should_disable_shm(
+    shm_create_failed: bool,
+    shm_get_image_failed: bool,
+    fallback_succeeded: bool,
+) -> bool {
+    shm_create_failed || (shm_get_image_failed && fallback_succeeded)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::fs::{File, OpenOptions};
@@ -53,7 +69,9 @@ mod imp {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, MapState, Window};
     use x11rb::rust_connection::RustConnection;
 
-    use super::{X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, parse_x11_target_id};
+    use super::{
+        X11_MONITOR_PREFIX, X11_WINDOW_PREFIX, X11TargetId, parse_x11_target_id, should_disable_shm,
+    };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, ScreenAudioPacket, ScreenCaptureError,
         ScreenCaptureSession, scale_rgba_fit, target_bounding_box,
@@ -417,6 +435,9 @@ mod imp {
             return Ok(false);
         }
 
+        let mut shm_create_failed = false;
+        let mut shm_get_image_failed = false;
+
         // Fast path: MIT-SHM GetImage.
         if !*shm_disabled {
             let needs_realloc = shm_buf.as_ref().is_none_or(|b| b.capacity < bytes_needed);
@@ -426,7 +447,7 @@ mod imp {
                 }
                 *shm_buf = ShmCaptureBuffer::create(conn, bytes_needed);
                 if shm_buf.is_none() {
-                    *shm_disabled = true;
+                    shm_create_failed = true;
                 }
             }
             if let Some(buf) = shm_buf.as_ref() {
@@ -454,19 +475,21 @@ mod imp {
                             rgba_scratch,
                         ));
                     }
-                    _ => {
-                        // Fall back to regular GetImage when MIT-SHM fails on this drawable/server.
-                        if let Some(old) = shm_buf.take() {
-                            old.detach(conn);
-                        }
-                        *shm_disabled = true;
+                    Ok(_) => {
+                        return Ok(false);
+                    }
+                    Err(_) => {
+                        // Do not disable MIT-SHM yet: a window resize/unmap can cause a
+                        // transient BadMatch/BadDrawable where both SHM and regular GetImage
+                        // fail. Only disable SHM if regular GetImage succeeds on this rect.
+                        shm_get_image_failed = true;
                     }
                 }
             }
         }
 
         // Fallback path: standard X11 GetImage.
-        let reply = conn
+        let fallback_res = conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 drawable,
@@ -476,9 +499,25 @@ mod imp {
                 rect.height,
                 !0_u32,
             )
-            .map_err(|err| format!("X11 get_image failed: {err}"))?
-            .reply()
-            .map_err(|err| format!("X11 get_image reply failed: {err}"))?;
+            .map_err(|err| format!("X11 get_image failed: {err}"))
+            .and_then(|cookie| {
+                cookie
+                    .reply()
+                    .map_err(|err| format!("X11 get_image reply failed: {err}"))
+            });
+
+        if should_disable_shm(
+            shm_create_failed,
+            shm_get_image_failed,
+            fallback_res.is_ok(),
+        ) {
+            if let Some(old) = shm_buf.take() {
+                old.detach(conn);
+            }
+            *shm_disabled = true;
+        }
+
+        let reply = fallback_res?;
         if reply.depth < 24 {
             return Ok(false);
         }
@@ -848,3 +887,30 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub use imp::{X11ScreenCapture, list_video_sources};
+
+#[cfg(test)]
+mod tests {
+    use super::should_disable_shm;
+
+    #[test]
+    fn shm_stays_enabled_when_both_shm_and_fallback_fail() {
+        assert!(!should_disable_shm(false, true, false));
+    }
+
+    #[test]
+    fn shm_disabled_when_shm_fails_and_fallback_succeeds() {
+        assert!(should_disable_shm(false, true, true));
+    }
+
+    #[test]
+    fn shm_disabled_when_create_fails() {
+        assert!(should_disable_shm(true, false, false));
+        assert!(should_disable_shm(true, false, true));
+    }
+
+    #[test]
+    fn shm_stays_enabled_without_shm_failure() {
+        assert!(!should_disable_shm(false, false, true));
+        assert!(!should_disable_shm(false, false, false));
+    }
+}
