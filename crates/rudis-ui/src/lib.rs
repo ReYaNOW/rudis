@@ -7,6 +7,7 @@
 
 pub mod auth_screen;
 pub mod call_panel;
+pub mod call_panel_screen;
 pub mod chat_feed;
 pub mod chat_mentions;
 pub mod chat_overlays;
@@ -32,6 +33,8 @@ use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::CallParticipantState;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
+
+use call_panel_screen::{CALL_SPLITTER_HEIGHT_DP, render_call_splitter};
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
 pub use call_panel::{
@@ -566,6 +569,7 @@ impl UiApp {
             self.resizing_right = false;
             self.hover_resize_left = false;
             self.hover_resize_right = false;
+            self.call_panel.splitter_mut().reset_interaction();
         } else if prev_chat_id != snapshot.selected_chat_id {
             self.members_search.on_chat_changed();
         }
@@ -661,6 +665,10 @@ impl UiApp {
                 self.finish_panel_resize(&mut actions);
                 self.hover_resize_left = false;
                 self.hover_resize_right = false;
+                self.call_panel
+                    .splitter_mut()
+                    .finish_drag(&mut self.snapshot.settings, &mut actions);
+                self.call_panel.splitter_mut().clear_hover();
             }
         }
 
@@ -680,7 +688,7 @@ impl UiApp {
         ) {
             if self.can_accept_file_drop() {
                 let (_, center_rect, _) = self.authenticated_columns(self.viewport);
-                let (_, feed_rect) = self.split_center_column(center_rect);
+                let (_, _, feed_rect) = self.split_center_column(center_rect);
                 let (feed_actions, _) = self.chat_feed.handle_event(
                     &event,
                     &self.snapshot,
@@ -702,6 +710,10 @@ impl UiApp {
                 self.hover_resize_left = false;
                 self.hover_resize_right = false;
             }
+            self.call_panel
+                .splitter_mut()
+                .finish_drag(&mut self.snapshot.settings, &mut actions);
+            self.call_panel.splitter_mut().clear_hover();
             let modal_actions =
                 self.update_modal
                     .handle_event(&event, &self.snapshot.update, self.viewport);
@@ -730,6 +742,10 @@ impl UiApp {
                 self.hover_resize_left = false;
                 self.hover_resize_right = false;
             }
+            self.call_panel
+                .splitter_mut()
+                .finish_drag(&mut self.snapshot.settings, &mut actions);
+            self.call_panel.splitter_mut().clear_hover();
             let modal_actions = self.settings_modal.handle_event(
                 &event,
                 &self.snapshot,
@@ -750,7 +766,25 @@ impl UiApp {
             self.resizing_right = false;
             self.hover_resize_right = false;
         }
-        let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
+        let (call_top_rect, splitter_rect, feed_rect) = self.split_center_column(center_rect);
+
+        // Keep active call-panel horizontal splitter drag captured regardless of pointer position.
+        if self.call_panel.splitter().is_dragging() {
+            let consumed = self.call_panel.splitter_mut().handle_event(
+                &event,
+                center_rect,
+                splitter_rect,
+                call_top_rect.h,
+                &mut self.snapshot.settings,
+                &mut actions,
+            );
+            if self.call_panel.splitter().is_dragging() || self.call_panel.splitter().is_hovered() {
+                self.desired_cursor = UiCursor::NsResize;
+            }
+            if consumed {
+                return actions;
+            }
+        }
 
         // Keep active panel divider drag captured regardless of pointer position.
         if self.resizing_left || self.resizing_right {
@@ -909,6 +943,22 @@ impl UiApp {
             _ => {}
         }
 
+        // Call-panel horizontal 6dp splitter hover, drag, and double-click reset.
+        let splitter_consumed = self.call_panel.splitter_mut().handle_event(
+            &event,
+            center_rect,
+            splitter_rect,
+            call_top_rect.h,
+            &mut self.snapshot.settings,
+            &mut actions,
+        );
+        if self.call_panel.splitter().is_dragging() || self.call_panel.splitter().is_hovered() {
+            self.desired_cursor = UiCursor::NsResize;
+        }
+        if splitter_consumed {
+            return actions;
+        }
+
         let (call_consumed, call_actions, call_outcome) = self.call_panel.handle_panel_event(
             &event,
             &self.snapshot,
@@ -1055,24 +1105,30 @@ impl UiApp {
         false
     }
 
-    fn split_center_column(&self, center_rect: Rect) -> (Rect, Rect) {
+    fn split_center_column(&self, center_rect: Rect) -> (Rect, Rect, Rect) {
         let call_h =
             self.call_panel
                 .desired_top_height_dp(&self.snapshot, center_rect.w, center_rect.h);
         if call_h <= 0.0 {
-            return (
-                Rect::new(center_rect.x, center_rect.y, center_rect.w, 0.0),
-                center_rect,
-            );
+            let zero = Rect::new(center_rect.x, center_rect.y, center_rect.w, 0.0);
+            return (zero, zero, center_rect);
         }
         let call_rect = Rect::new(center_rect.x, center_rect.y, center_rect.w, call_h);
-        let feed_rect = Rect::new(
+        let splitter_h = if self.snapshot.active_call.is_some() && !self.call_panel.collapsed {
+            CALL_SPLITTER_HEIGHT_DP
+        } else {
+            0.0
+        };
+        let splitter_rect = Rect::new(
             center_rect.x,
             center_rect.y + call_h,
             center_rect.w,
-            (center_rect.h - call_h).max(120.0),
+            splitter_h,
         );
-        (call_rect, feed_rect)
+        let feed_y = center_rect.y + call_h + splitter_h;
+        let feed_h = (center_rect.h - call_h - splitter_h).max(0.0);
+        let feed_rect = Rect::new(center_rect.x, feed_y, center_rect.w, feed_h);
+        (call_rect, splitter_rect, feed_rect)
     }
 
     fn finish_panel_resize(&mut self, actions: &mut Vec<UiAction>) {
@@ -1193,7 +1249,8 @@ impl UiApp {
             }
         } else {
             let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
-            let (call_top_rect, feed_rect) = self.split_center_column(center_rect);
+            let (call_top_rect, splitter_rect, feed_rect) = self.split_center_column(center_rect);
+            self.call_panel.splitter_mut().set_rect(splitter_rect);
             self.sidebar
                 .render(list, ts, icons, &self.snapshot, sidebar_rect, vp.scale);
             {
@@ -1222,11 +1279,25 @@ impl UiApp {
                 && !self.members_search.has_open_modal()
                 && !self.chat_feed.has_blocking_overlay();
             if dividers_interactive {
+                self.call_panel
+                    .splitter_mut()
+                    .update_hover(self.pointer_pos);
                 self.update_resize_hover(
                     self.pointer_pos.map(|(x, _)| x),
                     sidebar_rect,
                     members_rect,
                 );
+            } else {
+                self.call_panel.splitter_mut().clear_hover();
+            }
+            render_call_splitter(
+                list,
+                splitter_rect,
+                self.call_panel.splitter().is_hovered(),
+                self.call_panel.splitter().is_dragging(),
+                vp.scale,
+            );
+            if dividers_interactive {
                 if self.resizing_left || self.hover_resize_left {
                     let alpha = if self.resizing_left { 0.85 } else { 0.55 };
                     list.rect(
@@ -1278,6 +1349,10 @@ impl UiApp {
                 self.set_cursor(call_overlay_cursor);
             } else if self.chat_feed.has_blocking_overlay() {
                 self.set_cursor(self.chat_feed.desired_overlay_cursor(self.pointer_pos));
+            } else if self.call_panel.splitter().is_dragging()
+                || self.call_panel.splitter().is_hovered()
+            {
+                self.set_cursor(UiCursor::NsResize);
             } else if self.resizing_left
                 || self.resizing_right
                 || self.hover_resize_left
@@ -1401,7 +1476,7 @@ fn call_panel_overlay_cursor(
 }
 
 /// Collects the set of video slots that are currently active for `snapshot`.
-fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
+pub fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
     let mut slots = HashSet::new();
     if snapshot.auth_phase != AuthPhase::Authenticated {
         return slots;
@@ -1414,14 +1489,26 @@ fn active_video_slots(snapshot: &AppStateSnapshot) -> HashSet<VideoSlot> {
         if call.camera_on {
             slots.insert(VideoSlot::LocalPreview);
         }
+        if call.local_screen_share.is_some() {
+            slots.insert(VideoSlot::LocalScreen);
+        }
         for p in &call.participants {
-            if p.state != CallParticipantState::Joined || !p.camera_on {
+            if p.state != CallParticipantState::Joined {
                 continue;
             }
-            if me_id == Some(p.user_id) {
-                slots.insert(VideoSlot::LocalPreview);
-            } else {
-                slots.insert(VideoSlot::Remote(p.user_id));
+            if p.camera_on {
+                if me_id == Some(p.user_id) {
+                    slots.insert(VideoSlot::LocalPreview);
+                } else {
+                    slots.insert(VideoSlot::Remote(p.user_id));
+                }
+            }
+            if p.screen_sharing {
+                if me_id == Some(p.user_id) {
+                    slots.insert(VideoSlot::LocalScreen);
+                } else {
+                    slots.insert(VideoSlot::RemoteScreen(p.user_id));
+                }
             }
         }
     }
