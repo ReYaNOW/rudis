@@ -352,7 +352,7 @@ impl RemoteTrackRegistry {
     pub(super) fn remove_track(
         &mut self,
         sid: &TrackSid,
-        audio_state: &Arc<Mutex<SharedAudioState>>,
+        audio_state: &Arc<SharedAudioState>,
     ) -> Vec<WorkerEvent> {
         let Some(entry) = self.entries.remove(sid) else {
             return Vec::new();
@@ -362,12 +362,12 @@ impl RemoteTrackRegistry {
         let mut events = Vec::new();
         match kind {
             RemoteTrackKind::VoiceAudio => {
-                if let Ok(mut st) = audio_state.lock() {
+                if let Ok(mut st) = audio_state.rx_mixer.lock() {
                     st.voice_queues.remove(&(peer_id, sid.clone()));
                 }
             }
             RemoteTrackKind::ScreenAudio => {
-                if let Ok(mut st) = audio_state.lock() {
+                if let Ok(mut st) = audio_state.rx_mixer.lock() {
                     st.screen_audio_queues.remove(&(peer_id, sid.clone()));
                 }
                 if !self.has_active_kind(peer_id, RemoteTrackKind::ScreenAudio) {
@@ -396,7 +396,7 @@ impl RemoteTrackRegistry {
     pub(super) fn remove_participant(
         &mut self,
         peer_id: Uuid,
-        audio_state: &Arc<Mutex<SharedAudioState>>,
+        audio_state: &Arc<SharedAudioState>,
     ) -> Vec<WorkerEvent> {
         let sids: Vec<TrackSid> = self
             .entries
@@ -412,7 +412,7 @@ impl RemoteTrackRegistry {
                 entry.cancel();
             }
         }
-        if let Ok(mut st) = audio_state.lock() {
+        if let Ok(mut st) = audio_state.rx_mixer.lock() {
             st.voice_queues.retain(|(uid, _), _| *uid != peer_id);
             st.screen_audio_queues.retain(|(uid, _), _| *uid != peer_id);
         }
@@ -435,11 +435,11 @@ impl RemoteTrackRegistry {
         events
     }
 
-    pub(super) fn clear_all(&mut self, audio_state: &Arc<Mutex<SharedAudioState>>) {
+    pub(super) fn clear_all(&mut self, audio_state: &Arc<SharedAudioState>) {
         for (_, entry) in self.entries.drain() {
             entry.cancel();
         }
-        if let Ok(mut st) = audio_state.lock() {
+        if let Ok(mut st) = audio_state.rx_mixer.lock() {
             st.voice_queues.clear();
             st.screen_audio_queues.clear();
         }
@@ -902,13 +902,13 @@ mod tests {
     #[test]
     fn track_sid_routing_isolates_camera_screen_voice_and_screen_audio() {
         let peer_id = Uuid::new_v4();
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::default(),
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let mut reg = RemoteTrackRegistry::default();
         assert_eq!(parse_peer_uuid("not-a-uuid"), None);
         assert_eq!(parse_peer_uuid(&peer_id.to_string()), Some(peer_id));
@@ -962,11 +962,21 @@ mod tests {
             None,
         );
         {
-            let mut st = audio_state.lock().unwrap();
-            st.voice_queues
-                .insert((peer_id, vox.clone()), VecDeque::from(vec![100_i16; 8]));
-            st.screen_audio_queues
-                .insert((peer_id, saud.clone()), VecDeque::from(vec![200_i16; 8]));
+            let mut st = audio_state.rx_mixer.lock().unwrap();
+            st.voice_queues.insert(
+                (peer_id, vox.clone()),
+                super::super::audio_io::PeerAudioQueue::from_samples(VecDeque::from(vec![
+                    100_i16;
+                    8
+                ])),
+            );
+            st.screen_audio_queues.insert(
+                (peer_id, saud.clone()),
+                super::super::audio_io::PeerAudioQueue::from_samples(VecDeque::from(vec![
+                    200_i16;
+                    8
+                ])),
+            );
         }
 
         assert!(reg.remove_track(&cam, &audio_state).is_empty());
@@ -983,6 +993,7 @@ mod tests {
         );
         assert!(
             audio_state
+                .rx_mixer
                 .lock()
                 .unwrap()
                 .voice_queues
@@ -995,8 +1006,15 @@ mod tests {
                 active: false,
             }]
         );
-        assert!(audio_state.lock().unwrap().voice_queues.is_empty());
-        assert!(audio_state.lock().unwrap().screen_audio_queues.is_empty());
+        assert!(audio_state.rx_mixer.lock().unwrap().voice_queues.is_empty());
+        assert!(
+            audio_state
+                .rx_mixer
+                .lock()
+                .unwrap()
+                .screen_audio_queues
+                .is_empty()
+        );
 
         let t0 = Instant::now();
         let mut tracker = RemoteScreenMetaTracker::new(Some(60), t0);
@@ -1042,13 +1060,13 @@ mod tests {
     fn remote_track_registry_sets_cancelled_on_replace_remove_participant_and_clear() {
         let peer_a = Uuid::new_v4();
         let peer_b = Uuid::new_v4();
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::default(),
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let mut reg = RemoteTrackRegistry::default();
 
         // 1. Replacement in register() cancels previous entry, leaves new active.

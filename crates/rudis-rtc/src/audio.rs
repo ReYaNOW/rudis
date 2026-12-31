@@ -1,22 +1,21 @@
 //! Dormant audio device enumeration, mic-test, VAD/PTT gate, per-peer gain with soft-clip,
 //! and 48 kHz mono resampling/mixing via `cpal`.
 
+pub mod denoise;
+pub mod dsp;
 mod queue;
+pub mod spsc;
+#[cfg(feature = "local-media")]
+mod streams;
 
 #[cfg(feature = "local-media")]
-pub use self::queue::select_cpal_buffer_size;
-pub use self::queue::{
-    AudioIoMetrics, CROSSFADE_FRAMES_48K, CROSSFADE_MS, PlayoutUnderrunSmoother, SoftDropResult,
-    SoftDropSample, crossfade_frames_for_rate, playout_samples_for_ms, push_bounded_drop_oldest,
-    push_bounded_soft_drop,
-};
+pub use self::streams::*;
+pub use self::{denoise::*, dsp::*, queue::*, spsc::*};
 
 #[cfg(feature = "local-media")]
-use std::collections::VecDeque;
+use std::sync::Arc;
 #[cfg(feature = "local-media")]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(feature = "local-media")]
-use std::sync::{Arc, Mutex};
 #[cfg(feature = "local-media")]
 use std::thread::{self, JoinHandle};
 #[cfg(feature = "local-media")]
@@ -24,9 +23,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(feature = "local-media")]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(feature = "local-media")]
-use cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
+use cpal::traits::{DeviceTrait, HostTrait};
 #[cfg(feature = "local-media")]
 use rudis_core::traits::{DeviceId, MediaEvent};
 use rudis_core::traits::{MediaDevice, MediaEngineError, VoiceMode};
@@ -653,6 +650,7 @@ impl MicLevelThrottle {
 pub struct MicTestSession {
     stop_flag: Arc<AtomicBool>,
     emit_zero_on_stop: Arc<AtomicBool>,
+    wake: Arc<AudioWakeSignal>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -706,8 +704,10 @@ impl MicTestSession {
     ) -> Result<Self, MediaEngineError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let emit_zero_on_stop = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(AudioWakeSignal::new());
         let stop_for_thread = Arc::clone(&stop_flag);
         let emit_zero_for_thread = Arc::clone(&emit_zero_on_stop);
+        let wake_for_thread = Arc::clone(&wake);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), MediaEngineError>>(1);
 
         let handle = thread::Builder::new()
@@ -719,6 +719,7 @@ impl MicTestSession {
                     loopback,
                     stop_flag: &stop_for_thread,
                     emit_zero_on_stop: &emit_zero_for_thread,
+                    wake: wake_for_thread,
                     event_tx,
                     input_gain,
                     master_output_volume,
@@ -733,15 +734,18 @@ impl MicTestSession {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
                 emit_zero_on_stop,
+                wake,
                 join_handle: Some(handle),
             }),
             Ok(Err(err)) => {
                 stop_flag.store(true, Ordering::Release);
+                wake.notify_blocking();
                 let _ = handle.join();
                 Err(err)
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
+                wake.notify_blocking();
                 Err(MediaEngineError::OperationFailed(
                     "timed out waiting for mic test stream READY".to_string(),
                 ))
@@ -752,6 +756,7 @@ impl MicTestSession {
     /// Stop the mic test and wait for capture/playout resources to exit cleanly.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.wake.notify_blocking();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -779,6 +784,7 @@ struct MicTestLoopConfig<'a> {
     loopback: bool,
     stop_flag: &'a AtomicBool,
     emit_zero_on_stop: &'a AtomicBool,
+    wake: Arc<AudioWakeSignal>,
     event_tx: broadcast::Sender<MediaEvent>,
     input_gain: Arc<AtomicU32>,
     master_output_volume: Arc<AtomicU32>,
@@ -789,23 +795,16 @@ fn run_mic_test_loop_inner(
     cfg: MicTestLoopConfig<'_>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), MediaEngineError>>,
 ) {
-    let target_pending = FRAME_SAMPLES_10MS * 2;
-    let max_pending = FRAME_SAMPLES_10MS * 6;
-    let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(max_pending)));
+    let max_pending = FRAME_SAMPLES_10MS * 4;
 
-    let input_stream = match AudioInputStream::open(
-        cfg.input_device_id,
-        Arc::clone(&pending),
-        target_pending,
-        max_pending,
-        None,
-    ) {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
+    let input_stream =
+        match AudioInputStream::open_spsc(cfg.input_device_id, max_pending, Some(cfg.wake), None) {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
 
     let mut output_stream = if cfg.loopback {
         match AudioOutputStream::open(cfg.output_device_id, None) {
@@ -823,8 +822,8 @@ fn run_mic_test_loop_inner(
 
     let _ = ready_tx.send(Ok(()));
 
-    let mut chunk = Vec::with_capacity(FRAME_SAMPLES_10MS);
-    let mut loopback_buf = Vec::with_capacity(FRAME_SAMPLES_10MS);
+    let mut chunk = [0_i16; FRAME_SAMPLES_10MS];
+    let mut loopback_buf = [0_i16; FRAME_SAMPLES_10MS];
     let mut cur_in_gain = clamp_peer_gain(f32::from_bits(cfg.input_gain.load(Ordering::Relaxed)));
     let mut cur_loopback_gain = cur_in_gain
         * clamp_peer_gain(f32::from_bits(
@@ -833,22 +832,8 @@ fn run_mic_test_loop_inner(
     let mut throttle = MicLevelThrottle::new();
 
     while !cfg.stop_flag.load(Ordering::Acquire) {
-        chunk.clear();
-        let ready = if let Ok(mut q) = pending.lock() {
-            if q.len() >= FRAME_SAMPLES_10MS {
-                for _ in 0..FRAME_SAMPLES_10MS {
-                    chunk.push(q.pop_front().unwrap_or(0));
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if !ready {
-            thread::sleep(Duration::from_millis(5));
+        if !input_stream.pop_frame(&mut chunk) {
+            let _ = input_stream.wait_for_frame(Duration::from_millis(15));
             continue;
         }
 
@@ -858,8 +843,7 @@ fn run_mic_test_loop_inner(
         ));
 
         if let Some(out) = output_stream.as_mut() {
-            loopback_buf.clear();
-            loopback_buf.extend_from_slice(&chunk);
+            loopback_buf.copy_from_slice(&chunk);
             apply_ramped_combined_gain_i16(
                 &mut loopback_buf,
                 &mut cur_loopback_gain,
@@ -880,577 +864,6 @@ fn run_mic_test_loop_inner(
     }
 }
 
-/// Build a preferred `StreamConfig` for capture/playout, selecting a 10–20 ms `BufferSize`
-/// on Windows WASAPI before converting `SupportedStreamConfig`.
-#[cfg(feature = "local-media")]
-pub fn preferred_stream_config(
-    supported: cpal::SupportedStreamConfig,
-) -> (StreamConfig, SampleFormat) {
-    let format = supported.sample_format();
-    let supported_buf = *supported.buffer_size();
-    let mut config: StreamConfig = supported.into();
-    if config.sample_rate.0 == 0 {
-        config.sample_rate = SampleRate(TARGET_SAMPLE_RATE);
-    }
-    if cfg!(target_os = "windows") {
-        config.buffer_size = select_cpal_buffer_size(config.sample_rate.0, &supported_buf);
-    }
-    (config, format)
-}
-
-#[cfg(feature = "local-media")]
-fn open_cpal_stream_with_buffer_fallback<F>(
-    config: &StreamConfig,
-    mut build_and_play: F,
-) -> Result<cpal::Stream, MediaEngineError>
-where
-    F: FnMut(&StreamConfig) -> Result<cpal::Stream, MediaEngineError>,
-{
-    match build_and_play(config) {
-        Ok(stream) => Ok(stream),
-        Err(err) => {
-            if cfg!(target_os = "windows") && matches!(config.buffer_size, BufferSize::Fixed(_)) {
-                tracing::warn!(
-                    "cpal stream open/play failed with {:?} ({err}); retrying once with BufferSize::Default",
-                    config.buffer_size
-                );
-                let mut fallback_cfg = config.clone();
-                fallback_cfg.buffer_size = BufferSize::Default;
-                build_and_play(&fallback_cfg)
-            } else {
-                Err(err)
-            }
-        }
-    }
-}
-
-#[cfg(feature = "local-media")]
-enum CaptureStreamInner {
-    #[cfg(target_os = "linux")]
-    Pulse {
-        _stream: crate::pulse_linux::PulseRecordStream,
-    },
-    Cpal {
-        _stream: cpal::Stream,
-    },
-}
-
-/// Active 48 kHz mono capture stream feeding `pending` (PulseAudio on Linux with `cpal` fallback).
-#[cfg(feature = "local-media")]
-pub struct AudioInputStream {
-    _inner: CaptureStreamInner,
-}
-
-#[cfg(feature = "local-media")]
-impl AudioInputStream {
-    /// Open and start capturing into `pending`, confirming stream readiness before returning.
-    pub fn open(
-        device_id: Option<&str>,
-        pending: Arc<Mutex<VecDeque<i16>>>,
-        target_pending: usize,
-        max_pending: usize,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    ) -> Result<Self, MediaEngineError> {
-        #[cfg(target_os = "linux")]
-        {
-            let pending_cb = Arc::clone(&pending);
-            let metrics_cb = metrics.clone();
-            let primary = crate::pulse_linux::PulseRecordStream::start(
-                device_id,
-                move |samples: &[i16]| {
-                    if let Ok(mut q) = pending_cb.lock() {
-                        let res = push_bounded_soft_drop(
-                            &mut q,
-                            samples,
-                            1,
-                            target_pending,
-                            max_pending,
-                            CROSSFADE_FRAMES_48K,
-                        );
-                        if let Some(m) = metrics_cb.as_ref() {
-                            if res.overflowed {
-                                m.capture_overflow_events.fetch_add(1, Ordering::Relaxed);
-                                m.capture_dropped_samples
-                                    .fetch_add(res.dropped_samples as u64, Ordering::Relaxed);
-                            }
-                            let q_ms = (q.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-                            AudioIoMetrics::store_opt_ms(&m.capture_queue_ms_bits, q_ms);
-                        }
-                    }
-                },
-            );
-            open_stream_with_fallback(
-                primary.map(|stream| Self {
-                    _inner: CaptureStreamInner::Pulse { _stream: stream },
-                }),
-                |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
-                MediaEngineError::from,
-                || Self::open_cpal(device_id, pending, target_pending, max_pending, metrics),
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::open_cpal(device_id, pending, target_pending, max_pending, metrics)
-        }
-    }
-
-    fn open_cpal(
-        device_id: Option<&str>,
-        pending: Arc<Mutex<VecDeque<i16>>>,
-        target_pending: usize,
-        max_pending: usize,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    ) -> Result<Self, MediaEngineError> {
-        let device = resolve_input_device(device_id)?;
-        let supported = device.default_input_config().map_err(|err| {
-            MediaEngineError::Unavailable(format!("failed to query default input config: {err}"))
-        })?;
-        let (config, sample_format) = preferred_stream_config(supported);
-        let src_rate = config.sample_rate.0;
-        let src_channels = usize::from(config.channels).max(1);
-
-        let stream = open_cpal_stream_with_buffer_fallback(&config, |cfg| {
-            let pending_cb = Arc::clone(&pending);
-            let metrics_cb = metrics.clone();
-            let err_metrics = metrics.clone();
-            let err_fn = move |_| {
-                if let Some(m) = err_metrics.as_ref() {
-                    m.audio_backend_errors.fetch_add(1, Ordering::Relaxed);
-                }
-            };
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        cfg,
-                        move |data: &[f32], _| {
-                            resample_f32_to_mono_48k(data, src_rate, src_channels, &mut resampled);
-                            record_capture_push(
-                                &pending_cb,
-                                &resampled,
-                                target_pending,
-                                max_pending,
-                                metrics_cb.as_deref(),
-                                data.len() / src_channels,
-                                src_rate,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let mut f32_buf = Vec::new();
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        cfg,
-                        move |data: &[i16], _| {
-                            f32_buf.clear();
-                            f32_buf.extend(data.iter().map(|&s| f32::from(s) / 32_768.0));
-                            resample_f32_to_mono_48k(
-                                &f32_buf,
-                                src_rate,
-                                src_channels,
-                                &mut resampled,
-                            );
-                            record_capture_push(
-                                &pending_cb,
-                                &resampled,
-                                target_pending,
-                                max_pending,
-                                metrics_cb.as_deref(),
-                                data.len() / src_channels,
-                                src_rate,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let mut f32_buf = Vec::new();
-                    let mut resampled = Vec::new();
-                    device.build_input_stream(
-                        cfg,
-                        move |data: &[u16], _| {
-                            f32_buf.clear();
-                            f32_buf
-                                .extend(data.iter().map(|&s| (f32::from(s) - 32_768.0) / 32_768.0));
-                            resample_f32_to_mono_48k(
-                                &f32_buf,
-                                src_rate,
-                                src_channels,
-                                &mut resampled,
-                            );
-                            record_capture_push(
-                                &pending_cb,
-                                &resampled,
-                                target_pending,
-                                max_pending,
-                                metrics_cb.as_deref(),
-                                data.len() / src_channels,
-                                src_rate,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-                other => {
-                    return Err(MediaEngineError::Unavailable(format!(
-                        "unsupported audio input sample format: {other:?}"
-                    )));
-                }
-            }
-            .map_err(|err| {
-                MediaEngineError::OperationFailed(format!("failed to build input stream: {err}"))
-            })?;
-
-            stream.play().map_err(|err| {
-                MediaEngineError::OperationFailed(format!("failed to start input stream: {err}"))
-            })?;
-
-            Ok(stream)
-        })?;
-
-        Ok(Self {
-            _inner: CaptureStreamInner::Cpal { _stream: stream },
-        })
-    }
-}
-
-#[cfg(feature = "local-media")]
-fn record_capture_push(
-    pending: &Mutex<VecDeque<i16>>,
-    resampled: &[i16],
-    target_pending: usize,
-    max_pending: usize,
-    metrics: Option<&AudioIoMetrics>,
-    cb_frames: usize,
-    src_rate: u32,
-) {
-    if let Ok(mut q) = pending.lock() {
-        let res = push_bounded_soft_drop(
-            &mut q,
-            resampled,
-            1,
-            target_pending,
-            max_pending,
-            CROSSFADE_FRAMES_48K,
-        );
-        if let Some(m) = metrics {
-            if res.overflowed {
-                m.capture_overflow_events.fetch_add(1, Ordering::Relaxed);
-                m.capture_dropped_samples
-                    .fetch_add(res.dropped_samples as u64, Ordering::Relaxed);
-            }
-            let q_ms = (q.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-            AudioIoMetrics::store_opt_ms(&m.capture_queue_ms_bits, q_ms);
-            if cb_frames > 0
-                && src_rate > 0
-                && AudioIoMetrics::load_opt_ms(&m.actual_callback_ms_bits).is_none()
-            {
-                let cb_ms = (cb_frames as f32 * 1000.0) / src_rate as f32;
-                AudioIoMetrics::store_opt_ms(&m.actual_callback_ms_bits, cb_ms);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "local-media")]
-enum OutputStreamInner {
-    #[cfg(target_os = "linux")]
-    Pulse {
-        _stream: crate::pulse_linux::PulsePlaybackStream,
-        queue: Arc<Mutex<VecDeque<i16>>>,
-        target_samples: usize,
-        max_samples: usize,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    },
-    Cpal {
-        _stream: cpal::Stream,
-        queue: Arc<Mutex<VecDeque<f32>>>,
-        dst_rate: u32,
-        dst_channels: usize,
-        target_samples: usize,
-        max_samples: usize,
-        crossfade_frames: usize,
-        resampled_scratch: Vec<f32>,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    },
-}
-
-/// Active playout stream accepting 48 kHz mono `i16` frames (PulseAudio on Linux with `cpal` fallback).
-#[cfg(feature = "local-media")]
-pub struct AudioOutputStream {
-    inner: OutputStreamInner,
-}
-
-#[cfg(feature = "local-media")]
-impl AudioOutputStream {
-    /// Open and start a playout stream, confirming stream readiness before returning.
-    pub fn open(
-        device_id: Option<&str>,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    ) -> Result<Self, MediaEngineError> {
-        #[cfg(target_os = "linux")]
-        {
-            // PulseAudio already holds ~20 ms (`tlength = 1920`), so keep the software queue tight (20/60 ms).
-            let target_samples = FRAME_SAMPLES_10MS * 2;
-            let max_samples = FRAME_SAMPLES_10MS * 6;
-            let queue = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(max_samples)));
-            let q_cb = Arc::clone(&queue);
-            let metrics_cb = metrics.clone();
-            let mut smoother = PlayoutUnderrunSmoother::new(TARGET_SAMPLE_RATE, 1);
-            let primary = crate::pulse_linux::PulsePlaybackStream::start(
-                device_id,
-                move |buf: &mut [i16]| {
-                    let underrun_counter =
-                        metrics_cb.as_deref().map(|m| &m.playout_underrun_events);
-                    if let Ok(mut q) = q_cb.lock() {
-                        smoother.fill_i16(&mut q, buf, underrun_counter);
-                        if let Some(m) = metrics_cb.as_ref() {
-                            let q_ms = (q.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-                            AudioIoMetrics::store_opt_ms(&m.playout_queue_ms_bits, q_ms);
-                        }
-                    } else {
-                        buf.fill(0);
-                    }
-                    if let Some(m) = metrics_cb.as_ref()
-                        && !buf.is_empty()
-                    {
-                        let cb_ms = (buf.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-                        AudioIoMetrics::store_opt_ms(&m.actual_callback_ms_bits, cb_ms);
-                    }
-                },
-            );
-            open_stream_with_fallback(
-                primary.map(|stream| Self {
-                    inner: OutputStreamInner::Pulse {
-                        _stream: stream,
-                        queue,
-                        target_samples,
-                        max_samples,
-                        metrics: metrics.clone(),
-                    },
-                }),
-                |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
-                MediaEngineError::from,
-                || Self::open_cpal(device_id, metrics),
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::open_cpal(device_id, metrics)
-        }
-    }
-
-    fn open_cpal(
-        device_id: Option<&str>,
-        metrics: Option<Arc<AudioIoMetrics>>,
-    ) -> Result<Self, MediaEngineError> {
-        let device = resolve_output_device(device_id)?;
-        let supported = device.default_output_config().map_err(|err| {
-            MediaEngineError::Unavailable(format!("failed to query default output config: {err}"))
-        })?;
-        let (config, sample_format) = preferred_stream_config(supported);
-        let dst_rate = config.sample_rate.0;
-        let dst_channels = usize::from(config.channels).max(1);
-        let target_samples = playout_samples_for_ms(dst_rate, dst_channels, 30);
-        let max_samples = playout_samples_for_ms(dst_rate, dst_channels, 80);
-        let crossfade_frames = crossfade_frames_for_rate(dst_rate);
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(max_samples)));
-
-        let stream = open_cpal_stream_with_buffer_fallback(&config, |cfg| {
-            let out_cb = Arc::clone(&queue);
-            let metrics_cb = metrics.clone();
-            let err_metrics = metrics.clone();
-            let err_fn = move |_| {
-                if let Some(m) = err_metrics.as_ref() {
-                    m.audio_backend_errors.fetch_add(1, Ordering::Relaxed);
-                }
-            };
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let mut smoother = PlayoutUnderrunSmoother::new(dst_rate, dst_channels);
-                    device.build_output_stream(
-                        cfg,
-                        move |data: &mut [f32], _| {
-                            let underrun_counter =
-                                metrics_cb.as_deref().map(|m| &m.playout_underrun_events);
-                            if let Ok(mut q) = out_cb.lock() {
-                                smoother.fill_f32(&mut q, data, underrun_counter);
-                                if let Some(m) = metrics_cb.as_ref() {
-                                    let q_ms = (q.len() as f32 * 1000.0)
-                                        / (dst_rate as f32 * dst_channels as f32);
-                                    AudioIoMetrics::store_opt_ms(&m.playout_queue_ms_bits, q_ms);
-                                }
-                            } else {
-                                data.fill(0.0);
-                            }
-                            if let Some(m) = metrics_cb.as_ref() {
-                                let frames = data.len() / dst_channels;
-                                if frames > 0 && dst_rate > 0 {
-                                    let cb_ms = (frames as f32 * 1000.0) / dst_rate as f32;
-                                    AudioIoMetrics::store_opt_ms(&m.actual_callback_ms_bits, cb_ms);
-                                }
-                            }
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let mut smoother = PlayoutUnderrunSmoother::new(dst_rate, dst_channels);
-                    device.build_output_stream(
-                        cfg,
-                        move |data: &mut [i16], _| {
-                            let underrun_counter =
-                                metrics_cb.as_deref().map(|m| &m.playout_underrun_events);
-                            if let Ok(mut q) = out_cb.lock() {
-                                smoother.fill_i16_from_f32(&mut q, data, underrun_counter);
-                                if let Some(m) = metrics_cb.as_ref() {
-                                    let q_ms = (q.len() as f32 * 1000.0)
-                                        / (dst_rate as f32 * dst_channels as f32);
-                                    AudioIoMetrics::store_opt_ms(&m.playout_queue_ms_bits, q_ms);
-                                }
-                            } else {
-                                data.fill(0);
-                            }
-                            if let Some(m) = metrics_cb.as_ref() {
-                                let frames = data.len() / dst_channels;
-                                if frames > 0 && dst_rate > 0 {
-                                    let cb_ms = (frames as f32 * 1000.0) / dst_rate as f32;
-                                    AudioIoMetrics::store_opt_ms(&m.actual_callback_ms_bits, cb_ms);
-                                }
-                            }
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-                other => {
-                    return Err(MediaEngineError::Unavailable(format!(
-                        "unsupported audio output sample format: {other:?}"
-                    )));
-                }
-            }
-            .map_err(|err| {
-                MediaEngineError::OperationFailed(format!("failed to build output stream: {err}"))
-            })?;
-
-            stream.play().map_err(|err| {
-                MediaEngineError::OperationFailed(format!("failed to start output stream: {err}"))
-            })?;
-
-            Ok(stream)
-        })?;
-
-        Ok(Self {
-            inner: OutputStreamInner::Cpal {
-                _stream: stream,
-                queue,
-                dst_rate,
-                dst_channels,
-                target_samples,
-                max_samples,
-                crossfade_frames,
-                resampled_scratch: Vec::new(),
-                metrics,
-            },
-        })
-    }
-
-    /// Returns true when the internal playout queue already holds at least the target latency
-    /// (pacing signal, not an overflow).
-    #[must_use]
-    pub fn is_queue_full(&self) -> bool {
-        match &self.inner {
-            #[cfg(target_os = "linux")]
-            OutputStreamInner::Pulse {
-                queue,
-                target_samples,
-                max_samples,
-                ..
-            } => queue.lock().map(|q| q.len()).unwrap_or(*max_samples) >= *target_samples,
-            OutputStreamInner::Cpal {
-                queue,
-                target_samples,
-                max_samples,
-                ..
-            } => queue.lock().map(|q| q.len()).unwrap_or(*max_samples) >= *target_samples,
-        }
-    }
-
-    /// Enqueue a 48 kHz mono `i16` frame into the playout buffer with soft-drop and crossfade.
-    pub fn push_48k_mono(&mut self, samples: &[i16]) {
-        match &mut self.inner {
-            #[cfg(target_os = "linux")]
-            OutputStreamInner::Pulse {
-                queue,
-                target_samples,
-                max_samples,
-                metrics,
-                ..
-            } => {
-                if let Ok(mut q) = queue.lock() {
-                    let res = push_bounded_soft_drop(
-                        &mut q,
-                        samples,
-                        1,
-                        *target_samples,
-                        *max_samples,
-                        CROSSFADE_FRAMES_48K,
-                    );
-                    if let Some(m) = metrics.as_ref() {
-                        if res.overflowed {
-                            m.playout_overflow_events.fetch_add(1, Ordering::Relaxed);
-                            m.playout_dropped_samples
-                                .fetch_add(res.dropped_samples as u64, Ordering::Relaxed);
-                        }
-                        let q_ms = (q.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-                        AudioIoMetrics::store_opt_ms(&m.playout_queue_ms_bits, q_ms);
-                    }
-                }
-            }
-            OutputStreamInner::Cpal {
-                queue,
-                dst_rate,
-                dst_channels,
-                target_samples,
-                max_samples,
-                crossfade_frames,
-                resampled_scratch,
-                metrics,
-                ..
-            } => {
-                resample_mono_48k_to_f32(samples, *dst_rate, *dst_channels, resampled_scratch);
-                if let Ok(mut q) = queue.lock() {
-                    let res = push_bounded_soft_drop(
-                        &mut q,
-                        resampled_scratch,
-                        *dst_channels,
-                        *target_samples,
-                        *max_samples,
-                        *crossfade_frames,
-                    );
-                    if let Some(m) = metrics.as_ref() {
-                        if res.overflowed {
-                            m.playout_overflow_events.fetch_add(1, Ordering::Relaxed);
-                            m.playout_dropped_samples
-                                .fetch_add(res.dropped_samples as u64, Ordering::Relaxed);
-                        }
-                        let q_ms =
-                            (q.len() as f32 * 1000.0) / (*dst_rate as f32 * *dst_channels as f32);
-                        AudioIoMetrics::store_opt_ms(&m.playout_queue_ms_bits, q_ms);
-                    }
-                }
-            }
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

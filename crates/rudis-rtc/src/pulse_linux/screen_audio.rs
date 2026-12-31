@@ -176,10 +176,17 @@ unsafe extern "C" fn sink_input_info_cb(
     }
 }
 
-/// Enumerate active PulseAudio/PipeWire application playback streams (`sink-input`s),
-/// excluding Rudis's own process to prevent call audio echo.
-pub fn list_sink_inputs() -> Result<Vec<AudioAppSourceInfo>, PulseError> {
-    let conn = PulseConnection::connect()?;
+fn ensure_sink_input_exists(raw: &[RawSinkInput], sink_input_index: u32) -> Result<(), PulseError> {
+    if raw.iter().any(|entry| entry.index == sink_input_index) {
+        Ok(())
+    } else {
+        Err(PulseError::DeviceNotFound(format!(
+            "PulseAudio sink-input {sink_input_index} not found"
+        )))
+    }
+}
+
+fn list_sink_inputs_on(conn: &PulseConnection) -> Result<Vec<RawSinkInput>, PulseError> {
     let list_fn = conn.api.screen_audio.require_list_fn()?;
 
     let state = Arc::new(SinkInputListState {
@@ -246,7 +253,14 @@ pub fn list_sink_inputs() -> Result<Vec<AudioAppSourceInfo>, PulseError> {
         (conn.api.threaded_mainloop_unlock)(conn.mainloop);
     }
 
-    let raw = wait_res?;
+    wait_res
+}
+
+/// Enumerate active PulseAudio/PipeWire application playback streams (`sink-input`s),
+/// excluding Rudis's own process to prevent call audio echo.
+pub fn list_sink_inputs() -> Result<Vec<AudioAppSourceInfo>, PulseError> {
+    let conn = PulseConnection::connect()?;
+    let raw = list_sink_inputs_on(&conn)?;
     Ok(build_audio_app_sources(&raw, std::process::id()))
 }
 
@@ -419,6 +433,8 @@ where
 {
     let conn = PulseConnection::connect()?;
     let syms = conn.api.screen_audio.require_monitor_syms()?;
+    let raw_inputs = list_sink_inputs_on(&conn)?;
+    ensure_sink_input_exists(&raw_inputs, sink_input_index)?;
     let api = conn.api;
 
     let spec = PaSampleSpec {
@@ -787,5 +803,41 @@ mod tests {
         assert_eq!(sources[0].pid, Some(5678));
         assert_eq!(sources[0].stream_id.as_deref(), Some("11"));
         assert_eq!(sources[0].label, "Firefox — Music");
+    }
+
+    #[test]
+    fn ensure_sink_input_exists_rejects_missing_index() {
+        let raw = vec![
+            RawSinkInput {
+                index: 10,
+                pid: Some(1234),
+                label: "App A".to_string(),
+            },
+            RawSinkInput {
+                index: 42,
+                pid: Some(5678),
+                label: "App B".to_string(),
+            },
+        ];
+
+        assert!(ensure_sink_input_exists(&raw, 42).is_ok());
+        assert!(matches!(
+            ensure_sink_input_exists(&raw, u32::MAX - 1),
+            Err(PulseError::DeviceNotFound(_))
+        ));
+        assert!(matches!(
+            ensure_sink_input_exists(&[], 42),
+            Err(PulseError::DeviceNotFound(_))
+        ));
+
+        // When a live PulseAudio/PipeWire daemon is reachable, start_sink_input_monitor
+        // must reject a nonexistent index instead of returning PA_STREAM_READY.
+        if list_sink_inputs().is_ok() {
+            let res = start_sink_input_monitor(u32::MAX - 1, |_| {}, |_| {});
+            assert!(
+                matches!(res, Err(PulseError::DeviceNotFound(_))),
+                "expected DeviceNotFound for nonexistent sink_input_index"
+            );
+        }
     }
 }

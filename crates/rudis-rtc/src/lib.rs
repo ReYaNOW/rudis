@@ -586,6 +586,11 @@ impl LiveKitMediaEngine {
             ));
         };
         if let Some(session) = guard.as_mut() {
+            if !session.is_alive() {
+                return Err(MediaEngineError::OperationFailed(
+                    "media worker is not alive".to_string(),
+                ));
+            }
             session.send_command(cmd)?;
             return Ok(true);
         }
@@ -1970,5 +1975,44 @@ mod tests {
         assert_eq!(stops, 0);
         assert_eq!(zeros, 0);
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn forward_to_worker_if_active_rejects_dead_session() {
+        let engine = LiveKitMediaEngine::new();
+        assert!(
+            !engine
+                .forward_to_worker_if_active(&WorkerCommand::StopScreenShare)
+                .expect("idle engine returns Ok(false)")
+        );
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.arg("--list")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut cmd).expect("spawn short-lived child");
+        let stdin = child.take_stdin();
+        let _ = child.wait_timeout(Duration::from_secs(5));
+
+        let session = WorkerSession {
+            child,
+            stdin,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            stdout_thread: None,
+            shm_thread: None,
+            shm_path: std::env::temp_dir().join("rudis-rtc-dead-session-test.shm"),
+            shutdown_done: false,
+        };
+        *engine.worker.lock().expect("worker lock") = Some(session);
+
+        let err = engine
+            .forward_to_worker_if_active(&WorkerCommand::StopScreenShare)
+            .expect_err("dead worker session must fail forwarding");
+        assert!(
+            matches!(err, MediaEngineError::OperationFailed(ref msg) if msg.contains("not alive")),
+            "expected OperationFailed(not alive), got {err:?}"
+        );
     }
 }

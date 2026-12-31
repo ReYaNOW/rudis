@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rudis_core::traits::{MediaDevice, MediaEngineError};
 
-use crate::audio::TARGET_SAMPLE_RATE;
+use crate::audio::{AudioWakeSignal, TARGET_SAMPLE_RATE};
 
 use self::ffi::{
     PA_CONTEXT_FAILED, PA_CONTEXT_NOAUTOSPAWN, PA_CONTEXT_READY, PA_CONTEXT_TERMINATED,
@@ -41,6 +41,14 @@ const OP_TIMEOUT: Duration = Duration::from_millis(1800);
 const RECORD_FRAGSIZE_BYTES: u32 = 960;
 /// 20 ms mono S16LE at 48 kHz = 960 samples = 1920 bytes.
 const PLAYBACK_TLENGTH_BYTES: u32 = 1920;
+/// 10 ms mono S16LE at 48 kHz = 480 samples = 960 bytes.
+const PLAYBACK_PREBUF_BYTES: u32 = 960;
+/// 10 ms mono S16LE at 48 kHz = 480 samples = 960 bytes.
+const PLAYBACK_MINREQ_BYTES: u32 = 960;
+/// Preallocated sample scratch capacity for PulseAudio RT callbacks (avoiding heap growth).
+const PA_PCM_SCRATCH_CAP: usize = 2048;
+/// Preallocated byte scratch capacity for PulseAudio playback RT callbacks (`2 * 2048`).
+const PA_BYTE_SCRATCH_CAP: usize = 4096;
 
 /// Errors returned by the Linux PulseAudio/PipeWire backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,10 +805,14 @@ pub fn list_outputs() -> Result<Vec<MediaDevice>, PulseError> {
 
 type RecordSampleCallback = Box<dyn FnMut(&[i16]) + Send + 'static>;
 
+struct RecordCbInner {
+    on_samples: RecordSampleCallback,
+    scratch: Vec<i16>,
+}
+
 struct RecordCallbackState {
     api: &'static PulseApi,
-    on_samples: Mutex<RecordSampleCallback>,
-    scratch: Mutex<Vec<i16>>,
+    inner: Mutex<RecordCbInner>,
 }
 
 unsafe extern "C" fn record_read_cb(stream: *mut PaStream, _nbytes: usize, userdata: *mut c_void) {
@@ -820,19 +832,18 @@ unsafe extern "C" fn record_read_cb(stream: *mut PaStream, _nbytes: usize, userd
         if !data_ptr.is_null() {
             let sample_count = nbytes / 2;
             if sample_count > 0
-                && let Ok(mut scratch) = state.scratch.lock()
+                && let Ok(mut inner) = state.inner.try_lock()
             {
-                scratch.clear();
-                scratch.reserve(sample_count);
+                let inner_ref = &mut *inner;
+                inner_ref.scratch.clear();
+                inner_ref.scratch.reserve(sample_count);
                 // SAFETY: `data_ptr` is valid for `nbytes` bytes until `pa_stream_drop`.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data_ptr as *const u8, sample_count * 2) };
                 for &chunk in bytes.as_chunks::<2>().0 {
-                    scratch.push(i16::from_le_bytes(chunk));
+                    inner_ref.scratch.push(i16::from_le_bytes(chunk));
                 }
-                if let Ok(mut cb) = state.on_samples.lock() {
-                    cb(&scratch);
-                }
+                (inner_ref.on_samples)(&inner_ref.scratch);
             }
         }
         // SAFETY: `nbytes > 0` (either valid data or hole), so `pa_stream_drop` is required.
@@ -844,6 +855,7 @@ unsafe extern "C" fn record_read_cb(stream: *mut PaStream, _nbytes: usize, userd
 pub struct PulseRecordStream {
     conn: Option<PulseConnection>,
     stream: *mut PaStream,
+    wake: Option<Arc<AudioWakeSignal>>,
     _stream_signal: Arc<StateSignal>,
     _cb_state: Arc<RecordCallbackState>,
 }
@@ -854,6 +866,18 @@ unsafe impl Send for PulseRecordStream {}
 impl PulseRecordStream {
     /// Open and connect a 48 kHz mono S16LE record stream, waiting for `PA_STREAM_READY`.
     pub fn start<F>(device_id: Option<&str>, on_samples: F) -> Result<Self, PulseError>
+    where
+        F: FnMut(&[i16]) + Send + 'static,
+    {
+        Self::start_with_wake(device_id, None, on_samples)
+    }
+
+    /// Open and connect a 48 kHz mono S16LE record stream with an optional teardown wake signal.
+    pub fn start_with_wake<F>(
+        device_id: Option<&str>,
+        wake: Option<Arc<AudioWakeSignal>>,
+        on_samples: F,
+    ) -> Result<Self, PulseError>
     where
         F: FnMut(&[i16]) + Send + 'static,
     {
@@ -898,8 +922,10 @@ impl PulseRecordStream {
         });
         let cb_state = Arc::new(RecordCallbackState {
             api,
-            on_samples: Mutex::new(Box::new(on_samples)),
-            scratch: Mutex::new(Vec::with_capacity(960)),
+            inner: Mutex::new(RecordCbInner {
+                on_samples: Box::new(on_samples),
+                scratch: Vec::with_capacity(PA_PCM_SCRATCH_CAP),
+            }),
         });
 
         let attr = PaBufferAttr {
@@ -950,6 +976,7 @@ impl PulseRecordStream {
         let active = Self {
             conn: Some(conn),
             stream,
+            wake,
             _stream_signal: stream_signal,
             _cb_state: cb_state,
         };
@@ -960,6 +987,9 @@ impl PulseRecordStream {
 
 impl Drop for PulseRecordStream {
     fn drop(&mut self) {
+        if let Some(wake) = self.wake.as_ref() {
+            wake.notify_blocking();
+        }
         if let Some(conn) = self.conn.take() {
             // SAFETY: Clearing stream callbacks and disconnecting stream under lock before
             // dropping `conn` (which stops mainloop before `_stream_signal`/`_cb_state` drop).
@@ -981,11 +1011,15 @@ impl Drop for PulseRecordStream {
 
 type PlaybackWriteCallback = Box<dyn FnMut(&mut [i16]) + Send + 'static>;
 
+struct PlaybackCbInner {
+    on_write: PlaybackWriteCallback,
+    pcm_scratch: Vec<i16>,
+    byte_scratch: Vec<u8>,
+}
+
 struct PlaybackCallbackState {
     api: &'static PulseApi,
-    on_write: Mutex<PlaybackWriteCallback>,
-    pcm_scratch: Mutex<Vec<i16>>,
-    byte_scratch: Mutex<Vec<u8>>,
+    inner: Mutex<PlaybackCbInner>,
 }
 
 unsafe extern "C" fn playback_write_cb(
@@ -999,26 +1033,25 @@ unsafe extern "C" fn playback_write_cb(
     // SAFETY: `userdata` points to `Arc<PlaybackCallbackState>` kept alive until after mainloop stop.
     let state = unsafe { &*(userdata as *const PlaybackCallbackState) };
     let sample_count = nbytes / 2;
-    let (Ok(mut pcm), Ok(mut bytes)) = (state.pcm_scratch.lock(), state.byte_scratch.lock()) else {
+    let Ok(mut inner) = state.inner.try_lock() else {
         return;
     };
-    pcm.resize(sample_count, 0);
-    if let Ok(mut cb) = state.on_write.lock() {
-        cb(&mut pcm);
-    } else {
-        pcm.fill(0);
+    let inner_ref = &mut *inner;
+    inner_ref.pcm_scratch.resize(sample_count, 0);
+    (inner_ref.on_write)(&mut inner_ref.pcm_scratch);
+    inner_ref.byte_scratch.clear();
+    inner_ref.byte_scratch.reserve(sample_count * 2);
+    for &sample in inner_ref.pcm_scratch.iter() {
+        inner_ref
+            .byte_scratch
+            .extend_from_slice(&sample.to_le_bytes());
     }
-    bytes.clear();
-    bytes.reserve(sample_count * 2);
-    for &sample in pcm.iter() {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    // SAFETY: `pa_stream_write` with `free_cb = None` copies `bytes` synchronously.
+    // SAFETY: `pa_stream_write` with `free_cb = None` copies `byte_scratch` synchronously.
     let _ = unsafe {
         (state.api.stream_write)(
             stream,
-            bytes.as_ptr().cast::<c_void>(),
-            bytes.len(),
+            inner_ref.byte_scratch.as_ptr().cast::<c_void>(),
+            inner_ref.byte_scratch.len(),
             None,
             0,
             PA_SEEK_RELATIVE,
@@ -1030,6 +1063,7 @@ unsafe extern "C" fn playback_write_cb(
 pub struct PulsePlaybackStream {
     conn: Option<PulseConnection>,
     stream: *mut PaStream,
+    wake: Option<Arc<AudioWakeSignal>>,
     _stream_signal: Arc<StateSignal>,
     _cb_state: Arc<PlaybackCallbackState>,
 }
@@ -1040,6 +1074,18 @@ unsafe impl Send for PulsePlaybackStream {}
 impl PulsePlaybackStream {
     /// Open and connect a 48 kHz mono S16LE playback stream, waiting for `PA_STREAM_READY`.
     pub fn start<F>(device_id: Option<&str>, on_write: F) -> Result<Self, PulseError>
+    where
+        F: FnMut(&mut [i16]) + Send + 'static,
+    {
+        Self::start_with_wake(device_id, None, on_write)
+    }
+
+    /// Open and connect a 48 kHz mono S16LE playback stream with an optional teardown wake signal.
+    pub fn start_with_wake<F>(
+        device_id: Option<&str>,
+        wake: Option<Arc<AudioWakeSignal>>,
+        on_write: F,
+    ) -> Result<Self, PulseError>
     where
         F: FnMut(&mut [i16]) + Send + 'static,
     {
@@ -1080,16 +1126,18 @@ impl PulsePlaybackStream {
         });
         let cb_state = Arc::new(PlaybackCallbackState {
             api,
-            on_write: Mutex::new(Box::new(on_write)),
-            pcm_scratch: Mutex::new(Vec::with_capacity(960)),
-            byte_scratch: Mutex::new(Vec::with_capacity(1920)),
+            inner: Mutex::new(PlaybackCbInner {
+                on_write: Box::new(on_write),
+                pcm_scratch: Vec::with_capacity(PA_PCM_SCRATCH_CAP),
+                byte_scratch: Vec::with_capacity(PA_BYTE_SCRATCH_CAP),
+            }),
         });
 
         let attr = PaBufferAttr {
             maxlength: u32::MAX,
             tlength: PLAYBACK_TLENGTH_BYTES,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
+            prebuf: PLAYBACK_PREBUF_BYTES,
+            minreq: PLAYBACK_MINREQ_BYTES,
             fragsize: u32::MAX,
         };
 
@@ -1140,6 +1188,7 @@ impl PulsePlaybackStream {
         let active = Self {
             conn: Some(conn),
             stream,
+            wake,
             _stream_signal: stream_signal,
             _cb_state: cb_state,
         };
@@ -1150,6 +1199,9 @@ impl PulsePlaybackStream {
 
 impl Drop for PulsePlaybackStream {
     fn drop(&mut self) {
+        if let Some(wake) = self.wake.as_ref() {
+            wake.notify_blocking();
+        }
         if let Some(conn) = self.conn.take() {
             // SAFETY: Clearing stream callbacks and disconnecting stream under lock before
             // dropping `conn` (which stops mainloop before `_stream_signal`/`_cb_state` drop).

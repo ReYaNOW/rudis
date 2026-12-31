@@ -13,7 +13,7 @@ mod screen_share;
 #[path = "media_worker/screen_share_remote.rs"]
 mod screen_share_remote;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use livekit::id::TrackSid;
 use livekit::options::{FecProtection, TrackPublishOptions};
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
@@ -31,7 +30,6 @@ use livekit::prelude::{
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
-use livekit::webrtc::native::apm::AudioProcessingModule;
 use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
@@ -42,7 +40,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use rudis_rtc::audio::{
-    AudioIoMetrics, FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, VoiceGate, clamp_peer_gain,
+    AudioIoMetrics, AudioWakeSignal, FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE, clamp_peer_gain,
 };
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
@@ -59,8 +57,9 @@ use rudis_rtc::video::{
 };
 
 use self::audio_io::{
-    AudioSwitchOutcome, AudioSwitchTracker, discard_audio_switch_outcome,
-    open_initial_playout_thread, pump_remote_audio_stream, spawn_audio_capture_thread,
+    AudioSwitchOutcome, AudioSwitchTracker, AudioThreadControl, SharedAudioState,
+    discard_audio_switch_outcome, open_initial_playout_thread, pump_remote_audio_stream,
+    spawn_audio_capture_thread,
 };
 use self::screen_share::{
     ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, ScreenUpdateOutcome,
@@ -72,10 +71,11 @@ use self::screen_share_remote::{
     prepare_remote_rgba_for_shm,
 };
 
-const TARGET_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 3;
-const MAX_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 8;
-const TARGET_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
-const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 6;
+const TARGET_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
+const MAX_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 5;
+#[cfg(test)]
+const TARGET_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS;
+const MAX_CAPTURE_PENDING_SAMPLES: usize = FRAME_SAMPLES_10MS * 4;
 const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_APM_STREAM_DELAY_MS: i32 = 40;
 const MIC_LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(50);
@@ -85,54 +85,8 @@ const SYNTHETIC_CAMERA_WIDTH: u32 = 320;
 const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 30;
-const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 4;
-
-struct SharedAudioState {
-    voice_gate: VoiceGate,
-    mic_muted: bool,
-    deafened: bool,
-    input_gain: f32,
-    master_output_volume: f32,
-    peer_volumes: HashMap<Uuid, f32>,
-    screen_volumes: HashMap<Uuid, f32>,
-    voice_queues: HashMap<(Uuid, TrackSid), VecDeque<i16>>,
-    screen_audio_queues: HashMap<(Uuid, TrackSid), VecDeque<i16>>,
-    apm: AudioProcessingModule,
-    #[cfg(test)]
-    capture_frames_published: usize,
-    #[cfg(test)]
-    last_mixed_playout_frame: Option<Vec<i16>>,
-}
-
-impl SharedAudioState {
-    fn new(
-        voice_mode: VoiceMode,
-        mic_muted: bool,
-        deafened: bool,
-        input_gain: f32,
-        master_output_volume: f32,
-    ) -> Self {
-        let mut apm = AudioProcessingModule::new(true, true, true, true);
-        let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
-        Self {
-            voice_gate: VoiceGate::new(voice_mode),
-            mic_muted: mic_muted || deafened,
-            deafened,
-            input_gain: clamp_peer_gain(input_gain),
-            master_output_volume: clamp_peer_gain(master_output_volume),
-            peer_volumes: HashMap::new(),
-            screen_volumes: HashMap::new(),
-            voice_queues: HashMap::new(),
-            screen_audio_queues: HashMap::new(),
-            apm,
-            #[cfg(test)]
-            capture_frames_published: 0,
-            #[cfg(test)]
-            last_mixed_playout_frame: None,
-        }
-    }
-}
+const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
+const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 3;
 
 struct CameraPublisherHandle {
     stop_flag: Arc<AtomicBool>,
@@ -166,11 +120,13 @@ struct ActiveCall {
     room: Option<Arc<Room>>,
     audio_source: Option<NativeAudioSource>,
     active_speakers: HashSet<Uuid>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
     capture_stop_flag: Arc<AtomicBool>,
+    capture_wake: Arc<AudioWakeSignal>,
     playout_stop_flag: Arc<AtomicBool>,
+    playout_output_wake: Arc<AudioWakeSignal>,
     capture_thread: Option<JoinHandle<()>>,
     playout_thread: Option<JoinHandle<()>>,
     capture_switch: AudioSwitchTracker,
@@ -195,7 +151,10 @@ impl ActiveCall {
             self.audio_out = pending_out;
         }
         self.capture_stop_flag.store(true, Ordering::Release);
+        self.capture_wake.notify_blocking();
         self.playout_stop_flag.store(true, Ordering::Release);
+        self.playout_output_wake.notify_blocking();
+        self.audio_state.rx_wake.notify_blocking();
         let was_sharing = self.screen_share.stop_active(self.room.as_deref()).await;
         if was_sharing && let Some(reason) = disconnect_screen_reason {
             emit_event(&WorkerEvent::ScreenShareStopped {
@@ -245,7 +204,7 @@ impl ActiveCall {
             shm_writer: Arc::clone(&self.shm_writer),
         })
         .await?;
-        let (playout_stop_flag, playout_thread) = open_initial_playout_thread(
+        let (playout_stop_flag, playout_output_wake, playout_thread) = open_initial_playout_thread(
             self.audio_out.clone(),
             Arc::clone(&self.audio_state),
             Arc::clone(&self.audio_metrics),
@@ -254,8 +213,10 @@ impl ActiveCall {
         self.room = Some(Arc::new(connected.room));
         self.audio_source = Some(connected.audio_source);
         self.capture_stop_flag = connected.capture_stop_flag;
+        self.capture_wake = connected.capture_wake;
         self.capture_thread = connected.capture_thread;
         self.playout_stop_flag = playout_stop_flag;
+        self.playout_output_wake = playout_output_wake;
         self.playout_thread = playout_thread;
         self.camera_handle = connected.camera_handle;
         self.disconnected = false;
@@ -638,7 +599,7 @@ struct ConnectConfig<'a> {
     audio_in: Option<DeviceId>,
     camera_enabled: bool,
     camera_device: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
 }
@@ -648,6 +609,7 @@ struct ConnectedStreams {
     rx: mpsc::UnboundedReceiver<RoomEvent>,
     audio_source: NativeAudioSource,
     capture_stop_flag: Arc<AtomicBool>,
+    capture_wake: Arc<AudioWakeSignal>,
     capture_thread: Option<JoinHandle<()>>,
     camera_handle: Option<CameraPublisherHandle>,
 }
@@ -681,7 +643,9 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
     }
 
     let capture_stop_flag = Arc::new(AtomicBool::new(false));
+    let capture_wake = Arc::new(AudioWakeSignal::new());
     let capture_stop_for_open = Arc::clone(&capture_stop_flag);
+    let capture_wake_for_open = Arc::clone(&capture_wake);
     let audio_source_for_open = audio_source.clone();
     let audio_metrics_for_cap = Arc::clone(&cfg.audio_metrics);
     let rt_handle = tokio::runtime::Handle::current();
@@ -691,8 +655,11 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
             audio_source_for_open,
             cfg.audio_state,
             audio_metrics_for_cap,
-            capture_stop_for_open,
-            Arc::new(AtomicBool::new(true)),
+            AudioThreadControl {
+                stop_flag: capture_stop_for_open,
+                activate_flag: Arc::new(AtomicBool::new(true)),
+                wake: capture_wake_for_open,
+            },
             rt_handle,
         )
     })
@@ -733,6 +700,7 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
         rx,
         audio_source,
         capture_stop_flag,
+        capture_wake,
         capture_thread,
         camera_handle,
     })
@@ -759,13 +727,13 @@ async fn start_call(
         .map_err(|err| format!("failed to open shm video ring '{shm_path}': {err}"))?;
     let shm_writer = Arc::new(Mutex::new(shm_ring));
 
-    let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+    let audio_state = Arc::new(SharedAudioState::new(
         voice_mode,
         mic_muted,
         deafened,
         input_gain,
         master_output_volume,
-    )));
+    ));
     let audio_metrics = Arc::new(AudioIoMetrics::new());
     let connected = connect_and_publish(ConnectConfig {
         url: &url,
@@ -779,7 +747,7 @@ async fn start_call(
     })
     .await?;
 
-    let (playout_stop_flag, playout_thread) = open_initial_playout_thread(
+    let (playout_stop_flag, playout_output_wake, playout_thread) = open_initial_playout_thread(
         audio_out.clone(),
         Arc::clone(&audio_state),
         Arc::clone(&audio_metrics),
@@ -802,7 +770,9 @@ async fn start_call(
             audio_metrics,
             shm_writer,
             capture_stop_flag: connected.capture_stop_flag,
+            capture_wake: connected.capture_wake,
             playout_stop_flag,
+            playout_output_wake,
             capture_thread: connected.capture_thread,
             playout_thread,
             capture_switch: AudioSwitchTracker::default(),
@@ -849,36 +819,25 @@ async fn handle_runtime_command(
             }
         }
         WorkerCommand::SetMicMuted { muted } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.mic_muted = muted;
-            }
+            call.audio_state.set_mic_muted(muted);
         }
         WorkerCommand::SetDeafened { deafened } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.deafened = deafened;
-                if deafened {
-                    state.mic_muted = true;
-                }
-            }
+            call.audio_state.set_deafened(deafened);
         }
         WorkerCommand::SetVoiceMode { mode } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.voice_gate.set_mode(mode);
+            if let Ok(mut gate) = call.audio_state.voice_gate.lock() {
+                gate.set_mode(mode);
             }
         }
         WorkerCommand::SetInputGain { gain } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.input_gain = clamp_peer_gain(gain);
-            }
+            call.audio_state.set_input_gain(gain);
         }
         WorkerCommand::SetMasterOutputVolume { gain } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.master_output_volume = clamp_peer_gain(gain);
-            }
+            call.audio_state.set_master_output_volume(gain);
         }
         WorkerCommand::SetPeerVolume { user_id, gain } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.peer_volumes.insert(user_id, clamp_peer_gain(gain));
+            if let Ok(mut mixer) = call.audio_state.rx_mixer.lock() {
+                mixer.peer_volumes.insert(user_id, clamp_peer_gain(gain));
             }
         }
         WorkerCommand::SetCameraEnabled { enabled, device_id } => {
@@ -966,13 +925,13 @@ async fn handle_runtime_command(
             }
         }
         WorkerCommand::SetScreenShareVolume { user_id, gain } => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.screen_volumes.insert(user_id, clamp_peer_gain(gain));
+            if let Ok(mut mixer) = call.audio_state.rx_mixer.lock() {
+                mixer.screen_volumes.insert(user_id, clamp_peer_gain(gain));
             }
         }
         WorkerCommand::ForcePttRelease => {
-            if let Ok(mut state) = call.audio_state.lock() {
-                state.voice_gate.force_release();
+            if let Ok(mut gate) = call.audio_state.voice_gate.lock() {
+                gate.force_release();
             }
         }
         WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
@@ -1463,6 +1422,8 @@ async fn start_camera_publisher(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::audio_io::AudioSwitchKind;
     use super::*;
     use rudis_rtc::audio::{playout_samples_for_ms, push_bounded_drop_oldest};
@@ -1543,17 +1504,19 @@ mod tests {
                 room: None,
                 audio_source: None,
                 active_speakers: HashSet::new(),
-                audio_state: Arc::new(Mutex::new(SharedAudioState::new(
+                audio_state: Arc::new(SharedAudioState::new(
                     VoiceMode::default(),
                     false,
                     false,
                     1.0,
                     1.0,
-                ))),
+                )),
                 audio_metrics: Arc::new(AudioIoMetrics::new()),
                 shm_writer: Arc::new(Mutex::new(shm_ring)),
                 capture_stop_flag: Arc::new(AtomicBool::new(false)),
+                capture_wake: Arc::new(AudioWakeSignal::new()),
                 playout_stop_flag: Arc::new(AtomicBool::new(false)),
+                playout_output_wake: Arc::new(AudioWakeSignal::new()),
                 capture_thread: None,
                 playout_thread: None,
                 capture_switch: AudioSwitchTracker::default(),
@@ -1569,8 +1532,10 @@ mod tests {
                 pipeline_stats_tracker: PipelineStatsTracker::new(),
             };
 
-            let (in_gen, in_stop, in_act) = call.capture_switch.start(Some("mic-B".to_string()));
-            let (out_gen, out_stop, out_act) = call.playout_switch.start(Some("spk-B".to_string()));
+            let (in_gen, in_stop, in_act, in_wake) =
+                call.capture_switch.start(Some("mic-B".to_string()));
+            let (out_gen, out_stop, out_act, out_wake) =
+                call.playout_switch.start(Some("spk-B".to_string()));
 
             call.teardown_room_streams(None).await;
             call.disconnected = true;
@@ -1597,6 +1562,8 @@ mod tests {
                 device_id: Some("mic-B".to_string()),
                 stop_flag: Arc::clone(&in_stop),
                 activate_flag: Arc::clone(&in_act),
+                wake: Arc::clone(&in_wake),
+                rx_wake: None,
                 result: Err("cancelled".to_string()),
             })
             .await;
@@ -1606,6 +1573,8 @@ mod tests {
                 device_id: Some("spk-B".to_string()),
                 stop_flag: Arc::clone(&out_stop),
                 activate_flag: Arc::clone(&out_act),
+                wake: Arc::clone(&out_wake),
+                rx_wake: Some(Arc::clone(&call.audio_state.rx_wake)),
                 result: Err("cancelled".to_string()),
             })
             .await;

@@ -2,8 +2,10 @@
 //! for `rudis-media-worker`.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,21 +15,309 @@ use livekit::id::TrackSid;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
-use rudis_core::traits::DeviceId;
+use livekit::webrtc::native::apm::AudioProcessingModule;
+use rudis_core::traits::{DeviceId, VoiceMode};
 use rudis_rtc::audio::{
-    AudioInputStream, AudioIoMetrics, AudioOutputStream, CROSSFADE_FRAMES_48K, FRAME_SAMPLES_10MS,
-    TARGET_SAMPLE_RATE, apply_ramped_gain_i16, compute_rms_and_db, fill_synthetic_tone_pcm,
-    mix_streams_48k, push_bounded_soft_drop,
+    AudioInputStream, AudioIoMetrics, AudioOutputStream, AudioWakeSignal, CROSSFADE_FRAMES_48K,
+    FRAME_SAMPLES_10MS, GateEnvelopeTarget, PeakLimiter, SmoothGateEnvelope, TARGET_SAMPLE_RATE,
+    VoiceGate, VoiceGateOutput, VoiceNoiseSuppressor, VoiceProcessingConfig, clamp_peer_gain,
+    compute_rms_and_db, fill_synthetic_tone_pcm, push_bounded_soft_drop,
 };
 use rudis_rtc::ipc::{SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, WorkerEvent};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
-    ActiveCall, MAX_CAPTURE_PENDING_SAMPLES, MAX_MIXER_BUFFER_SAMPLES, MIC_LEVEL_EMIT_INTERVAL,
-    STREAM_READY_TIMEOUT, SYNTHETIC_TONE_AMPLITUDE, SYNTHETIC_TONE_FREQ_HZ, SharedAudioState,
-    TARGET_CAPTURE_PENDING_SAMPLES, TARGET_MIXER_BUFFER_SAMPLES, emit_event,
+    ActiveCall, DEFAULT_APM_STREAM_DELAY_MS, MAX_CAPTURE_PENDING_SAMPLES, MAX_MIXER_BUFFER_SAMPLES,
+    MIC_LEVEL_EMIT_INTERVAL, STREAM_READY_TIMEOUT, SYNTHETIC_TONE_AMPLITUDE,
+    SYNTHETIC_TONE_FREQ_HZ, TARGET_MIXER_BUFFER_SAMPLES, emit_event,
 };
+
+const AEC_DELAY_MIN_MS: i32 = 10;
+const AEC_DELAY_MAX_MS: i32 = 250;
+const AEC_DELAY_HYSTERESIS_MS: i32 = 5;
+const AEC_DELAY_EMA_ALPHA: f32 = 0.1;
+const DEFAULT_HW_CALLBACK_MS: f32 = 10.0;
+
+#[inline]
+fn f32_norm_to_i16(x: f32) -> i16 {
+    if !x.is_finite() {
+        return 0;
+    }
+    (x.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+}
+
+pub(super) struct PeerAudioQueue {
+    pub(super) samples: VecDeque<i16>,
+    pub(super) current_gain: f32,
+}
+
+impl PeerAudioQueue {
+    pub(super) fn with_gain(gain: f32) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            current_gain: clamp_peer_gain(gain),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_samples(samples: VecDeque<i16>) -> Self {
+        Self {
+            samples,
+            current_gain: 1.0,
+        }
+    }
+}
+
+impl Default for PeerAudioQueue {
+    fn default() -> Self {
+        Self::with_gain(1.0)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RxMixerState {
+    pub(super) peer_volumes: HashMap<Uuid, f32>,
+    pub(super) screen_volumes: HashMap<Uuid, f32>,
+    pub(super) voice_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
+    pub(super) screen_audio_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
+    #[cfg(test)]
+    pub(super) last_mixed_playout_frame: Option<Vec<i16>>,
+}
+
+/// Shared audio control & DSP state with lock-free atomics and 3 independent mutexes.
+///
+/// Invariant: never lock more than one of `voice_gate`, `apm`, or `rx_mixer` at the same time.
+pub(super) struct SharedAudioState {
+    mic_muted: AtomicBool,
+    deafened: AtomicBool,
+    input_gain_bits: AtomicU32,
+    master_output_volume_bits: AtomicU32,
+    voice_processing_packed: AtomicU32,
+    aec_delay_ms: AtomicI32,
+    capture_queued_ms_bits: AtomicU32,
+    playout_queued_ms_bits: AtomicU32,
+    hw_cb_ms_bits: AtomicU32,
+    pub(super) voice_gate: Mutex<VoiceGate>,
+    pub(super) apm: Mutex<AudioProcessingModule>,
+    pub(super) rx_mixer: Mutex<RxMixerState>,
+    pub(super) rx_wake: Arc<AudioWakeSignal>,
+    #[cfg(test)]
+    pub(super) capture_frames_published: AtomicUsize,
+}
+
+impl SharedAudioState {
+    pub(super) fn new(
+        voice_mode: VoiceMode,
+        mic_muted: bool,
+        deafened: bool,
+        input_gain: f32,
+        master_output_volume: f32,
+    ) -> Self {
+        let vp = VoiceProcessingConfig::default();
+        let mut apm = AudioProcessingModule::new(
+            true,
+            vp.agc_enabled,
+            vp.apm_high_pass_filter(),
+            vp.effective_apm_noise_suppression(),
+        );
+        let _ = apm.set_stream_delay_ms(DEFAULT_APM_STREAM_DELAY_MS);
+        Self {
+            mic_muted: AtomicBool::new(mic_muted || deafened),
+            deafened: AtomicBool::new(deafened),
+            input_gain_bits: AtomicU32::new(clamp_peer_gain(input_gain).to_bits()),
+            master_output_volume_bits: AtomicU32::new(
+                clamp_peer_gain(master_output_volume).to_bits(),
+            ),
+            voice_processing_packed: AtomicU32::new(vp.pack_u32()),
+            aec_delay_ms: AtomicI32::new(DEFAULT_APM_STREAM_DELAY_MS),
+            capture_queued_ms_bits: AtomicU32::new(0.0_f32.to_bits()),
+            playout_queued_ms_bits: AtomicU32::new(0.0_f32.to_bits()),
+            hw_cb_ms_bits: AtomicU32::new(DEFAULT_HW_CALLBACK_MS.to_bits()),
+            voice_gate: Mutex::new(VoiceGate::new(voice_mode)),
+            apm: Mutex::new(apm),
+            rx_mixer: Mutex::new(RxMixerState::default()),
+            rx_wake: Arc::new(AudioWakeSignal::new()),
+            #[cfg(test)]
+            capture_frames_published: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn deafened(&self) -> bool {
+        self.deafened.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::Release);
+        if deafened {
+            self.mic_muted.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn input_gain(&self) -> f32 {
+        f32::from_bits(self.input_gain_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_input_gain(&self, gain: f32) {
+        self.input_gain_bits
+            .store(clamp_peer_gain(gain).to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn master_output_volume(&self) -> f32 {
+        f32::from_bits(self.master_output_volume_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_master_output_volume(&self, gain: f32) {
+        self.master_output_volume_bits
+            .store(clamp_peer_gain(gain).to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn voice_processing(&self) -> VoiceProcessingConfig {
+        VoiceProcessingConfig::unpack_u32(self.voice_processing_packed.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn set_voice_processing(&self, cfg: VoiceProcessingConfig) {
+        self.voice_processing_packed
+            .store(cfg.pack_u32(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn aec_delay_ms(&self) -> i32 {
+        self.aec_delay_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn set_aec_delay_ms(&self, delay_ms: i32) {
+        self.aec_delay_ms.store(
+            delay_ms.clamp(AEC_DELAY_MIN_MS, AEC_DELAY_MAX_MS),
+            Ordering::Release,
+        );
+    }
+
+    #[inline]
+    pub(super) fn capture_queued_ms(&self) -> f32 {
+        f32::from_bits(self.capture_queued_ms_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_capture_queued_ms(&self, ms: f32) {
+        if ms.is_finite() {
+            self.capture_queued_ms_bits
+                .store(ms.max(0.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn playout_queued_ms(&self) -> f32 {
+        f32::from_bits(self.playout_queued_ms_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_playout_queued_ms(&self, ms: f32) {
+        if ms.is_finite() {
+            self.playout_queued_ms_bits
+                .store(ms.max(0.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn hw_cb_ms(&self) -> f32 {
+        f32::from_bits(self.hw_cb_ms_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_hw_cb_ms(&self, ms: f32) {
+        if ms.is_finite() && ms > 0.0 {
+            self.hw_cb_ms_bits.store(ms.to_bits(), Ordering::Release);
+        }
+    }
+}
+
+pub(super) struct PlayoutMixerScratch {
+    pub(super) accum: [f32; FRAME_SAMPLES_10MS],
+    pub(super) mixed_10ms: [i16; FRAME_SAMPLES_10MS],
+    pub(super) current_master_gain: f32,
+    pub(super) limiter: PeakLimiter,
+}
+
+impl PlayoutMixerScratch {
+    pub(super) fn new(initial_master_gain: f32) -> Self {
+        Self {
+            accum: [0.0; FRAME_SAMPLES_10MS],
+            mixed_10ms: [0; FRAME_SAMPLES_10MS],
+            current_master_gain: clamp_peer_gain(initial_master_gain),
+            limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
+        }
+    }
+}
+
+struct AecDelayTracker {
+    ema_ms: f32,
+    applied_delay_ms: i32,
+}
+
+impl AecDelayTracker {
+    fn new(initial_delay_ms: i32) -> Self {
+        let clamped = initial_delay_ms.clamp(AEC_DELAY_MIN_MS, AEC_DELAY_MAX_MS);
+        Self {
+            ema_ms: clamped as f32,
+            applied_delay_ms: clamped,
+        }
+    }
+
+    fn update(&mut self, playout_q_ms: f32, capture_q_ms: f32, hw_cb_ms: f32) -> Option<i32> {
+        let p = if playout_q_ms.is_finite() {
+            playout_q_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let c = if capture_q_ms.is_finite() {
+            capture_q_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let h = if hw_cb_ms.is_finite() {
+            hw_cb_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let raw_ms = (p + c + h * 1.5).clamp(AEC_DELAY_MIN_MS as f32, AEC_DELAY_MAX_MS as f32);
+        self.ema_ms += AEC_DELAY_EMA_ALPHA * (raw_ms - self.ema_ms);
+        let candidate = self
+            .ema_ms
+            .round()
+            .clamp(AEC_DELAY_MIN_MS as f32, AEC_DELAY_MAX_MS as f32) as i32;
+        if (candidate - self.applied_delay_ms).abs() >= AEC_DELAY_HYSTERESIS_MS {
+            self.applied_delay_ms = candidate;
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn applied_delay_ms(&self) -> i32 {
+        self.applied_delay_ms
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AudioSwitchKind {
@@ -39,6 +329,7 @@ pub(super) enum AudioSwitchKind {
 pub(super) struct AudioSwitchTracker {
     generation: u64,
     pending_stop: Option<Arc<AtomicBool>>,
+    pending_wake: Option<Arc<AudioWakeSignal>>,
     pending_device: Option<Option<DeviceId>>,
 }
 
@@ -46,14 +337,16 @@ impl AudioSwitchTracker {
     pub(super) fn start(
         &mut self,
         device_id: Option<DeviceId>,
-    ) -> (u64, Arc<AtomicBool>, Arc<AtomicBool>) {
+    ) -> (u64, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AudioWakeSignal>) {
         let _ = self.cancel_pending();
         self.generation = self.generation.wrapping_add(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let activate_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(AudioWakeSignal::new());
         self.pending_stop = Some(Arc::clone(&stop_flag));
+        self.pending_wake = Some(Arc::clone(&wake));
         self.pending_device = Some(device_id);
-        (self.generation, stop_flag, activate_flag)
+        (self.generation, stop_flag, activate_flag, wake)
     }
 
     pub(super) fn cancel_pending(&mut self) -> Option<Option<DeviceId>> {
@@ -61,15 +354,25 @@ impl AudioSwitchTracker {
         if let Some(prev) = self.pending_stop.take() {
             prev.store(true, Ordering::Release);
         }
+        if let Some(prev_wake) = self.pending_wake.take() {
+            prev_wake.notify_blocking();
+        }
         self.pending_device.take()
     }
 
-    pub(super) fn accept(&mut self, generation: u64, stop_flag: &AtomicBool) -> bool {
+    pub(super) fn accept(
+        &mut self,
+        generation: u64,
+        stop_flag: &AtomicBool,
+        wake: &AudioWakeSignal,
+    ) -> bool {
         if generation != self.generation {
             stop_flag.store(true, Ordering::Release);
+            wake.notify_blocking();
             return false;
         }
         self.pending_stop = None;
+        self.pending_wake = None;
         self.pending_device = None;
         true
     }
@@ -81,11 +384,17 @@ pub(super) struct AudioSwitchOutcome {
     pub device_id: Option<DeviceId>,
     pub stop_flag: Arc<AtomicBool>,
     pub activate_flag: Arc<AtomicBool>,
+    pub wake: Arc<AudioWakeSignal>,
+    pub rx_wake: Option<Arc<AudioWakeSignal>>,
     pub result: Result<JoinHandle<()>, String>,
 }
 
 pub(super) fn discard_audio_switch_outcome(outcome: AudioSwitchOutcome) {
     outcome.stop_flag.store(true, Ordering::Release);
+    outcome.wake.notify_blocking();
+    if let Some(rx_wake) = &outcome.rx_wake {
+        rx_wake.notify_blocking();
+    }
     if let Ok(handle) = outcome.result {
         tokio::task::spawn_blocking(move || {
             let _ = handle.join();
@@ -96,6 +405,7 @@ pub(super) fn discard_audio_switch_outcome(outcome: AudioSwitchOutcome) {
 fn wait_for_activation(
     activate_flag: &AtomicBool,
     stop_flag: &AtomicBool,
+    wake: &AudioWakeSignal,
     mut on_wait: impl FnMut(),
 ) -> bool {
     while !activate_flag.load(Ordering::Acquire) {
@@ -103,7 +413,7 @@ fn wait_for_activation(
             return false;
         }
         on_wait();
-        thread::sleep(Duration::from_millis(2));
+        let _ = wake.wait_timeout(Duration::from_millis(2));
     }
     !stop_flag.load(Ordering::Acquire)
 }
@@ -113,39 +423,138 @@ struct CaptureLoopState {
     last_emitted_zero: bool,
     peak_rms: f32,
     current_input_gain: f32,
+    gate_envelope: SmoothGateEnvelope,
+    capture_limiter: PeakLimiter,
+    noise_suppressor: VoiceNoiseSuppressor,
+    last_vp_config: VoiceProcessingConfig,
+    last_effective_apm_ns: bool,
+    aec_delay: AecDelayTracker,
+}
+
+impl CaptureLoopState {
+    fn new(audio_state: &SharedAudioState) -> Self {
+        let vp = audio_state.voice_processing();
+        let default_vp = VoiceProcessingConfig::default();
+        Self {
+            last_level_emit: None,
+            last_emitted_zero: false,
+            peak_rms: 0.0,
+            current_input_gain: audio_state.input_gain(),
+            gate_envelope: SmoothGateEnvelope::new(TARGET_SAMPLE_RATE),
+            capture_limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
+            noise_suppressor: VoiceNoiseSuppressor::new(vp.noise_mode),
+            // `SharedAudioState::new` initializes `apm` with `VoiceProcessingConfig::default()`.
+            // Tracking that baseline ensures `apm` is reconfigured on the first frame if
+            // `voice_processing_packed` was updated before the capture loop started or if
+            // FastEnhancer falls back to WebRTC APM at runtime.
+            last_vp_config: default_vp,
+            last_effective_apm_ns: default_vp.effective_apm_noise_suppression(),
+            aec_delay: AecDelayTracker::new(audio_state.aec_delay_ms()),
+        }
+    }
 }
 
 fn process_and_publish_capture_frame(
-    frame_10ms: &mut [i16],
-    audio_state: &Arc<Mutex<SharedAudioState>>,
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    audio_state: &Arc<SharedAudioState>,
     audio_metrics: &AudioIoMetrics,
     audio_source: &NativeAudioSource,
     rt_handle: &tokio::runtime::Handle,
     loop_state: &mut CaptureLoopState,
 ) {
     let t0 = Instant::now();
-    let (transmitting, rms) = if let Ok(mut state) = audio_state.lock() {
-        #[cfg(test)]
-        {
-            state.capture_frames_published = state.capture_frames_published.saturating_add(1);
+    #[cfg(test)]
+    {
+        audio_state
+            .capture_frames_published
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // 1) Dynamic AEC delay (EMA + clamp [10, 250] + >=5 ms hysteresis).
+    let new_delay = loop_state.aec_delay.update(
+        audio_state.playout_queued_ms(),
+        audio_state.capture_queued_ms(),
+        audio_state.hw_cb_ms(),
+    );
+    if let Some(delay_ms) = new_delay {
+        audio_state.set_aec_delay_ms(delay_ms);
+    }
+
+    // 2) WebRTC APM (brief `apm` lock only; never held with any other lock).
+    let vp = audio_state.voice_processing();
+    let effective_apm_ns = vp.effective_apm_noise_suppression();
+    let apm_reconfig = effective_apm_ns != loop_state.last_effective_apm_ns
+        || vp.apm_high_pass_filter() != loop_state.last_vp_config.apm_high_pass_filter()
+        || vp.agc_enabled != loop_state.last_vp_config.agc_enabled;
+    if let Ok(mut apm) = audio_state.apm.lock() {
+        if apm_reconfig {
+            *apm = AudioProcessingModule::new(
+                true,
+                vp.agc_enabled,
+                vp.apm_high_pass_filter(),
+                effective_apm_ns,
+            );
+            let _ = apm.set_stream_delay_ms(loop_state.aec_delay.applied_delay_ms());
+        } else if let Some(delay_ms) = new_delay {
+            let _ = apm.set_stream_delay_ms(delay_ms);
         }
-        let _ = state
-            .apm
-            .process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
-        let target_gain = state.input_gain;
-        apply_ramped_gain_i16(frame_10ms, &mut loop_state.current_input_gain, target_gain);
-        let gate = state.voice_gate.evaluate(frame_10ms, t0);
-        let tx = !state.mic_muted && !state.deafened && gate.transmitting;
-        (tx, gate.rms)
+        let _ = apm.process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
+    }
+    loop_state.last_vp_config = vp;
+    loop_state.last_effective_apm_ns = effective_apm_ns;
+
+    // 3) Built-in FastEnhancer-M post-processing (capture-thread owned; serialized via global
+    //    C engine mutex only when neural mode is active).
+    if loop_state.noise_suppressor.mode() != vp.noise_mode {
+        loop_state.noise_suppressor.set_mode(vp.noise_mode);
+    }
+    loop_state.noise_suppressor.process_10ms(frame_10ms);
+
+    // 4) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
+    let gate = if let Ok(mut vg) = audio_state.voice_gate.lock() {
+        vg.evaluate(frame_10ms, t0)
     } else {
-        (false, 0.0)
+        VoiceGateOutput {
+            transmitting: false,
+            rms: 0.0,
+            db: -120.0,
+        }
     };
+
+    // 5) Single-pass SmoothGateEnvelope + ramped input_gain + capture PeakLimiter.
+    let muted_or_deafened = audio_state.mic_muted() || audio_state.deafened();
+    let env_target = if muted_or_deafened {
+        GateEnvelopeTarget::MuteClose
+    } else if gate.transmitting {
+        GateEnvelopeTarget::Open
+    } else {
+        GateEnvelopeTarget::VadClose
+    };
+    loop_state.gate_envelope.set_target(env_target);
+
+    let target_gain = audio_state.input_gain();
+    let start_gain = loop_state.current_input_gain;
+    let gain_step = (target_gain - start_gain) / FRAME_SAMPLES_10MS as f32;
+    for (i, sample) in frame_10ms.iter_mut().enumerate() {
+        let g = start_gain + gain_step * (i as f32);
+        let env_g = loop_state.gate_envelope.next_gain();
+        if env_g == 0.0 {
+            let _ = loop_state.capture_limiter.process_sample(0.0);
+            *sample = 0;
+        } else {
+            let raw = (f32::from(*sample) / 32_768.0) * g * env_g;
+            let limited = loop_state.capture_limiter.process_sample(raw);
+            *sample = f32_norm_to_i16(limited);
+        }
+    }
+    loop_state.current_input_gain = target_gain;
+
     AudioIoMetrics::store_opt_ms(
         &audio_metrics.audio_capture_ms_bits,
         t0.elapsed().as_secs_f32() * 1000.0,
     );
 
-    loop_state.peak_rms = loop_state.peak_rms.max(rms);
+    loop_state.peak_rms = loop_state.peak_rms.max(gate.rms);
     let due = loop_state
         .last_level_emit
         .is_none_or(|prev| t0.saturating_duration_since(prev) >= MIC_LEVEL_EMIT_INTERVAL);
@@ -160,11 +569,9 @@ fn process_and_publish_capture_frame(
         loop_state.last_level_emit = Some(t0);
         loop_state.peak_rms = 0.0;
     }
-    if !transmitting {
-        frame_10ms.fill(0);
-    }
+
     let audio_frame = AudioFrame {
-        data: Cow::Borrowed(frame_10ms),
+        data: Cow::Borrowed(frame_10ms.as_slice()),
         sample_rate: TARGET_SAMPLE_RATE,
         num_channels: 1,
         samples_per_channel: FRAME_SAMPLES_10MS as u32,
@@ -177,32 +584,37 @@ fn process_and_publish_capture_frame(
     );
 }
 
+pub(super) struct AudioThreadControl {
+    pub(super) stop_flag: Arc<AtomicBool>,
+    pub(super) activate_flag: Arc<AtomicBool>,
+    pub(super) wake: Arc<AudioWakeSignal>,
+}
+
 pub(super) fn spawn_audio_capture_thread(
     device_id: Option<DeviceId>,
     audio_source: NativeAudioSource,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
-    stop_flag: Arc<AtomicBool>,
-    activate_flag: Arc<AtomicBool>,
+    control: AudioThreadControl,
     rt_handle: tokio::runtime::Handle,
 ) -> Result<JoinHandle<()>, String> {
+    let AudioThreadControl {
+        stop_flag,
+        activate_flag,
+        wake: capture_wake,
+    } = control;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
+    let wake_for_thread = Arc::clone(&capture_wake);
     let handle = thread::Builder::new()
         .name("rudis-worker-audio-in".to_string())
         .spawn(move || {
-            let mut frame_10ms = vec![0_i16; FRAME_SAMPLES_10MS];
-            let initial_gain = audio_state.lock().map(|s| s.input_gain).unwrap_or(1.0);
-            let mut loop_state = CaptureLoopState {
-                last_level_emit: None,
-                last_emitted_zero: false,
-                peak_rms: 0.0,
-                current_input_gain: initial_gain,
-            };
+            let mut frame_10ms = [0_i16; FRAME_SAMPLES_10MS];
+            let mut loop_state = CaptureLoopState::new(&audio_state);
 
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
                 let _ = ready_tx.send(Ok(()));
-                if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+                if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {}) {
                     return;
                 }
                 let mut phase = 0.0_f64;
@@ -216,6 +628,7 @@ pub(super) fn spawn_audio_capture_thread(
                         &mut frame_10ms,
                     );
                     AudioIoMetrics::store_opt_ms(&audio_metrics.capture_queue_ms_bits, 0.0);
+                    audio_state.set_capture_queued_ms(0.0);
                     process_and_publish_capture_frame(
                         &mut frame_10ms,
                         &audio_state,
@@ -227,7 +640,7 @@ pub(super) fn spawn_audio_capture_thread(
                     next_tick += Duration::from_millis(10);
                     let now = Instant::now();
                     if let Some(rem) = next_tick.checked_duration_since(now) {
-                        thread::sleep(rem);
+                        let _ = wake_for_thread.wait_timeout(rem);
                     } else if now.saturating_duration_since(next_tick) > Duration::from_millis(50) {
                         next_tick = now;
                     }
@@ -235,14 +648,10 @@ pub(super) fn spawn_audio_capture_thread(
                 return;
             }
 
-            let pending = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-                MAX_CAPTURE_PENDING_SAMPLES,
-            )));
-            let stream = match AudioInputStream::open(
+            let stream = match AudioInputStream::open_spsc(
                 device_id.as_deref(),
-                Arc::clone(&pending),
-                TARGET_CAPTURE_PENDING_SAMPLES,
                 MAX_CAPTURE_PENDING_SAMPLES,
+                Some(Arc::clone(&wake_for_thread)),
                 Some(Arc::clone(&audio_metrics)),
             ) {
                 Ok(s) => s,
@@ -253,36 +662,24 @@ pub(super) fn spawn_audio_capture_thread(
             };
             let _ = ready_tx.send(Ok(()));
 
-            if !wait_for_activation(&activate_flag, &stop_for_thread, || {
-                if let Ok(mut q) = pending.lock() {
-                    q.clear();
-                }
+            if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {
+                stream.clear_pending();
             }) {
                 drop(stream);
                 return;
             }
-            if let Ok(mut q) = pending.lock() {
-                q.clear();
-            }
+            stream.clear_pending();
 
             while !stop_for_thread.load(Ordering::Acquire) {
-                let ready = if let Ok(mut q) = pending.lock() {
-                    let q_ms = (q.len() as f32 * 1000.0) / TARGET_SAMPLE_RATE as f32;
-                    AudioIoMetrics::store_opt_ms(&audio_metrics.capture_queue_ms_bits, q_ms);
-                    if q.len() >= FRAME_SAMPLES_10MS {
-                        for slot in &mut frame_10ms {
-                            *slot = q.pop_front().unwrap_or(0);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+                let q_ms = stream.queued_ms();
+                AudioIoMetrics::store_opt_ms(&audio_metrics.capture_queue_ms_bits, q_ms);
+                audio_state.set_capture_queued_ms(q_ms);
+                if let Some(cb_ms) = stream.observed_callback_ms() {
+                    audio_state.set_hw_cb_ms(cb_ms);
+                }
 
-                if !ready {
-                    thread::sleep(Duration::from_millis(5));
+                if !stream.pop_frame(&mut frame_10ms) {
+                    let _ = stream.wait_for_frame(Duration::from_millis(15));
                     continue;
                 }
 
@@ -303,95 +700,106 @@ pub(super) fn spawn_audio_capture_thread(
         Ok(Ok(())) => Ok(handle),
         Ok(Err(err)) => {
             stop_flag.store(true, Ordering::Release);
+            capture_wake.notify_blocking();
             let _ = handle.join();
             Err(err)
         }
         Err(_) => {
             stop_flag.store(true, Ordering::Release);
+            capture_wake.notify_blocking();
             Err("timed out waiting for audio capture stream READY".to_string())
         }
     }
 }
 
-pub(super) fn mix_playout_frame_10ms(
-    audio_state: &Arc<Mutex<SharedAudioState>>,
-    peer_chunks: &mut Vec<(Vec<i16>, f32)>,
-    mixed_10ms: &mut Vec<i16>,
-    current_master_gain: &mut f32,
+fn drain_queue_into_accum(
+    queue: &mut PeerAudioQueue,
+    target_gain: f32,
+    accum: &mut [f32; FRAME_SAMPLES_10MS],
 ) -> bool {
-    peer_chunks.clear();
-    let (deafened, target_master_gain) = if let Ok(mut guard) = audio_state.lock() {
-        let state = &mut *guard;
-        let deaf = state.deafened;
-        let master = state.master_output_volume;
-        let voice_volumes = &state.peer_volumes;
-        let screen_volumes = &state.screen_volumes;
-
-        for ((peer_id, _sid), queue) in state.voice_queues.iter_mut() {
-            if queue.is_empty() {
-                continue;
-            }
-            let mut chunk = Vec::with_capacity(FRAME_SAMPLES_10MS);
-            for _ in 0..FRAME_SAMPLES_10MS {
-                if let Some(s) = queue.pop_front() {
-                    chunk.push(s);
-                } else {
-                    break;
-                }
-            }
-            let gain = voice_volumes.get(peer_id).copied().unwrap_or(1.0);
-            peer_chunks.push((chunk, gain));
-        }
-
-        for ((peer_id, _sid), queue) in state.screen_audio_queues.iter_mut() {
-            if queue.is_empty() {
-                continue;
-            }
-            let mut chunk = Vec::with_capacity(FRAME_SAMPLES_10MS);
-            for _ in 0..FRAME_SAMPLES_10MS {
-                if let Some(s) = queue.pop_front() {
-                    chunk.push(s);
-                } else {
-                    break;
-                }
-            }
-            let gain = screen_volumes.get(peer_id).copied().unwrap_or(1.0);
-            peer_chunks.push((chunk, gain));
-        }
-
-        (deaf, master)
+    if queue.samples.is_empty() {
+        return false;
+    }
+    let start_gain = queue.current_gain;
+    let clamped_target = clamp_peer_gain(target_gain);
+    let step = (clamped_target - start_gain) / FRAME_SAMPLES_10MS as f32;
+    let mut drained = 0usize;
+    for (i, slot) in accum.iter_mut().enumerate() {
+        let Some(sample) = queue.samples.pop_front() else {
+            break;
+        };
+        let gain = start_gain + step * (i as f32);
+        *slot += (f32::from(sample) / 32_768.0) * gain;
+        drained += 1;
+    }
+    queue.current_gain = if drained == FRAME_SAMPLES_10MS {
+        clamped_target
     } else {
-        (true, *current_master_gain)
+        start_gain + step * (drained as f32)
+    };
+    drained > 0
+}
+
+pub(super) fn mix_playout_frame_10ms(
+    audio_state: &Arc<SharedAudioState>,
+    scratch: &mut PlayoutMixerScratch,
+) -> bool {
+    let deafened = audio_state.deafened();
+    let target_master_gain = audio_state.master_output_volume();
+    scratch.accum.fill(0.0);
+
+    let has_any_audio = if let Ok(mut guard) = audio_state.rx_mixer.lock() {
+        let mixer = &mut *guard;
+        let voice_volumes = &mixer.peer_volumes;
+        let screen_volumes = &mixer.screen_volumes;
+        let mut any = false;
+
+        for ((peer_id, _sid), queue) in mixer.voice_queues.iter_mut() {
+            let gain = voice_volumes.get(peer_id).copied().unwrap_or(1.0);
+            if drain_queue_into_accum(queue, gain, &mut scratch.accum) {
+                any = true;
+            }
+        }
+
+        for ((peer_id, _sid), queue) in mixer.screen_audio_queues.iter_mut() {
+            let gain = screen_volumes.get(peer_id).copied().unwrap_or(1.0);
+            if drain_queue_into_accum(queue, gain, &mut scratch.accum) {
+                any = true;
+            }
+        }
+        any
+    } else {
+        false
     };
 
-    if peer_chunks.is_empty() {
+    if !has_any_audio {
         return false;
     }
 
-    let refs: Vec<(&[i16], f32)> = peer_chunks
-        .iter()
-        .map(|(buf, g)| (buf.as_slice(), *g))
-        .collect();
-    mix_streams_48k(&refs, mixed_10ms);
-    if mixed_10ms.len() < FRAME_SAMPLES_10MS {
-        mixed_10ms.resize(FRAME_SAMPLES_10MS, 0);
-    }
-
     if deafened {
-        mixed_10ms.fill(0);
-        *current_master_gain = target_master_gain;
+        scratch.mixed_10ms.fill(0);
+        scratch.current_master_gain = target_master_gain;
+        scratch.limiter.reset();
     } else {
-        apply_ramped_gain_i16(mixed_10ms, current_master_gain, target_master_gain);
-        if let Ok(mut state) = audio_state.lock() {
-            let _ = state
-                .apm
-                .process_reverse_stream(mixed_10ms, TARGET_SAMPLE_RATE as i32, 1);
+        let start_master = scratch.current_master_gain;
+        let master_step = (target_master_gain - start_master) / FRAME_SAMPLES_10MS as f32;
+        for i in 0..FRAME_SAMPLES_10MS {
+            let master_g = start_master + master_step * (i as f32);
+            let scaled = scratch.accum[i] * master_g;
+            let limited = scratch.limiter.process_sample(scaled);
+            scratch.mixed_10ms[i] = f32_norm_to_i16(limited);
+        }
+        scratch.current_master_gain = target_master_gain;
+
+        if let Ok(mut apm) = audio_state.apm.lock() {
+            let _ =
+                apm.process_reverse_stream(&mut scratch.mixed_10ms, TARGET_SAMPLE_RATE as i32, 1);
         }
     }
 
     #[cfg(test)]
-    if let Ok(mut state) = audio_state.lock() {
-        state.last_mixed_playout_frame = Some(mixed_10ms.clone());
+    if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
+        mixer.last_mixed_playout_frame = Some(scratch.mixed_10ms.to_vec());
     }
 
     true
@@ -399,43 +807,38 @@ pub(super) fn mix_playout_frame_10ms(
 
 pub(super) fn spawn_audio_playout_thread(
     device_id: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
     stop_flag: Arc<AtomicBool>,
     activate_flag: Arc<AtomicBool>,
+    output_space_wake: Arc<AudioWakeSignal>,
 ) -> Result<JoinHandle<()>, String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
+    let wake_for_thread = Arc::clone(&output_space_wake);
+    let rx_wake_for_err = Arc::clone(&audio_state.rx_wake);
     let handle = thread::Builder::new()
         .name("rudis-worker-audio-out".to_string())
         .spawn(move || {
-            let mut peer_chunks: Vec<(Vec<i16>, f32)> = Vec::new();
-            let mut mixed_10ms = Vec::with_capacity(FRAME_SAMPLES_10MS);
-            let mut current_master_gain = audio_state
-                .lock()
-                .map(|s| s.master_output_volume)
-                .unwrap_or(1.0);
+            let mut scratch = PlayoutMixerScratch::new(audio_state.master_output_volume());
 
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_OUTPUT_ID) {
                 let _ = ready_tx.send(Ok(()));
-                if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+                if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {}) {
                     return;
                 }
                 while !stop_for_thread.load(Ordering::Acquire) {
-                    let _ = mix_playout_frame_10ms(
-                        &audio_state,
-                        &mut peer_chunks,
-                        &mut mixed_10ms,
-                        &mut current_master_gain,
-                    );
+                    let _ = mix_playout_frame_10ms(&audio_state, &mut scratch);
                     AudioIoMetrics::store_opt_ms(&audio_metrics.playout_queue_ms_bits, 0.0);
-                    thread::sleep(Duration::from_millis(10));
+                    audio_state.set_playout_queued_ms(0.0);
+                    let _ = wake_for_thread.wait_timeout(Duration::from_millis(10));
                 }
                 return;
             }
 
-            let mut stream = match AudioOutputStream::open(
+            let mut stream = match AudioOutputStream::open_with_wake(
                 device_id.as_deref(),
+                Some(Arc::clone(&wake_for_thread)),
                 Some(Arc::clone(&audio_metrics)),
             ) {
                 Ok(s) => s,
@@ -446,28 +849,29 @@ pub(super) fn spawn_audio_playout_thread(
             };
             let _ = ready_tx.send(Ok(()));
 
-            if !wait_for_activation(&activate_flag, &stop_for_thread, || {}) {
+            if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {}) {
                 drop(stream);
                 return;
             }
 
             while !stop_for_thread.load(Ordering::Acquire) {
+                let q_ms = stream.queued_ms();
+                audio_state.set_playout_queued_ms(q_ms);
+                if let Some(cb_ms) = stream.observed_callback_ms() {
+                    audio_state.set_hw_cb_ms(cb_ms);
+                }
+
                 if stream.is_queue_full() {
-                    thread::sleep(Duration::from_millis(3));
+                    let _ = stream.wait_for_output_space(Duration::from_millis(10));
                     continue;
                 }
 
-                if !mix_playout_frame_10ms(
-                    &audio_state,
-                    &mut peer_chunks,
-                    &mut mixed_10ms,
-                    &mut current_master_gain,
-                ) {
-                    thread::sleep(Duration::from_millis(5));
+                if !mix_playout_frame_10ms(&audio_state, &mut scratch) {
+                    let _ = audio_state.rx_wake.wait_timeout(Duration::from_millis(15));
                     continue;
                 }
 
-                stream.push_48k_mono(&mixed_10ms);
+                stream.push_48k_mono(&scratch.mixed_10ms);
             }
             drop(stream);
         })
@@ -477,11 +881,15 @@ pub(super) fn spawn_audio_playout_thread(
         Ok(Ok(())) => Ok(handle),
         Ok(Err(err)) => {
             stop_flag.store(true, Ordering::Release);
+            output_space_wake.notify_blocking();
+            rx_wake_for_err.notify_blocking();
             let _ = handle.join();
             Err(err)
         }
         Err(_) => {
             stop_flag.store(true, Ordering::Release);
+            output_space_wake.notify_blocking();
+            rx_wake_for_err.notify_blocking();
             Err("timed out waiting for audio playout stream READY".to_string())
         }
     }
@@ -489,11 +897,17 @@ pub(super) fn spawn_audio_playout_thread(
 
 pub(super) async fn open_initial_playout_thread(
     audio_out: Option<DeviceId>,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
-) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+) -> (
+    Arc<AtomicBool>,
+    Arc<AudioWakeSignal>,
+    Option<JoinHandle<()>>,
+) {
     let playout_stop_flag = Arc::new(AtomicBool::new(false));
+    let playout_output_wake = Arc::new(AudioWakeSignal::new());
     let playout_stop_for_open = Arc::clone(&playout_stop_flag);
+    let playout_wake_for_open = Arc::clone(&playout_output_wake);
     let playout_thread = match tokio::task::spawn_blocking(move || {
         spawn_audio_playout_thread(
             audio_out,
@@ -501,6 +915,7 @@ pub(super) async fn open_initial_playout_thread(
             audio_metrics,
             playout_stop_for_open,
             Arc::new(AtomicBool::new(true)),
+            playout_wake_for_open,
         )
     })
     .await
@@ -515,14 +930,14 @@ pub(super) async fn open_initial_playout_thread(
             None
         }
     };
-    (playout_stop_flag, playout_thread)
+    (playout_stop_flag, playout_output_wake, playout_thread)
 }
 
 pub(super) async fn pump_remote_audio_stream(
     peer_id: Uuid,
     track_sid: TrackSid,
     mut stream: NativeAudioStream,
-    audio_state: Arc<Mutex<SharedAudioState>>,
+    audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
     is_screen_audio: bool,
     cancelled: Arc<AtomicBool>,
@@ -554,20 +969,28 @@ pub(super) async fn pump_remote_audio_stream(
                 peak_rms = 0.0;
             }
         }
-        if let Ok(mut state) = audio_state.lock() {
+        let pushed = if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
+            let init_gain = if is_screen_audio {
+                mixer.screen_volumes.get(&peer_id).copied().unwrap_or(1.0)
+            } else {
+                mixer.peer_volumes.get(&peer_id).copied().unwrap_or(1.0)
+            };
             let queue = if is_screen_audio {
-                state
+                mixer
                     .screen_audio_queues
                     .entry(queue_key.clone())
-                    .or_default()
+                    .or_insert_with(|| PeerAudioQueue::with_gain(init_gain))
             } else {
-                state.voice_queues.entry(queue_key.clone()).or_default()
+                mixer
+                    .voice_queues
+                    .entry(queue_key.clone())
+                    .or_insert_with(|| PeerAudioQueue::with_gain(init_gain))
             };
             let res = push_bounded_soft_drop(
-                queue,
+                &mut queue.samples,
                 samples,
                 1,
                 TARGET_MIXER_BUFFER_SAMPLES,
@@ -582,6 +1005,12 @@ pub(super) async fn pump_remote_audio_stream(
                     .mixer_dropped_samples
                     .fetch_add(res.dropped_samples as u64, Ordering::Relaxed);
             }
+            !samples.is_empty()
+        } else {
+            false
+        };
+        if pushed {
+            audio_state.rx_wake.notify_blocking();
         }
     }
     if !is_screen_audio && !cancelled.load(Ordering::Acquire) {
@@ -610,9 +1039,11 @@ impl ActiveCall {
             emit_event(&WorkerEvent::AudioInputSwitched { device_id });
             return;
         };
-        let (generation, stop_flag, activate_flag) = self.capture_switch.start(device_id.clone());
+        let (generation, stop_flag, activate_flag, wake) =
+            self.capture_switch.start(device_id.clone());
         let stop_for_task = Arc::clone(&stop_flag);
         let activate_for_task = Arc::clone(&activate_flag);
+        let wake_for_task = Arc::clone(&wake);
         let audio_state = Arc::clone(&self.audio_state);
         let audio_metrics = Arc::clone(&self.audio_metrics);
         let rt_handle = tokio::runtime::Handle::current();
@@ -625,8 +1056,11 @@ impl ActiveCall {
                     audio_source,
                     audio_state,
                     audio_metrics,
-                    Arc::clone(&stop_for_task),
-                    Arc::clone(&activate_for_task),
+                    AudioThreadControl {
+                        stop_flag: Arc::clone(&stop_for_task),
+                        activate_flag: Arc::clone(&activate_for_task),
+                        wake: Arc::clone(&wake_for_task),
+                    },
                     rt_handle,
                 )
             };
@@ -636,6 +1070,8 @@ impl ActiveCall {
                 device_id,
                 stop_flag: stop_for_task,
                 activate_flag: activate_for_task,
+                wake: wake_for_task,
+                rx_wake: None,
                 result,
             });
         });
@@ -652,10 +1088,13 @@ impl ActiveCall {
             emit_event(&WorkerEvent::AudioOutputSwitched { device_id });
             return;
         }
-        let (generation, stop_flag, activate_flag) = self.playout_switch.start(device_id.clone());
+        let (generation, stop_flag, activate_flag, wake) =
+            self.playout_switch.start(device_id.clone());
         let stop_for_task = Arc::clone(&stop_flag);
         let activate_for_task = Arc::clone(&activate_flag);
+        let wake_for_task = Arc::clone(&wake);
         let audio_state = Arc::clone(&self.audio_state);
+        let rx_wake = Arc::clone(&audio_state.rx_wake);
         let audio_metrics = Arc::clone(&self.audio_metrics);
         tokio::task::spawn_blocking(move || {
             let result = if stop_for_task.load(Ordering::Acquire) {
@@ -667,6 +1106,7 @@ impl ActiveCall {
                     audio_metrics,
                     Arc::clone(&stop_for_task),
                     Arc::clone(&activate_for_task),
+                    Arc::clone(&wake_for_task),
                 )
             };
             let _ = switch_tx.send(AudioSwitchOutcome {
@@ -675,6 +1115,8 @@ impl ActiveCall {
                 device_id,
                 stop_flag: stop_for_task,
                 activate_flag: activate_for_task,
+                wake: wake_for_task,
+                rx_wake: Some(rx_wake),
                 result,
             });
         });
@@ -685,9 +1127,11 @@ impl ActiveCall {
             AudioSwitchKind::Input => {
                 if self.disconnected
                     || self.audio_source.is_none()
-                    || !self
-                        .capture_switch
-                        .accept(outcome.generation, &outcome.stop_flag)
+                    || !self.capture_switch.accept(
+                        outcome.generation,
+                        &outcome.stop_flag,
+                        &outcome.wake,
+                    )
                 {
                     discard_audio_switch_outcome(outcome);
                     return;
@@ -695,6 +1139,7 @@ impl ActiveCall {
                 match outcome.result {
                     Ok(new_thread) => {
                         self.capture_stop_flag.store(true, Ordering::Release);
+                        self.capture_wake.notify_blocking();
                         if let Some(old_handle) = self.capture_thread.take() {
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = old_handle.join();
@@ -702,8 +1147,10 @@ impl ActiveCall {
                             .await;
                         }
                         outcome.activate_flag.store(true, Ordering::Release);
+                        outcome.wake.notify_blocking();
                         self.audio_in = outcome.device_id.clone();
                         self.capture_stop_flag = outcome.stop_flag;
+                        self.capture_wake = outcome.wake;
                         self.capture_thread = Some(new_thread);
                         emit_event(&WorkerEvent::AudioInputSwitched {
                             device_id: outcome.device_id,
@@ -718,9 +1165,11 @@ impl ActiveCall {
             }
             AudioSwitchKind::Output => {
                 if self.disconnected
-                    || !self
-                        .playout_switch
-                        .accept(outcome.generation, &outcome.stop_flag)
+                    || !self.playout_switch.accept(
+                        outcome.generation,
+                        &outcome.stop_flag,
+                        &outcome.wake,
+                    )
                 {
                     discard_audio_switch_outcome(outcome);
                     return;
@@ -728,6 +1177,8 @@ impl ActiveCall {
                 match outcome.result {
                     Ok(new_thread) => {
                         self.playout_stop_flag.store(true, Ordering::Release);
+                        self.playout_output_wake.notify_blocking();
+                        self.audio_state.rx_wake.notify_blocking();
                         if let Some(old_handle) = self.playout_thread.take() {
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = old_handle.join();
@@ -735,8 +1186,10 @@ impl ActiveCall {
                             .await;
                         }
                         outcome.activate_flag.store(true, Ordering::Release);
+                        outcome.wake.notify_blocking();
                         self.audio_out = outcome.device_id.clone();
                         self.playout_stop_flag = outcome.stop_flag;
+                        self.playout_output_wake = outcome.wake;
                         self.playout_thread = Some(new_thread);
                         emit_event(&WorkerEvent::AudioOutputSwitched {
                             device_id: outcome.device_id,
@@ -756,16 +1209,18 @@ impl ActiveCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NATIVE_AUDIO_SOURCE_QUEUE_MS;
     use livekit::webrtc::audio_source::AudioSourceOptions;
     use rudis_core::traits::VoiceMode;
+    use rudis_rtc::audio::NoiseSuppressionMode;
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
     #[test]
     fn audio_switch_tracker_cancels_stale_generation_and_accepts_latest() {
         let mut tracker = AudioSwitchTracker::default();
-        let (g1, stop1, act1) = tracker.start(Some("dev-1".to_string()));
-        let (g2, stop2, act2) = tracker.start(Some("dev-2".to_string()));
+        let (g1, stop1, act1, _w1) = tracker.start(Some("dev-1".to_string()));
+        let (g2, stop2, act2, w2) = tracker.start(Some("dev-2".to_string()));
         assert_ne!(g1, g2);
         assert!(
             stop1.load(Ordering::Acquire),
@@ -776,10 +1231,11 @@ mod tests {
         assert!(!act2.load(Ordering::Acquire));
 
         let late_stop = Arc::new(AtomicBool::new(false));
-        assert!(!tracker.accept(g1, &late_stop));
+        let late_wake = AudioWakeSignal::new();
+        assert!(!tracker.accept(g1, &late_stop, &late_wake));
         assert!(late_stop.load(Ordering::Acquire));
 
-        assert!(tracker.accept(g2, &stop2));
+        assert!(tracker.accept(g2, &stop2, &w2));
         assert!(!stop2.load(Ordering::Acquire));
         assert_eq!(tracker.cancel_pending(), None);
     }
@@ -798,7 +1254,7 @@ mod tests {
             let mut tracker = AudioSwitchTracker::default();
 
             // Simulate a slow blocking audio switch (300 ms) spawned onto tokio's blocking pool.
-            let (switch_gen, stop_flag, _activate_flag) =
+            let (switch_gen, stop_flag, _activate_flag, wake) =
                 tracker.start(Some("slow-dev".to_string()));
             let sw_tx = switch_tx.clone();
             tokio::task::spawn_blocking(move || {
@@ -822,7 +1278,7 @@ mod tests {
                         }
                     }
                     Some(done_gen) = switch_rx.recv() => {
-                        let _ = tracker.accept(done_gen, &stop_flag);
+                        let _ = tracker.accept(done_gen, &stop_flag, &wake);
                     }
                 }
             }
@@ -847,41 +1303,51 @@ mod tests {
             .build()
             .expect("build test runtime");
 
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::default(),
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
-        let audio_source =
-            NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 30);
+        assert_eq!(NATIVE_AUDIO_SOURCE_QUEUE_MS, 0);
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
 
         // 1. Stale generation: thread reaches READY, waits unactivated, then is stopped without
         //    activation — it must exit without publishing a single frame.
         let stop_stale = Arc::new(AtomicBool::new(false));
         let activate_stale = Arc::new(AtomicBool::new(false));
+        let wake_stale = Arc::new(AudioWakeSignal::new());
         let stale_handle = spawn_audio_capture_thread(
             Some(SYNTHETIC_AUDIO_INPUT_ID.to_string()),
             audio_source.clone(),
             Arc::clone(&audio_state),
             Arc::clone(&audio_metrics),
-            Arc::clone(&stop_stale),
-            Arc::clone(&activate_stale),
+            AudioThreadControl {
+                stop_flag: Arc::clone(&stop_stale),
+                activate_flag: Arc::clone(&activate_stale),
+                wake: Arc::clone(&wake_stale),
+            },
             rt.handle().clone(),
         )
         .expect("spawn stale synthetic capture");
         thread::sleep(Duration::from_millis(40));
         assert_eq!(
-            audio_state.lock().unwrap().capture_frames_published,
+            audio_state.capture_frames_published.load(Ordering::Acquire),
             0,
             "unactivated capture thread must not publish frames"
         );
         stop_stale.store(true, Ordering::Release);
+        wake_stale.notify_blocking();
         stale_handle.join().expect("join stale capture thread");
         assert_eq!(
-            audio_state.lock().unwrap().capture_frames_published,
+            audio_state.capture_frames_published.load(Ordering::Acquire),
             0,
             "cancelled capture thread must exit without touching NativeAudioSource"
         );
@@ -889,69 +1355,85 @@ mod tests {
         // 2. Accepted generation: remains silent until activate=true, then publishes frames.
         let stop_active = Arc::new(AtomicBool::new(false));
         let activate_active = Arc::new(AtomicBool::new(false));
+        let wake_active = Arc::new(AudioWakeSignal::new());
         let active_handle = spawn_audio_capture_thread(
             Some(SYNTHETIC_AUDIO_INPUT_ID.to_string()),
             audio_source,
             Arc::clone(&audio_state),
             Arc::clone(&audio_metrics),
-            Arc::clone(&stop_active),
-            Arc::clone(&activate_active),
+            AudioThreadControl {
+                stop_flag: Arc::clone(&stop_active),
+                activate_flag: Arc::clone(&activate_active),
+                wake: Arc::clone(&wake_active),
+            },
             rt.handle().clone(),
         )
         .expect("spawn active synthetic capture");
         thread::sleep(Duration::from_millis(30));
-        assert_eq!(audio_state.lock().unwrap().capture_frames_published, 0);
+        assert_eq!(
+            audio_state.capture_frames_published.load(Ordering::Acquire),
+            0
+        );
 
         activate_active.store(true, Ordering::Release);
+        wake_active.notify_blocking();
         thread::sleep(Duration::from_millis(50));
         assert!(
-            audio_state.lock().unwrap().capture_frames_published > 0,
+            audio_state.capture_frames_published.load(Ordering::Acquire) > 0,
             "activated capture thread must publish frames"
         );
         stop_active.store(true, Ordering::Release);
+        wake_active.notify_blocking();
         active_handle.join().expect("join active capture thread");
     }
 
     #[test]
     fn playout_thread_waits_for_activation_and_cancelled_generation_never_drains_queues() {
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::default(),
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         let peer_id = Uuid::new_v4();
         let voice_sid = livekit::id::TrackSid::try_from("TR_VOICE1".to_string()).unwrap();
         let voice_key = (peer_id, voice_sid);
         let initial_samples = FRAME_SAMPLES_10MS * 4;
-        audio_state.lock().unwrap().voice_queues.insert(
+        audio_state.rx_mixer.lock().unwrap().voice_queues.insert(
             voice_key.clone(),
-            VecDeque::from(vec![123_i16; initial_samples]),
+            PeerAudioQueue::from_samples(VecDeque::from(vec![123_i16; initial_samples])),
         );
 
         // 1. Stale generation: must not consume voice_queues before activation or on cancel.
         let stop_stale = Arc::new(AtomicBool::new(false));
         let activate_stale = Arc::new(AtomicBool::new(false));
+        let wake_stale = Arc::new(AudioWakeSignal::new());
         let stale_handle = spawn_audio_playout_thread(
             Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
             Arc::clone(&audio_state),
             Arc::clone(&audio_metrics),
             Arc::clone(&stop_stale),
             Arc::clone(&activate_stale),
+            Arc::clone(&wake_stale),
         )
         .expect("spawn stale synthetic playout");
         thread::sleep(Duration::from_millis(40));
         assert_eq!(
-            audio_state.lock().unwrap().voice_queues[&voice_key].len(),
+            audio_state.rx_mixer.lock().unwrap().voice_queues[&voice_key]
+                .samples
+                .len(),
             initial_samples,
             "unactivated playout thread must not drain voice_queues"
         );
         stop_stale.store(true, Ordering::Release);
+        wake_stale.notify_blocking();
         stale_handle.join().expect("join stale playout thread");
         assert_eq!(
-            audio_state.lock().unwrap().voice_queues[&voice_key].len(),
+            audio_state.rx_mixer.lock().unwrap().voice_queues[&voice_key]
+                .samples
+                .len(),
             initial_samples,
             "cancelled playout thread must exit without draining voice_queues"
         );
@@ -959,39 +1441,48 @@ mod tests {
         // 2. Accepted generation: waits until activate=true, then drains voice_queues.
         let stop_active = Arc::new(AtomicBool::new(false));
         let activate_active = Arc::new(AtomicBool::new(false));
+        let wake_active = Arc::new(AudioWakeSignal::new());
         let active_handle = spawn_audio_playout_thread(
             Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
             Arc::clone(&audio_state),
             Arc::clone(&audio_metrics),
             Arc::clone(&stop_active),
             Arc::clone(&activate_active),
+            Arc::clone(&wake_active),
         )
         .expect("spawn active synthetic playout");
         thread::sleep(Duration::from_millis(30));
         assert_eq!(
-            audio_state.lock().unwrap().voice_queues[&voice_key].len(),
+            audio_state.rx_mixer.lock().unwrap().voice_queues[&voice_key]
+                .samples
+                .len(),
             initial_samples
         );
 
         activate_active.store(true, Ordering::Release);
+        wake_active.notify_blocking();
         thread::sleep(Duration::from_millis(60));
         assert!(
-            audio_state.lock().unwrap().voice_queues[&voice_key].len() < initial_samples,
+            audio_state.rx_mixer.lock().unwrap().voice_queues[&voice_key]
+                .samples
+                .len()
+                < initial_samples,
             "activated playout thread must drain voice_queues"
         );
         stop_active.store(true, Ordering::Release);
+        wake_active.notify_blocking();
         active_handle.join().expect("join active playout thread");
     }
 
     #[test]
     fn audio_io_mixes_voice_and_screen_audio_with_independent_volumes_and_deafen() {
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::default(),
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
         let peer_id = Uuid::new_v4();
         let voice_key = (
@@ -1004,16 +1495,22 @@ mod tests {
         );
 
         {
-            let mut st = audio_state.lock().unwrap();
-            st.peer_volumes.insert(peer_id, 0.5);
-            st.screen_volumes.insert(peer_id, 1.5);
-            st.voice_queues.insert(
+            let mut mixer = audio_state.rx_mixer.lock().unwrap();
+            mixer.peer_volumes.insert(peer_id, 0.5);
+            mixer.screen_volumes.insert(peer_id, 1.5);
+            mixer.voice_queues.insert(
                 voice_key.clone(),
-                VecDeque::from(vec![2_000_i16; FRAME_SAMPLES_10MS * 3]),
+                PeerAudioQueue {
+                    samples: VecDeque::from(vec![2_000_i16; FRAME_SAMPLES_10MS * 3]),
+                    current_gain: 0.5,
+                },
             );
-            st.screen_audio_queues.insert(
+            mixer.screen_audio_queues.insert(
                 screen_key.clone(),
-                VecDeque::from(vec![4_000_i16; FRAME_SAMPLES_10MS * 3]),
+                PeerAudioQueue {
+                    samples: VecDeque::from(vec![4_000_i16; FRAME_SAMPLES_10MS * 3]),
+                    current_gain: 1.5,
+                },
             );
         }
 
@@ -1021,30 +1518,33 @@ mod tests {
         // and applies independent volumes (2000*0.5 + 4000*1.5 = 7000 before APM reverse).
         let stop = Arc::new(AtomicBool::new(false));
         let activate = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(AudioWakeSignal::new());
         let handle = spawn_audio_playout_thread(
             Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
             Arc::clone(&audio_state),
             Arc::clone(&audio_metrics),
             Arc::clone(&stop),
             Arc::clone(&activate),
+            Arc::clone(&wake),
         )
         .expect("spawn synthetic playout");
 
         thread::sleep(Duration::from_millis(60));
         stop.store(true, Ordering::Release);
+        wake.notify_blocking();
         handle.join().expect("join synthetic playout");
 
         {
-            let st = audio_state.lock().unwrap();
+            let mixer = audio_state.rx_mixer.lock().unwrap();
             assert!(
-                st.voice_queues[&voice_key].len() < FRAME_SAMPLES_10MS * 3,
+                mixer.voice_queues[&voice_key].samples.len() < FRAME_SAMPLES_10MS * 3,
                 "voice_queues must be drained in synthetic output"
             );
             assert!(
-                st.screen_audio_queues[&screen_key].len() < FRAME_SAMPLES_10MS * 3,
+                mixer.screen_audio_queues[&screen_key].samples.len() < FRAME_SAMPLES_10MS * 3,
                 "screen_audio_queues must be drained in synthetic output"
             );
-            let frame = st
+            let frame = mixer
                 .last_mixed_playout_frame
                 .as_ref()
                 .expect("expected mixed frame");
@@ -1057,30 +1557,23 @@ mod tests {
         }
 
         // Now verify deafened=true mutes BOTH voice and screen audio to all zeros.
+        audio_state.set_deafened(true);
         {
-            let mut st = audio_state.lock().unwrap();
-            st.deafened = true;
-            st.last_mixed_playout_frame = None;
-            st.voice_queues.insert(
+            let mut mixer = audio_state.rx_mixer.lock().unwrap();
+            mixer.last_mixed_playout_frame = None;
+            mixer.voice_queues.insert(
                 voice_key.clone(),
-                VecDeque::from(vec![3_000_i16; FRAME_SAMPLES_10MS]),
+                PeerAudioQueue::from_samples(VecDeque::from(vec![3_000_i16; FRAME_SAMPLES_10MS])),
             );
-            st.screen_audio_queues.insert(
+            mixer.screen_audio_queues.insert(
                 screen_key.clone(),
-                VecDeque::from(vec![5_000_i16; FRAME_SAMPLES_10MS]),
+                PeerAudioQueue::from_samples(VecDeque::from(vec![5_000_i16; FRAME_SAMPLES_10MS])),
             );
         }
-        let mut chunks = Vec::new();
-        let mut mixed = Vec::new();
-        let mut master_gain = 1.0;
-        assert!(mix_playout_frame_10ms(
-            &audio_state,
-            &mut chunks,
-            &mut mixed,
-            &mut master_gain,
-        ));
+        let mut scratch = PlayoutMixerScratch::new(1.0);
+        assert!(mix_playout_frame_10ms(&audio_state, &mut scratch));
         assert!(
-            mixed.iter().all(|&s| s == 0),
+            scratch.mixed_10ms.iter().all(|&s| s == 0),
             "deafened=true must mute both voice and screen audio"
         );
     }
@@ -1093,26 +1586,25 @@ mod tests {
             .build()
             .expect("build test runtime");
 
-        let audio_state = Arc::new(Mutex::new(SharedAudioState::new(
+        let audio_state = Arc::new(SharedAudioState::new(
             VoiceMode::PushToTalk { active: false },
             false,
             false,
             1.0,
             1.0,
-        )));
+        ));
         let audio_metrics = Arc::new(AudioIoMetrics::new());
-        let audio_source =
-            NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 30);
-        let mut loop_state = CaptureLoopState {
-            last_level_emit: None,
-            last_emitted_zero: false,
-            peak_rms: 0.0,
-            current_input_gain: 1.0,
-        };
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
 
         // Loud 440 Hz tone on the very first capture frame must be zeroed while PTT is inactive.
         let mut phase = 0.0_f64;
-        let mut frame = vec![0_i16; FRAME_SAMPLES_10MS];
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
         fill_synthetic_tone_pcm(
             &mut phase,
             SYNTHETIC_TONE_FREQ_HZ,
@@ -1136,9 +1628,9 @@ mod tests {
 
         // Once PTT becomes active, loud capture audio is transmitted.
         audio_state
+            .voice_gate
             .lock()
             .unwrap()
-            .voice_gate
             .set_mode(VoiceMode::PushToTalk { active: true });
         fill_synthetic_tone_pcm(
             &mut phase,
@@ -1158,6 +1650,226 @@ mod tests {
         assert!(
             frame.iter().any(|&s| s != 0),
             "capture frame must transmit once PushToTalk becomes active"
+        );
+    }
+
+    #[test]
+    fn native_audio_source_zero_queue_fast_path_accepts_10ms_frame() {
+        assert_eq!(NATIVE_AUDIO_SOURCE_QUEUE_MS, 0);
+        assert_eq!(crate::TARGET_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS);
+        assert_eq!(MAX_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS * 4);
+        assert_eq!(crate::NATIVE_AUDIO_STREAM_QUEUE_FRAMES, 3);
+        assert_eq!(TARGET_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 2);
+        assert_eq!(MAX_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 5);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let pcm = [0_i16; FRAME_SAMPLES_10MS];
+        let frame = AudioFrame {
+            data: Cow::Borrowed(&pcm),
+            sample_rate: TARGET_SAMPLE_RATE,
+            num_channels: 1,
+            samples_per_channel: FRAME_SAMPLES_10MS as u32,
+        };
+        rt.block_on(source.capture_frame(&frame))
+            .expect("zero-queue NativeAudioSource must accept synchronous 10 ms frame");
+    }
+
+    #[test]
+    fn vad_threshold_is_invariant_to_input_gain() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+
+        // Case 1: Quiet signal (~ -45 dBFS, below -42 dBFS) with input_gain = 2.0.
+        // If gain ran before VAD it would be ~ -39 dBFS and falsely open; must stay closed.
+        let state_quiet = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            2.0,
+            1.0,
+        ));
+        state_quiet.set_voice_processing(VoiceProcessingConfig {
+            noise_mode: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+        });
+        let mut loop_quiet = CaptureLoopState::new(&state_quiet);
+        let mut phase = 0.0_f64;
+        let mut quiet_frame = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.008,
+            &mut quiet_frame,
+        );
+        process_and_publish_capture_frame(
+            &mut quiet_frame,
+            &state_quiet,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_quiet,
+        );
+        assert!(
+            quiet_frame.iter().all(|&s| s == 0),
+            "quiet signal below VAD threshold must stay closed even with input_gain = 2.0"
+        );
+
+        // Case 2: Loud signal (~ -31 dBFS, above -42 dBFS) with input_gain = 0.25.
+        // If gain ran before VAD it would be ~ -43 dBFS and falsely close; must open.
+        let state_loud = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            0.25,
+            1.0,
+        ));
+        state_loud.set_voice_processing(VoiceProcessingConfig {
+            noise_mode: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+        });
+        let mut loop_loud = CaptureLoopState::new(&state_loud);
+        let mut loud_frame = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.04,
+            &mut loud_frame,
+        );
+        process_and_publish_capture_frame(
+            &mut loud_frame,
+            &state_loud,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_loud,
+        );
+        assert!(
+            loud_frame.iter().any(|&s| s != 0),
+            "loud signal above VAD threshold must open even with input_gain = 0.25"
+        );
+    }
+
+    #[test]
+    fn master_output_volume_is_applied_before_peak_limiter() {
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::default(),
+            false,
+            false,
+            1.0,
+            0.5,
+        ));
+        let peer_a = Uuid::new_v4();
+        let peer_b = Uuid::new_v4();
+        let key_a = (peer_a, TrackSid::try_from("TR_PEER_A".to_string()).unwrap());
+        let key_b = (peer_b, TrackSid::try_from("TR_PEER_B".to_string()).unwrap());
+
+        // Two peers each at 22_000 (~0.6714) sum to ~1.3428 (> 1.34).
+        // With master_output_volume = 0.5 applied BEFORE PeakLimiter, post-master level is ~0.6714
+        // (< 0.95 ceiling), so PeakLimiter stays transparent (gain == 1.0) and peak is ~22_000.
+        {
+            let mut mixer = audio_state.rx_mixer.lock().unwrap();
+            mixer.voice_queues.insert(
+                key_a,
+                PeerAudioQueue::from_samples(VecDeque::from(vec![22_000_i16; FRAME_SAMPLES_10MS])),
+            );
+            mixer.voice_queues.insert(
+                key_b,
+                PeerAudioQueue::from_samples(VecDeque::from(vec![22_000_i16; FRAME_SAMPLES_10MS])),
+            );
+        }
+
+        let mut scratch = PlayoutMixerScratch::new(0.5);
+        assert!(mix_playout_frame_10ms(&audio_state, &mut scratch));
+        assert!(
+            (scratch.limiter.current_gain() - 1.0).abs() < 1e-6,
+            "PeakLimiter must not engage when post-master sum is below ceiling, got gain {}",
+            scratch.limiter.current_gain()
+        );
+        let peak = scratch.mixed_10ms.iter().copied().max().unwrap_or(0);
+        assert!(
+            (21_500..=22_500).contains(&peak),
+            "expected clean ~22000 peak with master_output_volume=0.5 before limiter, got {peak}"
+        );
+    }
+
+    #[test]
+    fn dynamic_aec_delay_tracks_ema_clamp_and_5ms_hysteresis() {
+        let mut tracker = AecDelayTracker::new(40);
+        assert_eq!(tracker.applied_delay_ms(), 40);
+
+        // Small shift (42 ms vs 40 ms -> 2 ms < 5 ms hysteresis) must never trigger an update.
+        for _ in 0..50 {
+            assert_eq!(tracker.update(20.0, 10.0, 8.0), None);
+        }
+        assert_eq!(tracker.applied_delay_ms(), 40);
+
+        // Larger shift to 110 ms (60 + 20 + 20*1.5) moves gradually via EMA and steps by >= 5 ms.
+        let mut prev = tracker.applied_delay_ms();
+        let mut updates = Vec::new();
+        for _ in 0..80 {
+            if let Some(d) = tracker.update(60.0, 20.0, 20.0) {
+                assert!((d - prev).abs() >= AEC_DELAY_HYSTERESIS_MS);
+                prev = d;
+                updates.push(d);
+            }
+        }
+        assert!(
+            updates.len() >= 2,
+            "EMA should step gradually rather than jumping in one frame: {updates:?}"
+        );
+        assert!(
+            (tracker.applied_delay_ms() - 110).abs() < AEC_DELAY_HYSTERESIS_MS,
+            "expected convergence near 110 ms, got {}",
+            tracker.applied_delay_ms()
+        );
+
+        // Upper clamp at 250 ms (hysteresis may stop within < 5 ms of the bound, never above it).
+        for _ in 0..120 {
+            if let Some(d) = tracker.update(500.0, 500.0, 100.0) {
+                assert!(d <= AEC_DELAY_MAX_MS);
+            }
+        }
+        assert!(
+            tracker.applied_delay_ms() <= AEC_DELAY_MAX_MS
+                && (AEC_DELAY_MAX_MS - tracker.applied_delay_ms()) < AEC_DELAY_HYSTERESIS_MS,
+            "expected upper clamp within hysteresis of {AEC_DELAY_MAX_MS} ms, got {}",
+            tracker.applied_delay_ms()
+        );
+
+        // Lower clamp at 10 ms (hysteresis may stop within < 5 ms of the bound, never below it).
+        for _ in 0..120 {
+            if let Some(d) = tracker.update(0.0, 0.0, 0.0) {
+                assert!(d >= AEC_DELAY_MIN_MS);
+            }
+        }
+        assert!(
+            tracker.applied_delay_ms() >= AEC_DELAY_MIN_MS
+                && (tracker.applied_delay_ms() - AEC_DELAY_MIN_MS) < AEC_DELAY_HYSTERESIS_MS,
+            "expected lower clamp within hysteresis of {AEC_DELAY_MIN_MS} ms, got {}",
+            tracker.applied_delay_ms()
         );
     }
 }

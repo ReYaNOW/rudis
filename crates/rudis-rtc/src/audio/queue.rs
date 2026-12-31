@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use cpal::{BufferSize, SupportedBufferSize};
 use rudis_core::traits::CallPipelineTelemetry;
 
-use super::{TARGET_SAMPLE_RATE, f32_to_i16};
+use super::{SpscRingF32, SpscRingI16, TARGET_SAMPLE_RATE, f32_to_i16};
 
 /// Crossfade duration (ms) used to smooth soft-drop and underrun transitions.
 pub const CROSSFADE_MS: usize = 4;
@@ -457,6 +457,72 @@ impl PlayoutUnderrunSmoother {
         out[out_frames * ch..].fill(0);
     }
 
+    /// Fill `out` (`f32` interleaved) from a lock-free [`SpscRingF32`], smoothing underruns.
+    pub fn fill_f32_spsc(
+        &mut self,
+        ring: &SpscRingF32,
+        out: &mut [f32],
+        underrun_counter: Option<&AtomicU64>,
+    ) {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        let avail_frames = ring.len() / ch;
+        self.fill_with(
+            avail_frames,
+            out_frames,
+            underrun_counter,
+            || ring.pop_one().unwrap_or(0.0),
+            |f, c, s| {
+                out[f * ch + c] = s;
+            },
+        );
+        out[out_frames * ch..].fill(0.0);
+    }
+
+    /// Fill `out` (`i16` interleaved) from a lock-free [`SpscRingF32`], smoothing underruns.
+    pub fn fill_i16_from_f32_spsc(
+        &mut self,
+        ring: &SpscRingF32,
+        out: &mut [i16],
+        underrun_counter: Option<&AtomicU64>,
+    ) {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        let avail_frames = ring.len() / ch;
+        self.fill_with(
+            avail_frames,
+            out_frames,
+            underrun_counter,
+            || ring.pop_one().unwrap_or(0.0),
+            |f, c, s| {
+                out[f * ch + c] = f32_to_i16(s);
+            },
+        );
+        out[out_frames * ch..].fill(0);
+    }
+
+    /// Fill `out` (`i16` interleaved) from a lock-free [`SpscRingI16`], smoothing underruns.
+    pub fn fill_i16_spsc(
+        &mut self,
+        ring: &SpscRingI16,
+        out: &mut [i16],
+        underrun_counter: Option<&AtomicU64>,
+    ) {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        let avail_frames = ring.len() / ch;
+        self.fill_with(
+            avail_frames,
+            out_frames,
+            underrun_counter,
+            || f32::from(ring.pop_one().unwrap_or(0)) / 32_768.0,
+            |f, c, s| {
+                out[f * ch + c] = f32_to_i16(s);
+            },
+        );
+        out[out_frames * ch..].fill(0);
+    }
+
     fn fill_with(
         &mut self,
         avail_frames: usize,
@@ -648,6 +714,64 @@ mod tests {
         let mut silence_out = vec![0.0_f32; 230];
         smoother.fill_f32(&mut q, &mut silence_out, Some(&counter));
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn playout_underrun_smoother_spsc_fades_recovers_and_ignores_dtx() {
+        // SpscRingF32 path: fade-out -> silence -> recovery fade-in -> DTX silence.
+        let mut smoother_f32 = PlayoutUnderrunSmoother::new(1000, 1);
+        let counter_f32 = AtomicU64::new(0);
+        let ring_f32 = SpscRingF32::with_capacity(256);
+        let mut out_f32 = vec![0.0_f32; 8];
+
+        smoother_f32.fill_f32_spsc(&ring_f32, &mut out_f32, Some(&counter_f32));
+        assert_eq!(counter_f32.load(Ordering::Relaxed), 0);
+        assert!(out_f32.iter().all(|&s| s == 0.0));
+
+        assert_eq!(ring_f32.push_slice(&[0.8_f32, 0.8]), 2);
+        smoother_f32.fill_f32_spsc(&ring_f32, &mut out_f32, Some(&counter_f32));
+        assert_eq!(counter_f32.load(Ordering::Relaxed), 1);
+        assert!((out_f32[0] - 0.8).abs() < 1e-5);
+        assert!((out_f32[1] - 0.8).abs() < 1e-5);
+        assert!(out_f32[2] < 0.8 && out_f32[2] > out_f32[3]);
+        assert!(out_f32[3] > out_f32[4] && out_f32[4] > out_f32[5]);
+        assert_eq!(out_f32[6], 0.0);
+        assert_eq!(out_f32[7], 0.0);
+
+        assert_eq!(ring_f32.push_slice(&[0.8_f32; 8]), 8);
+        smoother_f32.fill_f32_spsc(&ring_f32, &mut out_f32, Some(&counter_f32));
+        assert_eq!(counter_f32.load(Ordering::Relaxed), 1);
+        assert!(out_f32[0] > 0.0 && out_f32[0] < out_f32[1]);
+        assert!(out_f32[1] < out_f32[2] && out_f32[2] < out_f32[3]);
+        assert!((out_f32[4] - 0.8).abs() < 1e-5);
+
+        let zeros_f32 = vec![0.0_f32; 220];
+        assert_eq!(ring_f32.push_slice(&zeros_f32), 220);
+        let mut silence_f32 = vec![0.0_f32; 230];
+        smoother_f32.fill_f32_spsc(&ring_f32, &mut silence_f32, Some(&counter_f32));
+        assert_eq!(counter_f32.load(Ordering::Relaxed), 1);
+
+        // SpscRingI16 path: fade-out -> silence -> recovery fade-in.
+        let mut smoother_i16 = PlayoutUnderrunSmoother::new(1000, 1);
+        let counter_i16 = AtomicU64::new(0);
+        let ring_i16 = SpscRingI16::with_capacity(64);
+        let mut out_i16 = vec![0_i16; 8];
+
+        assert_eq!(ring_i16.push_slice(&[20_000_i16, 20_000]), 2);
+        smoother_i16.fill_i16_spsc(&ring_i16, &mut out_i16, Some(&counter_i16));
+        assert_eq!(counter_i16.load(Ordering::Relaxed), 1);
+        assert!(out_i16[0] > 19_900 && out_i16[1] > 19_900);
+        assert!(out_i16[2] < out_i16[1] && out_i16[2] > out_i16[3]);
+        assert!(out_i16[3] > out_i16[4] && out_i16[4] > out_i16[5]);
+        assert_eq!(out_i16[6], 0);
+        assert_eq!(out_i16[7], 0);
+
+        assert_eq!(ring_i16.push_slice(&[20_000_i16; 8]), 8);
+        smoother_i16.fill_i16_spsc(&ring_i16, &mut out_i16, Some(&counter_i16));
+        assert_eq!(counter_i16.load(Ordering::Relaxed), 1);
+        assert!(out_i16[0] > 0 && out_i16[0] < out_i16[1]);
+        assert!(out_i16[1] < out_i16[2] && out_i16[2] < out_i16[3]);
+        assert!(out_i16[4] > 19_900);
     }
 
     #[cfg(feature = "local-media")]
