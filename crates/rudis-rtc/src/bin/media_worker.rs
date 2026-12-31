@@ -513,6 +513,9 @@ async fn run_worker() {
                             jitter_ms,
                             loss_pct,
                             transport: call.last_quality_transport.clone(),
+                            screen_codec: None,
+                            screen_hw_encoder: None,
+                            screen_bitrate_kbps: None,
                         });
                     }
                 }
@@ -880,6 +883,30 @@ async fn handle_runtime_command(
         WorkerCommand::SetAudioOutput { device_id } => {
             call.begin_audio_playout_switch(device_id, switch_tx.clone());
         }
+        WorkerCommand::ListScreenSources => {
+            tracing::debug!("screen share worker listing not wired yet");
+            emit_event(&WorkerEvent::ScreenSourcesUpdated {
+                video: Vec::new(),
+                audio: Vec::new(),
+            });
+        }
+        WorkerCommand::StartScreenShare { .. } => {
+            tracing::debug!("StartScreenShare not wired yet");
+        }
+        WorkerCommand::UpdateScreenShare { .. } => {
+            tracing::debug!("UpdateScreenShare not wired yet");
+        }
+        WorkerCommand::StopScreenShare => {
+            tracing::debug!("StopScreenShare not wired yet");
+        }
+        WorkerCommand::SetScreenShareVolume { .. } => {
+            tracing::debug!("SetScreenShareVolume not wired yet");
+        }
+        WorkerCommand::ForcePttRelease => {
+            if let Ok(mut state) = call.audio_state.lock() {
+                state.voice_gate.force_release();
+            }
+        }
         WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
     }
 }
@@ -986,6 +1013,9 @@ fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> 
                     jitter_ms,
                     loss_pct,
                     transport: call.last_quality_transport.clone(),
+                    screen_codec: None,
+                    screen_hw_encoder: None,
+                    screen_bitrate_kbps: None,
                 });
             }
         }
