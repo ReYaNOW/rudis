@@ -13,7 +13,7 @@ Run these hard gates before every commit on `main`:
 
 Before every `git push` to `main`:
 
-- `make ci-local` — full local mirror of Linux CI checks (`fmt-check`, `check`, strict `clippy`, `test`, `headless-smoke`, `test-server-db` when `DATABASE_URL` is set, and packaging self-tests). Run under a Rust version matching CI's `stable` (verify via `rustup check` or the latest CI log; use `RUSTUP_TOOLCHAIN=<ci-version> make ci-local` or `rustup update stable`). Narrow `-p <crate>` checks never replace this gate; Windows/macOS `#[cfg]` branches are still verified on CI.
+- `make ci-local` — full local mirror of Linux CI checks (`fmt-check`, `check`, strict `clippy`, `clippy-windows` for `x86_64-pc-windows-gnu --all-targets` when installed, `test`, `headless-smoke`, `test-server-db` when `DATABASE_URL` is set, and packaging self-tests). Run under a Rust version matching CI's `stable` (verify via `rustup check` or the latest CI log; use `RUSTUP_TOOLCHAIN=<ci-version> make ci-local` or `rustup update stable`). Narrow `-p <crate>` checks never replace this gate; `rudis-rtc` Windows/macOS and macOS `#[cfg]` branches are still verified on CI.
 
 Parallel tracks and narrow builds:
 

@@ -4,7 +4,7 @@ TARGET ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(DIR)/target)
 LIBGL_ALWAYS_SOFTWARE ?= 1
 
 .NOTPARALLEL:
-.PHONY: fmt fmt-check check clippy test test-server-db test-e2e-rtc test-e2e-rtc-degraded headless-smoke ci-local build-desktop rss
+.PHONY: fmt fmt-check check clippy clippy-windows test test-server-db test-e2e-rtc test-e2e-rtc-degraded headless-smoke ci-local build-desktop rss
 
 fmt:
 	cargo fmt --all --manifest-path $(DIR)/Cargo.toml
@@ -18,12 +18,19 @@ check:
 clippy:
 	cargo clippy --workspace --all-targets --manifest-path $(DIR)/Cargo.toml -- -D clippy::all
 
+clippy-windows:
+	@if rustup target list --installed 2>/dev/null | grep -qx 'x86_64-pc-windows-gnu'; then \
+		cargo clippy --manifest-path $(DIR)/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -p rudis-platform -p rudis-text -p rudis-core -p rudis-ui -p rudis-desktop --no-default-features -- -D clippy::all; \
+	else \
+		echo "WARN: x86_64-pc-windows-gnu target is not installed (run: rustup target add x86_64-pc-windows-gnu); skipped clippy-windows" >&2; \
+	fi
+
 test:
 	LIBGL_ALWAYS_SOFTWARE=$(LIBGL_ALWAYS_SOFTWARE) cargo test --workspace --manifest-path $(DIR)/Cargo.toml
 
 test-server-db:
 	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
-	cargo test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored
+	HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 cargo test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored
 
 test-e2e-rtc:
 	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)
@@ -37,7 +44,7 @@ test-e2e-rtc-degraded:
 headless-smoke:
 	LIBGL_ALWAYS_SOFTWARE=$(LIBGL_ALWAYS_SOFTWARE) cargo run --manifest-path $(DIR)/Cargo.toml -p rudis-headless -- /tmp/rudis-stage0-smoke.png
 
-ci-local: fmt-check check clippy test headless-smoke
+ci-local: fmt-check check clippy clippy-windows test headless-smoke
 	@if [ -n "$$DATABASE_URL" ]; then \
 		$(MAKE) -f $(firstword $(MAKEFILE_LIST)) DIR=$(DIR) test-server-db; \
 	else \
