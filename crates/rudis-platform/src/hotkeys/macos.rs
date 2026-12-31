@@ -368,6 +368,10 @@ type CFRunLoopSourceRef = *mut c_void;
 #[cfg(target_os = "macos")]
 type CFRunLoopRef = *mut c_void;
 #[cfg(target_os = "macos")]
+type CFRunLoopObserverRef = *mut c_void;
+#[cfg(target_os = "macos")]
+type CFRunLoopActivity = usize;
+#[cfg(target_os = "macos")]
 type CFStringRef = *const c_void;
 #[cfg(target_os = "macos")]
 type CGEventTapProxy = *mut c_void;
@@ -380,6 +384,25 @@ type CGEventTapCallback = unsafe extern "C" fn(
     event: CGEventRef,
     user_info: *mut c_void,
 ) -> CGEventRef;
+#[cfg(target_os = "macos")]
+type CFRunLoopObserverCallBack = unsafe extern "C" fn(
+    observer: CFRunLoopObserverRef,
+    activity: CFRunLoopActivity,
+    info: *mut c_void,
+);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct CFRunLoopObserverContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<unsafe extern "C" fn(*const c_void)>,
+    copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+}
+
+#[cfg(target_os = "macos")]
+const K_CF_RUN_LOOP_ENTRY: CFRunLoopActivity = 1 << 0;
 
 #[cfg(target_os = "macos")]
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
@@ -437,6 +460,16 @@ unsafe extern "C" {
     ) -> CFRunLoopSourceRef;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopObserverCreate(
+        allocator: *const c_void,
+        activities: usize,
+        repeats: u8,
+        order: isize,
+        callout: CFRunLoopObserverCallBack,
+        context: *mut CFRunLoopObserverContext,
+    ) -> CFRunLoopObserverRef;
+    fn CFRunLoopAddObserver(rl: CFRunLoopRef, observer: CFRunLoopObserverRef, mode: CFStringRef);
+    fn CFRunLoopRemoveObserver(rl: CFRunLoopRef, observer: CFRunLoopObserverRef, mode: CFStringRef);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRetain(cf: *const c_void) -> *const c_void;
@@ -702,6 +735,21 @@ impl GlobalHotkeyBackend for MacosHotkeyBackend {
 }
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" fn run_loop_entry_observer_callback(
+    _observer: CFRunLoopObserverRef,
+    _activity: CFRunLoopActivity,
+    info: *mut c_void,
+) {
+    if info.is_null() {
+        return;
+    }
+    let slot = unsafe { &mut *info.cast::<Option<std::sync::mpsc::SyncSender<bool>>>() };
+    if let Some(tx) = slot.take() {
+        let _ = tx.send(true);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn run_macos_event_tap_loop(
     shared: Arc<Mutex<MacosShared>>,
     run_loop_slot: Arc<Mutex<MacosRunLoopState>>,
@@ -747,6 +795,40 @@ fn run_macos_event_tap_loop(
         return;
     }
 
+    let ready_slot_ptr = Box::into_raw(Box::new(Some(ready_tx)));
+    let mut observer_ctx = CFRunLoopObserverContext {
+        version: 0,
+        info: ready_slot_ptr.cast::<c_void>(),
+        retain: None,
+        release: None,
+        copy_description: None,
+    };
+    let observer = unsafe {
+        CFRunLoopObserverCreate(
+            std::ptr::null(),
+            K_CF_RUN_LOOP_ENTRY,
+            0,
+            0,
+            run_loop_entry_observer_callback,
+            &mut observer_ctx,
+        )
+    };
+    if observer.is_null() {
+        let mut ready_slot = unsafe { Box::from_raw(ready_slot_ptr) };
+        if let Some(tx) = ready_slot.take() {
+            let _ = tx.send(false);
+        }
+        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .tap_port
+            .store(std::ptr::null_mut(), Ordering::Release);
+        unsafe {
+            CFRelease(source);
+            CFRelease(tap);
+        }
+        return;
+    }
+
     let rl = unsafe { CFRunLoopGetCurrent() };
     let already_stopped = {
         let mut guard = run_loop_slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -764,10 +846,9 @@ fn run_macos_event_tap_loop(
     if !already_stopped {
         unsafe {
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            CFRunLoopAddObserver(rl, observer, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
         }
-
-        let _ = ready_tx.send(true);
 
         let should_run = {
             let guard = run_loop_slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -778,8 +859,18 @@ fn run_macos_event_tap_loop(
                 CFRunLoopRun();
             }
         }
-    } else {
-        let _ = ready_tx.send(false);
+
+        unsafe {
+            CFRunLoopRemoveObserver(rl, observer, kCFRunLoopCommonModes);
+        }
+    }
+
+    unsafe {
+        CFRelease(observer);
+    }
+    let mut ready_slot = unsafe { Box::from_raw(ready_slot_ptr) };
+    if let Some(tx) = ready_slot.take() {
+        let _ = tx.send(false);
     }
 
     let retained_rl = {
