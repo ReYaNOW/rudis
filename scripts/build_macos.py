@@ -231,8 +231,8 @@ def verify_bundle_macho_links(
     minimum_system: str = DEFAULT_MINIMUM_SYSTEM,
 ) -> None:
     require_commands(["otool"])
-    desktop_links = run(["otool", "-L", executable], capture=True).stdout
-    worker_load_cmds = run(["otool", "-l", media_worker], capture=True).stdout
+    desktop_links = run(["otool", "-arch", "all", "-L", executable], capture=True).stdout
+    worker_load_cmds = run(["otool", "-arch", "all", "-l", media_worker], capture=True).stdout
     verify_macos_macho_links(
         desktop_links,
         worker_load_cmds,
@@ -820,6 +820,18 @@ def self_test() -> None:
         pass
     else:
         raise BuildError("worker without minos must be rejected")
+    mixed_universal_worker_otool = (
+        "rudis-media-worker (architecture arm64):\n"
+        + good_worker_otool
+        + "rudis-media-worker (architecture x86_64):\n"
+        + bad_worker_otool
+    )
+    try:
+        verify_macos_macho_links(good_desktop_otool, mixed_universal_worker_otool)
+    except BuildError:
+        pass
+    else:
+        raise BuildError("universal worker with any slice minos < 12.3 must be rejected")
 
     with tempfile.TemporaryDirectory(prefix="rudis-macos-selftest-") as directory:
         root = Path(directory)
