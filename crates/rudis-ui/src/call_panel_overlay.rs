@@ -19,12 +19,15 @@ use super::{
     VolumeTarget, active_group_banner_summary, draw_text, effective_mic_gain, group_banner_label,
     is_visible_call_participant, layout_para, slider_x_to_gain, srect,
 };
+use crate::avatar_cache::{
+    RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash,
+};
 use crate::call_context_menu::context_menu_cursor;
 use crate::call_panel_screen::{
     AudioWarningBannerInfo, FocusTopBarInfo, ScreenTileRenderInfo, format_screen_quality_badge,
     render_audio_warning_banner, render_focus_top_bar, render_screen_tile,
 };
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill};
+use crate::sidebar::{IconPillStyle, draw_icon_pill};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, apply_pointer_cursor, draw_button, draw_card,
     draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -102,26 +105,30 @@ pub(super) struct TileRenderInfo<'a> {
     pub(super) is_self: bool,
     pub(super) effective_mic_gain: f32,
     pub(super) voice_tag: &'a str,
-    pub(super) frame: Option<&'a UiVideoFrame>,
+    pub(super) slot: VideoSlot,
     pub(super) vol_rect: Option<Rect>,
     pub(super) vol_hovered: bool,
     pub(super) scale: f32,
 }
 
 pub(super) fn render_participant_tile(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
-    video_textures: &mut VideoTexturePool,
+    ctx: &mut CallRenderCtx<'_>,
+    snapshot: &AppStateSnapshot,
     info: TileRenderInfo<'_>,
 ) {
+    let list = &mut *ctx.list;
+    let ts = &mut *ctx.ts;
+    let icons = &mut *ctx.icons;
+    let video_textures = &mut *ctx.video_textures;
+    let avatars = &mut *ctx.avatars;
+    let frame = ctx.video_frames.get(&info.slot);
     let (tile, p, s) = (info.tile, info.participant, safe_scale(info.scale));
     let speaking = p.speaking && !p.muted;
     let badge_bg = Color::hex(0x161820).with_alpha(0.78);
 
     list.rounded_rect(tile, [10.0; 4], palette::CODE_BG);
     if p.camera_on
-        && let Some(frame) = info.frame
+        && let Some(frame) = frame
         && frame.width > 0
         && frame.height > 0
     {
@@ -145,14 +152,21 @@ pub(super) fn render_participant_tile(
         let av_sz = (tile.h * 0.36).clamp(40.0, 64.0);
         let ax = tile.x + (tile.w - av_sz) * 0.5;
         let ay = tile.y + (tile.h - av_sz) * 0.46;
-        draw_avatar(
+        let chat_id = snapshot.active_call.as_ref().map(|c| c.chat_id);
+        let av_hash = resolve_user_avatar_hash(snapshot, chat_id, p.user_id);
+        draw_user_avatar(
             list,
             ts,
-            srect(ax, ay, av_sz, av_sz, s),
-            &p.display_name,
-            p.user_id,
-            true,
-            s,
+            avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: srect(ax, ay, av_sz, av_sz, s),
+                display_name: &p.display_name,
+                user_id: p.user_id,
+                avatar_hash: av_hash,
+                is_group: false,
+                scale: s,
+            },
         );
         if info.is_self {
             let st = TextStyle::sans(11.0, palette::TEXT_MUTED);
@@ -523,24 +537,35 @@ pub(super) struct IncomingOverlayRenderInfo<'a> {
 }
 
 pub(super) fn render_incoming_overlay(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
+    ctx: &mut RenderCtx<'_>,
     info: IncomingOverlayRenderInfo<'_>,
 ) {
+    let list = &mut *ctx.list;
+    let ts = &mut *ctx.ts;
+    let icons = &mut *ctx.icons;
     let s = safe_scale(info.scale);
     let card = info.layout.card_rect;
     draw_card(list, card, 12.0, s);
 
     let av = srect(card.x + 14.0, card.y + 14.0, 38.0, 38.0, s);
-    draw_avatar(
+    let av_hash = resolve_user_avatar_hash(
+        info.snapshot,
+        Some(info.incoming.chat_id),
+        info.incoming.caller_id,
+    );
+    draw_user_avatar(
         list,
         ts,
-        av,
-        &info.incoming.caller_name,
-        info.incoming.caller_id,
-        true,
-        s,
+        ctx.avatars,
+        info.snapshot,
+        UserAvatarSpec {
+            rect: av,
+            display_name: &info.incoming.caller_name,
+            user_id: info.incoming.caller_id,
+            avatar_hash: av_hash,
+            is_group: false,
+            scale: s,
+        },
     );
 
     let tx = av.right() + 12.0;
@@ -828,9 +853,6 @@ pub(super) struct ActiveCallBodyInfo<'a> {
 }
 
 pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveCallBodyInfo<'_>) {
-    let list = &mut *ctx.list;
-    let ts = &mut *ctx.ts;
-    let icons = &mut *ctx.icons;
     let s = safe_scale(info.scale);
     let call = info.call;
     let snapshot = info.snapshot;
@@ -849,9 +871,9 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
         layout.remote_override_reset_rect,
     ) {
         render_remote_override_banner(
-            list,
-            ts,
-            icons,
+            ctx.list,
+            ctx.ts,
+            ctx.icons,
             RemoteOverrideBannerView {
                 banner_rect,
                 reset_rect,
@@ -906,9 +928,9 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
             }
         };
         render_focus_top_bar(
-            list,
-            ts,
-            icons,
+            ctx.list,
+            ctx.ts,
+            ctx.icons,
             FocusTopBarInfo {
                 bar_rect,
                 grid_btn_rect: grid_btn,
@@ -961,17 +983,15 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
                 let vol_hovered = info.hovered_volume_target == Some(target)
                     || info.active_popover_target == Some(target);
                 render_participant_tile(
-                    list,
-                    ts,
-                    icons,
-                    ctx.video_textures,
+                    ctx,
+                    snapshot,
                     TileRenderInfo {
                         tile,
                         participant: p,
                         is_self,
                         effective_mic_gain: self_mic_gain,
                         voice_tag,
-                        frame: ctx.video_frames.get(&slot),
+                        slot,
                         vol_rect,
                         vol_hovered,
                         scale: s,
@@ -1016,9 +1036,9 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
                 let vol_hovered = info.hovered_volume_target == Some(target)
                     || info.active_popover_target == Some(target);
                 render_screen_tile(
-                    list,
-                    ts,
-                    icons,
+                    ctx.list,
+                    ctx.ts,
+                    ctx.icons,
                     ctx.video_textures,
                     ScreenTileRenderInfo {
                         tile,
@@ -1040,6 +1060,10 @@ pub(super) fn render_active_call_body(ctx: &mut CallRenderCtx<'_>, info: ActiveC
             }
         }
     }
+
+    let list = &mut *ctx.list;
+    let ts = &mut *ctx.ts;
+    let icons = &mut *ctx.icons;
 
     if let (Some(reason), Some(banner_r), Some(enable_r), Some(dismiss_r)) = (
         call.local_screen_share

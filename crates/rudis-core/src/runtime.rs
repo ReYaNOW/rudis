@@ -12,12 +12,11 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rudis_proto::{
-    AddChatMemberRequest, AddFavoriteGifRequest, AppVersion, AuthResponse, AuthTokensDto,
-    CALL_TELEMETRY_MAX_RTT_MS, ChatDto, ClientWsFrame, CreateDmRequest, CreateGroupRequest,
-    DependencyStatus, EditMessageRequest, FavoriteGifDto, GifSearchResponse, GuestLoginRequest,
-    ImportGifRequest, LinkPreviewDto, LoginRequest, MIC_GAIN_MAX, MIC_GAIN_MIN, MarkReadRequest,
-    MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest,
-    SearchMessagesQuery, SendMessageRequest, ServerWsFrame, TelemetryEventKind,
+    AddChatMemberRequest, AppVersion, AuthResponse, AuthTokensDto, CALL_TELEMETRY_MAX_RTT_MS,
+    ChatDto, ClientWsFrame, CreateDmRequest, CreateGroupRequest, DependencyStatus,
+    EditMessageRequest, GuestLoginRequest, LinkPreviewDto, LoginRequest, MIC_GAIN_MAX,
+    MIC_GAIN_MIN, MarkReadRequest, MessagesPageResponse, MessagesQuery, MuteChatRequest,
+    RegisterRequest, SearchMessagesQuery, SendMessageRequest, ServerWsFrame, TelemetryEventKind,
     UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest,
     UpdateRemoteAudioResponse, UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB,
     mic_gain_to_permille, vad_db_to_tenths,
@@ -25,6 +24,8 @@ use rudis_proto::{
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+#[path = "runtime_picker.rs"]
+mod runtime_picker;
 #[path = "runtime_update.rs"]
 mod runtime_update;
 
@@ -45,19 +46,17 @@ use crate::traits::{
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, GifPreviewState, OutboxStatus, RemoteAudioOverrideView, WsConnectionState,
+    CoreCommand, OutboxStatus, RemoteAudioOverrideView, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
+use self::runtime_picker::{PickerWorkerState, SendGifParams, ToggleFavoriteGifParams};
 use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, UpdateWorkerState};
 
 const SETTINGS_STORAGE_PATH: &str = "settings.json";
 const DEFAULT_DEVICE_LABEL: &str = "Rudis Desktop";
 const MAX_RECENT_EMOJIS: usize = 24;
 const MAX_RECENT_EMOJI_BYTES: usize = 32;
-const DEFAULT_GIF_PER_PAGE: u32 = 24;
-const DEFAULT_GIF_LOCALE: &str = "ru_RU";
-const MAX_CONCURRENT_GIF_PREVIEWS: usize = 4;
 const TYPING_SEND_THROTTLE: Duration = Duration::from_secs(3);
 const PEER_TELEMETRY_SEND_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_TRACKED_LINK_PREVIEW_URLS: usize = 512;
@@ -230,38 +229,6 @@ enum PeerTelemetryTrigger {
     None,
     Throttled,
     Immediate,
-}
-
-struct GifBgEnvelope {
-    session_epoch: u64,
-    event: GifBgEvent,
-}
-
-enum GifBgEvent {
-    CatalogLoaded {
-        request_seq: u64,
-        query: String,
-        result: Result<GifSearchResponse, HttpError>,
-    },
-    FavoritesLoaded {
-        seq: u64,
-        result: Result<Vec<FavoriteGifDto>, HttpError>,
-    },
-    FavoriteAdded {
-        gif_key: String,
-        result: Result<FavoriteGifDto, HttpError>,
-    },
-    FavoriteRemoved {
-        gif_key: String,
-        result: Result<(), HttpError>,
-    },
-    PreviewLoaded {
-        key: String,
-        state: GifPreviewState,
-    },
-    GifSent {
-        result: Result<MessageDto, HttpError>,
-    },
 }
 
 /// Configuration for [`CoreRuntime`].
@@ -536,13 +503,8 @@ struct CoreWorker {
     last_unread_badge: Option<u32>,
     last_typing_sent: HashMap<Uuid, Instant>,
     update: UpdateWorkerState,
-    gif_bg_tx: mpsc::UnboundedSender<GifBgEnvelope>,
-    gif_bg_rx: mpsc::UnboundedReceiver<GifBgEnvelope>,
+    picker: PickerWorkerState,
     session_epoch: u64,
-    gif_request_seq: u64,
-    gif_favorites_seq: u64,
-    in_flight_favorite_keys: HashSet<String>,
-    gif_preview_sem: Arc<tokio::sync::Semaphore>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
     render_telemetry: Arc<SharedRenderTelemetry>,
@@ -560,7 +522,6 @@ struct CoreWorker {
 impl CoreWorker {
     fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
-        let (gif_bg_tx, gif_bg_rx) = mpsc::unbounded_channel();
         let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
         let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
@@ -602,13 +563,8 @@ impl CoreWorker {
             last_unread_badge: None,
             last_typing_sent: HashMap::new(),
             update: UpdateWorkerState::new(),
-            gif_bg_tx,
-            gif_bg_rx,
+            picker: PickerWorkerState::new(),
             session_epoch: 0,
-            gif_request_seq: 0,
-            gif_favorites_seq: 0,
-            in_flight_favorite_keys: HashSet::new(),
-            gif_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_GIF_PREVIEWS)),
             telemetry,
             telemetry_flush_deadline: None,
             render_telemetry: deps.render_telemetry,
@@ -626,9 +582,7 @@ impl CoreWorker {
 
     fn bump_session_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);
-        self.gif_request_seq = self.gif_request_seq.saturating_add(1);
-        self.gif_favorites_seq = self.gif_favorites_seq.saturating_add(1);
-        self.in_flight_favorite_keys.clear();
+        self.picker.reset_for_session();
         self.remote_audio_queue.clear();
     }
 
@@ -701,9 +655,9 @@ impl CoreWorker {
                         self.handle_update_bg_event(ev).await;
                     }
                 }
-                maybe_gif_ev = self.gif_bg_rx.recv() => {
-                    if let Some(ev) = maybe_gif_ev {
-                        self.handle_gif_bg_event(ev).await;
+                maybe_picker_ev = self.picker.bg_rx.recv() => {
+                    if let Some(ev) = maybe_picker_ev {
+                        self.handle_picker_bg_event(ev).await;
                     }
                 }
                 maybe_tokens = self.token_refresh_rx.recv() => {
@@ -1865,128 +1819,6 @@ impl CoreWorker {
         self.commit();
     }
 
-    fn spawn_gif_catalog(&mut self, http: HttpClient, query: String) {
-        self.gif_request_seq = self.gif_request_seq.saturating_add(1);
-        let request_seq = self.gif_request_seq;
-        let session_epoch = self.session_epoch;
-        self.state.gif_loading = true;
-        self.state.gif_error = None;
-        self.state.gif_query = query.clone();
-        self.commit();
-
-        let tx = self.gif_bg_tx.clone();
-        tokio::spawn(async move {
-            let result = if query.is_empty() {
-                http.gif_trending(1, DEFAULT_GIF_PER_PAGE, DEFAULT_GIF_LOCALE)
-                    .await
-            } else {
-                http.gif_search(&query, 1, DEFAULT_GIF_PER_PAGE, DEFAULT_GIF_LOCALE)
-                    .await
-            };
-            let _ = tx.send(GifBgEnvelope {
-                session_epoch,
-                event: GifBgEvent::CatalogLoaded {
-                    request_seq,
-                    query,
-                    result,
-                },
-            });
-        });
-    }
-
-    async fn handle_gif_bg_event(&mut self, env: GifBgEnvelope) {
-        if env.session_epoch != self.session_epoch || self.http.is_none() {
-            return;
-        }
-        match env.event {
-            GifBgEvent::CatalogLoaded {
-                request_seq,
-                query,
-                result,
-            } => {
-                if request_seq != self.gif_request_seq || self.state.gif_query != query {
-                    return;
-                }
-                self.state.gif_loading = false;
-                match result {
-                    Ok(resp) => {
-                        self.state.gif_configured = resp.configured;
-                        self.state.gif_items = resp.items;
-                        self.state.gif_error = None;
-                        self.commit();
-                    }
-                    Err(err) if err.is_session_revoked() => {
-                        self.handle_session_revoked(err.to_string()).await;
-                    }
-                    Err(err) => {
-                        self.state.gif_error = Some(err.to_string());
-                        self.commit();
-                    }
-                }
-            }
-            GifBgEvent::FavoritesLoaded { seq, result } => {
-                if seq != self.gif_favorites_seq {
-                    return;
-                }
-                match result {
-                    Ok(favorites) => {
-                        self.state.gif_favorites = favorites;
-                        self.state.gif_favorites_loaded = true;
-                        self.commit();
-                    }
-                    Err(err) => {
-                        self.handle_http_failure("Failed to load favorite GIFs", err)
-                            .await;
-                    }
-                }
-            }
-            GifBgEvent::FavoriteAdded { gif_key, result } => {
-                self.in_flight_favorite_keys.remove(&gif_key);
-                self.gif_favorites_seq = self.gif_favorites_seq.saturating_add(1);
-                match result {
-                    Ok(favorite) => {
-                        self.state
-                            .gif_favorites
-                            .retain(|f| f.gif_key != favorite.gif_key);
-                        self.state.gif_favorites.insert(0, favorite);
-                        self.commit();
-                    }
-                    Err(err) => {
-                        self.handle_http_failure("Failed to save favorite GIF", err)
-                            .await;
-                    }
-                }
-            }
-            GifBgEvent::FavoriteRemoved { gif_key, result } => {
-                self.in_flight_favorite_keys.remove(&gif_key);
-                self.gif_favorites_seq = self.gif_favorites_seq.saturating_add(1);
-                match result {
-                    Ok(()) => {
-                        self.state.gif_favorites.retain(|f| f.gif_key != gif_key);
-                        self.commit();
-                    }
-                    Err(err) => {
-                        self.handle_http_failure("Failed to remove favorite GIF", err)
-                            .await;
-                    }
-                }
-            }
-            GifBgEvent::PreviewLoaded { key, state } => {
-                self.state.set_gif_preview(key, state);
-                self.commit();
-            }
-            GifBgEvent::GifSent { result } => match result {
-                Ok(msg) => {
-                    self.state.on_send_message_ack(msg);
-                    self.publish_snapshot();
-                }
-                Err(err) => {
-                    self.handle_http_failure("Failed to send GIF", err).await;
-                }
-            },
-        }
-    }
-
     async fn update_admin_user(
         &mut self,
         http: &HttpClient,
@@ -2599,8 +2431,8 @@ impl CoreWorker {
                 };
                 match http.upgrade_guest(&req).await {
                     Ok(user) => {
-                        self.state.me = Some(user);
-                        self.commit();
+                        self.state.apply_me_updated(user);
+                        self.publish_snapshot();
                     }
                     Err(err) => {
                         self.handle_http_failure("Failed to upgrade guest", err)
@@ -2614,8 +2446,8 @@ impl CoreWorker {
                     .await
                 {
                     Ok(user) => {
-                        self.state.me = Some(user);
-                        self.commit();
+                        self.state.apply_me_updated(user);
+                        self.publish_snapshot();
                     }
                     Err(err) => {
                         self.handle_http_failure("Failed to update profile", err)
@@ -2934,17 +2766,14 @@ impl CoreWorker {
             CoreCommand::SearchGifs { query } => {
                 self.spawn_gif_catalog(http, query.trim().to_string());
             }
+            CoreCommand::LoadMoreGifs => {
+                self.spawn_gif_load_more(http);
+            }
+            CoreCommand::LoadGifCategories => {
+                self.spawn_gif_categories(http);
+            }
             CoreCommand::LoadGifFavorites => {
-                let tx = self.gif_bg_tx.clone();
-                let session_epoch = self.session_epoch;
-                let seq = self.gif_favorites_seq;
-                tokio::spawn(async move {
-                    let result = http.gif_favorites().await;
-                    let _ = tx.send(GifBgEnvelope {
-                        session_epoch,
-                        event: GifBgEvent::FavoritesLoaded { seq, result },
-                    });
-                });
+                self.spawn_load_gif_favorites(http);
             }
             CoreCommand::ToggleFavoriteGif {
                 gif_key,
@@ -2955,144 +2784,77 @@ impl CoreWorker {
                 width,
                 height,
             } => {
-                if !self.in_flight_favorite_keys.insert(gif_key.clone()) {
-                    return;
-                }
-                self.gif_favorites_seq = self.gif_favorites_seq.saturating_add(1);
-                let session_epoch = self.session_epoch;
-                let exists = self
-                    .state
-                    .gif_favorites
-                    .iter()
-                    .any(|f| f.gif_key == gif_key);
-                let tx = self.gif_bg_tx.clone();
-                if exists {
-                    tokio::spawn(async move {
-                        let result = http.gif_remove_favorite(&gif_key).await;
-                        let _ = tx.send(GifBgEnvelope {
-                            session_epoch,
-                            event: GifBgEvent::FavoriteRemoved { gif_key, result },
-                        });
-                    });
-                } else {
-                    let req = AddFavoriteGifRequest {
-                        gif_key: gif_key.clone(),
+                self.spawn_toggle_favorite_gif(
+                    http,
+                    ToggleFavoriteGifParams {
+                        gif_key,
                         title,
                         attachment_id,
                         gif_url,
                         preview_url,
                         width,
                         height,
-                    };
-                    tokio::spawn(async move {
-                        let result = http.gif_add_favorite(&req).await;
-                        let _ = tx.send(GifBgEnvelope {
-                            session_epoch,
-                            event: GifBgEvent::FavoriteAdded { gif_key, result },
-                        });
-                    });
-                }
+                    },
+                );
             }
             CoreCommand::RequestGifPreview {
                 key,
                 url,
                 attachment_id,
             } => {
-                if matches!(
-                    self.state.gif_preview_state(&key),
-                    Some(GifPreviewState::Loading | GifPreviewState::Ready(_))
-                ) {
-                    return;
-                }
-                if url.is_none() && attachment_id.is_none() {
-                    self.state.set_gif_preview(
-                        key,
-                        GifPreviewState::Failed("missing preview source".to_string()),
-                    );
-                    self.commit();
-                    return;
-                }
-                self.state
-                    .set_gif_preview(key.clone(), GifPreviewState::Loading);
-                self.commit();
-
-                let tx = self.gif_bg_tx.clone();
-                let session_epoch = self.session_epoch;
-                let sem = Arc::clone(&self.gif_preview_sem);
-                let attachment_cache = self.state.attachment_cache.clone();
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
-                    let fetched = if let Some(preview_url) = url {
-                        http.gif_proxy_bytes(&preview_url)
-                            .await
-                            .map_err(|err| err.to_string())
-                    } else if let Some(att_id) = attachment_id {
-                        if let Some(cache) = attachment_cache.as_ref()
-                            && let Ok(Some(cached)) = cache.get(att_id)
-                        {
-                            Ok(cached)
-                        } else {
-                            match http.download_attachment(att_id).await {
-                                Ok(bytes) => {
-                                    if let Some(cache) = attachment_cache {
-                                        let _ = cache.put_background(att_id, bytes.clone()).await;
-                                    }
-                                    Ok(bytes)
-                                }
-                                Err(err) => Err(err.to_string()),
-                            }
-                        }
-                    } else {
-                        Err("missing preview source".to_string())
-                    };
-
-                    let state = match fetched {
-                        Ok(bytes) => match AttachmentCache::decode_image_background(bytes).await {
-                            Ok(decoded) => GifPreviewState::Ready(decoded),
-                            Err(err) => GifPreviewState::Failed(err.to_string()),
-                        },
-                        Err(err) => GifPreviewState::Failed(err),
-                    };
-                    let _ = tx.send(GifBgEnvelope {
-                        session_epoch,
-                        event: GifBgEvent::PreviewLoaded { key, state },
-                    });
-                });
+                self.spawn_request_gif_preview(http, key, url, attachment_id);
+            }
+            CoreCommand::PromoteGifPreviewAnimation { key } => {
+                self.spawn_promote_gif_preview_animation(key);
             }
             CoreCommand::SendGif {
                 chat_id,
                 gif_url,
                 attachment_id,
                 title,
+                gif_key,
                 reply_to_id,
             } => {
-                let tx = self.gif_bg_tx.clone();
-                let session_epoch = self.session_epoch;
-                let import_req = ImportGifRequest {
-                    gif_url,
-                    attachment_id,
-                    title,
-                };
-                tokio::spawn(async move {
-                    let result = match http.gif_import(chat_id, &import_req).await {
-                        Ok(att) => {
-                            let msg_req = SendMessageRequest {
-                                client_msg_id: Uuid::new_v4(),
-                                body: String::new(),
-                                reply_to_id,
-                                attachment_ids: vec![att.id],
-                            };
-                            http.send_message(chat_id, &msg_req).await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let _ = tx.send(GifBgEnvelope {
-                        session_epoch,
-                        event: GifBgEvent::GifSent { result },
-                    });
-                });
+                self.spawn_send_gif(
+                    http,
+                    SendGifParams {
+                        chat_id,
+                        gif_url,
+                        attachment_id,
+                        title,
+                        gif_key,
+                        reply_to_id,
+                    },
+                );
+            }
+            CoreCommand::LoadStickerTrending => {
+                self.spawn_sticker_catalog(http, String::new());
+            }
+            CoreCommand::SearchStickers { query } => {
+                self.spawn_sticker_catalog(http, query.trim().to_string());
+            }
+            CoreCommand::LoadMoreStickers => {
+                self.spawn_sticker_load_more(http);
+            }
+            CoreCommand::SendSticker {
+                chat_id,
+                sticker_url,
+                title,
+                reply_to_id,
+            } => {
+                self.spawn_send_sticker(http, chat_id, sticker_url, title, reply_to_id);
+            }
+            CoreCommand::RequestUserAvatar {
+                user_id,
+                avatar_hash,
+            } => {
+                self.spawn_request_user_avatar(http, user_id, avatar_hash);
+            }
+            CoreCommand::UploadMyAvatar { bytes, filename } => {
+                self.spawn_upload_my_avatar(http, bytes, filename);
+            }
+            CoreCommand::DeleteMyAvatar => {
+                self.spawn_delete_my_avatar(http);
             }
             CoreCommand::AdminLoadOverview => {
                 match http.admin_overview().await {

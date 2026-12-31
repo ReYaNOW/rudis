@@ -9,6 +9,7 @@ use rudis_proto::ChatKind;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::avatar_cache::{RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_dm_peer_avatar};
 use crate::sidebar_voice::{self, VoiceRowHit, VoiceSectionArgs};
 use crate::widgets::{
     ScrollArea, TextInput, TextInputOutcome, apply_pointer_cursor, apply_text_cursor,
@@ -34,6 +35,7 @@ pub enum SidebarOutcome {
     OpenNewDm,
     OpenNewGroup,
     OpenSettings,
+    OpenProfile,
 }
 
 /// Interactive hit-boxes recorded during the last layout/render of [`SidebarState`].
@@ -47,6 +49,7 @@ pub struct SidebarLayout {
     pub chat_rows: Vec<(Uuid, Rect)>,
     pub voice_rows: Vec<VoiceRowHit>,
     pub mini_call_leave_rect: Option<Rect>,
+    pub profile_rect: Rect,
     pub mute_rect: Rect,
     pub deafen_rect: Rect,
     pub settings_rect: Rect,
@@ -57,6 +60,7 @@ enum SidebarButton {
     NewDm,
     NewGroup,
     LeaveCall,
+    Profile,
     Mute,
     Deafen,
     Settings,
@@ -107,6 +111,9 @@ impl SidebarState {
             self.layout.settings_rect,
         ] {
             apply_pointer_cursor(rect, pointer, false, &mut cursor);
+        }
+        if self.layout.profile_rect.w > 0.0 {
+            apply_pointer_cursor(self.layout.profile_rect, pointer, false, &mut cursor);
         }
         if let Some(leave_rect) = self.layout.mini_call_leave_rect {
             apply_pointer_cursor(leave_rect, pointer, false, &mut cursor);
@@ -326,6 +333,16 @@ impl SidebarState {
             Rect::new(deafen_rect.x - pbtn_gap - pbtn, pbtn_y, pbtn, pbtn),
             s,
         );
+        let profile_w = (mute_rect.x - 4.0 - (panel.x + 6.0)).max(0.0);
+        let profile_rect = snap_rect(
+            Rect::new(
+                panel.x + 6.0,
+                profile_y + 5.0,
+                profile_w,
+                PROFILE_BAR_HEIGHT_DP - 10.0,
+            ),
+            s,
+        );
 
         self.layout = SidebarLayout {
             panel_rect: panel,
@@ -336,6 +353,7 @@ impl SidebarState {
             chat_rows,
             voice_rows,
             mini_call_leave_rect,
+            profile_rect,
             mute_rect,
             deafen_rect,
             settings_rect,
@@ -464,6 +482,7 @@ impl SidebarState {
                         SidebarButton::NewDm => outcome = SidebarOutcome::OpenNewDm,
                         SidebarButton::NewGroup => outcome = SidebarOutcome::OpenNewGroup,
                         SidebarButton::Settings => outcome = SidebarOutcome::OpenSettings,
+                        SidebarButton::Profile => outcome = SidebarOutcome::OpenProfile,
                         SidebarButton::LeaveCall => {
                             actions.push(UiAction::Core(CoreCommand::LeaveCall));
                         }
@@ -513,12 +532,10 @@ impl SidebarState {
         (actions, outcome)
     }
 
-    /// Renders the complete sidebar column into `list`.
+    /// Renders the complete sidebar column into `ctx.list`.
     pub fn render(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         panel_rect: Rect,
         scale: f32,
@@ -529,20 +546,21 @@ impl SidebarState {
         let panel = layout.panel_rect;
 
         // Sidebar background + right divider.
-        list.rect(panel, Color::hex(0x232530));
-        list.rect(
+        ctx.list.rect(panel, Color::hex(0x232530));
+        ctx.list.rect(
             snap_rect(Rect::new(panel.right() - 1.0, panel.y, 1.0, panel.h), s),
             palette::BORDER,
         );
 
-        self.render_header(list, ts, icons, &layout, s);
-        self.search_input.render(list, ts, layout.search_rect, s);
-        self.render_chat_list(list, ts, icons, snapshot, &layout, s);
+        self.render_header(ctx.list, ctx.ts, ctx.icons, &layout, s);
+        self.search_input
+            .render(ctx.list, ctx.ts, layout.search_rect, s);
+        self.render_chat_list(ctx, snapshot, &layout, s);
 
         if snapshot.active_call.is_some() {
-            self.render_mini_call_bar(list, ts, icons, snapshot, &layout, s);
+            self.render_mini_call_bar(ctx.list, ctx.ts, ctx.icons, snapshot, &layout, s);
         }
-        self.render_profile_bar(list, ts, icons, snapshot, &layout, s);
+        self.render_profile_bar(ctx, snapshot, &layout, s);
     }
 
     fn hit_button(&self, x_dp: f32, y_dp: f32) -> Option<SidebarButton> {
@@ -565,6 +583,9 @@ impl SidebarState {
         }
         if rect_contains(self.layout.settings_rect, x_dp, y_dp) {
             return Some(SidebarButton::Settings);
+        }
+        if self.layout.profile_rect.w > 0.0 && rect_contains(self.layout.profile_rect, x_dp, y_dp) {
+            return Some(SidebarButton::Profile);
         }
         None
     }
@@ -638,9 +659,7 @@ impl SidebarState {
 
     fn render_chat_list(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         layout: &SidebarLayout,
         s: f32,
@@ -649,7 +668,7 @@ impl SidebarState {
         if vp.h <= 0.0 {
             return;
         }
-        list.push_clip(vp);
+        ctx.list.push_clip(vp);
 
         let filtered = self.filtered_chats(snapshot);
         let groups: Vec<&ChatSummaryView> = filtered
@@ -671,12 +690,17 @@ impl SidebarState {
                 "Чаты не найдены",
                 TextStyle::sans(13.0, palette::TEXT_MUTED),
             );
-            empty.layout(ts, (vp.w - 28.0).max(40.0), s);
-            ts.draw_paragraph(list, &empty, snap_dp(vp.x + 14.0, s), snap_dp(cy + 12.0, s));
+            empty.layout(ctx.ts, (vp.w - 28.0).max(40.0), s);
+            ctx.ts.draw_paragraph(
+                ctx.list,
+                &empty,
+                snap_dp(vp.x + 14.0, s),
+                snap_dp(cy + 12.0, s),
+            );
         }
 
         if !groups.is_empty() {
-            draw_section_header(list, ts, "ГРУППЫ", vp.x + 14.0, cy, vp.w - 28.0, s);
+            draw_section_header(ctx.list, ctx.ts, "ГРУППЫ", vp.x + 14.0, cy, vp.w - 28.0, s);
             cy += SECTION_HEADER_HEIGHT_DP;
             for chat in &groups {
                 let row = snap_rect(
@@ -689,13 +713,13 @@ impl SidebarState {
                     s,
                 );
                 if row.bottom() >= vp.y && row.y <= vp.bottom() {
-                    self.render_chat_row(list, ts, icons, snapshot, chat, row);
+                    self.render_chat_row(ctx, snapshot, chat, row);
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
                 cy += sidebar_voice::render_voice_section(
-                    list,
-                    ts,
-                    icons,
+                    ctx.list,
+                    ctx.ts,
+                    ctx.icons,
                     snapshot,
                     VoiceSectionArgs {
                         chat_id: chat.id,
@@ -713,8 +737,8 @@ impl SidebarState {
 
         if !dms.is_empty() {
             draw_section_header(
-                list,
-                ts,
+                ctx.list,
+                ctx.ts,
                 "ЛИЧНЫЕ СООБЩЕНИЯ",
                 vp.x + 14.0,
                 cy,
@@ -733,13 +757,13 @@ impl SidebarState {
                     s,
                 );
                 if row.bottom() >= vp.y && row.y <= vp.bottom() {
-                    self.render_chat_row(list, ts, icons, snapshot, chat, row);
+                    self.render_chat_row(ctx, snapshot, chat, row);
                 }
                 cy += CHAT_ROW_HEIGHT_DP;
                 cy += sidebar_voice::render_voice_section(
-                    list,
-                    ts,
-                    icons,
+                    ctx.list,
+                    ctx.ts,
+                    ctx.icons,
                     snapshot,
                     VoiceSectionArgs {
                         chat_id: chat.id,
@@ -754,19 +778,20 @@ impl SidebarState {
             }
         }
 
-        self.scroll.draw_scrollbar(list, vp, s);
-        list.pop_clip();
+        self.scroll.draw_scrollbar(ctx.list, vp, s);
+        ctx.list.pop_clip();
     }
 
     fn render_chat_row(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         chat: &ChatSummaryView,
         row: Rect,
     ) {
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
         let s = safe_scale(list.scale());
         let selected = snapshot.selected_chat_id == Some(chat.id);
         let hovered = self.hovered_chat == Some(chat.id);
@@ -786,14 +811,25 @@ impl SidebarState {
             ),
             s,
         );
-        draw_avatar(
+        let is_group = chat.kind == ChatKind::Group;
+        let (av_user_id, av_hash) = if is_group {
+            (chat.id, None)
+        } else {
+            resolve_dm_peer_avatar(snapshot, chat)
+        };
+        draw_user_avatar(
             list,
             ts,
-            av,
-            &chat.title,
-            chat.id,
-            chat.kind == ChatKind::Group,
-            s,
+            ctx.avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: av,
+                display_name: &chat.title,
+                user_id: av_user_id,
+                avatar_hash: av_hash,
+                is_group,
+                scale: s,
+            },
         );
 
         let peer_online = chat.kind == ChatKind::Dm
@@ -1002,13 +1038,14 @@ impl SidebarState {
 
     fn render_profile_bar(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         layout: &SidebarLayout,
         s: f32,
     ) {
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
         let panel = layout.panel_rect;
         let bar_y = snap_dp(panel.bottom() - PROFILE_BAR_HEIGHT_DP, s);
         list.rect(
@@ -1016,12 +1053,27 @@ impl SidebarState {
             palette::BORDER,
         );
 
+        let profile_hovered = self.hovered_button == Some(SidebarButton::Profile);
+        let profile_pressed = self.pressed_button == Some(SidebarButton::Profile);
+        if layout.profile_rect.w > 0.0 {
+            if profile_pressed {
+                list.rounded_rect(layout.profile_rect, [8.0; 4], palette::CODE_BG);
+            } else if profile_hovered {
+                list.rounded_rect(
+                    layout.profile_rect,
+                    [8.0; 4],
+                    palette::SURFACE.with_alpha(0.65),
+                );
+            }
+        }
+
         let me_name = snapshot
             .me
             .as_ref()
             .map(|u| u.display_name.as_str())
             .unwrap_or("Пользователь");
         let me_id = snapshot.me.as_ref().map(|u| u.id).unwrap_or_else(Uuid::nil);
+        let me_avatar_hash = snapshot.me.as_ref().and_then(|u| u.avatar_hash.as_deref());
 
         let av = snap_rect(
             Rect::new(
@@ -1032,7 +1084,20 @@ impl SidebarState {
             ),
             s,
         );
-        draw_avatar(list, ts, av, me_name, me_id, false, s);
+        draw_user_avatar(
+            list,
+            ts,
+            ctx.avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: av,
+                display_name: me_name,
+                user_id: me_id,
+                avatar_hash: me_avatar_hash,
+                is_group: false,
+                scale: s,
+            },
+        );
 
         let status_color = match snapshot.ws_state {
             WsConnectionState::Connected => palette::SUCCESS,

@@ -6,6 +6,7 @@
 //! windowing, OpenGL, LiveKit, disk I/O, or networking.
 
 pub mod auth_screen;
+pub mod avatar_cache;
 pub mod call_context_menu;
 pub mod call_panel;
 pub mod call_panel_screen;
@@ -34,7 +35,7 @@ pub mod widgets;
 use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::{HotkeyKey, VoiceMode};
-use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
+use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand, WsConnectionState};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::CallParticipantState;
 use rudis_text::{IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
@@ -43,6 +44,10 @@ use uuid::Uuid;
 use call_panel_screen::{CALL_SPLITTER_HEIGHT_DP, render_call_splitter};
 
 pub use auth_screen::{AuthScreenLayout, AuthScreenState, AuthTab};
+pub use avatar_cache::{
+    AvatarTextureCache, RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_dm_peer_avatar,
+    resolve_user_avatar_hash,
+};
 pub use call_context_menu::{
     CallContextMenuLayout, CallContextMenuState, ContextMenuSliderKind,
     format_route_breakdown_line, format_route_ping_line, format_self_rtt_line,
@@ -273,6 +278,7 @@ pub enum UiAction {
     PickFile {
         mode: FilePickMode,
     },
+    PickAvatarImage,
     SaveFile {
         suggested_name: String,
         attachment_id: Uuid,
@@ -299,6 +305,7 @@ pub struct UiApp {
     update_modal: UpdateModalState,
     video_frames: HashMap<VideoSlot, UiVideoFrame>,
     video_textures: VideoTexturePool,
+    avatar_textures: AvatarTextureCache,
     viewport: Viewport,
     window_focused: bool,
     in_focus_hotkeys: InFocusHotkeysState,
@@ -340,6 +347,7 @@ impl UiApp {
             update_modal: UpdateModalState::new(),
             video_frames: HashMap::new(),
             video_textures: VideoTexturePool::new(),
+            avatar_textures: AvatarTextureCache::new(),
             viewport: Viewport::new(1280, 720, 1.0),
             window_focused: true,
             in_focus_hotkeys: InFocusHotkeysState::default(),
@@ -422,6 +430,11 @@ impl UiApp {
 
     pub fn settings_modal_mut(&mut self) -> &mut SettingsModalState {
         &mut self.settings_modal
+    }
+
+    /// Sets or clears a local profile avatar error (for example, from the desktop file picker).
+    pub fn set_profile_avatar_error(&mut self, error: Option<String>) {
+        self.settings_modal.set_local_avatar_error(error);
     }
 
     pub fn update_modal(&self) -> &UpdateModalState {
@@ -616,6 +629,7 @@ impl UiApp {
     pub fn apply_snapshot(&mut self, snapshot: AppStateSnapshot) {
         let prev_user_id = self.snapshot.me.as_ref().map(|u| u.id);
         let prev_chat_id = self.snapshot.selected_chat_id;
+        let prev_ws_state = self.snapshot.ws_state;
         let next_user_id = snapshot.me.as_ref().map(|u| u.id);
         let account_changed =
             prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
@@ -623,6 +637,7 @@ impl UiApp {
         if snapshot.auth_phase != AuthPhase::Authenticated || account_changed {
             self.members_search.close_modal();
             self.chat_feed.reset_session();
+            self.avatar_textures.reset_session();
             self.settings_modal.reset_session_state();
             self.screen_share_picker.close();
             self.resizing_left = false;
@@ -658,6 +673,12 @@ impl UiApp {
 
         self.auth.sync_from_snapshot(&snapshot);
         self.chat_feed.sync_from_snapshot(&snapshot);
+        self.avatar_textures.prune_unused(&snapshot);
+        if prev_ws_state != WsConnectionState::Connected
+            && snapshot.ws_state == WsConnectionState::Connected
+        {
+            self.avatar_textures.clear_failed_requests();
+        }
         self.call_panel.sync_from_snapshot(&snapshot);
         self.screen_share_picker.sync_from_snapshot(&snapshot);
         self.settings_modal.sync_from_snapshot(&snapshot);
@@ -682,9 +703,11 @@ impl UiApp {
         self.snapshot = snapshot;
     }
 
-    /// Drains background [`CoreCommand`]s queued during snapshot sync (e.g. image prefetch).
+    /// Drains background [`CoreCommand`]s queued during snapshot sync or render (e.g. image/avatar prefetch).
     pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
-        self.chat_feed.drain_pending_commands()
+        let mut cmds = self.chat_feed.drain_pending_commands();
+        cmds.extend(self.avatar_textures.drain_pending_commands());
+        cmds
     }
 
     /// Updates the latest decoded premultiplied RGBA video frame for a slot.
@@ -1197,7 +1220,7 @@ impl UiApp {
                 self.members_search.open_create_group();
                 actions.push(UiAction::Core(CoreCommand::LoadUsers));
             }
-            SidebarOutcome::OpenSettings => {
+            SidebarOutcome::OpenSettings | SidebarOutcome::OpenProfile => {
                 self.settings_modal.set_pointer_pos(self.pointer_pos);
                 let open_actions = self.settings_modal.open_on_tab_animated(
                     SettingsTab::Profile,
@@ -1230,6 +1253,15 @@ impl UiApp {
                 ChatFeedOutcome::OpenNewGroup => {
                     self.members_search.open_create_group();
                     actions.push(UiAction::Core(CoreCommand::LoadUsers));
+                }
+                ChatFeedOutcome::OpenOwnProfile => {
+                    self.settings_modal.set_pointer_pos(self.pointer_pos);
+                    let open_actions = self.settings_modal.open_on_tab_animated(
+                        SettingsTab::Profile,
+                        &self.snapshot,
+                        self.viewport,
+                    );
+                    actions.extend(open_actions);
                 }
                 ChatFeedOutcome::None => {}
             }
@@ -1393,6 +1425,7 @@ impl UiApp {
         list.begin(vp.width_px, vp.height_px, vp.scale, Some(palette::BG));
         ts.begin_frame(list);
         self.chat_feed.flush_pending_texture_frees(list);
+        self.avatar_textures.flush_pending_frees(list);
         if self.snapshot.auth_phase != AuthPhase::Authenticated
             || (self.snapshot.active_call.is_none() && !self.snapshot.camera_preview_active)
         {
@@ -1430,14 +1463,23 @@ impl UiApp {
                     icons,
                     video_frames: &self.video_frames,
                     video_textures: &mut self.video_textures,
+                    avatars: &mut self.avatar_textures,
                 };
                 self.call_panel
                     .render_top_zone(&mut ctx, &self.snapshot, full_rect, vp);
             }
-            self.call_panel
-                .render_overlays(list, ts, icons, &self.snapshot, vp);
-            self.members_search
-                .render_modal(list, ts, icons, &self.snapshot, vp);
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.call_panel
+                    .render_overlays(&mut rctx, &self.snapshot, vp);
+                self.members_search
+                    .render_modal(&mut rctx, &self.snapshot, vp);
+            }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
             {
@@ -1447,6 +1489,7 @@ impl UiApp {
                     icons,
                     video_frames: &self.video_frames,
                     video_textures: &mut self.video_textures,
+                    avatars: &mut self.avatar_textures,
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
@@ -1471,8 +1514,16 @@ impl UiApp {
             let (sidebar_rect, center_rect, members_rect) = self.authenticated_columns(vp);
             let (call_top_rect, splitter_rect, feed_rect) = self.split_center_column(center_rect);
             self.call_panel.splitter_mut().set_rect(splitter_rect);
-            self.sidebar
-                .render(list, ts, icons, &self.snapshot, sidebar_rect, vp.scale);
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.sidebar
+                    .render(&mut rctx, &self.snapshot, sidebar_rect, vp.scale);
+            }
             {
                 let mut ctx = CallRenderCtx {
                     list,
@@ -1480,20 +1531,23 @@ impl UiApp {
                     icons,
                     video_frames: &self.video_frames,
                     video_textures: &mut self.video_textures,
+                    avatars: &mut self.avatar_textures,
                 };
                 self.call_panel
                     .render_top_zone(&mut ctx, &self.snapshot, call_top_rect, vp);
             }
-            self.chat_feed
-                .render(list, ts, icons, &self.snapshot, feed_rect, vp);
-            self.members_search.render_panel(
-                list,
-                ts,
-                icons,
-                &self.snapshot,
-                members_rect,
-                vp.scale,
-            );
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.chat_feed
+                    .render(&mut rctx, &self.snapshot, feed_rect, vp);
+                self.members_search
+                    .render_panel(&mut rctx, &self.snapshot, members_rect, vp.scale);
+            }
 
             let dividers_interactive = !self.settings_modal.is_visible()
                 && !self.screen_share_picker.is_open()
@@ -1546,12 +1600,20 @@ impl UiApp {
                 self.hover_resize_right = false;
             }
 
-            self.chat_feed
-                .render_overlays(list, ts, icons, &self.snapshot, vp);
-            self.call_panel
-                .render_overlays(list, ts, icons, &self.snapshot, vp);
-            self.members_search
-                .render_modal(list, ts, icons, &self.snapshot, vp);
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.chat_feed
+                    .render_overlays(&mut rctx, &self.snapshot, vp);
+                self.call_panel
+                    .render_overlays(&mut rctx, &self.snapshot, vp);
+                self.members_search
+                    .render_modal(&mut rctx, &self.snapshot, vp);
+            }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
             {
@@ -1561,6 +1623,7 @@ impl UiApp {
                     icons,
                     video_frames: &self.video_frames,
                     video_textures: &mut self.video_textures,
+                    avatars: &mut self.avatar_textures,
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }

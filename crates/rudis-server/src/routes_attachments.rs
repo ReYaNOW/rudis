@@ -78,7 +78,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
@@ -561,6 +561,8 @@ pub async fn upload_attachment(
         width,
         height,
         thumbhash,
+        sha256: Some(hex_encode(&sha256_bytes)),
+        source_gif_key: None,
         created_at,
     };
 

@@ -14,6 +14,7 @@ use rudis_proto::{CallKind, CallParticipantState, CallStatus, CallSummaryDto};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::avatar_cache::{AvatarTextureCache, RenderCtx};
 use crate::call_context_menu::{
     CallContextMenuLayout, CallContextMenuState, compute_context_menu_layout,
     handle_context_menu_event, render_call_context_menu,
@@ -68,6 +69,7 @@ pub struct CallRenderCtx<'a> {
     pub icons: &'a mut IconRasterizer,
     pub video_frames: &'a HashMap<VideoSlot, UiVideoFrame>,
     pub video_textures: &'a mut VideoTexturePool,
+    pub avatars: &'a mut AvatarTextureCache,
 }
 
 /// Active local volume popover state for a remote participant or screen share.
@@ -954,9 +956,7 @@ impl CallPanelState {
     /// Renders floating call overlays (volume popover, active screen menu, participant context menu, and incoming DM card).
     pub fn render_overlays(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
@@ -996,8 +996,8 @@ impl CallPanelState {
                 ),
             };
             render_volume_popover(
-                list,
-                ts,
+                ctx.list,
+                ctx.ts,
                 VolumePopoverView {
                     pop_rect,
                     slider_rect,
@@ -1020,8 +1020,8 @@ impl CallPanelState {
             )
         {
             render_active_screen_menu(
-                list,
-                ts,
+                ctx.list,
+                ctx.ts,
                 ActiveScreenMenuInfo {
                     menu_rect,
                     update_rect,
@@ -1043,7 +1043,7 @@ impl CallPanelState {
                 .iter()
                 .find(|p| p.user_id == menu.user_id && is_visible_call_participant(p))
         {
-            render_call_context_menu(list, ts, menu, menu_layout, snapshot, participant, s);
+            render_call_context_menu(ctx.list, ctx.ts, menu, menu_layout, snapshot, participant, s);
         }
 
         if let Some(incoming) = snapshot.incoming_call.as_ref() {
@@ -1054,9 +1054,7 @@ impl CallPanelState {
                 disabled,
             };
             render_incoming_overlay(
-                list,
-                ts,
-                icons,
+                ctx,
                 IncomingOverlayRenderInfo {
                     layout: &self.incoming_layout,
                     snapshot,

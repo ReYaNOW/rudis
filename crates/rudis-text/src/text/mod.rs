@@ -873,15 +873,13 @@ impl TextSystem {
             list.upload_texture(e.texture, e.bitmap.w, e.bitmap.h, &e.bitmap.rgba_premul);
             e.uploaded = true;
         }
-        let scale = list.scale();
-        let (w, h) = (e.bitmap.w as f32 / scale, e.bitmap.h as f32 / scale);
         let rect = Rect::new(
-            (x / scale).round(),
-            ((baseline - e.bitmap.h as f32) / scale).round(),
-            w,
-            h,
+            x.round(),
+            (baseline - e.bitmap.h as f32).round(),
+            e.bitmap.w as f32,
+            e.bitmap.h as f32,
         );
-        list.image(rect, e.texture, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0);
+        list.image_px(rect, e.texture, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0);
     }
 
     #[allow(clippy::too_many_arguments)]

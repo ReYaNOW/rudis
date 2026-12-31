@@ -2,6 +2,7 @@
 
 pub mod call_fsm;
 pub mod http_client;
+pub mod picker_cache;
 pub mod runtime;
 pub mod store;
 pub mod telemetry;
@@ -41,9 +42,12 @@ pub use call_fsm::{
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
-    AppState, AttachmentCache, DEFAULT_ATTACHMENT_CACHE_BYTES, MAX_DECODED_IMAGE_BYTES,
-    MAX_DECODED_IMAGE_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, PEER_TELEMETRY_TTL,
+    AppState, AttachmentCache, AvatarImageCache, DEFAULT_ATTACHMENT_CACHE_BYTES, GifPreviewCache,
+    MAX_AVATAR_IMAGE_BYTES, MAX_AVATAR_IMAGE_COUNT, MAX_DECODED_IMAGE_BYTES,
+    MAX_DECODED_IMAGE_COUNT, MAX_GIF_ANIMATED_BYTES, MAX_GIF_ANIMATED_COUNT, MAX_GIF_COMPACT_BYTES,
+    MAX_GIF_COMPACT_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, PEER_TELEMETRY_TTL,
     PeerTelemetryEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
+    dedup_favorite_gifs, normalize_gif_url_key,
 };
 pub use telemetry::{
     CALL_SAMPLE_MIN_INTERVAL, MAX_BUFFERED_EVENTS, PIPELINE_LOG_SUMMARY_INTERVAL,

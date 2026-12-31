@@ -35,6 +35,7 @@ fn make_user(id: Uuid, name: &str, is_admin: bool) -> UserDto {
         disabled_at: None,
         created_at: ts_now(),
         last_seen_at: Some(ts_now()),
+        avatar_hash: None,
     }
 }
 
@@ -334,6 +335,7 @@ fn feed_rbac_hides_foreign_edit_and_non_owner_kick() {
                 online: true,
                 joined_at: ts_now(),
                 last_seen_at: Some(ts_now()),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: me_id,
@@ -344,6 +346,7 @@ fn feed_rbac_hides_foreign_edit_and_non_owner_kick() {
                 online: true,
                 joined_at: ts_now(),
                 last_seen_at: Some(ts_now()),
+                avatar_hash: None,
             },
         ],
     );
@@ -447,6 +450,8 @@ fn feed_image_thumbhash_and_file_card_actions() {
                     width: Some(1280),
                     height: Some(720),
                     thumbhash: Some(hash),
+                    sha256: None,
+                    source_gif_key: None,
                     created_at: ts_now(),
                 },
                 AttachmentDto {
@@ -460,6 +465,8 @@ fn feed_image_thumbhash_and_file_card_actions() {
                     width: None,
                     height: None,
                     thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
                     created_at: ts_now(),
                 },
             ],
@@ -718,6 +725,7 @@ fn group_modals_recheck_owner_rbac_on_submit_and_selection() {
         kind: UserKind::Registered,
         online: true,
         last_seen_at: Some(ts_now()),
+        avatar_hash: None,
     };
 
     let owner_snap = AppStateSnapshot {
@@ -1144,6 +1152,8 @@ fn animated_gif_plays_reuses_texture_shows_badge_and_stops_on_chat_switch() {
             width: Some(320),
             height: Some(240),
             thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
             created_at: ts_now(),
         }],
         reactions: Vec::new(),
@@ -1342,6 +1352,8 @@ fn gif_tick_animations_avoids_redundant_redraws_and_reports_wake_delay() {
             width: Some(120),
             height: Some(120),
             thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
             created_at: ts_now(),
         }],
         reactions: Vec::new(),
@@ -1524,6 +1536,8 @@ fn evicted_decoded_image_queues_free_texture_on_next_render() {
             width: Some(120),
             height: Some(120),
             thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
             created_at: ts_now(),
         }],
         reactions: Vec::new(),

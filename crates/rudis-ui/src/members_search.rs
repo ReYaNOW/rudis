@@ -7,12 +7,11 @@ use std::collections::HashSet;
 use rudis_core::ui_contract::{AppStateSnapshot, ChatSummaryView, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::{ChatKind, ChatMemberDto, ChatMemberRole, MessageDto, UserKind};
-use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{Icon, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
-use crate::sidebar::{
-    IconPillStyle, draw_avatar, draw_icon_pill, draw_section_header, format_short_time,
-};
+use crate::avatar_cache::{RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash};
+use crate::sidebar::{IconPillStyle, draw_icon_pill, draw_section_header, format_short_time};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, ScrollArea, TextInput, TextInputOutcome,
     apply_pointer_cursor, apply_text_cursor, draw_button, draw_card_with_fill, rect_contains,
@@ -1095,9 +1094,7 @@ impl MembersSearchState {
     /// Renders the collapsible right members panel.
     pub fn render_panel(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         panel_rect: Rect,
         scale: f32,
@@ -1110,12 +1107,12 @@ impl MembersSearchState {
         let layout = self.panel_layout.clone();
         let panel = layout.panel_rect;
 
-        list.rect(panel, Color::hex(0x232530));
-        list.rect(
+        ctx.list.rect(panel, Color::hex(0x232530));
+        ctx.list.rect(
             snap_rect(Rect::new(panel.x, panel.y, 1.0, panel.h), s),
             palette::BORDER,
         );
-        list.rect(
+        ctx.list.rect(
             snap_rect(
                 Rect::new(panel.x, panel.y + PANEL_HEADER_H - 1.0, panel.w, 1.0),
                 s,
@@ -1129,19 +1126,20 @@ impl MembersSearchState {
             &format!("Участники · {}", members.len()),
             TextStyle::sans_bold(13.5, palette::TEXT),
         );
-        header_p.layout(ts, (panel.w - 84.0).max(60.0), s);
+        header_p.layout(ctx.ts, (panel.w - 84.0).max(60.0), s);
         let hy = round_px(
             panel.y + (PANEL_HEADER_H - header_p.height_px() as f32 / s) * 0.5,
             s,
         ) / s;
-        ts.draw_paragraph(list, &header_p, snap_dp(panel.x + 14.0, s), hy);
+        ctx.ts
+            .draw_paragraph(ctx.list, &header_p, snap_dp(panel.x + 14.0, s), hy);
 
         if let Some(ren_r) = layout.rename_group_rect {
             let hovered = self.hovered_panel_btn == Some(PanelButton::RenameGroup);
             draw_icon_pill(
-                list,
-                ts,
-                icons,
+                ctx.list,
+                ctx.ts,
+                ctx.icons,
                 ren_r,
                 Icon::Edit,
                 IconPillStyle {
@@ -1158,9 +1156,9 @@ impl MembersSearchState {
         if let Some(add_r) = layout.add_member_rect {
             let hovered = self.hovered_panel_btn == Some(PanelButton::AddMember);
             draw_icon_pill(
-                list,
-                ts,
-                icons,
+                ctx.list,
+                ctx.ts,
+                ctx.icons,
                 add_r,
                 Icon::Plus,
                 IconPillStyle {
@@ -1179,7 +1177,7 @@ impl MembersSearchState {
         if vp.h <= 0.0 {
             return;
         }
-        list.push_clip(vp);
+        ctx.list.push_clip(vp);
         let (online, offline) = split_online_offline(members, snapshot);
         let selected_chat = selected_chat(snapshot);
         let me_id = snapshot.me.as_ref().map(|u| u.id);
@@ -1187,8 +1185,8 @@ impl MembersSearchState {
 
         if !online.is_empty() {
             draw_section_header(
-                list,
-                ts,
+                ctx.list,
+                ctx.ts,
                 &format!("ОНЛАЙН — {}", online.len()),
                 panel.x + 14.0,
                 cy,
@@ -1212,9 +1210,8 @@ impl MembersSearchState {
                         _ => None,
                     };
                     render_member_row(
-                        list,
-                        ts,
-                        icons,
+                        ctx,
+                        snapshot,
                         MemberRowCtx {
                             member,
                             is_online: true,
@@ -1232,8 +1229,8 @@ impl MembersSearchState {
 
         if !offline.is_empty() {
             draw_section_header(
-                list,
-                ts,
+                ctx.list,
+                ctx.ts,
                 &format!("ОФЛАЙН — {}", offline.len()),
                 panel.x + 14.0,
                 cy,
@@ -1257,9 +1254,8 @@ impl MembersSearchState {
                         _ => None,
                     };
                     render_member_row(
-                        list,
-                        ts,
-                        icons,
+                        ctx,
+                        snapshot,
                         MemberRowCtx {
                             member,
                             is_online: false,
@@ -1274,22 +1270,20 @@ impl MembersSearchState {
             }
         }
 
-        self.members_scroll.draw_scrollbar(list, vp, s);
-        list.pop_clip();
+        self.members_scroll.draw_scrollbar(ctx.list, vp, s);
+        ctx.list.pop_clip();
     }
 
     /// Renders any active modal overlay on top of the main screen.
     pub fn render_modal(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
         if self.confirm_modal.is_open() {
             self.confirm_modal
-                .render(list, ts, icons, snapshot, viewport);
+                .render(ctx.list, ctx.ts, ctx.icons, snapshot, viewport);
             return;
         }
         if !self.has_open_modal() {
@@ -1300,12 +1294,12 @@ impl MembersSearchState {
         let layout = self.modal_layout.clone();
 
         // Dimmed backdrop.
-        list.rect(
+        ctx.list.rect(
             Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp()),
             Color::hex(0x0B0C10).with_alpha(0.62),
         );
         draw_card_with_fill(
-            list,
+            ctx.list,
             layout.card_rect,
             12.0,
             palette::SURFACE,
@@ -1323,18 +1317,18 @@ impl MembersSearchState {
         };
         let mut tp = Paragraph::new(Wrap::Words);
         tp.push(title, TextStyle::sans_bold(16.0, palette::TEXT));
-        tp.layout(ts, (layout.card_rect.w - 72.0).max(60.0), s);
-        ts.draw_paragraph(
-            list,
+        tp.layout(ctx.ts, (layout.card_rect.w - 72.0).max(60.0), s);
+        ctx.ts.draw_paragraph(
+            ctx.list,
             &tp,
             snap_dp(layout.card_rect.x + 16.0, s),
             snap_dp(layout.card_rect.y + 16.0, s),
         );
 
         draw_icon_pill(
-            list,
-            ts,
-            icons,
+            ctx.list,
+            ctx.ts,
+            ctx.icons,
             layout.close_rect,
             Icon::Close,
             IconPillStyle {
@@ -1351,13 +1345,13 @@ impl MembersSearchState {
         match &self.modal {
             ActiveModal::Search => {
                 if let Some(in_r) = layout.primary_input_rect {
-                    self.search_input.render(list, ts, in_r, s);
+                    self.search_input.render(ctx.list, ctx.ts, in_r, s);
                 }
                 if let Some(sub_r) = layout.submit_rect {
                     draw_button(
-                        list,
-                        ts,
-                        icons,
+                        ctx.list,
+                        ctx.ts,
+                        ctx.icons,
                         sub_r,
                         Button {
                             label: "Найти",
@@ -1372,30 +1366,30 @@ impl MembersSearchState {
                     );
                 }
                 if let Some(vp) = layout.list_viewport_rect {
-                    self.render_search_results(list, ts, snapshot, vp, s);
+                    self.render_search_results(ctx.list, ctx.ts, snapshot, vp, s);
                 }
             }
             ActiveModal::CreateDm | ActiveModal::AddMember { .. } => {
                 if let Some(in_r) = layout.primary_input_rect {
-                    self.user_filter_input.render(list, ts, in_r, s);
+                    self.user_filter_input.render(ctx.list, ctx.ts, in_r, s);
                 }
                 if let Some(vp) = layout.list_viewport_rect {
-                    self.render_user_picker(list, ts, icons, snapshot, vp, false);
+                    self.render_user_picker(ctx, snapshot, vp, false);
                 }
             }
             ActiveModal::CreateGroup => {
                 if let Some(in_r) = layout.primary_input_rect {
-                    self.title_input.render(list, ts, in_r, s);
+                    self.title_input.render(ctx.list, ctx.ts, in_r, s);
                 }
                 if let Some(vp) = layout.list_viewport_rect {
-                    self.render_user_picker(list, ts, icons, snapshot, vp, true);
+                    self.render_user_picker(ctx, snapshot, vp, true);
                 }
                 if let Some(sub_r) = layout.submit_rect {
                     let disabled = self.title_input.value().trim().is_empty();
                     draw_button(
-                        list,
-                        ts,
-                        icons,
+                        ctx.list,
+                        ctx.ts,
+                        ctx.icons,
                         sub_r,
                         Button {
                             label: "Создать",
@@ -1413,14 +1407,14 @@ impl MembersSearchState {
             }
             ActiveModal::RenameGroup { .. } => {
                 if let Some(in_r) = layout.primary_input_rect {
-                    self.title_input.render(list, ts, in_r, s);
+                    self.title_input.render(ctx.list, ctx.ts, in_r, s);
                 }
                 if let Some(sub_r) = layout.submit_rect {
                     let disabled = self.title_input.value().trim().is_empty();
                     draw_button(
-                        list,
-                        ts,
-                        icons,
+                        ctx.list,
+                        ctx.ts,
+                        ctx.icons,
                         sub_r,
                         Button {
                             label: "Сохранить",
@@ -1507,13 +1501,14 @@ impl MembersSearchState {
 
     fn render_user_picker(
         &self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         vp: Rect,
         multi_select: bool,
     ) {
+        let list = &mut *ctx.list;
+        let ts = &mut *ctx.ts;
+        let icons = &mut *ctx.icons;
         let s = safe_scale(list.scale());
         list.push_clip(vp);
         let users = self.modal_candidate_users(snapshot);
@@ -1549,7 +1544,20 @@ impl MembersSearchState {
                     Rect::new(row.x + 8.0, row.y + (row.h - 28.0) * 0.5, 28.0, 28.0),
                     s,
                 );
-                draw_avatar(list, ts, av, &user.display_name, user.id, false, s);
+                draw_user_avatar(
+                    list,
+                    ts,
+                    ctx.avatars,
+                    snapshot,
+                    UserAvatarSpec {
+                        rect: av,
+                        display_name: &user.display_name,
+                        user_id: user.id,
+                        avatar_hash: user.avatar_hash.as_deref(),
+                        is_group: false,
+                        scale: s,
+                    },
+                );
 
                 let mut np = Paragraph::new(Wrap::Words);
                 np.push(
@@ -1621,11 +1629,13 @@ struct MemberRowCtx<'a> {
 }
 
 fn render_member_row(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
+    render_ctx: &mut RenderCtx<'_>,
+    snapshot: &AppStateSnapshot,
     ctx: MemberRowCtx<'_>,
 ) {
+    let list = &mut *render_ctx.list;
+    let ts = &mut *render_ctx.ts;
+    let icons = &mut *render_ctx.icons;
     let MemberRowCtx {
         member,
         is_online,
@@ -1639,7 +1649,24 @@ fn render_member_row(
         Rect::new(row.x + 6.0, row.y + (row.h - 28.0) * 0.5, 28.0, 28.0),
         s,
     );
-    draw_avatar(list, ts, av, &member.display_name, member.user_id, false, s);
+    let av_hash = member
+        .avatar_hash
+        .as_deref()
+        .or_else(|| resolve_user_avatar_hash(snapshot, chat.map(|c| c.id), member.user_id));
+    draw_user_avatar(
+        list,
+        ts,
+        render_ctx.avatars,
+        snapshot,
+        UserAvatarSpec {
+            rect: av,
+            display_name: &member.display_name,
+            user_id: member.user_id,
+            avatar_hash: av_hash,
+            is_group: false,
+            scale: s,
+        },
+    );
 
     if is_online {
         let dot = snap_rect(Rect::new(av.right() - 8.0, av.bottom() - 8.0, 8.0, 8.0), s);

@@ -6,7 +6,7 @@ use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
 
 use crate::chat_overlays::VENDORED_EMOJIS;
-use crate::widgets::{ScrollArea, round_px, snap_dp, snap_rect};
+use crate::widgets::{ScrollArea, round_px};
 
 /// Maximum number of recently used emojis retained in `ClientSettingsView::recent_emojis`.
 pub const RECENT_EMOJIS_MAX: usize = 24;
@@ -526,9 +526,12 @@ pub(crate) fn render_emoji_grid(
     } = ctx;
     let query_lower = search_query.trim().to_lowercase();
     let cols = 8usize;
-    let cell_h = 36.0f32;
-    let header_h = 18.0f32;
-    let section_gap = 4.0f32;
+    let header_h_px = round_px(18.0, s);
+    let cell_h_px = round_px(36.0, s);
+    let gap_px = round_px(4.0, s);
+    let bottom_pad_px = round_px(4.0, s);
+    let header_pad_y_px = round_px(1.0, s);
+    let clip_margin_px = round_px(4.0, s);
 
     let sections = build_emoji_sections(&snapshot.settings.recent_emojis, &query_lower);
     if sections.is_empty() {
@@ -545,60 +548,79 @@ pub(crate) fn render_emoji_grid(
         return;
     }
 
-    let mut total_h = 0.0f32;
+    let mut total_h_px = 0.0f32;
     for (idx, (_, items)) in sections.iter().enumerate() {
         let rows = items.len().div_ceil(cols);
-        total_h += header_h + rows as f32 * cell_h;
+        total_h_px += header_h_px + rows as f32 * cell_h_px;
         if idx + 1 < sections.len() {
-            total_h += section_gap;
+            total_h_px += gap_px;
         }
     }
-    total_h += 4.0;
-    emoji_scroll.set_bounds(vp.h, total_h, s);
-    let scroll_off = emoji_scroll.offset_dp(s);
+    total_h_px += bottom_pad_px;
+    emoji_scroll.set_bounds(vp.h, total_h_px / s, s);
+    let scroll_off_px = emoji_scroll.offset_px(s);
 
-    let scrollbar_pad = if total_h > vp.h { 10.0 } else { 0.0 };
-    let grid_w = (vp.w - scrollbar_pad).max(80.0);
-    let cell_w = (grid_w / cols as f32).floor().max(24.0);
-    let grid_x = vp.x + ((grid_w - cell_w * cols as f32) * 0.5).max(0.0);
+    let vp_x_px = round_px(vp.x, s);
+    let vp_y_px = round_px(vp.y, s);
+    let vp_w_px = round_px(vp.w, s);
+    let vp_h_px = round_px(vp.h, s);
+    let vp_bottom_px = vp_y_px + vp_h_px;
+
+    let scrollbar_pad_px = if total_h_px > vp_h_px {
+        round_px(10.0, s)
+    } else {
+        0.0
+    };
+    let grid_w_px = (vp_w_px - scrollbar_pad_px).max(round_px(80.0, s));
+    let cell_w_px = (grid_w_px / cols as f32).floor().max(round_px(24.0, s));
+    let grid_x_px = vp_x_px
+        + ((grid_w_px - cell_w_px * cols as f32) * 0.5)
+            .floor()
+            .max(0.0);
+    let grid_w_dp = grid_w_px / s;
+    let cell_w_dp = cell_w_px / s;
+    let cell_h_dp = cell_h_px / s;
+    let header_x_px = vp_x_px + round_px(2.0, s);
 
     list.push_clip(vp);
-    let mut cy = vp.y - scroll_off;
+    let mut cy_px = vp_y_px - scroll_off_px;
     for (sec_idx, (title, items)) in sections.iter().enumerate() {
-        if cy + header_h >= vp.y - 4.0 && cy <= vp.bottom() + 4.0 {
+        if cy_px + header_h_px >= vp_y_px - clip_margin_px && cy_px <= vp_bottom_px + clip_margin_px
+        {
             let mut hp = Paragraph::new(Wrap::Words);
             hp.push(title, TextStyle::sans_bold(11.5, palette::TEXT_MUTED));
-            hp.layout(ts, grid_w, s);
-            ts.draw_paragraph(list, &hp, snap_dp(vp.x + 2.0, s), snap_dp(cy + 1.0, s));
+            hp.layout(ts, grid_w_dp, s);
+            let hy_px = cy_px + header_pad_y_px;
+            ts.draw_paragraph(list, &hp, header_x_px / s, hy_px / s);
         }
-        cy += header_h;
+        cy_px += header_h_px;
 
         for (i, &emoji) in items.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
-            let rx = grid_x + col as f32 * cell_w;
-            let ry = cy + row as f32 * cell_h;
-            if ry + cell_h < vp.y - 4.0 || ry > vp.bottom() + 4.0 {
+            let rx_px = grid_x_px + col as f32 * cell_w_px;
+            let y1 = cy_px + row as f32 * cell_h_px;
+            if y1 + cell_h_px < vp_y_px - clip_margin_px || y1 > vp_bottom_px + clip_margin_px {
                 continue;
             }
-            let cr = snap_rect(Rect::new(rx, ry, cell_w, cell_h), s);
+            let cr = Rect::new(rx_px / s, y1 / s, cell_w_dp, cell_h_dp);
             let cell_idx = emoji_cells_out.len();
             if hovered_emoji_idx == Some(cell_idx) {
                 list.rounded_rect(cr, [6.0; 4], Color::hex(0x3E4152));
             }
             let mut ep = Paragraph::new(Wrap::Words);
             ep.push(emoji, TextStyle::sans(22.0, palette::TEXT));
-            ep.layout(ts, cell_w, s);
-            let ex = round_px(cr.x + (cr.w - ep.max_line_width_px() / s) * 0.5, s) / s;
-            let ey = round_px(cr.y + (cr.h - ep.height_px() as f32 / s) * 0.5, s) / s;
-            ts.draw_paragraph(list, &ep, ex, ey);
+            ep.layout(ts, cell_w_dp, s);
+            let ex_px = rx_px + ((cell_w_px - ep.max_line_width_px()) * 0.5).round();
+            let ey_px = y1 + ((cell_h_px - ep.height_px() as f32) * 0.5).round();
+            ts.draw_paragraph(list, &ep, ex_px / s, ey_px / s);
             emoji_cells_out.push((emoji, cr));
         }
 
         let rows = items.len().div_ceil(cols);
-        cy += rows as f32 * cell_h;
+        cy_px += rows as f32 * cell_h_px;
         if sec_idx + 1 < sections.len() {
-            cy += section_gap;
+            cy_px += gap_px;
         }
     }
     emoji_scroll.draw_scrollbar(list, vp, s);

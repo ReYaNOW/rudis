@@ -111,7 +111,8 @@ pub async fn register(
     let user_row = sqlx::query(
         "INSERT INTO users (id, username, display_name, password_hash, kind, is_admin) \
          VALUES ($1, $2, $3, $4, 'registered', FALSE) \
-         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at",
+         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                   last_seen_at, avatar_hash",
     )
     .bind(user_id)
     .bind(&username)
@@ -172,7 +173,8 @@ pub async fn guest_login(
     let user_row = sqlx::query(
         "INSERT INTO users (id, username, display_name, password_hash, kind, is_admin) \
          VALUES ($1, NULL, $2, NULL, 'guest', FALSE) \
-         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at",
+         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                   last_seen_at, avatar_hash",
     )
     .bind(user_id)
     .bind(&display_name)
@@ -216,7 +218,7 @@ pub async fn login(
 
     let row = sqlx::query(
         "SELECT id, username, display_name, password_hash, kind, is_admin, \
-                disabled_at, created_at, last_seen_at \
+                disabled_at, created_at, last_seen_at, avatar_hash \
          FROM users \
          WHERE lower(username) = $1 AND deleted_at IS NULL AND kind = 'registered'",
     )
@@ -465,7 +467,8 @@ pub async fn get_me(
     auth: AuthUser,
 ) -> Result<Json<UserDto>, AppError> {
     let row = sqlx::query(
-        "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at \
+        "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                last_seen_at, avatar_hash \
          FROM users WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(auth.user_id)
@@ -486,7 +489,8 @@ pub async fn patch_me(
     let row = sqlx::query(
         "UPDATE users SET display_name = $2 \
          WHERE id = $1 AND deleted_at IS NULL \
-         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at",
+         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                   last_seen_at, avatar_hash",
     )
     .bind(auth.user_id)
     .bind(&display_name)
@@ -593,7 +597,8 @@ pub async fn upgrade_me(
         "UPDATE users \
          SET kind = 'registered', username = $2, password_hash = $3, display_name = $4 \
          WHERE id = $1 \
-         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, last_seen_at",
+         RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                   last_seen_at, avatar_hash",
     )
     .bind(auth.user_id)
     .bind(&username)
@@ -610,7 +615,7 @@ pub async fn upgrade_me(
     Ok(Json(user))
 }
 
-async fn broadcast_user_updated(state: &AppState, user: &UserDto) {
+pub(crate) async fn broadcast_user_updated(state: &AppState, user: &UserDto) {
     let online = state.events.online_user_ids().await.contains(&user.id);
     state
         .events
@@ -622,6 +627,7 @@ async fn broadcast_user_updated(state: &AppState, user: &UserDto) {
                 kind: user.kind,
                 online,
                 last_seen_at: user.last_seen_at,
+                avatar_hash: user.avatar_hash.clone(),
             },
         })
         .await;
@@ -633,7 +639,7 @@ pub async fn list_users(
     _auth: AuthUser,
 ) -> Result<Json<Vec<UserSummaryDto>>, AppError> {
     let rows = sqlx::query(
-        "SELECT id, username, display_name, kind, last_seen_at \
+        "SELECT id, username, display_name, kind, last_seen_at, avatar_hash \
          FROM users \
          WHERE disabled_at IS NULL AND deleted_at IS NULL \
          ORDER BY display_name ASC, id ASC",
@@ -654,6 +660,7 @@ pub async fn list_users(
             kind: parse_user_kind(&kind_str)?,
             online: online_set.contains(&id),
             last_seen_at: row.try_get("last_seen_at")?,
+            avatar_hash: row.try_get("avatar_hash")?,
         });
     }
 
@@ -773,6 +780,7 @@ pub(crate) fn row_to_user_dto(row: &sqlx::postgres::PgRow) -> Result<UserDto, Ap
         disabled_at: row.try_get("disabled_at")?,
         created_at: row.try_get("created_at")?,
         last_seen_at: row.try_get("last_seen_at")?,
+        avatar_hash: row.try_get("avatar_hash")?,
     })
 }
 

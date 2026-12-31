@@ -19,6 +19,7 @@ use rudis_proto::{
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::avatar_cache::{RenderCtx, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash};
 use crate::chat_mentions::{
     MentionKeyOutcome, MentionMouseOutcome, MentionPopupState, apply_mention_insertion, mentions_me,
 };
@@ -45,9 +46,7 @@ use crate::gif_emoji_picker::{
     draw_gif_star_badge, update_recent_emojis,
 };
 use crate::members_search::resolve_sender_name;
-use crate::sidebar::{
-    IconPillStyle, PROFILE_BAR_HEIGHT_DP, draw_avatar, draw_icon_pill, format_short_time,
-};
+use crate::sidebar::{IconPillStyle, PROFILE_BAR_HEIGHT_DP, draw_icon_pill, format_short_time};
 use crate::widgets::{
     ScrollArea, TextInput, TextInputOutcome, draw_card_with_fill, rect_contains, round_px,
     safe_scale, snap_dp, snap_rect,
@@ -80,6 +79,7 @@ pub enum ChatFeedOutcome {
     ToggleMembers,
     OpenNewDm,
     OpenNewGroup,
+    OpenOwnProfile,
 }
 
 /// Target of the emoji picker popover.
@@ -132,6 +132,7 @@ pub struct ChatFeedLayout {
     pub image_hits: Vec<(Uuid, Rect)>,
     pub gif_star_hits: Vec<GifAttachmentStarHit>,
     pub file_hits: Vec<(Uuid, String, Rect)>,
+    pub own_avatar_hits: Vec<Rect>,
     pub hover_actions: Vec<HoverActionHit>,
     pub composer_rect: Rect,
     pub attach_btn_rect: Rect,
@@ -181,6 +182,7 @@ pub struct ChatFeedState {
     pub hovered_message_id: Option<Uuid>,
     hovered_image_id: Option<Uuid>,
     hovered_gif_star_id: Option<Uuid>,
+    hovered_own_avatar: Option<Rect>,
     pub text_selection: Option<ChatTextSelection>,
     prev_text_blocks: Vec<RenderedTextBlock>,
     hovered_btn: Option<ChatButton>,
@@ -230,6 +232,7 @@ impl ChatFeedState {
             hovered_message_id: None,
             hovered_image_id: None,
             hovered_gif_star_id: None,
+            hovered_own_avatar: None,
             text_selection: None,
             prev_text_blocks: Vec::new(),
             hovered_btn: None,
@@ -500,6 +503,7 @@ impl ChatFeedState {
             self.hovered_message_id = None;
             self.hovered_image_id = None;
             self.hovered_gif_star_id = None;
+            self.hovered_own_avatar = None;
             self.text_selection = None;
             self.prev_text_blocks.clear();
             self.cached_heights.clear();
@@ -819,7 +823,7 @@ impl ChatFeedState {
                     self.emoji_picker = None;
                     self.picker.on_close();
                 }
-                PickerEventOutcome::GifSent => {
+                PickerEventOutcome::GifSent | PickerEventOutcome::StickerSent => {
                     self.reply_to = None;
                     self.emoji_picker = None;
                     self.picker.on_close();
@@ -994,9 +998,16 @@ impl ChatFeedState {
                         .iter()
                         .find(|h| rect_contains(h.rect, *x_dp, *y_dp))
                         .map(|h| h.attachment_id);
+                    self.hovered_own_avatar = self
+                        .layout
+                        .own_avatar_hits
+                        .iter()
+                        .copied()
+                        .find(|r| rect_contains(*r, *x_dp, *y_dp));
                 } else {
                     self.hovered_image_id = None;
                     self.hovered_gif_star_id = None;
+                    self.hovered_own_avatar = None;
                     if !self
                         .layout
                         .hover_actions
@@ -1155,6 +1166,17 @@ impl ChatFeedState {
                 }
 
                 if rect_contains(self.layout.feed_viewport_rect, *x_dp, *y_dp) {
+                    // Own sender avatar opens Profile settings.
+                    if self
+                        .layout
+                        .own_avatar_hits
+                        .iter()
+                        .any(|r| rect_contains(*r, *x_dp, *y_dp))
+                    {
+                        outcome = ChatFeedOutcome::OpenOwnProfile;
+                        return (actions, outcome);
+                    }
+
                     // Safe HTTP/HTTPS links.
                     for (r, url) in &self.layout.link_hits {
                         if rect_contains(*r, *x_dp, *y_dp) && is_safe_http_url(url) {
@@ -1178,15 +1200,51 @@ impl ChatFeedState {
                     // GIF attachment ★ favorite buttons (must precede image lightbox hit).
                     for hit in &self.layout.gif_star_hits {
                         if rect_contains(hit.rect, *x_dp, *y_dp) {
-                            actions.push(UiAction::Core(CoreCommand::ToggleFavoriteGif {
-                                gif_key: format!("att:{}", hit.attachment_id),
-                                title: hit.title.clone(),
-                                attachment_id: Some(hit.attachment_id),
-                                gif_url: String::new(),
-                                preview_url: String::new(),
-                                width: hit.width,
-                                height: hit.height,
-                            }));
+                            let cmd = if let Some(att) =
+                                find_attachment(snapshot, hit.attachment_id)
+                            {
+                                if let Some(matched) = find_matching_favorite_gif(snapshot, att) {
+                                    CoreCommand::ToggleFavoriteGif {
+                                        gif_key: matched.gif_key.clone(),
+                                        title: matched.title.clone(),
+                                        attachment_id: matched
+                                            .attachment_id
+                                            .or(Some(hit.attachment_id)),
+                                        gif_url: matched.gif_url.clone(),
+                                        preview_url: matched.preview_url.clone(),
+                                        width: hit.width,
+                                        height: hit.height,
+                                    }
+                                } else {
+                                    let gif_key = att
+                                        .source_gif_key
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|k| !k.is_empty())
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| format!("att:{}", att.id));
+                                    CoreCommand::ToggleFavoriteGif {
+                                        gif_key,
+                                        title: hit.title.clone(),
+                                        attachment_id: Some(hit.attachment_id),
+                                        gif_url: String::new(),
+                                        preview_url: String::new(),
+                                        width: hit.width,
+                                        height: hit.height,
+                                    }
+                                }
+                            } else {
+                                CoreCommand::ToggleFavoriteGif {
+                                    gif_key: format!("att:{}", hit.attachment_id),
+                                    title: hit.title.clone(),
+                                    attachment_id: Some(hit.attachment_id),
+                                    gif_url: String::new(),
+                                    preview_url: String::new(),
+                                    width: hit.width,
+                                    height: hit.height,
+                                }
+                            };
+                            actions.push(UiAction::Core(cmd));
                             return (actions, outcome);
                         }
                     }
@@ -1471,9 +1529,7 @@ impl ChatFeedState {
     /// per-frame hit-boxes. Call [`Self::render_overlays`] after sibling panels.
     pub fn render(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        render_ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         area_rect: Rect,
         viewport: Viewport,
@@ -1488,13 +1544,20 @@ impl ChatFeedState {
         self.last_rendered_messages = 0;
         self.visible_animated_gifs.clear();
         self.prune_evicted_decoded_textures(snapshot);
-        self.flush_pending_texture_frees(list);
+        self.flush_pending_texture_frees(render_ctx.list);
 
-        list.rect(area, palette::BG);
+        render_ctx.list.rect(area, palette::BG);
 
         let Some(chat_id) = snapshot.selected_chat_id else {
             self.prev_text_blocks.clear();
-            render_no_chat_selected(&mut self.layout, self.hovered_btn, list, ts, icons, area);
+            render_no_chat_selected(
+                &mut self.layout,
+                self.hovered_btn,
+                render_ctx.list,
+                render_ctx.ts,
+                render_ctx.icons,
+                area,
+            );
             return;
         };
         let chat = snapshot.chats.iter().find(|c| c.id == chat_id);
@@ -1502,7 +1565,12 @@ impl ChatFeedState {
         render_chat_header(
             &mut self.layout,
             self.hovered_btn,
-            OverlayDrawCtx { list, ts, icons },
+            OverlayDrawCtx {
+                list: render_ctx.list,
+                ts: render_ctx.ts,
+                icons: render_ctx.icons,
+                avatars: render_ctx.avatars,
+            },
             snapshot,
             chat,
             area,
@@ -1516,7 +1584,7 @@ impl ChatFeedState {
                 .iter()
                 .any(|a| a.chat_id == chat_id);
         let banner_h = if has_banner { 32.0 } else { 0.0 };
-        let composer_body_h = self.measure_composer_body_height(ts, area.w, s);
+        let composer_body_h = self.measure_composer_body_height(render_ctx.ts, area.w, s);
         let composer_area_h = composer_body_h + banner_h;
         let composer_top_y = snap_dp(area.bottom() - composer_area_h, s);
         let typing_users = snapshot
@@ -1541,12 +1609,12 @@ impl ChatFeedState {
         );
         self.layout.feed_viewport_rect = feed_rect;
 
-        self.render_messages(list, ts, icons, snapshot, chat, feed_rect);
+        self.render_messages(render_ctx, snapshot, chat, feed_rect);
         self.prev_text_blocks.clear();
 
         if typing_h > 0.0 {
             let typing_rect = snap_rect(Rect::new(area.x, feed_rect.bottom(), area.w, typing_h), s);
-            render_typing_bar(list, ts, typing_users, typing_rect);
+            render_typing_bar(render_ctx.list, render_ctx.ts, typing_users, typing_rect);
         }
 
         let composer_rect = snap_rect(
@@ -1573,9 +1641,9 @@ impl ChatFeedState {
                     && self.picker.active_tab == PickerTab::Emojis,
                 hovered_btn: self.hovered_btn,
             },
-            list,
-            ts,
-            icons,
+            render_ctx.list,
+            render_ctx.ts,
+            render_ctx.icons,
             snapshot,
             chat_id,
             composer_rect,
@@ -1586,9 +1654,7 @@ impl ChatFeedState {
     /// above all panels.
     pub fn render_overlays(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        render_ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         viewport: Viewport,
     ) {
@@ -1603,16 +1669,28 @@ impl ChatFeedState {
             {
                 anchor.y -= TYPING_BAR_H;
             }
-            self.mention_popup.render(list, ts, anchor);
+            self.mention_popup.render(
+                render_ctx.list,
+                render_ctx.ts,
+                render_ctx.avatars,
+                snapshot,
+                anchor,
+            );
         }
         if self.attach_menu_open {
-            render_attach_menu(&mut self.layout, self.hovered_btn, list, ts, icons);
+            render_attach_menu(
+                &mut self.layout,
+                self.hovered_btn,
+                render_ctx.list,
+                render_ctx.ts,
+                render_ctx.icons,
+            );
         }
         if let Some(target) = self.emoji_picker {
             let anchor = self.layout.emoji_btn_rect;
             self.picker.render(
-                list,
-                ts,
+                render_ctx.list,
+                render_ctx.ts,
                 PickerRenderCtx {
                     snapshot,
                     target,
@@ -1632,7 +1710,7 @@ impl ChatFeedState {
                 if dec.is_animated() {
                     self.visible_animated_gifs.insert(att_id);
                 }
-                let tex_id = self.ensure_decoded_texture(list, att_id, dec);
+                let tex_id = self.ensure_decoded_texture(render_ctx.list, att_id, dec);
                 Some(ViewerImage {
                     tex_id,
                     src_w: dec.w,
@@ -1640,7 +1718,7 @@ impl ChatFeedState {
                     allow_upscale: false,
                 })
             } else if let Some(a) = att {
-                self.ensure_thumbhash_texture_with_dims(list, a)
+                self.ensure_thumbhash_texture_with_dims(render_ctx.list, a)
                     .map(|(tex_id, tw, th)| {
                         if let (Some(aw), Some(ah)) = (a.width, a.height)
                             && aw > 0
@@ -1667,7 +1745,12 @@ impl ChatFeedState {
             render_image_viewer_shell(
                 &mut self.layout,
                 self.hovered_btn,
-                OverlayDrawCtx { list, ts, icons },
+                OverlayDrawCtx {
+                    list: render_ctx.list,
+                    ts: render_ctx.ts,
+                    icons: render_ctx.icons,
+                    avatars: render_ctx.avatars,
+                },
                 name,
                 img,
                 viewport,
@@ -1682,9 +1765,9 @@ impl ChatFeedState {
                 Rect::new(0.0, 0.0, viewport.width_dp(), viewport.height_dp())
             };
             render_file_drag_overlay(
-                list,
-                ts,
-                icons,
+                render_ctx.list,
+                render_ctx.ts,
+                render_ctx.icons,
                 area,
                 filename.as_deref(),
                 safe_scale(viewport.scale),
@@ -1694,24 +1777,22 @@ impl ChatFeedState {
 
     fn render_messages(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        render_ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         chat: Option<&ChatSummaryView>,
         vp: Rect,
     ) {
-        let s = safe_scale(list.scale());
+        let s = safe_scale(render_ctx.list.scale());
         if snapshot.messages.is_empty() && snapshot.outbox.is_empty() {
             let mut ep = Paragraph::new(Wrap::Words);
             ep.push(
                 "В этом чате пока нет сообщений. Напишите первое сообщение ниже.",
                 TextStyle::sans(13.5, palette::TEXT_MUTED),
             );
-            ep.layout(ts, (vp.w - 64.0).max(80.0), s);
+            ep.layout(render_ctx.ts, (vp.w - 64.0).max(80.0), s);
             let ex = round_px(vp.x + (vp.w - ep.max_line_width_px() / s) * 0.5, s) / s;
             let ey = round_px(vp.y + (vp.h - ep.height_px() as f32 / s) * 0.5, s) / s;
-            ts.draw_paragraph(list, &ep, ex, ey);
+            render_ctx.ts.draw_paragraph(render_ctx.list, &ep, ex, ey);
             return;
         }
 
@@ -1773,7 +1854,7 @@ impl ChatFeedState {
             .partition_point(|&y| y < vis_top)
             .saturating_sub(1);
 
-        list.push_clip(vp);
+        render_ctx.list.push_clip(vp);
         let my_role = chat.and_then(|c| c.my_role);
 
         let mut cursor_y_content = self.y_offsets.get(first_idx).copied().unwrap_or(16.0);
@@ -1794,9 +1875,7 @@ impl ChatFeedState {
             let preview = previews.get(idx).copied().flatten();
             let draw_y = snap_dp(vp.y + cursor_y_content - scroll_off, s);
             let measured_h = self.render_single_message(
-                list,
-                ts,
-                icons,
+                render_ctx,
                 snapshot,
                 msg,
                 MessageRenderCtx {
@@ -1828,19 +1907,21 @@ impl ChatFeedState {
                 .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
         }
 
-        self.scroll.draw_scrollbar(list, vp, s);
-        list.pop_clip();
+        self.scroll.draw_scrollbar(render_ctx.list, vp, s);
+        render_ctx.list.pop_clip();
     }
 
     fn render_single_message(
         &mut self,
-        list: &mut DrawList,
-        ts: &mut TextSystem,
-        icons: &mut IconRasterizer,
+        render_ctx: &mut RenderCtx<'_>,
         snapshot: &AppStateSnapshot,
         msg: &MessageDto,
         ctx: MessageRenderCtx<'_>,
     ) -> f32 {
+        let list = &mut *render_ctx.list;
+        let ts = &mut *render_ctx.ts;
+        let icons = &mut *render_ctx.icons;
+        let avatars = &mut *render_ctx.avatars;
         let s = safe_scale(list.scale());
         let my_role = ctx.my_role;
         let origin = ctx.origin;
@@ -1880,7 +1961,39 @@ impl ChatFeedState {
 
             let sender_name = resolve_sender_name(snapshot, msg.chat_id, msg.sender_id);
             let av_rect = snap_rect(Rect::new(origin.x, cy, av_size, av_size), s);
-            draw_avatar(list, ts, av_rect, &sender_name, msg.sender_id, false, s);
+            let av_hash = resolve_user_avatar_hash(snapshot, Some(msg.chat_id), msg.sender_id);
+            draw_user_avatar(
+                list,
+                ts,
+                avatars,
+                snapshot,
+                UserAvatarSpec {
+                    rect: av_rect,
+                    display_name: &sender_name,
+                    user_id: msg.sender_id,
+                    avatar_hash: av_hash,
+                    is_group: false,
+                    scale: s,
+                },
+            );
+            if snapshot
+                .me
+                .as_ref()
+                .is_some_and(|me| me.id == msg.sender_id)
+            {
+                self.layout.own_avatar_hits.push(av_rect);
+                if self
+                    .hovered_own_avatar
+                    .is_some_and(|hr| rect_contains(av_rect, hr.x + hr.w * 0.5, hr.y + hr.h * 0.5))
+                {
+                    list.rounded_rect_border(
+                        av_rect,
+                        [av_rect.w * 0.5; 4],
+                        2.0,
+                        palette::ACCENT_FOCUS,
+                    );
+                }
+            }
 
             // Author + time + edited label.
             let mut header_p = Paragraph::new(Wrap::Words);
@@ -2319,47 +2432,45 @@ impl ChatFeedState {
                 height: att.height.unwrap_or(0),
                 rect: star_rect,
             });
-            let att_key = format!("att:{}", att.id);
-            let is_fav = snapshot
-                .gif_favorites
-                .iter()
-                .any(|f| f.gif_key == att_key || f.attachment_id == Some(att.id));
+            let is_fav = find_matching_favorite_gif(snapshot, att).is_some();
             let card_hovered = self.hovered_image_id == Some(att.id);
             let star_hovered = self.hovered_gif_star_id == Some(att.id);
-            if is_fav || card_hovered || star_hovered {
+            if card_hovered || star_hovered {
                 draw_gif_star_badge(list, ts, star_rect, is_fav, card_hovered, star_hovered, s);
             }
         }
 
-        // Bottom caption strip.
-        let strip = snap_rect(Rect::new(rect.x, rect.bottom() - 24.0, rect.w, 24.0), s);
-        list.rounded_rect(
-            strip,
-            [0.0, 0.0, 10.0, 10.0],
-            Color::hex(0x16181F).with_alpha(0.78),
-        );
-        let format_label = if is_gif { "GIF" } else { "WebP" };
-        let dims = match (att.width, att.height) {
-            (Some(w), Some(h)) => {
-                format!(
-                    "{format_label} · {w}×{h} · {}",
-                    format_bytes(att.size_bytes)
-                )
-            }
-            _ => format!("{format_label} · {}", format_bytes(att.size_bytes)),
-        };
-        let mut cp = Paragraph::new(Wrap::Words);
-        cp.push(
-            &dims,
-            TextStyle::sans(11.0, palette::TEXT_SECONDARY).ellipsis(),
-        );
-        cp.layout(ts, (strip.w - 16.0).max(40.0), s);
-        ts.draw_paragraph(
-            list,
-            &cp,
-            snap_dp(strip.x + 8.0, s),
-            snap_dp(strip.y + 5.0, s),
-        );
+        // Bottom caption strip (hidden by default for GIFs unless enabled in settings).
+        if !is_gif || snapshot.settings.show_gif_metadata {
+            let strip = snap_rect(Rect::new(rect.x, rect.bottom() - 24.0, rect.w, 24.0), s);
+            list.rounded_rect(
+                strip,
+                [0.0, 0.0, 10.0, 10.0],
+                Color::hex(0x16181F).with_alpha(0.78),
+            );
+            let format_label = if is_gif { "GIF" } else { "WebP" };
+            let dims = match (att.width, att.height) {
+                (Some(w), Some(h)) => {
+                    format!(
+                        "{format_label} · {w}×{h} · {}",
+                        format_bytes(att.size_bytes)
+                    )
+                }
+                _ => format!("{format_label} · {}", format_bytes(att.size_bytes)),
+            };
+            let mut cp = Paragraph::new(Wrap::Words);
+            cp.push(
+                &dims,
+                TextStyle::sans(11.0, palette::TEXT_SECONDARY).ellipsis(),
+            );
+            cp.layout(ts, (strip.w - 16.0).max(40.0), s);
+            ts.draw_paragraph(
+                list,
+                &cp,
+                snap_dp(strip.x + 8.0, s),
+                snap_dp(strip.y + 5.0, s),
+            );
+        }
     }
 
     fn ensure_decoded_texture(
@@ -2468,6 +2579,33 @@ struct MessageRenderCtx<'a> {
     origin: Rect,
     is_grouped: bool,
     link_preview: Option<(&'a str, &'a LinkPreviewDto)>,
+}
+
+fn find_matching_favorite_gif<'a>(
+    snapshot: &'a AppStateSnapshot,
+    att: &AttachmentDto,
+) -> Option<&'a rudis_proto::FavoriteGifDto> {
+    let att_key = format!("att:{}", att.id);
+    let src_key = att
+        .source_gif_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let att_sha = att
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    snapshot.gif_favorites.iter().find(|f| {
+        f.gif_key == att_key
+            || f.attachment_id == Some(att.id)
+            || src_key.is_some_and(|k| f.gif_key == k)
+            || att_sha.is_some_and(|s| {
+                f.content_sha256
+                    .as_deref()
+                    .is_some_and(|fs| fs.eq_ignore_ascii_case(s))
+            })
+    })
 }
 
 fn message_link_preview<'a>(
@@ -2727,6 +2865,8 @@ mod tests {
                 width: None,
                 height: None,
                 thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
                 created_at: chrono::Utc::now(),
             });
         }
@@ -2802,6 +2942,8 @@ mod tests {
             width: None,
             height: None,
             thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
             created_at: chrono::Utc::now(),
         });
         feed.sync_from_snapshot(&snapshot);

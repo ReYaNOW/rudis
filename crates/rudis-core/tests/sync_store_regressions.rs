@@ -33,6 +33,7 @@ fn make_user(id: Uuid, username: &str, display_name: &str) -> UserDto {
         disabled_at: None,
         created_at: Utc::now(),
         last_seen_at: None,
+        avatar_hash: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn make_chat_dto(
             online: true,
             joined_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }],
         last_msg_seq,
         last_event_seq: last_msg_seq,
@@ -726,6 +728,8 @@ async fn spawn_runtime_mock(state: RuntimeMockState) -> String {
                         width: None,
                         height: None,
                         thumbhash: None,
+                        sha256: None,
+                        source_gif_key: None,
                         created_at: Utc::now(),
                     })
                 },

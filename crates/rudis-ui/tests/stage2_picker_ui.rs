@@ -65,6 +65,7 @@ fn make_call_snapshot(
             disabled_at: None,
             created_at: now,
             last_seen_at: Some(now),
+            avatar_hash: None,
         }),
         chats: vec![ChatSummaryView {
             id: chat_id,

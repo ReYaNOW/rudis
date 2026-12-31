@@ -1,5 +1,5 @@
-//! Integration tests for GIF catalog (Klipy proxy), media proxy, favorites CRUD,
-//! and GIF import into chat attachments.
+//! Integration tests for GIF catalog (Klipy proxy), categories, media proxy,
+//! favorites CRUD & deduplication, GIF import, and Sticker catalog/proxy/import.
 //!
 //! Run with `DATABASE_URL=postgres://... cargo test -p rudis-server --test gifs -- --ignored --test-threads=4`.
 
@@ -16,8 +16,8 @@ use axum::{Json, Router};
 use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
     AddFavoriteGifRequest, AttachmentDto, AttachmentKind, AuthResponse, ChatDto, CreateDmRequest,
-    FavoriteGifDto, GifSearchResponse, ImportGifRequest, MessageDto, RegisterRequest,
-    SendMessageRequest,
+    FavoriteGifDto, GifCategoriesResponse, GifSearchResponse, ImportGifRequest,
+    ImportStickerRequest, MessageDto, RegisterRequest, SendMessageRequest, StickerSearchResponse,
 };
 use rudis_server::config::{NoopEventHub, NoopLiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::{AppState, bootstrap_db, build_router};
@@ -27,12 +27,86 @@ use sqlx::{PgPool, Row};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-/// Minimal valid 1x1 GIF89a image (35 bytes).
+/// Minimal valid 1x1 red GIF89a image (35 bytes).
 const MINIMAL_GIF: &[u8] = &[
     0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44,
     0x01, 0x00, 0x3B,
 ];
+
+/// Minimal valid 1x1 blue GIF89a image (distinct SHA-256 from `MINIMAL_GIF`).
+const MINIMAL_GIF_BLUE: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xFF,
+    0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44,
+    0x01, 0x00, 0x3B,
+];
+
+fn make_minimal_png(width: u32, height: u32, rgba: bool, pixel: [u8; 4]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&out[4..]).to_be_bytes());
+        out
+    }
+
+    let bpp = if rgba { 4usize } else { 3usize };
+    let mut scanline = Vec::with_capacity(1 + (width as usize) * bpp);
+    scanline.push(0u8);
+    for _ in 0..width {
+        scanline.extend_from_slice(&pixel[..bpp]);
+    }
+    let mut raw = Vec::with_capacity((height as usize) * scanline.len());
+    for _ in 0..height {
+        raw.extend_from_slice(&scanline);
+    }
+
+    let mut zlib = vec![0x78u8, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let take = (raw.len() - offset).min(65535);
+        zlib.push(u8::from(offset + take == raw.len()));
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + take]);
+        offset += take;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, if rgba { 6 } else { 2 }, 0, 0, 0]);
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    out.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    out.extend_from_slice(&chunk(b"IDAT", &zlib));
+    out.extend_from_slice(&chunk(b"IEND", &[]));
+    out
+}
 
 struct TestServer {
     base_url: String,
@@ -175,6 +249,9 @@ struct MockKlipyState {
     base_url: String,
     trending_hits: Arc<AtomicUsize>,
     search_hits: Arc<AtomicUsize>,
+    categories_hits: Arc<AtomicUsize>,
+    stickers_trending_hits: Arc<AtomicUsize>,
+    stickers_search_hits: Arc<AtomicUsize>,
     media_hits: Arc<AtomicUsize>,
 }
 
@@ -185,6 +262,9 @@ async fn spawn_mock_klipy() -> MockKlipyState {
         base_url: format!("http://{addr}"),
         trending_hits: Arc::new(AtomicUsize::new(0)),
         search_hits: Arc::new(AtomicUsize::new(0)),
+        categories_hits: Arc::new(AtomicUsize::new(0)),
+        stickers_trending_hits: Arc::new(AtomicUsize::new(0)),
+        stickers_search_hits: Arc::new(AtomicUsize::new(0)),
         media_hits: Arc::new(AtomicUsize::new(0)),
     };
 
@@ -240,6 +320,95 @@ async fn spawn_mock_klipy() -> MockKlipyState {
             }),
         )
         .route(
+            "/api/v1/test-key/gifs/categories",
+            get(|State(st): State<MockKlipyState>| async move {
+                st.categories_hits.fetch_add(1, Ordering::SeqCst);
+                let preview = format!("{}/media/cat.gif", st.base_url);
+                Json(json!({
+                    "result": true,
+                    "data": {
+                        "locale": "ru_RU",
+                        "categories": [
+                            {
+                                "category": "Реакции",
+                                "query": "reactions",
+                                "preview_url": preview
+                            },
+                            {
+                                "category": "Котики",
+                                "query": "cats",
+                                "preview_url": preview
+                            }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/test-key/stickers/trending",
+            get(|State(st): State<MockKlipyState>| async move {
+                st.stickers_trending_hits.fetch_add(1, Ordering::SeqCst);
+                let gif_url = format!("{}/media/sticker.gif", st.base_url);
+                let png_url = format!("{}/media/sticker.png", st.base_url);
+                Json(json!({
+                    "result": true,
+                    "data": {
+                        "current_page": 1,
+                        "has_next": true,
+                        "data": [
+                            {
+                                "id": "stk-gif-1",
+                                "title": "Animated Wave",
+                                "file": {
+                                    "sm": { "gif": { "url": gif_url, "width": 1, "height": 1 } },
+                                    "md": { "gif": { "url": gif_url, "width": 1, "height": 1 } }
+                                }
+                            },
+                            {
+                                "id": "stk-png-1",
+                                "title": "Alpha Star",
+                                "file": {
+                                    "sm": { "png": { "url": png_url, "width": 16, "height": 16 } },
+                                    "md": { "png": { "url": png_url, "width": 16, "height": 16 } }
+                                }
+                            },
+                            {
+                                "id": "ad-stk",
+                                "type": "ad",
+                                "title": "Ad",
+                                "file": {
+                                    "md": { "png": { "url": png_url, "width": 16, "height": 16 } }
+                                }
+                            }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/test-key/stickers/search",
+            get(|State(st): State<MockKlipyState>| async move {
+                st.stickers_search_hits.fetch_add(1, Ordering::SeqCst);
+                let png_url = format!("{}/media/sticker.png", st.base_url);
+                Json(json!({
+                    "result": true,
+                    "data": {
+                        "current_page": 1,
+                        "has_next": false,
+                        "data": [
+                            {
+                                "id": "stk-search-1",
+                                "title": "Star Sticker",
+                                "file": {
+                                    "md": { "png": { "url": png_url, "width": 16, "height": 16 } }
+                                }
+                            }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
             "/media/evil.svg",
             get(|| async move {
                 (
@@ -247,6 +416,21 @@ async fn spawn_mock_klipy() -> MockKlipyState {
                     b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
                 )
                     .into_response()
+            }),
+        )
+        .route(
+            "/media/blue.gif",
+            get(|State(st): State<MockKlipyState>| async move {
+                st.media_hits.fetch_add(1, Ordering::SeqCst);
+                ([(CONTENT_TYPE, "image/gif")], MINIMAL_GIF_BLUE.to_vec()).into_response()
+            }),
+        )
+        .route(
+            "/media/sticker.png",
+            get(|State(st): State<MockKlipyState>| async move {
+                st.media_hits.fetch_add(1, Ordering::SeqCst);
+                let png = make_minimal_png(16, 16, true, [40, 180, 240, 128]);
+                ([(CONTENT_TYPE, "image/png")], png).into_response()
             }),
         )
         .route(
@@ -284,6 +468,30 @@ async fn gifs_unconfigured_returns_configured_false(pool: PgPool) {
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: GifSearchResponse = resp.json().await.expect("search json");
+    assert!(!body.configured);
+    assert!(body.items.is_empty());
+
+    let resp = srv
+        .get(&alice.tokens.access_token, "/api/v1/gifs/categories")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: GifCategoriesResponse = resp.json().await.expect("categories json");
+    assert!(!body.configured);
+    assert!(body.categories.is_empty());
+
+    let resp = srv
+        .get(&alice.tokens.access_token, "/api/v1/stickers/trending")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: StickerSearchResponse = resp.json().await.expect("stickers trending json");
+    assert!(!body.configured);
+    assert!(body.items.is_empty());
+
+    let resp = srv
+        .get(&alice.tokens.access_token, "/api/v1/stickers/search?q=star")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: StickerSearchResponse = resp.json().await.expect("stickers search json");
     assert!(!body.configured);
     assert!(body.items.is_empty());
 }
@@ -376,6 +584,7 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
                 gif_url: Some(media_url.clone()),
                 attachment_id: None,
                 title: Some("Trending Cat".to_owned()),
+                gif_key: Some("klipy:cat-1".to_owned()),
             },
         )
         .await;
@@ -386,6 +595,8 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
     assert_eq!(att.mime_type, "image/gif");
     assert_eq!(att.width, Some(1));
     assert_eq!(att.height, Some(1));
+    assert!(att.sha256.as_ref().is_some_and(|s| s.len() == 64));
+    assert_eq!(att.source_gif_key.as_deref(), Some("klipy:cat-1"));
 
     let msg_resp = srv
         .post_json(
@@ -403,8 +614,13 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
     let msg: MessageDto = msg_resp.json().await.expect("msg json");
     assert_eq!(msg.attachments.len(), 1);
     assert_eq!(msg.attachments[0].id, att.id);
+    assert_eq!(msg.attachments[0].sha256, att.sha256);
+    assert_eq!(
+        msg.attachments[0].source_gif_key.as_deref(),
+        Some("klipy:cat-1")
+    );
 
-    // 5. Re-import by attachment_id into the same chat.
+    // 5. Re-import by attachment_id into the same chat inherits source_gif_key.
     let reimp_resp = srv
         .post_json(
             &alice.tokens.access_token,
@@ -413,6 +629,7 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
                 gif_url: None,
                 attachment_id: Some(att.id),
                 title: None,
+                gif_key: None,
             },
         )
         .await;
@@ -420,6 +637,46 @@ async fn gifs_klipy_catalog_cache_proxy_import_and_send(pool: PgPool) {
     let att2: AttachmentDto = reimp_resp.json().await.expect("att2 json");
     assert_ne!(att2.id, att.id);
     assert_eq!(att2.mime_type, "image/gif");
+    assert_eq!(att2.sha256, att.sha256);
+    assert_eq!(att2.source_gif_key.as_deref(), Some("klipy:cat-1"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn gifs_categories_configured_and_cached(pool: PgPool) {
+    let mock = spawn_mock_klipy().await;
+    let srv = spawn_server(
+        pool,
+        Some("test-key".to_owned()),
+        Some(mock.base_url.clone()),
+        vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
+        true,
+    )
+    .await;
+
+    let alice = srv.register("alice_cats", "Alice").await;
+
+    let r1 = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/categories?locale=ru_RU",
+        )
+        .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let cats: GifCategoriesResponse = r1.json().await.expect("categories json");
+    assert!(cats.configured);
+    assert_eq!(cats.categories.len(), 2);
+    assert_eq!(cats.categories[0].name, "Реакции");
+    assert_eq!(cats.categories[0].query, "reactions");
+
+    let r2 = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/categories?locale=ru_RU",
+        )
+        .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(mock.categories_hits.load(Ordering::SeqCst), 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -440,23 +697,25 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
     let charlie = srv.register("charlie_fav", "Charlie").await;
     let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
 
-    // Import a GIF into Alice+Bob DM so we have a real attachment_id.
-    let media_url = format!("{}/media/cat.gif", mock.base_url);
+    // Import a distinct blue GIF into Alice+Bob DM so we have a separate attachment_id.
+    let cat_url = format!("{}/media/cat.gif", mock.base_url);
+    let blue_url = format!("{}/media/blue.gif", mock.base_url);
     let imp_resp = srv
         .post_json(
             &alice.tokens.access_token,
             &format!("/api/v1/chats/{}/gifs/import", dm.id),
             &ImportGifRequest {
-                gif_url: Some(media_url.clone()),
+                gif_url: Some(blue_url.clone()),
                 attachment_id: None,
-                title: Some("Cat".to_owned()),
+                title: Some("Blue".to_owned()),
+                gif_key: None,
             },
         )
         .await;
     assert_eq!(imp_resp.status(), StatusCode::CREATED);
     let att: AttachmentDto = imp_resp.json().await.expect("att json");
 
-    // 1. Add Klipy GIF favorite.
+    // 1. Add Klipy GIF favorite (cat.gif).
     let fav1_resp = srv
         .post_json(
             &alice.tokens.access_token,
@@ -465,8 +724,8 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
                 gif_key: "klipy:cat-1".to_owned(),
                 title: "Cat".to_owned(),
                 attachment_id: None,
-                gif_url: media_url.clone(),
-                preview_url: media_url.clone(),
+                gif_url: cat_url.clone(),
+                preview_url: cat_url,
                 width: 200,
                 height: 150,
             },
@@ -476,14 +735,14 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
     let fav1: FavoriteGifDto = fav1_resp.json().await.expect("fav1 json");
     assert_eq!(fav1.gif_key, "klipy:cat-1");
 
-    // 2. Add attachment-backed GIF favorite.
+    // 2. Add attachment-backed GIF favorite (distinct blue.gif).
     let fav2_resp = srv
         .post_json(
             &alice.tokens.access_token,
             "/api/v1/gifs/favorites",
             &AddFavoriteGifRequest {
                 gif_key: format!("att:{}", att.id),
-                title: "Saved Cat".to_owned(),
+                title: "Saved Blue".to_owned(),
                 attachment_id: Some(att.id),
                 gif_url: String::new(),
                 preview_url: String::new(),
@@ -501,7 +760,9 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
     assert_eq!(list_resp.status(), StatusCode::OK);
     let favs: Vec<FavoriteGifDto> = list_resp.json().await.expect("favs json");
     assert_eq!(favs.len(), 2);
-    assert_eq!(favs[0].attachment_id, Some(att.id));
+    assert_eq!(favs[0].gif_key, format!("att:{}", att.id));
+    assert_eq!(favs[0].gif_url, blue_url);
+    assert!(favs[0].attachment_id.is_none());
     assert_eq!(favs[1].gif_key, "klipy:cat-1");
 
     // 4. Delete first favorite.
@@ -520,7 +781,9 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
         .await
         .expect("favs after delete");
     assert_eq!(list_after.len(), 1);
-    assert_eq!(list_after[0].attachment_id, Some(att.id));
+    assert_eq!(list_after[0].gif_key, format!("att:{}", att.id));
+    assert_eq!(list_after[0].gif_url, blue_url);
+    assert!(list_after[0].attachment_id.is_none());
 
     // 5. Negative: disallowed URL rejected with 400.
     let bad_url_resp = srv
@@ -593,6 +856,7 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
                 gif_url: None,
                 attachment_id: Some(png_att_id),
                 title: None,
+                gif_key: None,
             },
         )
         .await;
@@ -614,4 +878,380 @@ async fn gifs_favorites_crud_and_security(pool: PgPool) {
         )
         .await;
     assert_eq!(fav_non_gif.status(), StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn gifs_favorites_deduplication(pool: PgPool) {
+    let mock = spawn_mock_klipy().await;
+    let srv = spawn_server(
+        pool.clone(),
+        Some("test-key".to_owned()),
+        Some(mock.base_url.clone()),
+        vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
+        true,
+    )
+    .await;
+
+    let alice = srv.register("alice_dedup", "Alice").await;
+    let bob = srv.register("bob_dedup", "Bob").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    let cat_url = format!("{}/media/cat.gif", mock.base_url);
+
+    // 1. Add from catalog -> import into chat -> star from chat => still 1 favorite.
+    let fav_cat_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:cat-1".to_owned(),
+                title: "Cat".to_owned(),
+                attachment_id: None,
+                gif_url: cat_url.clone(),
+                preview_url: cat_url.clone(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(fav_cat_resp.status(), StatusCode::CREATED);
+
+    let imp_cat: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(cat_url.clone()),
+                attachment_id: None,
+                title: Some("Cat".to_owned()),
+                gif_key: Some("klipy:cat-1".to_owned()),
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("import cat");
+
+    let star_chat_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: format!("att:{}", imp_cat.id),
+                title: "Cat.gif".to_owned(),
+                attachment_id: Some(imp_cat.id),
+                gif_url: String::new(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(star_chat_resp.status(), StatusCode::CREATED);
+    let merged: FavoriteGifDto = star_chat_resp.json().await.expect("merged fav");
+    assert_eq!(merged.gif_key, "klipy:cat-1");
+    assert!(
+        merged.attachment_id.is_none(),
+        "catalog-backed favorite must not bind an attachment_id FK"
+    );
+    assert_eq!(merged.content_sha256, imp_cat.sha256);
+    assert_eq!(merged.gif_url, cat_url);
+
+    // Deleting/GC-ing the orphan imported attachment must NOT cascade-delete the catalog favorite.
+    sqlx::query("DELETE FROM attachments WHERE id = $1")
+        .bind(imp_cat.id)
+        .execute(&pool)
+        .await
+        .expect("delete orphan cat attachment");
+
+    let favs1: Vec<FavoriteGifDto> = srv
+        .get(&alice.tokens.access_token, "/api/v1/gifs/favorites")
+        .await
+        .json()
+        .await
+        .expect("favs1");
+    assert_eq!(favs1.len(), 1);
+    assert_eq!(favs1[0].gif_key, "klipy:cat-1");
+    assert!(favs1[0].attachment_id.is_none());
+
+    // 2. Re-adding the same GIF via an equivalent unnormalized URL -> still 1 favorite.
+    let equiv_url = format!("{}/media/sub/../cat.gif", mock.base_url);
+    let fav_equiv = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: "klipy:cat-dup-url".to_owned(),
+                title: "Cat Dup".to_owned(),
+                attachment_id: None,
+                gif_url: equiv_url,
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(fav_equiv.status(), StatusCode::CREATED);
+    let favs2: Vec<FavoriteGifDto> = srv
+        .get(&alice.tokens.access_token, "/api/v1/gifs/favorites")
+        .await
+        .json()
+        .await
+        .expect("favs2");
+    assert_eq!(favs2.len(), 1);
+    assert_eq!(favs2[0].gif_key, "klipy:cat-1");
+
+    // 3. Two distinct attachment_ids with identical GIF bytes (blue.gif) -> 1 favorite for blue.
+    let blue_url = format!("{}/media/blue.gif", mock.base_url);
+    let att_b1: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(blue_url.clone()),
+                attachment_id: None,
+                title: Some("Blue 1".to_owned()),
+                gif_key: None,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("att b1");
+    let att_b2: AttachmentDto = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/gifs/import", dm.id),
+            &ImportGifRequest {
+                gif_url: Some(blue_url),
+                attachment_id: None,
+                title: Some("Blue 2".to_owned()),
+                gif_key: None,
+            },
+        )
+        .await
+        .json()
+        .await
+        .expect("att b2");
+    assert_ne!(att_b1.id, att_b2.id);
+    assert_eq!(att_b1.sha256, att_b2.sha256);
+
+    let r_b1 = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: format!("att:{}", att_b1.id),
+                title: "Blue 1".to_owned(),
+                attachment_id: Some(att_b1.id),
+                gif_url: String::new(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(r_b1.status(), StatusCode::CREATED);
+
+    let r_b2 = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: format!("att:{}", att_b2.id),
+                title: "Blue 2".to_owned(),
+                attachment_id: Some(att_b2.id),
+                gif_url: String::new(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(r_b2.status(), StatusCode::CREATED);
+
+    let favs3: Vec<FavoriteGifDto> = srv
+        .get(&alice.tokens.access_token, "/api/v1/gifs/favorites")
+        .await
+        .json()
+        .await
+        .expect("favs3");
+    assert_eq!(favs3.len(), 2);
+    assert!(
+        favs3.iter().all(|f| f.attachment_id.is_none()),
+        "catalog-backed favorites inserted from imported attachments must not bind attachment_id"
+    );
+
+    // Deleting/GC-ing both orphan blue attachments must leave both catalog favorites intact.
+    sqlx::query("DELETE FROM attachments WHERE id = ANY($1)")
+        .bind(vec![att_b1.id, att_b2.id])
+        .execute(&pool)
+        .await
+        .expect("delete orphan blue attachments");
+
+    let favs_after_gc: Vec<FavoriteGifDto> = srv
+        .get(&alice.tokens.access_token, "/api/v1/gifs/favorites")
+        .await
+        .json()
+        .await
+        .expect("favs after gc");
+    assert_eq!(favs_after_gc.len(), 2);
+
+    // 4. Pure local GIF attachment (no source_gif_url, empty gif_url) still binds attachment_id.
+    let local_att_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO attachments \
+            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+             size_bytes, storage_rel_path, sha256, orphan_since) \
+         VALUES ($1, $2, $3, NULL, 'image', 'local.gif', 'image/gif', 35, 'dummy/local.gif', $4, now())",
+    )
+    .bind(local_att_id)
+    .bind(dm.id)
+    .bind(alice.user.id)
+    .bind([0xABu8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .expect("insert local gif attachment");
+
+    let r_local = srv
+        .post_json(
+            &alice.tokens.access_token,
+            "/api/v1/gifs/favorites",
+            &AddFavoriteGifRequest {
+                gif_key: format!("att:{local_att_id}"),
+                title: "Local GIF".to_owned(),
+                attachment_id: Some(local_att_id),
+                gif_url: String::new(),
+                preview_url: String::new(),
+                width: 1,
+                height: 1,
+            },
+        )
+        .await;
+    assert_eq!(r_local.status(), StatusCode::CREATED);
+    let local_fav: FavoriteGifDto = r_local.json().await.expect("local fav");
+    assert_eq!(local_fav.attachment_id, Some(local_att_id));
+    assert!(local_fav.gif_url.is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn stickers_trending_search_proxy_and_import(pool: PgPool) {
+    let mock = spawn_mock_klipy().await;
+    let srv = spawn_server(
+        pool,
+        Some("test-key".to_owned()),
+        Some(mock.base_url.clone()),
+        vec!["127.0.0.1".to_owned(), "klipy.com".to_owned()],
+        true,
+    )
+    .await;
+
+    let alice = srv.register("alice_stk", "Alice").await;
+    let bob = srv.register("bob_stk", "Bob").await;
+    let dm = srv.create_dm(&alice.tokens.access_token, bob.user.id).await;
+
+    // 1. Trending stickers (ad filtered out) + cache hit.
+    let tr1 = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/stickers/trending?page=1&per_page=24&locale=ru_RU",
+        )
+        .await;
+    assert_eq!(tr1.status(), StatusCode::OK);
+    let trending: StickerSearchResponse = tr1.json().await.expect("stickers trending");
+    assert!(trending.configured);
+    assert!(trending.has_next);
+    assert_eq!(trending.next_page, 2);
+    assert_eq!(trending.items.len(), 2);
+    assert_eq!(trending.items[0].id, "stk-gif-1");
+    assert_eq!(trending.items[1].id, "stk-png-1");
+
+    let tr2 = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/stickers/trending?page=1&per_page=24&locale=ru_RU",
+        )
+        .await;
+    assert_eq!(tr2.status(), StatusCode::OK);
+    assert_eq!(mock.stickers_trending_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Search stickers + cache hit.
+    let sr1 = srv
+        .get(
+            &alice.tokens.access_token,
+            "/api/v1/stickers/search?q=star&per_page=4",
+        )
+        .await;
+    assert_eq!(sr1.status(), StatusCode::OK);
+    let search: StickerSearchResponse = sr1.json().await.expect("stickers search");
+    assert!(search.configured);
+    assert_eq!(search.items.len(), 1);
+    assert_eq!(search.items[0].id, "stk-search-1");
+    assert_eq!(mock.stickers_search_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Proxy PNG sticker.
+    let png_url = &trending.items[1].sticker_url;
+    let encoded_png = url::form_urlencoded::byte_serialize(png_url.as_bytes()).collect::<String>();
+    let px = srv
+        .get(
+            &alice.tokens.access_token,
+            &format!("/api/v1/stickers/proxy?url={encoded_png}"),
+        )
+        .await;
+    assert_eq!(px.status(), StatusCode::OK);
+    assert_eq!(
+        px.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // 4. Import GIF sticker -> stored as image/gif with sha256.
+    let gif_url = &trending.items[0].sticker_url;
+    let imp_gif_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/stickers/import", dm.id),
+            &ImportStickerRequest {
+                sticker_url: gif_url.clone(),
+                title: Some("Animated Wave".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(imp_gif_resp.status(), StatusCode::CREATED);
+    let gif_att: AttachmentDto = imp_gif_resp.json().await.expect("gif sticker att");
+    assert_eq!(gif_att.kind, AttachmentKind::Image);
+    assert_eq!(gif_att.mime_type, "image/gif");
+    assert!(gif_att.sha256.as_ref().is_some_and(|s| s.len() == 64));
+
+    // 5. Import transparent PNG sticker -> transcoded to lossless WebP (VP8L) with alpha.
+    let imp_png_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/stickers/import", dm.id),
+            &ImportStickerRequest {
+                sticker_url: png_url.clone(),
+                title: Some("Alpha Star".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(imp_png_resp.status(), StatusCode::CREATED);
+    let png_att: AttachmentDto = imp_png_resp.json().await.expect("png sticker att");
+    assert_eq!(png_att.kind, AttachmentKind::Image);
+    assert_eq!(png_att.mime_type, "image/webp");
+    assert_eq!((png_att.width, png_att.height), (Some(16), Some(16)));
+    assert!(png_att.sha256.as_ref().is_some_and(|s| s.len() == 64));
+
+    let dl = srv
+        .get(
+            &alice.tokens.access_token,
+            &format!("/api/v1/attachments/{}", png_att.id),
+        )
+        .await;
+    assert_eq!(dl.status(), StatusCode::OK);
+    let webp_bytes = dl.bytes().await.expect("sticker webp bytes");
+    assert_eq!(
+        (&webp_bytes[0..4], &webp_bytes[8..12], &webp_bytes[12..16]),
+        (&b"RIFF"[..], &b"WEBP"[..], &b"VP8L"[..])
+    );
 }

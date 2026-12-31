@@ -7,9 +7,11 @@ mod logging;
 mod platform_bridges;
 mod update_bridge;
 
+#[cfg(test)]
+use clipboard_worker::read_picked_file_event;
 use clipboard_worker::{
-    ClipboardCommand, DropFileTask, LazyClipboardWorker, LazyDropWorker, open_pick_file_dialog,
-    read_picked_file_event,
+    ClipboardCommand, DropFileTask, LazyClipboardWorker, LazyDropWorker, spawn_pick_avatar_image,
+    spawn_pick_file_dialog,
 };
 use gl_runtime::BootstrappedWindow;
 use glutin::surface::GlSurface;
@@ -23,8 +25,8 @@ use hotkeys_bridge::{MAX_UI_ZOOM, MIN_UI_ZOOM};
 use platform_bridges::{
     DesktopUserEvent, EventLoopUiWaker, PendingAttachmentSave, PlatformNotificationSink,
     PlatformSecretStore, PlatformStateStorage, SaveRegistrationOutcome,
-    collect_completed_attachment_saves, create_media_engine, dispatch_dialog_then_background,
-    poll_video_frames_timed, register_pending_save,
+    collect_completed_attachment_saves, create_media_engine, poll_video_frames_timed,
+    register_pending_save,
 };
 use rudis_core::ui_contract::CoreCommand;
 use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
@@ -546,6 +548,9 @@ impl RudisDesktopApp {
                 UiAction::PickFile { mode } => {
                     self.spawn_pick_file(mode);
                 }
+                UiAction::PickAvatarImage => {
+                    spawn_pick_avatar_image(self.requests_log.sink().clone(), self.proxy.clone());
+                }
                 UiAction::SaveFile {
                     suggested_name,
                     attachment_id,
@@ -619,28 +624,13 @@ impl RudisDesktopApp {
         let Some(target_chat_id) = self.ui.snapshot().selected_chat_id else {
             return;
         };
-        let sink: ExternalRequestSink = self.requests_log.sink().clone();
-        let proxy = self.proxy.clone();
-        let error_tx = self.file_pick_error_tx.clone();
-        let max_attachment_bytes = self.max_attachment_bytes();
-        dispatch_dialog_then_background(
-            rudis_platform::native_dialog_requires_main_thread(),
-            "rudis-pick-file",
-            move || open_pick_file_dialog(&sink, mode),
-            move |path| match read_picked_file_event(
-                mode,
-                &path,
-                max_attachment_bytes,
-                Some(target_chat_id),
-            ) {
-                Ok(event) => {
-                    let _ = proxy.send_event(event);
-                }
-                Err(message) => {
-                    let _ = error_tx.send(message);
-                    let _ = proxy.send_event(DesktopUserEvent::CoreWake);
-                }
-            },
+        spawn_pick_file_dialog(
+            self.requests_log.sink().clone(),
+            self.proxy.clone(),
+            self.file_pick_error_tx.clone(),
+            mode,
+            self.max_attachment_bytes(),
+            target_chat_id,
         );
     }
 
@@ -938,6 +928,22 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                         bytes,
                     },
                 );
+            }
+            DesktopUserEvent::AvatarPicked { filename, bytes } => {
+                self.ui.set_profile_avatar_error(None);
+                let _ = self
+                    .core
+                    .send_command(CoreCommand::UploadMyAvatar { bytes, filename });
+                self.redraw_needed = true;
+            }
+            DesktopUserEvent::AvatarPickFailed(message) => {
+                self.ui.set_profile_avatar_error(Some(message));
+                self.redraw_needed = true;
+                if !self.hidden_to_tray
+                    && let Some(runtime) = self.runtime.as_ref()
+                {
+                    runtime.window.request_redraw();
+                }
             }
             DesktopUserEvent::SaveFileChosen {
                 attachment_id,

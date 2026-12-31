@@ -7,11 +7,13 @@ pub mod livekit;
 pub mod routes_admin;
 pub mod routes_attachments;
 pub mod routes_auth;
+pub mod routes_avatars;
 pub mod routes_calls;
 pub mod routes_chats;
 pub mod routes_gifs;
 pub mod routes_link_previews;
 pub mod routes_messages;
+pub mod routes_stickers;
 pub mod routes_telemetry;
 pub mod updates;
 pub mod ws_hub;
@@ -179,6 +181,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes_link_previews::fetch_link_previews),
         )
         .route("/api/v1/users", get(routes_auth::list_users))
+        .route(
+            "/api/v1/users/{user_id}/avatar",
+            get(routes_avatars::get_user_avatar),
+        )
         .route("/api/v1/chats", get(routes_chats::list_chats))
         .route("/api/v1/chats/dm", post(routes_chats::create_dm))
         .route("/api/v1/chats/group", post(routes_chats::create_group))
@@ -221,6 +227,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/gifs/trending", get(routes_gifs::trending_gifs))
         .route("/api/v1/gifs/search", get(routes_gifs::search_gifs))
+        .route(
+            "/api/v1/gifs/categories",
+            get(routes_stickers::gif_categories),
+        )
         .route("/api/v1/gifs/proxy", get(routes_gifs::proxy_gif))
         .route(
             "/api/v1/gifs/favorites",
@@ -233,6 +243,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/chats/{chat_id}/gifs/import",
             post(routes_gifs::import_gif),
+        )
+        .route(
+            "/api/v1/stickers/trending",
+            get(routes_stickers::trending_stickers),
+        )
+        .route(
+            "/api/v1/stickers/search",
+            get(routes_stickers::search_stickers),
+        )
+        .route(
+            "/api/v1/stickers/proxy",
+            get(routes_stickers::proxy_sticker),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/stickers/import",
+            post(routes_stickers::import_sticker),
         )
         .route(
             "/api/v1/chats/{chat_id}/calls",
@@ -302,7 +328,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT));
 
-    // Disable static Axum body limit on the streaming attachment upload route so
+    let avatar_routes = Router::new().route(
+        "/api/v1/me/avatar",
+        put(routes_avatars::put_my_avatar)
+            .layer(DefaultBodyLimit::max(
+                routes_avatars::MAX_AVATAR_UPLOAD_BYTES as usize + 256 * 1024,
+            ))
+            .merge(
+                delete(routes_avatars::delete_my_avatar)
+                    .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT)),
+            ),
+    );
+
+    // Disable static Axum body limit on streaming multipart attachment upload routes so
     // dynamic `server_settings.max_attachment_bytes` (up to 1 GiB) is enforced on-the-fly.
     let upload_routes = Router::new()
         .route(
@@ -312,6 +350,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::disable());
 
     json_routes
+        .merge(avatar_routes)
         .merge(upload_routes)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

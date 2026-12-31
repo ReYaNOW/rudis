@@ -3,8 +3,8 @@
 //! The UI records quads (solid, rounded, gradient, glyph, image), clip push/pop,
 //! atlas uploads and texture uploads/frees; an executor (`rudis-gl` on a device,
 //! `rudis-headless` in tests) replays them. Coordinates passed to the public
-//! methods are in dp and multiplied by the list's `scale`, except `glyph_px*`,
-//! which take physical pixels already aligned by the text code. Everything
+//! methods are in dp and multiplied by the list's `scale`, except `glyph_px*`
+//! and `image_px`, which take physical pixels already aligned by the caller. Everything
 //! stored is in physical pixels, top-left origin. The list is meant to be
 //! reused: `begin` clears it and keeps the capacity.
 //!
@@ -290,8 +290,22 @@ impl DrawList {
     /// RGBA texture quad, dp; `uv` in normalized texture coordinates, `radius`
     /// dp (clamped to half the shorter side), `alpha` multiplies the texture.
     pub fn image(&mut self, r: Rect, tex: TextureId, uv: [f32; 4], radius: f32, alpha: f32) {
-        let px = r.scaled(self.scale).snapped();
-        let radius = (radius * self.scale).clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
+        self.image_px(r.scaled(self.scale), tex, uv, radius * self.scale, alpha);
+    }
+
+    /// RGBA texture quad in physical pixels; `uv` in normalized texture
+    /// coordinates, `radius_px` in physical pixels (clamped to half the shorter
+    /// side), `alpha` multiplies the texture.
+    pub fn image_px(
+        &mut self,
+        rect_px: Rect,
+        tex: TextureId,
+        uv: [f32; 4],
+        radius_px: f32,
+        alpha: f32,
+    ) {
+        let px = rect_px.snapped();
+        let radius = radius_px.clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
         let color = Color {
             r: 1.0,
             g: 1.0,
@@ -665,6 +679,60 @@ mod tests {
             1.0,
         );
         assert_eq!(l.quads()[1].tex, 9_999);
+    }
+
+    #[test]
+    fn image_px_records_physical_pixels_without_rescaling() {
+        let mut l = DrawList::new();
+        l.begin(200, 200, 1.333, Some(palette::BG));
+        l.image_px(
+            Rect::new(11.0, 13.0, 20.0, 16.0),
+            TextureId(42),
+            [0.1, 0.2, 0.9, 0.8],
+            5.0,
+            0.5,
+        );
+        let q = l.quads()[0];
+        assert_eq!(q.kind(), QuadKind::Image);
+        assert_eq!(
+            q.rect,
+            [11.0, 13.0, 20.0, 16.0],
+            "rect_px is not multiplied by scale"
+        );
+        assert_eq!(q.uv, [0.1, 0.2, 0.9, 0.8]);
+        assert_eq!(q.params[1], 5.0, "radius_px is not multiplied by scale");
+        assert_eq!(q.tex, 42);
+        assert_eq!(q.color, [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(q.color2, q.color);
+
+        // Radius clamps to half the shorter side; alpha clamps to 0..=1.
+        l.image_px(
+            Rect::new(0.0, 0.0, 20.0, 16.0),
+            TextureId(43),
+            [0.0, 0.0, 1.0, 1.0],
+            50.0,
+            2.0,
+        );
+        let q2 = l.quads()[1];
+        assert_eq!(q2.params[1], 8.0);
+        assert_eq!(q2.color[3], 1.0);
+
+        // Zero-alpha and clipped quads are skipped.
+        l.image_px(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            TextureId(44),
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+        l.image_px(
+            Rect::new(250.0, 0.0, 10.0, 10.0),
+            TextureId(45),
+            [0.0; 4],
+            0.0,
+            1.0,
+        );
+        assert_eq!(l.quads().len(), 2);
     }
 
     #[test]

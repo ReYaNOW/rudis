@@ -10,8 +10,8 @@ use rudis_media::DecodedRgba;
 use rudis_proto::{
     AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentUploadMode, CallKind,
     CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole,
-    CreateInviteRequest, FavoriteGifDto, GifItemDto, InviteDto, LinkPreviewDto, MessageDto,
-    ServerInfoDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+    CreateInviteRequest, FavoriteGifDto, GifCategoryDto, GifItemDto, InviteDto, LinkPreviewDto,
+    MessageDto, ServerInfoDto, StickerItemDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -97,14 +97,42 @@ pub enum AttachmentLoadState {
     Failed(String),
 }
 
-/// Download/decode lifecycle state for a GIF picker preview thumbnail.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Download/decode lifecycle state for a GIF or sticker picker preview thumbnail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GifPreviewState {
     #[default]
     Idle,
     Loading,
-    Ready(Arc<DecodedRgba>),
+    ReadyStatic {
+        first_frame: Arc<DecodedRgba>,
+        is_animated: bool,
+    },
+    ReadyAnimated(Arc<DecodedRgba>),
     Failed(String),
+}
+
+impl GifPreviewState {
+    /// Returns the decoded RGBA buffer when at least the first frame is ready.
+    #[must_use]
+    pub fn decoded(&self) -> Option<&Arc<DecodedRgba>> {
+        match self {
+            Self::ReadyStatic { first_frame, .. } => Some(first_frame),
+            Self::ReadyAnimated(decoded) => Some(decoded),
+            Self::Idle | Self::Loading | Self::Failed(_) => None,
+        }
+    }
+
+    /// Returns `true` when at least the first frame is decoded and ready to draw.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::ReadyStatic { .. } | Self::ReadyAnimated(_))
+    }
+
+    /// Returns `true` when full animation frames are decoded and ready to play.
+    #[must_use]
+    pub const fn is_animated_ready(&self) -> bool {
+        matches!(self, Self::ReadyAnimated(_))
+    }
 }
 
 /// Per-participant state inside the active call panel.
@@ -229,6 +257,8 @@ pub struct ClientSettingsView {
     pub mic_gain: f32,
     #[serde(default = "default_unit_gain")]
     pub master_output_volume: f32,
+    #[serde(default)]
+    pub show_gif_metadata: bool,
 }
 
 impl Default for ClientSettingsView {
@@ -254,6 +284,7 @@ impl Default for ClientSettingsView {
             screen_share_defaults: ScreenShareDefaults::default(),
             mic_gain: 1.0,
             master_output_volume: 1.0,
+            show_gif_metadata: false,
         }
     }
 }
@@ -377,9 +408,28 @@ pub struct AppStateSnapshot {
     pub gif_error: Option<String>,
     pub gif_query: String,
     pub gif_items: Vec<GifItemDto>,
+    pub gif_has_next: bool,
+    pub gif_next_page: u32,
+    pub gif_loading_more: bool,
+    pub gif_active_query: String,
+    pub gif_categories: Vec<GifCategoryDto>,
+    pub gif_categories_loading: bool,
+    pub gif_categories_loaded: bool,
+    pub gif_categories_error: Option<String>,
     pub gif_favorites: Vec<FavoriteGifDto>,
     pub gif_favorites_loaded: bool,
     pub gif_previews: HashMap<String, GifPreviewState>,
+    pub sticker_configured: bool,
+    pub sticker_items: Vec<StickerItemDto>,
+    pub sticker_loading: bool,
+    pub sticker_loading_more: bool,
+    pub sticker_has_next: bool,
+    pub sticker_next_page: u32,
+    pub sticker_error: Option<String>,
+    pub sticker_active_query: String,
+    pub avatar_images: HashMap<(Uuid, String), Arc<DecodedRgba>>,
+    pub avatar_uploading: bool,
+    pub avatar_error: Option<String>,
 }
 
 impl Default for AppStateSnapshot {
@@ -445,9 +495,28 @@ impl Default for AppStateSnapshot {
             gif_error: None,
             gif_query: String::new(),
             gif_items: Vec::new(),
+            gif_has_next: false,
+            gif_next_page: 0,
+            gif_loading_more: false,
+            gif_active_query: String::new(),
+            gif_categories: Vec::new(),
+            gif_categories_loading: false,
+            gif_categories_loaded: false,
+            gif_categories_error: None,
             gif_favorites: Vec::new(),
             gif_favorites_loaded: false,
             gif_previews: HashMap::new(),
+            sticker_configured: true,
+            sticker_items: Vec::new(),
+            sticker_loading: false,
+            sticker_loading_more: false,
+            sticker_has_next: false,
+            sticker_next_page: 0,
+            sticker_error: None,
+            sticker_active_query: String::new(),
+            avatar_images: HashMap::new(),
+            avatar_uploading: false,
+            avatar_error: None,
         }
     }
 }
@@ -593,11 +662,13 @@ pub enum CoreCommand {
         urls: Vec<String>,
     },
 
-    // GIF picker (Klipy proxy, favorites, previews & sending)
+    // GIF & sticker picker (Klipy proxy, categories, favorites, previews & sending)
     LoadGifTrending,
     SearchGifs {
         query: String,
     },
+    LoadMoreGifs,
+    LoadGifCategories,
     LoadGifFavorites,
     ToggleFavoriteGif {
         gif_key: String,
@@ -613,13 +684,39 @@ pub enum CoreCommand {
         url: Option<String>,
         attachment_id: Option<Uuid>,
     },
+    PromoteGifPreviewAnimation {
+        key: String,
+    },
     SendGif {
         chat_id: Uuid,
         gif_url: Option<String>,
         attachment_id: Option<Uuid>,
         title: Option<String>,
+        gif_key: Option<String>,
         reply_to_id: Option<Uuid>,
     },
+    LoadStickerTrending,
+    SearchStickers {
+        query: String,
+    },
+    LoadMoreStickers,
+    SendSticker {
+        chat_id: Uuid,
+        sticker_url: String,
+        title: String,
+        reply_to_id: Option<Uuid>,
+    },
+
+    // User avatars
+    RequestUserAvatar {
+        user_id: Uuid,
+        avatar_hash: String,
+    },
+    UploadMyAvatar {
+        bytes: Vec<u8>,
+        filename: String,
+    },
+    DeleteMyAvatar,
 
     // Calls, voice/video controls & devices
     StartCall {

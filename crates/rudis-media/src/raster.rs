@@ -3,8 +3,11 @@
 use std::io::Cursor;
 
 use image::codecs::gif::GifDecoder;
+use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
-use image::{AnimationDecoder, Delay, DynamicImage, ImageDecoder, ImageError, ImageReader, Limits};
+use image::{
+    AnimationDecoder, Delay, DynamicImage, ImageDecoder, ImageError, ImageReader, Limits, RgbaImage,
+};
 use image_webp::{ColorType as WebpColorType, EncoderParams, EncodingError, WebPEncoder};
 
 use crate::{DecodedFrame, DecodedRgba, MediaError};
@@ -15,6 +18,11 @@ const GIF87A_MAGIC: [u8; 6] = *b"GIF87a";
 const GIF89A_MAGIC: [u8; 6] = *b"GIF89a";
 const LOSSY_WEBP_QUALITY: u8 = 82;
 const MIN_DECODER_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UPLOAD_IMAGE_DIM: u32 = 12_000;
+const MAX_UPLOAD_IMAGE_PIXELS: u64 = 50_000_000;
+
+/// Maximum width and height (square) of a processed user avatar.
+pub const AVATAR_MAX_DIM: u32 = 256;
 
 /// Maximum number of frames decoded from an animated GIF.
 pub const MAX_GIF_FRAMES: usize = 300;
@@ -42,11 +50,24 @@ pub struct ProcessedImage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedAvatar {
+    pub webp_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedGif {
     pub width: u32,
     pub height: u32,
     pub thumbhash: Vec<u8>,
     pub frame_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFirstFrame {
+    pub first_frame: DecodedRgba,
+    pub is_animated: bool,
 }
 
 /// Detects supported raster image formats strictly from magic bytes.
@@ -389,6 +410,45 @@ pub fn validate_gif_and_thumbhash(
     })
 }
 
+fn decode_gif_first_frame_straight(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+    check_animated: bool,
+) -> Result<(DecodedRgba, bool), MediaError> {
+    let (decoder, _, _) = open_gif_decoder(bytes, max_dim, max_pixels)?;
+    let mut frames = decoder.into_frames();
+    let first = frames
+        .next()
+        .ok_or(MediaError::InvalidInput)?
+        .map_err(map_image_err)?;
+    let buf = first.into_buffer();
+    let (fw, fh) = buf.dimensions();
+    if fw == 0 || fh == 0 {
+        return Err(MediaError::InvalidInput);
+    }
+    if fw > max_dim || fh > max_dim || (fw as u64).saturating_mul(fh as u64) > max_pixels {
+        return Err(MediaError::TooLarge);
+    }
+    let rgba = buf.into_raw();
+    if rgba.len() > MAX_GIF_DECODED_BYTES {
+        return Err(MediaError::TooLarge);
+    }
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+    let is_animated = check_animated && matches!(frames.next(), Some(Ok(_)));
+
+    Ok((
+        DecodedRgba {
+            w: fw,
+            h: fh,
+            has_alpha,
+            rgba,
+            frames: Vec::new(),
+        },
+        is_animated,
+    ))
+}
+
 /// Decodes PNG, JPEG, WebP, JXL, or GIF into premultiplied RGBA with EXIF auto-orientation applied.
 ///
 /// Rejects images exceeding `max_dim` on either side or `max_pixels` total pixels before
@@ -411,29 +471,47 @@ pub fn decode_image_premul(
     Ok(decoded)
 }
 
-/// Decodes PNG, JPEG, WebP, or JXL (checking magic and dimensions before decoding), applies EXIF
-/// orientation, resizes the longest side to `<= target_max_dim`, computes ThumbHash from straight
-/// RGBA, and encodes to WebP (lossy q=82 RGB8 for opaque images, lossless RGBA8 fallback when
-/// transparency is present, with EXIF stripped).
-pub fn transcode_to_webp(
+/// Decodes only the first frame of an image into premultiplied RGBA using the default
+/// [`crate::MAX_IMAGE_DIM`] and [`crate::MAX_IMAGE_PIXELS`] limits.
+///
+/// For GIF inputs, only the first frame is kept in memory while checking whether a second frame
+/// exists (`is_animated`). For PNG, JPEG, WebP, and JXL inputs, delegates to
+/// [`decode_image_premul`] with `is_animated = false`.
+pub fn decode_image_first_frame_premul(bytes: &[u8]) -> Result<DecodedFirstFrame, MediaError> {
+    decode_image_first_frame_premul_with_limits(
+        bytes,
+        crate::MAX_IMAGE_DIM,
+        crate::MAX_IMAGE_PIXELS,
+    )
+}
+
+/// Same as [`decode_image_first_frame_premul`], enforcing caller-supplied dimension and
+/// pixel-count limits.
+pub fn decode_image_first_frame_premul_with_limits(
     bytes: &[u8],
-    max_upload_dim: u32,
-    max_upload_pixels: u64,
-    target_max_dim: u32,
-) -> Result<ProcessedImage, MediaError> {
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<DecodedFirstFrame, MediaError> {
     let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
-    let decoded = decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?;
+    if fmt == ImageFormat::Gif {
+        let (mut first_frame, is_animated) =
+            decode_gif_first_frame_straight(bytes, max_dim, max_pixels, true)?;
+        crate::straight_to_premul_in_place(&mut first_frame.rgba);
+        return Ok(DecodedFirstFrame {
+            first_frame,
+            is_animated,
+        });
+    }
 
-    let (width, height, rgba) =
-        if target_max_dim > 0 && (decoded.w > target_max_dim || decoded.h > target_max_dim) {
-            crate::downscale_rgba_box(&decoded.rgba, decoded.w, decoded.h, target_max_dim)
-        } else {
-            (decoded.w, decoded.h, decoded.rgba)
-        };
+    let first_frame = decode_image_premul(bytes, max_dim, max_pixels)?;
+    Ok(DecodedFirstFrame {
+        first_frame,
+        is_animated: false,
+    })
+}
 
+fn encode_rgba_to_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MediaError> {
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-    let thumbhash = crate::encode_thumbhash(&rgba, width, height)?;
-
     let mut webp_bytes = Vec::new();
     let mut encoder = WebPEncoder::new(&mut webp_bytes);
     if has_alpha {
@@ -441,7 +519,7 @@ pub fn transcode_to_webp(
         params.use_lossy = false;
         encoder.set_params(params);
         encoder
-            .encode(&rgba, width, height, WebpColorType::Rgba8)
+            .encode(rgba, width, height, WebpColorType::Rgba8)
             .map_err(map_webp_encode_err)?;
     } else {
         let mut rgb = Vec::with_capacity(
@@ -462,12 +540,88 @@ pub fn transcode_to_webp(
             .encode(&rgb, width, height, WebpColorType::Rgb8)
             .map_err(map_webp_encode_err)?;
     }
+    Ok(webp_bytes)
+}
+
+/// Decodes PNG, JPEG, WebP, or JXL (checking magic and dimensions before decoding), applies EXIF
+/// orientation, resizes the longest side to `<= target_max_dim`, computes ThumbHash from straight
+/// RGBA, and encodes to WebP (lossy q=82 RGB8 for opaque images, lossless RGBA8 fallback when
+/// transparency is present, with EXIF stripped).
+pub fn transcode_to_webp(
+    bytes: &[u8],
+    max_upload_dim: u32,
+    max_upload_pixels: u64,
+    target_max_dim: u32,
+) -> Result<ProcessedImage, MediaError> {
+    let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
+    let decoded = decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?;
+
+    let (width, height, rgba) =
+        if target_max_dim > 0 && (decoded.w > target_max_dim || decoded.h > target_max_dim) {
+            crate::downscale_rgba_box(&decoded.rgba, decoded.w, decoded.h, target_max_dim)
+        } else {
+            (decoded.w, decoded.h, decoded.rgba)
+        };
+
+    let thumbhash = crate::encode_thumbhash(&rgba, width, height)?;
+    let webp_bytes = encode_rgba_to_webp(&rgba, width, height)?;
 
     Ok(ProcessedImage {
         webp_bytes,
         width,
         height,
         thumbhash,
+    })
+}
+
+/// Decodes an uploaded user avatar (PNG, JPEG, WebP, JXL, or first frame of GIF), applies EXIF
+/// orientation, center-crops to a square, downscales to at most [`AVATAR_MAX_DIM`] using Lanczos3,
+/// and encodes as WebP (lossless RGBA when any pixel has alpha < 255, otherwise lossy RGB q=82).
+pub fn process_avatar_image(bytes: &[u8]) -> Result<ProcessedAvatar, MediaError> {
+    let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
+    let decoded = if fmt == ImageFormat::Gif {
+        let (frame, _) = decode_gif_first_frame_straight(
+            bytes,
+            MAX_UPLOAD_IMAGE_DIM,
+            MAX_UPLOAD_IMAGE_PIXELS,
+            false,
+        )?;
+        frame
+    } else {
+        decode_raster_straight(bytes, fmt, MAX_UPLOAD_IMAGE_DIM, MAX_UPLOAD_IMAGE_PIXELS)?
+    };
+
+    let side = decoded.w.min(decoded.h);
+    if side == 0 {
+        return Err(MediaError::InvalidInput);
+    }
+    let x = (decoded.w - side) / 2;
+    let y = (decoded.h - side) / 2;
+
+    let img =
+        RgbaImage::from_raw(decoded.w, decoded.h, decoded.rgba).ok_or(MediaError::DecodeFailed)?;
+    let final_img = if side > AVATAR_MAX_DIM {
+        let cropped = imageops::crop_imm(&img, x, y, side, side);
+        imageops::resize(
+            &*cropped,
+            AVATAR_MAX_DIM,
+            AVATAR_MAX_DIM,
+            FilterType::Lanczos3,
+        )
+    } else if decoded.w == side && decoded.h == side {
+        img
+    } else {
+        imageops::crop_imm(&img, x, y, side, side).to_image()
+    };
+
+    let (width, height) = final_img.dimensions();
+    let rgba = final_img.into_raw();
+    let webp_bytes = encode_rgba_to_webp(&rgba, width, height)?;
+
+    Ok(ProcessedAvatar {
+        webp_bytes,
+        width,
+        height,
     })
 }
 
@@ -1098,5 +1252,227 @@ mod tests {
         assert!(decoded_anim.is_animated());
         assert_eq!(decoded_anim.frames.len(), 2);
         assert_eq!(decoded_anim.approx_bytes(), MAX_GIF_DECODED_BYTES);
+    }
+
+    #[test]
+    fn process_avatar_image_center_crops_and_downscales() {
+        // 400x200 opaque PNG: left/right 100px borders are blue, center 200x200 square is red.
+        let (w, h) = (400u32, 200u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if (100..300).contains(&x) {
+                    rgba.extend_from_slice(&[230, 30, 20, 255]);
+                } else {
+                    rgba.extend_from_slice(&[20, 30, 230, 255]);
+                }
+            }
+        }
+        let rect_png = encode_png_rgba(w, h, rgba);
+        let cropped = process_avatar_image(&rect_png).expect("process 400x200 avatar");
+        assert_eq!((cropped.width, cropped.height), (200, 200));
+        assert_eq!(
+            detect_image_format(&cropped.webp_bytes),
+            Some(ImageFormat::WebP)
+        );
+        assert!(cropped.webp_bytes.windows(4).any(|win| win == b"VP8 "));
+        let dec = decode_image_premul(&cropped.webp_bytes, 4096, 16_777_216).expect("decode webp");
+        assert_eq!((dec.w, dec.h), (200, 200));
+        assert!(!dec.has_alpha);
+        // Corners of the cropped square must be red (blue outer margins cropped off).
+        assert!(dec.rgba[0] > 180 && dec.rgba[2] < 80);
+        let mid = ((100 * dec.w + 100) * 4) as usize;
+        assert!(dec.rgba[mid] > 180 && dec.rgba[mid + 2] < 80);
+
+        // 600x400 opaque PNG -> center 400x400 -> downscaled to 256x256.
+        let (bw, bh) = (600u32, 400u32);
+        let mut big_rgba = Vec::with_capacity((bw * bh * 4) as usize);
+        for _y in 0..bh {
+            for x in 0..bw {
+                if (100..500).contains(&x) {
+                    big_rgba.extend_from_slice(&[30, 210, 40, 255]);
+                } else {
+                    big_rgba.extend_from_slice(&[220, 20, 20, 255]);
+                }
+            }
+        }
+        let big_png = encode_png_rgba(bw, bh, big_rgba);
+        let downscaled = process_avatar_image(&big_png).expect("process 600x400 avatar");
+        assert_eq!(
+            (downscaled.width, downscaled.height),
+            (AVATAR_MAX_DIM, AVATAR_MAX_DIM)
+        );
+        assert_eq!(
+            detect_image_format(&downscaled.webp_bytes),
+            Some(ImageFormat::WebP)
+        );
+        let dec_big =
+            decode_image_premul(&downscaled.webp_bytes, 4096, 16_777_216).expect("decode 256 webp");
+        assert_eq!((dec_big.w, dec_big.h), (AVATAR_MAX_DIM, AVATAR_MAX_DIM));
+        let center = ((128 * dec_big.w + 128) * 4) as usize;
+        assert!(dec_big.rgba[center + 1] > 160 && dec_big.rgba[center] < 80);
+    }
+
+    #[test]
+    fn process_avatar_image_preserves_alpha_exif_and_gif_first_frame() {
+        // Transparent 300x200 PNG -> 200x200 lossless WebP preserving alpha.
+        let (w, h) = (300u32, 200u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < w / 2 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[40, 220, 240, 128]);
+                }
+            }
+        }
+        let alpha_png = encode_png_rgba(w, h, rgba);
+        let out_alpha = process_avatar_image(&alpha_png).expect("process alpha avatar");
+        assert_eq!((out_alpha.width, out_alpha.height), (200, 200));
+        assert!(out_alpha.webp_bytes.windows(4).any(|win| win == b"VP8L"));
+        let dec_alpha =
+            decode_image_premul(&out_alpha.webp_bytes, 4096, 16_777_216).expect("decode alpha");
+        assert!(dec_alpha.has_alpha);
+        assert_eq!(dec_alpha.rgba[3], 0);
+        let right_mid = ((100 * dec_alpha.w + 150) * 4) as usize;
+        assert_eq!(dec_alpha.rgba[right_mid + 3], 128);
+
+        // EXIF orientation 6 on 64x32 JPEG (top half after 90 CW = original left red strip).
+        let (jw, jh) = (64u32, 32u32);
+        let mut rgb = Vec::with_capacity((jw * jh * 3) as usize);
+        for _y in 0..jh {
+            for x in 0..jw {
+                if x < jw / 2 {
+                    rgb.extend_from_slice(&[230, 20, 20]);
+                } else {
+                    rgb.extend_from_slice(&[20, 40, 230]);
+                }
+            }
+        }
+        let oriented_jpeg = inject_jpeg_exif_orientation(&encode_jpeg_rgb(jw, jh, rgb), 6);
+        let out_exif = process_avatar_image(&oriented_jpeg).expect("process exif avatar");
+        assert_eq!((out_exif.width, out_exif.height), (32, 32));
+        assert!(!out_exif.webp_bytes.windows(4).any(|win| win == b"EXIF"));
+        let dec_exif =
+            decode_image_premul(&out_exif.webp_bytes, 4096, 16_777_216).expect("decode exif webp");
+        // After 90 CW: 32x64 (y=0..32 red, y=32..64 blue); center crop y=16..48 -> top red, bottom blue.
+        let top_px = ((4 * dec_exif.w + 16) * 4) as usize;
+        let bot_px = ((28 * dec_exif.w + 16) * 4) as usize;
+        assert!(dec_exif.rgba[top_px] > 180 && dec_exif.rgba[top_px + 2] < 80);
+        assert!(dec_exif.rgba[bot_px + 2] > 180 && dec_exif.rgba[bot_px] < 80);
+
+        // 2-frame rectangular 40x20 animated GIF -> 1st frame (red) cropped to 20x20 WebP.
+        let anim_gif = encode_test_gif(
+            40,
+            20,
+            &[([240, 20, 30, 255], 100), ([20, 220, 40, 255], 100)],
+        );
+        let out_gif = process_avatar_image(&anim_gif).expect("process gif avatar");
+        assert_eq!((out_gif.width, out_gif.height), (20, 20));
+        assert_eq!(
+            detect_image_format(&out_gif.webp_bytes),
+            Some(ImageFormat::WebP)
+        );
+        let dec_gif =
+            decode_image_premul(&out_gif.webp_bytes, 4096, 16_777_216).expect("decode gif webp");
+        assert_eq!((dec_gif.w, dec_gif.h), (20, 20));
+        assert!(dec_gif.rgba[0] > 180 && dec_gif.rgba[1] < 80);
+    }
+
+    #[test]
+    fn process_avatar_image_rejects_invalid_and_oversized() {
+        assert_eq!(process_avatar_image(&[]), Err(MediaError::InvalidInput));
+        assert_eq!(
+            process_avatar_image(b"not an image"),
+            Err(MediaError::InvalidInput)
+        );
+
+        let mut truncated_png = PNG_MAGIC.to_vec();
+        truncated_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0xFF]);
+        assert!(process_avatar_image(&truncated_png).is_err());
+
+        let zero_png = craft_png_header_only(0, 0);
+        assert!(process_avatar_image(&zero_png).is_err());
+
+        let mut zero_gif = b"GIF89a".to_vec();
+        zero_gif.extend_from_slice(&0u16.to_le_bytes());
+        zero_gif.extend_from_slice(&16u16.to_le_bytes());
+        assert_eq!(
+            process_avatar_image(&zero_gif),
+            Err(MediaError::InvalidInput)
+        );
+
+        let huge_dim_png = craft_png_header_only(MAX_UPLOAD_IMAGE_DIM + 1, 64);
+        assert_eq!(
+            process_avatar_image(&huge_dim_png),
+            Err(MediaError::TooLarge)
+        );
+
+        // 10_000 x 6_000 = 60_000_000 > MAX_UPLOAD_IMAGE_PIXELS (50_000_000).
+        let huge_pixels_png = craft_png_header_only(10_000, 6_000);
+        assert_eq!(
+            process_avatar_image(&huge_pixels_png),
+            Err(MediaError::TooLarge)
+        );
+
+        let mut huge_gif = b"GIF89a".to_vec();
+        huge_gif.extend_from_slice(&5000u16.to_le_bytes());
+        huge_gif.extend_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(process_avatar_image(&huge_gif), Err(MediaError::TooLarge));
+    }
+
+    #[test]
+    fn decode_image_first_frame_premul_gif_and_static() {
+        // 2-frame GIF: animated flag set, only frame 0 retained in memory.
+        let anim_gif =
+            encode_test_gif(6, 4, &[([240, 20, 30, 255], 120), ([20, 220, 40, 255], 80)]);
+        let anim = decode_image_first_frame_premul(&anim_gif).expect("decode anim gif first frame");
+        assert!(anim.is_animated);
+        assert!(anim.first_frame.frames.is_empty());
+        assert!(!anim.first_frame.is_animated());
+        assert_eq!((anim.first_frame.w, anim.first_frame.h), (6, 4));
+        assert_eq!(anim.first_frame.approx_bytes(), 6 * 4 * 4);
+        assert!(anim.first_frame.rgba[0] > 200 && anim.first_frame.rgba[1] < 50);
+
+        // 1-frame GIF: not animated.
+        let single_gif = encode_test_gif(4, 4, &[([10, 20, 230, 255], 100)]);
+        let single =
+            decode_image_first_frame_premul(&single_gif).expect("decode single gif first frame");
+        assert!(!single.is_animated);
+        assert!(single.first_frame.frames.is_empty());
+        assert_eq!((single.first_frame.w, single.first_frame.h), (4, 4));
+        assert!(single.first_frame.rgba[2] > 200 && single.first_frame.rgba[0] < 50);
+
+        // Static semi-transparent PNG: not animated, premultiplied RGBA.
+        let (w, h) = (12u32, 8u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[200, 100, 50, 128]);
+        }
+        let png = encode_png_rgba(w, h, rgba);
+        let dec_png = decode_image_first_frame_premul(&png).expect("decode png first frame");
+        assert!(!dec_png.is_animated);
+        assert!(dec_png.first_frame.frames.is_empty());
+        assert_eq!((dec_png.first_frame.w, dec_png.first_frame.h), (w, h));
+        assert!(dec_png.first_frame.has_alpha);
+        assert!((dec_png.first_frame.rgba[0] as i32 - 100).abs() <= 1);
+        assert_eq!(dec_png.first_frame.rgba[3], 128);
+
+        // Negative cases and explicit limits.
+        assert_eq!(
+            decode_image_first_frame_premul(&[]),
+            Err(MediaError::InvalidInput)
+        );
+        assert_eq!(
+            decode_image_first_frame_premul(b"garbage bytes"),
+            Err(MediaError::InvalidInput)
+        );
+        let corrupt_gif = b"GIF89a\x04\x00\x04\x00\xFF\x00\x00";
+        assert!(decode_image_first_frame_premul(corrupt_gif).is_err());
+        assert_eq!(
+            decode_image_first_frame_premul_with_limits(&anim_gif, 4, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
     }
 }

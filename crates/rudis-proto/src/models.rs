@@ -118,6 +118,8 @@ pub struct UserDto {
     pub disabled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +130,8 @@ pub struct UserSummaryDto {
     pub kind: UserKind,
     pub online: bool,
     pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +217,8 @@ pub struct ChatMemberDto {
     pub online: bool,
     pub joined_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +293,10 @@ pub struct AttachmentDto {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbhash: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_gif_key: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -690,6 +700,19 @@ pub struct GifSearchResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GifCategoryDto {
+    pub name: String,
+    pub query: String,
+    pub preview_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GifCategoriesResponse {
+    pub configured: bool,
+    pub categories: Vec<GifCategoryDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FavoriteGifDto {
     pub gif_key: String,
     pub title: String,
@@ -698,6 +721,8 @@ pub struct FavoriteGifDto {
     pub preview_url: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -724,6 +749,43 @@ pub struct ImportGifRequest {
     pub gif_url: Option<String>,
     #[serde(default)]
     pub attachment_id: Option<Uuid>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub gif_key: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Stickers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerItemDto {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub sticker_url: String,
+    #[serde(default)]
+    pub preview_url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerSearchResponse {
+    pub configured: bool,
+    pub items: Vec<StickerItemDto>,
+    #[serde(default)]
+    pub has_next: bool,
+    #[serde(default)]
+    pub next_page: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportStickerRequest {
+    pub sticker_url: String,
     #[serde(default)]
     pub title: Option<String>,
 }

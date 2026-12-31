@@ -65,6 +65,7 @@ fn make_snapshot_with_call(local_sharing: bool, remote_sharing: bool) -> AppStat
             disabled_at: None,
             created_at: now,
             last_seen_at: Some(now),
+            avatar_hash: None,
         }),
         chats: vec![ChatSummaryView {
             id: chat_id,

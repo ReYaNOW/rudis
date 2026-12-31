@@ -1,14 +1,17 @@
 //! `@mention` composer autocomplete trigger, candidate filtering, popup state/renderer,
 //! inline mention tokenization, and `mentions_me` predicate.
 
+use rudis_core::ui_contract::AppStateSnapshot;
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::{ChatMemberDto, UserDto};
 use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::KeyCode;
+use crate::avatar_cache::{
+    AvatarTextureCache, UserAvatarSpec, draw_user_avatar, resolve_user_avatar_hash,
+};
 use crate::chat_overlays::InlineToken;
-use crate::sidebar::draw_avatar;
 use crate::widgets::{
     draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
 };
@@ -36,6 +39,7 @@ pub struct MentionCandidate {
     pub username: Option<String>,
     pub display_name: String,
     pub online: bool,
+    pub avatar_hash: Option<String>,
 }
 
 impl MentionCandidate {
@@ -227,7 +231,14 @@ impl MentionPopupState {
     }
 
     /// Renders the `@mention` autocomplete popover above `anchor_rect` with pixel-snapped geometry.
-    pub fn render(&mut self, list: &mut DrawList, ts: &mut TextSystem, anchor_rect: Rect) {
+    pub fn render(
+        &mut self,
+        list: &mut DrawList,
+        ts: &mut TextSystem,
+        avatars: &mut AvatarTextureCache,
+        snapshot: &AppStateSnapshot,
+        anchor_rect: Rect,
+    ) {
         self.popup_rect = None;
         self.row_rects.clear();
         if !self.is_open() {
@@ -260,14 +271,22 @@ impl MentionPopupState {
 
             let av_y = snap_dp(row_rect.y + (row_rect.h - av_size) * 0.5, s);
             let av_rect = snap_rect(Rect::new(row_rect.x + 8.0, av_y, av_size, av_size), s);
-            draw_avatar(
+            let av_hash = cand.avatar_hash.as_deref().or_else(|| {
+                resolve_user_avatar_hash(snapshot, snapshot.selected_chat_id, cand.user_id)
+            });
+            draw_user_avatar(
                 list,
                 ts,
-                av_rect,
-                &cand.display_name,
-                cand.user_id,
-                false,
-                s,
+                avatars,
+                snapshot,
+                UserAvatarSpec {
+                    rect: av_rect,
+                    display_name: &cand.display_name,
+                    user_id: cand.user_id,
+                    avatar_hash: av_hash,
+                    is_group: false,
+                    scale: s,
+                },
             );
 
             if cand.online {
@@ -377,6 +396,7 @@ pub fn filter_mention_candidates(
                 username: member.username.clone(),
                 display_name: member.display_name.clone(),
                 online: member.online,
+                avatar_hash: member.avatar_hash.clone(),
             },
         ));
     }
@@ -532,6 +552,7 @@ mod tests {
             online: true,
             joined_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }
     }
 
@@ -549,6 +570,7 @@ mod tests {
             disabled_at: None,
             created_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }
     }
 
@@ -611,6 +633,7 @@ mod tests {
             username: Some("alice".to_string()),
             display_name: "Алиса".to_string(),
             online: true,
+            avatar_hash: None,
         };
         let (new_text, new_cursor) = apply_mention_insertion(text, &trigger, &cand);
         assert_eq!(new_text, "Привет, @alice  как дела?");

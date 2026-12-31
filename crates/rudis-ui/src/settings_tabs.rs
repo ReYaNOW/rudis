@@ -7,13 +7,13 @@ use rudis_proto::{CreateInviteRequest, UpdateAdminSettingsRequest, UserDto, User
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
+use crate::avatar_cache::{UserAvatarSpec, draw_user_avatar};
 use crate::call_panel::{CallRenderCtx, draw_text};
 use crate::chat_overlays::format_bytes;
 use crate::settings_modal::{
-    AdminUserAction, PROFILE_CARD_H, PROFILE_SECOND_CARD_Y, PROFILE_UPGRADE_CARD_H,
-    PROFILE_UPGRADE_CARD_H_ERR, SettingsModalState, is_admin_user,
+    AdminUserAction, PROFILE_UPGRADE_CARD_H, PROFILE_UPGRADE_CARD_H_ERR, SettingsModalState,
+    is_admin_user, profile_card_height, profile_second_card_y,
 };
-use crate::sidebar::draw_avatar;
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, apply_button_cursor, apply_pointer_cursor, apply_text_cursor,
     draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -32,6 +32,7 @@ impl SettingsModalState {
         let list = &mut *ctx.list;
         let ts = &mut *ctx.ts;
         let icons = &mut *ctx.icons;
+        let avatars = &mut *ctx.avatars;
         let s = safe_scale(scale);
         let vp = self.layout.profile_viewport_rect.unwrap_or(rect);
         let scroll_y = self.profile_scroll.offset_dp(s);
@@ -40,7 +41,9 @@ impl SettingsModalState {
 
         list.push_clip(vp);
 
-        let card = snap_rect(Rect::new(rect.x, top_y, rect.w, PROFILE_CARD_H), s);
+        let has_avatar_err = self.effective_avatar_error(snapshot).is_some();
+        let card_h = profile_card_height(has_avatar_err);
+        let card = snap_rect(Rect::new(rect.x, top_y, rect.w, card_h), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
 
         let name = snapshot
@@ -49,8 +52,33 @@ impl SettingsModalState {
             .map(|u| u.display_name.as_str())
             .unwrap_or("Пользователь");
         let me_id = snapshot.me.as_ref().map(|u| u.id).unwrap_or(Uuid::nil());
-        let av = snap_rect(Rect::new(card.x + 16.0, card.y + 12.0, 40.0, 40.0), s);
-        draw_avatar(list, ts, av, name, me_id, true, s);
+        let me_avatar_hash = snapshot.me.as_ref().and_then(|u| u.avatar_hash.as_deref());
+        let has_avatar = me_avatar_hash.is_some_and(|h| !h.trim().is_empty());
+        let av = self
+            .layout
+            .profile_avatar_rect
+            .unwrap_or_else(|| snap_rect(Rect::new(card.x + 16.0, card.y + 12.0, 64.0, 64.0), s));
+        draw_user_avatar(
+            list,
+            ts,
+            avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: av,
+                display_name: name,
+                user_id: me_id,
+                avatar_hash: me_avatar_hash,
+                is_group: false,
+                scale: s,
+            },
+        );
+        let av_hovered = pointer.is_some_and(|(px, py)| rect_contains(av, px, py));
+        if !snapshot.avatar_uploading {
+            apply_pointer_cursor(av, pointer, false, cursor);
+            if av_hovered {
+                list.rounded_rect_border(av, [av.w * 0.5; 4], 2.0, palette::ACCENT_FOCUS);
+            }
+        }
 
         let mut info = Paragraph::new(Wrap::Words);
         info.push(name, TextStyle::sans_bold(15.0, palette::TEXT));
@@ -67,13 +95,72 @@ impl SettingsModalState {
                 info.push("  ADMIN", TextStyle::sans_bold(11.5, palette::ACCENT_FOCUS));
             }
         }
-        info.layout(ts, (rect.w - 240.0).max(80.0), s);
-        ts.draw_paragraph(
-            list,
-            &info,
-            snap_dp(av.right() + 12.0, s),
-            snap_dp(card.y + 20.0, s),
-        );
+        let info_x = snap_dp(av.right() + 14.0, s);
+        let info_right = self
+            .layout
+            .profile_logout_rect
+            .map_or(card.right() - 16.0, |r| r.x - 10.0);
+        info.layout(ts, (info_right - info_x).max(60.0), s);
+        ts.draw_paragraph(list, &info, info_x, snap_dp(card.y + 14.0, s));
+
+        if let Some(r) = self.layout.profile_avatar_upload_rect {
+            let st = if pointer.is_some() {
+                self.button_state(r, snapshot.avatar_uploading)
+            } else {
+                ButtonState {
+                    hovered: false,
+                    pressed: false,
+                    disabled: snapshot.avatar_uploading,
+                }
+            };
+            apply_button_cursor(st, cursor);
+            let label = if snapshot.avatar_uploading {
+                "Загрузка..."
+            } else if has_avatar {
+                "Сменить аватар"
+            } else {
+                "Загрузить аватар"
+            };
+            draw_button(
+                list,
+                ts,
+                icons,
+                r,
+                flat_btn(label, None, ButtonStyle::Secondary, st),
+                s,
+            );
+        }
+        if let Some(r) = self.layout.profile_avatar_delete_rect {
+            let st = if pointer.is_some() {
+                self.button_state(r, snapshot.avatar_uploading)
+            } else {
+                ButtonState {
+                    hovered: false,
+                    pressed: false,
+                    disabled: snapshot.avatar_uploading,
+                }
+            };
+            apply_button_cursor(st, cursor);
+            draw_button(
+                list,
+                ts,
+                icons,
+                r,
+                flat_btn("Удалить", None, ButtonStyle::Danger, st),
+                s,
+            );
+        }
+        if let Some(err) = self.effective_avatar_error(snapshot) {
+            draw_text(
+                list,
+                ts,
+                (snap_dp(card.x + 16.0, s), snap_dp(card.y + 82.0, s)),
+                (card.w - 32.0).max(80.0),
+                err,
+                TextStyle::sans(12.0, palette::ERROR).ellipsis(),
+                s,
+            );
+        }
 
         if let Some(r) = self.layout.profile_logout_rect {
             let st = if pointer.is_some() {
@@ -95,10 +182,11 @@ impl SettingsModalState {
                 s,
             );
         }
+        let name_label_y = if has_avatar_err { 104.0 } else { 86.0 };
         draw_text(
             list,
             ts,
-            (snap_dp(card.x + 16.0, s), snap_dp(card.y + 58.0, s)),
+            (snap_dp(card.x + 16.0, s), snap_dp(card.y + name_label_y, s)),
             200.0,
             "Отображаемое имя",
             TextStyle::sans(12.0, palette::TEXT_SECONDARY),
@@ -140,7 +228,12 @@ impl SettingsModalState {
                 PROFILE_UPGRADE_CARD_H
             };
             let up = snap_rect(
-                Rect::new(rect.x, top_y + PROFILE_SECOND_CARD_Y, rect.w, card_h),
+                Rect::new(
+                    rect.x,
+                    top_y + profile_second_card_y(has_avatar_err),
+                    rect.w,
+                    card_h,
+                ),
                 s,
             );
             draw_card_with_fill(list, up, 10.0, palette::BG, palette::BORDER, s);
@@ -216,7 +309,12 @@ impl SettingsModalState {
             }
         } else if let Some(msg) = self.upgrade_success.as_deref() {
             let banner = snap_rect(
-                Rect::new(rect.x, top_y + PROFILE_SECOND_CARD_Y, rect.w, 48.0),
+                Rect::new(
+                    rect.x,
+                    top_y + profile_second_card_y(has_avatar_err),
+                    rect.w,
+                    48.0,
+                ),
                 s,
             );
             draw_card_with_fill(
@@ -281,6 +379,16 @@ impl SettingsModalState {
                 .is_some_and(|r| rect_contains(r, x, y))
         {
             next.telemetry_enabled = !next.telemetry_enabled;
+        } else if self
+            .layout
+            .toggle_gif_metadata_rect
+            .is_some_and(|r| rect_contains(r, x, y))
+            || self
+                .layout
+                .toggle_gif_metadata_row_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+        {
+            next.show_gif_metadata = !next.show_gif_metadata;
         } else {
             return;
         }
@@ -300,7 +408,7 @@ impl SettingsModalState {
     ) {
         let s = safe_scale(scale);
         let pointer = self.pointer_pos();
-        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 244.0), s);
+        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 296.0), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
             list,
@@ -376,6 +484,36 @@ impl SettingsModalState {
                 (snap_dp(card.x + 16.0, s), snap_dp(sw.y + 24.0, s)),
                 (sw.x - (card.x + 16.0) - 12.0).max(80.0),
                 "Отправлять диагностику звонков и ошибок (без текстов сообщений)",
+                TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
+                s,
+            );
+        }
+        if let Some(sw) = self.layout.toggle_gif_metadata_rect {
+            let hit = self.layout.toggle_gif_metadata_row_rect.unwrap_or(sw);
+            let hovered = self.open && (self.is_hovered(sw) || self.is_hovered(hit));
+            let pressed = hovered && (self.is_pressed(sw) || self.is_pressed(hit));
+            if hovered {
+                apply_pointer_cursor(hit, pointer, false, cursor);
+            }
+            draw_toggle_row(
+                list,
+                ts,
+                ToggleRowView {
+                    label_x: card.x + 16.0,
+                    sw,
+                    label: "Показывать метаданные под GIF",
+                    enabled: snapshot.settings.show_gif_metadata,
+                    hovered,
+                    pressed,
+                    scale: s,
+                },
+            );
+            draw_text(
+                list,
+                ts,
+                (snap_dp(card.x + 16.0, s), snap_dp(sw.y + 24.0, s)),
+                (sw.x - (card.x + 16.0) - 12.0).max(80.0),
+                "Отображать формат, разрешение и размер под GIF в чате",
                 TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
                 s,
             );

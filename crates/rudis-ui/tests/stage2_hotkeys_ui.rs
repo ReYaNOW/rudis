@@ -69,6 +69,7 @@ fn base_snapshot() -> AppStateSnapshot {
             disabled_at: None,
             created_at: now,
             last_seen_at: Some(now),
+            avatar_hash: None,
         }),
         chats: vec![ChatSummaryView {
             id: group_id,

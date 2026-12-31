@@ -315,6 +315,7 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                 online: true,
                 joined_at: t(9, 0),
                 last_seen_at: Some(t(23, 59)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: oleg_id,
@@ -325,6 +326,7 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                 online: true,
                 joined_at: t(9, 5),
                 last_seen_at: Some(t(23, 58)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: alex_id,
@@ -335,6 +337,7 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                 online: true,
                 joined_at: t(9, 10),
                 last_seen_at: Some(t(23, 50)),
+                avatar_hash: None,
             },
             ChatMemberDto {
                 user_id: maks_id,
@@ -345,6 +348,7 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                 online: false,
                 joined_at: t(10, 0),
                 last_seen_at: Some(t(21, 15)),
+                avatar_hash: None,
             },
         ],
     );
@@ -449,6 +453,8 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                         width: Some(2560),
                         height: Some(1440),
                         thumbhash: None,
+                        sha256: None,
+                        source_gif_key: None,
                         created_at: t(23, 58),
                     },
                     AttachmentDto {
@@ -462,6 +468,8 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                         width: None,
                         height: None,
                         thumbhash: None,
+                        sha256: None,
+                        source_gif_key: None,
                         created_at: t(23, 58),
                     },
                 ],
@@ -512,6 +520,8 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
                     width: Some(480),
                     height: Some(270),
                     thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
                     created_at: t(23, 59),
                 }],
                 reactions: vec![],
@@ -536,6 +546,7 @@ fn chat_scene_base_snapshot(with_messages: bool) -> AppStateSnapshot {
             disabled_at: None,
             created_at: t(8, 0),
             last_seen_at: Some(t(23, 59)),
+            avatar_hash: None,
         }),
         chats,
         selected_chat_id: if with_messages { Some(group_id) } else { None },
@@ -990,6 +1001,7 @@ pub fn scene_settings_admin() -> UiApp {
             disabled_at: None,
             created_at: t,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
         UserDto {
             id: oleg_id,
@@ -1000,6 +1012,7 @@ pub fn scene_settings_admin() -> UiApp {
             disabled_at: None,
             created_at: t,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
         UserDto {
             id: maks_id,
@@ -1010,6 +1023,7 @@ pub fn scene_settings_admin() -> UiApp {
             disabled_at: None,
             created_at: t,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
     ];
     app.apply_snapshot(snap.clone());
@@ -1125,6 +1139,7 @@ pub fn scene_create_group_modal() -> UiApp {
             kind: UserKind::Registered,
             online: true,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
         UserSummaryDto {
             id: Uuid::from_u128(0x03),
@@ -1133,6 +1148,7 @@ pub fn scene_create_group_modal() -> UiApp {
             kind: UserKind::Registered,
             online: true,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
         UserSummaryDto {
             id: Uuid::from_u128(0x04),
@@ -1141,6 +1157,7 @@ pub fn scene_create_group_modal() -> UiApp {
             kind: UserKind::Guest,
             online: false,
             last_seen_at: Some(t),
+            avatar_hash: None,
         },
     ];
     app.apply_snapshot(snap);
@@ -1905,7 +1922,7 @@ mod tests {
         ];
         snap.gif_previews.insert(
             items[0].preview_url.clone(),
-            GifPreviewState::Ready(make_colored_gif_decoded(
+            GifPreviewState::ReadyAnimated(make_colored_gif_decoded(
                 160,
                 100,
                 [235, 95, 115],
@@ -1914,7 +1931,7 @@ mod tests {
         );
         snap.gif_previews.insert(
             items[1].preview_url.clone(),
-            GifPreviewState::Ready(make_colored_gif_decoded(
+            GifPreviewState::ReadyAnimated(make_colored_gif_decoded(
                 160,
                 100,
                 [72, 185, 145],
@@ -1923,7 +1940,7 @@ mod tests {
         );
         snap.gif_previews.insert(
             items[2].preview_url.clone(),
-            GifPreviewState::Ready(make_colored_gif_decoded(
+            GifPreviewState::ReadyAnimated(make_colored_gif_decoded(
                 160,
                 100,
                 [135, 92, 235],
@@ -1932,7 +1949,7 @@ mod tests {
         );
         snap.gif_previews.insert(
             items[3].preview_url.clone(),
-            GifPreviewState::Ready(make_colored_gif_decoded(
+            GifPreviewState::ReadyAnimated(make_colored_gif_decoded(
                 160,
                 100,
                 [215, 145, 70],
@@ -1947,6 +1964,7 @@ mod tests {
             preview_url: items[0].preview_url.clone(),
             width: 320,
             height: 200,
+            content_sha256: None,
             created_at: chrono::Utc::now(),
         }];
         snap.gif_items = items;
@@ -2323,9 +2341,10 @@ mod tests {
             .decoded_images
             .insert(gif_att_id, Arc::clone(&chat_gif_decoded));
         let att_key = format!("att:{gif_att_id}");
-        snap4
-            .gif_previews
-            .insert(att_key.clone(), GifPreviewState::Ready(chat_gif_decoded));
+        snap4.gif_previews.insert(
+            att_key.clone(),
+            GifPreviewState::ReadyAnimated(chat_gif_decoded),
+        );
         snap4.gif_favorites.push(FavoriteGifDto {
             gif_key: att_key,
             title: "reconnect-demo.gif".to_string(),
@@ -2334,6 +2353,7 @@ mod tests {
             preview_url: String::new(),
             width: 480,
             height: 270,
+            content_sha256: None,
             created_at: chrono::Utc::now(),
         });
         app4.apply_snapshot(snap4);

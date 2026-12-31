@@ -9,9 +9,12 @@ use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use url::Url;
 use uuid::Uuid;
 
+use crate::avatar_cache::{
+    AvatarTextureCache, UserAvatarSpec, draw_user_avatar, resolve_dm_peer_avatar,
+};
 use crate::chat_feed::{ChatFeedLayout, HoverActionKind};
 use crate::gif_emoji_picker::draw_composer_gif_button;
-use crate::sidebar::{IconPillStyle, draw_avatar, draw_icon_pill, draw_icon_pill_sized};
+use crate::sidebar::{IconPillStyle, draw_icon_pill, draw_icon_pill_sized};
 use crate::widgets::{
     Button, ButtonState, ButtonStyle, TextInput, apply_pointer_cursor, apply_text_cursor,
     draw_button, draw_card_with_fill, rect_contains, round_px, safe_scale, snap_dp, snap_rect,
@@ -167,6 +170,7 @@ pub(crate) struct OverlayDrawCtx<'a> {
     pub list: &'a mut DrawList,
     pub ts: &'a mut TextSystem,
     pub icons: &'a mut IconRasterizer,
+    pub avatars: &'a mut AvatarTextureCache,
 }
 
 /// Computes an aspect-fit, centered destination rectangle inside `avail` for an
@@ -412,7 +416,12 @@ pub(crate) fn render_chat_header(
     chat: Option<&ChatSummaryView>,
     area: Rect,
 ) {
-    let OverlayDrawCtx { list, ts, icons } = draw;
+    let OverlayDrawCtx {
+        list,
+        ts,
+        icons,
+        avatars,
+    } = draw;
     let s = safe_scale(list.scale());
     let header_h = 52.0;
     let header = snap_rect(Rect::new(area.x, area.y, area.w, header_h), s);
@@ -425,9 +434,26 @@ pub(crate) fn render_chat_header(
     let title = chat.map(|c| c.title.as_str()).unwrap_or("Чат");
     let chat_id = chat.map(|c| c.id).unwrap_or_else(Uuid::nil);
     let is_group = chat.is_some_and(|c| c.kind == ChatKind::Group);
+    let (av_user_id, av_hash) = match chat {
+        Some(c) if c.kind == ChatKind::Dm => resolve_dm_peer_avatar(snapshot, c),
+        _ => (chat_id, None),
+    };
 
     let av = snap_rect(Rect::new(header.x + 16.0, header.y + 10.0, 32.0, 32.0), s);
-    draw_avatar(list, ts, av, title, chat_id, is_group, s);
+    draw_user_avatar(
+        list,
+        ts,
+        avatars,
+        snapshot,
+        UserAvatarSpec {
+            rect: av,
+            display_name: title,
+            user_id: av_user_id,
+            avatar_hash: av_hash,
+            is_group,
+            scale: s,
+        },
+    );
 
     let btn_h = 30.0;
     let btn_gap = 6.0;
@@ -713,7 +739,9 @@ pub(crate) fn render_image_viewer_shell(
     img: Option<ViewerImage>,
     viewport: Viewport,
 ) {
-    let OverlayDrawCtx { list, ts, icons } = draw;
+    let OverlayDrawCtx {
+        list, ts, icons, ..
+    } = draw;
     let s = safe_scale(viewport.scale);
     let vw = viewport.width_dp();
     let vh = viewport.height_dp();
@@ -1146,6 +1174,9 @@ pub(crate) fn chat_feed_desired_cursor(
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
         for (_, _, rect) in &layout.file_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for rect in &layout.own_avatar_hits {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
     }

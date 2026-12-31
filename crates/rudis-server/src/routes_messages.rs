@@ -111,7 +111,8 @@ async fn hydrate_raw_messages(
     if !active_ids.is_empty() {
         let att_rows = sqlx::query(
             "SELECT id, chat_id, uploader_id, message_id, kind, original_filename, \
-                    mime_type, size_bytes, width, height, thumbhash, created_at \
+                    mime_type, size_bytes, width, height, thumbhash, sha256, source_gif_key, \
+                    created_at \
              FROM attachments \
              WHERE message_id = ANY($1) \
              ORDER BY created_at ASC, id ASC",
@@ -127,6 +128,7 @@ async fn hydrate_raw_messages(
             let kind_str: String = row.try_get("kind")?;
             let width: Option<i32> = row.try_get("width")?;
             let height: Option<i32> = row.try_get("height")?;
+            let sha256_bytes: Vec<u8> = row.try_get("sha256")?;
             let dto = AttachmentDto {
                 id: row.try_get("id")?,
                 chat_id: row.try_get("chat_id")?,
@@ -138,6 +140,8 @@ async fn hydrate_raw_messages(
                 width: width.and_then(|v| u32::try_from(v).ok()),
                 height: height.and_then(|v| u32::try_from(v).ok()),
                 thumbhash: row.try_get("thumbhash")?,
+                sha256: Some(crate::routes_attachments::hex_encode(&sha256_bytes)),
+                source_gif_key: row.try_get("source_gif_key")?,
                 created_at: row.try_get("created_at")?,
             };
             attachments_by_msg.entry(msg_id).or_default().push(dto);

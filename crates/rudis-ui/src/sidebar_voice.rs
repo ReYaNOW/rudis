@@ -631,6 +631,7 @@ mod tests {
             disabled_at: None,
             created_at: Utc::now(),
             last_seen_at: None,
+            avatar_hash: None,
         }
     }
 
@@ -850,6 +851,7 @@ mod tests {
                     online: true,
                     joined_at: Utc::now(),
                     last_seen_at: None,
+                    avatar_hash: None,
                 },
                 ChatMemberDto {
                     user_id: member_id,
@@ -860,6 +862,7 @@ mod tests {
                     online: true,
                     joined_at: Utc::now(),
                     last_seen_at: None,
+                    avatar_hash: None,
                 },
             ],
         );
@@ -870,6 +873,7 @@ mod tests {
             kind: UserKind::Registered,
             online: true,
             last_seen_at: None,
+            avatar_hash: None,
         });
         snapshot.directory_users.push(UserSummaryDto {
             id: dir_id,
@@ -878,6 +882,7 @@ mod tests {
             kind: UserKind::Registered,
             online: false,
             last_seen_at: None,
+            avatar_hash: None,
         });
 
         assert_eq!(

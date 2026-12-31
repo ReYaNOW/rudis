@@ -1,22 +1,21 @@
-//! Klipy GIF catalog proxy, SSRF-hardened media proxy, PostgreSQL favorite GIFs,
+//! Klipy GIF catalog proxy, PostgreSQL favorite GIFs with deduplication,
 //! and GIF import into chat attachments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use rudis_media::validate_gif_and_thumbhash;
 use rudis_proto::{
-    AddFavoriteGifRequest, AttachmentDto, AttachmentKind, ErrorCode, FavoriteGifDto, GifItemDto,
-    GifSearchResponse, ImportGifRequest, MAX_IMAGE_UPLOAD_BYTES, sanitize_filename,
+    AddFavoriteGifRequest, AttachmentDto, AttachmentKind, ErrorCode, FavoriteGifDto,
+    GifCategoriesResponse, GifItemDto, GifSearchResponse, ImportGifRequest, MAX_IMAGE_UPLOAD_BYTES,
+    StickerSearchResponse, sanitize_filename,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -29,31 +28,73 @@ use crate::AppState;
 use crate::auth::{ApiJson, AppError, AuthUser, UserRateScope};
 use crate::config::ConfigError;
 use crate::routes_attachments::{
-    MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS, TempFileGuard, map_media_error,
+    MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS, TempFileGuard, hex_encode, map_media_error,
     storage_relative_path,
 };
 use crate::routes_chats::require_active_member;
+use crate::routes_stickers::{
+    MAX_GIF_URL_BYTES, MAX_KLIPY_PAGE, fallback_gif_id_from_url, fetch_klipy_json,
+    normalize_locale, normalize_page, proxy_klipy_media, value_as_u32,
+};
+
+pub use crate::routes_stickers::{normalize_klipy_url, validate_klipy_url};
 
 const KLIPY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const TRENDING_CACHE_TTL: Duration = Duration::from_secs(300);
-const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
+pub(crate) const TRENDING_CACHE_TTL: Duration = Duration::from_secs(300);
+pub(crate) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
+const MAX_CATEGORIES_CACHE_ENTRIES: usize = 64;
 const MAX_PROXY_CACHE_ENTRIES: usize = 64;
 const MAX_PROXY_CACHE_ITEM_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PROXY_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
-const MAX_KLIPY_CATALOG_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FAVORITE_GIFS_PER_USER: i64 = 200;
 const MAX_GIF_KEY_LEN: usize = 128;
 const MAX_TITLE_LEN: usize = 256;
-const MAX_GIF_URL_BYTES: usize = 2048;
-const MAX_GIF_SEARCH_QUERY_CHARS: usize = 128;
-const DEFAULT_PER_PAGE: u32 = 24;
-const MAX_PER_PAGE: u32 = 50;
+pub(crate) const MAX_GIF_SEARCH_QUERY_CHARS: usize = 128;
+pub(crate) const DEFAULT_PER_PAGE: u32 = 24;
+pub(crate) const MAX_PER_PAGE: u32 = 50;
 
-#[derive(Clone)]
-struct CachedSearch {
-    response: GifSearchResponse,
-    expires_at: Instant,
+struct TtlCache<V> {
+    entries: RwLock<HashMap<String, (V, Instant)>>,
+    max_entries: usize,
+}
+
+impl<V: Clone> TtlCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        let now = Instant::now();
+        let guard = self.entries.read().ok()?;
+        let (val, expires_at) = guard.get(key)?;
+        if *expires_at > now {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put(&self, key: String, val: V, ttl: Duration) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.entries.write() else {
+            return;
+        };
+        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+            guard.retain(|_, (_, exp)| *exp > now);
+            if guard.len() >= self.max_entries
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, (val, now + ttl));
+    }
 }
 
 #[derive(Clone)]
@@ -63,10 +104,12 @@ struct CachedProxyBytes {
     inserted_at: Instant,
 }
 
-/// Shared HTTP client and bounded in-memory caches for Klipy catalog and media proxy.
+/// Shared HTTP client and bounded in-memory caches for Klipy GIF/sticker catalogs and media proxy.
 pub struct GifState {
-    http: reqwest::Client,
-    search_cache: RwLock<HashMap<String, CachedSearch>>,
+    pub(crate) http: reqwest::Client,
+    search_cache: TtlCache<GifSearchResponse>,
+    categories_cache: TtlCache<GifCategoriesResponse>,
+    sticker_cache: TtlCache<StickerSearchResponse>,
     proxy_cache: RwLock<HashMap<String, CachedProxyBytes>>,
 }
 
@@ -85,54 +128,46 @@ impl GifState {
 
         Ok(Self {
             http,
-            search_cache: RwLock::new(HashMap::new()),
+            search_cache: TtlCache::new(MAX_SEARCH_CACHE_ENTRIES),
+            categories_cache: TtlCache::new(MAX_CATEGORIES_CACHE_ENTRIES),
+            sticker_cache: TtlCache::new(MAX_SEARCH_CACHE_ENTRIES),
             proxy_cache: RwLock::new(HashMap::new()),
         })
     }
 
-    fn get_cached_search(&self, key: &str) -> Option<GifSearchResponse> {
-        let now = Instant::now();
-        let guard = self.search_cache.read().ok()?;
-        let entry = guard.get(key)?;
-        if entry.expires_at > now {
-            Some(entry.response.clone())
-        } else {
-            None
-        }
+    pub(crate) fn get_cached_categories(&self, locale: &str) -> Option<GifCategoriesResponse> {
+        self.categories_cache.get(locale)
     }
 
-    fn put_cached_search(&self, key: String, response: GifSearchResponse, ttl: Duration) {
-        let now = Instant::now();
-        let Ok(mut guard) = self.search_cache.write() else {
-            return;
-        };
-        if guard.len() >= MAX_SEARCH_CACHE_ENTRIES && !guard.contains_key(&key) {
-            guard.retain(|_, v| v.expires_at > now);
-            if guard.len() >= MAX_SEARCH_CACHE_ENTRIES
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
-        }
-        guard.insert(
-            key,
-            CachedSearch {
-                response,
-                expires_at: now + ttl,
-            },
-        );
+    pub(crate) fn put_cached_categories(
+        &self,
+        locale: String,
+        response: GifCategoriesResponse,
+        ttl: Duration,
+    ) {
+        self.categories_cache.put(locale, response, ttl);
     }
 
-    fn get_cached_proxy(&self, url: &str) -> Option<(Vec<u8>, String)> {
+    pub(crate) fn get_cached_stickers(&self, key: &str) -> Option<StickerSearchResponse> {
+        self.sticker_cache.get(key)
+    }
+
+    pub(crate) fn put_cached_stickers(
+        &self,
+        key: String,
+        response: StickerSearchResponse,
+        ttl: Duration,
+    ) {
+        self.sticker_cache.put(key, response, ttl);
+    }
+
+    pub(crate) fn get_cached_proxy(&self, url: &str) -> Option<(Vec<u8>, String)> {
         let guard = self.proxy_cache.read().ok()?;
         let entry = guard.get(url)?;
         Some((entry.bytes.clone(), entry.content_type.clone()))
     }
 
-    fn put_cached_proxy(&self, url: String, bytes: Vec<u8>, content_type: String) {
+    pub(crate) fn put_cached_proxy(&self, url: String, bytes: Vec<u8>, content_type: String) {
         if bytes.len() > MAX_PROXY_CACHE_ITEM_BYTES {
             return;
         }
@@ -159,7 +194,7 @@ impl GifState {
     }
 }
 
-/// Query parameters for `GET /api/v1/gifs/trending`.
+/// Query parameters for `GET /api/v1/gifs/trending` and `GET /api/v1/stickers/trending`.
 #[derive(Debug, Deserialize)]
 pub struct TrendingGifsQuery {
     pub page: Option<u32>,
@@ -167,7 +202,7 @@ pub struct TrendingGifsQuery {
     pub locale: Option<String>,
 }
 
-/// Query parameters for `GET /api/v1/gifs/search`.
+/// Query parameters for `GET /api/v1/gifs/search` and `GET /api/v1/stickers/search`.
 #[derive(Debug, Deserialize)]
 pub struct SearchGifsQuery {
     pub q: Option<String>,
@@ -176,91 +211,10 @@ pub struct SearchGifsQuery {
     pub locale: Option<String>,
 }
 
-/// Query parameters for `GET /api/v1/gifs/proxy`.
+/// Query parameters for `GET /api/v1/gifs/proxy` and `GET /api/v1/stickers/proxy`.
 #[derive(Debug, Deserialize)]
 pub struct ProxyGifQuery {
     pub url: String,
-}
-
-/// Validates a GIF media URL against scheme, credentials, and host allowlist (SSRF protection).
-pub fn validate_klipy_url(
-    raw: &str,
-    allowed_hosts: &[String],
-    allow_insecure_http: bool,
-) -> Result<Url, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::new(ErrorCode::BadRequest, "gif url is empty"));
-    }
-    if trimmed.len() > MAX_GIF_URL_BYTES {
-        return Err(AppError::new(ErrorCode::BadRequest, "gif url is too long"));
-    }
-
-    let url =
-        Url::parse(trimmed).map_err(|_| AppError::new(ErrorCode::BadRequest, "invalid gif url"))?;
-
-    let scheme_ok = match url.scheme() {
-        "https" => true,
-        "http" => allow_insecure_http,
-        _ => false,
-    };
-    if !scheme_ok {
-        return Err(AppError::new(
-            ErrorCode::BadRequest,
-            "gif url scheme is not allowed",
-        ));
-    }
-
-    if !allow_insecure_http && url.port().is_some_and(|p| p != 443) {
-        return Err(AppError::new(
-            ErrorCode::BadRequest,
-            "gif url port is not allowed",
-        ));
-    }
-
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::new(
-            ErrorCode::BadRequest,
-            "gif url must not contain credentials",
-        ));
-    }
-
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-        return Err(AppError::new(
-            ErrorCode::BadRequest,
-            "gif url is missing a host",
-        ));
-    };
-
-    let host_lower = host.to_ascii_lowercase();
-    let host_allowed = allowed_hosts.iter().any(|allowed| {
-        let allowed_lower = allowed.trim().to_ascii_lowercase();
-        if allowed_lower.is_empty() {
-            return false;
-        }
-        host_lower == allowed_lower || host_lower.ends_with(&format!(".{allowed_lower}"))
-    });
-
-    if !host_allowed {
-        return Err(AppError::new(
-            ErrorCode::BadRequest,
-            "gif url host is not in allowlist",
-        ));
-    }
-
-    Ok(url)
-}
-
-fn fallback_gif_id_from_url(gif_url: &str) -> String {
-    use std::fmt::Write as _;
-
-    let digest = Sha256::digest(gif_url.as_bytes());
-    let mut out = String::with_capacity(4 + 32);
-    out.push_str("url_");
-    for byte in &digest[..16] {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 fn validate_gif_key(raw: &str) -> Result<String, AppError> {
@@ -289,26 +243,6 @@ fn validate_gif_key(raw: &str) -> Result<String, AppError> {
     Ok(key.to_owned())
 }
 
-fn is_allowed_proxy_mime(content_type: &str) -> bool {
-    matches!(
-        content_type,
-        "image/gif" | "image/webp" | "image/png" | "image/jpeg"
-    )
-}
-
-fn value_as_u32(val: Option<&serde_json::Value>) -> u32 {
-    let Some(v) = val else {
-        return 0;
-    };
-    if let Some(n) = v.as_u64() {
-        return u32::try_from(n).unwrap_or(0);
-    }
-    if let Some(s) = v.as_str() {
-        return s.trim().parse::<u32>().unwrap_or(0);
-    }
-    0
-}
-
 fn extract_preset_gif(file: &serde_json::Value, preset: &str) -> Option<(String, u32, u32)> {
     let gif = file.get(preset)?.get("gif")?;
     let url = gif.get("url")?.as_str()?.trim();
@@ -334,7 +268,7 @@ pub fn parse_klipy_gif_response(value: &serde_json::Value, page: u32) -> GifSear
         .or_else(|| data_obj.and_then(serde_json::Value::as_array))
         .or_else(|| value.get("items").and_then(serde_json::Value::as_array));
 
-    let has_next = data_obj
+    let raw_has_next = data_obj
         .and_then(|d| d.get("has_next"))
         .and_then(serde_json::Value::as_bool)
         .or_else(|| value.get("has_next").and_then(serde_json::Value::as_bool))
@@ -347,6 +281,7 @@ pub fn parse_klipy_gif_response(value: &serde_json::Value, page: u32) -> GifSear
         .filter(|&p| p > 0)
         .unwrap_or_else(|| page.max(1));
 
+    let has_next = raw_has_next && current_page < MAX_KLIPY_PAGE;
     let next_page = if has_next {
         current_page.saturating_add(1)
     } else {
@@ -446,22 +381,8 @@ pub fn parse_klipy_gif_response(value: &serde_json::Value, page: u32) -> GifSear
     }
 }
 
-fn normalize_page(page: Option<u32>) -> u32 {
-    page.unwrap_or(1).clamp(1, 100)
-}
-
 fn normalize_per_page(per_page: Option<u32>) -> u32 {
     per_page.unwrap_or(DEFAULT_PER_PAGE).clamp(1, MAX_PER_PAGE)
-}
-
-fn normalize_locale(locale: Option<String>) -> String {
-    let raw = locale.unwrap_or_else(|| "ru_RU".to_owned());
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        "ru_RU".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 struct KlipyCatalogParams<'a> {
@@ -488,7 +409,7 @@ async fn fetch_klipy_catalog(
         });
     };
 
-    if let Some(cached) = state.gifs.get_cached_search(&params.cache_key) {
+    if let Some(cached) = state.gifs.search_cache.get(&params.cache_key) {
         return Ok(cached);
     }
 
@@ -510,74 +431,12 @@ async fn fetch_klipy_catalog(
         pairs.append_pair("customer_id", &user_id.to_string());
     }
 
-    let mut resp = state.gifs.http.get(url).send().await.map_err(|err| {
-        tracing::warn!(
-            error = %err.without_url(),
-            endpoint = params.endpoint,
-            "klipy upstream request failed"
-        );
-        AppError::new(ErrorCode::ServiceUnavailable, "gif service unavailable")
-    })?;
-
-    if !resp.status().is_success() {
-        tracing::warn!(status = %resp.status(), endpoint = params.endpoint, "klipy upstream returned non-2xx");
-        return Err(AppError::new(
-            ErrorCode::ServiceUnavailable,
-            "gif service returned an error",
-        ));
-    }
-
-    if let Some(cl) = resp.content_length()
-        && cl > MAX_KLIPY_CATALOG_JSON_BYTES as u64
-    {
-        tracing::warn!(
-            content_length = cl,
-            endpoint = params.endpoint,
-            "klipy upstream payload exceeded 2 MiB limit"
-        );
-        return Err(AppError::new(
-            ErrorCode::ServiceUnavailable,
-            "gif service returned oversized payload",
-        ));
-    }
-
-    let mut body_bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        tracing::warn!(
-            error = %err.without_url(),
-            endpoint = params.endpoint,
-            "klipy upstream stream failed"
-        );
-        AppError::new(
-            ErrorCode::ServiceUnavailable,
-            "gif service returned invalid payload",
-        )
-    })? {
-        if body_bytes.len().saturating_add(chunk.len()) > MAX_KLIPY_CATALOG_JSON_BYTES {
-            tracing::warn!(
-                endpoint = params.endpoint,
-                "klipy upstream response exceeded 2 MiB limit"
-            );
-            return Err(AppError::new(
-                ErrorCode::ServiceUnavailable,
-                "gif service returned oversized payload",
-            ));
-        }
-        body_bytes.extend_from_slice(&chunk);
-    }
-
-    let payload: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|err| {
-        tracing::warn!(error = %err, endpoint = params.endpoint, "klipy upstream returned invalid json");
-        AppError::new(
-            ErrorCode::ServiceUnavailable,
-            "gif service returned invalid payload",
-        )
-    })?;
-
+    let payload = fetch_klipy_json(state, url, params.endpoint).await?;
     let parsed = parse_klipy_gif_response(&payload, params.page);
     state
         .gifs
-        .put_cached_search(params.cache_key, parsed.clone(), params.ttl);
+        .search_cache
+        .put(params.cache_key, parsed.clone(), params.ttl);
     Ok(parsed)
 }
 
@@ -674,114 +533,29 @@ pub async fn search_gifs(
     Ok(Json(resp))
 }
 
-fn build_proxy_response(bytes: Vec<u8>, content_type: &str) -> Response {
-    let len = bytes.len();
-    let mut resp = Body::from(bytes).into_response();
-    let headers = resp.headers_mut();
-    if let Ok(val) = HeaderValue::from_str(content_type) {
-        headers.insert(CONTENT_TYPE, val);
-    } else {
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/gif"));
-    }
-    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
-        headers.insert(CONTENT_LENGTH, val);
-    }
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp
-}
-
 /// `GET /api/v1/gifs/proxy?url=...`
 pub async fn proxy_gif(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(query): Query<ProxyGifQuery>,
 ) -> Result<Response, AppError> {
-    state
-        .rate_limiter
-        .check_user(auth.user_id, UserRateScope::GifProxy)?;
+    proxy_klipy_media(&state, auth.user_id, &query.url).await
+}
 
-    let validated = validate_klipy_url(
-        &query.url,
-        &state.config.klipy_allowed_hosts,
-        state.config.klipy_allow_insecure_http,
-    )?;
-    let cache_key = validated.as_str().to_owned();
-
-    if let Some((bytes, content_type)) = state.gifs.get_cached_proxy(&cache_key) {
-        return Ok(build_proxy_response(bytes, &content_type));
-    }
-
-    let mut resp = state.gifs.http.get(validated).send().await.map_err(|err| {
-        tracing::warn!(error = %err, "gif proxy upstream request failed");
-        AppError::new(ErrorCode::ServiceUnavailable, "failed to fetch gif media")
-    })?;
-
-    if !resp.status().is_success() {
-        return Err(AppError::new(
-            ErrorCode::ServiceUnavailable,
-            "gif media upstream returned an error",
-        ));
-    }
-
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-
-    if !is_allowed_proxy_mime(&content_type) {
-        return Err(AppError::new(
-            ErrorCode::AttachmentInvalid,
-            "upstream response is not an allowed image type",
-        ));
-    }
-
-    if let Some(cl) = resp.content_length()
-        && cl > MAX_PROXY_DOWNLOAD_BYTES as u64
-    {
-        return Err(AppError::new(
-            ErrorCode::PayloadTooLarge,
-            "gif media exceeds 10 MiB proxy limit",
-        ));
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        tracing::warn!(error = %err, "gif proxy stream failed");
-        AppError::new(ErrorCode::ServiceUnavailable, "failed to read gif stream")
-    })? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_DOWNLOAD_BYTES {
-            return Err(AppError::new(
-                ErrorCode::PayloadTooLarge,
-                "gif media exceeds 10 MiB proxy limit",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
-    if bytes.is_empty() {
-        return Err(AppError::new(
-            ErrorCode::AttachmentInvalid,
-            "empty gif payload from upstream",
-        ));
-    }
-
-    state
-        .gifs
-        .put_cached_proxy(cache_key, bytes.clone(), content_type.clone());
-
-    Ok(build_proxy_response(bytes, &content_type))
+fn row_to_favorite_gif_dto(row: &sqlx::postgres::PgRow) -> Result<FavoriteGifDto, AppError> {
+    let width_i32: i32 = row.try_get("width")?;
+    let height_i32: i32 = row.try_get("height")?;
+    Ok(FavoriteGifDto {
+        gif_key: row.try_get("gif_key")?,
+        title: row.try_get("title")?,
+        attachment_id: row.try_get("attachment_id")?,
+        gif_url: row.try_get("gif_url")?,
+        preview_url: row.try_get("preview_url")?,
+        width: u32::try_from(width_i32).unwrap_or(0),
+        height: u32::try_from(height_i32).unwrap_or(0),
+        content_sha256: row.try_get("content_sha256")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 /// `GET /api/v1/gifs/favorites`
@@ -790,10 +564,11 @@ pub async fn list_favorite_gifs(
     auth: AuthUser,
 ) -> Result<Json<Vec<FavoriteGifDto>>, AppError> {
     let rows = sqlx::query(
-        "SELECT gif_key, title, attachment_id, gif_url, preview_url, width, height, created_at \
+        "SELECT gif_key, title, attachment_id, gif_url, preview_url, width, height, \
+                content_sha256, created_at \
          FROM user_favorite_gifs \
          WHERE user_id = $1 \
-         ORDER BY created_at DESC \
+         ORDER BY created_at DESC, (gif_url <> '') DESC, gif_key ASC \
          LIMIT $2",
     )
     .bind(auth.user_id)
@@ -802,33 +577,67 @@ pub async fn list_favorite_gifs(
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_atts: HashSet<Uuid> = HashSet::new();
+    let mut seen_shas: HashSet<String> = HashSet::new();
+
     for row in rows {
-        let width_i32: i32 = row.try_get("width")?;
-        let height_i32: i32 = row.try_get("height")?;
-        out.push(FavoriteGifDto {
-            gif_key: row.try_get("gif_key")?,
-            title: row.try_get("title")?,
-            attachment_id: row.try_get("attachment_id")?,
-            gif_url: row.try_get("gif_url")?,
-            preview_url: row.try_get("preview_url")?,
-            width: u32::try_from(width_i32).unwrap_or(0),
-            height: u32::try_from(height_i32).unwrap_or(0),
-            created_at: row.try_get("created_at")?,
-        });
+        let dto = row_to_favorite_gif_dto(&row)?;
+        if seen_keys.contains(&dto.gif_key) {
+            continue;
+        }
+        if !dto.gif_url.is_empty() && seen_urls.contains(&dto.gif_url) {
+            continue;
+        }
+        if let Some(att_id) = dto.attachment_id
+            && seen_atts.contains(&att_id)
+        {
+            continue;
+        }
+        if let Some(ref sha) = dto.content_sha256
+            && !sha.is_empty()
+            && seen_shas.contains(sha)
+        {
+            continue;
+        }
+
+        seen_keys.insert(dto.gif_key.clone());
+        if !dto.gif_url.is_empty() {
+            seen_urls.insert(dto.gif_url.clone());
+        }
+        if let Some(att_id) = dto.attachment_id {
+            seen_atts.insert(att_id);
+        }
+        if let Some(ref sha) = dto.content_sha256
+            && !sha.is_empty()
+        {
+            seen_shas.insert(sha.clone());
+        }
+        out.push(dto);
     }
 
     Ok(Json(out))
 }
 
+struct VerifiedGifAttachment {
+    storage_rel_path: String,
+    original_filename: String,
+    size_bytes: i64,
+    sha256_hex: String,
+    source_gif_key: Option<String>,
+    source_gif_url: Option<String>,
+}
+
 /// Verifies that an attachment exists, is accessible to `user_id`, and is an `image/gif`.
-/// Returns `(storage_rel_path, original_filename, size_bytes)` on success.
 async fn verify_attachment_access(
     state: &AppState,
     attachment_id: Uuid,
     user_id: Uuid,
-) -> Result<(String, String, i64), AppError> {
+) -> Result<VerifiedGifAttachment, AppError> {
     let row = sqlx::query(
         "SELECT a.storage_rel_path, a.original_filename, a.mime_type, a.size_bytes, \
+                a.sha256, a.source_gif_key, a.source_gif_url, \
                 a.uploader_id, a.message_id, \
                 m.deleted_at AS msg_deleted_at, \
                 EXISTS( \
@@ -870,10 +679,18 @@ async fn verify_attachment_access(
         ));
     }
 
-    let storage_rel_path: String = row.try_get("storage_rel_path")?;
-    let original_filename: String = row.try_get("original_filename")?;
-    let size_bytes: i64 = row.try_get("size_bytes")?;
-    Ok((storage_rel_path, original_filename, size_bytes))
+    let sha256_raw: Vec<u8> = row.try_get("sha256")?;
+    let source_gif_key: Option<String> = row.try_get("source_gif_key")?;
+    let source_gif_url: Option<String> = row.try_get("source_gif_url")?;
+
+    Ok(VerifiedGifAttachment {
+        storage_rel_path: row.try_get("storage_rel_path")?,
+        original_filename: row.try_get("original_filename")?,
+        size_bytes: row.try_get("size_bytes")?,
+        sha256_hex: hex_encode(&sha256_raw),
+        source_gif_key: source_gif_key.filter(|s| !s.trim().is_empty()),
+        source_gif_url: source_gif_url.filter(|s| !s.trim().is_empty()),
+    })
 }
 
 /// `POST /api/v1/gifs/favorites`
@@ -884,9 +701,9 @@ pub async fn add_favorite_gif(
 ) -> Result<(StatusCode, Json<FavoriteGifDto>), AppError> {
     let gif_key = validate_gif_key(&req.gif_key)?;
 
-    let gif_url = req.gif_url.trim().to_owned();
-    let preview_url = req.preview_url.trim().to_owned();
-    if gif_url.len() > MAX_GIF_URL_BYTES || preview_url.len() > MAX_GIF_URL_BYTES {
+    let raw_gif_url = req.gif_url.trim();
+    let raw_preview_url = req.preview_url.trim();
+    if raw_gif_url.len() > MAX_GIF_URL_BYTES || raw_preview_url.len() > MAX_GIF_URL_BYTES {
         return Err(AppError::new(
             ErrorCode::ValidationError,
             "gif_url and preview_url must be at most 2048 bytes",
@@ -908,30 +725,53 @@ pub async fn add_favorite_gif(
     }
     let title = title_trimmed.to_owned();
 
-    if req.attachment_id.is_none() && gif_url.is_empty() {
+    if req.attachment_id.is_none() && raw_gif_url.is_empty() {
         return Err(AppError::new(
             ErrorCode::ValidationError,
             "either attachment_id or gif_url must be provided",
         ));
     }
 
-    if !gif_url.is_empty() {
-        let _ = validate_klipy_url(
-            &gif_url,
+    let norm_gif_url = if raw_gif_url.is_empty() {
+        String::new()
+    } else {
+        normalize_klipy_url(
+            raw_gif_url,
             &state.config.klipy_allowed_hosts,
             state.config.klipy_allow_insecure_http,
-        )?;
-    }
-    if !preview_url.is_empty() {
-        let _ = validate_klipy_url(
-            &preview_url,
+        )?
+    };
+    let norm_preview_url = if raw_preview_url.is_empty() {
+        String::new()
+    } else {
+        normalize_klipy_url(
+            raw_preview_url,
             &state.config.klipy_allowed_hosts,
             state.config.klipy_allow_insecure_http,
-        )?;
-    }
+        )?
+    };
 
-    if let Some(att_id) = req.attachment_id {
-        let _ = verify_attachment_access(&state, att_id, auth.user_id).await?;
+    let (mut content_sha256, att_src_key, att_src_url) = if let Some(att_id) = req.attachment_id {
+        let info = verify_attachment_access(&state, att_id, auth.user_id).await?;
+        (
+            Some(info.sha256_hex),
+            info.source_gif_key,
+            info.source_gif_url,
+        )
+    } else {
+        (None, None, None)
+    };
+
+    if content_sha256.is_none() && !norm_gif_url.is_empty() {
+        content_sha256 = sqlx::query_scalar::<_, String>(
+            "SELECT encode(sha256, 'hex') \
+             FROM attachments \
+             WHERE source_gif_url = $1 \
+             LIMIT 1",
+        )
+        .bind(&norm_gif_url)
+        .fetch_optional(&state.pool)
+        .await?;
     }
 
     let mut tx = state.pool.begin().await?;
@@ -940,15 +780,75 @@ pub async fn add_favorite_gif(
         .fetch_one(&mut *tx)
         .await?;
 
-    let existing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM user_favorite_gifs WHERE user_id = $1 AND gif_key = $2)",
+    let existing_key: Option<String> = sqlx::query_scalar(
+        "SELECT gif_key \
+         FROM user_favorite_gifs \
+         WHERE user_id = $1 \
+           AND ( \
+               gif_key = $2 \
+               OR ($3::UUID IS NOT NULL AND attachment_id = $3) \
+               OR ($4::TEXT IS NOT NULL AND content_sha256 = $4) \
+               OR ($5::TEXT <> '' AND gif_url = $5) \
+               OR ($6::TEXT IS NOT NULL AND gif_key = $6) \
+               OR ($7::TEXT IS NOT NULL AND gif_url = $7) \
+           ) \
+         ORDER BY (gif_url <> '') DESC, created_at DESC, gif_key ASC \
+         LIMIT 1",
     )
     .bind(auth.user_id)
     .bind(&gif_key)
-    .fetch_one(&mut *tx)
+    .bind(req.attachment_id)
+    .bind(content_sha256.as_deref())
+    .bind(&norm_gif_url)
+    .bind(att_src_key.as_deref())
+    .bind(att_src_url.as_deref())
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if !existing {
+    let width_i32 = i32::try_from(req.width).unwrap_or(0);
+    let height_i32 = i32::try_from(req.height).unwrap_or(0);
+
+    let effective_gif_url = if !norm_gif_url.is_empty() {
+        norm_gif_url.clone()
+    } else {
+        att_src_url.clone().unwrap_or_default()
+    };
+    let effective_preview_url = if !norm_preview_url.is_empty() {
+        norm_preview_url.clone()
+    } else if norm_gif_url.is_empty() && !effective_gif_url.is_empty() {
+        effective_gif_url.clone()
+    } else {
+        String::new()
+    };
+
+    let row = if let Some(existing_gif_key) = existing_key {
+        sqlx::query(
+            "UPDATE user_favorite_gifs \
+             SET title = CASE WHEN $3 <> '' AND (gif_key = $9 OR title = '') THEN $3 ELSE title END, \
+                 attachment_id = CASE WHEN gif_url <> '' OR $5 <> '' THEN NULL ELSE COALESCE(attachment_id, $4) END, \
+                 gif_url = CASE WHEN gif_url <> '' THEN gif_url ELSE $5 END, \
+                 preview_url = CASE WHEN preview_url <> '' THEN preview_url ELSE $6 END, \
+                 width = CASE WHEN $7 > 0 AND (gif_key = $9 OR width = 0) THEN $7 ELSE width END, \
+                 height = CASE WHEN $8 > 0 AND (gif_key = $9 OR height = 0) THEN $8 ELSE height END, \
+                 content_sha256 = COALESCE(content_sha256, $10), \
+                 created_at = now() \
+             WHERE user_id = $1 AND gif_key = $2 \
+             RETURNING gif_key, title, attachment_id, gif_url, preview_url, width, height, \
+                       content_sha256, created_at",
+        )
+        .bind(auth.user_id)
+        .bind(&existing_gif_key)
+        .bind(&title)
+        .bind(req.attachment_id)
+        .bind(&effective_gif_url)
+        .bind(&effective_preview_url)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(&gif_key)
+        .bind(content_sha256.as_deref())
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM user_favorite_gifs WHERE user_id = $1")
                 .bind(auth.user_id)
@@ -960,51 +860,47 @@ pub async fn add_favorite_gif(
                 "favorite GIF limit reached",
             ));
         }
-    }
 
-    let width_i32 = i32::try_from(req.width).unwrap_or(0);
-    let height_i32 = i32::try_from(req.height).unwrap_or(0);
+        let canonical_key = if gif_key.starts_with("att:") {
+            att_src_key
+                .as_deref()
+                .and_then(|k| validate_gif_key(k).ok())
+                .unwrap_or(gif_key)
+        } else {
+            gif_key
+        };
 
-    let created_at: DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO user_favorite_gifs \
-            (user_id, gif_key, title, attachment_id, gif_url, preview_url, width, height, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now()) \
-         ON CONFLICT (user_id, gif_key) DO UPDATE SET \
-            title = EXCLUDED.title, \
-            attachment_id = EXCLUDED.attachment_id, \
-            gif_url = EXCLUDED.gif_url, \
-            preview_url = EXCLUDED.preview_url, \
-            width = EXCLUDED.width, \
-            height = EXCLUDED.height, \
-            created_at = now() \
-         RETURNING created_at",
-    )
-    .bind(auth.user_id)
-    .bind(&gif_key)
-    .bind(&title)
-    .bind(req.attachment_id)
-    .bind(&gif_url)
-    .bind(&preview_url)
-    .bind(width_i32)
-    .bind(height_i32)
-    .fetch_one(&mut *tx)
-    .await?;
+        let insert_attachment_id = if effective_gif_url.is_empty() {
+            req.attachment_id
+        } else {
+            None
+        };
 
+        sqlx::query(
+            "INSERT INTO user_favorite_gifs \
+                (user_id, gif_key, title, attachment_id, gif_url, preview_url, width, height, \
+                 content_sha256, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now()) \
+             RETURNING gif_key, title, attachment_id, gif_url, preview_url, width, height, \
+                       content_sha256, created_at",
+        )
+        .bind(auth.user_id)
+        .bind(&canonical_key)
+        .bind(&title)
+        .bind(insert_attachment_id)
+        .bind(&effective_gif_url)
+        .bind(&effective_preview_url)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(content_sha256.as_deref())
+        .fetch_one(&mut *tx)
+        .await?
+    };
+
+    let dto = row_to_favorite_gif_dto(&row)?;
     tx.commit().await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(FavoriteGifDto {
-            gif_key,
-            title,
-            attachment_id: req.attachment_id,
-            gif_url,
-            preview_url,
-            width: req.width,
-            height: req.height,
-            created_at,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(dto)))
 }
 
 /// `DELETE /api/v1/gifs/favorites/{gif_key}`
@@ -1046,6 +942,11 @@ pub async fn import_gif(
         .rate_limiter
         .check_user(auth.user_id, UserRateScope::AttachmentUpload)?;
 
+    let req_gif_key = match req.gif_key.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(validate_gif_key(s)?),
+        _ => None,
+    };
+
     {
         let mut conn = state.pool.acquire().await?;
         let _membership = require_active_member(&mut conn, chat_id, auth.user_id).await?;
@@ -1068,41 +969,42 @@ pub async fn import_gif(
     let tmp_path = tmp_dir.join(format!("gif-import-{}.part", Uuid::new_v4()));
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let (raw_bytes, original_filename) = if let Some(src_id) = req.attachment_id {
-        let (src_rel_path, src_filename, src_size_bytes) =
-            verify_attachment_access(&state, src_id, auth.user_id).await?;
-        if src_size_bytes <= 0 {
+    let (raw_bytes, original_filename, source_gif_key, source_gif_url) = if let Some(src_id) =
+        req.attachment_id
+    {
+        let src_info = verify_attachment_access(&state, src_id, auth.user_id).await?;
+        if src_info.size_bytes <= 0 {
             tmp_guard.cleanup().await;
             return Err(AppError::new(
                 ErrorCode::AttachmentInvalid,
                 "source attachment is empty",
             ));
         }
-        if src_size_bytes as u64 > effective_limit {
+        if src_info.size_bytes as u64 > effective_limit {
             tmp_guard.cleanup().await;
             return Err(AppError::new(
                 ErrorCode::PayloadTooLarge,
                 "gif exceeds maximum allowed size",
             ));
         }
-        let src_full_path = state.config.storage_dir.join(&src_rel_path);
+        let src_full_path = state.config.storage_dir.join(&src_info.storage_rel_path);
         let src_file = File::open(&src_full_path).await.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                AppError::new(ErrorCode::NotFound, "source attachment file not found")
-            } else {
-                tracing::error!(error = %err, path = %src_full_path.display(), "failed to open source gif attachment");
-                AppError::new(ErrorCode::InternalError, "storage error")
-            }
-        })?;
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    AppError::new(ErrorCode::NotFound, "source attachment file not found")
+                } else {
+                    tracing::error!(error = %err, path = %src_full_path.display(), "failed to open source gif attachment");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                }
+            })?;
         let mut bytes = Vec::new();
         src_file
-            .take(effective_limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, path = %src_full_path.display(), "failed to read source gif attachment");
-                AppError::new(ErrorCode::InternalError, "storage error")
-            })?;
+                .take(effective_limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, path = %src_full_path.display(), "failed to read source gif attachment");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
         if bytes.is_empty() {
             tmp_guard.cleanup().await;
             return Err(AppError::new(
@@ -1131,8 +1033,13 @@ pub async fn import_gif(
         })?;
         drop(tmp_file);
 
-        let filename = build_gif_filename(req.title.as_deref(), &src_filename);
-        (bytes, filename)
+        let filename = build_gif_filename(req.title.as_deref(), &src_info.original_filename);
+        (
+            bytes,
+            filename,
+            src_info.source_gif_key.or(req_gif_key),
+            src_info.source_gif_url,
+        )
     } else if let Some(gif_url) = req
         .gif_url
         .as_deref()
@@ -1144,6 +1051,7 @@ pub async fn import_gif(
             &state.config.klipy_allowed_hosts,
             state.config.klipy_allow_insecure_http,
         )?;
+        let normalized_url = validated.as_str().to_owned();
 
         let mut resp = state.gifs.http.get(validated).send().await.map_err(|err| {
             tracing::warn!(error = %err, "gif import upstream request failed");
@@ -1208,7 +1116,7 @@ pub async fn import_gif(
         drop(tmp_file);
 
         let filename = build_gif_filename(req.title.as_deref(), "klipy.gif");
-        (bytes, filename)
+        (bytes, filename, req_gif_key, Some(normalized_url))
     } else {
         tmp_guard.cleanup().await;
         return Err(AppError::new(
@@ -1220,6 +1128,7 @@ pub async fn import_gif(
     let size_bytes = i64::try_from(raw_bytes.len())
         .map_err(|_| AppError::new(ErrorCode::PayloadTooLarge, "gif too large"))?;
     let sha256_bytes: Vec<u8> = Sha256::digest(&raw_bytes).to_vec();
+    let sha256_hex = hex_encode(&sha256_bytes);
 
     let permit = state
         .image_transcode_sem
@@ -1278,8 +1187,9 @@ pub async fn import_gif(
     let insert_res = sqlx::query_scalar::<_, DateTime<Utc>>(
         "INSERT INTO attachments \
             (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
-             size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
-         VALUES ($1, $2, $3, NULL, 'image', $4, 'image/gif', $5, $6, $7, $8, $9, $10, now()) \
+             size_bytes, storage_rel_path, width, height, thumbhash, sha256, \
+             source_gif_key, source_gif_url, orphan_since) \
+         VALUES ($1, $2, $3, NULL, 'image', $4, 'image/gif', $5, $6, $7, $8, $9, $10, $11, $12, now()) \
          RETURNING created_at",
     )
     .bind(attachment_id)
@@ -1292,6 +1202,8 @@ pub async fn import_gif(
     .bind(height_i32)
     .bind(validated.thumbhash.as_slice())
     .bind(&sha256_bytes)
+    .bind(source_gif_key.as_deref())
+    .bind(source_gif_url.as_deref())
     .fetch_one(&state.pool)
     .await;
 
@@ -1302,6 +1214,22 @@ pub async fn import_gif(
             return Err(err.into());
         }
     };
+
+    if let Some(ref norm_url) = source_gif_url {
+        sqlx::query(
+            "UPDATE user_favorite_gifs \
+             SET content_sha256 = $1 \
+             WHERE user_id = $2 \
+               AND content_sha256 IS NULL \
+               AND (gif_url = $3 OR ($4::TEXT IS NOT NULL AND gif_key = $4))",
+        )
+        .bind(&sha256_hex)
+        .bind(auth.user_id)
+        .bind(norm_url)
+        .bind(source_gif_key.as_deref())
+        .execute(&state.pool)
+        .await?;
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -1316,6 +1244,8 @@ pub async fn import_gif(
             width: Some(validated.width),
             height: Some(validated.height),
             thumbhash: Some(validated.thumbhash),
+            sha256: Some(sha256_hex),
+            source_gif_key,
             created_at,
         }),
     ))
@@ -1416,63 +1346,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_klipy_url_ssrf_rules() {
-        let allowed = vec!["klipy.com".to_owned()];
-
-        assert!(validate_klipy_url("https://klipy.com/a.gif", &allowed, false).is_ok());
-        assert!(
-            validate_klipy_url("https://static.klipy.com/media/cat.gif", &allowed, false).is_ok()
-        );
-        assert!(validate_klipy_url("https://CDN.KLIPY.COM/x.gif", &allowed, false).is_ok());
-
-        // Reject http when allow_insecure_http is false.
-        assert!(validate_klipy_url("http://static.klipy.com/cat.gif", &allowed, false).is_err());
-        // Allow http only when explicitly enabled.
-        assert!(validate_klipy_url("http://static.klipy.com/cat.gif", &allowed, true).is_ok());
-
-        // Reject non-allowlisted domains and suffix spoofing.
-        assert!(validate_klipy_url("https://evil.com/cat.gif", &allowed, false).is_err());
-        assert!(validate_klipy_url("https://klipy.com.evil.com/cat.gif", &allowed, false).is_err());
-        assert!(validate_klipy_url("https://notklipy.com/cat.gif", &allowed, false).is_err());
-
-        // Reject IP addresses.
-        assert!(validate_klipy_url("https://127.0.0.1/cat.gif", &allowed, false).is_err());
-        assert!(
-            validate_klipy_url("https://169.254.169.254/latest/meta-data", &allowed, false)
-                .is_err()
-        );
-        assert!(validate_klipy_url("https://[::1]/cat.gif", &allowed, false).is_err());
-
-        // Reject credentials in URL.
-        assert!(
-            validate_klipy_url("https://user@static.klipy.com/cat.gif", &allowed, false).is_err()
-        );
-        assert!(
-            validate_klipy_url(
-                "https://user:pass@static.klipy.com/cat.gif",
-                &allowed,
-                false
-            )
-            .is_err()
-        );
-
-        // Reject non-http(s) schemes.
-        assert!(validate_klipy_url("file:///etc/passwd", &allowed, true).is_err());
-        assert!(validate_klipy_url("ftp://static.klipy.com/cat.gif", &allowed, true).is_err());
-
-        // Reject non-443 ports when allow_insecure_http is false.
-        assert!(
-            validate_klipy_url("https://static.klipy.com:8443/cat.gif", &allowed, false).is_err()
-        );
-        assert!(
-            validate_klipy_url("https://static.klipy.com:443/cat.gif", &allowed, false).is_ok()
-        );
-        assert!(
-            validate_klipy_url("https://static.klipy.com:8443/cat.gif", &allowed, true).is_ok()
-        );
-    }
-
-    #[test]
     fn validate_gif_key_rejects_unsafe_values() {
         assert!(validate_gif_key("klipy:cat-1").is_ok());
         assert!(validate_gif_key("att:550e8400-e29b-41d4-a716-446655440000").is_ok());
@@ -1517,15 +1390,38 @@ mod tests {
     }
 
     #[test]
-    fn is_allowed_proxy_mime_strict_allowlist() {
-        assert!(is_allowed_proxy_mime("image/gif"));
-        assert!(is_allowed_proxy_mime("image/webp"));
-        assert!(is_allowed_proxy_mime("image/png"));
-        assert!(is_allowed_proxy_mime("image/jpeg"));
+    fn parse_klipy_gif_caps_has_next_at_max_page() {
+        let p99 = json!({
+            "data": {
+                "current_page": 99,
+                "has_next": true,
+                "data": []
+            }
+        });
+        let parsed99 = parse_klipy_gif_response(&p99, 99);
+        assert!(parsed99.has_next);
+        assert_eq!(parsed99.next_page, 100);
 
-        assert!(!is_allowed_proxy_mime("image/svg+xml"));
-        assert!(!is_allowed_proxy_mime("text/html"));
-        assert!(!is_allowed_proxy_mime("application/octet-stream"));
-        assert!(!is_allowed_proxy_mime(""));
+        let p100 = json!({
+            "data": {
+                "current_page": MAX_KLIPY_PAGE,
+                "has_next": true,
+                "data": []
+            }
+        });
+        let parsed100 = parse_klipy_gif_response(&p100, MAX_KLIPY_PAGE);
+        assert!(!parsed100.has_next);
+        assert_eq!(parsed100.next_page, MAX_KLIPY_PAGE);
+
+        let p105 = json!({
+            "data": {
+                "current_page": 105,
+                "has_next": true,
+                "data": []
+            }
+        });
+        let parsed105 = parse_klipy_gif_response(&p105, MAX_KLIPY_PAGE);
+        assert!(!parsed105.has_next);
+        assert_eq!(parsed105.next_page, 105);
     }
 }
