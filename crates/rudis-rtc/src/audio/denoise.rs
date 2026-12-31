@@ -220,6 +220,8 @@ enum FeInitState {
 struct FeGlobal {
     state: FeInitState,
     active_owner_id: u64,
+    #[cfg(test)]
+    reset_count: u64,
 }
 
 #[cfg(all(feature = "worker", has_fast_enhancer))]
@@ -228,21 +230,14 @@ impl FeGlobal {
         Self {
             state: FeInitState::Uninit,
             active_owner_id: 0,
+            #[cfg(test)]
+            reset_count: 0,
         }
     }
 
-    fn ensure_ready(&mut self, owner_id: u64) -> bool {
+    fn ensure_initialized(&mut self) -> bool {
         match self.state {
-            FeInitState::Ready => {
-                if self.active_owner_id != owner_id {
-                    // SAFETY: protected by global `FE_GLOBAL` mutex; engine is initialized.
-                    unsafe {
-                        ffi::fe_reset();
-                    }
-                    self.active_owner_id = owner_id;
-                }
-                true
-            }
+            FeInitState::Ready => true,
             FeInitState::Failed => false,
             FeInitState::Uninit => {
                 let Ok(size) = core::ffi::c_int::try_from(ffi::FE_WEIGHTS_Q8.0.len()) else {
@@ -255,7 +250,6 @@ impl FeGlobal {
                 let rc = unsafe { ffi::fe_init(ffi::FE_WEIGHTS_Q8.0.as_ptr().cast(), size) };
                 if rc == 0 {
                     self.state = FeInitState::Ready;
-                    self.active_owner_id = owner_id;
                     true
                 } else {
                     tracing::warn!(
@@ -270,11 +264,35 @@ impl FeGlobal {
         }
     }
 
+    fn claim_owner(&mut self, owner_id: u64) -> bool {
+        if !self.ensure_initialized() {
+            return false;
+        }
+        if self.active_owner_id != owner_id {
+            if self.active_owner_id != 0 {
+                // SAFETY: protected by global `FE_GLOBAL` mutex; engine is initialized.
+                unsafe {
+                    ffi::fe_reset();
+                }
+                #[cfg(test)]
+                {
+                    self.reset_count += 1;
+                }
+            }
+            self.active_owner_id = owner_id;
+        }
+        true
+    }
+
     fn reset_if_owner(&mut self, owner_id: u64) {
         if self.state == FeInitState::Ready && self.active_owner_id == owner_id {
             // SAFETY: protected by `FE_GLOBAL` mutex; engine is initialized.
             unsafe {
                 ffi::fe_reset();
+            }
+            #[cfg(test)]
+            {
+                self.reset_count += 1;
             }
         }
     }
@@ -318,12 +336,12 @@ impl FastEnhancerAdapter {
         }
     }
 
-    fn ensure_ready(&self) -> bool {
+    fn prepare(&self) -> bool {
         let mut global = match FE_GLOBAL.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        global.ensure_ready(self.owner_id)
+        global.ensure_initialized()
     }
 
     fn reset(&mut self) {
@@ -343,7 +361,7 @@ impl FastEnhancerAdapter {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if !global.ensure_ready(self.owner_id) {
+        if !global.claim_owner(self.owner_id) {
             return;
         }
 
@@ -453,9 +471,12 @@ impl VoiceNoiseSuppressor {
         self.adapter.reset();
     }
 
-    /// Eagerly initializes and warms up the neural engine (when in neural mode) before the
-    /// first audio frame arrives so warmup does not stall the capture path and
+    /// Eagerly initializes and warms up the global neural engine (when in neural mode) before
+    /// the first audio frame arrives so warmup does not stall the capture path and
     /// [`fast_enhancer_available`] reflects actual CPU support before frame 0.
+    ///
+    /// Does not claim global engine ownership or reset another active adapter's streaming state;
+    /// ownership transfer happens only when [`Self::process_10ms`] runs.
     ///
     /// Returns `true` if neural denoising is active and ready.
     pub fn prepare(&mut self) -> bool {
@@ -464,7 +485,7 @@ impl VoiceNoiseSuppressor {
             if !self.mode.uses_neural() {
                 return false;
             }
-            self.adapter.ensure_ready()
+            self.adapter.prepare()
         }
         #[cfg(not(all(feature = "worker", has_fast_enhancer)))]
         {
@@ -588,8 +609,12 @@ mod tests {
     }
 
     #[cfg(all(feature = "worker", has_fast_enhancer))]
+    static FE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(all(feature = "worker", has_fast_enhancer))]
     #[test]
     fn fast_enhancer_reduces_stationary_noise_and_preserves_stability() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fn frame_rms(frame: &[i16; FRAME_SAMPLES_10MS]) -> f64 {
             let sum_sq: f64 = frame
                 .iter()
@@ -663,6 +688,63 @@ mod tests {
             // Without AVX2/FMA/F16C, FastEnhancer must fall back cleanly to WebRTC APM NS
             // and leave the frame untouched as a no-op.
             assert!((avg_out - avg_in).abs() < 1e-6);
+        }
+    }
+
+    #[cfg(all(feature = "worker", has_fast_enhancer))]
+    #[test]
+    fn prepare_from_second_adapter_preserves_active_owner_and_state() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let supported = host_supports_fast_enhancer();
+
+        let mut adapter_a = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        assert_eq!(adapter_a.prepare(), supported);
+        assert_eq!(fast_enhancer_available(), supported);
+
+        let mut frame = [600_i16; FRAME_SAMPLES_10MS];
+        for _ in 0..5 {
+            adapter_a.process_10ms(&mut frame);
+        }
+
+        let (owner_after_a, resets_before_b_prepare) = {
+            let global = FE_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            (global.active_owner_id, global.reset_count)
+        };
+        if supported {
+            assert_eq!(owner_after_a, adapter_a.adapter.owner_id);
+        } else {
+            assert_eq!(owner_after_a, 0);
+        }
+
+        // Simulate a failed microphone switch: a second adapter calls `prepare()` without
+        // ever processing a frame. It must NOT steal ownership or reset the active engine.
+        let mut adapter_b = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        assert_eq!(adapter_b.prepare(), supported);
+        {
+            let global = FE_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(global.active_owner_id, owner_after_a);
+            assert_eq!(global.reset_count, resets_before_b_prepare);
+        }
+
+        // Adapter A continues processing without triggering a return-of-ownership reset.
+        adapter_a.process_10ms(&mut frame);
+        {
+            let global = FE_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(global.active_owner_id, owner_after_a);
+            assert_eq!(global.reset_count, resets_before_b_prepare);
+        }
+
+        // Once adapter B actually processes a frame, ownership transfers and engine resets.
+        adapter_b.process_10ms(&mut frame);
+        {
+            let global = FE_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            if supported {
+                assert_eq!(global.active_owner_id, adapter_b.adapter.owner_id);
+                assert_eq!(global.reset_count, resets_before_b_prepare + 1);
+            } else {
+                assert_eq!(global.active_owner_id, 0);
+                assert_eq!(global.reset_count, resets_before_b_prepare);
+            }
         }
     }
 }

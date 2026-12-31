@@ -474,14 +474,29 @@ struct CaptureLoopState {
 }
 
 impl CaptureLoopState {
-    fn new(audio_state: &SharedAudioState) -> Self {
+    fn prepare_noise_suppressor(audio_state: &SharedAudioState) -> VoiceNoiseSuppressor {
         let vp = audio_state.voice_processing();
         let mut noise_suppressor = VoiceNoiseSuppressor::new(vp.noise_mode);
-        // Eagerly initialize and warm up FastEnhancer before microphone capture starts so
-        // 128-frame warmup never stalls frame 0 and `effective_apm_noise_suppression()`
-        // reflects actual CPU support (AVX2/FMA/F16C) from frame 0.
+        // Eagerly initialize and warm up FastEnhancer before activation so 128-frame warmup
+        // never stalls frame 0 and `effective_apm_noise_suppression()` reflects actual CPU
+        // support (AVX2/FMA/F16C). `prepare()` only initializes the global engine and does not
+        // claim ownership or reset an active capture thread's streaming state.
         if vp.uses_neural() {
             let _ = noise_suppressor.prepare();
+        }
+        noise_suppressor
+    }
+
+    fn from_prepared(
+        audio_state: &SharedAudioState,
+        mut noise_suppressor: VoiceNoiseSuppressor,
+    ) -> Self {
+        let vp = audio_state.voice_processing();
+        if noise_suppressor.mode() != vp.noise_mode {
+            noise_suppressor.set_mode(vp.noise_mode);
+            if vp.uses_neural() {
+                let _ = noise_suppressor.prepare();
+            }
         }
         let effective_apm_ns = vp.effective_apm_noise_suppression();
         let applied_vp = audio_state.apm_applied_vp();
@@ -512,6 +527,12 @@ impl CaptureLoopState {
             last_effective_apm_ns: effective_apm_ns,
             aec_delay,
         }
+    }
+
+    #[cfg(test)]
+    fn new(audio_state: &SharedAudioState) -> Self {
+        let noise_suppressor = Self::prepare_noise_suppressor(audio_state);
+        Self::from_prepared(audio_state, noise_suppressor)
     }
 }
 
@@ -712,13 +733,15 @@ pub(super) fn spawn_audio_capture_thread(
         .name("rudis-worker-audio-in".to_string())
         .spawn(move || {
             let mut frame_10ms = [0_i16; FRAME_SAMPLES_10MS];
-            let mut loop_state = CaptureLoopState::new(&audio_state);
 
             if device_id.as_deref() == Some(SYNTHETIC_AUDIO_INPUT_ID) {
+                let noise_suppressor = CaptureLoopState::prepare_noise_suppressor(&audio_state);
                 let _ = ready_tx.send(Ok(()));
                 if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {}) {
                     return;
                 }
+                let mut loop_state =
+                    CaptureLoopState::from_prepared(&audio_state, noise_suppressor);
                 let mut phase = 0.0_f64;
                 let mut next_tick = Instant::now();
                 while !stop_for_thread.load(Ordering::Acquire) {
@@ -762,6 +785,7 @@ pub(super) fn spawn_audio_capture_thread(
                     return;
                 }
             };
+            let noise_suppressor = CaptureLoopState::prepare_noise_suppressor(&audio_state);
             let _ = ready_tx.send(Ok(()));
 
             if !wait_for_activation(&activate_flag, &stop_for_thread, &wake_for_thread, || {
@@ -770,6 +794,7 @@ pub(super) fn spawn_audio_capture_thread(
                 drop(stream);
                 return;
             }
+            let mut loop_state = CaptureLoopState::from_prepared(&audio_state, noise_suppressor);
             stream.clear_pending();
 
             while !stop_for_thread.load(Ordering::Acquire) {
