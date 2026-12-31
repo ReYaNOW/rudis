@@ -8,6 +8,8 @@
 mod audio_io;
 #[path = "media_worker/screen_share.rs"]
 mod screen_share;
+#[path = "media_worker/screen_share_remote.rs"]
+mod screen_share_remote;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
@@ -58,9 +60,12 @@ use self::audio_io::{
     open_initial_playout_thread, pump_remote_audio_stream, spawn_audio_capture_thread,
 };
 use self::screen_share::{
-    RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, RepublishAction,
-    ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, parse_peer_uuid,
-    parse_screen_track_nominal_fps, prepare_remote_rgba_for_shm, probe_hw_h264_encoder,
+    RepublishAction, ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome,
+    parse_screen_track_nominal_fps, probe_hw_h264_encoder,
+};
+use self::screen_share_remote::{
+    RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, parse_peer_uuid,
+    prepare_remote_rgba_for_shm,
 };
 
 const MAX_MIXER_BUFFER_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 2;
