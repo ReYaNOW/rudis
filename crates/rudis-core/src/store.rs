@@ -36,10 +36,10 @@ pub use crate::picker_cache::{
 
 /// Default per-account disk budget for [`AttachmentCache`] (256 MiB).
 pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-/// In-memory budget for decoded full-resolution images (64 MiB).
-pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// In-memory budget for decoded full-resolution images (128 MiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of simultaneously cached decoded images.
-pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
+pub const MAX_DECODED_IMAGE_COUNT: usize = 32;
 /// Maximum number of simultaneously cached GIF picker preview states (Level 1 compact cap).
 pub const MAX_GIF_PREVIEW_COUNT: usize = MAX_GIF_COMPACT_COUNT;
 /// Maximum number of cached link previews retained in memory.
@@ -373,10 +373,38 @@ impl AttachmentCache {
     }
 }
 
-/// Bounded in-memory LRU cache for decoded full-resolution images (≤ 64 MiB and ≤ 16 entries).
+#[derive(Clone, Debug)]
+struct DecodedImageEntry {
+    image: Arc<DecodedRgba>,
+    last_access: u64,
+    /// `true` when an animated image was degraded to its static first frame under memory pressure.
+    degraded: bool,
+}
+
+fn static_first_frame(image: &DecodedRgba) -> DecodedRgba {
+    let rgba = if !image.rgba.is_empty() {
+        image.rgba.clone()
+    } else if let Some(first) = image.frames.first() {
+        first.rgba.clone()
+    } else {
+        Vec::new()
+    };
+    DecodedRgba {
+        w: image.w,
+        h: image.h,
+        has_alpha: image.has_alpha,
+        rgba,
+        frames: Vec::new(),
+    }
+}
+
+/// Bounded in-memory LRU cache for decoded full-resolution images (≤ 128 MiB and ≤ 32 entries).
+///
+/// Under memory pressure, animated GIFs are first degraded to their crisp static first frame
+/// (freeing ~95% of RAM without reverting to blurred ThumbHash) before any entry is fully evicted.
 #[derive(Clone, Debug)]
 struct DecodedImageLru {
-    entries: HashMap<Uuid, (Arc<DecodedRgba>, u64)>,
+    entries: HashMap<Uuid, DecodedImageEntry>,
     total_bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -397,29 +425,73 @@ impl Default for DecodedImageLru {
 
 impl DecodedImageLru {
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
+        let (image, degraded) = if image.approx_bytes() > self.max_bytes {
+            if image.is_animated() {
+                let first_only = Arc::new(static_first_frame(&image));
+                if first_only.approx_bytes() > self.max_bytes {
+                    return;
+                }
+                (first_only, true)
+            } else {
+                return;
+            }
+        } else {
+            (image, false)
+        };
         let size = image.approx_bytes();
-        if size > self.max_bytes {
-            return;
-        }
-        if let Some((prev, _)) = self.entries.remove(&attachment_id) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes());
+        if let Some(prev) = self.entries.remove(&attachment_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.image.approx_bytes());
         }
         self.clock = self.clock.saturating_add(1);
-        self.entries.insert(attachment_id, (image, self.clock));
+        self.entries.insert(
+            attachment_id,
+            DecodedImageEntry {
+                image,
+                last_access: self.clock,
+                degraded,
+            },
+        );
         self.total_bytes = self.total_bytes.saturating_add(size);
 
+        // Phase A: under memory pressure, degrade oldest animated GIFs to static frame 0 first.
+        while self.total_bytes > self.max_bytes {
+            let oldest_animated = self
+                .entries
+                .iter()
+                .filter(|(id, entry)| **id != attachment_id && entry.image.is_animated())
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(id, _)| *id);
+            let Some(degrade_id) = oldest_animated else {
+                break;
+            };
+            if let Some(entry) = self.entries.get_mut(&degrade_id) {
+                let prev_bytes = entry.image.approx_bytes();
+                let static_img = Arc::new(static_first_frame(&entry.image));
+                let next_bytes = static_img.approx_bytes();
+                entry.image = static_img;
+                entry.degraded = true;
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(next_bytes);
+            }
+        }
+
+        // Phase B: if entry count or static memory still exceeds budget, evict oldest entries.
         while self.entries.len() > self.max_count || self.total_bytes > self.max_bytes {
             let oldest = self
                 .entries
                 .iter()
                 .filter(|(id, _)| **id != attachment_id)
-                .min_by_key(|(_, (_, tick))| *tick)
+                .min_by_key(|(_, entry)| entry.last_access)
                 .map(|(id, _)| *id);
             let Some(evict_id) = oldest else {
                 break;
             };
-            if let Some((removed, _)) = self.entries.remove(&evict_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes());
+            if let Some(removed) = self.entries.remove(&evict_id) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.image.approx_bytes());
             }
         }
     }
@@ -427,10 +499,20 @@ impl DecodedImageLru {
     fn get(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
         self.clock = self.clock.saturating_add(1);
         let tick = self.clock;
-        self.entries.get_mut(&attachment_id).map(|(img, access)| {
-            *access = tick;
-            Arc::clone(img)
+        self.entries.get_mut(&attachment_id).map(|entry| {
+            entry.last_access = tick;
+            Arc::clone(&entry.image)
         })
+    }
+
+    fn contains(&self, attachment_id: Uuid) -> bool {
+        self.entries.contains_key(&attachment_id)
+    }
+
+    fn has_full(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| !entry.degraded)
     }
 
     fn clear(&mut self) {
@@ -441,7 +523,7 @@ impl DecodedImageLru {
     fn as_map(&self) -> HashMap<Uuid, Arc<DecodedRgba>> {
         self.entries
             .iter()
-            .map(|(&id, (img, _))| (id, Arc::clone(img)))
+            .map(|(&id, entry)| (id, Arc::clone(&entry.image)))
             .collect()
     }
 }
@@ -932,7 +1014,7 @@ impl AppState {
         }
     }
 
-    /// Inserts a decoded image into the bounded in-memory LRU (≤ 64 MiB / 16 images).
+    /// Inserts a decoded image into the bounded in-memory LRU (≤ 128 MiB / 32 images).
     pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
         self.decoded_images.insert(attachment_id, image);
         self.bump_revision();
@@ -941,6 +1023,18 @@ impl AppState {
     /// Looks up a decoded image in the in-memory LRU, updating its recency.
     pub fn get_decoded_image(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
         self.decoded_images.get(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is present in the decoded image cache (full or degraded).
+    #[must_use]
+    pub(crate) fn has_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.contains(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is present in the decoded image cache and NOT degraded.
+    #[must_use]
+    pub(crate) fn has_full_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.has_full(attachment_id)
     }
 
     /// Returns the number of cached decoded images.
@@ -1053,7 +1147,13 @@ impl AppState {
     pub fn apply_ws_sync_event(&mut self, event: WsSyncEvent) {
         match event {
             WsSyncEvent::StateChanged(ws_state) => {
+                let reconnected = ws_state == WsConnectionState::Connected
+                    && self.ws_state != WsConnectionState::Connected;
                 self.ws_state = ws_state;
+                if reconnected {
+                    self.attachment_states
+                        .retain(|_, st| !matches!(st, AttachmentLoadState::Failed(_)));
+                }
                 self.bump_revision();
             }
             WsSyncEvent::HelloAck {

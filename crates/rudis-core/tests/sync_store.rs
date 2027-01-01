@@ -776,11 +776,43 @@ async fn attachment_lru_evicts_over_256mib_budget() {
     };
     anim_state.cache_decoded_image(first_id, make_anim());
     assert_eq!(anim_state.decoded_image_count(), 1);
-    // Second animated image pushes total approx_bytes over MAX_DECODED_IMAGE_BYTES, evicting first.
+    // Second animated image pushes total approx_bytes over MAX_DECODED_IMAGE_BYTES:
+    // oldest animated entry degrades to static frame 0 instead of dropping to blurhash.
     anim_state.cache_decoded_image(second_id, make_anim());
-    assert_eq!(anim_state.decoded_image_count(), 1);
-    assert!(anim_state.get_decoded_image(first_id).is_none());
-    assert!(anim_state.get_decoded_image(second_id).is_some());
+    assert_eq!(anim_state.decoded_image_count(), 2);
+    let degraded_first = anim_state
+        .get_decoded_image(first_id)
+        .expect("degraded first frame must remain cached");
+    assert!(
+        !degraded_first.is_animated(),
+        "first GIF must be degraded to static frame 0 under memory pressure"
+    );
+    assert!(
+        anim_state
+            .get_decoded_image(second_id)
+            .is_some_and(|img| img.is_animated()),
+        "newest GIF must remain animated"
+    );
+
+    // Static images exceeding MAX_DECODED_IMAGE_BYTES still fully evict oldest entries.
+    let mut static_state = AppState::new();
+    let static_size = (MAX_DECODED_IMAGE_BYTES / 3) * 2;
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+    let make_static = || {
+        Arc::new(DecodedRgba {
+            w: 1,
+            h: 1,
+            has_alpha: false,
+            rgba: vec![0u8; static_size],
+            frames: Vec::new(),
+        })
+    };
+    static_state.cache_decoded_image(s1, make_static());
+    static_state.cache_decoded_image(s2, make_static());
+    assert_eq!(static_state.decoded_image_count(), 1);
+    assert!(static_state.get_decoded_image(s1).is_none());
+    assert!(static_state.get_decoded_image(s2).is_some());
 }
 
 // ---------------------------------------------------------------------------

@@ -504,6 +504,14 @@ struct TelemetryFlushOutcome {
     result: Result<(), (String, bool)>,
 }
 
+const MAX_CONCURRENT_IMAGE_PREVIEWS: usize = 6;
+
+struct ImagePreviewOutcome {
+    session_epoch: u64,
+    attachment_id: Uuid,
+    result: Result<(Arc<rudis_media::DecodedRgba>, Option<String>), String>,
+}
+
 struct DiagnosticReportOutcome {
     session_epoch: u64,
     result: Result<i64, String>,
@@ -567,6 +575,10 @@ struct CoreWorker {
     remote_audio_queue: RemoteAudioControlQueue,
     remote_audio_tx: mpsc::UnboundedSender<RemoteAudioControlResult>,
     remote_audio_rx: mpsc::UnboundedReceiver<RemoteAudioControlResult>,
+    image_preview_sem: Arc<tokio::sync::Semaphore>,
+    in_flight_image_previews: HashSet<Uuid>,
+    image_preview_tx: mpsc::UnboundedSender<ImagePreviewOutcome>,
+    image_preview_rx: mpsc::UnboundedReceiver<ImagePreviewOutcome>,
 }
 
 impl CoreWorker {
@@ -576,6 +588,7 @@ impl CoreWorker {
         let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
         let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
         let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
+        let (image_preview_tx, image_preview_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let retry_base_delay = *deps
@@ -642,6 +655,10 @@ impl CoreWorker {
             remote_audio_queue: RemoteAudioControlQueue::default(),
             remote_audio_tx,
             remote_audio_rx,
+            image_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS)),
+            in_flight_image_previews: HashSet::new(),
+            image_preview_tx,
+            image_preview_rx,
         }
     }
 
@@ -649,6 +666,9 @@ impl CoreWorker {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
+        self.in_flight_image_previews.clear();
+        self.image_preview_sem =
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS));
     }
 
     fn save_telemetry_for_active_scope(&self) {
@@ -760,6 +780,13 @@ impl CoreWorker {
                 maybe_picker_ev = self.picker.bg_rx.recv() => {
                     if let Some(ev) = maybe_picker_ev {
                         self.handle_picker_bg_event(ev).await;
+                    }
+                }
+                maybe_img_preview = self.image_preview_rx.recv() => {
+                    if let Some(outcome) = maybe_img_preview
+                        && outcome.session_epoch == self.session_epoch
+                    {
+                        self.handle_image_preview_outcome(outcome);
                     }
                 }
                 maybe_tokens = self.token_refresh_rx.recv() => {
@@ -2542,31 +2569,18 @@ impl CoreWorker {
         }
     }
 
-    async fn load_attachment(
+    async fn download_attachment_to_disk(
         &mut self,
         http: &HttpClient,
         attachment_id: Uuid,
         save_path: Option<String>,
-        decode_preview: bool,
     ) {
-        if decode_preview && self.state.get_decoded_image(attachment_id).is_some() {
-            return;
-        }
         self.state.attachment_states.insert(
             attachment_id,
             AttachmentLoadState::Loading { progress_pct: None },
         );
         self.commit();
         let next = match self.fetch_attachment_bytes(http, attachment_id).await {
-            Ok((bytes, stored)) if decode_preview => {
-                match AttachmentCache::decode_image_background(bytes).await {
-                    Ok(decoded) => {
-                        self.state.cache_decoded_image(attachment_id, decoded);
-                        AttachmentLoadState::Ready { local_path: stored }
-                    }
-                    Err(err) => AttachmentLoadState::Failed(err.to_string()),
-                }
-            }
             Ok((bytes, stored)) => match save_path {
                 Some(rel_path) => match self.storage.write_file(&rel_path, &bytes) {
                     Ok(()) => AttachmentLoadState::Ready {
@@ -2579,6 +2593,108 @@ impl CoreWorker {
             Err(err) => AttachmentLoadState::Failed(err.to_string()),
         };
         self.state.attachment_states.insert(attachment_id, next);
+        self.commit();
+    }
+
+    fn spawn_request_image_preview(&mut self, http: HttpClient, attachment_id: Uuid) {
+        if self.state.has_full_decoded_image(attachment_id) {
+            let _ = self.state.get_decoded_image(attachment_id);
+            return;
+        }
+        if !self.in_flight_image_previews.insert(attachment_id) {
+            return;
+        }
+        if !self.state.has_decoded_image(attachment_id) {
+            self.state.attachment_states.insert(
+                attachment_id,
+                AttachmentLoadState::Loading { progress_pct: None },
+            );
+            self.commit();
+        }
+
+        let tx = self.image_preview_tx.clone();
+        let sem = Arc::clone(&self.image_preview_sem);
+        let session_epoch = self.session_epoch;
+        let attachment_cache = self.state.attachment_cache.clone();
+
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx.send(ImagePreviewOutcome {
+                    session_epoch,
+                    attachment_id,
+                    result: Err("image preview cancelled".to_string()),
+                });
+                return;
+            };
+            let cached = if let Some(cache) = attachment_cache.clone() {
+                let rel_path = cache.rel_path_for(attachment_id);
+                match tokio::task::spawn_blocking(move || cache.get(attachment_id)).await {
+                    Ok(Ok(Some(bytes))) => Some((bytes, Some(rel_path))),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let fetched = if let Some(hit) = cached {
+                Ok(hit)
+            } else {
+                match http.download_attachment(attachment_id).await {
+                    Ok(bytes) => {
+                        let stored = if let Some(cache) = attachment_cache {
+                            cache
+                                .put_background(attachment_id, bytes.clone())
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        Ok((bytes, stored))
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+
+            let result = match fetched {
+                Ok((bytes, stored)) => {
+                    match AttachmentCache::decode_image_background(bytes).await {
+                        Ok(decoded) => Ok((decoded, stored)),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            let _ = tx.send(ImagePreviewOutcome {
+                session_epoch,
+                attachment_id,
+                result,
+            });
+        });
+    }
+
+    fn handle_image_preview_outcome(&mut self, outcome: ImagePreviewOutcome) {
+        self.in_flight_image_previews.remove(&outcome.attachment_id);
+        if self.http.is_none() {
+            return;
+        }
+        match outcome.result {
+            Ok((decoded, stored)) => {
+                self.state
+                    .cache_decoded_image(outcome.attachment_id, decoded);
+                self.state.attachment_states.insert(
+                    outcome.attachment_id,
+                    AttachmentLoadState::Ready { local_path: stored },
+                );
+            }
+            Err(err) => {
+                if !self.state.has_decoded_image(outcome.attachment_id) {
+                    self.state
+                        .attachment_states
+                        .insert(outcome.attachment_id, AttachmentLoadState::Failed(err));
+                }
+            }
+        }
         self.commit();
     }
 
@@ -2930,6 +3046,18 @@ impl CoreWorker {
                     self.state.selected_chat_id = chat_id;
                     self.state.search_results.clear();
                     self.state.around_seq = None;
+                    if let Some(id) = chat_id
+                        && let Some(msgs) = self.state.messages_by_chat.get(&id)
+                    {
+                        let att_ids: HashSet<Uuid> = msgs
+                            .iter()
+                            .flat_map(|m| m.attachments.iter().map(|a| a.id))
+                            .collect();
+                        self.state.attachment_states.retain(|att_id, st| {
+                            !(att_ids.contains(att_id)
+                                && matches!(st, AttachmentLoadState::Failed(_)))
+                        });
+                    }
                     self.commit();
                 }
                 if let Some(id) = chat_id
@@ -3611,11 +3739,11 @@ impl CoreWorker {
                 attachment_id,
                 save_path,
             } => {
-                self.load_attachment(&http, attachment_id, save_path, false)
+                self.download_attachment_to_disk(&http, attachment_id, save_path)
                     .await
             }
             CoreCommand::RequestImagePreview { attachment_id } => {
-                self.load_attachment(&http, attachment_id, None, true).await;
+                self.spawn_request_image_preview(http, attachment_id);
             }
             CoreCommand::LoadGifTrending => {
                 self.spawn_gif_catalog(http, String::new());

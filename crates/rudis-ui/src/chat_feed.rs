@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rudis_core::ui_contract::{
-    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand,
+    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand, WsConnectionState,
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
@@ -70,6 +70,16 @@ const MESSAGE_GAP_GROUPED_DP: f32 = 3.0;
 const MESSAGE_GAP_NEW_GROUP_DP: f32 = 14.0;
 const OVERSCAN_DP: f32 = 220.0;
 const UI_TEX_BASE: u32 = 0x4000_0000;
+const FALLBACK_RECENT_IMAGE_PREVIEW_LIMIT: usize = 12;
+const MAX_VISIBLE_IMAGE_PREVIEW_WINDOW: usize = 24;
+const MAX_MISSING_PREVIEW_ATTEMPTS_PER_VIEW: u8 = 2;
+const MAX_STATIC_GIF_PROMOTE_ATTEMPTS_PER_VIEW: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingPreviewReq {
+    Missing,
+    PromoteStatic,
+}
 
 /// Side-effect outcomes emitted by [`ChatFeedState`] for [`crate::UiApp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +275,13 @@ pub struct ChatFeedState {
     gif_anims: HashMap<Uuid, GifAnimState>,
     visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
-    requested_attachments: HashSet<Uuid>,
+    requested_attachments: HashMap<Uuid, PendingPreviewReq>,
+    seen_loading_attachments: HashSet<Uuid>,
+    attachment_load_attempts: HashMap<Uuid, u8>,
+    acknowledged_failed_attachments: HashSet<Uuid>,
+    last_viewport_attachments: HashSet<Uuid>,
+    last_ws_state: Option<WsConnectionState>,
+    last_scale: f32,
     requested_preview_urls: HashSet<String>,
     in_flight_uploads: usize,
     last_seen_pending_uploads: usize,
@@ -334,7 +350,13 @@ impl ChatFeedState {
             gif_anims: HashMap::new(),
             visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
-            requested_attachments: HashSet::new(),
+            requested_attachments: HashMap::new(),
+            seen_loading_attachments: HashSet::new(),
+            attachment_load_attempts: HashMap::new(),
+            acknowledged_failed_attachments: HashSet::new(),
+            last_viewport_attachments: HashSet::new(),
+            last_ws_state: None,
+            last_scale: 1.0,
             requested_preview_urls: HashSet::new(),
             in_flight_uploads: 0,
             last_seen_pending_uploads: 0,
@@ -678,6 +700,11 @@ impl ChatFeedState {
         let prev_first_id = self.last_window_first_id;
         let prev_last_id = self.last_window_last_id;
         let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
+        let ws_reconnected = snapshot.ws_state == WsConnectionState::Connected
+            && self
+                .last_ws_state
+                .is_some_and(|prev| prev != WsConnectionState::Connected);
+        self.last_ws_state = Some(snapshot.ws_state);
         if chat_changed {
             self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
@@ -699,8 +726,15 @@ impl ChatFeedState {
             self.text_selection = None;
             self.prev_text_blocks.clear();
             self.cached_heights.clear();
+            self.y_offsets.clear();
+            self.msg_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
+            self.requested_attachments.clear();
+            self.seen_loading_attachments.clear();
+            self.attachment_load_attempts.clear();
+            self.acknowledged_failed_attachments.clear();
+            self.last_viewport_attachments.clear();
             self.requested_preview_urls.clear();
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
@@ -747,6 +781,18 @@ impl ChatFeedState {
                 self.in_flight_uploads = self.in_flight_uploads.saturating_sub(delta);
             }
             self.prune_evicted_decoded_textures(snapshot);
+            if ws_reconnected {
+                self.acknowledged_failed_attachments.clear();
+                self.attachment_load_attempts.clear();
+                self.requested_attachments.retain(|att_id, _| {
+                    matches!(
+                        snapshot.attachment_states.get(att_id),
+                        Some(AttachmentLoadState::Loading { .. })
+                    )
+                });
+                self.seen_loading_attachments
+                    .retain(|att_id| self.requested_attachments.contains_key(att_id));
+            }
             if self.requested_preview_urls.len() > 512 {
                 self.requested_preview_urls.clear();
             }
@@ -865,26 +911,8 @@ impl ChatFeedState {
                 }
             }
         }
-        let recent_imgs = snapshot
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
-            .flat_map(|m| m.attachments.iter().rev())
-            .filter(|a| a.kind == AttachmentKind::Image && a.mime_type.starts_with("image/"))
-            .take(20);
-        for att in recent_imgs {
-            let st = snapshot.attachment_states.get(&att.id);
-            let idle = st.is_none() || st == Some(&AttachmentLoadState::Idle);
-            if idle
-                && !snapshot.decoded_images.contains_key(&att.id)
-                && self.requested_attachments.insert(att.id)
-            {
-                let attachment_id = att.id;
-                self.pending_commands
-                    .push(CoreCommand::RequestImagePreview { attachment_id });
-            }
-        }
+        self.reconcile_requested_attachments(snapshot);
+        self.enqueue_visible_image_previews(snapshot, chat_id, None);
         let mut preview_urls = Vec::new();
         for msg in snapshot
             .messages
@@ -957,6 +985,11 @@ impl ChatFeedState {
         self.gif_anims.clear();
         self.visible_animated_gifs.clear();
         self.requested_attachments.clear();
+        self.seen_loading_attachments.clear();
+        self.attachment_load_attempts.clear();
+        self.acknowledged_failed_attachments.clear();
+        self.last_viewport_attachments.clear();
+        self.last_ws_state = None;
         self.requested_preview_urls.clear();
         self.pending_commands.clear();
         self.scroll.set_offset_dp(0.0, 1.0);
@@ -985,8 +1018,198 @@ impl ChatFeedState {
                 false
             }
         });
-        self.gif_anims
-            .retain(|att_id, _| snapshot.decoded_images.contains_key(att_id));
+        self.gif_anims.retain(|att_id, _| {
+            snapshot
+                .decoded_images
+                .get(att_id)
+                .is_some_and(|decoded| decoded.is_animated())
+        });
+    }
+
+    fn reconcile_requested_attachments(&mut self, snapshot: &AppStateSnapshot) {
+        self.acknowledged_failed_attachments
+            .retain(|att_id| !snapshot.decoded_images.contains_key(att_id));
+
+        let mut completed = Vec::new();
+        for (&att_id, &kind) in &self.requested_attachments {
+            let st = snapshot.attachment_states.get(&att_id);
+            let dec = snapshot.decoded_images.get(&att_id);
+            if matches!(st, Some(AttachmentLoadState::Loading { .. })) {
+                self.seen_loading_attachments.insert(att_id);
+                continue;
+            }
+            match kind {
+                PendingPreviewReq::Missing => {
+                    if dec.is_some() {
+                        self.seen_loading_attachments.remove(&att_id);
+                        completed.push(att_id);
+                    } else if matches!(st, Some(AttachmentLoadState::Failed(_))) {
+                        let saw_loading = self.seen_loading_attachments.remove(&att_id);
+                        if saw_loading || !self.acknowledged_failed_attachments.contains(&att_id) {
+                            self.acknowledged_failed_attachments.insert(att_id);
+                            completed.push(att_id);
+                        }
+                    } else if self.seen_loading_attachments.remove(&att_id) {
+                        completed.push(att_id);
+                    }
+                }
+                PendingPreviewReq::PromoteStatic => {
+                    if dec.is_none()
+                        || dec.is_some_and(|d| d.is_animated())
+                        || self.seen_loading_attachments.remove(&att_id)
+                    {
+                        completed.push(att_id);
+                    }
+                }
+            }
+        }
+        for att_id in completed {
+            self.requested_attachments.remove(&att_id);
+        }
+    }
+
+    fn enqueue_visible_image_previews(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        chat_id: Uuid,
+        explicit_range: Option<std::ops::RangeInclusive<usize>>,
+    ) {
+        // Collect candidate image attachments in oldest-to-newest order so that newest
+        // visible images are cached last and retain highest LRU recency.
+        let mut candidates: Vec<&AttachmentDto> = Vec::new();
+        let range_opt = explicit_range.or_else(|| {
+            if self.layout.feed_viewport_rect.h > 0.0
+                && !self.y_offsets.is_empty()
+                && self.pending_prepend_anchor.is_none()
+                && !self.pending_scroll_to_bottom
+                && self.pending_jump_seq.is_none()
+                && self.pending_scroll_to_message.is_none()
+                && (self.y_offsets.len() == snapshot.messages.len() + 1 || !self.stick_to_bottom)
+            {
+                let msg_count = snapshot
+                    .messages
+                    .len()
+                    .min(self.y_offsets.len().saturating_sub(1));
+                if msg_count == 0 {
+                    return None;
+                }
+                let scroll_off = self.scroll.offset_dp(self.last_scale);
+                let vis_top = (scroll_off - OVERSCAN_DP).max(0.0);
+                let vis_bot = scroll_off + self.layout.feed_viewport_rect.h + OVERSCAN_DP;
+                let first_idx = self
+                    .y_offsets
+                    .partition_point(|&y| y < vis_top)
+                    .saturating_sub(1)
+                    .min(msg_count.saturating_sub(1));
+                let mut last_idx = first_idx;
+                for idx in first_idx..msg_count {
+                    if self.y_offsets.get(idx).copied().unwrap_or(f32::MAX) > vis_bot {
+                        break;
+                    }
+                    last_idx = idx;
+                }
+                Some(first_idx..=last_idx)
+            } else {
+                None
+            }
+        });
+
+        if let Some(range) = range_opt {
+            let start = *range.start();
+            let end = (*range.end()).min(snapshot.messages.len().saturating_sub(1));
+            if start <= end && !snapshot.messages.is_empty() {
+                for msg in &snapshot.messages[start..=end] {
+                    if msg.chat_id != chat_id || msg.deleted_at.is_some() {
+                        continue;
+                    }
+                    for att in &msg.attachments {
+                        if att.kind == AttachmentKind::Image && att.mime_type.starts_with("image/")
+                        {
+                            candidates.push(att);
+                        }
+                    }
+                }
+            }
+            if candidates.len() > MAX_VISIBLE_IMAGE_PREVIEW_WINDOW {
+                let drop_n = candidates.len() - MAX_VISIBLE_IMAGE_PREVIEW_WINDOW;
+                candidates.drain(..drop_n);
+            }
+        } else {
+            candidates = snapshot
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
+                .flat_map(|m| m.attachments.iter().rev())
+                .filter(|a| a.kind == AttachmentKind::Image && a.mime_type.starts_with("image/"))
+                .take(FALLBACK_RECENT_IMAGE_PREVIEW_LIMIT)
+                .collect();
+            candidates.reverse();
+        }
+
+        let current_set: HashSet<Uuid> = candidates.iter().map(|a| a.id).collect();
+        for &att_id in &current_set {
+            if !self.last_viewport_attachments.contains(&att_id) {
+                self.attachment_load_attempts.remove(&att_id);
+            }
+        }
+        // Clear pending static-promotion markers for items that scrolled out of view.
+        self.requested_attachments.retain(|att_id, kind| {
+            *kind != PendingPreviewReq::PromoteStatic || current_set.contains(att_id)
+        });
+        self.last_viewport_attachments = current_set;
+
+        for att in candidates {
+            let att_id = att.id;
+            if self.requested_attachments.contains_key(&att_id) {
+                continue;
+            }
+            let st = snapshot.attachment_states.get(&att_id);
+            if matches!(st, Some(AttachmentLoadState::Loading { .. })) {
+                continue;
+            }
+            let attempts = self
+                .attachment_load_attempts
+                .get(&att_id)
+                .copied()
+                .unwrap_or(0);
+            match snapshot.decoded_images.get(&att_id) {
+                None => {
+                    if matches!(st, Some(AttachmentLoadState::Failed(_))) {
+                        if self.acknowledged_failed_attachments.contains(&att_id) {
+                            continue;
+                        }
+                        self.acknowledged_failed_attachments.insert(att_id);
+                    }
+                    if attempts >= MAX_MISSING_PREVIEW_ATTEMPTS_PER_VIEW {
+                        continue;
+                    }
+                    self.attachment_load_attempts
+                        .insert(att_id, attempts.saturating_add(1));
+                    self.requested_attachments
+                        .insert(att_id, PendingPreviewReq::Missing);
+                    self.pending_commands
+                        .push(CoreCommand::RequestImagePreview {
+                            attachment_id: att_id,
+                        });
+                }
+                Some(decoded) => {
+                    if att.mime_type.eq_ignore_ascii_case("image/gif")
+                        && !decoded.is_animated()
+                        && attempts < MAX_STATIC_GIF_PROMOTE_ATTEMPTS_PER_VIEW
+                    {
+                        self.attachment_load_attempts
+                            .insert(att_id, attempts.saturating_add(1));
+                        self.requested_attachments
+                            .insert(att_id, PendingPreviewReq::PromoteStatic);
+                        self.pending_commands
+                            .push(CoreCommand::RequestImagePreview {
+                                attachment_id: att_id,
+                            });
+                    }
+                }
+            }
+        }
     }
 
     fn oldest_message_seq(snapshot: &AppStateSnapshot, chat_id: Uuid) -> Option<i64> {
@@ -2111,6 +2334,7 @@ impl ChatFeedState {
         viewport: Viewport,
     ) {
         let s = safe_scale(viewport.scale);
+        self.last_scale = s;
         let area = snap_rect(area_rect, s);
         self.prev_text_blocks = std::mem::take(&mut self.layout.text_blocks);
         self.layout = ChatFeedLayout {
@@ -2529,6 +2753,7 @@ impl ChatFeedState {
 
         let mut cursor_y_content = self.y_offsets.get(first_idx).copied().unwrap_or(16.0);
         let mut height_delta = 0.0f32;
+        let mut last_rendered_idx: Option<usize> = None;
         for (idx, msg) in snapshot.messages.iter().enumerate().skip(first_idx) {
             let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
             let grouped = is_message_grouped(prev, msg);
@@ -2571,6 +2796,10 @@ impl ChatFeedState {
             height_delta += measured_h - prev_h;
             cursor_y_content += measured_h;
             self.last_rendered_messages += 1;
+            last_rendered_idx = Some(idx);
+        }
+        if let (Some(chat_id), Some(last_idx)) = (snapshot.selected_chat_id, last_rendered_idx) {
+            self.enqueue_visible_image_previews(snapshot, chat_id, Some(first_idx..=last_idx));
         }
         if height_delta.abs() > 0.01 {
             self.scroll
