@@ -306,7 +306,9 @@ impl FastEnhancerAdapter {
 
     /// Runs framing + `fe_run` on `samples` (caller MUST hold `FE_SLOT` mutex and ensure
     /// the C engine is initialized and `1 <= samples.len() <= MAX_PROCESS_SAMPLES`).
-    fn process_in_place(&mut self, samples: &mut [i16], prefill: usize) {
+    ///
+    /// Returns the number of `fe_run` frames executed during this call.
+    fn process_in_place(&mut self, samples: &mut [i16], prefill: usize) -> usize {
         if self.prefill != prefill || self.in_len + samples.len() > ADAPTER_BUF_CAP {
             self.reset(prefill);
         }
@@ -321,6 +323,7 @@ impl FastEnhancerAdapter {
         self.in_len += n;
 
         let mut consumed = 0usize;
+        let mut frames_run = 0usize;
         while self.in_len - consumed >= ffi::FE_FRAME_SIZE {
             if self.out_len + ffi::FE_FRAME_SIZE > ADAPTER_BUF_CAP {
                 break;
@@ -335,6 +338,7 @@ impl FastEnhancerAdapter {
             }
             consumed += ffi::FE_FRAME_SIZE;
             self.out_len += ffi::FE_FRAME_SIZE;
+            frames_run += 1;
         }
 
         if consumed > 0 {
@@ -351,13 +355,15 @@ impl FastEnhancerAdapter {
             self.out_buf.copy_within(n..self.out_len, 0);
             self.out_len = remaining;
         }
+
+        frames_run
     }
 }
 
 #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
 struct FeInner {
     state: FeInitState,
-    active_session_id: u64,
+    active_session_id: Option<u64>,
     slow_frame_streak: u8,
     adapter: FastEnhancerAdapter,
     #[cfg(test)]
@@ -375,7 +381,7 @@ impl FeInner {
     const fn new() -> Self {
         Self {
             state: FeInitState::Uninit,
-            active_session_id: 0,
+            active_session_id: None,
             slow_frame_streak: 0,
             adapter: FastEnhancerAdapter::new(ADAPTER_PREFILL_10MS),
             #[cfg(test)]
@@ -431,8 +437,8 @@ impl FeInner {
         if !self.ensure_initialized() {
             return false;
         }
-        if self.active_session_id != session_id {
-            if self.active_session_id != 0 {
+        if self.active_session_id != Some(session_id) {
+            if self.active_session_id.is_some() {
                 // SAFETY: protected by `FE_SLOT` mutex; engine is initialized.
                 unsafe {
                     ffi::fe_reset();
@@ -444,13 +450,13 @@ impl FeInner {
             }
             self.adapter.reset(prefill);
             self.slow_frame_streak = 0;
-            self.active_session_id = session_id;
+            self.active_session_id = Some(session_id);
         }
         true
     }
 
     fn reset_if_session(&mut self, session_id: u64) {
-        if self.active_session_id == session_id {
+        if self.active_session_id == Some(session_id) {
             self.adapter.reset(self.adapter.prefill);
             self.slow_frame_streak = 0;
             if self.state == FeInitState::Ready {
@@ -478,7 +484,7 @@ impl FeInner {
             }
         }
         self.state = FeInitState::Uninit;
-        self.active_session_id = 0;
+        self.active_session_id = None;
         self.slow_frame_streak = 0;
         self.adapter.reset(ADAPTER_PREFILL_10MS);
     }
@@ -488,16 +494,21 @@ impl FeInner {
         session_id: u64,
         samples: &mut [i16],
         prefill: usize,
+        enable_slow_fallback: bool,
     ) -> FeProcessOutcome {
         if !self.claim_session(session_id, prefill) {
             return FeProcessOutcome::Unavailable;
+        }
+        if !enable_slow_fallback {
+            let _ = self.adapter.process_in_place(samples, prefill);
+            return FeProcessOutcome::Processed;
         }
         if self.slow_frame_streak >= SLOW_FRAME_FALLBACK_STREAK {
             return FeProcessOutcome::FallbackToWebRtcNs;
         }
 
         let started = Instant::now();
-        self.adapter.process_in_place(samples, prefill);
+        let frames_run = self.adapter.process_in_place(samples, prefill);
         let elapsed = {
             #[cfg(test)]
             {
@@ -510,13 +521,17 @@ impl FeInner {
             }
         };
 
-        if elapsed > SLOW_FRAME_BUDGET {
-            self.slow_frame_streak = self.slow_frame_streak.saturating_add(1);
-            if self.slow_frame_streak >= SLOW_FRAME_FALLBACK_STREAK {
-                return FeProcessOutcome::FallbackToWebRtcNs;
+        if frames_run > 0 {
+            let budget =
+                SLOW_FRAME_BUDGET.saturating_mul(u32::try_from(frames_run).unwrap_or(u32::MAX));
+            if elapsed > budget {
+                self.slow_frame_streak = self.slow_frame_streak.saturating_add(1);
+                if self.slow_frame_streak >= SLOW_FRAME_FALLBACK_STREAK {
+                    return FeProcessOutcome::FallbackToWebRtcNs;
+                }
+            } else {
+                self.slow_frame_streak = 0;
             }
-        } else {
-            self.slow_frame_streak = 0;
         }
 
         FeProcessOutcome::Processed
@@ -548,7 +563,7 @@ impl FeEngineSlot {
         }
         #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
         {
-            self.try_process_inner(session_id, samples, ADAPTER_PREFILL_ARBITRARY)
+            self.try_process_inner(session_id, samples, ADAPTER_PREFILL_ARBITRARY, true)
         }
         #[cfg(not(all(feature = "fast-enhancer", has_fast_enhancer)))]
         {
@@ -566,7 +581,7 @@ impl FeEngineSlot {
     ) -> FeProcessOutcome {
         #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
         {
-            self.try_process_inner(session_id, frame, ADAPTER_PREFILL_10MS)
+            self.try_process_inner(session_id, frame, ADAPTER_PREFILL_10MS, false)
         }
         #[cfg(not(all(feature = "fast-enhancer", has_fast_enhancer)))]
         {
@@ -581,13 +596,14 @@ impl FeEngineSlot {
         session_id: u64,
         samples: &mut [i16],
         prefill: usize,
+        enable_slow_fallback: bool,
     ) -> FeProcessOutcome {
         let mut inner = match self.inner.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return FeProcessOutcome::BusyPassthrough,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
-        inner.process_with_prefill(session_id, samples, prefill)
+        inner.process_with_prefill(session_id, samples, prefill, enable_slow_fallback)
     }
 
     /// Resets streaming state and adapter buffers if `session_id` currently owns the engine.
@@ -930,7 +946,7 @@ mod tests {
 
         let (resets_before, in_len_after_a) = {
             let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(inner.active_session_id, session_a);
+            assert_eq!(inner.active_session_id, Some(session_a));
             (inner.reset_count, inner.adapter.in_len)
         };
         assert_eq!(in_len_after_a, 160);
@@ -940,7 +956,7 @@ mod tests {
         assert_eq!(out_b, FeProcessOutcome::Processed);
 
         let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(inner.active_session_id, session_b);
+        assert_eq!(inner.active_session_id, Some(session_b));
         assert_eq!(inner.reset_count, resets_before + 1);
         // Because adapter was reset on session change, 320 samples produce 0 leftover in_len.
         assert_eq!(inner.adapter.in_len, 0);
@@ -1024,7 +1040,7 @@ mod tests {
             let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(inner.state, FeInitState::Uninit);
             assert_eq!(inner.free_count, frees_before + 1);
-            assert_eq!(inner.active_session_id, 0);
+            assert_eq!(inner.active_session_id, None);
         }
 
         let second = FE_SLOT.try_process_samples(session, &mut buf);
@@ -1132,9 +1148,9 @@ mod tests {
             (inner.active_session_id, inner.reset_count)
         };
         if supported {
-            assert_eq!(owner_after_a, adapter_a.session_id());
+            assert_eq!(owner_after_a, Some(adapter_a.session_id()));
         } else {
-            assert_eq!(owner_after_a, 0);
+            assert_eq!(owner_after_a, None);
         }
 
         let mut adapter_b = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
@@ -1156,12 +1172,199 @@ mod tests {
         {
             let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
             if supported {
-                assert_eq!(inner.active_session_id, adapter_b.session_id());
+                assert_eq!(inner.active_session_id, Some(adapter_b.session_id()));
                 assert_eq!(inner.reset_count, resets_before_b_prepare + 1);
             } else {
-                assert_eq!(inner.active_session_id, 0);
+                assert_eq!(inner.active_session_id, None);
                 assert_eq!(inner.reset_count, resets_before_b_prepare);
             }
+        }
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    struct SimulatedDurationGuard;
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    impl Drop for SimulatedDurationGuard {
+        fn drop(&mut self) {
+            let mut inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.simulated_frame_duration = None;
+        }
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    #[test]
+    fn test_process_10ms_does_not_latch_slow_fallback() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let supported = host_supports_fast_enhancer();
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        if !supported {
+            let mut frame = [1200_i16; FRAME_SAMPLES_10MS];
+            assert_eq!(
+                FE_SLOT.try_process_10ms(suppressor.session_id(), &mut frame),
+                FeProcessOutcome::Unavailable
+            );
+            return;
+        }
+
+        let _sim_guard = SimulatedDurationGuard;
+        {
+            let mut inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.simulated_frame_duration = Some(Duration::from_millis(9));
+        }
+
+        for _ in 0..5 {
+            let mut frame = [1200_i16; FRAME_SAMPLES_10MS];
+            suppressor.process_10ms(&mut frame);
+        }
+
+        let original = [1200_i16; FRAME_SAMPLES_10MS];
+        let mut frame = original;
+        suppressor.process_10ms(&mut frame);
+        assert_ne!(
+            frame, original,
+            "process_10ms must keep processing frames even after 5+ slow frames"
+        );
+
+        let mut frame2 = original;
+        assert_eq!(
+            FE_SLOT.try_process_10ms(suppressor.session_id(), &mut frame2),
+            FeProcessOutcome::Processed
+        );
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    #[test]
+    fn test_fe_slot_slow_budget_scales_with_frames_run() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let supported = host_supports_fast_enhancer();
+        if !supported {
+            return;
+        }
+
+        let _sim_guard = SimulatedDurationGuard;
+
+        // 160-sample chunks alternate 0 fe_run (fast) and 1 fe_run (slow > 8ms).
+        // Zero-run chunks must not reset slow_frame_streak, so the 5th fe_run triggers fallback.
+        let session_small = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let mut slow_runs = 0_usize;
+        let mut reached_fallback = false;
+        for chunk_idx in 0..10 {
+            let is_fe_run_chunk = chunk_idx % 2 == 1;
+            {
+                let mut inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.simulated_frame_duration = Some(if is_fe_run_chunk {
+                    Duration::from_millis(9)
+                } else {
+                    Duration::from_micros(50)
+                });
+            }
+            let mut buf = [400_i16; 160];
+            let outcome = FE_SLOT.try_process_samples(session_small, &mut buf);
+            if is_fe_run_chunk {
+                slow_runs += 1;
+                if slow_runs < 5 {
+                    assert_eq!(
+                        outcome,
+                        FeProcessOutcome::Processed,
+                        "160-sample slow fe_run #{slow_runs} should not fallback early"
+                    );
+                } else {
+                    assert_eq!(
+                        outcome,
+                        FeProcessOutcome::FallbackToWebRtcNs,
+                        "160-sample chunks must reach FallbackToWebRtcNs on 5th slow fe_run"
+                    );
+                    reached_fallback = true;
+                }
+            } else {
+                assert_eq!(outcome, FeProcessOutcome::Processed);
+            }
+        }
+        assert!(reached_fallback);
+
+        // 4800-sample chunks run 15x fe_run; 15ms total (1ms/frame) is well within 15 * 8ms.
+        let session_large = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.simulated_frame_duration = Some(Duration::from_millis(15));
+        }
+        let mut buf_large = [500_i16; MAX_PROCESS_SAMPLES];
+        for idx in 0..6 {
+            assert_eq!(
+                FE_SLOT.try_process_samples(session_large, &mut buf_large),
+                FeProcessOutcome::Processed,
+                "4800-sample chunk #{idx} at 15ms total (1ms/frame) must not false-trigger fallback"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    #[test]
+    fn test_fe_slot_session_id_zero_triggers_reset() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let supported = host_supports_fast_enhancer();
+        if !supported {
+            return;
+        }
+
+        FE_SLOT.free_if_idle();
+
+        let mut buf_160 = [500_i16; 160];
+        assert_eq!(
+            FE_SLOT.try_process_samples(0, &mut buf_160),
+            FeProcessOutcome::Processed
+        );
+        let resets_after_0 = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.adapter.in_len, 160);
+            inner.reset_count
+        };
+
+        // Transition 0 -> 1 must call fe_reset() and clear adapter buffer.
+        let mut buf_320 = [700_i16; 320];
+        assert_eq!(
+            FE_SLOT.try_process_samples(1, &mut buf_320),
+            FeProcessOutcome::Processed
+        );
+        {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.reset_count,
+                resets_after_0 + 1,
+                "transition session_id 0 -> 1 must call fe_reset()"
+            );
+            assert_eq!(inner.adapter.in_len, 0);
+        }
+
+        // Transition 1 -> 0 must call fe_reset().
+        assert_eq!(
+            FE_SLOT.try_process_samples(0, &mut buf_160),
+            FeProcessOutcome::Processed
+        );
+        {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.reset_count,
+                resets_after_0 + 2,
+                "transition session_id 1 -> 0 must call fe_reset()"
+            );
+            assert_eq!(inner.adapter.in_len, 160);
+        }
+
+        // Transition 0 -> 2 must call fe_reset().
+        assert_eq!(
+            FE_SLOT.try_process_samples(2, &mut buf_320),
+            FeProcessOutcome::Processed
+        );
+        {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.reset_count,
+                resets_after_0 + 3,
+                "transition session_id 0 -> 2 must call fe_reset()"
+            );
+            assert_eq!(inner.adapter.in_len, 0);
         }
     }
 }
