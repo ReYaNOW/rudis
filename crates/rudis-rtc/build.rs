@@ -140,7 +140,6 @@ fn main() {
                 &[
                     "-mavx2",
                     "-mfma",
-                    "-mavxvnni",
                     "-mavx512f",
                     "-mavx512bw",
                     "-mavx512vl",
