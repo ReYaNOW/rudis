@@ -9,6 +9,7 @@ members = [
     "crates/rudis-proto",
     "crates/rudis-core",
     "crates/rudis-ui",
+    "crates/rudis-denoise",
     "crates/rudis-rtc",
     "crates/rudis-server",
     "crates/rudis-desktop",
@@ -21,6 +22,7 @@ edition = "2024"
 rust-version = "1.92"
 
 [workspace.dependencies]
+rudis-denoise = { path = "crates/rudis-denoise" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }

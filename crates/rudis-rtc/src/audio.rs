@@ -31,22 +31,22 @@ use rudis_core::traits::{MediaDevice, MediaEngineError, VoiceMode};
 use tokio::sync::broadcast;
 
 /// Canonical internal audio sample rate (48 kHz, matching Opus / WebRTC APM).
-pub const TARGET_SAMPLE_RATE: u32 = 48_000;
+pub const TARGET_SAMPLE_RATE: u32 = rudis_denoise::TARGET_SAMPLE_RATE;
 /// Canonical internal channel count (mono).
 pub const MONO_CHANNELS: u16 = 1;
 /// Number of samples in a 10 ms mono frame at 48 kHz.
-pub const FRAME_SAMPLES_10MS: usize = 480;
+pub const FRAME_SAMPLES_10MS: usize = rudis_denoise::FRAME_SAMPLES_10MS;
 /// Hold time after voice drops below VAD threshold (ms).
-pub const VAD_HOLD_MS: u64 = 250;
+pub const VAD_HOLD_MS: u64 = rudis_denoise::VAD_HOLD_MS;
 /// Hold time after Push-to-Talk key release (ms).
-pub const PTT_HOLD_MS: u64 = 150;
+pub const PTT_HOLD_MS: u64 = rudis_denoise::PTT_HOLD_MS;
 /// Minimum allowed per-peer gain multiplier.
 pub const MIN_PEER_GAIN: f32 = 0.0;
 /// Maximum allowed per-peer gain multiplier.
 pub const MAX_PEER_GAIN: f32 = 2.0;
 
-const SILENCE_DB: f32 = -100.0;
-const SOFT_CLIP_KNEE: f32 = 0.85;
+pub use rudis_denoise::{VoiceGateOutput, compute_rms_and_db, soft_clip};
+
 #[cfg(feature = "local-media")]
 const MIC_TEST_LEVEL_INTERVAL: Duration = Duration::from_millis(45);
 
@@ -249,25 +249,6 @@ pub fn clamp_peer_gain(gain: f32) -> f32 {
     gain.clamp(MIN_PEER_GAIN, MAX_PEER_GAIN)
 }
 
-/// Smooth soft-clipper for normalized float audio samples.
-///
-/// Linear below `SOFT_CLIP_KNEE` (0.85) and smoothly saturates toward `±1.0` above the knee,
-/// preventing harsh digital clipping when per-peer gain exceeds `1.0` or multiple peers mix.
-#[must_use]
-pub fn soft_clip(sample: f32) -> f32 {
-    if !sample.is_finite() {
-        return 0.0;
-    }
-    let abs = sample.abs();
-    if abs <= SOFT_CLIP_KNEE {
-        return sample;
-    }
-    let headroom = 1.0 - SOFT_CLIP_KNEE;
-    let excess = (abs - SOFT_CLIP_KNEE) / headroom;
-    let shaped = SOFT_CLIP_KNEE + headroom * excess.tanh();
-    sample.signum() * shaped.min(1.0)
-}
-
 /// Validate an audio gain (`0.0..=2.0`, finite).
 pub fn validate_audio_gain(gain: f32, name: &str) -> Result<f32, MediaEngineError> {
     if !gain.is_finite() || !(MIN_PEER_GAIN..=MAX_PEER_GAIN).contains(&gain) {
@@ -385,146 +366,74 @@ pub fn fill_synthetic_tone_pcm(
     }
 }
 
-/// Compute normalized RMS (`0.0..=1.0`) and dBFS (`-100.0..=0.0`) of an `i16` PCM buffer.
-#[must_use]
-pub fn compute_rms_and_db(samples: &[i16]) -> (f32, f32) {
-    if samples.is_empty() {
-        return (0.0, SILENCE_DB);
+fn voice_mode_to_gate_mode(mode: VoiceMode) -> rudis_denoise::GateMode {
+    match mode {
+        VoiceMode::Vad { threshold_db } => rudis_denoise::GateMode::VoiceActivity { threshold_db },
+        VoiceMode::PushToTalk { active } => rudis_denoise::GateMode::PushToTalk { active },
     }
-    let mut sum_sq = 0.0_f64;
-    for &s in samples {
-        let norm = f64::from(s) / 32_768.0;
-        sum_sq += norm * norm;
-    }
-    let rms = (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32;
-    let db = if rms <= 1e-5 {
-        SILENCE_DB
-    } else {
-        (20.0 * rms.log10()).clamp(SILENCE_DB, 0.0)
-    };
-    (rms, db)
 }
 
-/// Output of a single [`VoiceGate`] evaluation step.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VoiceGateOutput {
-    pub transmitting: bool,
-    pub rms: f32,
-    pub db: f32,
+fn gate_mode_to_voice_mode(mode: rudis_denoise::GateMode) -> VoiceMode {
+    match mode {
+        rudis_denoise::GateMode::AlwaysOn => VoiceMode::Vad {
+            threshold_db: -100.0,
+        },
+        rudis_denoise::GateMode::VoiceActivity { threshold_db } => VoiceMode::Vad { threshold_db },
+        rudis_denoise::GateMode::PushToTalk { active } => VoiceMode::PushToTalk { active },
+    }
 }
 
 /// Local voice activity detection (VAD) and Push-to-Talk (PTT) transmission gate.
 ///
-/// - VAD: opens when RMS dBFS >= `threshold_db`, holds open for [`VAD_HOLD_MS`] (250 ms) after
-///   dropping below threshold.
-/// - PTT: opens while `active == true`, holds open for [`PTT_HOLD_MS`] (150 ms) after release.
+/// Thin adapter over [`rudis_denoise::VoiceGate`] mapping [`VoiceMode`] ↔ [`rudis_denoise::GateMode`].
 #[derive(Clone, Debug)]
 pub struct VoiceGate {
-    mode: VoiceMode,
-    origin: Instant,
-    last_active_ms: Option<u64>,
-    was_transmitting: bool,
-    force_cut_pending: bool,
+    inner: rudis_denoise::VoiceGate,
 }
 
 impl VoiceGate {
     #[must_use]
     pub fn new(mode: VoiceMode) -> Self {
         Self {
-            mode,
-            origin: Instant::now(),
-            last_active_ms: None,
-            was_transmitting: false,
-            force_cut_pending: false,
+            inner: rudis_denoise::VoiceGate::new(voice_mode_to_gate_mode(mode)),
         }
     }
 
     pub fn set_mode(&mut self, mode: VoiceMode) {
-        if matches!(self.mode, VoiceMode::Vad { .. })
-            && matches!(mode, VoiceMode::PushToTalk { .. })
-        {
-            self.last_active_ms = None;
-        }
-        if matches!(
-            mode,
-            VoiceMode::Vad { .. } | VoiceMode::PushToTalk { active: true }
-        ) {
-            self.force_cut_pending = false;
-        }
-        self.mode = mode;
+        self.inner.set_mode(voice_mode_to_gate_mode(mode));
     }
 
     #[must_use]
     pub fn mode(&self) -> VoiceMode {
-        self.mode
+        gate_mode_to_voice_mode(self.inner.mode())
     }
 
     /// Evaluate the gate at a monotonic millisecond timestamp (deterministic for tests).
     pub fn evaluate_at_ms(&mut self, samples: &[i16], now_ms: u64) -> VoiceGateOutput {
-        let (rms, db) = compute_rms_and_db(samples);
-        let transmitting = match self.mode {
-            VoiceMode::Vad { threshold_db } => {
-                if db >= threshold_db {
-                    self.last_active_ms = Some(now_ms);
-                    true
-                } else {
-                    self.last_active_ms
-                        .is_some_and(|last| now_ms.saturating_sub(last) < VAD_HOLD_MS)
-                }
-            }
-            VoiceMode::PushToTalk { active } => {
-                if active {
-                    self.last_active_ms = Some(now_ms);
-                    true
-                } else {
-                    self.last_active_ms
-                        .is_some_and(|last| now_ms.saturating_sub(last) < PTT_HOLD_MS)
-                }
-            }
-        };
-        if transmitting {
-            self.force_cut_pending = false;
-        }
-        self.was_transmitting = transmitting;
-        VoiceGateOutput {
-            transmitting,
-            rms,
-            db,
-        }
+        self.inner.evaluate_at_ms(samples, now_ms)
     }
 
     /// Evaluate the gate using wall-clock [`Instant`].
     pub fn evaluate(&mut self, samples: &[i16], now: Instant) -> VoiceGateOutput {
-        let elapsed_ms = now
-            .saturating_duration_since(self.origin)
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        self.evaluate_at_ms(samples, elapsed_ms)
+        self.inner.evaluate(samples, now)
     }
 
     pub fn reset(&mut self) {
-        self.last_active_ms = None;
-        self.was_transmitting = false;
-        self.force_cut_pending = false;
+        self.inner.reset();
     }
 
     /// Immediately release Push-to-Talk transmission, bypassing [`PTT_HOLD_MS`].
     ///
     /// Strictly a no-op when the gate is in [`VoiceMode::Vad`].
     pub fn force_release(&mut self) {
-        if let VoiceMode::PushToTalk { active } = &mut self.mode {
-            *active = false;
-            self.last_active_ms = None;
-            self.was_transmitting = false;
-            self.force_cut_pending = true;
-        }
+        self.inner.force_release();
     }
 
     /// Consumes and returns whether an emergency [`Self::force_release`] requires immediate
     /// zero-leakage gate cutoff (bypassing smooth fade-out).
     #[must_use]
     pub fn take_force_cut(&mut self) -> bool {
-        std::mem::take(&mut self.force_cut_pending)
+        self.inner.take_force_cut()
     }
 }
 
@@ -896,11 +805,11 @@ mod tests {
         // 1. Active PushToTalk: force_release clears last_active_ms and closes immediately.
         let mut ptt = VoiceGate::new(VoiceMode::PushToTalk { active: true });
         assert!(ptt.evaluate_at_ms(&silence, 100).transmitting);
-        assert_eq!(ptt.last_active_ms, Some(100));
+        assert_eq!(ptt.inner.last_active_ms(), Some(100));
 
         ptt.force_release();
         assert_eq!(ptt.mode(), VoiceMode::PushToTalk { active: false });
-        assert_eq!(ptt.last_active_ms, None);
+        assert_eq!(ptt.inner.last_active_ms(), None);
         // 10 ms later (well within 150 ms PTT_HOLD_MS): must already be closed with force cut.
         assert!(!ptt.evaluate_at_ms(&silence, 110).transmitting);
         assert!(ptt.take_force_cut());
@@ -913,7 +822,7 @@ mod tests {
         assert!(ptt.evaluate_at_ms(&silence, 250).transmitting);
         assert!(!ptt.take_force_cut());
         ptt.force_release();
-        assert_eq!(ptt.last_active_ms, None);
+        assert_eq!(ptt.inner.last_active_ms(), None);
         assert!(!ptt.evaluate_at_ms(&silence, 260).transmitting);
         assert!(ptt.take_force_cut());
 
@@ -922,7 +831,7 @@ mod tests {
             threshold_db: -40.0,
         });
         assert!(vad.evaluate_at_ms(&loud, 100).transmitting);
-        assert_eq!(vad.last_active_ms, Some(100));
+        assert_eq!(vad.inner.last_active_ms(), Some(100));
 
         vad.force_release();
         assert_eq!(
@@ -931,7 +840,7 @@ mod tests {
                 threshold_db: -40.0
             }
         );
-        assert_eq!(vad.last_active_ms, Some(100));
+        assert_eq!(vad.inner.last_active_ms(), Some(100));
         assert!(vad.evaluate_at_ms(&silence, 110).transmitting);
         assert!(!vad.take_force_cut());
     }

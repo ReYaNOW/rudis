@@ -1,0 +1,16 @@
+[package]
+name = "rudis-denoise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure Rust DSP primitives, VAD/PTT gate, and FastEnhancer-M neural denoiser for Rudis"
+
+[features]
+default = ["fast-enhancer"]
+fast-enhancer = []
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+tracing = { workspace = true }
