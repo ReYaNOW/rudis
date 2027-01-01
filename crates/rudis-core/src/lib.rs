@@ -48,7 +48,7 @@ pub use diagnostics::{
     decode_pending_crash_marker, detect_os_version, encode_pending_crash_marker,
     is_pending_crash_path, normalize_diagnostic_server_url, pending_crash_storage_path,
     read_tail_sanitized_log, sanitize_diagnostic_text, set_active_diagnostic_context,
-    telemetry_queue_storage_path,
+    set_os_version_override, telemetry_queue_storage_path,
 };
 pub use format::format_human_bytes;
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};

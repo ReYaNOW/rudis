@@ -41,7 +41,7 @@ use crate::diagnostics::{
     encode_pending_crash_marker, is_pending_crash_path, normalize_diagnostic_server_url,
     pending_crash_storage_path, pending_crash_to_report_request, read_tail_sanitized_log,
     sanitize_diagnostic_summary, sanitize_diagnostic_text, set_active_diagnostic_context,
-    truncate_utf8_tail,
+    set_os_version_override, truncate_utf8_tail,
 };
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
 use crate::store::{
@@ -56,14 +56,14 @@ use crate::telemetry::{
     screen_audio_fallback_code, screen_share_failed_code,
 };
 use crate::traits::{
-    AudioAppSourceInfo, DeviceId, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig,
-    HotkeyBinding, HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet,
-    NoopUpdateInstaller, NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError,
-    StateStorage, UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
+    AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
+    HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
+    NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError, StateStorage, UiWaker,
+    UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, DiagnosticReportStatus, OutboxStatus, WsConnectionState,
+    CoreCommand, DiagnosticReportStatus, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -367,6 +367,9 @@ impl CoreRuntime {
         waker: Arc<dyn UiWaker>,
         config: CoreRuntimeConfig,
     ) -> Result<Self, String> {
+        if let Some(os_version) = config.os_version.as_ref() {
+            set_os_version_override(os_version.clone());
+        }
         let mut initial_state = AppState::new();
         if let Ok(Some(raw)) = storage.read_file(SETTINGS_STORAGE_PATH)
             && let Ok(settings) = serde_json::from_slice::<ClientSettingsView>(&raw)
@@ -581,6 +584,15 @@ struct DiagnosticReportOutcome {
     result: Result<i64, String>,
 }
 
+struct OutboxDrainResult {
+    session_epoch: u64,
+    chat_id: Uuid,
+    client_msg_id: Uuid,
+    attachment_ids: Vec<Uuid>,
+    elapsed_ms: u32,
+    result: Result<MessageDto, HttpError>,
+}
+
 struct CoreWorker {
     state: AppState,
     call_fsm: CallFsm,
@@ -614,6 +626,7 @@ struct CoreWorker {
     pending_audio_output_rollback: Option<Option<String>>,
     devices_dirty: bool,
     window_focused: bool,
+    app_in_background: bool,
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
     last_typing_sent: HashMap<Uuid, Instant>,
@@ -640,13 +653,20 @@ struct CoreWorker {
     remote_audio_queue: RemoteAudioControlQueue,
     remote_audio_tx: mpsc::UnboundedSender<RemoteAudioControlResult>,
     remote_audio_rx: mpsc::UnboundedReceiver<RemoteAudioControlResult>,
+    outbox_drain_in_flight: Option<Uuid>,
+    outbox_drain_tx: mpsc::UnboundedSender<OutboxDrainResult>,
+    outbox_drain_rx: mpsc::UnboundedReceiver<OutboxDrainResult>,
 }
 
 impl CoreWorker {
     fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
+        if let Some(os_version) = config.os_version.as_ref() {
+            set_os_version_override(os_version.clone());
+        }
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
         let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
         let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
+        let (outbox_drain_tx, outbox_drain_rx) = mpsc::unbounded_channel();
         let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
         let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
@@ -690,6 +710,7 @@ impl CoreWorker {
             pending_audio_output_rollback: None,
             devices_dirty: false,
             window_focused: true,
+            app_in_background: false,
             last_published_revision,
             last_unread_badge: None,
             last_typing_sent: HashMap::new(),
@@ -716,6 +737,9 @@ impl CoreWorker {
             remote_audio_queue: RemoteAudioControlQueue::default(),
             remote_audio_tx,
             remote_audio_rx,
+            outbox_drain_in_flight: None,
+            outbox_drain_tx,
+            outbox_drain_rx,
         }
     }
 
@@ -723,6 +747,7 @@ impl CoreWorker {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
+        self.outbox_drain_in_flight = None;
     }
 
     fn save_telemetry_for_active_scope(&self) {
@@ -738,6 +763,193 @@ impl CoreWorker {
         self.active_telemetry_scope = None;
         self.telemetry_flush_deadline = None;
         set_active_diagnostic_context(None, None);
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.app_in_background
+            && self.state.active_call.is_none()
+            && self.state.incoming_call.is_none()
+    }
+
+    fn spawn_ws_sync(&mut self, http: HttpClient) {
+        let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
+        let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
+        self.ws_handle = Some(handle);
+        self.ws_rx = Some(rx);
+    }
+
+    fn enter_suspend_if_needed(&mut self) {
+        if !self.is_suspended() {
+            return;
+        }
+        let was_suspended = self.state.is_suspended;
+        if let Some(handle) = self.ws_handle.take() {
+            handle.abort();
+        }
+        self.ws_rx = None;
+        if self.state.ws_state != WsConnectionState::Disconnected {
+            self.state.ws_state = WsConnectionState::Disconnected;
+            self.state.bump_revision();
+        }
+        if !was_suspended {
+            self.save_telemetry_for_active_scope();
+        }
+        self.telemetry_flush_deadline = None;
+        self.peer_telemetry_dirty = false;
+        self.peer_telemetry_retry_deadline = None;
+        if !self.state.typing_by_chat.is_empty() {
+            self.state.typing_by_chat.clear();
+            self.state.bump_revision();
+        }
+        if !self.state.peer_telemetry.is_empty() {
+            self.state.peer_telemetry.clear();
+            self.state.bump_revision();
+        }
+        self.cancel_background_startup_checks();
+        if !self.state.is_suspended {
+            self.state.is_suspended = true;
+            self.state.bump_revision();
+        }
+        self.publish_snapshot();
+    }
+
+    fn handle_set_app_foreground(&mut self, foreground: bool) {
+        if !foreground {
+            self.app_in_background = true;
+            self.enter_suspend_if_needed();
+            return;
+        }
+        self.app_in_background = false;
+        if self.state.is_suspended {
+            self.state.is_suspended = false;
+            self.state.bump_revision();
+        }
+        if self.state.auth_phase == AuthPhase::Authenticated
+            && let Some(http) = self.http.clone()
+        {
+            if self.ws_handle.is_none() {
+                self.spawn_ws_sync(http);
+            }
+            if !self.telemetry.is_empty() {
+                self.schedule_telemetry_flush();
+            }
+            self.maybe_spawn_outbox_drain();
+        }
+        self.publish_snapshot();
+    }
+
+    fn handle_network_changed(&mut self, force_reconnect: bool) {
+        if self.is_suspended() || self.state.auth_phase != AuthPhase::Authenticated {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        if force_reconnect {
+            if let Some(handle) = self.ws_handle.take() {
+                handle.abort();
+            }
+            self.ws_rx = None;
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        } else if self.ws_handle.is_none() {
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        }
+    }
+
+    fn maybe_spawn_outbox_drain(&mut self) {
+        if self.is_suspended()
+            || self.state.auth_phase != AuthPhase::Authenticated
+            || self.outbox_drain_in_flight.is_some()
+        {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let Some(client_msg_id) = self
+            .state
+            .next_retryable_outbox_entry()
+            .map(|entry| entry.client_msg_id)
+        else {
+            return;
+        };
+        let Some(entry) = self.state.mark_outbox_sending(client_msg_id) else {
+            return;
+        };
+        self.outbox_drain_in_flight = Some(client_msg_id);
+        self.publish_snapshot();
+
+        let chat_id = entry.chat_id;
+        let attachment_ids = entry.attachment_ids.clone();
+        let req = SendMessageRequest {
+            client_msg_id: entry.client_msg_id,
+            body: entry.body,
+            reply_to_id: entry.reply_to_id,
+            attachment_ids: entry.attachment_ids,
+        };
+        let session_epoch = self.session_epoch;
+        let tx = self.outbox_drain_tx.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = http.send_message(chat_id, &req).await;
+            let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let _ = tx.send(OutboxDrainResult {
+                session_epoch,
+                chat_id,
+                client_msg_id: req.client_msg_id,
+                attachment_ids,
+                elapsed_ms,
+                result,
+            });
+        });
+    }
+
+    async fn handle_outbox_drain_result(&mut self, ev: OutboxDrainResult) {
+        if ev.session_epoch != self.session_epoch {
+            return;
+        }
+        if self.outbox_drain_in_flight == Some(ev.client_msg_id) {
+            self.outbox_drain_in_flight = None;
+        }
+        match ev.result {
+            Ok(msg) => {
+                self.telemetry.record_message_e2e(ev.elapsed_ms);
+                self.schedule_telemetry_flush();
+                self.state.on_send_message_ack(msg);
+                if !ev.attachment_ids.is_empty() {
+                    self.state
+                        .pending_uploads
+                        .retain(|u| !ev.attachment_ids.contains(&u.id));
+                }
+                if self
+                    .state
+                    .has_newer_by_chat
+                    .get(&ev.chat_id)
+                    .copied()
+                    .unwrap_or(false)
+                    && let Some(http) = self.http.clone()
+                {
+                    self.jump_to_latest(&http, ev.chat_id).await;
+                } else {
+                    self.publish_snapshot();
+                }
+                self.maybe_spawn_outbox_drain();
+            }
+            Err(err) if err.is_session_revoked() => {
+                self.handle_session_revoked(err.to_string()).await;
+            }
+            Err(err) => {
+                let retryable = is_retryable_outbox_error(&err);
+                self.state
+                    .on_send_message_failed(ev.client_msg_id, err.to_string(), retryable);
+                self.publish_snapshot();
+                if !retryable {
+                    self.maybe_spawn_outbox_drain();
+                }
+            }
+        }
     }
 
     async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
@@ -760,19 +972,36 @@ impl CoreWorker {
                 continue;
             }
 
-            let incoming_deadline = self.call_fsm.incoming_ring_deadline();
-            let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
-            let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
-            let telemetry_flush_deadline = self.telemetry_flush_deadline;
-            let typing_expiry_deadline = self
-                .state
-                .next_typing_expiry()
-                .map(tokio::time::Instant::from_std);
-            let peer_rtt_expiry_deadline = self
-                .state
-                .next_peer_rtt_expiry()
-                .map(tokio::time::Instant::from_std);
-            let peer_telemetry_retry_deadline = self.peer_telemetry_retry_deadline;
+            let suspended = self.is_suspended();
+            let incoming_deadline = (!suspended)
+                .then(|| self.call_fsm.incoming_ring_deadline())
+                .flatten();
+            let token_refresh_deadline = (!suspended)
+                .then(|| self.call_fsm.token_refresh_deadline())
+                .flatten();
+            let speaking_hold_deadline = (!suspended)
+                .then(|| self.call_fsm.speaking_hold_deadline())
+                .flatten();
+            let telemetry_flush_deadline = (!suspended)
+                .then_some(self.telemetry_flush_deadline)
+                .flatten();
+            let typing_expiry_deadline = (!suspended)
+                .then(|| {
+                    self.state
+                        .next_typing_expiry()
+                        .map(tokio::time::Instant::from_std)
+                })
+                .flatten();
+            let peer_rtt_expiry_deadline = (!suspended)
+                .then(|| {
+                    self.state
+                        .next_peer_rtt_expiry()
+                        .map(tokio::time::Instant::from_std)
+                })
+                .flatten();
+            let peer_telemetry_retry_deadline = (!suspended)
+                .then_some(self.peer_telemetry_retry_deadline)
+                .flatten();
 
             tokio::select! {
                 biased;
@@ -808,6 +1037,11 @@ impl CoreWorker {
                         && ev.session_epoch == self.session_epoch
                     {
                         self.handle_remote_audio_result(ev);
+                    }
+                }
+                maybe_outbox = self.outbox_drain_rx.recv() => {
+                    if let Some(ev) = maybe_outbox {
+                        self.handle_outbox_drain_result(ev).await;
                     }
                 }
                 maybe_telemetry_outcome = self.telemetry_flush_rx.recv() => {
@@ -904,6 +1138,7 @@ impl CoreWorker {
                         self.notifications.as_ref()
                     };
                     if self.call_fsm.on_incoming_timeout(notif, &mut self.state) {
+                        self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
                 }
@@ -930,6 +1165,7 @@ impl CoreWorker {
                             )
                             .await;
                         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                        self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
                 }
@@ -1102,6 +1338,9 @@ impl CoreWorker {
     }
 
     fn schedule_telemetry_flush(&mut self) {
+        if self.is_suspended() {
+            return;
+        }
         if self.http.is_some()
             && !self.telemetry.is_empty()
             && !self.telemetry.is_in_flight()
@@ -1117,6 +1356,10 @@ impl CoreWorker {
     }
 
     fn flush_telemetry(&mut self) {
+        if self.is_suspended() {
+            self.telemetry_flush_deadline = None;
+            return;
+        }
         let Some(http) = self.http.clone() else {
             self.telemetry_flush_deadline = None;
             return;
@@ -1125,6 +1368,10 @@ impl CoreWorker {
     }
 
     fn flush_telemetry_with(&mut self, http: HttpClient) {
+        if self.is_suspended() {
+            self.telemetry_flush_deadline = None;
+            return;
+        }
         if let Some(retry_at) = self.telemetry.next_retry_at()
             && retry_at > Instant::now()
         {
@@ -1166,7 +1413,7 @@ impl CoreWorker {
                     return;
                 }
                 self.save_telemetry_for_active_scope();
-                if !self.telemetry.is_empty() && self.http.is_some() {
+                if !self.is_suspended() && !self.telemetry.is_empty() && self.http.is_some() {
                     if self.telemetry.len() >= MAX_TELEMETRY_BATCH_SIZE {
                         self.flush_telemetry();
                     } else {
@@ -1194,7 +1441,7 @@ impl CoreWorker {
                     .telemetry
                     .requeue_failed_batch(outcome.generation, retryable);
                 self.save_telemetry_for_active_scope();
-                if self.http.is_some() && !self.telemetry.is_empty() {
+                if !self.is_suspended() && self.http.is_some() && !self.telemetry.is_empty() {
                     if let Some(delay) = backoff {
                         let deadline = self
                             .telemetry
@@ -1315,6 +1562,11 @@ impl CoreWorker {
     }
 
     fn maybe_send_peer_telemetry(&mut self, force_if_allowed: bool) {
+        if self.is_suspended() {
+            self.peer_telemetry_dirty = false;
+            self.peer_telemetry_retry_deadline = None;
+            return;
+        }
         let Some(call_id) = self
             .state
             .active_call
@@ -1747,6 +1999,7 @@ impl CoreWorker {
                     )
                     .await;
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                self.enter_suspend_if_needed();
                 self.sync_unread_badge();
             }
             WsSyncEvent::Frame(frame) => {
@@ -1785,6 +2038,7 @@ impl CoreWorker {
                         .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                     self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                    self.enter_suspend_if_needed();
                     if matches!(cf, ServerWsFrame::CallRemoteAudioControl { .. })
                         && self.state.revision != rev_before
                     {
@@ -1824,6 +2078,9 @@ impl CoreWorker {
                     .apply_ws_sync_event(WsSyncEvent::StateChanged(next_state));
                 if unexpected_drop {
                     self.record_ws_error("ws_reconnecting", None);
+                }
+                if next_state == WsConnectionState::Connected {
+                    self.maybe_spawn_outbox_drain();
                 }
             }
             other => self.state.apply_ws_sync_event(other),
@@ -2180,6 +2437,7 @@ impl CoreWorker {
             )
             .await;
         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+        self.enter_suspend_if_needed();
         match peer_telemetry_trigger {
             PeerTelemetryTrigger::None => {}
             PeerTelemetryTrigger::Throttled => self.maybe_send_peer_telemetry(false),
@@ -2223,6 +2481,7 @@ impl CoreWorker {
         self.state.auth_error = Some(reason);
         self.last_unread_badge = Some(0);
         self.notifications.set_unread_badge(0);
+        self.enter_suspend_if_needed();
         self.commit();
     }
 
@@ -2429,11 +2688,12 @@ impl CoreWorker {
             self.sync_unread_badge();
         }
 
-        let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
-        let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
-        self.ws_handle = Some(handle);
-        self.ws_rx = Some(rx);
-        self.publish_snapshot();
+        if self.is_suspended() {
+            self.enter_suspend_if_needed();
+        } else {
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        }
     }
 
     fn require_http(&mut self) -> Option<HttpClient> {
@@ -2859,6 +3119,7 @@ impl CoreWorker {
                 }
                 self.last_unread_badge = Some(0);
                 self.notifications.set_unread_badge(0);
+                self.enter_suspend_if_needed();
                 self.publish_snapshot();
             }
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
@@ -3145,6 +3406,7 @@ impl CoreWorker {
                 if notify_peer_telemetry {
                     self.maybe_send_peer_telemetry(true);
                 }
+                self.enter_suspend_if_needed();
                 self.publish_snapshot();
             }
             CoreCommand::RefreshScreenSources => {
@@ -3345,9 +3607,13 @@ impl CoreWorker {
                     });
                 }
             }
-            CoreCommand::SetAppForeground(_)
-            | CoreCommand::NetworkChanged { .. }
-            | CoreCommand::UploadAttachmentFromPath { .. }
+            CoreCommand::SetAppForeground(foreground) => {
+                self.handle_set_app_foreground(foreground);
+            }
+            CoreCommand::NetworkChanged { force_reconnect } => {
+                self.handle_network_changed(force_reconnect);
+            }
+            CoreCommand::UploadAttachmentFromPath { .. }
             | CoreCommand::TrimMemory { .. }
             | CoreCommand::ClearMediaCache => {}
             authed => {
@@ -3551,31 +3817,20 @@ impl CoreWorker {
                 self.send_outbox_request(&http, chat_id, &req).await;
             }
             CoreCommand::RetryOutbox { client_msg_id } => {
-                let Some((chat_id, body, reply_to_id, attachment_ids)) = self
-                    .state
-                    .outbox
-                    .iter_mut()
-                    .find(|o| o.client_msg_id == client_msg_id)
-                    .map(|o| {
-                        o.status = OutboxStatus::Sending;
-                        (
-                            o.chat_id,
-                            o.body.clone(),
-                            o.reply_to_id,
-                            o.attachment_ids.clone(),
-                        )
-                    })
-                else {
+                if self.outbox_drain_in_flight == Some(client_msg_id) {
+                    return;
+                }
+                let Some(entry) = self.state.mark_outbox_sending(client_msg_id) else {
                     return;
                 };
-                self.commit();
+                self.publish_snapshot();
                 let req = SendMessageRequest {
                     client_msg_id,
-                    body,
-                    reply_to_id,
-                    attachment_ids,
+                    body: entry.body,
+                    reply_to_id: entry.reply_to_id,
+                    attachment_ids: entry.attachment_ids,
                 };
-                self.send_outbox_request(&http, chat_id, &req).await;
+                self.send_outbox_request(&http, entry.chat_id, &req).await;
             }
             CoreCommand::EditMessage {
                 chat_id,
@@ -4250,7 +4505,7 @@ fn is_retryable_outbox_error(err: &HttpError) -> bool {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use crate::traits::MediaEngineError;
+    use crate::traits::{DeviceId, MediaEngineError};
     use crate::ui_contract::ActiveCallState;
 
     use super::*;

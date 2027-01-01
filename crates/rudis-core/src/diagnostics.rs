@@ -42,6 +42,7 @@ const SENSITIVE_KEYS: &[&str] = &[
 ];
 
 static OS_VERSION_CACHE: OnceLock<String> = OnceLock::new();
+static OS_VERSION_OVERRIDE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static ACTIVE_DIAGNOSTIC_CONTEXT: OnceLock<RwLock<Option<DiagnosticContext>>> = OnceLock::new();
 
 /// Active authenticated `(server_url, user_id)` context attached to newly created crash markers.
@@ -141,9 +142,29 @@ pub struct PendingCrashMarker {
     pub metadata_json: Option<serde_json::Value>,
 }
 
+/// Overrides the process-global OS version string returned by [`detect_os_version`].
+///
+/// Used on platforms such as Android where the host passes the formatted version
+/// (for example `"Android 15 (API 35)"`). Empty, whitespace-only, or control-only values
+/// are ignored without clearing an existing override.
+pub fn set_os_version_override(version: String) {
+    let cleaned = sanitize_meta_chars(&version, MAX_TELEMETRY_OS_VERSION_LEN);
+    if cleaned.is_empty() {
+        return;
+    }
+    let lock = OS_VERSION_OVERRIDE.get_or_init(|| RwLock::new(None));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(cleaned);
+}
+
 /// Detects a compact, control-character-free OS version string (at most 64 chars).
 #[must_use]
 pub fn detect_os_version() -> String {
+    if let Some(lock) = OS_VERSION_OVERRIDE.get()
+        && let Some(overridden) = lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+    {
+        return overridden;
+    }
     OS_VERSION_CACHE
         .get_or_init(detect_os_version_uncached)
         .clone()

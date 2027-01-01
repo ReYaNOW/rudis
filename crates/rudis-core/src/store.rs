@@ -108,6 +108,19 @@ impl OutboxEntry {
         }
     }
 
+    /// Returns `true` if this entry failed with a transient error and is eligible for
+    /// automatic FIFO retry upon reconnect or foreground resume.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self.status,
+            OutboxStatus::Failed {
+                retryable: true,
+                ..
+            }
+        )
+    }
+
     /// Converts this entry into the frozen UI contract view.
     #[must_use]
     pub fn to_view(&self) -> OutboxItemView {
@@ -951,6 +964,24 @@ impl AppState {
             entry.status = OutboxStatus::Failed { error, retryable };
             self.bump_revision();
         }
+    }
+
+    /// Returns the next retryable failed outbox entry in FIFO order, if any.
+    #[must_use]
+    pub fn next_retryable_outbox_entry(&self) -> Option<&OutboxEntry> {
+        self.outbox.iter().find(|entry| entry.is_retryable())
+    }
+
+    /// Marks an outbox entry as `Sending` and returns a cloned copy for dispatch.
+    pub fn mark_outbox_sending(&mut self, client_msg_id: Uuid) -> Option<OutboxEntry> {
+        let entry = self
+            .outbox
+            .iter_mut()
+            .find(|o| o.client_msg_id == client_msg_id)?;
+        entry.status = OutboxStatus::Sending;
+        let cloned = entry.clone();
+        self.bump_revision();
+        Some(cloned)
     }
 
     /// Inserts a decoded image into the bounded in-memory LRU (≤ 64 MiB / 16 images).
