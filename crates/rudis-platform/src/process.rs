@@ -1150,16 +1150,16 @@ mod tests {
 
         let root = TempDirGuard::new("rudis-win-detached-eof");
         let out_file = root.path().join("out.txt");
-        let script = concat!(
-            "@echo off\r\n",
-            "findstr \".\" > out.txt.tmp\r\n",
-            "move /Y out.txt.tmp out.txt >nul\r\n",
-        );
-        std::fs::write(root.path().join("helper.cmd"), script).expect("write helper.cmd");
+        let tmp_file = root.path().join("out.txt.tmp");
 
         let (read_end, mut write_end) = std::io::pipe().expect("create anonymous pipe");
-        let mut command = Command::new("cmd.exe");
-        command.current_dir(root.path()).args(["/C", "helper.cmd"]);
+        let mut command = Command::new("powershell.exe");
+        command.current_dir(root.path()).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; $data = [Console]::In.ReadToEnd(); [System.IO.File]::WriteAllText('out.txt.tmp', $data); Move-Item -Force 'out.txt.tmp' 'out.txt'",
+        ]);
 
         let pid =
             spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
@@ -1170,7 +1170,7 @@ mod tests {
             .expect("write marker to detached child stdin");
         write_end.flush().expect("flush pipe write end");
 
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(150));
         assert!(
             !out_file.exists(),
             "detached child should keep waiting until stdin pipe reaches EOF"
@@ -1178,10 +1178,15 @@ mod tests {
 
         drop(write_end);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !out_file.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(25));
         }
+        assert!(
+            out_file.exists(),
+            "detached child did not finish after stdin EOF (tmp exists: {})",
+            tmp_file.exists()
+        );
         assert_eq!(
             std::fs::read_to_string(&out_file)
                 .expect("read marker output after EOF")
