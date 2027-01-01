@@ -212,6 +212,8 @@ class RudisApp : Application() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val networkLogic = NetworkMonitorLogic()
     private var networkRegistered = false
+    private lateinit var audioOutputObserver: AudioOutputObserver
+    private lateinit var liveKitBridge: LiveKitBridge
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -237,6 +239,11 @@ class RudisApp : Application() {
         hostShellDelegate = pickers
         mediaDelegate = MediaBridge()
         notificationDelegate = AndroidNotificationSink()
+        audioOutputObserver = AudioOutputObserver(applicationContext)
+        audioOutputObserver.startObserving()
+        liveKitBridge = LiveKitBridge(applicationContext, audioOutputObserver)
+        callMediaDelegate = liveKitBridge
+        callServiceController = liveKitBridge
         initNativeHost()
     }
 
