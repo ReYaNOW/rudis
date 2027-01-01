@@ -156,6 +156,18 @@ mod imp {
     /// Stable synthetic-like source ID representing the interactive Wayland portal picker.
     pub const WAYLAND_PORTAL_SOURCE_ID: &str = "wayland:portal";
 
+    /// Upper bound for non-interactive D-Bus setup calls before the user-facing `Start` picker.
+    const PORTAL_DBUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Build a fresh per-session D-Bus connection and ScreenCast proxy.
+    ///
+    /// Avoids `Screencast::new()`, which caches a process-global `zbus::Connection` bound to the
+    /// first ephemeral `current_thread` Tokio runtime and hangs on subsequent screen-share starts.
+    pub(super) async fn connect_screencast_proxy() -> Result<Screencast, ashpd::Error> {
+        let connection = ashpd::zbus::Connection::session().await?;
+        Screencast::with_connection(connection).await
+    }
+
     /// Enumerate Wayland screen-share sources (portal picker entry).
     pub fn list_video_sources() -> Result<Vec<ScreenSourceInfo>, MediaEngineError> {
         Ok(vec![ScreenSourceInfo {
@@ -291,40 +303,97 @@ mod imp {
                 };
 
                 rt.block_on(async move {
-                    let proxy = match Screencast::new().await {
-                        Ok(p) => p,
-                        Err(err) => {
+                    let proxy = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        connect_screencast_proxy(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(err)) => {
                             tracing::warn!(error = %err, "Wayland ScreenCast portal unavailable");
                             let _ = init_tx.send(Err(MediaEngineError::Unavailable(format!(
                                 "Wayland ScreenCast portal unavailable: {err}"
                             ))));
                             return;
                         }
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast portal connection timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::Unavailable(
+                                "Wayland ScreenCast portal connection timed out".to_string(),
+                            )));
+                            return;
+                        }
                     };
 
                     // Query supported source types and cursor modes BEFORE select_sources so we
                     // never pass unsupported flags that cause the portal to close the session.
-                    let avail_sources = match proxy.available_source_types().await {
-                        Ok(flags) => map_source_caps(flags),
-                        Err(_) => WaylandSourceCapabilities {
+                    let avail_sources = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.available_source_types(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(flags)) => map_source_caps(flags),
+                        Ok(Err(_)) => WaylandSourceCapabilities {
                             monitor: true,
                             window: true,
                             virtual_display: false,
                         },
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast AvailableSourceTypes timed out"
+                            );
+                            WaylandSourceCapabilities {
+                                monitor: true,
+                                window: true,
+                                virtual_display: false,
+                            }
+                        }
                     };
-                    let avail_cursors = match proxy.available_cursor_modes().await {
-                        Ok(flags) => map_cursor_caps(flags),
-                        Err(_) => WaylandCursorCapabilities::default(),
+                    let avail_cursors = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.available_cursor_modes(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(flags)) => map_cursor_caps(flags),
+                        Ok(Err(_)) => WaylandCursorCapabilities::default(),
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast AvailableCursorModes timed out"
+                            );
+                            WaylandCursorCapabilities::default()
+                        }
                     };
 
-                    let session = match proxy.create_session(CreateSessionOptions::default()).await
+                    let session = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.create_session(CreateSessionOptions::default()),
+                    )
+                    .await
                     {
-                        Ok(s) => s,
-                        Err(err) => {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
                             tracing::warn!(error = %err, "Wayland ScreenCast CreateSession failed");
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "ScreenCast CreateSession failed: {err}"
                             ))));
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast CreateSession timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                                "ScreenCast CreateSession timed out".to_string(),
+                            )));
                             return;
                         }
                     };
@@ -334,7 +403,11 @@ mod imp {
                         "Wayland ScreenCast portal session created"
                     );
 
-                    let closed_stream = session.receive_closed().await.ok();
+                    let closed_stream =
+                        tokio::time::timeout(PORTAL_DBUS_TIMEOUT, session.receive_closed())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
 
                     let mut select_opts = SelectSourcesOptions::default()
                         .set_multiple(false)
@@ -348,9 +421,26 @@ mod imp {
                         select_opts = select_opts.set_cursor_mode(map_cursor_mode(cursor_mode));
                     }
 
-                    let select_res = match proxy.select_sources(&session, select_opts).await {
-                        Ok(req) => req.response(),
-                        Err(err) => Err(err),
+                    let select_res = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.select_sources(&session, select_opts),
+                    )
+                    .await
+                    {
+                        Ok(Ok(req)) => req.response(),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast SelectSources timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                                "ScreenCast SelectSources timed out".to_string(),
+                            )));
+                            return;
+                        }
                     };
                     if let Err(err) = select_res {
                         let _ = session.close().await;
@@ -1261,6 +1351,71 @@ mod tests {
                     panic!("expected Unavailable without D-Bus session bus, got Err({other:?})")
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_connect_screencast_proxy_survives_consecutive_runtimes() {
+        use std::time::{Duration, Instant};
+
+        let has_dbus_env =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let has_runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| std::path::PathBuf::from(dir).join("bus").exists());
+        let has_session_bus = has_dbus_env || has_runtime_bus;
+
+        let run_once = |run_idx: u8| -> (bool, Duration) {
+            let started = Instant::now();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build current_thread runtime");
+
+            let connected = rt.block_on(async move {
+                let proxy_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    super::imp::connect_screencast_proxy(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("connect_screencast_proxy timed out on run {run_idx}"));
+
+                match proxy_res {
+                    Ok(proxy) => {
+                        let _avail = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            proxy.available_source_types(),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("available_source_types timed out on run {run_idx}")
+                        });
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+
+            drop(rt);
+            (connected, started.elapsed())
+        };
+
+        let (ok1, elapsed1) = run_once(1);
+        let (ok2, elapsed2) = run_once(2);
+
+        if has_session_bus {
+            // Both runs must finish cleanly without hanging; they should also agree on whether
+            // the ScreenCast portal is available on this host.
+            assert_eq!(
+                ok1, ok2,
+                "consecutive ScreenCast portal runs disagreed: run1={ok1} ({elapsed1:?}), run2={ok2} ({elapsed2:?})"
+            );
+        } else {
+            assert!(!ok1 && !ok2, "expected Err without D-Bus session bus");
+            assert!(
+                elapsed1 < Duration::from_secs(2) && elapsed2 < Duration::from_secs(2),
+                "expected fast Err without D-Bus session bus, got run1={elapsed1:?}, run2={elapsed2:?}"
+            );
         }
     }
 }

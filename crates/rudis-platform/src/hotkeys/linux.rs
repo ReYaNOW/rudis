@@ -826,7 +826,13 @@ async fn run_wayland_portal_loop(
         BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, ListShortcutsOptions,
     };
 
-    let Ok(portal) = GlobalShortcuts::new().await else {
+    // Build a fresh per-session D-Bus connection instead of `GlobalShortcuts::new()`, which
+    // caches a process-global `zbus::Connection` bound to the first ephemeral Tokio runtime.
+    let Ok(connection) = ashpd::zbus::Connection::session().await else {
+        mark_wayland_unavailable(&shared);
+        return;
+    };
+    let Ok(portal) = GlobalShortcuts::with_connection(connection).await else {
         mark_wayland_unavailable(&shared);
         return;
     };
