@@ -1,0 +1,1025 @@
+//! Mobile `Settings` screen (`ScreenId::Settings`, O1 navigation without bottom tab bar).
+//!
+//! Layout follows `docs/superpowers/specs/assets/stage3-android/05-settings-profile.png`:
+//! - Header `← Настройки`.
+//! - Profile card: circular avatar with edit badge (`ShellEffect::OpenAvatarPicker`),
+//!   display name, `@username`, server host + connection status + ping in `мс`.
+//! - Guest upgrade card when `me.kind == UserKind::Guest`.
+//! - Sections: `АУДИО И ВИДЕО`, `УВЕДОМЛЕНИЯ И ЧАТ`, `ПАМЯТЬ И АККАУНТ`
+//!   (formatted `media_cache_bytes` + «Очистить», «Выйти из аккаунта`), version footer.
+
+use rudis_core::traits::VoiceMode;
+use rudis_core::ui_contract::{
+    AppStateSnapshot, ClientSettingsView, CoreCommand, WsConnectionState,
+};
+use rudis_draw::{Color, DrawList, Rect, palette};
+use rudis_proto::UserKind;
+use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+
+use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
+use crate::call_context_menu::local_rtt_ms;
+use crate::widgets::{rect_contains, round_px, snap_rect};
+
+use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
+use super::{MobileInsets, ShellEffect};
+
+/// Reserved `GestureNodeId` range for `MobileSettingsScreen`.
+pub(crate) const SETTINGS_NODE_MIN: u64 = 60_000;
+pub(crate) const SETTINGS_NODE_MAX: u64 = 69_999;
+
+const NODE_SETTINGS_SCROLL: GestureNodeId = GestureNodeId(60_000);
+const NODE_SETTINGS_BACK: GestureNodeId = GestureNodeId(60_001);
+const NODE_SETTINGS_AVATAR: GestureNodeId = GestureNodeId(60_002);
+const NODE_SETTINGS_DELETE_AVATAR: GestureNodeId = GestureNodeId(60_003);
+const NODE_SETTINGS_VOICE_MODE: GestureNodeId = GestureNodeId(60_010);
+const NODE_SETTINGS_AI_NOISE: GestureNodeId = GestureNodeId(60_011);
+const NODE_SETTINGS_AUDIO_OUTPUT: GestureNodeId = GestureNodeId(60_012);
+const NODE_SETTINGS_DEVICES: GestureNodeId = GestureNodeId(60_013);
+const NODE_SETTINGS_NOTIFICATIONS: GestureNodeId = GestureNodeId(60_020);
+const NODE_SETTINGS_SOUNDS: GestureNodeId = GestureNodeId(60_021);
+const NODE_SETTINGS_AUTOSCROLL: GestureNodeId = GestureNodeId(60_022);
+const NODE_SETTINGS_GIF_META: GestureNodeId = GestureNodeId(60_023);
+const NODE_SETTINGS_CLEAR_CACHE: GestureNodeId = GestureNodeId(60_030);
+const NODE_SETTINGS_LOGOUT: GestureNodeId = GestureNodeId(60_031);
+
+/// Recorded layout geometry from the last render of [`MobileSettingsScreen`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MobileSettingsLayout {
+    pub has_bottom_tab_bar: bool,
+    pub header_title: String,
+    pub back_rect: Rect,
+    pub avatar_rect: Rect,
+    pub guest_upgrade_card_rect: Option<Rect>,
+    pub guest_upgrade_title: Option<String>,
+    pub voice_mode_row_rect: Rect,
+    pub ai_noise_row_rect: Rect,
+    pub audio_output_row_rect: Rect,
+    pub devices_row_rect: Rect,
+    pub notifications_row_rect: Rect,
+    pub sounds_row_rect: Rect,
+    pub autoscroll_row_rect: Rect,
+    pub gif_meta_row_rect: Rect,
+    pub cache_subtitle: String,
+    pub clear_cache_button_rect: Rect,
+    pub logout_row_rect: Rect,
+    pub version_label: String,
+}
+
+/// Outcome of handling a tap on [`MobileSettingsScreen`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsTapOutcome {
+    pub commands: Vec<CoreCommand>,
+    pub shell_effects: Vec<ShellEffect>,
+    pub pop_settings: bool,
+}
+
+#[derive(Clone, Debug)]
+enum SettingsHitAction {
+    Back,
+    PickAvatar,
+    DeleteAvatar,
+    ToggleVoiceMode,
+    ToggleAiNoise,
+    CycleAudioOutput,
+    RefreshDevices,
+    ToggleNotifications,
+    ToggleSounds,
+    ToggleAutoscroll,
+    ToggleGifMeta,
+    ClearMediaCache,
+    Logout,
+}
+
+/// Arguments for [`MobileSettingsScreen::render`].
+pub(crate) struct SettingsRenderArgs<'a> {
+    pub list: &'a mut DrawList,
+    pub text: &'a mut TextSystem,
+    pub avatars: &'a mut AvatarTextureCache,
+    pub snapshot: &'a AppStateSnapshot,
+    pub insets: MobileInsets,
+    pub viewport_px: (u32, u32),
+    pub scale: f32,
+}
+
+/// Stateful controller for the O1 mobile `Settings` screen.
+#[derive(Clone, Debug, Default)]
+pub struct MobileSettingsScreen {
+    layout: MobileSettingsLayout,
+    scroll_y_px: f32,
+    max_scroll_px: i32,
+    hits: Vec<(GestureNodeId, Rect, SettingsHitAction)>,
+    cached_settings: ClientSettingsView,
+    cached_audio_outputs: Vec<String>,
+}
+
+impl MobileSettingsScreen {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn layout(&self) -> &MobileSettingsLayout {
+        &self.layout
+    }
+
+    #[must_use]
+    pub fn scroll_y_px(&self) -> f32 {
+        self.scroll_y_px
+    }
+
+    #[must_use]
+    pub fn max_scroll_px(&self) -> i32 {
+        self.max_scroll_px
+    }
+
+    pub fn scroll_by_px(&mut self, dy_px: f32) {
+        if !dy_px.is_finite() {
+            return;
+        }
+        let max = self.max_scroll_px.max(0) as f32;
+        self.scroll_y_px = (self.scroll_y_px + dy_px).clamp(0.0, max).round();
+    }
+
+    pub fn set_scroll_y_px(&mut self, pos_px: f32) {
+        if !pos_px.is_finite() {
+            return;
+        }
+        let max = self.max_scroll_px.max(0) as f32;
+        self.scroll_y_px = pos_px.clamp(0.0, max).round();
+    }
+
+    pub fn reset(&mut self) {
+        self.scroll_y_px = 0.0;
+        self.max_scroll_px = 0;
+        self.hits.clear();
+        self.layout = MobileSettingsLayout::default();
+    }
+
+    /// Hit-tests `(x_px, y_px)` against interactive rows and buttons.
+    #[must_use]
+    pub fn hit_test(&self, x_px: f32, y_px: f32, scale: f32) -> GestureTarget {
+        let s = safe_mobile_scale(scale);
+        let (x, y) = (x_px / s, y_px / s);
+        for (node, rect, _) in self.hits.iter().rev() {
+            if rect_contains(*rect, x, y) {
+                return GestureTarget {
+                    tap: Some(*node),
+                    drag: GestureDrag::Scroll(NODE_SETTINGS_SCROLL),
+                    ..GestureTarget::default()
+                };
+            }
+        }
+        GestureTarget {
+            drag: GestureDrag::Scroll(NODE_SETTINGS_SCROLL),
+            ..GestureTarget::default()
+        }
+    }
+
+    /// Dispatches a tap on a settings control.
+    pub fn handle_tap(&mut self, node_id: GestureNodeId) -> SettingsTapOutcome {
+        let Some(action) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == node_id)
+            .map(|(_, _, a)| a.clone())
+        else {
+            return SettingsTapOutcome::default();
+        };
+
+        let mut out = SettingsTapOutcome::default();
+        match action {
+            SettingsHitAction::Back => out.pop_settings = true,
+            SettingsHitAction::PickAvatar => out.shell_effects.push(ShellEffect::OpenAvatarPicker),
+            SettingsHitAction::DeleteAvatar => out.commands.push(CoreCommand::DeleteMyAvatar),
+            SettingsHitAction::ToggleVoiceMode => {
+                let next = match self.cached_settings.voice_mode {
+                    VoiceMode::Vad { .. } => VoiceMode::PushToTalk { active: false },
+                    VoiceMode::PushToTalk { .. } => VoiceMode::Vad {
+                        threshold_db: self.cached_settings.vad_threshold,
+                    },
+                };
+                out.commands.push(CoreCommand::SetVoiceMode(next));
+            }
+            SettingsHitAction::ToggleAiNoise => {
+                let mut next = self.cached_settings.clone();
+                next.ai_noise_suppression = !next.ai_noise_suppression;
+                out.commands
+                    .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+            }
+            SettingsHitAction::CycleAudioOutput => {
+                if !self.cached_audio_outputs.is_empty() {
+                    let cur = self
+                        .cached_settings
+                        .selected_audio_output
+                        .as_deref()
+                        .and_then(|id| self.cached_audio_outputs.iter().position(|d| d == id))
+                        .unwrap_or(0);
+                    let next = (cur + 1) % self.cached_audio_outputs.len();
+                    if let Some(dev_id) = self.cached_audio_outputs.get(next).cloned() {
+                        out.commands.push(CoreCommand::SelectDevices {
+                            audio_in: self.cached_settings.selected_audio_input.clone(),
+                            audio_out: Some(dev_id),
+                            camera: self.cached_settings.selected_camera.clone(),
+                        });
+                    }
+                } else {
+                    out.commands.push(CoreCommand::RefreshDevices);
+                }
+            }
+            SettingsHitAction::RefreshDevices => out.commands.push(CoreCommand::RefreshDevices),
+            SettingsHitAction::ToggleNotifications => {
+                let mut next = self.cached_settings.clone();
+                next.notifications_enabled = !next.notifications_enabled;
+                out.commands
+                    .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+            }
+            SettingsHitAction::ToggleSounds => {
+                let mut next = self.cached_settings.clone();
+                next.sounds_enabled = !next.sounds_enabled;
+                out.commands
+                    .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+            }
+            SettingsHitAction::ToggleAutoscroll => {
+                let mut next = self.cached_settings.clone();
+                next.autoscroll_on_typing = !next.autoscroll_on_typing;
+                out.commands
+                    .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+            }
+            SettingsHitAction::ToggleGifMeta => {
+                let mut next = self.cached_settings.clone();
+                next.show_gif_metadata = !next.show_gif_metadata;
+                out.commands
+                    .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+            }
+            SettingsHitAction::ClearMediaCache => out.commands.push(CoreCommand::ClearMediaCache),
+            SettingsHitAction::Logout => out.commands.push(CoreCommand::Logout),
+        }
+        out
+    }
+
+    /// Renders the O1 `Settings` screen without a bottom tab bar.
+    pub(crate) fn render(&mut self, mut args: SettingsRenderArgs<'_>) {
+        self.hits.clear();
+        self.layout = MobileSettingsLayout::default();
+
+        if args.viewport_px.0 == 0 || args.viewport_px.1 == 0 {
+            return;
+        }
+        let s = safe_mobile_scale(args.scale);
+        let vw = (args.viewport_px.0 as f32 / s).round();
+        let vh = (args.viewport_px.1 as f32 / s).round();
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+
+        self.cached_settings = args.snapshot.settings.clone();
+        self.cached_audio_outputs = args
+            .snapshot
+            .audio_outputs
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+
+        args.list
+            .rounded_rect(Rect::new(0.0, 0.0, vw, vh), [0.0; 4], palette::BG);
+
+        let top_dp = (args.insets.top_px.max(0) as f32 / s).round();
+        let bot_dp = (args.insets.bottom_px.max(0) as f32 / s).round();
+        let header_h = 52.0;
+        let header_bottom = (top_dp + header_h).round();
+        let pad = 16.0;
+        let iw = (vw - pad * 2.0).max(120.0);
+
+        let scroll_dp = (self.scroll_y_px / s).round();
+        let body_top = header_bottom;
+        let body_h = (vh - body_top - bot_dp).max(0.0);
+        args.list.push_clip(Rect::new(0.0, body_top, vw, body_h));
+
+        let mut cy = (body_top + 12.0 - scroll_dp).round();
+        cy = self.render_profile_card(&mut args, pad, iw, cy, s);
+        if args
+            .snapshot
+            .me
+            .as_ref()
+            .is_some_and(|u| u.kind == UserKind::Guest)
+        {
+            cy = self.render_guest_upgrade_card(&mut args, pad, iw, cy, s);
+        }
+        cy = self.render_audio_video_section(&mut args, pad, iw, cy, s);
+        cy = self.render_notifications_section(&mut args, pad, iw, cy, s);
+        cy = self.render_storage_account_section(&mut args, pad, iw, cy, s);
+
+        let version = format!("Rudis · v{}", env!("CARGO_PKG_VERSION"));
+        let ver_rect = Rect::new(pad, (cy + 14.0).round(), iw, 24.0);
+        draw_centered_text(
+            args.list,
+            args.text,
+            ver_rect,
+            &version,
+            12.0,
+            palette::TEXT_MUTED,
+            s,
+        );
+        self.layout.version_label = version;
+        cy = (ver_rect.bottom() + 20.0).round();
+
+        args.list.pop_clip();
+
+        let content_h = (cy + scroll_dp - body_top).max(0.0);
+        let max_scroll_dp = (content_h - body_h).max(0.0);
+        self.max_scroll_px = (max_scroll_dp * s).round() as i32;
+        self.scroll_y_px = self.scroll_y_px.clamp(0.0, self.max_scroll_px as f32);
+
+        self.render_header(args.list, args.text, vw, top_dp, header_h, s);
+    }
+
+    fn render_header(
+        &mut self,
+        list: &mut DrawList,
+        text: &mut TextSystem,
+        vw: f32,
+        top_dp: f32,
+        header_h: f32,
+        s: f32,
+    ) {
+        let hr = snap_rect(Rect::new(0.0, 0.0, vw, top_dp + header_h), s);
+        list.rounded_rect(hr, [0.0; 4], palette::BG);
+        list.rounded_rect(
+            snap_rect(Rect::new(0.0, hr.bottom() - 1.0, vw, 1.0), s),
+            [0.0; 4],
+            palette::BORDER,
+        );
+
+        let back = snap_rect(Rect::new(10.0, top_dp + 6.0, 40.0, 40.0), s);
+        draw_centered_text(list, text, back, "←", 20.0, palette::TEXT, s);
+        self.layout.back_rect = back;
+        self.hits
+            .push((NODE_SETTINGS_BACK, back, SettingsHitAction::Back));
+
+        let title = "Настройки";
+        draw_left_text(
+            list,
+            text,
+            Rect::new(
+                back.right() + 6.0,
+                top_dp,
+                (vw - back.right() - 20.0).max(80.0),
+                header_h,
+            ),
+            title,
+            TextStyle::sans_bold(19.0, palette::TEXT),
+            s,
+        );
+        self.layout.header_title = title.to_owned();
+    }
+
+    fn render_profile_card(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        let card = snap_rect(Rect::new(x, cy, w, 96.0), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let av = snap_rect(Rect::new(card.x + 14.0, card.y + 18.0, 56.0, 56.0), s);
+        if let Some(me) = args.snapshot.me.as_ref() {
+            draw_user_avatar(
+                args.list,
+                args.text,
+                args.avatars,
+                args.snapshot,
+                UserAvatarSpec {
+                    rect: av,
+                    user_id: me.id,
+                    display_name: &me.display_name,
+                    avatar_hash: me.avatar_hash.as_deref(),
+                    is_group: false,
+                    scale: s,
+                },
+            );
+        } else {
+            args.list.rounded_rect(av, [28.0; 4], palette::ACCENT);
+        }
+
+        let edit_badge = snap_rect(
+            Rect::new(av.right() - 18.0, av.bottom() - 18.0, 20.0, 20.0),
+            s,
+        );
+        args.list
+            .rounded_rect(edit_badge, [10.0; 4], palette::ACCENT);
+        draw_centered_text(
+            args.list,
+            args.text,
+            edit_badge,
+            "✎",
+            10.5,
+            palette::TEXT,
+            s,
+        );
+        self.layout.avatar_rect = av;
+        self.hits
+            .push((NODE_SETTINGS_AVATAR, av, SettingsHitAction::PickAvatar));
+
+        let tx = (av.right() + 14.0).round();
+        let tw = (card.right() - tx - 14.0).max(60.0);
+        let name = args
+            .snapshot
+            .me
+            .as_ref()
+            .map_or("Профиль", |u| u.display_name.as_str());
+        let handle = args.snapshot.me.as_ref().map_or_else(
+            || "@guest".to_owned(),
+            |u| match (&u.username, u.kind) {
+                (Some(un), _) if !un.is_empty() => format!("@{un}"),
+                (_, UserKind::Guest) => "Гость".to_owned(),
+                _ => String::new(),
+            },
+        );
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(tx, card.y + 14.0, tw, 24.0),
+            name,
+            TextStyle::sans_bold(16.5, palette::TEXT),
+            s,
+        );
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(tx, card.y + 39.0, tw, 20.0),
+            &handle,
+            TextStyle::sans(13.0, palette::TEXT_SECONDARY),
+            s,
+        );
+
+        let status_dot_col = match args.snapshot.ws_state {
+            WsConnectionState::Connected => palette::SUCCESS,
+            WsConnectionState::Connecting | WsConnectionState::Reconnecting => palette::WARNING,
+            WsConnectionState::Disconnected => palette::TEXT_MUTED,
+        };
+        let dot = snap_rect(Rect::new(tx, card.y + 68.0, 7.0, 7.0), s);
+        args.list.rounded_rect(dot, [3.5; 4], status_dot_col);
+        let status_line = format_server_status_line(args.snapshot);
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(tx + 12.0, card.y + 61.0, (tw - 12.0).max(40.0), 20.0),
+            &status_line,
+            TextStyle::sans(12.0, status_dot_col),
+            s,
+        );
+
+        if args
+            .snapshot
+            .me
+            .as_ref()
+            .and_then(|u| u.avatar_hash.as_deref())
+            .is_some_and(|h| !h.is_empty())
+        {
+            let del = snap_rect(Rect::new(card.right() - 78.0, card.y + 12.0, 64.0, 24.0), s);
+            args.list.rounded_rect(del, [8.0; 4], palette::BTN_NEUTRAL);
+            draw_centered_text(
+                args.list,
+                args.text,
+                del,
+                "Удалить",
+                11.0,
+                palette::ERROR,
+                s,
+            );
+            self.hits.push((
+                NODE_SETTINGS_DELETE_AVATAR,
+                del,
+                SettingsHitAction::DeleteAvatar,
+            ));
+        }
+
+        (card.bottom() + 18.0).round()
+    }
+
+    fn render_guest_upgrade_card(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        let card = snap_rect(Rect::new(x, cy, w, 92.0), s);
+        args.list
+            .rounded_rect(card, [14.0; 4], palette::ACCENT.with_alpha(0.18));
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::ACCENT);
+
+        let title = "Перейти на постоянный аккаунт";
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(
+                card.x + 14.0,
+                card.y + 12.0,
+                (card.w - 28.0).max(60.0),
+                22.0,
+            ),
+            title,
+            TextStyle::sans_bold(14.5, palette::TEXT),
+            s,
+        );
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(
+                card.x + 14.0,
+                card.y + 36.0,
+                (card.w - 28.0).max(60.0),
+                42.0,
+            ),
+            "Задайте логин и пароль, чтобы сохранить чаты и входить с других устройств.",
+            TextStyle::sans(12.0, palette::TEXT_SECONDARY),
+            s,
+        );
+        self.layout.guest_upgrade_card_rect = Some(card);
+        self.layout.guest_upgrade_title = Some(title.to_owned());
+        (card.bottom() + 18.0).round()
+    }
+
+    fn render_audio_video_section(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        draw_section_header(args.list, args.text, x, cy, w, "АУДИО И ВИДЕО", s);
+        let card_y = (cy + 24.0).round();
+        let row_h = 54.0;
+        let card = snap_rect(Rect::new(x, card_y, w, row_h * 4.0), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let voice_val = match args.snapshot.settings.voice_mode {
+            VoiceMode::Vad { .. } => "Активация по голосу ›",
+            VoiceMode::PushToTalk { .. } => "Нажми и говори ›",
+        };
+        let r0 = snap_rect(Rect::new(x, card_y, w, row_h), s);
+        draw_value_row(
+            args.list,
+            args.text,
+            r0,
+            "Режим микрофона",
+            None,
+            voice_val,
+            s,
+        );
+        self.layout.voice_mode_row_rect = r0;
+        self.hits.push((
+            NODE_SETTINGS_VOICE_MODE,
+            r0,
+            SettingsHitAction::ToggleVoiceMode,
+        ));
+        draw_divider(args.list, x, r0.bottom(), w, s);
+
+        let r1 = snap_rect(Rect::new(x, r0.bottom(), w, row_h), s);
+        draw_toggle_row(
+            args.list,
+            args.text,
+            r1,
+            "ИИ-шумоподавление",
+            Some("FastEnhancer"),
+            args.snapshot.settings.ai_noise_suppression,
+            s,
+        );
+        self.layout.ai_noise_row_rect = r1;
+        self.hits
+            .push((NODE_SETTINGS_AI_NOISE, r1, SettingsHitAction::ToggleAiNoise));
+        draw_divider(args.list, x, r1.bottom(), w, s);
+
+        let out_name = active_audio_output_label(args.snapshot);
+        let r2 = snap_rect(Rect::new(x, r1.bottom(), w, row_h), s);
+        draw_value_row(args.list, args.text, r2, "Вывод звука", None, &out_name, s);
+        self.layout.audio_output_row_rect = r2;
+        self.hits.push((
+            NODE_SETTINGS_AUDIO_OUTPUT,
+            r2,
+            SettingsHitAction::CycleAudioOutput,
+        ));
+        draw_divider(args.list, x, r2.bottom(), w, s);
+
+        let r3 = snap_rect(Rect::new(x, r2.bottom(), w, row_h), s);
+        draw_value_row(
+            args.list,
+            args.text,
+            r3,
+            "Громкость и устройства",
+            None,
+            "Микрофон, камера ›",
+            s,
+        );
+        self.layout.devices_row_rect = r3;
+        self.hits
+            .push((NODE_SETTINGS_DEVICES, r3, SettingsHitAction::RefreshDevices));
+
+        (card.bottom() + 20.0).round()
+    }
+
+    fn render_notifications_section(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        draw_section_header(args.list, args.text, x, cy, w, "УВЕДОМЛЕНИЯ И ЧАТ", s);
+        let card_y = (cy + 24.0).round();
+        let row_h = 52.0;
+        let card = snap_rect(Rect::new(x, card_y, w, row_h * 4.0), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let st = &args.snapshot.settings;
+        let r0 = snap_rect(Rect::new(x, card_y, w, row_h), s);
+        draw_toggle_row(
+            args.list,
+            args.text,
+            r0,
+            "Уведомления",
+            None,
+            st.notifications_enabled,
+            s,
+        );
+        self.layout.notifications_row_rect = r0;
+        self.hits.push((
+            NODE_SETTINGS_NOTIFICATIONS,
+            r0,
+            SettingsHitAction::ToggleNotifications,
+        ));
+        draw_divider(args.list, x, r0.bottom(), w, s);
+
+        let r1 = snap_rect(Rect::new(x, r0.bottom(), w, row_h), s);
+        draw_toggle_row(
+            args.list,
+            args.text,
+            r1,
+            "Звуки",
+            None,
+            st.sounds_enabled,
+            s,
+        );
+        self.layout.sounds_row_rect = r1;
+        self.hits
+            .push((NODE_SETTINGS_SOUNDS, r1, SettingsHitAction::ToggleSounds));
+        draw_divider(args.list, x, r1.bottom(), w, s);
+
+        let r2 = snap_rect(Rect::new(x, r1.bottom(), w, row_h), s);
+        draw_toggle_row(
+            args.list,
+            args.text,
+            r2,
+            "Автопрокрутка при наборе",
+            None,
+            st.autoscroll_on_typing,
+            s,
+        );
+        self.layout.autoscroll_row_rect = r2;
+        self.hits.push((
+            NODE_SETTINGS_AUTOSCROLL,
+            r2,
+            SettingsHitAction::ToggleAutoscroll,
+        ));
+        draw_divider(args.list, x, r2.bottom(), w, s);
+
+        let r3 = snap_rect(Rect::new(x, r2.bottom(), w, row_h), s);
+        draw_toggle_row(
+            args.list,
+            args.text,
+            r3,
+            "Подписи под GIF",
+            None,
+            st.show_gif_metadata,
+            s,
+        );
+        self.layout.gif_meta_row_rect = r3;
+        self.hits
+            .push((NODE_SETTINGS_GIF_META, r3, SettingsHitAction::ToggleGifMeta));
+
+        (card.bottom() + 20.0).round()
+    }
+
+    fn render_storage_account_section(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        draw_section_header(args.list, args.text, x, cy, w, "ПАМЯТЬ И АККАУНТ", s);
+        let card_y = (cy + 24.0).round();
+        let row0_h = 62.0;
+        let row1_h = 52.0;
+        let card = snap_rect(Rect::new(x, card_y, w, row0_h + row1_h), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let cache_sub = format!(
+            "{} / 256 МБ",
+            format_cache_bytes(args.snapshot.media_cache_bytes)
+        );
+        let r0 = snap_rect(Rect::new(x, card_y, w, row0_h), s);
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(r0.x + 14.0, r0.y + 10.0, (r0.w - 118.0).max(60.0), 22.0),
+            "Кэш медиа",
+            TextStyle::sans(14.5, palette::TEXT),
+            s,
+        );
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(r0.x + 14.0, r0.y + 32.0, (r0.w - 118.0).max(60.0), 18.0),
+            &cache_sub,
+            TextStyle::sans(12.0, palette::TEXT_MUTED),
+            s,
+        );
+        let clear_btn = snap_rect(Rect::new(r0.right() - 96.0, r0.y + 14.0, 82.0, 34.0), s);
+        args.list
+            .rounded_rect(clear_btn, [10.0; 4], palette::BTN_NEUTRAL);
+        args.list
+            .rounded_rect_border(clear_btn, [10.0; 4], 1.0, palette::BORDER);
+        draw_centered_text(
+            args.list,
+            args.text,
+            clear_btn,
+            "Очистить",
+            12.5,
+            palette::TEXT,
+            s,
+        );
+
+        self.layout.cache_subtitle = cache_sub;
+        self.layout.clear_cache_button_rect = clear_btn;
+        self.hits.push((
+            NODE_SETTINGS_CLEAR_CACHE,
+            clear_btn,
+            SettingsHitAction::ClearMediaCache,
+        ));
+        draw_divider(args.list, x, r0.bottom(), w, s);
+
+        let r1 = snap_rect(Rect::new(x, r0.bottom(), w, row1_h), s);
+        draw_left_text(
+            args.list,
+            args.text,
+            Rect::new(r1.x + 14.0, r1.y, (r1.w - 56.0).max(60.0), r1.h),
+            "Выйти из аккаунта",
+            TextStyle::sans_bold(14.5, palette::ERROR),
+            s,
+        );
+        draw_centered_text(
+            args.list,
+            args.text,
+            Rect::new(r1.right() - 40.0, r1.y, 28.0, r1.h),
+            "→]",
+            14.0,
+            palette::ERROR,
+            s,
+        );
+        self.layout.logout_row_rect = r1;
+        self.hits
+            .push((NODE_SETTINGS_LOGOUT, r1, SettingsHitAction::Logout));
+
+        (card.bottom() + 14.0).round()
+    }
+}
+
+fn format_cache_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{} МБ", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} КБ", bytes / KIB)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn format_server_status_line(snapshot: &AppStateSnapshot) -> String {
+    let host = snapshot
+        .server_url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let host = if host.is_empty() {
+        "сервер"
+    } else {
+        host
+    };
+    let status = match snapshot.ws_state {
+        WsConnectionState::Connected => "Доступен",
+        WsConnectionState::Connecting | WsConnectionState::Reconnecting => "Подключение",
+        WsConnectionState::Disconnected => "Нет связи",
+    };
+    match local_rtt_ms(snapshot) {
+        Some(ms) => format!("{host} · {status} · {ms} мс"),
+        None => format!("{host} · {status}"),
+    }
+}
+
+fn active_audio_output_label(snapshot: &AppStateSnapshot) -> String {
+    let active_id = snapshot
+        .active_audio_output
+        .as_deref()
+        .or(snapshot.settings.selected_audio_output.as_deref());
+    if let Some(id) = active_id
+        && let Some(dev) = snapshot.audio_outputs.iter().find(|d| d.id == id)
+    {
+        return format!("{} ›", dev.name);
+    }
+    "Bluetooth / Авто ›".to_owned()
+}
+
+fn draw_section_header(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    s: f32,
+) {
+    draw_left_text(
+        list,
+        text,
+        Rect::new(x + 4.0, y, (w - 8.0).max(40.0), 18.0),
+        title,
+        TextStyle::sans_bold(11.5, palette::TEXT_MUTED),
+        s,
+    );
+}
+
+fn draw_divider(list: &mut DrawList, x: f32, y: f32, w: f32, s: f32) {
+    list.rounded_rect(
+        snap_rect(Rect::new(x + 14.0, y, (w - 28.0).max(20.0), 1.0), s),
+        [0.0; 4],
+        palette::BORDER,
+    );
+}
+
+fn draw_value_row(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    row: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    value: &str,
+    s: f32,
+) {
+    let left_w = (row.w * 0.52).max(80.0);
+    if let Some(sub) = subtitle {
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y + 8.0, left_w, 20.0),
+            title,
+            TextStyle::sans(14.5, palette::TEXT),
+            s,
+        );
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y + 29.0, left_w, 16.0),
+            sub,
+            TextStyle::sans(11.5, palette::TEXT_MUTED),
+            s,
+        );
+    } else {
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y, left_w, row.h),
+            title,
+            TextStyle::sans(14.5, palette::TEXT),
+            s,
+        );
+    }
+    let val_w = (row.w - left_w - 28.0).max(40.0);
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(value, TextStyle::sans(13.0, palette::TEXT_SECONDARY));
+    para.layout(text, val_w, s);
+    let tw = para.max_line_width_px() / s;
+    let th = para.height_px() as f32 / s;
+    let vx = round_px((row.right() - 14.0 - tw).max(row.x + 14.0 + left_w), s) / s;
+    let vy = round_px(row.y + (row.h - th) * 0.5, s) / s;
+    text.draw_paragraph(list, &para, vx, vy);
+}
+
+fn draw_toggle_row(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    row: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    enabled: bool,
+    s: f32,
+) {
+    let left_w = (row.w - 80.0).max(80.0);
+    if let Some(sub) = subtitle {
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y + 8.0, left_w, 20.0),
+            title,
+            TextStyle::sans(14.5, palette::TEXT),
+            s,
+        );
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y + 29.0, left_w, 16.0),
+            sub,
+            TextStyle::sans(11.5, palette::TEXT_MUTED),
+            s,
+        );
+    } else {
+        draw_left_text(
+            list,
+            text,
+            Rect::new(row.x + 14.0, row.y, left_w, row.h),
+            title,
+            TextStyle::sans(14.5, palette::TEXT),
+            s,
+        );
+    }
+
+    let track = snap_rect(
+        Rect::new(row.right() - 58.0, row.y + (row.h - 26.0) * 0.5, 44.0, 26.0),
+        s,
+    );
+    let track_col = if enabled {
+        palette::ACCENT
+    } else {
+        palette::BTN_NEUTRAL
+    };
+    list.rounded_rect(track, [13.0; 4], track_col);
+    let knob_x = if enabled {
+        track.right() - 23.0
+    } else {
+        track.x + 3.0
+    };
+    let knob = snap_rect(Rect::new(knob_x, track.y + 3.0, 20.0, 20.0), s);
+    list.rounded_rect(knob, [10.0; 4], palette::TEXT);
+}
+
+fn draw_centered_text(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    rect: Rect,
+    content: &str,
+    size: f32,
+    color: Color,
+    s: f32,
+) {
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(content, TextStyle::sans_bold(size, color));
+    para.layout(text, rect.w.max(16.0), s);
+    let tw = para.max_line_width_px() / s;
+    let th = para.height_px() as f32 / s;
+    let x = round_px(rect.x + (rect.w - tw) * 0.5, s) / s;
+    let y = round_px(rect.y + (rect.h - th) * 0.5, s) / s;
+    text.draw_paragraph(list, &para, x, y);
+}
+
+fn draw_left_text(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    rect: Rect,
+    content: &str,
+    style: TextStyle,
+    s: f32,
+) {
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(content, style);
+    para.layout(text, rect.w.max(16.0), s);
+    let th = para.height_px() as f32 / s;
+    let x = round_px(rect.x, s) / s;
+    let y = round_px(rect.y + (rect.h - th) * 0.5, s) / s;
+    text.draw_paragraph(list, &para, x, y);
+}
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;

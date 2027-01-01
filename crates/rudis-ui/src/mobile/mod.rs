@@ -10,12 +10,14 @@
 //! - Damage-driven frame scheduling (`next_frame_ms == None` in idle = 0 FPS).
 
 pub mod auth;
+pub mod call;
 pub mod chat;
 pub mod chats;
 pub mod gesture;
 pub mod ime;
 pub mod media_viewer;
 pub mod picker;
+pub mod settings;
 pub mod stack;
 pub mod window;
 
@@ -23,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::UiVideoFrame;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
-use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
+use rudis_draw::{DrawList, TextureId};
 use rudis_text::TextSystem;
 use uuid::Uuid;
 
@@ -31,6 +33,7 @@ use crate::avatar_cache::AvatarTextureCache;
 use crate::call_panel::VideoTexturePool;
 
 pub use auth::{MobileAuthLayout, MobileAuthScreen, ServerProbeStatus};
+pub use call::{MobileCallLayout, MobileCallScreen, RenderedCallTile};
 pub use chat::{
     ChatSheetState, ChatSheetTab, MobileChatLayout, MobileChatScreen, RenderedMessageRow,
 };
@@ -50,6 +53,7 @@ pub use media_viewer::{MediaViewerItem, MobileMediaViewer, MobileMediaViewerLayo
 pub use picker::{
     GifSubtab, MobilePicker, MobilePickerLayout, PICKER_SEARCH_DEBOUNCE_NS, PickerMode, PickerTab,
 };
+pub use settings::{MobileSettingsLayout, MobileSettingsScreen};
 pub use stack::{
     BOTTOM_SHEET_DEADZONE_NS, BackResult, BottomSheetKind, OverlayKind, OverlayLayer, ScreenId,
     ScreenStack,
@@ -312,6 +316,8 @@ pub struct MobileUi {
     auth: MobileAuthScreen,
     chats: MobileChatsScreen,
     chat: MobileChatScreen,
+    call: MobileCallScreen,
+    settings: MobileSettingsScreen,
     picker: MobilePicker,
     media_viewer: MobileMediaViewer,
     insets: MobileInsets,
@@ -319,6 +325,7 @@ pub struct MobileUi {
     scale: f32,
     last_frame_time_nanos: u64,
     fullscreen_live: bool,
+    had_active_call: bool,
     pending_commands: Vec<CoreCommand>,
     pending_shell_effects: Vec<ShellEffect>,
     ime_texts: HashMap<ImeFieldId, String>,
@@ -346,6 +353,8 @@ impl MobileUi {
             auth: MobileAuthScreen::new(),
             chats: MobileChatsScreen::new(),
             chat: MobileChatScreen::new(),
+            call: MobileCallScreen::new(),
+            settings: MobileSettingsScreen::new(),
             picker: MobilePicker::new(),
             media_viewer: MobileMediaViewer::new(),
             insets: MobileInsets::default(),
@@ -353,6 +362,7 @@ impl MobileUi {
             scale: 2.0,
             last_frame_time_nanos: 0,
             fullscreen_live: false,
+            had_active_call: false,
             pending_commands: Vec::new(),
             pending_shell_effects: Vec::new(),
             ime_texts: HashMap::new(),
@@ -432,6 +442,24 @@ impl MobileUi {
     }
 
     #[must_use]
+    pub fn call(&self) -> &MobileCallScreen {
+        &self.call
+    }
+
+    pub fn call_mut(&mut self) -> &mut MobileCallScreen {
+        &mut self.call
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> &MobileSettingsScreen {
+        &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut MobileSettingsScreen {
+        &mut self.settings
+    }
+
+    #[must_use]
     pub fn picker(&self) -> &MobilePicker {
         &self.picker
     }
@@ -459,6 +487,11 @@ impl MobileUi {
 
     pub fn set_fullscreen_live(&mut self, fullscreen: bool) {
         self.fullscreen_live = fullscreen;
+        self.call.set_fullscreen(fullscreen);
+    }
+
+    fn is_call_fullscreen(&self) -> bool {
+        self.fullscreen_live || self.call.is_fullscreen()
     }
 
     pub fn push_command(&mut self, cmd: CoreCommand) {
@@ -550,9 +583,10 @@ impl MobileUi {
         }
         if !self.stack.has_interactive_overlay()
             && self.stack.current_screen() == ScreenId::Call
-            && self.fullscreen_live
+            && self.is_call_fullscreen()
         {
             self.fullscreen_live = false;
+            self.call.set_fullscreen(false);
             self.pinch_zoom.reset();
             return BackResult::DismissedOverlay;
         }
@@ -568,7 +602,12 @@ impl MobileUi {
             }
             BackResult::PoppedScreen(ScreenId::Call) => {
                 self.fullscreen_live = false;
+                self.call.reset();
                 self.pinch_zoom.reset();
+            }
+            BackResult::PoppedScreen(ScreenId::Settings) => {
+                self.settings.reset();
+                self.ime.set_focused_field(None);
             }
             _ => {}
         }
@@ -614,6 +653,7 @@ impl MobileUi {
         self.scroller.set_scale(scale);
 
         self.sync_auth_root(ctx.snapshot.auth_phase);
+        self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
         if let Some(cmd) = self.picker.tick(ctx.frame_time_nanos) {
             self.pending_commands.push(cmd);
         }
@@ -647,11 +687,12 @@ impl MobileUi {
         self.pending_commands
             .extend(ctx.avatars.drain_pending_commands());
 
-        let orientation = if self.fullscreen_live && self.stack.current_screen() == ScreenId::Call {
-            MobileOrientation::LandscapeAllowed
-        } else {
-            MobileOrientation::Portrait
-        };
+        let orientation =
+            if self.is_call_fullscreen() && self.stack.current_screen() == ScreenId::Call {
+                MobileOrientation::LandscapeAllowed
+            } else {
+                MobileOrientation::Portrait
+            };
 
         let ime_candidates = self.collect_ime_fields(ctx.snapshot, scale);
         let ime_fields = self
@@ -692,8 +733,11 @@ impl MobileUi {
                     self.auth.on_logout();
                     self.chats.on_logout();
                     self.chat.reset();
+                    self.call.reset();
+                    self.settings.reset();
                     self.picker.reset();
                     self.media_viewer.reset();
+                    self.had_active_call = false;
                 }
             }
             AuthPhase::Authenticated => {
@@ -705,6 +749,28 @@ impl MobileUi {
                 self.ime_texts.remove(&ImeFieldId::AuthPassword);
             }
         }
+    }
+
+    fn sync_call_lifecycle(&mut self, has_active_call: bool) {
+        if self.had_active_call && !has_active_call {
+            self.fullscreen_live = false;
+            self.call.reset();
+            self.pinch_zoom.reset();
+            while matches!(
+                self.top_sheet_kind(),
+                Some(BottomSheetKind::CallMore | BottomSheetKind::AudioOutputPicker)
+            ) {
+                let _ = self.dismiss_top_overlay();
+            }
+        }
+        self.had_active_call = has_active_call;
+    }
+
+    fn is_call_sheet_open(&self) -> bool {
+        matches!(
+            self.top_sheet_kind(),
+            Some(BottomSheetKind::CallMore | BottomSheetKind::AudioOutputPicker)
+        )
     }
 
     fn top_sheet_kind(&self) -> Option<BottomSheetKind> {
@@ -777,6 +843,9 @@ impl MobileUi {
         if self.is_chat_sheet_open() {
             return self.chat.hit_test(x, y, self.scale, true);
         }
+        if self.is_call_sheet_open() {
+            return self.call.hit_test(x, y, self.scale, true);
+        }
         if self.top_sheet_kind().is_some() {
             return GestureTarget {
                 drag: GestureDrag::Sheet(1),
@@ -794,11 +863,12 @@ impl MobileUi {
                 }
                 self.chat.hit_test(x, y, self.scale, false)
             }
+            ScreenId::Call => self.call.hit_test(x, y, self.scale, false),
+            ScreenId::Settings => self.settings.hit_test(x, y, self.scale),
             ScreenId::MediaViewer => {
                 self.media_viewer
                     .hit_test(x, y, self.scale, self.pinch_zoom.scale)
             }
-            _ => GestureTarget::default(),
         }
     }
 
@@ -812,6 +882,15 @@ impl MobileUi {
                 } else {
                     self.chat.scroll_by_px(dy_px);
                 }
+            }
+            ScreenId::Settings => self.settings.scroll_by_px(dy_px),
+            ScreenId::Call if self.is_call_fullscreen() && self.pinch_zoom.scale > 1.01 => {
+                self.pinch_zoom.apply_pan(
+                    0.0,
+                    -dy_px,
+                    self.viewport_px.0 as f32,
+                    self.viewport_px.1 as f32,
+                );
             }
             ScreenId::MediaViewer if self.pinch_zoom.scale > 1.01 => {
                 self.pinch_zoom.apply_pan(
@@ -834,6 +913,7 @@ impl MobileUi {
             ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
                 self.chat.set_scroll_y_px(pos_px);
             }
+            ScreenId::Settings => self.settings.set_scroll_y_px(pos_px),
             _ => {}
         }
     }
@@ -873,7 +953,7 @@ impl MobileUi {
                 Gesture::Pinch { factor, x_px, y_px } => {
                     let screen = self.stack.current_screen();
                     if screen == ScreenId::MediaViewer
-                        || (screen == ScreenId::Call && self.fullscreen_live)
+                        || (screen == ScreenId::Call && self.is_call_fullscreen())
                     {
                         self.pinch_zoom.apply_pinch(
                             factor,
@@ -894,6 +974,9 @@ impl MobileUi {
                         }
                         ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
                             (self.chat.scroll_y_px(), self.chat.max_scroll_px())
+                        }
+                        ScreenId::Settings => {
+                            (self.settings.scroll_y_px(), self.settings.max_scroll_px())
                         }
                         _ => (0.0, 0),
                     };
@@ -1011,6 +1094,54 @@ impl MobileUi {
                 self.media_viewer.reset();
                 self.ime.set_focused_field(None);
             }
+            return;
+        }
+        if (call::CALL_NODE_MIN..=call::CALL_NODE_MAX).contains(&node_id.0)
+            && self.stack.current_screen() == ScreenId::Call
+        {
+            self.handle_call_tap(node_id, now_ns);
+            return;
+        }
+        if (settings::SETTINGS_NODE_MIN..=settings::SETTINGS_NODE_MAX).contains(&node_id.0)
+            && self.stack.current_screen() == ScreenId::Settings
+        {
+            let out = self.settings.handle_tap(node_id);
+            self.pending_commands.extend(out.commands);
+            self.pending_shell_effects.extend(out.shell_effects);
+            if out.pop_settings {
+                let _ = self.stack.pop_screen();
+                self.settings.reset();
+                self.ime.set_focused_field(None);
+            }
+        }
+    }
+
+    fn handle_call_tap(&mut self, node_id: GestureNodeId, now_ns: u64) {
+        let sheet_open = self.is_call_sheet_open();
+        let out = self.call.handle_tap(node_id, sheet_open);
+        self.pending_commands.extend(out.commands);
+        self.pending_shell_effects.extend(out.shell_effects);
+        if out.reset_pinch {
+            self.fullscreen_live = self.call.is_fullscreen();
+            self.pinch_zoom.reset();
+        }
+        if let Some(kind) = out.open_sheet {
+            self.stack.open_bottom_sheet(kind, now_ns);
+        }
+        if out.dismiss_sheet_scrim {
+            let _ = self.stack.try_dismiss_scrim_tap(now_ns);
+        }
+        if out.close_sheet {
+            let _ = self.dismiss_top_overlay();
+        }
+        if let Some(screen) = out.push_screen {
+            self.stack.push_screen(screen);
+        }
+        if out.pop_call {
+            let _ = self.stack.pop_screen();
+            self.fullscreen_live = false;
+            self.call.reset();
+            self.pinch_zoom.reset();
         }
     }
 
@@ -1138,6 +1269,32 @@ impl MobileUi {
                     self.pending_commands.extend(picker_cmds);
                 }
             }
+            ScreenId::Call => {
+                self.call.render(call::CallRenderArgs {
+                    list: ctx.list,
+                    text: ctx.text,
+                    avatars: ctx.avatars,
+                    videos: ctx.videos,
+                    snapshot: ctx.snapshot,
+                    video_frames: ctx.video_frames,
+                    stack: &self.stack,
+                    pinch_zoom: self.pinch_zoom,
+                    insets: self.insets,
+                    viewport_px: ctx.viewport_px,
+                    scale,
+                });
+            }
+            ScreenId::Settings => {
+                self.settings.render(settings::SettingsRenderArgs {
+                    list: ctx.list,
+                    text: ctx.text,
+                    avatars: ctx.avatars,
+                    snapshot: ctx.snapshot,
+                    insets: self.insets,
+                    viewport_px: ctx.viewport_px,
+                    scale,
+                });
+            }
             ScreenId::MediaViewer => {
                 self.media_viewer
                     .render(media_viewer::MediaViewerRenderArgs {
@@ -1150,22 +1307,6 @@ impl MobileUi {
                         viewport_px: ctx.viewport_px,
                         scale,
                     });
-            }
-            screen => {
-                let vw_dp = ctx.viewport_px.0 as f32 / scale;
-                let vh_dp = ctx.viewport_px.1 as f32 / scale;
-                let full = Rect::new(0.0, 0.0, vw_dp, vh_dp);
-                let bg = match screen {
-                    ScreenId::Call | ScreenId::MediaViewer => palette::CODE_BG,
-                    ScreenId::Auth | ScreenId::Chats | ScreenId::Chat(_) | ScreenId::Settings => {
-                        palette::BG
-                    }
-                };
-                ctx.list.rounded_rect(full, [0.0; 4], bg);
-                if self.stack.has_interactive_overlay() {
-                    ctx.list
-                        .rounded_rect(full, [0.0; 4], Color::hex(0x000000).with_alpha(0.55));
-                }
             }
         }
     }
