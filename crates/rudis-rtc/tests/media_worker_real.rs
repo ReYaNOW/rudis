@@ -589,8 +589,8 @@ fn device_enumeration_graceful_and_dormant_without_hardware() {
 async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device() {
     use tokio::io::AsyncWriteExt;
 
-    // Bind a local listener that immediately rejects the HTTP/WS upgrade with 503 so LiveKit
-    // fails fast (<10ms) on Windows/macOS/Linux instead of waiting for OS TCP SYN retries on :1.
+    // Bind a local listener that immediately rejects the HTTP/WS upgrade with 401 so LiveKit
+    // fails fast (<10ms, no retry) on Windows/macOS/Linux.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local rejecting listener");
@@ -598,7 +598,9 @@ async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device
     let reject_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let _ = stream
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             let _ = stream.shutdown().await;
         }
