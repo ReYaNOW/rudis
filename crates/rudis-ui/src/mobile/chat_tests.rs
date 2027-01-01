@@ -921,3 +921,167 @@ fn test_chat_revision_bump_without_message_changes_preserves_window_cache() {
     assert_ne!(ui.chat().sync_key, initial_key);
     assert_eq!(ui.chat().layout().rendered_rows.len(), 6);
 }
+
+#[test]
+fn test_chat_rebuild_preserves_scroll_anchor_when_unpinned() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    for i in 0..120_i64 {
+        let sender = if i % 2 == 0 { peer_id } else { me_id };
+        snap.messages.push(make_message(
+            chat_id,
+            i + 1,
+            sender,
+            &format!("История чата: сообщение #{i} для проверки якоря при пересборке"),
+            i * 300,
+            None,
+        ));
+    }
+    snap.revision = 1;
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Initially pinned to bottom: the latest message (index 119) is visible.
+    let last_initial_id = snap.messages[119].id;
+    assert!(ui.chat().pinned_to_bottom);
+    assert!(
+        ui.chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == last_initial_id)
+    );
+
+    // Scroll up into the middle of history (~60 messages up).
+    let mut t_ns = 3_000_000_u64;
+    for _ in 0..6 {
+        ui.chat_mut().scroll_by_px(-1500.0);
+        let _ = run_frame(&mut ui, &snap, t_ns);
+        t_ns += 16_000_000;
+    }
+    assert!(!ui.chat().pinned_to_bottom);
+    // Drain any scroll origin shift produced by lazy upward expansion before rebuild.
+    let _ = ui.chat_mut().take_scroll_origin_shift_px();
+
+    let anchor_row_before = &ui.chat().layout().rendered_rows[0];
+    let anchor_id_before = anchor_row_before.message_id;
+    let anchor_seq = anchor_row_before.seq;
+    let anchor_rect_before = anchor_row_before.row_rect;
+    assert!(
+        anchor_seq < 90,
+        "expected scroll position well above bottom, got seq={anchor_seq}"
+    );
+    assert!(
+        !ui.chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == last_initial_id)
+    );
+
+    // Incoming message triggers Window rebuild while user reads history (!pinned_to_bottom).
+    snap.revision = 2;
+    let incoming = make_message(
+        chat_id,
+        121,
+        peer_id,
+        "Новое входящее сообщение во время чтения истории",
+        120 * 300,
+        None,
+    );
+    let incoming_id = incoming.id;
+    snap.messages.push(incoming);
+    let _ = run_frame(&mut ui, &snap, t_ns);
+    t_ns += 16_000_000;
+
+    assert!(!ui.chat().pinned_to_bottom);
+    assert_eq!(
+        ui.chat_mut().take_scroll_origin_shift_px(),
+        0,
+        "rebuild must not emit a spurious top-shift delta"
+    );
+    let anchor_rect_after = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|row| row.message_id == anchor_id_before)
+        .map(|row| row.row_rect)
+        .expect("anchor message must remain visible after Window rebuild");
+    assert!(
+        (anchor_rect_after.y - anchor_rect_before.y).abs() <= 2.0,
+        "anchor y shifted unexpectedly: before={} after={}",
+        anchor_rect_before.y,
+        anchor_rect_after.y
+    );
+    assert!(
+        !ui.chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == incoming_id),
+        "reader in history must not be teleported to incoming message at bottom"
+    );
+
+    // Deleting the anchored message itself must still keep the viewport in history (neighbor anchor).
+    let neighbor_id = snap
+        .messages
+        .iter()
+        .find(|m| m.seq == anchor_seq + 1)
+        .map(|m| m.id)
+        .expect("neighbor message must exist");
+    snap.messages.retain(|m| m.id != anchor_id_before);
+    snap.revision = 3;
+    let _ = run_frame(&mut ui, &snap, t_ns);
+    assert!(!ui.chat().pinned_to_bottom);
+    assert!(
+        ui.chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == neighbor_id),
+        "deleting anchor message must fall back to neighbor rather than jumping to bottom"
+    );
+    assert!(
+        !ui.chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == incoming_id)
+    );
+
+    // Separate pinned-to-bottom check: incoming message keeps reader pinned at bottom.
+    let mut ui_pinned = MobileUi::new();
+    let _ = run_frame(&mut ui_pinned, &snap, 1_000_000);
+    ui_pinned.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui_pinned, &snap, 2_000_000);
+    assert!(ui_pinned.chat().pinned_to_bottom);
+
+    let newest = make_message(
+        chat_id,
+        122,
+        peer_id,
+        "Самое свежее сообщение при pinned_to_bottom",
+        121 * 300,
+        None,
+    );
+    let newest_id = newest.id;
+    snap.messages.push(newest);
+    snap.revision = 4;
+    let _ = run_frame(&mut ui_pinned, &snap, 3_000_000);
+    assert!(ui_pinned.chat().pinned_to_bottom);
+    assert!(
+        ui_pinned
+            .chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .any(|row| row.message_id == newest_id),
+        "pinned-to-bottom reader must stay at the latest message after rebuild"
+    );
+}

@@ -1097,6 +1097,25 @@ impl MobileChatScreen {
         let chat_id = args.chat_id;
         let key = compute_feed_sync_key(chat_id, snapshot, s);
         let rebuilt = key != self.sync_key;
+        let saved_anchor = if rebuilt
+            && self.sync_key.chat_id == Some(chat_id)
+            && !self.pinned_to_bottom
+            && !self.window.is_empty()
+        {
+            let y = self.window.content_top() + self.scroll_y_px.round() as i64;
+            let (anchor_idx, frac) = self.window.anchor(y);
+            let anchor_ids = [
+                self.window.items().get(anchor_idx).map(|m| m.id),
+                self.window.items().get(anchor_idx + 1).map(|m| m.id),
+                anchor_idx
+                    .checked_sub(1)
+                    .and_then(|i| self.window.items().get(i))
+                    .map(|m| m.id),
+            ];
+            Some((anchor_idx, anchor_ids, frac))
+        } else {
+            None
+        };
         if rebuilt {
             self.window = build_feed_window(chat_id, snapshot, s);
             self.sync_key = key;
@@ -1121,8 +1140,32 @@ impl MobileChatScreen {
         let feed_w_px = (feed_rect.w * s).round().max(1.0) as i64;
         let feed_h_px = (feed_rect.h * s).round().max(1.0) as i64;
         if self.window.width() != feed_w_px {
-            self.window
-                .set_width(ts, feed_w_px, self.window.len().saturating_sub(1));
+            let restored_anchor = if let Some((old_idx, anchor_ids, frac)) = saved_anchor {
+                let resolved = anchor_ids
+                    .iter()
+                    .enumerate()
+                    .find_map(|(attempt, id_opt)| {
+                        let id = (*id_opt)?;
+                        let idx = self.window.items().iter().position(|m| m.id == id)?;
+                        let f = if attempt == 0 { frac } else { 0.0 };
+                        Some((idx, f))
+                    })
+                    .unwrap_or_else(|| (old_idx.min(self.window.len().saturating_sub(1)), 0.0));
+                Some(resolved)
+            } else if !self.pinned_to_bottom && self.window.width() > 0 {
+                let y = self.window.content_top() + self.scroll_y_px.round() as i64;
+                Some(self.window.anchor(y))
+            } else {
+                None
+            };
+            let anchor_idx = restored_anchor
+                .map(|(idx, _)| idx)
+                .unwrap_or_else(|| self.window.len().saturating_sub(1));
+            self.window.set_width(ts, feed_w_px, anchor_idx);
+            if let Some((idx, frac)) = restored_anchor {
+                let restored_y = self.window.scroll_for(idx, frac);
+                self.scroll_y_px = (restored_y - self.window.content_top() as f64).round() as f32;
+            }
         }
 
         let prev_top = self.window.content_top();
