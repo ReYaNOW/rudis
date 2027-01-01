@@ -32,8 +32,8 @@ mod runtime_picker;
 mod runtime_update;
 
 use crate::call_fsm::{
-    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, sanitize_audio_gain,
-    sanitize_vad_threshold,
+    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, is_media_worker_crash_reason,
+    sanitize_audio_gain, sanitize_vad_threshold,
 };
 use crate::diagnostics::{
     DEFAULT_DIAGNOSTIC_LOG_BYTES, DEFAULT_DIAGNOSTIC_LOG_LINES, PENDING_CRASH_DIR,
@@ -1728,7 +1728,8 @@ impl CoreWorker {
                     | ServerWsFrame::CallUpdated { .. }
                     | ServerWsFrame::CallEnded { .. }
                     | ServerWsFrame::CallPeerTelemetry { .. }
-                    | ServerWsFrame::CallRemoteAudioControl { .. } => Some(frame.clone()),
+                    | ServerWsFrame::CallRemoteAudioControl { .. }
+                    | ServerWsFrame::ChatMemberChanged { .. } => Some(frame.clone()),
                     _ => None,
                 };
 
@@ -3533,7 +3534,24 @@ impl CoreWorker {
                 };
                 match http.remove_chat_member(chat_id, my_id).await {
                     Ok(()) => {
+                        let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                         self.state.remove_chat(chat_id);
+                        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                            &self.muted_notifications
+                        } else {
+                            self.notifications.as_ref()
+                        };
+                        let leave_frame = ServerWsFrame::ChatMemberChanged {
+                            chat_id,
+                            event_seq: 0,
+                            user_id: my_id,
+                            change: rudis_proto::ChatMemberChangeKind::Left,
+                            role: None,
+                        };
+                        self.call_fsm
+                            .on_ws_frame(&leave_frame, self.media.as_ref(), notif, &mut self.state)
+                            .await;
+                        self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
                         self.sync_unread_badge();
                         self.publish_snapshot();
                     }
@@ -4126,15 +4144,6 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
 const MEDIA_WORKER_LOG_FILENAME: &str = "rudis-media-worker.log";
 const MEDIA_WORKER_CRASH_LOG_LINES: usize = 120;
 const MEDIA_WORKER_CRASH_LOG_BYTES: usize = 12 * 1024;
-
-fn is_media_worker_crash_reason(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("worker_exited")
-        || lower.contains("worker exited")
-        || lower.contains("worker_crashed")
-        || lower.contains("worker crash")
-        || (lower.contains("worker") && lower.contains("crash"))
-}
 
 fn read_media_worker_log_tail(client_log_path: Option<&Path>) -> Option<String> {
     let dir = client_log_path?.parent()?;

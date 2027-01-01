@@ -6,8 +6,7 @@ use uuid::Uuid;
 use crate::store::AppState;
 use crate::traits::{
     LocalScreenShareState, MediaEngine, MediaEvent, RemoteScreenState, ScreenAudioMode,
-    ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenSourceKind,
-    VoiceMode,
+    ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig, VoiceMode,
 };
 use crate::ui_contract::{CallParticipantView, ConnectionQuality, CoreCommand};
 
@@ -21,7 +20,12 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) {
-        if state.active_call.is_none() {
+        if state.active_call.as_ref().is_none_or(|active| {
+            active
+                .local_screen_share
+                .as_ref()
+                .is_some_and(|local| local.starting)
+        }) {
             return;
         }
         if let Err(err) = media.start_screen_share(config.clone()) {
@@ -250,31 +254,14 @@ impl CallFsm {
                 fps,
                 audio_active,
             } => {
-                if let Some(active) = state.active_call.as_mut() {
-                    if let Some(local) = active.local_screen_share.as_mut() {
-                        local.width = width;
-                        local.height = height;
-                        local.fps = fps;
-                        local.audio_active = audio_active;
-                        local.starting = false;
-                    } else {
-                        active.local_screen_share = Some(LocalScreenShareState {
-                            config: ScreenShareConfig {
-                                source_id: String::new(),
-                                source_kind: ScreenSourceKind::Monitor,
-                                resolution: ScreenResolution::default(),
-                                fps: ScreenFrameRate::default(),
-                                content_type: ScreenContentType::default(),
-                                audio_mode: ScreenAudioMode::None,
-                            },
-                            width,
-                            height,
-                            fps,
-                            audio_active,
-                            audio_warning: None,
-                            starting: false,
-                        });
-                    }
+                if let Some(active) = state.active_call.as_mut()
+                    && let Some(local) = active.local_screen_share.as_mut()
+                {
+                    local.width = width;
+                    local.height = height;
+                    local.fps = fps;
+                    local.audio_active = audio_active;
+                    local.starting = false;
                     state.bump_revision();
                 }
             }

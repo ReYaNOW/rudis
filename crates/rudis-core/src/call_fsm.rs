@@ -11,10 +11,10 @@ use chrono::Utc;
 #[cfg(test)]
 use rudis_proto::CallParticipantDto;
 use rudis_proto::{
-    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallStatus, CallSummaryDto, ErrorCode,
-    MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame, StartCallRequest, StartCallResponse,
-    UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32,
-    vad_tenths_to_db,
+    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallStatus, CallSummaryDto,
+    ChatMemberChangeKind, ErrorCode, MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame, StartCallRequest,
+    StartCallResponse, UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB,
+    mic_gain_permille_to_f32, vad_tenths_to_db,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -61,6 +61,17 @@ const TOKEN_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// Maximum consecutive recovery attempts after `worker_exited` before ending the call.
 const MAX_WORKER_EXIT_RECOVERIES: u32 = 3;
+
+/// Returns `true` when a `MediaEvent::Disconnected` reason indicates an unexpected media worker
+/// process exit or crash (including extended suffixes like `worker_exited:signal=11(SIGSEGV)`).
+pub(crate) fn is_media_worker_crash_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("worker_exited")
+        || lower.contains("worker exited")
+        || lower.contains("worker_crashed")
+        || lower.contains("worker crash")
+        || (lower.contains("worker") && lower.contains("crash"))
+}
 
 /// Clamps a per-peer volume gain strictly into `0.0..=2.0`, replacing `NaN` with `1.0`.
 #[must_use]
@@ -636,6 +647,29 @@ impl CallFsm {
                 state.refresh_active_call_participant_telemetry(std::time::Instant::now());
                 state.bump_revision();
             }
+            ServerWsFrame::ChatMemberChanged {
+                chat_id,
+                user_id,
+                change: ChatMemberChangeKind::Removed | ChatMemberChangeKind::Left,
+                ..
+            } if state.me.as_ref().is_some_and(|me| me.id == *user_id) => {
+                if let Some(inc_id) = state
+                    .incoming_call
+                    .as_ref()
+                    .filter(|inc| inc.chat_id == *chat_id)
+                    .map(|inc| inc.call_id)
+                {
+                    self.clear_incoming_if_matches(inc_id, notifications, state);
+                }
+                if state
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|act| act.chat_id == *chat_id)
+                {
+                    let _ = media.leave_room().await;
+                    self.clear_active_call_local(media, notifications, state);
+                }
+            }
             _ => {}
         }
     }
@@ -683,7 +717,7 @@ impl CallFsm {
                         state.bump_revision();
                         return;
                     }
-                    let is_worker_exited = reason == "worker_exited";
+                    let is_worker_exited = is_media_worker_crash_reason(&reason);
                     if is_worker_exited {
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
                             if let Some(http_client) = http {

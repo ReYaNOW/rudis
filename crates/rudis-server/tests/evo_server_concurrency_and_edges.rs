@@ -6,7 +6,9 @@
 //!   at most one winning message owner;
 //! - F4 & F8: message pagination (`limit=1`, `limit=100`, `around_seq`, invalid cursors/limits)
 //!   and validation boundaries (`MAX_MESSAGE_LEN` 4-byte emojis, `MAX+1`, NUL, whitespace,
-//!   and `MAX_REACTIONS_PER_MSG + 1` unique reactions).
+//!   and `MAX_REACTIONS_PER_MSG + 1` unique reactions);
+//! - F10: active group call + last member (owner) leaving archives the chat, ends the call
+//!   in DB, and rejects subsequent `join_call` / `start_call` / token refresh on the archived chat.
 //!
 //! Run with:
 //! `DATABASE_URL=postgres://... cargo test -p rudis-server --test evo_server_concurrency_and_edges -- --ignored --test-threads=4`
@@ -789,5 +791,177 @@ async fn message_pagination_and_validation_boundaries(pool: PgPool) {
         overflow_resp.status(),
         StatusCode::BAD_REQUEST,
         "21st unique reaction must be rejected with 400"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. F10: Last owner leaving group with active call archives chat & ends call
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn evo_leave_last_owner_archives_chat_and_ends_active_call(pool: PgPool) {
+    let srv = TestServer::start(pool.clone()).await;
+    let owner = srv.register("owner_last_leave", "owner-dev").await;
+    let member = srv.register("member_last_leave", "member-dev").await;
+
+    let group_resp = srv
+        .post_json(
+            &owner.tokens.access_token,
+            "/api/v1/chats/group",
+            &CreateGroupRequest {
+                title: "Archive Active Call Group".to_owned(),
+                member_ids: vec![member.user.id],
+            },
+        )
+        .await;
+    assert_eq!(group_resp.status(), StatusCode::CREATED);
+    let group: ChatDto = group_resp.json().await.expect("group json");
+
+    let start_resp = srv
+        .post_json(
+            &owner.tokens.access_token,
+            &format!("/api/v1/chats/{}/calls", group.id),
+            &StartCallRequest { with_video: false },
+        )
+        .await;
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let started: StartCallResponse = start_resp.json().await.expect("start call json");
+    let call_id = started.call.id;
+
+    let join_resp = srv
+        .post_json(
+            &member.tokens.access_token,
+            &format!("/api/v1/calls/{call_id}/join"),
+            &StartCallRequest { with_video: false },
+        )
+        .await;
+    assert_eq!(join_resp.status(), StatusCode::OK);
+
+    // Member leaves first: chat stays unarchived and call stays active while owner remains.
+    let member_leave_resp = srv
+        .delete(
+            &member.tokens.access_token,
+            &format!("/api/v1/chats/{}/members/{}", group.id, member.user.id),
+        )
+        .await;
+    assert_eq!(member_leave_resp.status(), StatusCode::NO_CONTENT);
+
+    let pre_archived: bool =
+        sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM chats WHERE id = $1")
+            .bind(group.id)
+            .fetch_one(&pool)
+            .await
+            .expect("query pre-leave archived_at");
+    assert!(
+        !pre_archived,
+        "chat must not be archived while owner remains"
+    );
+
+    let pre_call_status: String = sqlx::query_scalar("SELECT status FROM calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query pre-leave call status");
+    assert_eq!(
+        pre_call_status, "active",
+        "call must stay active while owner is still joined"
+    );
+
+    // Last remaining member (owner) leaves the group chat.
+    let owner_leave_resp = srv
+        .delete(
+            &owner.tokens.access_token,
+            &format!("/api/v1/chats/{}/members/{}", group.id, owner.user.id),
+        )
+        .await;
+    assert_eq!(owner_leave_resp.status(), StatusCode::NO_CONTENT);
+
+    let chat_archived: bool =
+        sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM chats WHERE id = $1")
+            .bind(group.id)
+            .fetch_one(&pool)
+            .await
+            .expect("query chats.archived_at");
+    assert!(
+        chat_archived,
+        "chats.archived_at must be NOT NULL after last owner leaves"
+    );
+
+    let call_row = sqlx::query(
+        "SELECT status, ended_at IS NOT NULL AS has_ended_at, end_reason \
+         FROM calls WHERE id = $1",
+    )
+    .bind(call_id)
+    .fetch_one(&pool)
+    .await
+    .expect("query calls row");
+    let call_status: String = call_row.try_get("status").expect("calls.status");
+    let has_ended_at: bool = call_row.try_get("has_ended_at").expect("calls.ended_at");
+    let end_reason: Option<String> = call_row.try_get("end_reason").expect("calls.end_reason");
+    assert_eq!(call_status, "ended", "calls.status must be 'ended'");
+    assert!(has_ended_at, "calls.ended_at must be NOT NULL");
+    assert_eq!(end_reason.as_deref(), Some("member_removed"));
+
+    let part_row = sqlx::query(
+        "SELECT state, left_at IS NOT NULL AS has_left_at \
+         FROM call_participants WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(call_id)
+    .bind(owner.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("query owner call_participants row");
+    let part_state: String = part_row.try_get("state").expect("participant state");
+    let has_left_at: bool = part_row
+        .try_get("has_left_at")
+        .expect("participant left_at");
+    assert_eq!(part_state, "left");
+    assert!(
+        has_left_at,
+        "owner call_participants.left_at must be NOT NULL"
+    );
+
+    // Archived chat must reject join_call, start_call, and token refresh.
+    let rejoin_resp = srv
+        .post_json(
+            &owner.tokens.access_token,
+            &format!("/api/v1/calls/{call_id}/join"),
+            &StartCallRequest { with_video: false },
+        )
+        .await;
+    assert_eq!(
+        rejoin_resp.status(),
+        StatusCode::NOT_FOUND,
+        "join_call on archived chat must be rejected with 404"
+    );
+    let rejoin_err: ApiError = rejoin_resp.json().await.expect("rejoin err json");
+    assert_eq!(rejoin_err.code, ErrorCode::NotFound);
+
+    let restart_resp = srv
+        .post_json(
+            &owner.tokens.access_token,
+            &format!("/api/v1/chats/{}/calls", group.id),
+            &StartCallRequest { with_video: false },
+        )
+        .await;
+    assert_eq!(
+        restart_resp.status(),
+        StatusCode::NOT_FOUND,
+        "start_call on archived chat must be rejected with 404"
+    );
+    let restart_err: ApiError = restart_resp.json().await.expect("restart err json");
+    assert_eq!(restart_err.code, ErrorCode::NotFound);
+
+    let refresh_resp = srv
+        .post_empty(
+            &owner.tokens.access_token,
+            &format!("/api/v1/calls/{call_id}/token"),
+        )
+        .await;
+    assert_eq!(
+        refresh_resp.status(),
+        StatusCode::NOT_FOUND,
+        "refresh_call_token on archived chat must be rejected with 404"
     );
 }
