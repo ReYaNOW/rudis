@@ -1289,7 +1289,23 @@ fn test_a2_3_incremental_push_preserves_window_and_scroll_top_emits_load_older()
     let mut ui = MobileUi::new();
     let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
     ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
-    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+    let mut out_init = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+    for step in 0..32_u64 {
+        if out_init.next_frame_ms.is_none() {
+            break;
+        }
+        out_init = render_test_frame(
+            &mut ui,
+            &snap,
+            (824, 1830),
+            2.0,
+            2_000_000 + (step + 1) * 16_000,
+        );
+    }
+    assert!(
+        out_init.next_frame_ms.is_none(),
+        "background layout pass must finish before measuring incremental edits"
+    );
 
     let initial_layouts = ui.chat().window_layouts();
     assert!(initial_layouts > 0);
