@@ -495,7 +495,7 @@ impl MobileUi {
             self.pinch_zoom.reset();
             return BackResult::DismissedOverlay;
         }
-        let result = self.stack.on_back();
+        let result = self.dismiss_top_overlay();
         match result {
             BackResult::PoppedScreen(ScreenId::MediaViewer) => {
                 self.pinch_zoom.reset();
@@ -643,6 +643,22 @@ impl MobileUi {
         })
     }
 
+    fn reset_new_chat_sheet(&mut self) {
+        self.chats.sheet_mut().reset();
+        self.ime_texts.remove(&ImeFieldId::SheetNewChatSearch);
+        self.ime_texts.remove(&ImeFieldId::SheetNewGroupTitle);
+        self.ime.set_focused_field(None);
+    }
+
+    fn dismiss_top_overlay(&mut self) -> BackResult {
+        let was_new_chat_sheet = self.is_new_chat_sheet_open();
+        let result = self.stack.on_back();
+        if result == BackResult::DismissedOverlay && was_new_chat_sheet {
+            self.reset_new_chat_sheet();
+        }
+        result
+    }
+
     fn hit_test_stub(&self, x: f32, y: f32) -> GestureTarget {
         if self.is_new_chat_sheet_open() {
             return self.chats.hit_test(x, y, self.scale, true);
@@ -688,7 +704,10 @@ impl MobileUi {
                     self.stack.update_sheet_drag(offset_px);
                 }
                 Gesture::SheetRelease { close, .. } => {
-                    self.stack.release_sheet_drag(close, now_ns);
+                    let was_new_chat_sheet = self.is_new_chat_sheet_open();
+                    if self.stack.release_sheet_drag(close, now_ns) && was_new_chat_sheet {
+                        self.reset_new_chat_sheet();
+                    }
                 }
                 Gesture::Pinch { factor, x_px, y_px } => {
                     let screen = self.stack.current_screen();
@@ -754,10 +773,13 @@ impl MobileUi {
                 self.stack.open_bottom_sheet(kind, now_ns);
             }
             if outcome.dismiss_sheet_scrim {
-                let _ = self.stack.try_dismiss_scrim_tap(now_ns);
+                let was_new_chat_sheet = self.is_new_chat_sheet_open();
+                if self.stack.try_dismiss_scrim_tap(now_ns) && was_new_chat_sheet {
+                    self.reset_new_chat_sheet();
+                }
             }
             if outcome.close_sheet {
-                let _ = self.stack.on_back();
+                let _ = self.dismiss_top_overlay();
             }
             if outcome.clear_sheet_fields {
                 self.ime_texts.remove(&ImeFieldId::SheetNewChatSearch);

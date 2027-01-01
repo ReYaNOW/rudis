@@ -361,6 +361,137 @@ fn test_new_group_sheet_owns_ime_fields_and_creates_group() {
     let out = run_frame(&mut ui, &snap);
     assert!(out.commands.iter().any(|c| matches!(c, CoreCommand::CreateGroup { title, member_ids } if title == "Семья" && member_ids == &vec![anna])));
     assert!(!ui.stack().has_interactive_overlay());
+    assert_eq!(ui.ime().focused_field(), None);
+    assert!(ui.ime_text(ImeFieldId::SheetNewGroupTitle).is_empty());
+    assert!(ui.ime_text(ImeFieldId::SheetNewChatSearch).is_empty());
+}
+
+#[test]
+fn test_new_chat_sheet_dismiss_resets_state_ime_and_focus() {
+    use crate::mobile::BackResult;
+
+    let (mut ui, anna) = (MobileUi::new(), Uuid::new_v4());
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(sample_me(Uuid::new_v4())),
+        directory_users: vec![sample_user(anna, "Аня")],
+        ..AppStateSnapshot::default()
+    };
+    let _ = run_frame(&mut ui, &snap);
+
+    let populate_sheet = |ui: &mut MobileUi, t0: u64| {
+        let add = ui.chats().layout().header_add_rect;
+        tap_dp_center(ui, add, 2.0, t0);
+        let _ = run_frame(ui, &snap);
+
+        let grp_tab = ui.chats().layout().sheet_tab_group_rect.expect("group tab");
+        tap_dp_center(ui, grp_tab, 2.0, t0 + 50_000_000);
+        let _ = run_frame(ui, &snap);
+
+        let row = ui.chats().layout().sheet_user_rects[0].1;
+        tap_dp_center(ui, row, 2.0, t0 + 100_000_000);
+        let _ = run_frame(ui, &snap);
+
+        let btn = ui
+            .chats()
+            .layout()
+            .sheet_create_button_rect
+            .expect("create btn");
+        tap_dp_center(ui, btn, 2.0, t0 + 150_000_000);
+        let _ = run_frame(ui, &snap);
+
+        ui.on_ime_text(ImeFieldId::SheetNewGroupTitle, "Проект".to_owned());
+        ui.on_ime_text(ImeFieldId::SheetNewChatSearch, "Аня".to_owned());
+        let search = ui.chats().layout().sheet_search_rect.expect("search rect");
+        tap_dp_center(ui, search, 2.0, t0 + 200_000_000);
+        let _ = run_frame(ui, &snap);
+
+        assert!(ui.stack().has_interactive_overlay());
+        assert_eq!(ui.chats().sheet().mode, NewChatSheetMode::Group);
+        assert!(ui.chats().sheet().selected_member_ids.contains(&anna));
+        assert!(ui.chats().sheet().local_error.is_some());
+        assert_eq!(ui.ime_text(ImeFieldId::SheetNewGroupTitle), "Проект");
+        assert_eq!(ui.ime_text(ImeFieldId::SheetNewChatSearch), "Аня");
+        assert_eq!(
+            ui.ime().focused_field(),
+            Some(ImeFieldId::SheetNewChatSearch)
+        );
+    };
+
+    let assert_sheet_reset = |ui: &MobileUi, label: &str| {
+        assert!(
+            !ui.stack().has_interactive_overlay(),
+            "{label}: sheet still open"
+        );
+        assert_eq!(
+            ui.chats().sheet().mode,
+            NewChatSheetMode::DirectMessage,
+            "{label}: mode not reset"
+        );
+        assert!(
+            ui.chats().sheet().selected_member_ids.is_empty(),
+            "{label}: selected members not cleared"
+        );
+        assert!(
+            ui.chats().sheet().local_error.is_none(),
+            "{label}: local_error not cleared"
+        );
+        assert!(
+            ui.ime_text(ImeFieldId::SheetNewGroupTitle).is_empty(),
+            "{label}: group title IME text not cleared"
+        );
+        assert!(
+            ui.ime_text(ImeFieldId::SheetNewChatSearch).is_empty(),
+            "{label}: search IME text not cleared"
+        );
+        assert_eq!(ui.ime().focused_field(), None, "{label}: focus not cleared");
+    };
+
+    // 1. Dismiss by tapping scrim past the 400 ms deadzone.
+    let t1 = 1_000_000_000;
+    populate_sheet(&mut ui, t1);
+    tap_dp_center(
+        &mut ui,
+        Rect::new(0.0, 0.0, 40.0, 40.0),
+        2.0,
+        t1 + 600_000_000,
+    );
+    assert_sheet_reset(&ui, "scrim tap");
+
+    // 2. Dismiss via system Back (`on_back`).
+    let t2 = 2_000_000_000;
+    populate_sheet(&mut ui, t2);
+    assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
+    assert_sheet_reset(&ui, "on_back");
+
+    // 3. Dismiss via downward swipe gesture on the sheet past the 400 ms deadzone.
+    let t3 = 3_000_000_000;
+    populate_sheet(&mut ui, t3);
+    let sr = ui.chats().layout().sheet_rect.expect("sheet rect");
+    let x = (sr.x + 24.0) * 2.0;
+    let y0 = (sr.y + 12.0) * 2.0;
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x,
+        y: y0,
+        time_nanos: t3 + 600_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Move,
+        pointer_id: 0,
+        x,
+        y: y0 + 360.0,
+        time_nanos: t3 + 620_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x,
+        y: y0 + 480.0,
+        time_nanos: t3 + 640_000_000,
+    });
+    assert_sheet_reset(&ui, "swipe down");
 }
 
 #[test]
