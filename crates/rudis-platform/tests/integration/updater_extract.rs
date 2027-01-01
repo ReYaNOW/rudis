@@ -166,7 +166,11 @@ fn spawn_detached_with_stdin_receives_pipe_eof() {
 
     let mut command = Command::new(std::env::current_exe().expect("current_exe"));
     command
-        .args(["--exact", "detached_stdin_eof_helper", "--ignored"])
+        .args([
+            "--exact",
+            "updater_extract::detached_stdin_eof_helper",
+            "--ignored",
+        ])
         .env("RUDIS_TEST_UPDATER_DETACHED_READY_PATH", &ready_file)
         .env("RUDIS_TEST_UPDATER_DETACHED_OUT_PATH", &out_file);
 

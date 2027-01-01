@@ -6,8 +6,6 @@
 //! - Alignment geometry invariants for single-line grouped hover actions and expanded/collapsed call buttons
 //! - 7 visual QHD (`2560x1440` @ `1.333`) scenes (written to `RUDIS_DUMP_STAGE2_S4_DIR` when set)
 
-#![cfg(target_os = "linux")]
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

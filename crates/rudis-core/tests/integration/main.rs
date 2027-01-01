@@ -1,0 +1,17 @@
+mod attachment_transfer_nonblocking;
+mod cache_healing_and_unread_sync;
+mod call_fsm;
+mod call_fsm_regressions;
+mod device_selection;
+mod e2e_calls_and_gif_picker_real;
+mod evo_call_fsm_regressions_real;
+mod evo_http_tls_resilience_real;
+mod evo_store_ws_sync_invariants;
+mod gif_preview_recovery;
+mod sync_reconnect_and_races;
+mod sync_store;
+mod sync_store_regressions;
+mod tls_and_updater_real;
+mod updater_http;
+mod updater_runtime;
+mod ws_message_preview_sync;

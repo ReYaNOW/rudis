@@ -1,5 +1,3 @@
-#![cfg(feature = "worker")]
-
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};

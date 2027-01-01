@@ -6,7 +6,7 @@ use rudis_text::{Icon, IconRasterizer, TextSystem};
 
 #[test]
 fn bundled_icon_table_parses_cleanly() {
-    let source = include_str!("../src/icons/icons.txt");
+    let source = include_str!("../../src/icons/icons.txt");
     let defs = parse::icons_table(source).expect("icons.txt parses");
     assert_eq!(defs.len(), Icon::ALL.len());
     for (def, icon) in defs.iter().zip(Icon::ALL) {

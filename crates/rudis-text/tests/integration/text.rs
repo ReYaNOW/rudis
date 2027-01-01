@@ -13,9 +13,9 @@ const SCALE: f32 = 2.0;
 const BODY: f32 = 15.0;
 const CODE: f32 = 13.0;
 
-const CJK: &[u8] = include_bytes!("fonts/cjk-subset.ttf");
-const BOX: &[u8] = include_bytes!("fonts/box-subset.ttf");
-const ARABIC: &[u8] = include_bytes!("fonts/arabic-subset.ttf");
+const CJK: &[u8] = include_bytes!("../fonts/cjk-subset.ttf");
+const BOX: &[u8] = include_bytes!("../fonts/box-subset.ttf");
+const ARABIC: &[u8] = include_bytes!("../fonts/arabic-subset.ttf");
 
 /// Fallback chain over the committed subsets; records every `load` call.
 struct CountingFallback {
@@ -429,7 +429,7 @@ fn layout_timing() {
 fn bold_uses_semibold_face() {
     assert_eq!(
         rudis_text::text::face_data(Face::SansBold),
-        include_bytes!("../fonts/Inter-SemiBold.otf")
+        include_bytes!("../../fonts/Inter-SemiBold.otf")
     );
     assert_ne!(
         rudis_text::text::face_data(Face::SansBold),

@@ -1331,10 +1331,12 @@ async fn migration_0005_preserves_distinct_gifs_with_same_title_and_dimensions(p
     .await
     .expect("seed user_favorite_gifs");
 
-    sqlx::raw_sql(include_str!("../migrations/0005_avatars_and_gif_dedup.sql"))
-        .execute(&pool)
-        .await
-        .expect("re-run migration 0005");
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0005_avatars_and_gif_dedup.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("re-run migration 0005");
 
     let rows = sqlx::query(
         "SELECT gif_key, content_sha256 \

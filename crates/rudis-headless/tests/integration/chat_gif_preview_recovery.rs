@@ -2,8 +2,6 @@
 //! LRU eviction / recovery, saving `/tmp/rudis-evo-gif-check/chat_gifs.png` and
 //! asserting decoded crisp pixels (not blurred ThumbHash fallback) inside both GIFs.
 
-#![cfg(target_os = "linux")]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 

@@ -1,8 +1,6 @@
 //! Headless QHD (`2560x1440`, scale `1.333`) visual PNG renders and layout
 //! assertions for Stage 2 (Screen Share & Global Hotkeys).
 
-#![cfg(target_os = "linux")]
-
 use std::path::{Path, PathBuf};
 
 use rudis_core::traits::GlobalHotkeyAction;

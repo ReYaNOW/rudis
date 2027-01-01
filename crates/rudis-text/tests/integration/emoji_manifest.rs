@@ -3,8 +3,8 @@ use std::io::Cursor;
 
 use rudis_text::emoji::cluster_len;
 
-const MANIFEST: &str = include_str!("../assets/emoji/manifest.txt");
-const ATLAS_PNG: &[u8] = include_bytes!("../assets/emoji/atlas.png");
+const MANIFEST: &str = include_str!("../../assets/emoji/manifest.txt");
+const ATLAS_PNG: &[u8] = include_bytes!("../../assets/emoji/atlas.png");
 const CELL_PX: u32 = 32;
 
 #[test]

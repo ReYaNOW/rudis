@@ -1,5 +1,3 @@
-#![cfg(all(target_os = "linux", feature = "worker"))]
-
 //! Regression test for the Linux `libwebrtc.a` `pipewire_stubs` symbol shadowing bug.
 //!
 //! Static `libwebrtc.a` ships uninitialized hidden stubs (`pw_init`, `pw_context_new`,

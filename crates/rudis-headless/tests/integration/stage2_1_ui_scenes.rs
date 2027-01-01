@@ -6,8 +6,6 @@
 //! - Incoming DM call overlay (Accept audio/video, Decline) and Group call banner (Join)
 //! - Member Kick & Group Leave confirmation modals (Cancel, Escape, Confirm)
 
-#![cfg(target_os = "linux")]
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

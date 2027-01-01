@@ -3,8 +3,6 @@
 //! Klipy attribution, user avatars across chat/sidebar/settings/calls, and
 //! GIF metadata toggle).
 
-#![cfg(target_os = "linux")]
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

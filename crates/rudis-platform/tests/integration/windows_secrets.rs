@@ -1,5 +1,3 @@
-#![cfg(target_os = "windows")]
-
 use rudis_platform::{
     current_process_memory_kb, delete_system_user_secret, load_system_user_secret,
     open_user_secret, seal_user_secret, set_app_root_override, store_system_user_secret,

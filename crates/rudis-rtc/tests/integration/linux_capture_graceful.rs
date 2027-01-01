@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use rudis_rtc::pulse_linux::{
     PulseError, list_inputs, list_outputs,
     screen_audio::{

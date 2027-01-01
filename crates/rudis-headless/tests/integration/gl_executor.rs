@@ -4,8 +4,6 @@
 //! - Graceful drop of oversized textures exceeding `GL_MAX_TEXTURE_SIZE`
 //! - Scissor clipping with top-left -> bottom-left Y-flip, clip restoration, and premultiplied alpha blending
 
-#![cfg(target_os = "linux")]
-
 use rudis_draw::{Color, DrawCmd, DrawList, Executor, Rect, TextureId};
 use rudis_gl::GlExecutor;
 use rudis_headless::egl::HeadlessGl;

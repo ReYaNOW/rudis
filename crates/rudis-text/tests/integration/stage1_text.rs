@@ -12,7 +12,7 @@ use rudis_text::{
     TextSystem, Wrap, rasterize,
 };
 
-const MANIFEST: &str = include_str!("../assets/emoji/manifest.txt");
+const MANIFEST: &str = include_str!("../../assets/emoji/manifest.txt");
 
 #[test]
 fn hit_test_multiline_wrap_cyrillic_and_clamping() {

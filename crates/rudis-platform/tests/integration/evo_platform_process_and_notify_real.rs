@@ -351,9 +351,10 @@ fn run_in_isolated_notify_child_if_parent(test_name: &str) -> bool {
     }
 
     let current_exe = std::env::current_exe().expect("resolve current test binary path");
+    let exact_name = format!("evo_platform_process_and_notify_real::{test_name}");
     let mut command = Command::new(current_exe);
     command
-        .args(["--exact", test_name, "--nocapture"])
+        .args(["--exact", &exact_name, "--nocapture"])
         .env(ISOLATED_NOTIFY_CHILD_ENV, "1")
         .env(
             "DBUS_SESSION_BUS_ADDRESS",

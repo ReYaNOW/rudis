@@ -2,8 +2,6 @@
 //! for Stage 2 Track 2 (RTC telemetry, audio gain controls, participant context menu,
 //! Left/Declined filtering, and client/admin Metrics tab).
 
-#![cfg(target_os = "linux")]
-
 use std::path::{Path, PathBuf};
 
 use rudis_core::ui_contract::CoreCommand;
