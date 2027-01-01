@@ -669,6 +669,7 @@ struct CoreWorker {
     update: UpdateWorkerState,
     picker: PickerWorkerState,
     session_epoch: u64,
+    session_epoch_tx: watch::Sender<u64>,
     active_telemetry_scope: Option<(String, Uuid)>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
@@ -708,6 +709,7 @@ impl CoreWorker {
         let (attachment_op_tx, attachment_op_rx) = mpsc::unbounded_channel();
         let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
         let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
+        let (session_epoch_tx, _session_epoch_rx) = watch::channel(0u64);
         let last_published_revision = state.revision;
         let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let retry_base_delay = *deps
@@ -756,6 +758,7 @@ impl CoreWorker {
             update: UpdateWorkerState::new(),
             picker: PickerWorkerState::new(),
             session_epoch: 0,
+            session_epoch_tx,
             active_telemetry_scope: None,
             telemetry,
             telemetry_flush_deadline: None,
@@ -786,6 +789,7 @@ impl CoreWorker {
 
     fn bump_session_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.session_epoch_tx.send_replace(self.session_epoch);
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
         self.outbox_drain_in_flight = None;
@@ -2850,17 +2854,28 @@ impl CoreWorker {
         };
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
+        let mut epoch_rx = self.session_epoch_tx.subscribe();
         tokio::spawn(async move {
-            let result = http
-                .upload_attachment_from_path(chat_id, &path, &filename, &mime_type, mode)
-                .await;
+            let outcome = tokio::select! {
+                biased;
+                _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+                result = http.upload_attachment_from_path(
+                    chat_id,
+                    &path,
+                    &filename,
+                    &mime_type,
+                    mode,
+                ) => Some(result),
+            };
             if delete_source {
                 let _ = tokio::fs::remove_file(&path).await;
             }
-            let _ = tx.send(AttachmentOpOutcome::UploadFromPath {
-                session_epoch,
-                result,
-            });
+            if let Some(result) = outcome {
+                let _ = tx.send(AttachmentOpOutcome::UploadFromPath {
+                    session_epoch,
+                    result,
+                });
+            }
         });
     }
 
@@ -2882,23 +2897,30 @@ impl CoreWorker {
 
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
+        let epoch_rx = self.session_epoch_tx.subscribe();
         let storage = Arc::clone(&self.storage);
         let cache = self.state.attachment_cache.clone();
         let max_dim = self.config.max_decoded_image_dim;
         let max_bytes = Some(self.state.decoded_image_max_bytes());
 
         tokio::spawn(async move {
-            let (result, cache_total_bytes) = execute_streamed_download(StreamedDownloadRequest {
-                http,
-                storage,
-                cache,
-                attachment_id,
-                save_path,
-                decode_preview,
-                max_dim,
-                max_bytes,
-            })
-            .await;
+            let Some((result, cache_total_bytes)) =
+                execute_streamed_download(StreamedDownloadRequest {
+                    http,
+                    storage,
+                    cache,
+                    attachment_id,
+                    save_path,
+                    decode_preview,
+                    max_dim,
+                    max_bytes,
+                    session_epoch,
+                    epoch_rx,
+                })
+                .await
+            else {
+                return;
+            };
             let _ = tx.send(AttachmentOpOutcome::Download {
                 session_epoch,
                 attachment_id,
@@ -4734,21 +4756,54 @@ struct StreamedDownloadRequest {
     decode_preview: bool,
     max_dim: Option<u32>,
     max_bytes: Option<usize>,
+    session_epoch: u64,
+    epoch_rx: watch::Receiver<u64>,
+}
+
+enum DownloadFailure {
+    Cancelled,
+    Error(String),
 }
 
 fn fallback_temp_download_path(attachment_id: Uuid) -> PathBuf {
     std::env::temp_dir().join(format!("rudis-dl-{attachment_id}-{}.part", Uuid::new_v4()))
 }
 
+async fn download_attachment_cancellable(
+    http: &HttpClient,
+    attachment_id: Uuid,
+    session_epoch: u64,
+    epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<Vec<u8>, DownloadFailure> {
+    let outcome = tokio::select! {
+        biased;
+        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+        res = http.download_attachment(attachment_id) => Some(res),
+    };
+    match outcome {
+        None => Err(DownloadFailure::Cancelled),
+        Some(Ok(bytes)) => Ok(bytes),
+        Some(Err(err)) => Err(DownloadFailure::Error(err.to_string())),
+    }
+}
+
 async fn ensure_attachment_cached(
     http: &HttpClient,
     cache: &AttachmentCache,
     attachment_id: Uuid,
-) -> Result<(String, Option<u64>), String> {
+    session_epoch: u64,
+    epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, Option<u64>), DownloadFailure> {
+    if *epoch_rx.borrow() != session_epoch {
+        return Err(DownloadFailure::Cancelled);
+    }
     let check_cache = cache.clone();
     let hit = tokio::task::spawn_blocking(move || check_cache.has_cached(attachment_id))
         .await
         .unwrap_or(false);
+    if *epoch_rx.borrow() != session_epoch {
+        return Err(DownloadFailure::Cancelled);
+    }
     if hit {
         return Ok((cache.rel_path_for(attachment_id), None));
     }
@@ -4756,13 +4811,27 @@ async fn ensure_attachment_cached(
     let temp_path = cache
         .temp_download_path(attachment_id)
         .unwrap_or_else(|| fallback_temp_download_path(attachment_id));
-    http.download_attachment_to_path(attachment_id, &temp_path)
-        .await
-        .map_err(|err| err.to_string())?;
+    let dl_outcome = tokio::select! {
+        biased;
+        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+        res = http.download_attachment_to_path(attachment_id, &temp_path) => Some(res),
+    };
+    let Some(dl_res) = dl_outcome else {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Cancelled);
+    };
+    if let Err(err) = dl_res {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Error(err.to_string()));
+    }
+    if *epoch_rx.borrow() != session_epoch {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Cancelled);
+    }
     let (rel_path, total_bytes) = cache
         .commit_streamed_file_background(attachment_id, temp_path)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| DownloadFailure::Error(err.to_string()))?;
     Ok((rel_path, Some(total_bytes)))
 }
 
@@ -4778,31 +4847,46 @@ async fn read_cached_bytes(
 }
 
 async fn execute_streamed_download(
-    req: StreamedDownloadRequest,
-) -> (Result<DownloadedAttachment, String>, Option<u64>) {
+    mut req: StreamedDownloadRequest,
+) -> Option<(Result<DownloadedAttachment, String>, Option<u64>)> {
     if !req.decode_preview && req.save_path.is_none() {
         return match req.cache.as_ref() {
-            Some(cache) => {
-                match ensure_attachment_cached(&req.http, cache, req.attachment_id).await {
-                    Ok((rel_path, total)) => (
-                        Ok(DownloadedAttachment {
-                            local_path: Some(rel_path),
-                            decoded: None,
-                        }),
-                        total,
-                    ),
-                    Err(err) => (Err(err), None),
-                }
-            }
-            None => match req.http.download_attachment(req.attachment_id).await {
-                Ok(_) => (
+            Some(cache) => match ensure_attachment_cached(
+                &req.http,
+                cache,
+                req.attachment_id,
+                req.session_epoch,
+                &mut req.epoch_rx,
+            )
+            .await
+            {
+                Ok((rel_path, total)) => Some((
+                    Ok(DownloadedAttachment {
+                        local_path: Some(rel_path),
+                        decoded: None,
+                    }),
+                    total,
+                )),
+                Err(DownloadFailure::Cancelled) => None,
+                Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
+            },
+            None => match download_attachment_cancellable(
+                &req.http,
+                req.attachment_id,
+                req.session_epoch,
+                &mut req.epoch_rx,
+            )
+            .await
+            {
+                Ok(_) => Some((
                     Ok(DownloadedAttachment {
                         local_path: None,
                         decoded: None,
                     }),
                     None,
-                ),
-                Err(err) => (Err(err.to_string()), None),
+                )),
+                Err(DownloadFailure::Cancelled) => None,
+                Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
             },
         };
     }
@@ -4811,11 +4895,22 @@ async fn execute_streamed_download(
         && let Some(rel_save_path) = req.save_path
     {
         if let Some(cache) = req.cache.as_ref() {
-            let cache_total =
-                match ensure_attachment_cached(&req.http, cache, req.attachment_id).await {
-                    Ok((_, total)) => total,
-                    Err(err) => return (Err(err), None),
-                };
+            let cache_total = match ensure_attachment_cached(
+                &req.http,
+                cache,
+                req.attachment_id,
+                req.session_epoch,
+                &mut req.epoch_rx,
+            )
+            .await
+            {
+                Ok((_, total)) => total,
+                Err(DownloadFailure::Cancelled) => return None,
+                Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
+            };
+            if *req.epoch_rx.borrow() != req.session_epoch {
+                return None;
+            }
             if let (Some(src_abs), Some(dest_abs)) = (
                 cache.resolve_path(req.attachment_id),
                 req.storage.resolve_path(&rel_save_path),
@@ -4824,24 +4919,32 @@ async fn execute_streamed_download(
                     && !parent.as_os_str().is_empty()
                     && let Err(err) = tokio::fs::create_dir_all(parent).await
                 {
-                    return (Err(err.to_string()), cache_total);
+                    return Some((Err(err.to_string()), cache_total));
+                }
+                if *req.epoch_rx.borrow() != req.session_epoch {
+                    return None;
                 }
                 return match tokio::fs::copy(&src_abs, &dest_abs).await {
-                    Ok(_) => (
+                    Ok(_) => Some((
                         Ok(DownloadedAttachment {
                             local_path: Some(rel_save_path),
                             decoded: None,
                         }),
                         cache_total,
-                    ),
-                    Err(err) => (Err(err.to_string()), cache_total),
+                    )),
+                    Err(err) => Some((Err(err.to_string()), cache_total)),
                 };
             }
             let bytes = match read_cached_bytes(cache, req.attachment_id).await {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) => return (Err("cached attachment missing".to_string()), cache_total),
-                Err(err) => return (Err(err), cache_total),
+                Ok(None) => {
+                    return Some((Err("cached attachment missing".to_string()), cache_total));
+                }
+                Err(err) => return Some((Err(err), cache_total)),
             };
+            if *req.epoch_rx.borrow() != req.session_epoch {
+                return None;
+            }
             let storage = Arc::clone(&req.storage);
             let save_rel = rel_save_path.clone();
             let write_res =
@@ -4850,21 +4953,32 @@ async fn execute_streamed_download(
                     .map_err(|err| format!("save attachment task failed: {err}"))
                     .and_then(|res| res.map_err(|err| err.to_string()));
             return match write_res {
-                Ok(()) => (
+                Ok(()) => Some((
                     Ok(DownloadedAttachment {
                         local_path: Some(rel_save_path),
                         decoded: None,
                     }),
                     cache_total,
-                ),
-                Err(err) => (Err(err), cache_total),
+                )),
+                Err(err) => Some((Err(err), cache_total)),
             };
         }
 
-        let bytes = match req.http.download_attachment(req.attachment_id).await {
+        let bytes = match download_attachment_cancellable(
+            &req.http,
+            req.attachment_id,
+            req.session_epoch,
+            &mut req.epoch_rx,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
-            Err(err) => return (Err(err.to_string()), None),
+            Err(DownloadFailure::Cancelled) => return None,
+            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
         };
+        if *req.epoch_rx.borrow() != req.session_epoch {
+            return None;
+        }
         let storage = Arc::clone(&req.storage);
         let save_rel = rel_save_path.clone();
         let write_res = tokio::task::spawn_blocking(move || storage.write_file(&save_rel, &bytes))
@@ -4872,45 +4986,67 @@ async fn execute_streamed_download(
             .map_err(|err| format!("save attachment task failed: {err}"))
             .and_then(|res| res.map_err(|err| err.to_string()));
         return match write_res {
-            Ok(()) => (
+            Ok(()) => Some((
                 Ok(DownloadedAttachment {
                     local_path: Some(rel_save_path),
                     decoded: None,
                 }),
                 None,
-            ),
-            Err(err) => (Err(err), None),
+            )),
+            Err(err) => Some((Err(err), None)),
         };
     }
 
     // `decode_preview == true`
     let (bytes, stored, cache_total) = if let Some(cache) = req.cache.as_ref() {
-        let (rel_path, total) =
-            match ensure_attachment_cached(&req.http, cache, req.attachment_id).await {
-                Ok(v) => v,
-                Err(err) => return (Err(err), None),
-            };
+        let (rel_path, total) = match ensure_attachment_cached(
+            &req.http,
+            cache,
+            req.attachment_id,
+            req.session_epoch,
+            &mut req.epoch_rx,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(DownloadFailure::Cancelled) => return None,
+            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
+        };
+        if *req.epoch_rx.borrow() != req.session_epoch {
+            return None;
+        }
         match read_cached_bytes(cache, req.attachment_id).await {
             Ok(Some(bytes)) => (bytes, Some(rel_path), total),
-            Ok(None) => return (Err("cached attachment missing".to_string()), total),
-            Err(err) => return (Err(err), total),
+            Ok(None) => return Some((Err("cached attachment missing".to_string()), total)),
+            Err(err) => return Some((Err(err), total)),
         }
     } else {
-        match req.http.download_attachment(req.attachment_id).await {
+        match download_attachment_cancellable(
+            &req.http,
+            req.attachment_id,
+            req.session_epoch,
+            &mut req.epoch_rx,
+        )
+        .await
+        {
             Ok(bytes) => (bytes, None, None),
-            Err(err) => return (Err(err.to_string()), None),
+            Err(DownloadFailure::Cancelled) => return None,
+            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
         }
     };
 
+    if *req.epoch_rx.borrow() != req.session_epoch {
+        return None;
+    }
     match AttachmentCache::decode_image_background(bytes, req.max_dim, req.max_bytes).await {
-        Ok(decoded) => (
+        Ok(decoded) => Some((
             Ok(DownloadedAttachment {
                 local_path: stored,
                 decoded: Some(decoded),
             }),
             cache_total,
-        ),
-        Err(err) => (Err(err.to_string()), cache_total),
+        )),
+        Err(err) => Some((Err(err.to_string()), cache_total)),
     }
 }
 

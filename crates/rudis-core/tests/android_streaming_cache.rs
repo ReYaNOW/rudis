@@ -175,6 +175,9 @@ struct HarnessState {
     download_calls: Arc<AtomicUsize>,
     avatars: Arc<Mutex<HashMap<Uuid, Vec<u8>>>>,
     hang_logout_tail: Arc<AtomicBool>,
+    hang_uploads: Arc<AtomicBool>,
+    hold_downloads: Arc<AtomicBool>,
+    download_release: Arc<tokio::sync::Notify>,
     leave_call_hits: Arc<AtomicUsize>,
     logout_hits: Arc<AtomicUsize>,
 }
@@ -194,6 +197,9 @@ impl HarnessState {
             download_calls: Arc::new(AtomicUsize::new(0)),
             avatars: Arc::new(Mutex::new(HashMap::new())),
             hang_logout_tail: Arc::new(AtomicBool::new(false)),
+            hang_uploads: Arc::new(AtomicBool::new(false)),
+            hold_downloads: Arc::new(AtomicBool::new(false)),
+            download_release: Arc::new(tokio::sync::Notify::new()),
             leave_call_hits: Arc::new(AtomicUsize::new(0)),
             logout_hits: Arc::new(AtomicUsize::new(0)),
         }
@@ -329,6 +335,9 @@ async fn spawn_harness(state: HarnessState) -> String {
                  headers: HeaderMap,
                  mut multipart: Multipart| async move {
                     let attempt = st.upload_attempts.fetch_add(1, Ordering::SeqCst);
+                    if st.hang_uploads.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    }
                     if st.fail_first_upload_401.load(Ordering::SeqCst) && attempt == 0 {
                         // Drain multipart body before replying 401 so hyper doesn't reset the socket.
                         while let Ok(Some(field)) = multipart.next_field().await {
@@ -413,6 +422,9 @@ async fn spawn_harness(state: HarnessState) -> String {
             get(
                 |State(st): State<HarnessState>, Path(attachment_id): Path<Uuid>| async move {
                     st.download_calls.fetch_add(1, Ordering::SeqCst);
+                    if st.hold_downloads.load(Ordering::SeqCst) {
+                        st.download_release.notified().await;
+                    }
                     let maybe = st.attachments.lock().unwrap().get(&attachment_id).cloned();
                     match maybe {
                         Some(bytes) => (StatusCode::OK, bytes).into_response(),
@@ -1222,5 +1234,197 @@ async fn test_logout_during_call_with_hanging_server_completes_within_5s() {
     assert!(
         storage.list_files(&scope_dir).unwrap().is_empty(),
         "Logout must clear scoped AttachmentCache on disk"
+    );
+}
+
+#[test]
+fn test_eviction_and_total_bytes_ignore_in_flight_part_files() {
+    let storage = Arc::new(DiskCountingStorage::new("i1-part-evict"));
+    let user_id = Uuid::new_v4();
+    let cache = AttachmentCache::with_budget_bytes(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        "https://example.invalid",
+        user_id,
+        1000,
+    );
+
+    let att_a = Uuid::new_v4();
+    let att_in_flight = Uuid::new_v4();
+    let att_b = Uuid::new_v4();
+
+    cache.put(att_a, &vec![0x11u8; 600]).expect("put att_a");
+
+    let temp_path = cache
+        .temp_download_path(att_in_flight)
+        .expect("disk-backed temp_download_path");
+    std::fs::write(&temp_path, vec![0x22u8; 500]).expect("write in-flight .part file");
+
+    assert_eq!(
+        cache.total_bytes().expect("total_bytes"),
+        600,
+        "total_bytes must ignore in-flight .part.<uuid> files"
+    );
+
+    // Committing att_b pushes committed total to 1200 > 1000 and triggers evict_over_budget.
+    cache.put(att_b, &vec![0x33u8; 600]).expect("put att_b");
+
+    assert!(
+        temp_path.is_file(),
+        "evict_over_budget must not delete an active .part.<uuid> file from another download"
+    );
+    assert!(
+        !cache.has_cached(att_a),
+        "oldest committed entry must be evicted"
+    );
+    assert!(cache.has_cached(att_b), "new entry must remain cached");
+    assert_eq!(cache.total_bytes().expect("total_bytes after evict"), 600);
+}
+
+#[tokio::test]
+async fn test_logout_cancels_hanging_upload_and_deletes_temp_source() {
+    let state = HarnessState::new();
+    state.hang_uploads.store(true, Ordering::SeqCst);
+    let server_url = spawn_harness(state.clone()).await;
+
+    let rt = CoreRuntime::with_config(
+        Arc::new(DiskCountingStorage::new("i2-upload-cancel")),
+        Arc::new(InMemorySecretStore::default()),
+        Arc::new(MockMediaEngine::default()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::default()),
+        CoreRuntimeConfig::for_android(
+            "pixel".into(),
+            Some(server_url.clone()),
+            "Android 15".into(),
+        ),
+    )
+    .expect("spawn runtime");
+
+    login_runtime(&rt, &server_url);
+    wait_snapshot(&rt, Duration::from_secs(5), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    let temp_dir = std::env::temp_dir().join(format!("rudis-i2-up-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let delete_path = temp_dir.join("ephemeral.bin");
+    let keep_path = temp_dir.join("keep.bin");
+    std::fs::write(&delete_path, vec![0xAAu8; 4096]).expect("write ephemeral");
+    std::fs::write(&keep_path, vec![0xBBu8; 4096]).expect("write keep");
+
+    rt.send_command(CoreCommand::UploadAttachmentFromPath {
+        chat_id: state.chat_id,
+        path: delete_path.clone(),
+        filename: "ephemeral.bin".to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        mode: AttachmentUploadMode::File,
+        delete_source: true,
+    });
+    rt.send_command(CoreCommand::UploadAttachmentFromPath {
+        chat_id: state.chat_id,
+        path: keep_path.clone(),
+        filename: "keep.bin".to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        mode: AttachmentUploadMode::File,
+        delete_source: false,
+    });
+
+    let wait_started = Instant::now();
+    while state.upload_attempts.load(Ordering::SeqCst) < 2 {
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(3),
+            "uploads did not reach server"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    rt.send_command(CoreCommand::Logout);
+    wait_snapshot(&rt, Duration::from_secs(5), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+
+    let delete_deadline = Instant::now() + Duration::from_secs(2);
+    while delete_path.exists() && Instant::now() < delete_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !delete_path.exists(),
+        "Logout must immediately cancel hanging upload and delete delete_source=true file"
+    );
+    assert!(
+        keep_path.exists(),
+        "Logout must not delete delete_source=false file"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_logout_cancels_in_flight_download_without_writing_cache_or_save_path() {
+    let state = HarnessState::new();
+    let att_id = Uuid::new_v4();
+    state
+        .attachments
+        .lock()
+        .unwrap()
+        .insert(att_id, vec![0x44u8; 16 * 1024]);
+    state.hold_downloads.store(true, Ordering::SeqCst);
+    let server_url = spawn_harness(state.clone()).await;
+
+    let storage = Arc::new(DiskCountingStorage::new("i2-download-cancel"));
+    let rt = CoreRuntime::with_config(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        Arc::new(InMemorySecretStore::default()),
+        Arc::new(MockMediaEngine::default()),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::default()),
+        CoreRuntimeConfig::for_android(
+            "pixel".into(),
+            Some(server_url.clone()),
+            "Android 15".into(),
+        ),
+    )
+    .expect("spawn runtime");
+
+    login_runtime(&rt, &server_url);
+    wait_snapshot(&rt, Duration::from_secs(5), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    rt.send_command(CoreCommand::DownloadAttachment {
+        attachment_id: att_id,
+        save_path: Some("saved/after_logout.bin".to_string()),
+    });
+
+    let wait_started = Instant::now();
+    while state.download_calls.load(Ordering::SeqCst) < 1 {
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(3),
+            "download did not reach server"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    rt.send_command(CoreCommand::Logout);
+    wait_snapshot(&rt, Duration::from_secs(5), |s| {
+        s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+
+    // Release the held HTTP response after Logout and allow any uncanceled task to run.
+    state.download_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let scope_dir = AttachmentCache::scope_dir_for(&server_url, state.user_id);
+    assert!(
+        storage.list_files(&scope_dir).unwrap().is_empty(),
+        "Cancelled download must not commit or recreate files in AttachmentCache after Logout"
+    );
+    assert!(
+        !storage.exists_file("saved/after_logout.bin"),
+        "Cancelled download must not write save_path after Logout"
     );
 }

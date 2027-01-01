@@ -487,10 +487,15 @@ impl AttachmentCache {
         self.storage.remove_dir_all(&self.scope_dir)
     }
 
-    /// Returns total currently stored bytes inside this scoped cache.
+    /// Returns total currently stored bytes inside this scoped cache, excluding in-flight
+    /// temporary `.part.<uuid>` download files.
     pub fn total_bytes(&self) -> Result<u64, StorageError> {
         let entries = self.storage.list_files(&self.scope_dir)?;
-        Ok(entries.iter().map(|e| e.size_bytes).sum())
+        Ok(entries
+            .iter()
+            .filter(|e| !is_temp_download_rel_path(&e.rel_path))
+            .map(|e| e.size_bytes)
+            .sum())
     }
 
     fn touch(&self, rel_path: &str) {
@@ -501,7 +506,12 @@ impl AttachmentCache {
     }
 
     fn evict_over_budget(&self, keep_rel_path: Option<&str>) -> Result<usize, StorageError> {
-        let mut entries = self.storage.list_files(&self.scope_dir)?;
+        let mut entries: Vec<_> = self
+            .storage
+            .list_files(&self.scope_dir)?
+            .into_iter()
+            .filter(|e| !is_temp_download_rel_path(&e.rel_path))
+            .collect();
         let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
         if total <= self.budget_bytes {
             return Ok(0);
@@ -539,6 +549,11 @@ impl AttachmentCache {
         }
         Ok(evicted)
     }
+}
+
+fn is_temp_download_rel_path(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    file_name.contains(".part.")
 }
 
 /// Bounded in-memory LRU cache for decoded full-resolution images (≤ 64 MiB and ≤ 16 entries).
