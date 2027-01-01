@@ -58,6 +58,46 @@ class CallShellLogicTest {
         assertFalse(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
     }
 
+    @Test
+    fun fgsDowngradeThenUpgradeBeforeDowngradeIntentKeepsCameraDesired() {
+        CallForegroundService.onStopRequested()
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+
+        // 1. Normal downgrade without subsequent upgrade resolves to microphone-only.
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+        assertFalse(CallForegroundService.resolveDowngradeWithVideo())
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            resolveCallFgsType(
+                withVideo = CallForegroundService.resolveDowngradeWithVideo(),
+                hasCameraPermission = true,
+            ),
+        )
+
+        // 2. Race: downgradeToMicrophone() queues ACTION_DOWNGRADE_MICROPHONE, then
+        // upgradeToCameraOrThrow() runs before onStartCommand processes ACTION_DOWNGRADE_MICROPHONE.
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+
+        // 3. Delayed ACTION_DOWNGRADE_MICROPHONE must preserve desiredWithVideo == true.
+        val downgradeEffectiveVideo = CallForegroundService.resolveDowngradeWithVideo()
+        assertTrue(downgradeEffectiveVideo)
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+
+        // 4. Subsequent ACTION_UPGRADE_CAMERA still promotes MICROPHONE | CAMERA.
+        val upgradeEffectiveVideo = CallForegroundService.resolveStartWithVideo(intentWithVideo = true)
+        assertTrue(upgradeEffectiveVideo)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            resolveCallFgsType(withVideo = upgradeEffectiveVideo, hasCameraPermission = true),
+        )
+
+        CallForegroundService.onStopRequested()
+    }
+
     // ---- 2. AudioOutputObserver canonical mapping ----
 
     @Test

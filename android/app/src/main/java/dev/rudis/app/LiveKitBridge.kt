@@ -229,19 +229,19 @@ class LiveKitBridge(
         val cmd = parseJoinRoomCommandJson(commandJson)
             ?: throw IllegalArgumentException("Invalid joinRoom command JSON")
 
-        // Start foreground service inside try/catch (SecurityException | ForegroundServiceStartNotAllowedException).
-        val fgsResult = CallForegroundService.tryStart(
-            context = context,
-            withVideo = cmd.withVideo,
-            muted = cmd.micMuted,
-        )
-        if (fgsResult is CallFgsStartResult.Unavailable) {
-            throw IllegalStateException("Unavailable: ${fgsResult.reason}")
-        }
-
         val previousRoom: Room?
         val previousHandler: AudioSwitchHandler?
         synchronized(roomLock) {
+            // Start foreground service inside roomLock so a concurrent leaveRoom cleanup
+            // cannot observe activeSessionId == 0L and stop the newly started FGS.
+            val fgsResult = CallForegroundService.tryStart(
+                context = context,
+                withVideo = cmd.withVideo,
+                muted = cmd.micMuted,
+            )
+            if (fgsResult is CallFgsStartResult.Unavailable) {
+                throw IllegalStateException("Unavailable: ${fgsResult.reason}")
+            }
             cancelSessionJobsLocked()
             detachAllSinksLocked()
             previousRoom = activeRoom

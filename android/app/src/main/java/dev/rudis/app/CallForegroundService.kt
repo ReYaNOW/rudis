@@ -122,6 +122,8 @@ class CallForegroundService : Service() {
         internal fun resolveStartWithVideo(intentWithVideo: Boolean): Boolean =
             intentWithVideo && desiredWithVideo
 
+        internal fun resolveDowngradeWithVideo(): Boolean = desiredWithVideo
+
         fun hasCameraPermission(context: Context): Boolean =
             context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
@@ -268,9 +270,8 @@ class CallForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_DOWNGRADE_MICROPHONE -> {
-                desiredWithVideo = false
                 val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
-                promoteForeground(withVideo = false, muted = muted)
+                promoteForeground(withVideo = resolveDowngradeWithVideo(), muted = muted)
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_STATE -> {
