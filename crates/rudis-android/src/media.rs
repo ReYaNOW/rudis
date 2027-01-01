@@ -1,6 +1,8 @@
 //! Android [`MediaEngine`] implementation, [`CallMediaBridge`], and real-time [`AudioPipelineState`].
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::AtomicI8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -221,10 +223,12 @@ impl AudioPipelineInner {
         let started = Instant::now();
         let outcome = FE_SLOT.try_process_samples(call_session_id, &mut self.mono_i16[..frames]);
         let elapsed = self.effective_fe_duration(started.elapsed());
+        let budget_units = u32::try_from(frames.div_ceil(320).max(1)).unwrap_or(u32::MAX);
+        let frame_budget = SLOW_FRAME_BUDGET.saturating_mul(budget_units);
 
         match outcome {
             FeProcessOutcome::Processed => {
-                if elapsed > SLOW_FRAME_BUDGET {
+                if elapsed > frame_budget {
                     self.slow_frame_streak = self.slow_frame_streak.saturating_add(1);
                     if self.slow_frame_streak >= SLOW_FRAME_FALLBACK_STREAK {
                         self.fe_fallback_active = true;
@@ -249,6 +253,8 @@ pub struct AudioPipelineState {
     desired_webrtc_ns: AtomicBool,
     active_session_id: AtomicU64,
     inner: Mutex<AudioPipelineInner>,
+    #[cfg(test)]
+    simulated_fe_prepare_result: AtomicI8,
 }
 
 impl Default for AudioPipelineState {
@@ -264,6 +270,8 @@ impl AudioPipelineState {
             desired_webrtc_ns: AtomicBool::new(!fast_enhancer_available()),
             active_session_id: AtomicU64::new(0),
             inner: Mutex::new(AudioPipelineInner::new()),
+            #[cfg(test)]
+            simulated_fe_prepare_result: AtomicI8::new(-1),
         }
     }
 
@@ -272,19 +280,41 @@ impl AudioPipelineState {
         self.desired_webrtc_ns.load(Ordering::Acquire)
     }
 
+    fn prepare_fast_enhancer(&self) -> bool {
+        #[cfg(test)]
+        match self.simulated_fe_prepare_result.load(Ordering::Acquire) {
+            0 => return false,
+            1 => return true,
+            _ => {}
+        }
+        FE_SLOT.prepare()
+    }
+
     pub fn set_active_session(&self, session_id: u64) {
         let prev = self.active_session_id.swap(session_id, Ordering::AcqRel);
         if prev != 0 && prev != session_id {
             FE_SLOT.reset_for_session(prev);
         }
+        let ai_ns_enabled = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.slow_frame_streak = 0;
+            inner.fe_fallback_active = false;
+            inner.voice_gate.reset();
+            inner.gate_envelope.reset();
+            inner.peak_limiter.reset();
+            inner.last_mic_level_emit = None;
+            inner.ai_noise_suppression
+        };
+        let fe_ready = if session_id != 0 && ai_ns_enabled {
+            self.prepare_fast_enhancer()
+        } else {
+            fast_enhancer_available()
+        };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.slow_frame_streak = 0;
-        inner.fe_fallback_active = false;
-        inner.voice_gate.reset();
-        inner.gate_envelope.reset();
-        inner.peak_limiter.reset();
-        inner.last_mic_level_emit = None;
-        let fallback_ns = inner.ai_noise_suppression && !fast_enhancer_available();
+        if session_id != 0 && ai_ns_enabled && !fe_ready {
+            inner.fe_fallback_active = true;
+        }
+        let fallback_ns = inner.ai_noise_suppression && (!fe_ready || inner.fe_fallback_active);
         self.desired_webrtc_ns.store(fallback_ns, Ordering::Release);
     }
 
@@ -470,7 +500,14 @@ impl AudioPipelineState {
     }
 
     #[cfg(test)]
-    fn lock_for_contention_test(&self) -> std::sync::MutexGuard<'_, AudioPipelineInner> {
+    pub(crate) fn set_simulated_fe_prepare_result(&self, result: Option<bool>) {
+        let code = result.map_or(-1, i8::from);
+        self.simulated_fe_prepare_result
+            .store(code, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_contention_test(&self) -> impl Drop + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -761,9 +798,45 @@ impl AndroidMediaEngine {
             .leave_ack_timeout = timeout;
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_state_lock_for_test(&self) -> impl Drop + '_ {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_video_slots_lock_for_test(&self) -> impl Drop + '_ {
+        self.video_slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(test)]
+    pub(crate) fn set_call_session_id_for_test(&self, sid: u64) {
+        self.call_session_id.store(sid, Ordering::Release);
+    }
+    #[cfg(test)]
+    pub(crate) fn inspect_call_state_for_test(&self) -> (RoomConnectionState, bool) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.room_state, st.camera_enabled)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_camera_state_for_test(&self, enabled: bool, camera: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.camera_enabled = enabled;
+        st.selected_camera = camera.to_string();
+    }
+
+    fn is_active_session(&self, call_session_id: u64) -> bool {
+        call_session_id != 0 && self.call_session_id.load(Ordering::Acquire) == call_session_id
+    }
+
     fn emit_event(&self, event: MediaEvent) {
         let _ = self.events_tx.send(event);
         self.waker.wake();
+    }
+
+    fn emit_event_for_session(&self, call_session_id: u64, event: MediaEvent) -> bool {
+        if !self.is_active_session(call_session_id) {
+            return false;
+        }
+        self.emit_event(event);
+        true
     }
 
     fn push_playout_volumes_if_in_call(&self, volumes: &PlayoutVolumes) {
@@ -775,8 +848,7 @@ impl AndroidMediaEngine {
 
     /// Handles a room event callback from Kotlin `LiveKitBridge`, dropping stale sessions.
     pub fn on_room_event(&self, call_session_id: u64, event: AndroidRoomEvent) -> bool {
-        let active = self.call_session_id.load(Ordering::Acquire);
-        if call_session_id == 0 || call_session_id != active {
+        if !self.is_active_session(call_session_id) {
             return false;
         }
 
@@ -784,27 +856,39 @@ impl AndroidMediaEngine {
             AndroidRoomEvent::Connected | AndroidRoomEvent::Reconnected => {
                 let volumes = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                        return false;
+                    }
                     st.room_state = RoomConnectionState::Connected;
                     st.playout_volumes()
                 };
+                if !self.is_active_session(call_session_id) {
+                    return false;
+                }
                 let _ = self.bridge.set_playout_volumes(call_session_id, &volumes);
-                self.emit_event(MediaEvent::Connected);
+                return self.emit_event_for_session(call_session_id, MediaEvent::Connected);
             }
             AndroidRoomEvent::Reconnecting => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .room_state = RoomConnectionState::Reconnecting;
-                self.emit_event(MediaEvent::Reconnecting);
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                        return false;
+                    }
+                    st.room_state = RoomConnectionState::Reconnecting;
+                }
+                return self.emit_event_for_session(call_session_id, MediaEvent::Reconnecting);
             }
             AndroidRoomEvent::Disconnected {
                 reason,
                 is_local_leave,
             } => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .room_state = RoomConnectionState::Disconnected;
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                        return false;
+                    }
+                    st.room_state = RoomConnectionState::Disconnected;
+                }
                 let final_reason = if is_local_leave {
                     "local_leave".to_string()
                 } else if reason.trim().is_empty() {
@@ -812,9 +896,12 @@ impl AndroidMediaEngine {
                 } else {
                     reason
                 };
-                self.emit_event(MediaEvent::Disconnected {
-                    reason: final_reason,
-                });
+                return self.emit_event_for_session(
+                    call_session_id,
+                    MediaEvent::Disconnected {
+                        reason: final_reason,
+                    },
+                );
             }
             AndroidRoomEvent::ActiveSpeakersChanged { identities } => {
                 let next_speakers: HashSet<Uuid> = identities
@@ -823,6 +910,9 @@ impl AndroidMediaEngine {
                     .collect();
                 let deltas = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                        return false;
+                    }
                     let mut changes = Vec::new();
                     for &uid in next_speakers.difference(&st.active_speakers) {
                         changes.push((uid, true));
@@ -834,7 +924,12 @@ impl AndroidMediaEngine {
                     changes
                 };
                 for (user_id, speaking) in deltas {
-                    self.emit_event(MediaEvent::SpeakingChanged { user_id, speaking });
+                    if !self.emit_event_for_session(
+                        call_session_id,
+                        MediaEvent::SpeakingChanged { user_id, speaking },
+                    ) {
+                        return false;
+                    }
                 }
             }
             AndroidRoomEvent::RemoteScreenShareChanged {
@@ -845,18 +940,24 @@ impl AndroidMediaEngine {
                 fps,
             } => {
                 if let Ok(user_id) = parse_participant_uuid(&identity) {
-                    self.emit_event(MediaEvent::RemoteScreenShareChanged {
-                        user_id,
-                        active,
-                        width,
-                        height,
-                        fps,
-                    });
+                    return self.emit_event_for_session(
+                        call_session_id,
+                        MediaEvent::RemoteScreenShareChanged {
+                            user_id,
+                            active,
+                            width,
+                            height,
+                            fps,
+                        },
+                    );
                 }
             }
             AndroidRoomEvent::RemoteScreenAudioChanged { identity, active } => {
                 if let Ok(user_id) = parse_participant_uuid(&identity) {
-                    self.emit_event(MediaEvent::RemoteScreenAudioChanged { user_id, active });
+                    return self.emit_event_for_session(
+                        call_session_id,
+                        MediaEvent::RemoteScreenAudioChanged { user_id, active },
+                    );
                 }
             }
             AndroidRoomEvent::ConnectionQualityChanged {
@@ -865,28 +966,36 @@ impl AndroidMediaEngine {
                 loss_pct,
                 transport,
             } => {
-                self.emit_event(MediaEvent::ConnectionQualityChanged {
-                    rtt_ms,
-                    jitter_ms,
-                    loss_pct,
-                    transport,
-                    screen_codec: None,
-                    screen_hw_encoder: None,
-                    screen_bitrate_kbps: None,
-                });
+                return self.emit_event_for_session(
+                    call_session_id,
+                    MediaEvent::ConnectionQualityChanged {
+                        rtt_ms,
+                        jitter_ms,
+                        loss_pct,
+                        transport,
+                        screen_codec: None,
+                        screen_hw_encoder: None,
+                        screen_bitrate_kbps: None,
+                    },
+                );
             }
             AndroidRoomEvent::TrackSubscribed { identity } => {
                 if parse_participant_uuid(&identity).is_ok() {
-                    let volumes = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .playout_volumes();
+                    let volumes = {
+                        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                            return false;
+                        }
+                        st.playout_volumes()
+                    };
+                    if !self.is_active_session(call_session_id) {
+                        return false;
+                    }
                     let _ = self.bridge.set_playout_volumes(call_session_id, &volumes);
                 }
             }
             AndroidRoomEvent::Error { message } => {
-                self.emit_event(MediaEvent::Error(message));
+                return self.emit_event_for_session(call_session_id, MediaEvent::Error(message));
             }
         }
         true
@@ -906,12 +1015,14 @@ impl AndroidMediaEngine {
             meta.rotation_deg,
             yuv_bytes.len(),
         )?;
-        let active = self.call_session_id.load(Ordering::Acquire);
-        if call_session_id == 0 || call_session_id != active {
+        if !self.is_active_session(call_session_id) {
             return Ok(false);
         }
         {
             let mut slots = self.video_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                return Ok(false);
+            }
             slots.entry(meta.slot).or_default().push_yuv(
                 meta,
                 color_space,
@@ -937,12 +1048,14 @@ impl AndroidMediaEngine {
             meta.rotation_deg,
             rgba_bytes.len(),
         )?;
-        let active = self.call_session_id.load(Ordering::Acquire);
-        if call_session_id == 0 || call_session_id != active {
+        if !self.is_active_session(call_session_id) {
             return Ok(false);
         }
         {
             let mut slots = self.video_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                return Ok(false);
+            }
             slots
                 .entry(meta.slot)
                 .or_default()
@@ -1125,14 +1238,25 @@ impl MediaEngine for AndroidMediaEngine {
             };
 
             self.call_session_id.store(sid, Ordering::Release);
+            self.video_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             if let Err(err) = self.bridge.join_room(cmd) {
-                self.call_session_id.store(0, Ordering::Release);
-                self.audio_pipeline.set_active_session(0);
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_url = None;
-                st.latest_token = None;
-                st.room_state = RoomConnectionState::Disconnected;
-                st.camera_enabled = false;
+                if self
+                    .call_session_id
+                    .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.audio_pipeline.set_active_session(0);
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.call_session_id.load(Ordering::Acquire) == 0 {
+                        st.active_url = None;
+                        st.latest_token = None;
+                        st.room_state = RoomConnectionState::Disconnected;
+                        st.camera_enabled = false;
+                    }
+                }
                 return Err(err);
             }
             Ok(())
@@ -1314,10 +1438,10 @@ impl MediaEngine for AndroidMediaEngine {
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
         let requested_cam = validate_camera_id(device_id.as_deref())?;
-        let sid = self.call_session_id.load(Ordering::Acquire);
 
-        let (prev_enabled, prev_cam, target_cam) = {
+        let (sid, prev_enabled, prev_cam, target_cam) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let sid = self.call_session_id.load(Ordering::Acquire);
             let prev_enabled = st.camera_enabled;
             let prev_cam = st.selected_camera.clone();
             let target_cam = requested_cam.unwrap_or_else(|| prev_cam.clone());
@@ -1325,7 +1449,7 @@ impl MediaEngine for AndroidMediaEngine {
             if sid != 0 {
                 st.camera_enabled = enabled;
             }
-            (prev_enabled, prev_cam, target_cam)
+            (sid, prev_enabled, prev_cam, target_cam)
         };
 
         if sid == 0 {
@@ -1340,8 +1464,10 @@ impl MediaEngine for AndroidMediaEngine {
 
         if let Err(err) = res {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.camera_enabled = prev_enabled;
-            st.selected_camera = prev_cam;
+            if self.call_session_id.load(Ordering::Acquire) == sid {
+                st.camera_enabled = prev_enabled;
+                st.selected_camera = prev_cam;
+            }
             return Err(err);
         }
         Ok(())
@@ -1358,56 +1484,5 @@ impl MediaEngine for AndroidMediaEngine {
                 sink.on_frame(frame);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_audio_pipeline_non_blocking_try_lock_16khz_skip_and_5_slow_frames_fallback() {
-        let pipeline = AudioPipelineState::new();
-        pipeline.set_active_session(1);
-        pipeline.set_ai_noise_suppression(true);
-        pipeline.set_voice_mode(VoiceMode::Vad {
-            threshold_db: -60.0,
-        });
-
-        // 1) Normal 48 kHz mono frame runs real rudis-denoise (no mock).
-        let mut pcm_48k = vec![4000_i16; 480];
-        let _ = pipeline.process_frame_i16(1, &mut pcm_48k, 480, 48_000, 1, 1);
-
-        // 2) Non-blocking try_lock passthrough when inner lock is held.
-        let mut pcm_busy = vec![2500_i16; 480];
-        let expected_busy = pcm_busy.clone();
-        {
-            let _guard = pipeline.lock_for_contention_test();
-            let level = pipeline.process_frame_i16(1, &mut pcm_busy, 480, 48_000, 1, 1);
-            assert!(level.is_none());
-            assert_eq!(pcm_busy, expected_busy);
-        }
-
-        // 3) 16 kHz (Bluetooth SCO) skips FastEnhancer, sets desired_webrtc_ns = true,
-        //    and STILL runs mute/deafen zeroing + gate + limiter.
-        let mut pcm_16k = vec![6000_i16; 160];
-        let _ = pipeline.process_frame_i16(1, &mut pcm_16k, 160, 16_000, 1, 1);
-        assert!(pipeline.desired_webrtc_ns());
-
-        pipeline.set_mic_muted(true);
-        let mut pcm_16k_muted = vec![6000_i16; 160];
-        let _ = pipeline.process_frame_i16(1, &mut pcm_16k_muted, 160, 16_000, 1, 1);
-        assert!(pcm_16k_muted.iter().all(|&s| s == 0));
-        pipeline.set_mic_muted(false);
-
-        // 4) New session at 48 kHz resets fallback, then 5 slow frames (>8 ms) trip fallback.
-        pipeline.set_active_session(2);
-        pipeline.set_simulated_fe_duration(Some(Duration::from_millis(12)));
-        for _ in 0..5 {
-            let mut frame = vec![3000_i16; 480];
-            let _ = pipeline.process_frame_i16(2, &mut frame, 480, 48_000, 1, 1);
-        }
-        assert!(pipeline.desired_webrtc_ns());
-        pipeline.set_simulated_fe_duration(None);
     }
 }

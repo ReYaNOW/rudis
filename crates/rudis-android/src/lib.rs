@@ -1095,5 +1095,343 @@ mod tests {
                 })
             ));
         }
+
+        #[tokio::test]
+        async fn test_i1_on_room_event_and_video_frames_recheck_session_after_lock() {
+            let bridge = Arc::new(MockCallBridge::new());
+            let waker = Arc::new(CountingUiWaker::new());
+            let pipeline = Arc::new(AudioPipelineState::new());
+            let engine = Arc::new(AndroidMediaEngine::new(bridge, waker, pipeline));
+            let mut rx = engine.subscribe_events();
+
+            engine
+                .join_room(sample_join_params(true))
+                .await
+                .expect("join 1");
+            let s1 = engine.current_call_session_id();
+            assert!(engine.on_room_event(s1, AndroidRoomEvent::Connected));
+            assert_eq!(rx.recv().await.expect("ev"), MediaEvent::Connected);
+
+            // 1) TOCTOU on on_room_event: thread passes pre-lock session check, blocks on state
+            //    mutex while session advances to s1 + 1, then must drop the stale event.
+            let state_guard = engine.hold_state_lock_for_test();
+            let engine_ev = engine.clone();
+            let ev_handle = std::thread::spawn(move || {
+                engine_ev.on_room_event(
+                    s1,
+                    AndroidRoomEvent::Disconnected {
+                        reason: "stale_race".to_string(),
+                        is_local_leave: false,
+                    },
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            engine.set_call_session_id_for_test(s1 + 1);
+            drop(state_guard);
+
+            assert!(
+                !ev_handle.join().expect("event thread"),
+                "stale on_room_event must be dropped after acquiring state lock"
+            );
+            assert_eq!(
+                engine.inspect_call_state_for_test().0,
+                RoomConnectionState::Connected
+            );
+            assert!(rx.try_recv().is_err());
+
+            // 2) TOCTOU on on_video_frame_yuv and on_video_frame_rgba.
+            let s2 = engine.current_call_session_id();
+            let slots_guard = engine.hold_video_slots_lock_for_test();
+            let engine_yuv = engine.clone();
+            let yuv_handle = std::thread::spawn(move || {
+                let yuv = vec![128u8; 24];
+                engine_yuv.on_video_frame_yuv(
+                    s2,
+                    VideoFrameMeta {
+                        slot: VideoSlot::LocalPreview,
+                        width: 4,
+                        height: 4,
+                        rotation_deg: 0,
+                        mirror: true,
+                    },
+                    VideoColorSpace::Bt601Limited,
+                    &yuv,
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            engine.set_call_session_id_for_test(s2 + 1);
+            drop(slots_guard);
+
+            assert!(
+                !yuv_handle.join().expect("yuv thread").expect("valid yuv"),
+                "stale YUV frame must be dropped after acquiring video_slots lock"
+            );
+
+            let s3 = engine.current_call_session_id();
+            let slots_guard = engine.hold_video_slots_lock_for_test();
+            let engine_rgba = engine.clone();
+            let rgba_handle = std::thread::spawn(move || {
+                let rgba = vec![255u8; 64];
+                engine_rgba.on_video_frame_rgba(
+                    s3,
+                    VideoFrameMeta {
+                        slot: VideoSlot::LocalPreview,
+                        width: 4,
+                        height: 4,
+                        rotation_deg: 0,
+                        mirror: false,
+                    },
+                    &rgba,
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            engine.set_call_session_id_for_test(s3 + 1);
+            drop(slots_guard);
+
+            assert!(
+                !rgba_handle
+                    .join()
+                    .expect("rgba thread")
+                    .expect("valid rgba"),
+                "stale RGBA frame must be dropped after acquiring video_slots lock"
+            );
+
+            let mut sink = CollectingSink { frames: Vec::new() };
+            engine.poll_video_frames(&mut sink);
+            assert!(sink.frames.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_i2_set_camera_enabled_and_join_room_session_isolation() {
+            struct RaceBridge {
+                engine: Mutex<Option<Arc<AndroidMediaEngine>>>,
+                fail_join_and_advance: Mutex<bool>,
+                fail_switch_and_leave: Mutex<bool>,
+            }
+
+            impl CallMediaBridge for RaceBridge {
+                fn join_room(&self, cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
+                    if *self.fail_join_and_advance.lock().expect("lock") {
+                        if let Some(engine) = self.engine.lock().expect("lock").as_ref() {
+                            engine.set_call_session_id_for_test(cmd.call_session_id + 10);
+                        }
+                        return Err(MediaEngineError::OperationFailed(
+                            "old join failed".to_string(),
+                        ));
+                    }
+                    Ok(())
+                }
+
+                fn refresh_token(
+                    &self,
+                    _call_session_id: u64,
+                    _url: &str,
+                    _token: &str,
+                    _state: RoomConnectionState,
+                ) -> Result<(), MediaEngineError> {
+                    Ok(())
+                }
+
+                fn leave_room(&self, _call_session_id: u64) -> Result<(), MediaEngineError> {
+                    Ok(())
+                }
+
+                fn set_camera_enabled(
+                    &self,
+                    _call_session_id: u64,
+                    _enabled: bool,
+                    _device_id: &str,
+                ) -> Result<(), MediaEngineError> {
+                    Ok(())
+                }
+
+                fn switch_camera(
+                    &self,
+                    _call_session_id: u64,
+                    _device_id: &str,
+                ) -> Result<(), MediaEngineError> {
+                    if *self.fail_switch_and_leave.lock().expect("lock") {
+                        if let Some(engine) = self.engine.lock().expect("lock").as_ref() {
+                            engine.set_call_session_id_for_test(0);
+                            engine.set_camera_state_for_test(false, CAMERA_FRONT_ID);
+                        }
+                        return Err(MediaEngineError::OperationFailed(
+                            "stale switch rejected".to_string(),
+                        ));
+                    }
+                    Ok(())
+                }
+
+                fn set_audio_output(
+                    &self,
+                    _device_id: Option<&str>,
+                ) -> Result<(), MediaEngineError> {
+                    Ok(())
+                }
+
+                fn set_playout_volumes(
+                    &self,
+                    _call_session_id: u64,
+                    _volumes: &PlayoutVolumes,
+                ) -> Result<(), MediaEngineError> {
+                    Ok(())
+                }
+
+                fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+                    Ok(Vec::new())
+                }
+            }
+
+            let bridge = Arc::new(RaceBridge {
+                engine: Mutex::new(None),
+                fail_join_and_advance: Mutex::new(false),
+                fail_switch_and_leave: Mutex::new(false),
+            });
+            let waker = Arc::new(CountingUiWaker::new());
+            let pipeline = Arc::new(AudioPipelineState::new());
+            let engine = Arc::new(AndroidMediaEngine::new(bridge.clone(), waker, pipeline));
+            *bridge.engine.lock().expect("lock") = Some(engine.clone());
+
+            // 1) join_room clears video_slots from a previous session.
+            engine
+                .join_room(sample_join_params(true))
+                .await
+                .expect("join 1");
+            let s1 = engine.current_call_session_id();
+            assert!(
+                engine
+                    .on_video_frame_yuv(
+                        s1,
+                        VideoFrameMeta {
+                            slot: VideoSlot::LocalPreview,
+                            width: 4,
+                            height: 4,
+                            rotation_deg: 0,
+                            mirror: true,
+                        },
+                        VideoColorSpace::Bt601Limited,
+                        &[100u8; 24],
+                    )
+                    .expect("yuv")
+            );
+            engine
+                .join_room(sample_join_params(true))
+                .await
+                .expect("join 2");
+            let mut sink = CollectingSink { frames: Vec::new() };
+            engine.poll_video_frames(&mut sink);
+            assert!(
+                sink.frames.is_empty(),
+                "new join_room must clear stale video_slots"
+            );
+
+            // 2) Rejected set_camera_enabled from old session must not roll back new/left state.
+            *bridge.fail_switch_and_leave.lock().expect("lock") = true;
+            assert!(
+                engine
+                    .set_camera_enabled(true, Some(CAMERA_BACK_ID.to_string()))
+                    .is_err()
+            );
+            assert!(
+                !engine.inspect_call_state_for_test().1,
+                "stale camera rollback must not re-enable camera after session changed"
+            );
+            *bridge.fail_switch_and_leave.lock().expect("lock") = false;
+
+            // 3) Failed join_room must use CAS and not overwrite a newer call_session_id.
+            *bridge.fail_join_and_advance.lock().expect("lock") = true;
+            assert!(engine.join_room(sample_join_params(false)).await.is_err());
+            assert!(
+                engine.current_call_session_id() > s1 + 1,
+                "failed old join_room must not overwrite newer call_session_id with 0"
+            );
+        }
+
+        static FE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn test_i3_audio_pipeline_prepare_off_rt_and_scaled_slow_frame_budget() {
+            let _fe_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let pipeline = AudioPipelineState::new();
+            pipeline.set_ai_noise_suppression(true);
+
+            // 1) If FE_SLOT.prepare() fails on set_active_session, desired_webrtc_ns must be true.
+            pipeline.set_simulated_fe_prepare_result(Some(false));
+            pipeline.set_active_session(10);
+            assert!(
+                pipeline.desired_webrtc_ns(),
+                "failed FE prepare in set_active_session must enable desired_webrtc_ns fallback"
+            );
+            pipeline.set_simulated_fe_prepare_result(None);
+
+            // 2) 20 ms (960 samples = 3 * 320) buffer taking 18 ms (< 3 * 8 ms = 24 ms) must NOT
+            //    falsely trip WebRTC NS fallback; 25 ms (> 24 ms) * 5 frames MUST trip it.
+            pipeline.set_active_session(11);
+            if rudis_denoise::fast_enhancer_available() {
+                assert!(!pipeline.desired_webrtc_ns());
+                pipeline.set_simulated_fe_duration(Some(std::time::Duration::from_millis(18)));
+                for _ in 0..5 {
+                    let mut frame = vec![3000_i16; 960];
+                    let _ = pipeline.process_frame_i16(11, &mut frame, 960, 48_000, 1, 1);
+                }
+                assert!(
+                    !pipeline.desired_webrtc_ns(),
+                    "960-sample buffer at 18ms must stay within scaled 24ms budget"
+                );
+
+                pipeline.set_simulated_fe_duration(Some(std::time::Duration::from_millis(25)));
+                for _ in 0..5 {
+                    let mut frame = vec![3000_i16; 960];
+                    let _ = pipeline.process_frame_i16(11, &mut frame, 960, 48_000, 1, 1);
+                }
+                assert!(
+                    pipeline.desired_webrtc_ns(),
+                    "960-sample buffer at 25ms for 5 frames must trip fallback"
+                );
+                pipeline.set_simulated_fe_duration(None);
+            }
+        }
+
+        #[test]
+        fn test_audio_pipeline_non_blocking_try_lock_16khz_skip_and_5_slow_frames_fallback() {
+            let _fe_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let pipeline = AudioPipelineState::new();
+            pipeline.set_active_session(1);
+            pipeline.set_ai_noise_suppression(true);
+            pipeline.set_voice_mode(rudis_core::VoiceMode::Vad {
+                threshold_db: -60.0,
+            });
+
+            let mut pcm_48k = vec![4000_i16; 480];
+            let _ = pipeline.process_frame_i16(1, &mut pcm_48k, 480, 48_000, 1, 1);
+
+            let mut pcm_busy = vec![2500_i16; 480];
+            let expected_busy = pcm_busy.clone();
+            {
+                let _guard = pipeline.lock_for_contention_test();
+                let level = pipeline.process_frame_i16(1, &mut pcm_busy, 480, 48_000, 1, 1);
+                assert!(level.is_none());
+                assert_eq!(pcm_busy, expected_busy);
+            }
+
+            let mut pcm_16k = vec![6000_i16; 160];
+            let _ = pipeline.process_frame_i16(1, &mut pcm_16k, 160, 16_000, 1, 1);
+            assert!(pipeline.desired_webrtc_ns());
+
+            pipeline.set_mic_muted(true);
+            let mut pcm_16k_muted = vec![6000_i16; 160];
+            let _ = pipeline.process_frame_i16(1, &mut pcm_16k_muted, 160, 16_000, 1, 1);
+            assert!(pcm_16k_muted.iter().all(|&s| s == 0));
+            pipeline.set_mic_muted(false);
+
+            pipeline.set_active_session(2);
+            pipeline.set_simulated_fe_duration(Some(std::time::Duration::from_millis(17)));
+            for _ in 0..5 {
+                let mut frame = vec![3000_i16; 480];
+                let _ = pipeline.process_frame_i16(2, &mut frame, 480, 48_000, 1, 1);
+            }
+            assert!(pipeline.desired_webrtc_ns());
+            pipeline.set_simulated_fe_duration(None);
+        }
     }
 }
