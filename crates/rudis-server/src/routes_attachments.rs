@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AppError, AuthUser, UserRateScope};
-use crate::routes_chats::require_active_member;
+use crate::routes_chats::{lock_chat_sequences, require_active_member};
 
 /// Maximum longest-side dimension for transcoded WebP images.
 pub const TARGET_IMAGE_MAX_DIM: u32 = 2560;
@@ -520,33 +520,41 @@ pub async fn upload_attachment(
     let width_i32 = width.and_then(|v| i32::try_from(v).ok());
     let height_i32 = height.and_then(|v| i32::try_from(v).ok());
 
-    let insert_res = sqlx::query_scalar::<_, DateTime<Utc>>(
-        "INSERT INTO attachments \
-            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
-             size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
-         VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, now()) \
-         RETURNING created_at",
-    )
-    .bind(attachment_id)
-    .bind(chat_id)
-    .bind(auth.user_id)
-    .bind(kind_str)
-    .bind(&original_filename)
-    .bind(&mime_type)
-    .bind(size_bytes)
-    .bind(&storage_rel_path)
-    .bind(width_i32)
-    .bind(height_i32)
-    .bind(thumbhash.as_deref())
-    .bind(&sha256_bytes)
-    .fetch_one(&state.pool)
+    let insert_res: Result<DateTime<Utc>, AppError> = async {
+        let mut tx = state.pool.begin().await?;
+        let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+        let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+        let ts = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "INSERT INTO attachments \
+                (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+                 size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, now()) \
+             RETURNING created_at",
+        )
+        .bind(attachment_id)
+        .bind(chat_id)
+        .bind(auth.user_id)
+        .bind(kind_str)
+        .bind(&original_filename)
+        .bind(&mime_type)
+        .bind(size_bytes)
+        .bind(&storage_rel_path)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(thumbhash.as_deref())
+        .bind(&sha256_bytes)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ts)
+    }
     .await;
 
     let created_at = match insert_res {
         Ok(ts) => ts,
         Err(err) => {
             let _ = tokio::fs::remove_file(&final_path).await;
-            return Err(err.into());
+            return Err(err);
         }
     };
 

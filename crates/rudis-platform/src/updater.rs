@@ -270,6 +270,11 @@ pub fn extract_zip_safely_with_limits(
                 "archive entry contains forbidden character: {raw_name}"
             )));
         }
+        if raw_name.starts_with('/') {
+            return Err(UpdateError::InvalidArchive(format!(
+                "archive entry must be a relative path: {raw_name}"
+            )));
+        }
 
         let enclosed = entry.enclosed_name().ok_or_else(|| {
             UpdateError::InvalidArchive(format!(

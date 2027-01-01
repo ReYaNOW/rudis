@@ -82,7 +82,7 @@ fn make_crisp_gif(w: u32, h: u32, primary_rgb: [u8; 3], accent_rgb: [u8; 3]) -> 
 /// Encodes a dark-magenta ThumbHash intentionally distinct from the bright decoded GIFs.
 fn make_distinct_thumbhash(rgb: [u8; 3]) -> Vec<u8> {
     let mut rgba = vec![0u8; 16 * 16 * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
     }
     encode_thumbhash(&rgba, 16, 16).expect("encode thumbhash")
