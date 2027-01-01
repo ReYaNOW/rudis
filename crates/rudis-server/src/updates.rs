@@ -1003,6 +1003,17 @@ mod tests {
 
         // Replacing A with B invalidates the cache entry and fails integrity check again.
         atomic_replace(&dir, filename, payload_b);
+        #[cfg(windows)]
+        {
+            // NTFS mtime granularity (~15.6ms) can collide on back-to-back same-size writes
+            // within the same tick, and Windows lacks Unix (dev, ino) in ArtifactCacheKey.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(filename))
+                .expect("open swapped artifact for mtime bump")
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(2))
+                .expect("bump mtime on Windows NTFS");
+        }
         let err_after_swap = cache
             .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
             .await
