@@ -3,9 +3,8 @@ use glutin::context::{
     ContextApi, ContextAttributes, ContextAttributesBuilder, GlContext, GlProfile,
     NotCurrentContext, NotCurrentGlContext, PossiblyCurrentContext, Priority, Version,
 };
-use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::display::{Display, DisplayApiPreference, GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
-use glutin_winit::DisplayBuilder;
 use rudis_gl::GlExecutor;
 use rudis_platform::{
     CURRENT_PLATFORM, PlatformKind, WindowHost, WindowState, apply_window_attributes,
@@ -16,7 +15,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
-use winit::raw_window_handle::RawWindowHandle;
+use winit::raw_window_handle::{HasDisplayHandle, RawWindowHandle};
 use winit::window::{Icon, Theme, Window, WindowAttributes};
 
 const MIN_VISIBLE_OVERLAP_W: i64 = 80;
@@ -139,6 +138,13 @@ pub(crate) fn framebuffer_config_rank(
     num_samples: u8,
 ) -> (bool, Reverse<u8>) {
     (hardware_accelerated, Reverse(num_samples))
+}
+
+pub(crate) fn pick_best_config<T, F>(configs: impl IntoIterator<Item = T>, mut rank: F) -> Option<T>
+where
+    F: FnMut(&T) -> (bool, Reverse<u8>),
+{
+    configs.into_iter().max_by_key(|config| rank(config))
 }
 
 pub(crate) fn blocking_swap_interval() -> SwapInterval {
@@ -399,24 +405,70 @@ pub(crate) fn bootstrap(
         .with_transparency(false)
         .with_depth_size(0)
         .with_stencil_size(0);
-    let display_builder = DisplayBuilder::new().with_window_attributes(Some(
-        build_window_attributes(event_loop, title, width, height, saved_state),
-    ));
+    let window_attributes = build_window_attributes(event_loop, title, width, height, saved_state);
 
-    let (window, gl_config) = display_builder
-        .build(event_loop, template, |configs| {
-            let Some(best) = configs.max_by_key(|config| {
-                framebuffer_config_rank(config.hardware_accelerated(), config.num_samples())
-            }) else {
-                panic!("no OpenGL framebuffer configuration is available");
-            };
-            best
+    #[cfg(target_os = "windows")]
+    let (window, gl_config) = {
+        let window = event_loop
+            .create_window(window_attributes)
+            .map_err(|error| format!("window creation failed: {error}"))?;
+        let raw_window_handle = winit::raw_window_handle::HasWindowHandle::window_handle(&window)
+            .ok()
+            .map(|handle| handle.as_raw());
+        let raw_display_handle = event_loop
+            .display_handle()
+            .map_err(|error| format!("display handle is unavailable: {error}"))?
+            .as_raw();
+        let gl_display = unsafe {
+            Display::new(
+                raw_display_handle,
+                DisplayApiPreference::WglThenEgl(raw_window_handle),
+            )
+        }
+        .map_err(|error| format!("display creation failed: {error}"))?;
+        let template = if let Some(raw_window_handle) = raw_window_handle {
+            template.compatible_with_native_window(raw_window_handle)
+        } else {
+            template
+        };
+        let configs = unsafe { gl_display.find_configs(template.build()) }
+            .map_err(|error| format!("OpenGL framebuffer config lookup failed: {error}"))?;
+        let gl_config = pick_best_config(configs, |config| {
+            framebuffer_config_rank(config.hardware_accelerated(), config.num_samples())
         })
-        .map_err(|error| format!("window/display creation failed: {error}"))?;
+        .ok_or_else(|| "no OpenGL framebuffer configuration is available".to_string())?;
+        (window, gl_config)
+    };
 
-    let window = WindowHost::Native(Arc::new(
-        window.ok_or_else(|| "window backend did not create a window".to_string())?,
-    ));
+    #[cfg(not(target_os = "windows"))]
+    let (window, gl_config) = {
+        let raw_display_handle = event_loop
+            .display_handle()
+            .map_err(|error| format!("display handle is unavailable: {error}"))?
+            .as_raw();
+        #[cfg(target_os = "linux")]
+        let preference = DisplayApiPreference::GlxThenEgl(Box::new(
+            winit::platform::x11::register_xlib_error_hook,
+        ));
+        #[cfg(target_os = "macos")]
+        let preference = DisplayApiPreference::Cgl;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let preference = DisplayApiPreference::Egl;
+
+        let gl_display = unsafe { Display::new(raw_display_handle, preference) }
+            .map_err(|error| format!("display creation failed: {error}"))?;
+        let configs = unsafe { gl_display.find_configs(template.build()) }
+            .map_err(|error| format!("OpenGL framebuffer config lookup failed: {error}"))?;
+        let gl_config = pick_best_config(configs, |config| {
+            framebuffer_config_rank(config.hardware_accelerated(), config.num_samples())
+        })
+        .ok_or_else(|| "no OpenGL framebuffer configuration is available".to_string())?;
+        let window = glutin_winit::finalize_window(event_loop, window_attributes, &gl_config)
+            .map_err(|error| format!("window creation failed: {error}"))?;
+        (window, gl_config)
+    };
+
+    let window = WindowHost::Native(Arc::new(window));
     window.set_ime_allowed(true);
 
     let raw_window_handle = window
@@ -457,8 +509,8 @@ mod tests {
     use super::{
         APP_ICON_PNG, GlContextPlan, GlContextPriorityRequest, blocking_swap_interval,
         decode_icon_png, framebuffer_config_rank, gl_context_attempts, gl_context_plans,
-        gpu_priority_label, is_window_rect_visible_on_monitors, resolve_restored_window_geometry,
-        should_defer_initial_reveal,
+        gpu_priority_label, is_window_rect_visible_on_monitors, pick_best_config,
+        resolve_restored_window_geometry, should_defer_initial_reveal,
     };
     use glutin::context::Priority;
     use glutin::surface::SwapInterval;
@@ -470,6 +522,24 @@ mod tests {
         assert!(framebuffer_config_rank(true, 0) > framebuffer_config_rank(true, 8));
         assert!(framebuffer_config_rank(true, 8) > framebuffer_config_rank(false, 0));
         assert!(framebuffer_config_rank(false, 0) > framebuffer_config_rank(false, 8));
+    }
+
+    #[test]
+    fn pick_best_config_handles_empty_and_ranked_iterators() {
+        assert_eq!(
+            pick_best_config(std::iter::empty::<(bool, u8)>(), |(hw, samples)| {
+                framebuffer_config_rank(*hw, *samples)
+            }),
+            None
+        );
+
+        let configs = [(false, 0), (true, 8), (true, 2), (false, 4)];
+        assert_eq!(
+            pick_best_config(configs, |(hw, samples)| {
+                framebuffer_config_rank(*hw, *samples)
+            }),
+            Some((true, 2))
+        );
     }
 
     #[test]

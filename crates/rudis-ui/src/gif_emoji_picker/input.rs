@@ -356,8 +356,9 @@ impl GifEmojiPickerState {
                                             gif_key: Some(card.gif_key.clone()),
                                             reply_to_id: reply_to,
                                         }));
+                                        return PickerEventOutcome::GifSent;
                                     }
-                                    return PickerEventOutcome::GifSent;
+                                    return PickerEventOutcome::Consumed;
                                 }
                             }
                         }
@@ -373,8 +374,9 @@ impl GifEmojiPickerState {
                                             title: card.title.clone(),
                                             reply_to_id: reply_to,
                                         }));
+                                        return PickerEventOutcome::StickerSent;
                                     }
-                                    return PickerEventOutcome::StickerSent;
+                                    return PickerEventOutcome::Consumed;
                                 }
                             }
                         }
@@ -460,5 +462,147 @@ impl GifEmojiPickerState {
                 PickerEventOutcome::Consumed
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Modifiers;
+    use crate::gif_emoji_picker::{GifCardHit, StickerCardHit};
+    use rudis_core::ui_contract::AppStateSnapshot;
+    use rudis_draw::{Rect, TextureIds};
+    use rudis_text::{BitmapEmojiRaster, EmptyFallback, TextSystem};
+    use uuid::Uuid;
+
+    fn make_text_system() -> TextSystem {
+        TextSystem::new(
+            Box::new(EmptyFallback),
+            Box::new(BitmapEmojiRaster::bundled_only()),
+            TextureIds::new(),
+        )
+    }
+
+    #[test]
+    fn gif_and_sticker_click_without_selected_chat_consumes_without_sending() {
+        let mut picker = GifEmojiPickerState::new();
+        picker.active_tab = PickerTab::Gifs;
+        picker.layout.card_rect = Some(Rect::new(0.0, 0.0, 420.0, 430.0));
+        picker.layout.scroll_viewport_rect = Rect::new(0.0, 80.0, 420.0, 320.0);
+        picker.layout.gif_cards.push(GifCardHit {
+            rect: Rect::new(10.0, 90.0, 120.0, 100.0),
+            star_rect: Rect::new(100.0, 92.0, 24.0, 24.0),
+            gif_key: "klipy:cat".to_string(),
+            title: "Cat".to_string(),
+            attachment_id: None,
+            gif_url: "https://example.test/cat.gif".to_string(),
+            preview_url: "https://example.test/cat_preview.gif".to_string(),
+            width: 200,
+            height: 200,
+        });
+        picker.layout.sticker_cards.push(StickerCardHit {
+            rect: Rect::new(10.0, 90.0, 120.0, 100.0),
+            sticker_url: "https://example.test/wave.webp".to_string(),
+            title: "Wave".to_string(),
+        });
+
+        let click = UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: 40.0,
+            y_dp: 120.0,
+            modifiers: Modifiers::default(),
+        };
+        let mut ts = make_text_system();
+
+        // No selected chat: GIF click consumes without emitting SendGif.
+        let snap_none = AppStateSnapshot::default();
+        let mut actions = Vec::new();
+        let outcome = picker.handle_event(
+            &click,
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap_none,
+                reply_to: Some(Uuid::new_v4()),
+                gif_btn_rect: Rect::default(),
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &[],
+                scale: 1.0,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(outcome, PickerEventOutcome::Consumed);
+        assert!(actions.is_empty());
+
+        // No selected chat: sticker click consumes without emitting SendSticker.
+        picker.active_tab = PickerTab::Stickers;
+        let outcome = picker.handle_event(
+            &click,
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap_none,
+                reply_to: Some(Uuid::new_v4()),
+                gif_btn_rect: Rect::default(),
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &[],
+                scale: 1.0,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(outcome, PickerEventOutcome::Consumed);
+        assert!(actions.is_empty());
+
+        // Selected chat present: sticker click sends and returns StickerSent.
+        let chat_id = Uuid::new_v4();
+        let snap_some = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let outcome = picker.handle_event(
+            &click,
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap_some,
+                reply_to: None,
+                gif_btn_rect: Rect::default(),
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &[],
+                scale: 1.0,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(outcome, PickerEventOutcome::StickerSent);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            UiAction::Core(CoreCommand::SendSticker { chat_id: id, .. }) if id == chat_id
+        ));
+
+        // Selected chat present: GIF click sends and returns GifSent.
+        picker.active_tab = PickerTab::Gifs;
+        actions.clear();
+        let outcome = picker.handle_event(
+            &click,
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap_some,
+                reply_to: None,
+                gif_btn_rect: Rect::default(),
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &[],
+                scale: 1.0,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(outcome, PickerEventOutcome::GifSent);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            UiAction::Core(CoreCommand::SendGif { chat_id: id, .. }) if id == chat_id
+        ));
     }
 }

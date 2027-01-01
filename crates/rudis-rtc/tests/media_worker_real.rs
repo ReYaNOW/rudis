@@ -8,14 +8,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rudis_core::traits::{
-    MediaEngine, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
-    ScreenShareConfig, ScreenSourceKind, VoiceMode,
+    JoinParams, MediaEngine, MediaEvent, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+    ScreenResolution, ScreenShareConfig, ScreenSourceKind, VoiceMode,
 };
 use rudis_platform::ManagedChild;
 use rudis_rtc::LiveKitMediaEngine;
 use rudis_rtc::ipc::{
-    MAX_IPC_LINE_BYTES, SYNTHETIC_SCREEN_ID, WorkerCommand, WorkerEvent, decode_json_line,
-    encode_json_line,
+    MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_SCREEN_ID,
+    WorkerCommand, WorkerEvent, decode_json_line, encode_json_line,
 };
 use uuid::Uuid;
 
@@ -583,4 +583,80 @@ fn device_enumeration_graceful_and_dormant_without_hardware() {
     rx.recv_timeout(Duration::from_secs(15))
         .expect("device enumeration hung or panicked on this runner");
     handle.join().expect("device enumeration thread panicked");
+}
+
+#[tokio::test]
+async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device() {
+    let engine = LiveKitMediaEngine::with_worker_binary(PathBuf::from(WORKER_BIN));
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .join_room(JoinParams {
+            url: "ws://127.0.0.1:1".to_string(),
+            token: "test-token".to_string(),
+            local_user_id: Uuid::new_v4(),
+            with_video: false,
+            audio_in: Some(SYNTHETIC_AUDIO_INPUT_ID.to_string()),
+            audio_out: Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
+            camera: None,
+            ai_noise_suppression: true,
+        })
+        .await
+        .expect("join_room spawns real rudis-media-worker");
+
+    // Wait for the unreachable LiveKit URL error so we know the real worker processed Join and
+    // stayed alive.
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let mut saw_join_error = false;
+    while !saw_join_error {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for unreachable LiveKit Join error from real worker"
+        );
+        if let Ok(Ok(MediaEvent::Error(_))) = tokio::time::timeout(remaining, rx.recv()).await {
+            saw_join_error = true;
+        }
+    }
+    assert!(
+        engine.is_worker_running(),
+        "real rudis-media-worker must stay alive after failed Join"
+    );
+
+    // Forwarding a non-existent device to the live worker must not eagerly confirm the switch.
+    engine
+        .set_audio_input(Some("no-such-device-evo".to_string()))
+        .expect("forward SetAudioInput(no-such-device-evo) to real worker");
+    engine
+        .set_audio_output(Some("no-such-device-evo".to_string()))
+        .expect("forward SetAudioOutput(no-such-device-evo) to real worker");
+
+    let quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < quiet_deadline {
+        let remaining = quiet_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(MediaEvent::AudioInputSwitched(id))) => {
+                panic!(
+                    "unexpected AudioInputSwitched({id:?}) for unconfirmed/failing real worker switch"
+                );
+            }
+            Ok(Ok(MediaEvent::AudioOutputSwitched(id))) => {
+                panic!(
+                    "unexpected AudioOutputSwitched({id:?}) for unconfirmed/failing real worker switch"
+                );
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        engine.is_worker_running(),
+        "real rudis-media-worker must remain running after bad audio device switch"
+    );
+
+    engine
+        .leave_room()
+        .await
+        .expect("leave_room shuts down real worker");
+    assert!(!engine.is_worker_running());
 }

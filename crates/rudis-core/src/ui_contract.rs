@@ -262,7 +262,7 @@ pub struct ClientSettingsView {
 impl Default for ClientSettingsView {
     fn default() -> Self {
         Self {
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             notifications_enabled: true,
             sounds_enabled: true,
             voice_mode: VoiceMode::default(),

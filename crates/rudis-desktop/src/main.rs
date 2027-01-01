@@ -48,7 +48,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use update_bridge::{
     CloseAction, DesktopConfig, DesktopLaunchMode, PlatformUpdateInstaller, decide_close_action,
-    parse_cli_args, should_ignore_tray_quit,
+    decide_window_close_action, parse_cli_args, should_ignore_tray_quit,
 };
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
@@ -352,6 +352,44 @@ fn spawn_shutdown_signal_listener(
     })
 }
 
+fn hotkey_command_label(cmd: &CoreCommand) -> &'static str {
+    match cmd {
+        CoreCommand::ForcePttRelease => "ForcePttRelease",
+        CoreCommand::SetPttActive(false) => "SetPttActive(false)",
+        CoreCommand::SetPttActive(true) => "SetPttActive(true)",
+        CoreCommand::SetMuted(_) => "SetMuted",
+        CoreCommand::SetDeafened(_) => "SetDeafened",
+        CoreCommand::UpdateGlobalHotkeyStatus { .. } => "UpdateGlobalHotkeyStatus",
+        _ => "Other",
+    }
+}
+
+fn dispatch_hotkey_command<F>(cmd: CoreCommand, send: F) -> bool
+where
+    F: FnOnce(CoreCommand) -> bool,
+{
+    let label = hotkey_command_label(&cmd);
+    let is_ptt_release = matches!(
+        cmd,
+        CoreCommand::ForcePttRelease | CoreCommand::SetPttActive(false)
+    );
+    let sent = send(cmd);
+    if !sent {
+        if is_ptt_release {
+            tracing::warn!(
+                command = label,
+                "failed to deliver critical PTT release command to core runtime; channel closed"
+            );
+        } else {
+            tracing::warn!(
+                command = label,
+                "failed to deliver hotkey command to core runtime; channel closed"
+            );
+        }
+    }
+    sent
+}
+
 fn map_ui_cursor(cursor: UiCursor) -> CursorIcon {
     match cursor {
         UiCursor::Default => CursorIcon::Default,
@@ -551,7 +589,7 @@ impl RudisDesktopApp {
 
     fn sync_hotkey_pause(&mut self) {
         if let Some(cmd) = self.hotkeys.set_paused(self.ui.is_capturing_hotkey()) {
-            let _ = self.core.send_command(cmd);
+            dispatch_hotkey_command(cmd, |c| self.core.send_command(c));
         }
     }
 
@@ -575,7 +613,7 @@ impl RudisDesktopApp {
             .hotkeys
             .poll_commands(muted, deafened, text_input_focused)
         {
-            let _ = self.core.send_command(cmd);
+            dispatch_hotkey_command(cmd, |c| self.core.send_command(c));
         }
     }
 
@@ -846,6 +884,19 @@ impl RudisDesktopApp {
         self.ui = ui;
         self.sync_hotkey_pause();
         self.flush_pending_ui_commands();
+    }
+
+    fn close_window_or_ignore(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_snapshot_from_core();
+        match decide_window_close_action(&self.ui.snapshot().update) {
+            CloseAction::Ignore => {}
+            CloseAction::Exit | CloseAction::MinimizeToTray => {
+                if self.runtime.is_some() {
+                    self.persist_window_state();
+                }
+                event_loop.exit();
+            }
+        }
     }
 
     fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
@@ -1169,7 +1220,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.minimize_to_tray_or_exit(event_loop);
+                self.close_window_or_ignore(event_loop);
             }
             WindowEvent::Moved(pos) => {
                 if !self.last_fullscreen

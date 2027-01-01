@@ -783,3 +783,71 @@ fn classify_file_drop_covers_all_acceptance_and_chat_combinations() {
         );
     }
 }
+
+#[test]
+fn window_close_action_always_exits_except_during_update_lock() {
+    let verifying = UpdateUiState::Verifying {
+        info: sample_offer(false),
+    };
+    let installing = UpdateUiState::Installing {
+        info: sample_offer(true),
+    };
+    let downloading = UpdateUiState::Downloading {
+        info: sample_offer(false),
+        downloaded_bytes: 512,
+        total_bytes: 1024,
+    };
+    let ready = UpdateUiState::ReadyToRestart {
+        info: sample_offer(true),
+    };
+    let failed = UpdateUiState::Failed {
+        info: sample_offer(false),
+        message: "checksum mismatch".to_string(),
+    };
+    let available = UpdateUiState::Available {
+        info: sample_offer(false),
+        dismissed: false,
+    };
+
+    for locked in [&verifying, &installing] {
+        assert_eq!(decide_window_close_action(locked), CloseAction::Ignore);
+    }
+    for unlocked in [
+        &UpdateUiState::Idle,
+        &downloading,
+        &ready,
+        &failed,
+        &available,
+    ] {
+        assert_eq!(decide_window_close_action(unlocked), CloseAction::Exit);
+    }
+}
+
+#[test]
+fn client_settings_default_disables_minimize_to_tray() {
+    assert!(!rudis_core::ui_contract::ClientSettingsView::default().minimize_to_tray);
+}
+
+#[test]
+fn dispatch_hotkey_command_reports_closed_channel_for_ptt_release_and_hotkeys() {
+    let (tx, rx) = mpsc::channel();
+    assert!(dispatch_hotkey_command(
+        CoreCommand::ForcePttRelease,
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+    assert!(matches!(rx.try_recv(), Ok(CoreCommand::ForcePttRelease)));
+
+    drop(rx);
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::ForcePttRelease,
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::SetPttActive(false),
+        |cmd| tx.send(cmd).is_ok()
+    ));
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::SetMuted(true),
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+}

@@ -459,7 +459,7 @@ impl LiveKitMediaEngine {
 
     fn join_room_locked(
         &self,
-        params: JoinParams,
+        mut params: JoinParams,
         reset_call_state: bool,
     ) -> Result<(), MediaEngineError> {
         self.teardown_worker_and_buffers_inner(reset_call_state, reset_call_state);
@@ -524,11 +524,42 @@ impl LiveKitMediaEngine {
             Arc::clone(&stop_flag),
         )?);
 
-        let saved_params = params.clone();
-        let (voice_mode, mic_muted, deafened, peer_volumes, screen_volumes, active_screen_share) = {
+        // Hold `self.worker` across the config snapshot, startup replay, and session publication
+        // (lock order: `worker` -> `config`) so concurrent setters cannot mutate `self.config`
+        // in between and leave the newly published worker with stale state or a resurrected
+        // screen share.
+        let mut worker_guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+
+        let (
+            saved_params,
+            voice_mode,
+            mic_muted,
+            deafened,
+            peer_volumes,
+            screen_volumes,
+            active_screen_share,
+        ) = {
             let mut cfg = self.config.lock().map_err(|_| {
                 MediaEngineError::OperationFailed("config mutex poisoned".to_string())
             })?;
+            if !reset_call_state {
+                if let Some(active) = cfg.active_join.as_ref() {
+                    params.with_video = active.with_video;
+                    params.ai_noise_suppression = self.ai_noise_suppression.load(Ordering::Relaxed);
+                }
+                if cfg.audio_in.is_some() {
+                    params.audio_in = cfg.audio_in.clone();
+                }
+                if cfg.audio_out.is_some() {
+                    params.audio_out = cfg.audio_out.clone();
+                }
+                if cfg.camera.is_some() {
+                    params.camera = cfg.camera.clone();
+                }
+            }
             cfg.latest_token = Some(params.token.clone());
             if params.audio_in.is_some() {
                 cfg.audio_in = params.audio_in.clone();
@@ -540,7 +571,10 @@ impl LiveKitMediaEngine {
                 cfg.camera = params.camera.clone();
             }
             cfg.voice_mode = sanitize_voice_mode(cfg.voice_mode);
+            self.ai_noise_suppression
+                .store(params.ai_noise_suppression, Ordering::Relaxed);
             (
+                params.clone(),
                 cfg.voice_mode,
                 cfg.mic_muted,
                 cfg.deafened,
@@ -550,9 +584,12 @@ impl LiveKitMediaEngine {
             )
         };
 
-        self.ai_noise_suppression
-            .store(params.ai_noise_suppression, Ordering::Relaxed);
-        let join_cmd = WorkerCommand::Join {
+        let mut startup_cmds = Vec::with_capacity(
+            1 + peer_volumes.len()
+                + screen_volumes.len()
+                + usize::from(active_screen_share.is_some()),
+        );
+        startup_cmds.push(WorkerCommand::Join {
             url: params.url,
             token: params.token,
             local_user_id: params.local_user_id,
@@ -567,56 +604,74 @@ impl LiveKitMediaEngine {
             input_gain: self.input_gain(),
             master_output_volume: self.master_output_volume(),
             ai_noise_suppression: params.ai_noise_suppression,
-        };
-        if let Err(err) = session.send_command(&join_cmd) {
-            session.shutdown();
-            return Err(err);
-        }
-
+        });
         for (user_id, gain) in peer_volumes {
-            let _ = session.send_command(&WorkerCommand::SetPeerVolume { user_id, gain });
+            startup_cmds.push(WorkerCommand::SetPeerVolume { user_id, gain });
         }
         for (user_id, gain) in screen_volumes {
-            let _ = session.send_command(&WorkerCommand::SetScreenShareVolume { user_id, gain });
+            startup_cmds.push(WorkerCommand::SetScreenShareVolume { user_id, gain });
         }
         if let Some(config) = active_screen_share {
-            let _ = session.send_command(&WorkerCommand::StartScreenShare { config });
+            startup_cmds.push(WorkerCommand::StartScreenShare { config });
         }
 
+        for startup_cmd in &startup_cmds {
+            if let Err(err) = session.send_command(startup_cmd) {
+                tracing::warn!("failed to send startup/replay command to media worker: {err}");
+                drop(worker_guard);
+                session.shutdown();
+                return Err(err);
+            }
+        }
+
+        *worker_guard = Some(session);
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.active_join = Some(saved_params);
+        }
+        drop(worker_guard);
+        Ok(())
+    }
+
+    fn with_worker_forwarded<F>(
+        &self,
+        cmd: &WorkerCommand,
+        on_success: F,
+    ) -> Result<(), MediaEngineError>
+    where
+        F: FnOnce(),
+    {
         let mut guard = self
             .worker
             .lock()
             .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
-        *guard = Some(session);
-        drop(guard);
-
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.active_join = Some(saved_params);
-        }
+        let _ = forward_to_worker_guard(&mut guard, cmd)?;
+        on_success();
         Ok(())
     }
 
-    fn forward_to_worker(&self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
-        self.forward_to_worker_if_active(cmd).map(|_| ())
-    }
-
     fn forward_to_worker_if_active(&self, cmd: &WorkerCommand) -> Result<bool, MediaEngineError> {
-        let Ok(mut guard) = self.worker.lock() else {
-            return Err(MediaEngineError::OperationFailed(
-                "worker mutex poisoned".to_string(),
-            ));
-        };
-        if let Some(session) = guard.as_mut() {
-            if !session.is_alive() {
-                return Err(MediaEngineError::OperationFailed(
-                    "media worker is not alive".to_string(),
-                ));
-            }
-            session.send_command(cmd)?;
-            return Ok(true);
-        }
-        Ok(false)
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        forward_to_worker_guard(&mut guard, cmd)
     }
+}
+
+fn forward_to_worker_guard(
+    guard: &mut Option<WorkerSession>,
+    cmd: &WorkerCommand,
+) -> Result<bool, MediaEngineError> {
+    if let Some(session) = guard.as_mut() {
+        if !session.is_alive() {
+            return Err(MediaEngineError::OperationFailed(
+                "media worker is not alive".to_string(),
+            ));
+        }
+        session.send_command(cmd)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 impl Drop for LiveKitMediaEngine {
@@ -708,16 +763,27 @@ impl MediaEngine for LiveKitMediaEngine {
                 },
             )?;
         }
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.audio_in = device_id.clone();
-            if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_in = device_id.clone();
-            }
-        }
         if !forwarded {
-            let _ = self
-                .event_tx
-                .send(MediaEvent::AudioInputSwitched(device_id));
+            let mut guard = self.worker.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+            })?;
+            if !forward_to_worker_guard(
+                &mut guard,
+                &WorkerCommand::SetAudioInput {
+                    device_id: device_id.clone(),
+                },
+            )? {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.audio_in = device_id.clone();
+                    if let Some(active) = cfg.active_join.as_mut() {
+                        active.audio_in = device_id.clone();
+                    }
+                }
+                drop(guard);
+                let _ = self
+                    .event_tx
+                    .send(MediaEvent::AudioInputSwitched(device_id));
+            }
         }
         Ok(())
     }
@@ -751,16 +817,27 @@ impl MediaEngine for LiveKitMediaEngine {
                 },
             )?;
         }
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.audio_out = device_id.clone();
-            if let Some(active) = cfg.active_join.as_mut() {
-                active.audio_out = device_id.clone();
-            }
-        }
         if !forwarded {
-            let _ = self
-                .event_tx
-                .send(MediaEvent::AudioOutputSwitched(device_id));
+            let mut guard = self.worker.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+            })?;
+            if !forward_to_worker_guard(
+                &mut guard,
+                &WorkerCommand::SetAudioOutput {
+                    device_id: device_id.clone(),
+                },
+            )? {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.audio_out = device_id.clone();
+                    if let Some(active) = cfg.active_join.as_mut() {
+                        active.audio_out = device_id.clone();
+                    }
+                }
+                drop(guard);
+                let _ = self
+                    .event_tx
+                    .send(MediaEvent::AudioOutputSwitched(device_id));
+            }
         }
         Ok(())
     }
@@ -969,70 +1046,76 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
-        self.forward_to_worker(&WorkerCommand::SetMicMuted { muted })?;
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.mic_muted = muted;
-        }
-        Ok(())
+        self.with_worker_forwarded(&WorkerCommand::SetMicMuted { muted }, || {
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.mic_muted = muted;
+            }
+        })
     }
 
     fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
-        self.forward_to_worker(&WorkerCommand::SetDeafened { deafened })?;
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.deafened = deafened;
-            if deafened {
-                cfg.mic_muted = true;
+        self.with_worker_forwarded(&WorkerCommand::SetDeafened { deafened }, || {
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.deafened = deafened;
+                if deafened {
+                    cfg.mic_muted = true;
+                }
             }
-        }
-        Ok(())
+        })
     }
 
     fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
         let mode = sanitize_voice_mode(mode);
-        self.forward_to_worker(&WorkerCommand::SetVoiceMode { mode })?;
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.voice_mode = mode;
-        }
-        Ok(())
+        self.with_worker_forwarded(&WorkerCommand::SetVoiceMode { mode }, || {
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.voice_mode = mode;
+            }
+        })
     }
 
     fn set_input_gain(&self, gain: f32) -> Result<(), MediaEngineError> {
         let validated = validate_audio_gain(gain, "input gain")?;
-        self.forward_to_worker(&WorkerCommand::SetInputGain { gain: validated })?;
-        self.input_gain
-            .store(validated.to_bits(), Ordering::Relaxed);
-        Ok(())
+        self.with_worker_forwarded(&WorkerCommand::SetInputGain { gain: validated }, || {
+            self.input_gain
+                .store(validated.to_bits(), Ordering::Relaxed);
+        })
     }
 
     fn set_master_output_volume(&self, gain: f32) -> Result<(), MediaEngineError> {
         let validated = validate_audio_gain(gain, "master output volume")?;
-        self.forward_to_worker(&WorkerCommand::SetMasterOutputVolume { gain: validated })?;
-        self.master_output_volume
-            .store(validated.to_bits(), Ordering::Relaxed);
-        Ok(())
+        self.with_worker_forwarded(
+            &WorkerCommand::SetMasterOutputVolume { gain: validated },
+            || {
+                self.master_output_volume
+                    .store(validated.to_bits(), Ordering::Relaxed);
+            },
+        )
     }
 
     fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
-        self.forward_to_worker(&WorkerCommand::SetAiNoiseSuppression { enabled })?;
-        self.ai_noise_suppression.store(enabled, Ordering::Relaxed);
-        if let Ok(mut cfg) = self.config.lock()
-            && let Some(active) = cfg.active_join.as_mut()
-        {
-            active.ai_noise_suppression = enabled;
-        }
-        Ok(())
+        self.with_worker_forwarded(&WorkerCommand::SetAiNoiseSuppression { enabled }, || {
+            self.ai_noise_suppression.store(enabled, Ordering::Relaxed);
+            if let Ok(mut cfg) = self.config.lock()
+                && let Some(active) = cfg.active_join.as_mut()
+            {
+                active.ai_noise_suppression = enabled;
+            }
+        })
     }
 
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
         let clamped = clamp_peer_gain(gain);
-        self.forward_to_worker(&WorkerCommand::SetPeerVolume {
-            user_id,
-            gain: clamped,
-        })?;
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.peer_volumes.insert(user_id, clamped);
-        }
-        Ok(())
+        self.with_worker_forwarded(
+            &WorkerCommand::SetPeerVolume {
+                user_id,
+                gain: clamped,
+            },
+            || {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.peer_volumes.insert(user_id, clamped);
+                }
+            },
+        )
     }
 
     fn set_camera_enabled(
@@ -1041,23 +1124,29 @@ impl MediaEngine for LiveKitMediaEngine {
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
         if enabled {
-            self.forward_to_worker(&WorkerCommand::SetCameraEnabled {
-                enabled: true,
-                device_id: device_id.clone(),
-            })?;
-            if let Ok(mut cfg) = self.config.lock() {
-                if device_id.is_some() {
-                    cfg.camera = device_id.clone();
-                }
-                if let Some(active) = cfg.active_join.as_mut() {
-                    active.with_video = true;
-                    if device_id.is_some() {
-                        active.camera = device_id;
+            self.with_worker_forwarded(
+                &WorkerCommand::SetCameraEnabled {
+                    enabled: true,
+                    device_id: device_id.clone(),
+                },
+                || {
+                    if let Ok(mut cfg) = self.config.lock() {
+                        if device_id.is_some() {
+                            cfg.camera = device_id.clone();
+                        }
+                        if let Some(active) = cfg.active_join.as_mut() {
+                            active.with_video = true;
+                            if device_id.is_some() {
+                                active.camera = device_id;
+                            }
+                        }
                     }
-                }
-            }
-            Ok(())
+                },
+            )
         } else {
+            let mut guard = self.worker.lock().map_err(|_| {
+                MediaEngineError::OperationFailed("worker mutex poisoned".to_string())
+            })?;
             if let Ok(mut cfg) = self.config.lock() {
                 if device_id.is_some() {
                     cfg.camera = device_id.clone();
@@ -1069,10 +1158,14 @@ impl MediaEngine for LiveKitMediaEngine {
                     }
                 }
             }
-            self.forward_to_worker(&WorkerCommand::SetCameraEnabled {
-                enabled: false,
-                device_id,
-            })
+            forward_to_worker_guard(
+                &mut guard,
+                &WorkerCommand::SetCameraEnabled {
+                    enabled: false,
+                    device_id,
+                },
+            )
+            .map(|_| ())
         }
     }
 
@@ -1109,9 +1202,16 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn start_screen_share(&self, config: ScreenShareConfig) -> Result<(), MediaEngineError> {
-        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::StartScreenShare {
-            config: config.clone(),
-        })?;
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        let forwarded = forward_to_worker_guard(
+            &mut guard,
+            &WorkerCommand::StartScreenShare {
+                config: config.clone(),
+            },
+        )?;
         if !forwarded {
             return Err(MediaEngineError::NotInRoom);
         }
@@ -1128,12 +1228,19 @@ impl MediaEngine for LiveKitMediaEngine {
         content_type: ScreenContentType,
         audio_mode: ScreenAudioMode,
     ) -> Result<(), MediaEngineError> {
-        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::UpdateScreenShare {
-            resolution,
-            fps,
-            content_type,
-            audio_mode: audio_mode.clone(),
-        })?;
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        let forwarded = forward_to_worker_guard(
+            &mut guard,
+            &WorkerCommand::UpdateScreenShare {
+                resolution,
+                fps,
+                content_type,
+                audio_mode: audio_mode.clone(),
+            },
+        )?;
         if !forwarded {
             return Err(MediaEngineError::NotInRoom);
         }
@@ -1149,32 +1256,43 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn stop_screen_share(&self) -> Result<(), MediaEngineError> {
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.active_screen_share = None;
             cfg.shm_poll.local_screen_high_fps = false;
             self.shm_high_fps
                 .store(cfg.shm_poll.is_high_fps(), Ordering::Release);
         }
-        self.forward_to_worker(&WorkerCommand::StopScreenShare)
+        forward_to_worker_guard(&mut guard, &WorkerCommand::StopScreenShare).map(|_| ())
     }
 
     fn set_screen_share_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
         let clamped = clamp_peer_gain(gain);
-        self.forward_to_worker(&WorkerCommand::SetScreenShareVolume {
-            user_id,
-            gain: clamped,
-        })?;
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.screen_volumes.insert(user_id, clamped);
-        }
-        Ok(())
+        self.with_worker_forwarded(
+            &WorkerCommand::SetScreenShareVolume {
+                user_id,
+                gain: clamped,
+            },
+            || {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.screen_volumes.insert(user_id, clamped);
+                }
+            },
+        )
     }
 
     fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
         if let Ok(mut cfg) = self.config.lock() {
             reset_cached_ptt_if_active(&mut cfg.voice_mode);
         }
-        self.forward_to_worker(&WorkerCommand::ForcePttRelease)
+        forward_to_worker_guard(&mut guard, &WorkerCommand::ForcePttRelease).map(|_| ())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
@@ -1266,6 +1384,20 @@ fn update_shm_poll_for_event(
         return;
     };
     match event {
+        WorkerEvent::AudioInputSwitched { device_id } => {
+            cfg.audio_in = device_id.clone();
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.audio_in = device_id.clone();
+            }
+            return;
+        }
+        WorkerEvent::AudioOutputSwitched { device_id } => {
+            cfg.audio_out = device_id.clone();
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.audio_out = device_id.clone();
+            }
+            return;
+        }
         WorkerEvent::ScreenShareStarted { fps, .. }
         | WorkerEvent::ScreenShareUpdated { fps, .. } => {
             cfg.shm_poll.local_screen_high_fps = *fps >= HIGH_FPS_THRESHOLD;
@@ -1539,6 +1671,35 @@ fn main() {
         {
             let _ = writeln!(file, "{line}");
             let _ = file.flush();
+        }
+        if line.contains("\"cmd\":\"set_audio_input\"") {
+            let mut stdout = io::stdout().lock();
+            if line.contains("\"no-such-device-evo\"") {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"error\",\"message\":\"failed to switch audio input: no-such-device-evo\"}}"
+                );
+            } else if line.contains("\"mic-confirmed\"") {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"audio_input_switched\",\"device_id\":\"mic-confirmed\"}}"
+                );
+            }
+            let _ = stdout.flush();
+        } else if line.contains("\"cmd\":\"set_audio_output\"") {
+            let mut stdout = io::stdout().lock();
+            if line.contains("\"no-such-device-evo\"") {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"error\",\"message\":\"failed to switch audio output: no-such-device-evo\"}}"
+                );
+            } else if line.contains("\"spk-confirmed\"") {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"audio_output_switched\",\"device_id\":\"spk-confirmed\"}}"
+                );
+            }
+            let _ = stdout.flush();
         }
         if line.contains("\"cmd\":\"leave\"") {
             break;
@@ -2775,5 +2936,272 @@ fn main() {
             format_worker_exit_reason(Some(ExitStatus::from_raw(31))),
             "worker_exited:signal=31"
         );
+    }
+
+    #[tokio::test]
+    async fn restart_replay_race_keeps_worker_and_config_consistent() {
+        let mock = spawn_lib_mock_worker("restart-replay-race");
+        let engine = Arc::new(LiveKitMediaEngine::with_worker_binary(
+            mock.bin_path.clone(),
+        ));
+        let share_cfg = ScreenShareConfig {
+            source_id: SYNTHETIC_SCREEN_ID.to_string(),
+            source_kind: ScreenSourceKind::Monitor,
+            resolution: ScreenResolution::P720,
+            fps: ScreenFrameRate::Fps30,
+            content_type: ScreenContentType::Smoothness,
+            audio_mode: ScreenAudioMode::None,
+        };
+
+        for iter in 0..6_u32 {
+            engine
+                .join_room(JoinParams {
+                    url: "wss://example.invalid".to_string(),
+                    token: format!("initial-token-{iter}"),
+                    local_user_id: Uuid::new_v4(),
+                    with_video: false,
+                    audio_in: None,
+                    audio_out: None,
+                    camera: None,
+                    ai_noise_suppression: true,
+                })
+                .await
+                .expect("join mock worker");
+            engine
+                .start_screen_share(share_cfg.clone())
+                .expect("start_screen_share");
+
+            // Simulate worker crash before token-refresh restart.
+            if let Some(mut session) = engine.worker.lock().expect("worker lock").take() {
+                session.shutdown();
+            }
+            std::fs::write(&mock.log_path, "").expect("truncate mock log");
+
+            let engine_for_setter = Arc::clone(&engine);
+            let setter_thread = thread::spawn(move || {
+                if iter % 2 == 1 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                engine_for_setter
+                    .set_mic_muted(true)
+                    .expect("concurrent set_mic_muted");
+                engine_for_setter
+                    .stop_screen_share()
+                    .expect("concurrent stop_screen_share");
+            });
+
+            engine
+                .refresh_token(format!("refreshed-race-{iter}"))
+                .await
+                .expect("refresh_token restarts worker");
+            setter_thread.join().expect("setter thread panicked");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(content) = std::fs::read_to_string(&mock.log_path)
+                    && content
+                        .lines()
+                        .filter_map(|line| decode_json_line::<WorkerCommand>(line).ok())
+                        .any(|cmd| matches!(cmd, WorkerCommand::Join { .. }))
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "iter {iter}: timed out waiting for restarted Join command"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            assert!(engine.is_mic_muted(), "iter {iter}: expected muted config");
+            assert!(
+                engine
+                    .config
+                    .lock()
+                    .expect("config lock")
+                    .active_screen_share
+                    .is_none(),
+                "iter {iter}: expected cleared active_screen_share"
+            );
+
+            engine.leave_room().await.expect("leave mock worker");
+
+            let log = std::fs::read_to_string(&mock.log_path).expect("read mock log");
+            let cmds: Vec<WorkerCommand> = log
+                .lines()
+                .filter_map(|line| decode_json_line::<WorkerCommand>(line).ok())
+                .collect();
+
+            let mut worker_muted = false;
+            let mut worker_sharing = false;
+            for cmd in &cmds {
+                match cmd {
+                    WorkerCommand::Join { mic_muted, .. } => {
+                        worker_muted = *mic_muted;
+                    }
+                    WorkerCommand::SetMicMuted { muted } => {
+                        worker_muted = *muted;
+                    }
+                    WorkerCommand::SetDeafened { deafened: true } => {
+                        worker_muted = true;
+                    }
+                    WorkerCommand::StartScreenShare { .. } => {
+                        worker_sharing = true;
+                    }
+                    WorkerCommand::StopScreenShare => {
+                        worker_sharing = false;
+                    }
+                    _ => {}
+                }
+            }
+
+            assert!(
+                worker_muted,
+                "iter {iter}: worker missed concurrent mute update: {cmds:?}"
+            );
+            assert!(
+                !worker_sharing,
+                "iter {iter}: worker resurrected stopped screen share: {cmds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_audio_device_switch_preserves_config_until_worker_confirms() {
+        let mock = spawn_lib_mock_worker("audio-switch-confirm");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "initial-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: Some("mic-initial".to_string()),
+                audio_out: Some("spk-initial".to_string()),
+                camera: None,
+                ai_noise_suppression: true,
+            })
+            .await
+            .expect("join mock worker");
+
+        engine
+            .set_audio_input(Some("no-such-device-evo".to_string()))
+            .expect("forward failing SetAudioInput");
+        engine
+            .set_audio_output(Some("no-such-device-evo".to_string()))
+            .expect("forward failing SetAudioOutput");
+
+        let mut saw_in_err = false;
+        let mut saw_out_err = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(saw_in_err && saw_out_err) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for audio switch error events (in={saw_in_err}, out={saw_out_err})"
+            );
+            if let Ok(Ok(MediaEvent::Error(msg))) = tokio::time::timeout(remaining, rx.recv()).await
+            {
+                if msg.contains("failed to switch audio input") {
+                    saw_in_err = true;
+                } else if msg.contains("failed to switch audio output") {
+                    saw_out_err = true;
+                }
+            }
+        }
+
+        {
+            let cfg = engine.config.lock().expect("config lock");
+            assert_eq!(cfg.audio_in.as_deref(), Some("mic-initial"));
+            assert_eq!(cfg.audio_out.as_deref(), Some("spk-initial"));
+            let active = cfg.active_join.as_ref().expect("active_join");
+            assert_eq!(active.audio_in.as_deref(), Some("mic-initial"));
+            assert_eq!(active.audio_out.as_deref(), Some("spk-initial"));
+        }
+
+        // Restart via refresh_token must replay the last confirmed working devices, not the
+        // failed ones.
+        if let Some(mut session) = engine.worker.lock().expect("worker lock").take() {
+            session.shutdown();
+        }
+        std::fs::write(&mock.log_path, "").expect("truncate mock log");
+
+        engine
+            .refresh_token("token-after-failed-switch".to_string())
+            .await
+            .expect("refresh_token restarts worker");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let restarted_join = loop {
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path)
+                && let Some(join_cmd) = content
+                    .lines()
+                    .filter_map(|line| decode_json_line::<WorkerCommand>(line).ok())
+                    .find(|cmd| matches!(cmd, WorkerCommand::Join { .. }))
+            {
+                break join_cmd;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for restarted Join command"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        match restarted_join {
+            WorkerCommand::Join {
+                audio_in,
+                audio_out,
+                ..
+            } => {
+                assert_eq!(audio_in.as_deref(), Some("mic-initial"));
+                assert_eq!(audio_out.as_deref(), Some("spk-initial"));
+            }
+            other => panic!("expected Join command, got {other:?}"),
+        }
+
+        // Once the worker confirms a switch, cached config and active_join update to match.
+        engine
+            .set_audio_input(Some("mic-confirmed".to_string()))
+            .expect("forward confirmed SetAudioInput");
+        engine
+            .set_audio_output(Some("spk-confirmed".to_string()))
+            .expect("forward confirmed SetAudioOutput");
+
+        let mut saw_in_ok = false;
+        let mut saw_out_ok = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(saw_in_ok && saw_out_ok) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for confirmed audio switch events (in={saw_in_ok}, out={saw_out_ok})"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(MediaEvent::AudioInputSwitched(id)))
+                    if id.as_deref() == Some("mic-confirmed") =>
+                {
+                    saw_in_ok = true;
+                }
+                Ok(Ok(MediaEvent::AudioOutputSwitched(id)))
+                    if id.as_deref() == Some("spk-confirmed") =>
+                {
+                    saw_out_ok = true;
+                }
+                _ => {}
+            }
+        }
+
+        {
+            let cfg = engine.config.lock().expect("config lock");
+            assert_eq!(cfg.audio_in.as_deref(), Some("mic-confirmed"));
+            assert_eq!(cfg.audio_out.as_deref(), Some("spk-confirmed"));
+            let active = cfg.active_join.as_ref().expect("active_join");
+            assert_eq!(active.audio_in.as_deref(), Some("mic-confirmed"));
+            assert_eq!(active.audio_out.as_deref(), Some("spk-confirmed"));
+        }
+
+        engine.leave_room().await.expect("leave mock worker");
     }
 }
