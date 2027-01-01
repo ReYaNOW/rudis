@@ -34,6 +34,8 @@ use crate::routes_chats::compute_unread_count;
 pub const WS_TICKET_TTL_SECS: u64 = 30;
 /// Maximum number of active WS tickets kept in memory.
 const WS_TICKET_MAX_ENTRIES: usize = 50_000;
+/// Maximum number of active WS tickets kept per user.
+const WS_TICKET_MAX_PER_USER: usize = 32;
 /// Maximum number of persistent `chat_events` replayed inline per chat on reconnect.
 pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
 /// Outbound per-connection channel capacity.
@@ -111,6 +113,7 @@ struct TicketEntry {
     user_id: Uuid,
     session_id: Uuid,
     expires_at: Instant,
+    seq: u64,
 }
 
 #[derive(Debug)]
@@ -148,6 +151,7 @@ pub struct WsHub {
     pool: PgPool,
     config: WsHubConfig,
     next_conn_id: AtomicU64,
+    next_ticket_seq: AtomicU64,
     tickets: Mutex<HashMap<[u8; 32], TicketEntry>>,
     inner: Mutex<HubInner>,
 }
@@ -173,6 +177,7 @@ impl WsHub {
             pool,
             config,
             next_conn_id: AtomicU64::new(1),
+            next_ticket_seq: AtomicU64::new(1),
             tickets: Mutex::new(HashMap::new()),
             inner: Mutex::new(HubInner::default()),
         }
@@ -180,23 +185,83 @@ impl WsHub {
 
     /// Issues a single-use WS ticket valid for 30 seconds.
     pub fn issue_ticket(&self, user_id: Uuid, session_id: Uuid) -> Result<String, AppError> {
+        self.issue_ticket_with_limits(
+            user_id,
+            session_id,
+            Instant::now(),
+            WS_TICKET_MAX_ENTRIES,
+            WS_TICKET_MAX_PER_USER,
+        )
+    }
+
+    fn issue_ticket_with_limits(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        now: Instant,
+        max_entries: usize,
+        max_per_user: usize,
+    ) -> Result<String, AppError> {
+        let max_entries = max_entries.max(1);
+        let max_per_user = max_per_user.clamp(1, max_entries);
+
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let ticket = URL_SAFE_NO_PAD.encode(raw);
         let hash = sha256_bytes(&ticket);
-        let now = Instant::now();
         let expires_at = now + Duration::from_secs(WS_TICKET_TTL_SECS);
+        let seq = self.next_ticket_seq.fetch_add(1, Ordering::Relaxed);
 
         let mut guard = self
             .tickets
             .lock()
             .map_err(|_| AppError::new(ErrorCode::InternalError, "ticket store unavailable"))?;
 
-        if guard.len() >= WS_TICKET_MAX_ENTRIES {
-            guard.retain(|_, entry| entry.expires_at > now);
-            if guard.len() >= WS_TICKET_MAX_ENTRIES {
-                guard.clear();
+        let user_ticket_count = guard
+            .values()
+            .filter(|entry| entry.user_id == user_id)
+            .count();
+
+        if guard.len() >= max_entries || user_ticket_count >= max_per_user {
+            guard.retain(|_, entry| entry.expires_at >= now);
+        }
+
+        loop {
+            let mut user_count = 0usize;
+            let mut oldest_for_user: Option<([u8; 32], Instant, u64)> = None;
+            for (&key, entry) in guard.iter() {
+                if entry.user_id == user_id {
+                    user_count += 1;
+                    let order = (entry.expires_at, entry.seq);
+                    if oldest_for_user.is_none_or(|(_, exp, s)| order < (exp, s)) {
+                        oldest_for_user = Some((key, entry.expires_at, entry.seq));
+                    }
+                }
             }
+            if user_count < max_per_user {
+                break;
+            }
+            let Some((evict_key, _, _)) = oldest_for_user else {
+                break;
+            };
+            guard.remove(&evict_key);
+        }
+
+        while guard.len() >= max_entries {
+            let evict_key = guard
+                .iter()
+                .filter(|(_, entry)| entry.user_id == user_id)
+                .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                })
+                .map(|(&key, _)| key);
+            let Some(evict_key) = evict_key else {
+                break;
+            };
+            guard.remove(&evict_key);
         }
 
         guard.insert(
@@ -205,6 +270,7 @@ impl WsHub {
                 user_id,
                 session_id,
                 expires_at,
+                seq,
             },
         );
         Ok(ticket)
@@ -213,6 +279,11 @@ impl WsHub {
     /// Atomically consumes a single-use WS ticket, returning `(user_id, session_id)` if valid.
     #[must_use]
     pub fn consume_ticket(&self, raw_ticket: &str) -> Option<(Uuid, Uuid)> {
+        self.consume_ticket_at(raw_ticket, Instant::now())
+    }
+
+    #[must_use]
+    fn consume_ticket_at(&self, raw_ticket: &str, now: Instant) -> Option<(Uuid, Uuid)> {
         if raw_ticket.is_empty() || raw_ticket.len() > 128 {
             return None;
         }
@@ -221,7 +292,7 @@ impl WsHub {
             let mut guard = self.tickets.lock().ok()?;
             guard.remove(&hash)?
         };
-        if Instant::now() <= entry.expires_at {
+        if now <= entry.expires_at {
             Some((entry.user_id, entry.session_id))
         } else {
             None
@@ -1997,5 +2068,187 @@ mod tests {
 
         hub.unregister_connection(conn_reconnected);
         hub.unregister_connection(other_conn);
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_overflow_does_not_invalidate_other_users_live_tickets() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let t0 = Instant::now();
+        let (user_a, sess_a) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_b, sess_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_c, sess_c) = (Uuid::new_v4(), Uuid::new_v4());
+        let (attacker, sess_attacker) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let ticket_a = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0, 4, 2)
+            .unwrap();
+        let ticket_b = hub
+            .issue_ticket_with_limits(user_b, sess_b, t0 + Duration::from_millis(1), 4, 2)
+            .unwrap();
+        let ticket_c = hub
+            .issue_ticket_with_limits(user_c, sess_c, t0 + Duration::from_millis(2), 4, 2)
+            .unwrap();
+        let _attacker_initial = hub
+            .issue_ticket_with_limits(attacker, sess_attacker, t0 + Duration::from_millis(3), 4, 2)
+            .unwrap();
+
+        // Attacker floods past the global ceiling; other users' live tickets must stay valid.
+        for i in 0..5u64 {
+            let _ = hub
+                .issue_ticket_with_limits(
+                    attacker,
+                    sess_attacker,
+                    t0 + Duration::from_millis(4 + i),
+                    4,
+                    2,
+                )
+                .unwrap();
+            assert!(hub.tickets.lock().unwrap().len() <= 4);
+        }
+
+        let check_at = t0 + Duration::from_millis(10);
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_a, check_at),
+            Some((user_a, sess_a))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_b, check_at),
+            Some((user_b, sess_b))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_c, check_at),
+            Some((user_c, sess_c))
+        );
+
+        // When distinct users fill the ceiling, a new user only evicts the single oldest ticket.
+        let pool2 = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub2 = WsHub::new(pool2);
+        let mut issued = Vec::new();
+        for i in 0..4u64 {
+            let (uid, sid) = (Uuid::new_v4(), Uuid::new_v4());
+            let tok = hub2
+                .issue_ticket_with_limits(uid, sid, t0 + Duration::from_millis(i), 4, 2)
+                .unwrap();
+            issued.push((uid, sid, tok));
+        }
+        let (new_uid, new_sid) = (Uuid::new_v4(), Uuid::new_v4());
+        let new_tok = hub2
+            .issue_ticket_with_limits(new_uid, new_sid, t0 + Duration::from_millis(5), 4, 2)
+            .unwrap();
+        assert_eq!(hub2.tickets.lock().unwrap().len(), 4);
+
+        let verify_at = t0 + Duration::from_millis(6);
+        assert_eq!(hub2.consume_ticket_at(&issued[0].2, verify_at), None);
+        for (uid, sid, tok) in &issued[1..] {
+            assert_eq!(hub2.consume_ticket_at(tok, verify_at), Some((*uid, *sid)));
+        }
+        assert_eq!(
+            hub2.consume_ticket_at(&new_tok, verify_at),
+            Some((new_uid, new_sid))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_per_user_limit_evicts_expired_and_oldest_within_ceiling() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let t0 = Instant::now();
+        let (user_a, sess_a) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_b, sess_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_c, sess_c) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let t1 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0, 5, 2)
+            .unwrap();
+        let t2 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0 + Duration::from_secs(1), 5, 2)
+            .unwrap();
+        let tb = hub
+            .issue_ticket_with_limits(user_b, sess_b, t0 + Duration::from_secs(1), 5, 2)
+            .unwrap();
+
+        // Third live ticket for user_a evicts only user_a's oldest ticket (t1).
+        let t3 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0 + Duration::from_secs(2), 5, 2)
+            .unwrap();
+        assert_eq!(hub.tickets.lock().unwrap().len(), 3);
+        assert_eq!(
+            hub.consume_ticket_at(&t1, t0 + Duration::from_secs(2)),
+            None
+        );
+
+        // Issue a fresh ticket for user_c that stays live past t2/t3/tb expiration.
+        let tc_issued_at = t0 + Duration::from_secs(WS_TICKET_TTL_SECS);
+        let tc = hub
+            .issue_ticket_with_limits(user_c, sess_c, tc_issued_at, 5, 2)
+            .unwrap();
+
+        // Once t2, t3, and tb have expired, issuing a new ticket for user_a prunes expired
+        // entries first and keeps user_c's live ticket intact.
+        let after_expiry = t0 + Duration::from_secs(WS_TICKET_TTL_SECS + 5);
+        let t4 = hub
+            .issue_ticket_with_limits(user_a, sess_a, after_expiry, 5, 2)
+            .unwrap();
+        assert_eq!(hub.tickets.lock().unwrap().len(), 2);
+        assert_eq!(hub.consume_ticket_at(&t2, after_expiry), None);
+        assert_eq!(hub.consume_ticket_at(&t3, after_expiry), None);
+        assert_eq!(hub.consume_ticket_at(&tb, after_expiry), None);
+        assert_eq!(
+            hub.consume_ticket_at(&tc, after_expiry),
+            Some((user_c, sess_c))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&t4, after_expiry),
+            Some((user_a, sess_a))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_consume_negative_cases_reuse_expired_and_unknown() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let (user_id, session_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let ticket = hub.issue_ticket(user_id, session_id).unwrap();
+
+        // Single-use: first consume succeeds, second returns None.
+        assert_eq!(hub.consume_ticket(&ticket), Some((user_id, session_id)));
+        assert_eq!(hub.consume_ticket(&ticket), None);
+
+        // Unknown, empty, and overlong tickets return None.
+        assert_eq!(hub.consume_ticket("nonexistent-ticket"), None);
+        assert_eq!(hub.consume_ticket(""), None);
+        assert_eq!(hub.consume_ticket(&"a".repeat(129)), None);
+
+        // Expired ticket returns None and is removed from storage.
+        let t0 = Instant::now();
+        let expired_ticket = hub
+            .issue_ticket_with_limits(
+                user_id,
+                session_id,
+                t0,
+                WS_TICKET_MAX_ENTRIES,
+                WS_TICKET_MAX_PER_USER,
+            )
+            .unwrap();
+        assert_eq!(
+            hub.consume_ticket_at(
+                &expired_ticket,
+                t0 + Duration::from_secs(WS_TICKET_TTL_SECS + 1),
+            ),
+            None
+        );
+        assert!(hub.tickets.lock().unwrap().is_empty());
     }
 }

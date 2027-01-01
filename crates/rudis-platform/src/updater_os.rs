@@ -1436,6 +1436,53 @@ fn apply_macos_bundle_update(
     apply_macos_bundle_update_in(source_dir, target_dir, &state_dir, relaunch)
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct MacosBundleSwapError {
+    message: String,
+    rollback_failed: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn swap_macos_bundle_dirs<F>(
+    source_dir: &Path,
+    target_dir: &Path,
+    bak_app: &Path,
+    mut rename: F,
+) -> Result<(), MacosBundleSwapError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let _ = fs::remove_dir_all(bak_app);
+
+    if let Err(error) = rename(target_dir, bak_app) {
+        return Err(MacosBundleSwapError {
+            message: format!("failed to move existing app bundle to backup: {error}"),
+            rollback_failed: false,
+        });
+    }
+
+    if let Err(error) = rename(source_dir, target_dir) {
+        if let Err(rollback_error) = rename(bak_app, target_dir) {
+            return Err(MacosBundleSwapError {
+                message: format!(
+                    "failed to move new app bundle into place: {error}; rollback from {} failed: {rollback_error}",
+                    bak_app.display()
+                ),
+                rollback_failed: true,
+            });
+        }
+        return Err(MacosBundleSwapError {
+            message: format!("failed to move new app bundle into place: {error}"),
+            rollback_failed: false,
+        });
+    }
+
+    // Best-effort removal of .bak: failure after the second rename must NOT roll back the update.
+    let _ = fs::remove_dir_all(bak_app);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn apply_macos_bundle_update_in(
     source_dir: &Path,
@@ -1447,34 +1494,24 @@ fn apply_macos_bundle_update_in(
         UpdateError::UnsupportedInstall("macOS target_dir has no parent".to_string())
     })?;
     let bak_app = parent.join(format!(".Rudis.app.bak.{}", std::process::id()));
-    let _ = fs::remove_dir_all(&bak_app);
 
-    if let Err(error) = fs::rename(target_dir, &bak_app) {
-        let message = format!("failed to move existing app bundle to backup: {error}");
-        record_last_update_error_in(state_dir, &message);
-        if relaunch {
-            relaunch_macos_bundle(target_dir);
+    match swap_macos_bundle_dirs(source_dir, target_dir, &bak_app, |from, to| {
+        fs::rename(from, to)
+    }) {
+        Ok(()) => {
+            if relaunch {
+                relaunch_macos_bundle(target_dir);
+            }
+            Ok(())
         }
-        return Err(UpdateError::Io(message));
-    }
-
-    if let Err(error) = fs::rename(source_dir, target_dir) {
-        let _ = fs::rename(&bak_app, target_dir);
-        let message = format!("failed to move new app bundle into place: {error}");
-        record_last_update_error_in(state_dir, &message);
-        if relaunch {
-            relaunch_macos_bundle(target_dir);
+        Err(swap_err) => {
+            record_last_update_error_in(state_dir, &swap_err.message);
+            if relaunch && !swap_err.rollback_failed {
+                relaunch_macos_bundle(target_dir);
+            }
+            Err(UpdateError::Io(swap_err.message))
         }
-        return Err(UpdateError::Io(message));
     }
-
-    // Best-effort removal of .bak: failure after the second rename must NOT roll back the update.
-    let _ = fs::remove_dir_all(&bak_app);
-
-    if relaunch {
-        relaunch_macos_bundle(target_dir);
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1529,6 +1566,103 @@ pub fn run_apply_installer_cli(
     }
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_INSTALLER_TIMEOUT_MS: u32 = 15 * 60 * 1000;
+#[cfg(any(windows, test))]
+const WIN32_WAIT_OBJECT_0: u32 = 0;
+#[cfg(any(windows, test))]
+const WIN32_WAIT_TIMEOUT: u32 = 0x0000_0102;
+#[cfg(any(windows, test))]
+const WIN32_ERROR_CANCELLED: u32 = 1223;
+
+#[cfg(any(windows, test))]
+fn escape_windows_quoted_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_installer_params(target_dir: &Path) -> String {
+    let raw = target_dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let normalized = if trimmed.len() == 2 && trimmed.ends_with(':') {
+        // Preserve drive root (e.g. "C:\") so Windows does not treat "C:" as CWD on C:.
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    let escaped = escape_windows_quoted_arg(&normalized);
+    format!("/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR=\"{escaped}\" /CLOSEAPPLICATIONS")
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_installer_shell_error(win32_error: u32) -> UpdateError {
+    if win32_error == WIN32_ERROR_CANCELLED {
+        UpdateError::PermissionDenied(
+            "Windows UAC elevation was cancelled by user (error 1223)".to_string(),
+        )
+    } else {
+        UpdateError::HelperFailed(format!(
+            "ShellExecuteExW failed with Win32 error {win32_error}"
+        ))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_installer_wait_and_exit(
+    wait_rc: u32,
+    exit_code: Option<u32>,
+) -> Result<(), UpdateError> {
+    if wait_rc == WIN32_WAIT_TIMEOUT {
+        return Err(UpdateError::HelperFailed(format!(
+            "Windows installer timed out after {} seconds",
+            WINDOWS_INSTALLER_TIMEOUT_MS / 1000
+        )));
+    }
+    if wait_rc != WIN32_WAIT_OBJECT_0 {
+        return Err(UpdateError::HelperFailed(format!(
+            "WaitForSingleObject failed with code {wait_rc}"
+        )));
+    }
+    let Some(code) = exit_code else {
+        return Err(UpdateError::HelperFailed(
+            "Windows installer exit code unavailable".to_string(),
+        ));
+    };
+    match code {
+        0 => Ok(()),
+        WIN32_ERROR_CANCELLED => Err(UpdateError::PermissionDenied(
+            "Windows UAC elevation was cancelled by user (status code 1223)".to_string(),
+        )),
+        other => Err(UpdateError::HelperFailed(format!(
+            "Windows installer exited with status code {other}"
+        ))),
+    }
+}
+
 #[cfg(windows)]
 fn run_windows_elevated_installer(
     installer: &Path,
@@ -1540,9 +1674,7 @@ fn run_windows_elevated_installer(
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
@@ -1550,13 +1682,7 @@ fn run_windows_elevated_installer(
 
     let stage_dir = installer.parent();
     let target_exe = target_dir.join("rudis-desktop.exe");
-
-    let trimmed_dir = target_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
-    let params =
-        format!("/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR=\"{trimmed_dir}\" /CLOSEAPPLICATIONS");
+    let params = build_windows_installer_params(target_dir);
 
     let to_wide_nul =
         |value: &OsStr| -> Vec<u16> { value.encode_wide().chain(std::iter::once(0)).collect() };
@@ -1572,7 +1698,7 @@ fn run_windows_elevated_installer(
         )
     };
 
-    let exec_result = (|| -> Result<u32, String> {
+    let exec_result = (|| -> Result<(), UpdateError> {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -1584,27 +1710,40 @@ fn run_windows_elevated_installer(
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
-            return Err(format!("ShellExecuteExW failed with Win32 error {code}"));
+            return Err(classify_windows_installer_shell_error(code));
         }
         if info.hProcess.is_null() {
-            return Err("ShellExecuteExW returned null process handle".to_string());
+            return Err(UpdateError::HelperFailed(
+                "ShellExecuteExW returned null process handle".to_string(),
+            ));
         }
 
-        let wait_rc = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
-        let mut exit_code: u32 = 1;
-        let got_exit = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
-        unsafe {
-            CloseHandle(info.hProcess);
-        }
+        let wait_rc = unsafe { WaitForSingleObject(info.hProcess, WINDOWS_INSTALLER_TIMEOUT_MS) };
+        let exit_code = if wait_rc == WIN32_WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            let got_exit = unsafe { GetExitCodeProcess(info.hProcess, &mut code) };
+            let last_err = if got_exit == 0 {
+                Some(unsafe { GetLastError() })
+            } else {
+                None
+            };
+            unsafe {
+                CloseHandle(info.hProcess);
+            }
+            if let Some(err_code) = last_err {
+                return Err(UpdateError::HelperFailed(format!(
+                    "GetExitCodeProcess failed with Win32 error {err_code}"
+                )));
+            }
+            Some(code)
+        } else {
+            unsafe {
+                CloseHandle(info.hProcess);
+            }
+            None
+        };
 
-        if wait_rc != 0 {
-            return Err(format!("WaitForSingleObject failed with code {wait_rc}"));
-        }
-        if got_exit == 0 {
-            let code = unsafe { GetLastError() };
-            return Err(format!("GetExitCodeProcess failed with Win32 error {code}"));
-        }
-        Ok(exit_code)
+        classify_windows_installer_wait_and_exit(wait_rc, exit_code)
     })();
 
     if com_hr >= 0 {
@@ -1612,26 +1751,18 @@ fn run_windows_elevated_installer(
     }
 
     match exec_result {
-        Ok(0) => {
+        Ok(()) => {
             if relaunch {
                 relaunch_windows_binary(&target_exe, stage_dir);
             }
             Ok(())
         }
-        Ok(code) => {
-            let message = format!("Windows installer exited with status code {code}");
-            record_last_update_error(&message);
+        Err(error) => {
+            record_last_update_error(&error.to_string());
             if relaunch {
                 relaunch_windows_binary(&target_exe, stage_dir);
             }
-            Err(UpdateError::HelperFailed(message))
-        }
-        Err(message) => {
-            record_last_update_error(&message);
-            if relaunch {
-                relaunch_windows_binary(&target_exe, stage_dir);
-            }
-            Err(UpdateError::HelperFailed(message))
+            Err(error)
         }
     }
 }

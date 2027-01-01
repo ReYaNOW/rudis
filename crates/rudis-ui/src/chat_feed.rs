@@ -2680,6 +2680,7 @@ impl ChatFeedState {
         self.scroll.set_bounds(vp.h, total_h, s);
 
         // Compensate scroll offset when older messages were prepended above the previous anchor.
+        let mut prepended_prefix_len = 0usize;
         if let Some(anchor_id) = self.pending_prepend_anchor.take()
             && !self.stick_to_bottom
             && self.pending_jump_seq.is_none()
@@ -2690,6 +2691,7 @@ impl ChatFeedState {
             let prepended_h = (self.y_offsets.get(k).copied().unwrap_or(16.0) - 16.0).max(0.0);
             if prepended_h > 0.01 {
                 self.scroll.shift_offset_dp(prepended_h, s);
+                prepended_prefix_len = k;
             }
         }
 
@@ -2825,7 +2827,9 @@ impl ChatFeedState {
                 });
             let msg_delta = measured_h - prev_h;
             height_delta += msg_delta;
-            if self.y_offsets.get(idx).copied().unwrap_or(cursor_y_content) < scroll_off {
+            if idx < prepended_prefix_len
+                && self.y_offsets.get(idx).copied().unwrap_or(cursor_y_content) < scroll_off
+            {
                 above_viewport_delta += msg_delta;
             }
             cursor_y_content += measured_h;
@@ -2835,7 +2839,9 @@ impl ChatFeedState {
         if let (Some(chat_id), Some(last_idx)) = (snapshot.selected_chat_id, last_rendered_idx) {
             self.enqueue_visible_image_previews(snapshot, chat_id, Some(first_idx..=last_idx));
         }
-        let compensate_above = !self.stick_to_bottom && above_viewport_delta.abs() > 0.01;
+        let compensate_above = !self.stick_to_bottom
+            && !self.scroll.is_animating()
+            && above_viewport_delta.abs() > 0.01;
         if height_delta.abs() > 0.01 || compensate_above {
             if compensate_above && above_viewport_delta < 0.0 {
                 self.scroll.shift_offset_dp(above_viewport_delta, s);

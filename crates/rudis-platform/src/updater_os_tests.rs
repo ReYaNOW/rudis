@@ -1,9 +1,13 @@
 use super::{
-    WindowsSwapPaths, prepare_windows_update_in, stage_windows_installer,
-    swap_windows_staged_files, validate_apply_installer_paths, validate_apply_update_paths,
+    WIN32_ERROR_CANCELLED, WIN32_WAIT_OBJECT_0, WIN32_WAIT_TIMEOUT, WINDOWS_INSTALLER_TIMEOUT_MS,
+    WindowsSwapPaths, build_windows_installer_params, classify_windows_installer_shell_error,
+    classify_windows_installer_wait_and_exit, prepare_windows_update_in, stage_windows_installer,
+    swap_macos_bundle_dirs, swap_windows_staged_files, validate_apply_installer_paths,
+    validate_apply_update_paths,
 };
 use crate::updater::{
     PE_MACHINE_AMD64, PE_MACHINE_I386, PreparedUpdatePayload, StagedArtifactKind, TargetPlatformOs,
+    UpdateError,
 };
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -558,7 +562,7 @@ fn macos_app_bundle_detection_rename_access_quarantine_and_swap() {
         clear_macos_quarantine_xattrs, detect_macos_app_bundle,
     };
     use crate::updater::{
-        UpdateError, UpdateTargetAccess, check_install_target_for_dir, take_last_update_error_in,
+        UpdateTargetAccess, check_install_target_for_dir, take_last_update_error_in,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -737,5 +741,205 @@ fn macos_app_bundle_detection_rename_access_quarantine_and_swap() {
     assert!(
         !bak_app.exists(),
         "backup bundle must be restored on rollback"
+    );
+}
+
+fn populate_test_macos_bundle(bundle: &Path, main_bytes: &[u8], worker_bytes: &[u8]) {
+    let contents = bundle.join("Contents");
+    let macos = contents.join("MacOS");
+    fs::create_dir_all(&macos).expect("create bundle MacOS dir");
+    fs::write(contents.join("Info.plist"), b"<plist/>").expect("write Info.plist");
+    fs::write(macos.join("Rudis"), main_bytes).expect("write Rudis");
+    fs::write(macos.join("rudis-media-worker"), worker_bytes).expect("write rudis-media-worker");
+}
+
+#[test]
+fn macos_bundle_swap_success_replaces_bundle_and_removes_backup() {
+    let dir = TempDir::new();
+    let target_dir = dir.path().join("Rudis.app");
+    let source_dir = dir.path().join(".Rudis.app.new");
+    let bak_app = dir.path().join(".Rudis.app.bak");
+
+    populate_test_macos_bundle(&target_dir, b"old-main", b"old-worker");
+    populate_test_macos_bundle(&source_dir, b"new-main", b"new-worker");
+
+    let res = swap_macos_bundle_dirs(&source_dir, &target_dir, &bak_app, |from, to| {
+        fs::rename(from, to)
+    });
+    assert!(res.is_ok(), "bundle swap should succeed: {res:?}");
+    assert_eq!(
+        fs::read(target_dir.join("Contents/MacOS/Rudis")).expect("read new main"),
+        b"new-main"
+    );
+    assert_eq!(
+        fs::read(target_dir.join("Contents/MacOS/rudis-media-worker")).expect("read new worker"),
+        b"new-worker"
+    );
+    assert!(!source_dir.exists(), "source_dir should be moved");
+    assert!(!bak_app.exists(), "backup bundle should be removed");
+}
+
+#[test]
+fn macos_bundle_swap_install_failure_rolls_back_to_original_bundle() {
+    let dir = TempDir::new();
+    let target_dir = dir.path().join("Rudis.app");
+    let missing_source = dir.path().join(".Rudis.app.missing");
+    let bak_app = dir.path().join(".Rudis.app.bak");
+
+    populate_test_macos_bundle(&target_dir, b"old-main", b"old-worker");
+
+    let err = swap_macos_bundle_dirs(&missing_source, &target_dir, &bak_app, |from, to| {
+        fs::rename(from, to)
+    })
+    .expect_err("missing source_dir must fail bundle swap");
+    assert!(!err.rollback_failed, "rollback should succeed");
+    assert!(
+        err.message
+            .contains("failed to move new app bundle into place"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert_eq!(
+        fs::read(target_dir.join("Contents/MacOS/Rudis")).expect("read restored main"),
+        b"old-main"
+    );
+    assert_eq!(
+        fs::read(target_dir.join("Contents/MacOS/rudis-media-worker"))
+            .expect("read restored worker"),
+        b"old-worker"
+    );
+    assert!(!bak_app.exists(), "backup bundle should be restored");
+}
+
+#[test]
+fn macos_bundle_swap_rollback_failure_returns_err_and_preserves_backup() {
+    let dir = TempDir::new();
+    let target_dir = dir.path().join("Rudis.app");
+    let source_dir = dir.path().join(".Rudis.app.new");
+    let bak_app = dir.path().join(".Rudis.app.bak");
+
+    populate_test_macos_bundle(&target_dir, b"old-main", b"old-worker");
+    populate_test_macos_bundle(&source_dir, b"new-main", b"new-worker");
+
+    let err = swap_macos_bundle_dirs(&source_dir, &target_dir, &bak_app, |src, dst| {
+        if src == source_dir && dst == target_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated install rename failure",
+            ));
+        }
+        if src == bak_app && dst == target_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated rollback rename failure",
+            ));
+        }
+        fs::rename(src, dst)
+    })
+    .expect_err("install + rollback failure must return Err");
+
+    assert!(
+        err.rollback_failed,
+        "rollback_failed must be true so caller does not relaunch missing bundle"
+    );
+    assert!(
+        err.message.contains("simulated install rename failure"),
+        "error should include install failure context: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("simulated rollback rename failure"),
+        "error should include rollback failure context: {}",
+        err.message
+    );
+    assert!(
+        !target_dir.exists(),
+        "target_dir must remain absent when rollback fails"
+    );
+    assert_eq!(
+        fs::read(bak_app.join("Contents/MacOS/Rudis")).expect("backup main preserved"),
+        b"old-main"
+    );
+    assert_eq!(
+        fs::read(bak_app.join("Contents/MacOS/rudis-media-worker"))
+            .expect("backup worker preserved"),
+        b"old-worker"
+    );
+}
+
+#[test]
+fn windows_installer_params_escape_quotes_backslashes_and_drive_root() {
+    assert_eq!(
+        build_windows_installer_params(Path::new(r"C:\Program Files\Rudis")),
+        r#"/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="C:\Program Files\Rudis" /CLOSEAPPLICATIONS"#
+    );
+    assert_eq!(
+        build_windows_installer_params(Path::new(r"C:\Program Files\Rudis\")),
+        r#"/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="C:\Program Files\Rudis" /CLOSEAPPLICATIONS"#
+    );
+    assert_eq!(
+        build_windows_installer_params(Path::new(r"C:\")),
+        r#"/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="C:\\" /CLOSEAPPLICATIONS"#
+    );
+    assert_eq!(
+        build_windows_installer_params(Path::new(r#"C:\Apps\My "Rudis"\"#)),
+        r#"/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="C:\Apps\My \"Rudis\"" /CLOSEAPPLICATIONS"#
+    );
+    assert_eq!(
+        build_windows_installer_params(Path::new(r#"C:\Apps\Foo\"Bar"#)),
+        r#"/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR="C:\Apps\Foo\\\"Bar" /CLOSEAPPLICATIONS"#
+    );
+}
+
+#[test]
+fn windows_installer_exit_and_wait_policy_handles_success_uac_cancel_timeout_and_errors() {
+    const {
+        assert!(WINDOWS_INSTALLER_TIMEOUT_MS >= 60_000);
+        assert!(WINDOWS_INSTALLER_TIMEOUT_MS <= 30 * 60 * 1000);
+    }
+
+    assert_eq!(
+        classify_windows_installer_wait_and_exit(WIN32_WAIT_OBJECT_0, Some(0)),
+        Ok(())
+    );
+
+    let uac_shell_err = classify_windows_installer_shell_error(WIN32_ERROR_CANCELLED);
+    assert!(
+        matches!(uac_shell_err, UpdateError::PermissionDenied(ref msg) if msg.contains("1223")),
+        "ShellExecuteExW 1223 must map to PermissionDenied, got {uac_shell_err:?}"
+    );
+    let other_shell_err = classify_windows_installer_shell_error(5);
+    assert!(
+        matches!(other_shell_err, UpdateError::HelperFailed(ref msg) if msg.contains('5')),
+        "other ShellExecuteExW errors must map to HelperFailed, got {other_shell_err:?}"
+    );
+
+    let uac_exit_err =
+        classify_windows_installer_wait_and_exit(WIN32_WAIT_OBJECT_0, Some(WIN32_ERROR_CANCELLED))
+            .expect_err("exit code 1223 must fail");
+    assert!(
+        matches!(uac_exit_err, UpdateError::PermissionDenied(ref msg) if msg.contains("1223")),
+        "exit code 1223 must map to PermissionDenied, got {uac_exit_err:?}"
+    );
+
+    let nonzero_exit_err = classify_windows_installer_wait_and_exit(WIN32_WAIT_OBJECT_0, Some(2))
+        .expect_err("non-zero exit code must fail");
+    assert!(
+        matches!(nonzero_exit_err, UpdateError::HelperFailed(ref msg) if msg.contains('2')),
+        "non-zero exit code must map to HelperFailed, got {nonzero_exit_err:?}"
+    );
+
+    let timeout_err = classify_windows_installer_wait_and_exit(WIN32_WAIT_TIMEOUT, None)
+        .expect_err("WAIT_TIMEOUT must fail");
+    assert!(
+        matches!(timeout_err, UpdateError::HelperFailed(ref msg) if msg.contains("timed out")),
+        "WAIT_TIMEOUT must report timeout, got {timeout_err:?}"
+    );
+
+    let wait_failed_err = classify_windows_installer_wait_and_exit(0xFFFF_FFFF, None)
+        .expect_err("WAIT_FAILED must fail");
+    assert!(
+        matches!(wait_failed_err, UpdateError::HelperFailed(ref msg) if msg.contains("WaitForSingleObject")),
+        "WAIT_FAILED must map to HelperFailed, got {wait_failed_err:?}"
     );
 }
