@@ -625,7 +625,12 @@ impl GestureRecognizer {
             if dist((p.x0, p.y0), (x, y)) <= slop {
                 return;
             }
-            p.mode = match (dx.abs() >= dy.abs(), p.target.scroll_x) {
+            let horizontal = dx.abs() >= dy.abs();
+            let scroll_x = p.target.scroll_x.or(match p.target.drag {
+                GestureDrag::ScrollX(node) => Some(node),
+                GestureDrag::None | GestureDrag::Scroll(_) | GestureDrag::Sheet(_) => None,
+            });
+            p.mode = match (horizontal, scroll_x) {
                 (true, Some(node)) => {
                     p.last_x = p.x0 + slop.min(dx.abs()) * dx.signum();
                     Mode::ScrollX(node)
@@ -1005,5 +1010,50 @@ mod tests {
                 close: true
             })
         ));
+    }
+
+    #[test]
+    fn test_gesture_drag_scroll_x_emits_scroll_x_and_end() {
+        let mut rec = GestureRecognizer::new(2.0);
+        let mut out = Vec::new();
+        let node = GestureNodeId(42);
+
+        // Horizontal drag with GestureDrag::ScrollX(node) and scroll_x: None.
+        rec.down(
+            0,
+            100.0,
+            200.0,
+            1_000,
+            GestureTarget {
+                drag: GestureDrag::ScrollX(node),
+                ..GestureTarget::default()
+            },
+        );
+        rec.moved(0, 140.0, 202.0, 10_000_000, &mut out);
+        rec.up(0, 160.0, 202.0, 20_000_000, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Gesture::ScrollX { node, dx_px: 24.0 },
+                Gesture::ScrollX { node, dx_px: 20.0 },
+                Gesture::ScrollXEnd { node },
+            ]
+        );
+
+        // Vertical drag on a horizontal-only GestureDrag::ScrollX target stays dead.
+        out.clear();
+        rec.down(
+            1,
+            100.0,
+            200.0,
+            30_000_000,
+            GestureTarget {
+                drag: GestureDrag::ScrollX(node),
+                ..GestureTarget::default()
+            },
+        );
+        rec.moved(1, 102.0, 250.0, 40_000_000, &mut out);
+        rec.up(1, 102.0, 270.0, 50_000_000, &mut out);
+        assert!(out.is_empty());
     }
 }

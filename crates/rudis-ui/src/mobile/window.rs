@@ -398,7 +398,11 @@ impl<I: WindowItem> Window<I> {
         for w in &mut self.laid {
             *w = 0;
         }
-        self.resident.clear();
+        for i in self.resident.drain(..) {
+            if let Some(item) = self.items.get_mut(i) {
+                item.release_layout();
+            }
+        }
         self.pending = None;
         self.lo = anchor;
         self.hi = anchor;
@@ -800,5 +804,36 @@ mod tests {
         assert!(win.item(evicted_idx).has_layout);
         assert_eq!(win.top(evicted_idx), old_top);
         assert_eq!(win.height(evicted_idx), old_h);
+    }
+
+    #[test]
+    fn test_set_width_releases_previously_resident_layouts() {
+        let mut ts = TextSystem::without_fallback();
+        let items: Vec<TestItem> = (0..20).map(|_| TestItem::new(100)).collect();
+        let mut win = Window::new(items);
+        win.set_width(&mut ts, 800, 0);
+        win.ensure_end(&mut ts);
+        assert_eq!(win.resident_count(), 20);
+        for i in 0..20 {
+            assert!(win.item(i).has_layout);
+            assert_eq!(win.item(i).releases, 0);
+        }
+
+        // Rotating Portrait -> Landscape changes width; previously resident
+        // layouts must be released instead of leaked in RAM.
+        assert!(win.set_width(&mut ts, 1200, 5));
+        assert_eq!(win.resident_count(), 1);
+        for i in 0..20 {
+            assert_eq!(
+                win.item(i).releases,
+                1,
+                "item {i} must have release_layout called on width change"
+            );
+            if i == 5 {
+                assert!(win.item(i).has_layout);
+            } else {
+                assert!(!win.item(i).has_layout);
+            }
+        }
     }
 }
