@@ -656,8 +656,10 @@ mod macos_tests {
     #[test]
     fn macos_open_capture_session_rejects_invalid_sources() {
         let invalid_cases = [
+            ("macos:display:999999", ScreenSourceKind::Monitor),
             ("mac:display:999999", ScreenSourceKind::Monitor),
             ("", ScreenSourceKind::Monitor),
+            ("macos:window:999999", ScreenSourceKind::Window),
         ];
 
         for (source_id, source_kind) in invalid_cases {

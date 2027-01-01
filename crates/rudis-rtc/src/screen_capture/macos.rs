@@ -964,6 +964,14 @@ mod imp {
         content: &SCShareableContent,
         source_id: &str,
     ) -> Result<Retained<SCDisplay>, MediaEngineError> {
+        let target_id = source_id
+            .strip_prefix("macos:display:")
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| {
+                MediaEngineError::InvalidArgument(format!(
+                    "Некорректный идентификатор дисплея: {source_id}"
+                ))
+            })?;
         let displays = unsafe { content.displays() };
         let count = displays.count();
         if count == 0 {
@@ -971,18 +979,29 @@ mod imp {
                 "Не найден доступный дисплей для захвата".to_string(),
             ));
         }
-        if let Some(id_str) = source_id.strip_prefix("macos:display:")
-            && let Ok(target_id) = id_str.parse::<u32>()
-        {
-            for idx in 0..count {
-                let display = displays.objectAtIndex(idx);
-                if unsafe { display.displayID() } == target_id {
-                    return Ok(display);
-                }
+        for idx in 0..count {
+            let display = displays.objectAtIndex(idx);
+            if unsafe { display.displayID() } == target_id {
+                return Ok(display);
             }
-            return Err(MediaEngineError::Unavailable(format!(
-                "Выбранный дисплей ({source_id}) не найден"
-            )));
+        }
+        Err(MediaEngineError::Unavailable(format!(
+            "Выбранный дисплей ({source_id}) не найден"
+        )))
+    }
+
+    fn find_audio_anchor_display(
+        content: &SCShareableContent,
+        source_id: &str,
+    ) -> Result<Retained<SCDisplay>, MediaEngineError> {
+        if source_id.starts_with("macos:display:") {
+            return find_target_display(content, source_id);
+        }
+        let displays = unsafe { content.displays() };
+        if displays.count() == 0 {
+            return Err(MediaEngineError::Unavailable(
+                "Не найден доступный дисплей для захвата звука".to_string(),
+            ));
         }
         Ok(displays.objectAtIndex(0))
     }
@@ -1044,6 +1063,7 @@ mod imp {
         content: &SCShareableContent,
         filter_kind: ScStreamFilterKind,
         source_id: &str,
+        is_audio_helper: bool,
     ) -> Result<(Retained<SCContentFilter>, (u32, u32)), MediaEngineError> {
         match filter_kind {
             ScStreamFilterKind::DesktopIndependentWindow => {
@@ -1062,7 +1082,11 @@ mod imp {
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayExcludingRudis => {
-                let display = find_target_display(content, source_id)?;
+                let display = if is_audio_helper {
+                    find_audio_anchor_display(content, source_id)?
+                } else {
+                    find_target_display(content, source_id)?
+                };
                 let size = (
                     u32::try_from(unsafe { display.width() }).unwrap_or(0),
                     u32::try_from(unsafe { display.height() }).unwrap_or(0),
@@ -1078,7 +1102,7 @@ mod imp {
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayIncludingApp { pid } => {
-                let display = find_target_display(content, source_id)?;
+                let display = find_audio_anchor_display(content, source_id)?;
                 let Some(app) = find_running_app(content, pid) else {
                     return Err(MediaEngineError::Unavailable(
                         "Не найдено запущенное приложение для захвата звука".to_string(),
@@ -1221,7 +1245,7 @@ mod imp {
         state: &Arc<SharedCaptureState>,
     ) -> Option<ActiveScStream> {
         let result =
-            build_content_filter(content, spec.filter, source_id).and_then(|(filter, _)| {
+            build_content_filter(content, spec.filter, source_id, true).and_then(|(filter, _)| {
                 let cfg = build_stream_configuration(spec, (2, 2), res, fps, selectors_ok);
                 start_sc_stream(
                     &filter,
@@ -1277,8 +1301,12 @@ mod imp {
             .map_err(MediaEngineError::Unavailable)?;
 
             let content = fetch_shareable_content()?;
-            let (video_filter, source_size) =
-                build_content_filter(&content, topology.video_stream.filter, &config.source_id)?;
+            let (video_filter, source_size) = build_content_filter(
+                &content,
+                topology.video_stream.filter,
+                &config.source_id,
+                false,
+            )?;
             let video_cfg = build_stream_configuration(
                 topology.video_stream,
                 source_size,
