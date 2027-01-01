@@ -707,6 +707,57 @@ fn process_and_publish_capture_frame(
     );
 }
 
+#[cfg(test)]
+static TIMED_OUT_REAPER_JOINED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn reap_timed_out_audio_thread(handle: JoinHandle<()>, label: &'static str) {
+    let reap = move || {
+        let _ = handle.join();
+        #[cfg(test)]
+        TIMED_OUT_REAPER_JOINED_COUNT.fetch_add(1, Ordering::AcqRel);
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(reap);
+    } else if let Err(err) = thread::Builder::new()
+        .name(format!("rudis-reap-{label}"))
+        .spawn(reap)
+    {
+        tracing::warn!("failed to spawn reaper for timed-out audio {label} thread: {err}");
+    }
+}
+
+fn await_audio_thread_ready(
+    ready_rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    handle: JoinHandle<()>,
+    stop_flag: &AtomicBool,
+    primary_wake: &AudioWakeSignal,
+    secondary_wake: Option<&AudioWakeSignal>,
+    timeout: Duration,
+    label: &'static str,
+) -> Result<JoinHandle<()>, String> {
+    match ready_rx.recv_timeout(timeout) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            stop_flag.store(true, Ordering::Release);
+            primary_wake.notify_blocking();
+            if let Some(wake) = secondary_wake {
+                wake.notify_blocking();
+            }
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Release);
+            primary_wake.notify_blocking();
+            if let Some(wake) = secondary_wake {
+                wake.notify_blocking();
+            }
+            reap_timed_out_audio_thread(handle, label);
+            Err(format!("timed out waiting for audio {label} stream READY"))
+        }
+    }
+}
+
 pub(super) struct AudioThreadControl {
     pub(super) stop_flag: Arc<AtomicBool>,
     pub(super) activate_flag: Arc<AtomicBool>,
@@ -823,20 +874,15 @@ pub(super) fn spawn_audio_capture_thread(
         })
         .map_err(|err| format!("failed to spawn audio capture thread: {err}"))?;
 
-    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
-        Ok(Ok(())) => Ok(handle),
-        Ok(Err(err)) => {
-            stop_flag.store(true, Ordering::Release);
-            capture_wake.notify_blocking();
-            let _ = handle.join();
-            Err(err)
-        }
-        Err(_) => {
-            stop_flag.store(true, Ordering::Release);
-            capture_wake.notify_blocking();
-            Err("timed out waiting for audio capture stream READY".to_string())
-        }
-    }
+    await_audio_thread_ready(
+        ready_rx,
+        handle,
+        &stop_flag,
+        &capture_wake,
+        None,
+        STREAM_READY_TIMEOUT,
+        "capture",
+    )
 }
 
 fn drain_queue_into_accum(
@@ -1004,22 +1050,15 @@ pub(super) fn spawn_audio_playout_thread(
         })
         .map_err(|err| format!("failed to spawn audio playout thread: {err}"))?;
 
-    match ready_rx.recv_timeout(STREAM_READY_TIMEOUT) {
-        Ok(Ok(())) => Ok(handle),
-        Ok(Err(err)) => {
-            stop_flag.store(true, Ordering::Release);
-            output_space_wake.notify_blocking();
-            rx_wake_for_err.notify_blocking();
-            let _ = handle.join();
-            Err(err)
-        }
-        Err(_) => {
-            stop_flag.store(true, Ordering::Release);
-            output_space_wake.notify_blocking();
-            rx_wake_for_err.notify_blocking();
-            Err("timed out waiting for audio playout stream READY".to_string())
-        }
-    }
+    await_audio_thread_ready(
+        ready_rx,
+        handle,
+        &stop_flag,
+        &output_space_wake,
+        Some(&rx_wake_for_err),
+        STREAM_READY_TIMEOUT,
+        "playout",
+    )
 }
 
 pub(super) async fn open_initial_playout_thread(
@@ -1380,19 +1419,25 @@ mod tests {
             let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<u64>();
             let mut tracker = AudioSwitchTracker::default();
 
-            // Simulate a slow blocking audio switch (300 ms) spawned onto tokio's blocking pool.
+            // Simulate a slow blocking audio switch gated on a channel so the test does not
+            // depend on wall-clock timing on loaded CI runners.
+            let (switch_started_tx, switch_started_rx) = std::sync::mpsc::channel::<()>();
+            let (switch_release_tx, switch_release_rx) = std::sync::mpsc::channel::<()>();
             let (switch_gen, stop_flag, _activate_flag, wake) =
                 tracker.start(Some("slow-dev".to_string()));
             let sw_tx = switch_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                thread::sleep(Duration::from_millis(300));
+            let switch_task = tokio::task::spawn_blocking(move || {
+                let _ = switch_started_tx.send(());
+                let _ = switch_release_rx.recv_timeout(Duration::from_secs(5));
                 let _ = sw_tx.send(switch_gen);
             });
+            switch_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocking audio switch task started");
 
             cmd_tx.send("SetMicMuted").expect("send mute");
             cmd_tx.send("Leave").expect("send leave");
 
-            let started = Instant::now();
             let mut handled = Vec::new();
             loop {
                 tokio::select! {
@@ -1411,14 +1456,15 @@ mod tests {
             }
             assert_eq!(handled, vec!["SetMicMuted", "Leave"]);
             assert!(
-                started.elapsed() < Duration::from_millis(100),
-                "SetMicMuted/Leave must not be blocked by slow switch open (elapsed {:?})",
-                started.elapsed()
+                switch_rx.try_recv().is_err(),
+                "SetMicMuted/Leave must complete before the slow blocking audio switch finishes"
             );
             assert!(
                 stop_flag.load(Ordering::Acquire),
                 "Leave must cancel in-flight audio switch"
             );
+            let _ = switch_release_tx.send(());
+            let _ = switch_task.await;
         });
     }
 
@@ -2155,5 +2201,79 @@ mod tests {
             vad_fade[0] > vad_fade[FRAME_SAMPLES_10MS - 1] && vad_fade[FRAME_SAMPLES_10MS - 1] > 0,
             "normal VAD close should smoothly fade out rather than hard-cut"
         );
+    }
+
+    #[test]
+    fn timed_out_audio_stream_open_reaps_thread_via_spawn_blocking() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            for label in ["capture", "playout"] {
+                let before = TIMED_OUT_REAPER_JOINED_COUNT.load(Ordering::Acquire);
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+                let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let primary_wake = Arc::new(AudioWakeSignal::new());
+                let secondary_wake = (label == "playout").then(|| Arc::new(AudioWakeSignal::new()));
+                let saw_stop = Arc::new(AtomicBool::new(false));
+                let exited = Arc::new(AtomicBool::new(false));
+
+                let stop_for_thread = Arc::clone(&stop_flag);
+                let saw_stop_for_thread = Arc::clone(&saw_stop);
+                let exited_for_thread = Arc::clone(&exited);
+                let handle = thread::Builder::new()
+                    .name(format!("rudis-test-blocking-{label}-open"))
+                    .spawn(move || {
+                        let _ = unblock_rx.recv_timeout(Duration::from_secs(5));
+                        let _ = ready_tx.send(Ok(()));
+                        if stop_for_thread.load(Ordering::Acquire) {
+                            saw_stop_for_thread.store(true, Ordering::Release);
+                        }
+                        exited_for_thread.store(true, Ordering::Release);
+                    })
+                    .expect("spawn blocking opener test thread");
+
+                let res = await_audio_thread_ready(
+                    ready_rx,
+                    handle,
+                    &stop_flag,
+                    &primary_wake,
+                    secondary_wake.as_deref(),
+                    Duration::from_millis(30),
+                    label,
+                );
+                assert_eq!(
+                    res.expect_err("blocking opener must time out"),
+                    format!("timed out waiting for audio {label} stream READY")
+                );
+                assert!(
+                    stop_flag.load(Ordering::Acquire),
+                    "timeout must set stop_flag so late opener exits immediately"
+                );
+
+                // Release the blocked opener and verify the spawn_blocking reaper joins it.
+                unblock_tx.send(()).expect("unblock opener thread");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while TIMED_OUT_REAPER_JOINED_COUNT.load(Ordering::Acquire) <= before {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for spawn_blocking reaper to join {label} thread"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    exited.load(Ordering::Acquire),
+                    "reaped {label} thread must have finished executing"
+                );
+                assert!(
+                    saw_stop.load(Ordering::Acquire),
+                    "reaped {label} thread must observe stop_flag after unblock"
+                );
+            }
+        });
     }
 }

@@ -1,0 +1,13 @@
+mod avatars_and_gif_chat;
+mod call_settings;
+mod chat_screen;
+mod cross_os_scales_and_chat_scroll;
+mod cross_os_user_journeys;
+mod evo_cross_os_picker_and_banner_e2e;
+mod gif_preview_recovery;
+mod picker_scroll;
+mod stage2_hotkeys_ui;
+mod stage2_picker_ui;
+mod stage2_screenshare_ui;
+mod update_modal;
+mod widgets_auth;

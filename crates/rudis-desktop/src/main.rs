@@ -28,7 +28,7 @@ use platform_bridges::{
     collect_completed_attachment_saves, create_media_engine, poll_video_frames_timed,
     register_pending_save,
 };
-use rudis_core::ui_contract::CoreCommand;
+use rudis_core::ui_contract::{AuthPhase, CoreCommand};
 use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
@@ -38,7 +38,7 @@ use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSys
 use rudis_ui::settings_hotkeys_tab::effective_hotkeys;
 use rudis_ui::{
     ElementState as UiElementState, FilePickMode, Modifiers, MouseButtonKind, UiAction, UiApp,
-    UiCursor, UiInputEvent, Viewport,
+    UiCursor, UiInputEvent, UpdateModalState, Viewport,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -48,7 +48,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use update_bridge::{
     CloseAction, DesktopConfig, DesktopLaunchMode, PlatformUpdateInstaller, decide_close_action,
-    parse_cli_args, should_ignore_tray_quit,
+    decide_window_close_action, parse_cli_args, should_ignore_tray_quit,
 };
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
@@ -64,6 +64,41 @@ const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const DROP_NO_ACTIVE_CHAT_ERROR: &str = "Выберите чат, чтобы отправить файл";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileDropDecision {
+    Accept(Uuid),
+    RejectNoActiveChat(&'static str),
+    Ignore,
+}
+
+fn classify_file_drop(can_accept: bool, active_chat_id: Option<Uuid>) -> FileDropDecision {
+    match (can_accept, active_chat_id) {
+        (true, Some(chat_id)) => FileDropDecision::Accept(chat_id),
+        (true, None) => FileDropDecision::RejectNoActiveChat(DROP_NO_ACTIVE_CHAT_ERROR),
+        (false, _) => FileDropDecision::Ignore,
+    }
+}
+
+fn copy_attachment_to_dest(
+    storage: &impl StateStorage,
+    rel_path: &str,
+    dest_path: &Path,
+) -> Result<(), String> {
+    let bytes = storage
+        .read_file(rel_path)
+        .map_err(|err| format!("Не удалось прочитать вложение из локального кэша: {err}"))?
+        .ok_or_else(|| {
+            "Не удалось сохранить вложение: файл отсутствует в локальном кэше".to_string()
+        })?;
+    rudis_platform::atomic_write(dest_path, &bytes).map_err(|err| {
+        format!(
+            "Не удалось сохранить вложение в {}: {err}",
+            dest_path.display()
+        )
+    })
+}
 
 /// Inputs driving the `winit` event loop [`ControlFlow`] policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,6 +193,58 @@ fn control_flow_inputs_for_state(
         next_cursor_tick: cursor_tick,
         next_timer: None,
         smoke_deadline,
+    }
+}
+
+/// Strategy for hiding the desktop window when minimizing to the system tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayHideStrategy {
+    /// Hide the existing native window (`set_visible(false)`): works on X11, Windows, macOS.
+    HideWindow,
+    /// Drop the native window and GL runtime (`runtime = None`) and recreate on restore:
+    /// required on Wayland where `winit`'s `set_visible(false)` is a no-op.
+    DropWindow,
+}
+
+fn tray_hide_strategy(is_wayland: bool) -> TrayHideStrategy {
+    if is_wayland {
+        TrayHideStrategy::DropWindow
+    } else {
+        TrayHideStrategy::HideWindow
+    }
+}
+
+fn is_wayland_event_loop(event_loop: &ActiveEventLoop) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event_loop;
+        false
+    }
+}
+
+/// Returns `true` when `ApplicationHandler::resumed` should bootstrap a new window.
+fn should_create_window_on_resume(has_runtime: bool, hidden_to_tray: bool) -> bool {
+    !has_runtime && !hidden_to_tray
+}
+
+/// Action to perform when restoring the window from the system tray (`TrayCommand::ShowWindow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayRestoreAction {
+    /// Reveal and focus the existing hidden native window.
+    RevealExisting,
+    /// Recreate the dropped window and GL runtime (Wayland).
+    RecreateWindow,
+}
+
+fn decide_tray_restore_action(has_runtime: bool) -> TrayRestoreAction {
+    if has_runtime {
+        TrayRestoreAction::RevealExisting
+    } else {
+        TrayRestoreAction::RecreateWindow
     }
 }
 
@@ -263,6 +350,44 @@ fn spawn_shutdown_signal_listener(
         cancel_tx: Some(cancel_tx),
         handle: Some(handle),
     })
+}
+
+fn hotkey_command_label(cmd: &CoreCommand) -> &'static str {
+    match cmd {
+        CoreCommand::ForcePttRelease => "ForcePttRelease",
+        CoreCommand::SetPttActive(false) => "SetPttActive(false)",
+        CoreCommand::SetPttActive(true) => "SetPttActive(true)",
+        CoreCommand::SetMuted(_) => "SetMuted",
+        CoreCommand::SetDeafened(_) => "SetDeafened",
+        CoreCommand::UpdateGlobalHotkeyStatus { .. } => "UpdateGlobalHotkeyStatus",
+        _ => "Other",
+    }
+}
+
+fn dispatch_hotkey_command<F>(cmd: CoreCommand, send: F) -> bool
+where
+    F: FnOnce(CoreCommand) -> bool,
+{
+    let label = hotkey_command_label(&cmd);
+    let is_ptt_release = matches!(
+        cmd,
+        CoreCommand::ForcePttRelease | CoreCommand::SetPttActive(false)
+    );
+    let sent = send(cmd);
+    if !sent {
+        if is_ptt_release {
+            tracing::warn!(
+                command = label,
+                "failed to deliver critical PTT release command to core runtime; channel closed"
+            );
+        } else {
+            tracing::warn!(
+                command = label,
+                "failed to deliver hotkey command to core runtime; channel closed"
+            );
+        }
+    }
+    sent
 }
 
 fn map_ui_cursor(cursor: UiCursor) -> CursorIcon {
@@ -464,7 +589,7 @@ impl RudisDesktopApp {
 
     fn sync_hotkey_pause(&mut self) {
         if let Some(cmd) = self.hotkeys.set_paused(self.ui.is_capturing_hotkey()) {
-            let _ = self.core.send_command(cmd);
+            dispatch_hotkey_command(cmd, |c| self.core.send_command(c));
         }
     }
 
@@ -488,13 +613,15 @@ impl RudisDesktopApp {
             .hotkeys
             .poll_commands(muted, deafened, text_input_focused)
         {
-            let _ = self.core.send_command(cmd);
+            dispatch_hotkey_command(cmd, |c| self.core.send_command(c));
         }
     }
 
     fn flush_completed_attachment_saves(&mut self, snapshot: &rudis_core::AppStateSnapshot) {
+        let current_user_id = snapshot.me.as_ref().map(|u| u.id);
         let ready_to_copy = collect_completed_attachment_saves(
             &mut self.pending_saves,
+            current_user_id,
             &snapshot.attachment_states,
         );
         for (_, rel_path, dest_path) in ready_to_copy {
@@ -504,13 +631,23 @@ impl RudisDesktopApp {
 
     fn spawn_copy_attachment_to_dest(&self, rel_path: String, dest_path: PathBuf) {
         let storage = PlatformStateStorage::new(self.storage_root.clone());
-        let _ = thread::Builder::new()
+        let error_tx = self.file_pick_error_tx.clone();
+        let proxy = self.proxy.clone();
+        let spawn_result = thread::Builder::new()
             .name("rudis-save-copy".to_string())
             .spawn(move || {
-                if let Ok(Some(bytes)) = storage.read_file(&rel_path) {
-                    let _ = rudis_platform::atomic_write(&dest_path, &bytes);
+                if let Err(message) = copy_attachment_to_dest(&storage, &rel_path, &dest_path) {
+                    tracing::warn!(error = %message, "attachment save copy failed");
+                    let _ = error_tx.send(message);
+                    let _ = proxy.send_event(DesktopUserEvent::CoreWake);
                 }
             });
+        if let Err(err) = spawn_result {
+            let message = format!("Не удалось запустить сохранение вложения: {err}");
+            tracing::warn!(error = %message, "attachment save copy thread spawn failed");
+            let _ = self.file_pick_error_tx.send(message);
+            let _ = self.proxy.send_event(DesktopUserEvent::CoreWake);
+        }
     }
 
     fn dispatch_ui_event(&mut self, event_loop: &ActiveEventLoop, event: UiInputEvent) {
@@ -567,7 +704,9 @@ impl RudisDesktopApp {
                     self.minimize_to_tray_or_exit(event_loop);
                 }
                 UiAction::Quit => {
-                    self.persist_window_state();
+                    if self.runtime.is_some() {
+                        self.persist_window_state();
+                    }
                     event_loop.exit();
                 }
                 UiAction::SetWindowFullscreen(fullscreen) => {
@@ -611,6 +750,17 @@ impl RudisDesktopApp {
         let _ = rudis_platform::save_window_state(&self.storage_root, &self.window_state);
     }
 
+    fn can_accept_file_drop_surface(&self) -> bool {
+        let snapshot = self.ui.snapshot();
+        !UpdateModalState::is_visible(&snapshot.update)
+            && snapshot.auth_phase == AuthPhase::Authenticated
+            && !self.ui.settings_modal().is_open()
+            && !self.ui.screen_share_picker().is_open()
+            && !self.ui.members_search().has_open_modal()
+            && !self.ui.chat_feed().has_blocking_overlay()
+            && !self.ui.is_call_fullscreen()
+    }
+
     fn enqueue_dropped_file(&mut self, path: PathBuf, target_chat_id: Uuid) {
         let max_attachment_bytes = self.max_attachment_bytes();
         self.drop_worker.enqueue(DropFileTask {
@@ -637,12 +787,14 @@ impl RudisDesktopApp {
     fn spawn_save_file(&self, suggested_name: String, attachment_id: Uuid) {
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
+        let user_id = self.ui.snapshot().me.as_ref().map(|u| u.id);
         if rudis_platform::native_dialog_requires_main_thread() {
             if let Some(dest_path) =
                 rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
             {
                 let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
                     attachment_id,
+                    user_id,
                     dest_path,
                 });
             }
@@ -655,6 +807,7 @@ impl RudisDesktopApp {
                     {
                         let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
                             attachment_id,
+                            user_id,
                             dest_path,
                         });
                     }
@@ -682,6 +835,75 @@ impl RudisDesktopApp {
             });
     }
 
+    fn bootstrap_window(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let runtime = match gl_runtime::bootstrap(
+            event_loop,
+            "Rudis",
+            self.config.width,
+            self.config.height,
+            self.saved_window_state.as_ref(),
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::error!("Rudis window bootstrap failed: {error}");
+                self.exit_error = Some(error);
+                event_loop.exit();
+                return false;
+            }
+        };
+
+        runtime.window.set_ime_allowed(true);
+        tracing::info!(
+            "Rudis graphics: {} ({})",
+            runtime.requested_context,
+            runtime.executor.gl_version()
+        );
+        self.runtime = Some(runtime);
+        true
+    }
+
+    fn reset_gpu_caches_for_new_context(&mut self) {
+        self.text_system.reset_atlas();
+        self.draw_list.shrink_transient_buffers();
+
+        // UiApp holds private GPU TextureId caches (avatars, chat images,
+        // thumbhashes, GIF picker thumbnails, video frames). Recreate UiApp
+        // from the live CoreRuntime snapshot so every texture re-uploads into
+        // the fresh GlExecutor, while preserving any unsent composer draft.
+        let prev_chat_id = self.ui.snapshot().selected_chat_id;
+        let prev_composer = self.ui.chat_feed().composer.value().to_string();
+        let prev_reply_to = self.ui.chat_feed().reply_to;
+        let prev_editing_message_id = self.ui.chat_feed().editing_message_id;
+
+        let snapshot = self.core.snapshot();
+        self.last_snapshot_revision = snapshot.revision;
+        let mut ui = UiApp::new();
+        ui.apply_snapshot(snapshot);
+        if ui.snapshot().selected_chat_id == prev_chat_id && prev_chat_id.is_some() {
+            if !prev_composer.is_empty() {
+                ui.chat_feed_mut().composer.set_value(prev_composer);
+            }
+            ui.chat_feed_mut().reply_to = prev_reply_to;
+            ui.chat_feed_mut().editing_message_id = prev_editing_message_id;
+        }
+        self.ui = ui;
+        self.sync_hotkey_pause();
+        self.flush_pending_ui_commands();
+    }
+
+    fn close_window_or_ignore(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_snapshot_from_core();
+        match decide_window_close_action(&self.ui.snapshot().update) {
+            CloseAction::Ignore => {}
+            CloseAction::Exit | CloseAction::MinimizeToTray => {
+                if self.runtime.is_some() {
+                    self.persist_window_state();
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
     fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_snapshot_from_core();
         let snapshot = self.ui.snapshot();
@@ -695,22 +917,34 @@ impl RudisDesktopApp {
             CloseAction::Ignore => {}
             CloseAction::MinimizeToTray => {
                 self.ui.exit_call_fullscreen();
-                if let Some(runtime) = self.runtime.as_ref() {
-                    runtime.window.set_fullscreen(false);
-                    if let Some(native) = runtime.window.native() {
-                        native.set_visible(false);
-                        // On Wayland winit's set_visible(false) is a no-op; minimize so the window
-                        // leaves the screen instead of freezing in place while hidden_to_tray is set.
-                        #[cfg(target_os = "linux")]
-                        native.set_minimized(true);
+                self.persist_window_state();
+                self.saved_window_state = Some(self.window_state.clone());
+                match tray_hide_strategy(is_wayland_event_loop(event_loop)) {
+                    TrayHideStrategy::DropWindow => {
+                        self.runtime = None;
+                        self.draw_list.shrink_transient_buffers();
+                        rudis_platform::trim_allocator();
+                    }
+                    TrayHideStrategy::HideWindow => {
+                        if let Some(runtime) = self.runtime.as_ref() {
+                            runtime.window.set_fullscreen(false);
+                            if let Some(native) = runtime.window.native() {
+                                native.set_visible(false);
+                            }
+                        }
                     }
                 }
                 self.last_fullscreen = false;
+                self.last_cursor = UiCursor::Default;
+                self.cursor_physical = None;
                 self.hidden_to_tray = true;
                 self.window_focused = false;
                 self.dispatch_ui_event(event_loop, UiInputEvent::FocusChanged(false));
             }
             CloseAction::Exit => {
+                if self.runtime.is_some() {
+                    self.persist_window_state();
+                }
                 event_loop.exit();
             }
         }
@@ -719,13 +953,15 @@ impl RudisDesktopApp {
     fn drain_tray_commands(&mut self, event_loop: &ActiveEventLoop) -> bool {
         while let Some(cmd) = self.tray.as_ref().and_then(TrayHandle::poll_command) {
             match cmd {
-                TrayCommand::ShowWindow => self.restore_from_tray(),
+                TrayCommand::ShowWindow => self.restore_from_tray(event_loop),
                 TrayCommand::Quit => {
                     self.sync_snapshot_from_core();
                     if should_ignore_tray_quit(&self.ui.snapshot().update) {
                         continue;
                     }
-                    self.persist_window_state();
+                    if self.runtime.is_some() {
+                        self.persist_window_state();
+                    }
                     event_loop.exit();
                     return true;
                 }
@@ -734,20 +970,43 @@ impl RudisDesktopApp {
         false
     }
 
-    fn restore_from_tray(&mut self) {
-        self.hidden_to_tray = false;
-        if let Some(runtime) = self.runtime.as_ref() {
-            if let Some(native) = runtime.window.native() {
-                native.set_visible(true);
-                native.set_minimized(false);
-                // Best-effort focus on Wayland (compositors may ignore focus_window without an
-                // xdg-activation token, so also hint user attention).
-                native.focus_window();
-                native.request_user_attention(Some(UserAttentionType::Informational));
+    fn restore_from_tray(&mut self, event_loop: &ActiveEventLoop) {
+        match decide_tray_restore_action(self.runtime.is_some()) {
+            TrayRestoreAction::RecreateWindow => {
+                self.reset_gpu_caches_for_new_context();
+                if !self.bootstrap_window(event_loop) {
+                    return;
+                }
+                self.hidden_to_tray = false;
+                let should_maximize = self
+                    .saved_window_state
+                    .as_ref()
+                    .is_some_and(|state| state.maximized);
+                if let Some(runtime) = self.runtime.as_ref() {
+                    if let Some(native) = runtime.window.native() {
+                        native.set_visible(true);
+                        if should_maximize {
+                            native.set_maximized(true);
+                        }
+                        native.focus_window();
+                        native.request_user_attention(Some(UserAttentionType::Informational));
+                    }
+                    runtime.window.request_redraw();
+                }
+                self.redraw_needed = true;
             }
-            runtime.window.request_redraw();
+            TrayRestoreAction::RevealExisting => {
+                self.hidden_to_tray = false;
+                if let Some(runtime) = self.runtime.as_ref() {
+                    if let Some(native) = runtime.window.native() {
+                        native.set_visible(true);
+                        native.focus_window();
+                    }
+                    runtime.window.request_redraw();
+                }
+                self.redraw_needed = true;
+            }
         }
-        self.redraw_needed = true;
     }
 
     fn active_video_streaming(&self) -> bool {
@@ -819,31 +1078,12 @@ impl RudisDesktopApp {
 
 impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.runtime.is_some() {
+        if !should_create_window_on_resume(self.runtime.is_some(), self.hidden_to_tray) {
             return;
         }
-        let runtime = match gl_runtime::bootstrap(
-            event_loop,
-            "Rudis",
-            self.config.width,
-            self.config.height,
-            self.saved_window_state.as_ref(),
-        ) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                self.exit_error = Some(error);
-                event_loop.exit();
-                return;
-            }
-        };
-
-        runtime.window.set_ime_allowed(true);
-        tracing::info!(
-            "Rudis graphics: {} ({})",
-            runtime.requested_context,
-            runtime.executor.gl_version()
-        );
-        self.runtime = Some(runtime);
+        if !self.bootstrap_window(event_loop) {
+            return;
+        }
 
         if self.tray.is_none() {
             let tray_proxy = self.proxy.clone();
@@ -882,13 +1122,17 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopUserEvent) {
         match event {
             DesktopUserEvent::RestartForUpdate(prepared) => {
-                self.persist_window_state();
+                if self.runtime.is_some() {
+                    self.persist_window_state();
+                }
                 self.pending_update = Some(prepared);
                 event_loop.exit();
             }
             DesktopUserEvent::Shutdown => {
                 // Guaranteed clean exit on SIGTERM/SIGINT regardless of minimize_to_tray.
-                self.persist_window_state();
+                if self.runtime.is_some() {
+                    self.persist_window_state();
+                }
                 event_loop.exit();
             }
             DesktopUserEvent::CoreWake => {
@@ -947,12 +1191,25 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             DesktopUserEvent::SaveFileChosen {
                 attachment_id,
+                user_id,
                 dest_path,
             } => {
-                let current_state = self.ui.snapshot().attachment_states.get(&attachment_id);
+                let snapshot = self.ui.snapshot();
+                let current_user_id = snapshot.me.as_ref().map(|u| u.id);
+                if user_id.is_none() || current_user_id != user_id {
+                    tracing::debug!(
+                        ?attachment_id,
+                        ?user_id,
+                        ?current_user_id,
+                        "ignoring stale SaveFileChosen after logout or account switch"
+                    );
+                    return;
+                }
+                let current_state = snapshot.attachment_states.get(&attachment_id);
                 match register_pending_save(
                     &mut self.pending_saves,
                     attachment_id,
+                    current_user_id,
                     dest_path,
                     current_state,
                 ) {
@@ -981,8 +1238,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.persist_window_state();
-                self.minimize_to_tray_or_exit(event_loop);
+                self.close_window_or_ignore(event_loop);
             }
             WindowEvent::Moved(pos) => {
                 if !self.last_fullscreen
@@ -1030,10 +1286,30 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.dispatch_ui_event(event_loop, UiInputEvent::FileDragCancel);
-                if self.ui.can_accept_file_drop()
-                    && let Some(target_chat_id) = self.ui.snapshot().selected_chat_id
-                {
-                    self.enqueue_dropped_file(path, target_chat_id);
+                let active_chat_id = self.ui.snapshot().selected_chat_id;
+                match classify_file_drop(self.can_accept_file_drop_surface(), active_chat_id) {
+                    FileDropDecision::Accept(target_chat_id) => {
+                        self.enqueue_dropped_file(path, target_chat_id);
+                    }
+                    FileDropDecision::RejectNoActiveChat(message) => {
+                        tracing::info!(
+                            path = %path.display(),
+                            "file drop rejected: no active chat selected"
+                        );
+                        self.ui.set_local_error(message);
+                        self.redraw_needed = true;
+                        if !self.hidden_to_tray
+                            && let Some(runtime) = self.runtime.as_ref()
+                        {
+                            runtime.window.request_redraw();
+                        }
+                    }
+                    FileDropDecision::Ignore => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "file drop ignored: UI cannot accept drops right now"
+                        );
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -1048,7 +1324,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::Focused(focused) => {
                 if focused && self.hidden_to_tray {
-                    self.restore_from_tray();
+                    self.restore_from_tray(event_loop);
                 }
                 self.window_focused = focused;
                 self.dispatch_ui_event(event_loop, UiInputEvent::FocusChanged(focused));

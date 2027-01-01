@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rudis_core::ui_contract::{
-    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand,
+    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand, WsConnectionState,
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
@@ -70,6 +70,16 @@ const MESSAGE_GAP_GROUPED_DP: f32 = 3.0;
 const MESSAGE_GAP_NEW_GROUP_DP: f32 = 14.0;
 const OVERSCAN_DP: f32 = 220.0;
 const UI_TEX_BASE: u32 = 0x4000_0000;
+const FALLBACK_RECENT_IMAGE_PREVIEW_LIMIT: usize = 12;
+const MAX_VISIBLE_IMAGE_PREVIEW_WINDOW: usize = 24;
+const MAX_MISSING_PREVIEW_ATTEMPTS_PER_VIEW: u8 = 2;
+const MAX_STATIC_GIF_PROMOTE_ATTEMPTS_PER_VIEW: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingPreviewReq {
+    Missing,
+    PromoteStatic,
+}
 
 /// Side-effect outcomes emitted by [`ChatFeedState`] for [`crate::UiApp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,12 +275,19 @@ pub struct ChatFeedState {
     gif_anims: HashMap<Uuid, GifAnimState>,
     visible_animated_gifs: HashSet<Uuid>,
     pending_free_textures: Vec<TextureId>,
-    requested_attachments: HashSet<Uuid>,
+    requested_attachments: HashMap<Uuid, PendingPreviewReq>,
+    seen_loading_attachments: HashSet<Uuid>,
+    attachment_load_attempts: HashMap<Uuid, u8>,
+    acknowledged_failed_attachments: HashSet<Uuid>,
+    last_viewport_attachments: HashSet<Uuid>,
+    last_ws_state: Option<WsConnectionState>,
+    last_scale: f32,
     requested_preview_urls: HashSet<String>,
     in_flight_uploads: usize,
     last_seen_pending_uploads: usize,
     last_status_banner: Option<String>,
     last_status_banner_seq: u64,
+    dismissed_status_banner_seq: Option<u64>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -334,15 +351,38 @@ impl ChatFeedState {
             gif_anims: HashMap::new(),
             visible_animated_gifs: HashSet::new(),
             pending_free_textures: Vec::new(),
-            requested_attachments: HashSet::new(),
+            requested_attachments: HashMap::new(),
+            seen_loading_attachments: HashSet::new(),
+            attachment_load_attempts: HashMap::new(),
+            acknowledged_failed_attachments: HashSet::new(),
+            last_viewport_attachments: HashSet::new(),
+            last_ws_state: None,
+            last_scale: 1.0,
             requested_preview_urls: HashSet::new(),
             in_flight_uploads: 0,
             last_seen_pending_uploads: 0,
             last_status_banner: None,
             last_status_banner_seq: 0,
+            dismissed_status_banner_seq: None,
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
+        }
+    }
+
+    pub(crate) fn active_status_banner<'a>(
+        &self,
+        snapshot: &'a AppStateSnapshot,
+    ) -> Option<&'a str> {
+        let text = snapshot
+            .status_banner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if self.dismissed_status_banner_seq == Some(snapshot.status_banner_seq) {
+            None
+        } else {
+            Some(text)
         }
     }
 
@@ -678,6 +718,11 @@ impl ChatFeedState {
         let prev_first_id = self.last_window_first_id;
         let prev_last_id = self.last_window_last_id;
         let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
+        let ws_reconnected = snapshot.ws_state == WsConnectionState::Connected
+            && self
+                .last_ws_state
+                .is_some_and(|prev| prev != WsConnectionState::Connected);
+        self.last_ws_state = Some(snapshot.ws_state);
         if chat_changed {
             self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
@@ -699,8 +744,15 @@ impl ChatFeedState {
             self.text_selection = None;
             self.prev_text_blocks.clear();
             self.cached_heights.clear();
+            self.y_offsets.clear();
+            self.msg_heights.clear();
             self.gif_anims.clear();
             self.visible_animated_gifs.clear();
+            self.requested_attachments.clear();
+            self.seen_loading_attachments.clear();
+            self.attachment_load_attempts.clear();
+            self.acknowledged_failed_attachments.clear();
+            self.last_viewport_attachments.clear();
             self.requested_preview_urls.clear();
             self.reclaim_all_attachment_textures();
             self.scroll.set_offset_dp(0.0, 1.0);
@@ -747,6 +799,18 @@ impl ChatFeedState {
                 self.in_flight_uploads = self.in_flight_uploads.saturating_sub(delta);
             }
             self.prune_evicted_decoded_textures(snapshot);
+            if ws_reconnected {
+                self.acknowledged_failed_attachments.clear();
+                self.attachment_load_attempts.clear();
+                self.requested_attachments.retain(|att_id, _| {
+                    matches!(
+                        snapshot.attachment_states.get(att_id),
+                        Some(AttachmentLoadState::Loading { .. })
+                    )
+                });
+                self.seen_loading_attachments
+                    .retain(|att_id| self.requested_attachments.contains_key(att_id));
+            }
             if self.requested_preview_urls.len() > 512 {
                 self.requested_preview_urls.clear();
             }
@@ -802,6 +866,11 @@ impl ChatFeedState {
         self.last_window_first_id = snapshot.messages.first().map(|m| m.id);
         self.last_window_last_id = snapshot.messages.last().map(|m| m.id);
         self.last_seen_pending_uploads = pending_len;
+        if snapshot.status_banner != self.last_status_banner
+            || snapshot.status_banner_seq != self.last_status_banner_seq
+        {
+            self.dismissed_status_banner_seq = None;
+        }
         self.last_status_banner = snapshot.status_banner.clone();
         self.last_status_banner_seq = snapshot.status_banner_seq;
         let Some(chat_id) = snapshot.selected_chat_id else {
@@ -865,26 +934,8 @@ impl ChatFeedState {
                 }
             }
         }
-        let recent_imgs = snapshot
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
-            .flat_map(|m| m.attachments.iter().rev())
-            .filter(|a| a.kind == AttachmentKind::Image && a.mime_type.starts_with("image/"))
-            .take(20);
-        for att in recent_imgs {
-            let st = snapshot.attachment_states.get(&att.id);
-            let idle = st.is_none() || st == Some(&AttachmentLoadState::Idle);
-            if idle
-                && !snapshot.decoded_images.contains_key(&att.id)
-                && self.requested_attachments.insert(att.id)
-            {
-                let attachment_id = att.id;
-                self.pending_commands
-                    .push(CoreCommand::RequestImagePreview { attachment_id });
-            }
-        }
+        self.reconcile_requested_attachments(snapshot);
+        self.enqueue_visible_image_previews(snapshot, chat_id, None);
         let mut preview_urls = Vec::new();
         for msg in snapshot
             .messages
@@ -951,12 +1002,18 @@ impl ChatFeedState {
         self.last_seen_pending_uploads = 0;
         self.last_status_banner = None;
         self.last_status_banner_seq = 0;
+        self.dismissed_status_banner_seq = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
         self.msg_heights.clear();
         self.gif_anims.clear();
         self.visible_animated_gifs.clear();
         self.requested_attachments.clear();
+        self.seen_loading_attachments.clear();
+        self.attachment_load_attempts.clear();
+        self.acknowledged_failed_attachments.clear();
+        self.last_viewport_attachments.clear();
+        self.last_ws_state = None;
         self.requested_preview_urls.clear();
         self.pending_commands.clear();
         self.scroll.set_offset_dp(0.0, 1.0);
@@ -985,8 +1042,198 @@ impl ChatFeedState {
                 false
             }
         });
-        self.gif_anims
-            .retain(|att_id, _| snapshot.decoded_images.contains_key(att_id));
+        self.gif_anims.retain(|att_id, _| {
+            snapshot
+                .decoded_images
+                .get(att_id)
+                .is_some_and(|decoded| decoded.is_animated())
+        });
+    }
+
+    fn reconcile_requested_attachments(&mut self, snapshot: &AppStateSnapshot) {
+        self.acknowledged_failed_attachments
+            .retain(|att_id| !snapshot.decoded_images.contains_key(att_id));
+
+        let mut completed = Vec::new();
+        for (&att_id, &kind) in &self.requested_attachments {
+            let st = snapshot.attachment_states.get(&att_id);
+            let dec = snapshot.decoded_images.get(&att_id);
+            if matches!(st, Some(AttachmentLoadState::Loading { .. })) {
+                self.seen_loading_attachments.insert(att_id);
+                continue;
+            }
+            match kind {
+                PendingPreviewReq::Missing => {
+                    if dec.is_some() {
+                        self.seen_loading_attachments.remove(&att_id);
+                        completed.push(att_id);
+                    } else if matches!(st, Some(AttachmentLoadState::Failed(_))) {
+                        let saw_loading = self.seen_loading_attachments.remove(&att_id);
+                        if saw_loading || !self.acknowledged_failed_attachments.contains(&att_id) {
+                            self.acknowledged_failed_attachments.insert(att_id);
+                            completed.push(att_id);
+                        }
+                    } else if self.seen_loading_attachments.remove(&att_id) {
+                        completed.push(att_id);
+                    }
+                }
+                PendingPreviewReq::PromoteStatic => {
+                    if dec.is_none()
+                        || dec.is_some_and(|d| d.is_animated())
+                        || self.seen_loading_attachments.remove(&att_id)
+                    {
+                        completed.push(att_id);
+                    }
+                }
+            }
+        }
+        for att_id in completed {
+            self.requested_attachments.remove(&att_id);
+        }
+    }
+
+    fn enqueue_visible_image_previews(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        chat_id: Uuid,
+        explicit_range: Option<std::ops::RangeInclusive<usize>>,
+    ) {
+        // Collect candidate image attachments in oldest-to-newest order so that newest
+        // visible images are cached last and retain highest LRU recency.
+        let mut candidates: Vec<&AttachmentDto> = Vec::new();
+        let range_opt = explicit_range.or_else(|| {
+            if self.layout.feed_viewport_rect.h > 0.0
+                && !self.y_offsets.is_empty()
+                && self.pending_prepend_anchor.is_none()
+                && !self.pending_scroll_to_bottom
+                && self.pending_jump_seq.is_none()
+                && self.pending_scroll_to_message.is_none()
+                && (self.y_offsets.len() == snapshot.messages.len() + 1 || !self.stick_to_bottom)
+            {
+                let msg_count = snapshot
+                    .messages
+                    .len()
+                    .min(self.y_offsets.len().saturating_sub(1));
+                if msg_count == 0 {
+                    return None;
+                }
+                let scroll_off = self.scroll.offset_dp(self.last_scale);
+                let vis_top = (scroll_off - OVERSCAN_DP).max(0.0);
+                let vis_bot = scroll_off + self.layout.feed_viewport_rect.h + OVERSCAN_DP;
+                let first_idx = self
+                    .y_offsets
+                    .partition_point(|&y| y < vis_top)
+                    .saturating_sub(1)
+                    .min(msg_count.saturating_sub(1));
+                let mut last_idx = first_idx;
+                for idx in first_idx..msg_count {
+                    if self.y_offsets.get(idx).copied().unwrap_or(f32::MAX) > vis_bot {
+                        break;
+                    }
+                    last_idx = idx;
+                }
+                Some(first_idx..=last_idx)
+            } else {
+                None
+            }
+        });
+
+        if let Some(range) = range_opt {
+            let start = *range.start();
+            let end = (*range.end()).min(snapshot.messages.len().saturating_sub(1));
+            if start <= end && !snapshot.messages.is_empty() {
+                for msg in &snapshot.messages[start..=end] {
+                    if msg.chat_id != chat_id || msg.deleted_at.is_some() {
+                        continue;
+                    }
+                    for att in &msg.attachments {
+                        if att.kind == AttachmentKind::Image && att.mime_type.starts_with("image/")
+                        {
+                            candidates.push(att);
+                        }
+                    }
+                }
+            }
+            if candidates.len() > MAX_VISIBLE_IMAGE_PREVIEW_WINDOW {
+                let drop_n = candidates.len() - MAX_VISIBLE_IMAGE_PREVIEW_WINDOW;
+                candidates.drain(..drop_n);
+            }
+        } else {
+            candidates = snapshot
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.chat_id == chat_id && m.deleted_at.is_none())
+                .flat_map(|m| m.attachments.iter().rev())
+                .filter(|a| a.kind == AttachmentKind::Image && a.mime_type.starts_with("image/"))
+                .take(FALLBACK_RECENT_IMAGE_PREVIEW_LIMIT)
+                .collect();
+            candidates.reverse();
+        }
+
+        let current_set: HashSet<Uuid> = candidates.iter().map(|a| a.id).collect();
+        for &att_id in &current_set {
+            if !self.last_viewport_attachments.contains(&att_id) {
+                self.attachment_load_attempts.remove(&att_id);
+            }
+        }
+        // Clear pending static-promotion markers for items that scrolled out of view.
+        self.requested_attachments.retain(|att_id, kind| {
+            *kind != PendingPreviewReq::PromoteStatic || current_set.contains(att_id)
+        });
+        self.last_viewport_attachments = current_set;
+
+        for att in candidates {
+            let att_id = att.id;
+            if self.requested_attachments.contains_key(&att_id) {
+                continue;
+            }
+            let st = snapshot.attachment_states.get(&att_id);
+            if matches!(st, Some(AttachmentLoadState::Loading { .. })) {
+                continue;
+            }
+            let attempts = self
+                .attachment_load_attempts
+                .get(&att_id)
+                .copied()
+                .unwrap_or(0);
+            match snapshot.decoded_images.get(&att_id) {
+                None => {
+                    if matches!(st, Some(AttachmentLoadState::Failed(_))) {
+                        if self.acknowledged_failed_attachments.contains(&att_id) {
+                            continue;
+                        }
+                        self.acknowledged_failed_attachments.insert(att_id);
+                    }
+                    if attempts >= MAX_MISSING_PREVIEW_ATTEMPTS_PER_VIEW {
+                        continue;
+                    }
+                    self.attachment_load_attempts
+                        .insert(att_id, attempts.saturating_add(1));
+                    self.requested_attachments
+                        .insert(att_id, PendingPreviewReq::Missing);
+                    self.pending_commands
+                        .push(CoreCommand::RequestImagePreview {
+                            attachment_id: att_id,
+                        });
+                }
+                Some(decoded) => {
+                    if att.mime_type.eq_ignore_ascii_case("image/gif")
+                        && !decoded.is_animated()
+                        && attempts < MAX_STATIC_GIF_PROMOTE_ATTEMPTS_PER_VIEW
+                    {
+                        self.attachment_load_attempts
+                            .insert(att_id, attempts.saturating_add(1));
+                        self.requested_attachments
+                            .insert(att_id, PendingPreviewReq::PromoteStatic);
+                        self.pending_commands
+                            .push(CoreCommand::RequestImagePreview {
+                                attachment_id: att_id,
+                            });
+                    }
+                }
+            }
+        }
     }
 
     fn oldest_message_seq(snapshot: &AppStateSnapshot, chat_id: Uuid) -> Option<i64> {
@@ -1415,6 +1662,12 @@ impl ChatFeedState {
                 } => {
                     if self
                         .layout
+                        .banner_close_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                    {
+                        self.local_error = None;
+                    } else if self
+                        .layout
                         .empty_new_dm_rect
                         .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
                     {
@@ -1822,7 +2075,7 @@ impl ChatFeedState {
                     }
                 }
 
-                // Banner close (local error / reply / edit).
+                // Banner close (local error / status banner / reply / edit).
                 if self
                     .layout
                     .banner_close_rect
@@ -1830,9 +2083,14 @@ impl ChatFeedState {
                 {
                     if self.local_error.is_some() {
                         self.local_error = None;
+                    } else if self.active_status_banner(snapshot).is_some() {
+                        self.dismissed_status_banner_seq = Some(snapshot.status_banner_seq);
                     } else {
+                        if self.editing_message_id.take().is_some() {
+                            self.composer.set_value("");
+                            self.mention_popup.clear();
+                        }
                         self.reply_to = None;
-                        self.editing_message_id = None;
                     }
                     return (actions, outcome);
                 }
@@ -2111,6 +2369,7 @@ impl ChatFeedState {
         viewport: Viewport,
     ) {
         let s = safe_scale(viewport.scale);
+        self.last_scale = s;
         let area = snap_rect(area_rect, s);
         self.prev_text_blocks = std::mem::take(&mut self.layout.text_blocks);
         self.layout = ChatFeedLayout {
@@ -2133,6 +2392,7 @@ impl ChatFeedState {
                 render_ctx.ts,
                 render_ctx.icons,
                 area,
+                self.local_error.as_deref(),
             );
             return;
         };
@@ -2152,7 +2412,9 @@ impl ChatFeedState {
             area,
         );
 
+        let status_banner = self.active_status_banner(snapshot);
         let has_banner = self.local_error.is_some()
+            || status_banner.is_some()
             || self.reply_to.is_some()
             || self.editing_message_id.is_some()
             || snapshot
@@ -2208,6 +2470,7 @@ impl ChatFeedState {
                 layout: &mut self.layout,
                 composer: &mut self.composer,
                 local_error: self.local_error.as_deref(),
+                status_banner,
                 reply_to: self.reply_to,
                 editing_message_id: self.editing_message_id,
                 attach_menu_open: self.attach_menu_open,
@@ -2427,6 +2690,7 @@ impl ChatFeedState {
         self.scroll.set_bounds(vp.h, total_h, s);
 
         // Compensate scroll offset when older messages were prepended above the previous anchor.
+        let mut prepended_prefix_len = 0usize;
         if let Some(anchor_id) = self.pending_prepend_anchor.take()
             && !self.stick_to_bottom
             && self.pending_jump_seq.is_none()
@@ -2437,6 +2701,7 @@ impl ChatFeedState {
             let prepended_h = (self.y_offsets.get(k).copied().unwrap_or(16.0) - 16.0).max(0.0);
             if prepended_h > 0.01 {
                 self.scroll.shift_offset_dp(prepended_h, s);
+                prepended_prefix_len = k;
             }
         }
 
@@ -2529,6 +2794,8 @@ impl ChatFeedState {
 
         let mut cursor_y_content = self.y_offsets.get(first_idx).copied().unwrap_or(16.0);
         let mut height_delta = 0.0f32;
+        let mut above_viewport_delta = 0.0f32;
+        let mut last_rendered_idx: Option<usize> = None;
         for (idx, msg) in snapshot.messages.iter().enumerate().skip(first_idx) {
             let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
             let grouped = is_message_grouped(prev, msg);
@@ -2568,13 +2835,37 @@ impl ChatFeedState {
                         s,
                     )
                 });
-            height_delta += measured_h - prev_h;
+            let msg_delta = measured_h - prev_h;
+            height_delta += msg_delta;
+            if idx < prepended_prefix_len
+                && self.y_offsets.get(idx).copied().unwrap_or(cursor_y_content) < scroll_off
+            {
+                above_viewport_delta += msg_delta;
+            }
             cursor_y_content += measured_h;
             self.last_rendered_messages += 1;
+            last_rendered_idx = Some(idx);
         }
-        if height_delta.abs() > 0.01 {
-            self.scroll
-                .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
+        if let (Some(chat_id), Some(last_idx)) = (snapshot.selected_chat_id, last_rendered_idx) {
+            self.enqueue_visible_image_previews(snapshot, chat_id, Some(first_idx..=last_idx));
+        }
+        let compensate_above = !self.stick_to_bottom
+            && !self.scroll.is_animating()
+            && above_viewport_delta.abs() > 0.01;
+        if height_delta.abs() > 0.01 || compensate_above {
+            if compensate_above && above_viewport_delta < 0.0 {
+                self.scroll.shift_offset_dp(above_viewport_delta, s);
+            }
+            if height_delta.abs() > 0.01 {
+                self.scroll
+                    .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
+            }
+            if compensate_above && above_viewport_delta > 0.0 {
+                self.scroll.shift_offset_dp(above_viewport_delta, s);
+            }
+            if compensate_above {
+                self.needs_extra_frame = true;
+            }
             if self.stick_to_bottom && !snapshot.has_newer_messages && height_delta > 0.01 {
                 let new_max = self.scroll.max_scroll_dp();
                 if !self.scroll.is_animating() && (new_max - scroll_off).abs() > 0.5 {
@@ -3807,5 +4098,382 @@ mod tests {
         );
         let anim = feed.gif_anims.get(&att_id).expect("gif anim must exist");
         assert_eq!(anim.frame_idx, 1);
+    }
+
+    #[test]
+    fn status_banner_displays_when_local_error_is_none_and_can_be_dismissed() {
+        let chat_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            status_banner: Some("Failed to import GIF: payload too large".to_string()),
+            status_banner_seq: 1,
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+
+        assert!(feed.local_error.is_none());
+        let active = feed.active_status_banner(&snapshot);
+        assert_eq!(active, Some("Failed to import GIF: payload too large"));
+
+        let banner = crate::chat_overlays::composer_banner_info(
+            feed.local_error.as_deref(),
+            active,
+            feed.editing_message_id,
+            feed.reply_to,
+            &snapshot,
+            chat_id,
+        );
+        let (_, text, color) = banner.expect("status banner must be returned");
+        assert_eq!(text, "Failed to import GIF: payload too large");
+        assert_eq!(color, palette::ERROR);
+
+        // Dismissing via BannerClose hides the current status_banner_seq.
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert_eq!(feed.active_status_banner(&snapshot), None);
+
+        // A new status banner with an incremented seq reappears.
+        snapshot.status_banner_seq = 2;
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(
+            feed.active_status_banner(&snapshot),
+            Some("Failed to import GIF: payload too large")
+        );
+    }
+
+    #[test]
+    fn prepend_anchor_compensates_measured_height_delta_when_scrolled_up() {
+        let chat_id = Uuid::new_v4();
+        let sender_a = Uuid::new_v4();
+        let sender_b = Uuid::new_v4();
+        let base_time = chrono::Utc::now();
+
+        let make_msg = |seq: i64, sender_id: Uuid, attachments: Vec<AttachmentDto>| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("message {seq}"),
+            attachments,
+            reactions: Vec::new(),
+            created_at: base_time + chrono::Duration::minutes(seq * 10),
+            edited_at: None,
+            deleted_at: None,
+        };
+        let make_file_att = |idx: usize| AttachmentDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            uploader_id: sender_a,
+            kind: AttachmentKind::File,
+            original_filename: format!("doc_{idx}.pdf"),
+            mime_type: "application/pdf".to_string(),
+            size_bytes: 2048,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: base_time,
+        };
+
+        let initial_messages: Vec<MessageDto> = (10..22)
+            .map(|seq| {
+                let sender = if seq % 2 == 0 { sender_a } else { sender_b };
+                make_msg(seq, sender, Vec::new())
+            })
+            .collect();
+        let anchor_id = initial_messages[0].id;
+
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: initial_messages,
+            ..AppStateSnapshot::default()
+        };
+
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        let mut list = DrawList::new();
+        let mut feed = ChatFeedState::new();
+
+        let render_frame =
+            |feed: &mut ChatFeedState,
+             snapshot: &AppStateSnapshot,
+             list: &mut DrawList,
+             ts: &mut TextSystem,
+             icons: &mut IconRasterizer,
+             avatars: &mut crate::avatar_cache::AvatarTextureCache| {
+                list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+                ts.begin_frame(list);
+                let mut ctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars,
+                };
+                feed.render(&mut ctx, snapshot, area, viewport);
+            };
+
+        // Initial render + scroll near the top of the feed (disengaging stick_to_bottom).
+        feed.sync_from_snapshot(&snapshot);
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        assert!(
+            feed.scroll.max_scroll_dp() > 40.0,
+            "initial feed must be scrollable"
+        );
+
+        feed.stick_to_bottom = false;
+        feed.pending_scroll_to_bottom = false;
+        feed.scroll.jump_to(20.0);
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+
+        let anchor_screen_before = feed.y_offsets[0] - feed.scroll.offset_dp(1.0);
+
+        // Prepend 3 older messages whose actual rendered height (4 file cards each)
+        // significantly exceeds estimate_message_height (which adds file card height once).
+        let mut prepended: Vec<MessageDto> = (7..10)
+            .map(|seq| {
+                let sender = if seq % 2 == 0 { sender_a } else { sender_b };
+                let atts = (0..4).map(make_file_att).collect();
+                make_msg(seq, sender, atts)
+            })
+            .collect();
+        let last_prepended = prepended[2].clone();
+        prepended.extend(snapshot.messages.iter().cloned());
+        snapshot.messages = prepended;
+
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.pending_prepend_anchor, Some(anchor_id));
+
+        // Frame after prepend: estimates shift scroll, then overscan renders and measures
+        // prepended messages above the viewport, triggering above_viewport_delta compensation.
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        assert!(
+            feed.needs_extra_frame,
+            "measuring prepended messages with non-zero height delta must request an extra frame"
+        );
+
+        let width_bucket = (feed.layout.feed_viewport_rect.w / 16.0).round().max(1.0) as u32;
+        let sig = message_height_sig(&last_prepended, false);
+        let measured = feed
+            .cached_heights
+            .get(&(last_prepended.id, width_bucket, false, sig))
+            .copied()
+            .expect("last prepended message must be measured and cached");
+        let estimated = estimate_message_height(&last_prepended, false);
+        assert!(
+            (measured - estimated).abs() > 40.0,
+            "test precondition: measured ({measured}) must diverge from estimate ({estimated})"
+        );
+
+        // Settlement frame: anchor screen position must match pre-prepend position with no jump.
+        feed.needs_extra_frame = false;
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        let anchor_idx = snapshot
+            .messages
+            .iter()
+            .position(|m| m.id == anchor_id)
+            .expect("anchor message must remain in snapshot");
+        let anchor_screen_after = feed.y_offsets[anchor_idx] - feed.scroll.offset_dp(1.0);
+        assert!(
+            (anchor_screen_after - anchor_screen_before).abs() < 1.0,
+            "anchor jumped after prepend height measurement: before={anchor_screen_before}, after={anchor_screen_after}"
+        );
+    }
+
+    #[test]
+    fn banner_close_cancels_edit_and_clears_composer() {
+        let chat_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+        feed.editing_message_id = Some(msg_id);
+        feed.composer.set_value("Original message being edited");
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+
+        assert_eq!(feed.editing_message_id, None);
+        assert!(
+            feed.composer.value().is_empty(),
+            "cancelling edit via banner close must clear composer text"
+        );
+    }
+
+    #[test]
+    fn banner_close_cancels_reply_without_clearing_composer_draft() {
+        let chat_id = Uuid::new_v4();
+        let reply_msg_id = Uuid::new_v4();
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+        feed.reply_to = Some(reply_msg_id);
+        feed.composer.set_value("My unsent draft");
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+
+        assert_eq!(feed.reply_to, None);
+        assert_eq!(
+            feed.composer.value(),
+            "My unsent draft",
+            "cancelling reply via banner close must preserve user draft"
+        );
+    }
+
+    #[test]
+    fn no_chat_selected_renders_local_error_banner_and_allows_dismiss() {
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: None,
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let viewport = Viewport::new(800, 600, 1.0);
+
+        // Baseline render with no local_error: banner_close_rect must be None.
+        let mut baseline_list = DrawList::new();
+        baseline_list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut baseline_list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut baseline_list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snapshot, area, viewport);
+        }
+        assert!(feed.layout.banner_close_rect.is_none());
+
+        // Set local_error (e.g. file drop rejected with no selected chat) and render.
+        feed.local_error = Some("Выберите чат, чтобы отправить файл".to_string());
+        let mut err_list = DrawList::new();
+        err_list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut err_list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut err_list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snapshot, area, viewport);
+        }
+        let close_r = feed
+            .layout
+            .banner_close_rect
+            .expect("no-chat view must render dismissible local_error banner");
+        assert!(
+            close_r.x >= area.x
+                && close_r.y >= area.y
+                && close_r.right() <= area.right()
+                && close_r.bottom() <= area.bottom(),
+            "error banner close button must lie within chat area: {close_r:?}"
+        );
+
+        // Clicking banner close dismisses local_error.
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: close_r.x + close_r.w * 0.5,
+                y_dp: close_r.y + close_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert_eq!(feed.local_error, None);
     }
 }

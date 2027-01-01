@@ -291,6 +291,7 @@ fn validate_file_prefix(prefix: &str) -> io::Result<()> {
         || prefix.contains('\\')
         || prefix.contains(':')
         || prefix.chars().any(char::is_control)
+        || is_reserved_windows_device_name(prefix)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -305,6 +306,25 @@ fn validate_file_prefix(prefix: &str) -> io::Result<()> {
             "invalid log file prefix",
         )),
     }
+}
+
+fn is_reserved_windows_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    bytes.len() == 4
+        && matches!(bytes[3], b'1'..=b'9')
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
 }
 
 fn open_log_file(path: &Path, truncate: bool) -> io::Result<File> {
@@ -582,6 +602,34 @@ mod tests {
             let err = RotatingLogWriter::open(config)
                 .expect_err(&format!("expected error for prefix {bad:?}"));
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "prefix {bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_windows_reserved_device_name_prefixes() {
+        let dir = TempLogDir::new("win-reserved-prefix");
+        for bad in [
+            "CON", "con", "NUL", "NUL ", "AUX", "PRN", "COM1", "com1", "COM9", "LPT1", "LPT9",
+            "con.txt", "con .txt", "lpt5.log",
+        ] {
+            let config = RotatingLogConfig::new(dir.path(), bad);
+            let err = RotatingLogWriter::open(config)
+                .expect_err(&format!("expected error for reserved prefix {bad:?}"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "prefix {bad:?}");
+        }
+        assert!(
+            !dir.path().exists(),
+            "log directory must not be created when prefix validation fails"
+        );
+
+        for ok in ["console", "rudis-desktop", "com10", "lpt0"] {
+            let config = RotatingLogConfig::new(dir.path(), ok);
+            let writer = RotatingLogWriter::open(config)
+                .unwrap_or_else(|err| panic!("expected valid prefix {ok:?}, got {err}"));
+            assert_eq!(
+                writer.current_log_path(),
+                dir.path().join(format!("{ok}.log"))
+            );
         }
     }
 

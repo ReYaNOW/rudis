@@ -452,7 +452,8 @@ impl GifEmojiPickerState {
         vp: Rect,
         s: f32,
     ) {
-        let query_lower = self.search_input.value().trim().to_lowercase();
+        let search_trimmed = self.search_input.value().trim();
+        let query_lower = search_trimmed.to_lowercase();
         let is_favorites = self.gif_sub_tab == GifSubTab::Favorites;
         let entries: Vec<GifGridItem> = if !is_favorites {
             if !snapshot.gif_configured {
@@ -467,7 +468,10 @@ impl GifEmojiPickerState {
                 self.gif_scroll.set_bounds(vp.h, vp.h, s);
                 return;
             }
-            if snapshot.gif_loading && snapshot.gif_items.is_empty() {
+            let query_mismatch = snapshot.gif_query != search_trimmed;
+            if (snapshot.gif_loading && (snapshot.gif_items.is_empty() || query_mismatch))
+                || (query_mismatch && self.pending_gif_search_at.is_none())
+            {
                 draw_centered_message(list, ts, vp, "Загрузка GIF…", palette::TEXT_SECONDARY, s);
                 self.gif_scroll.set_bounds(vp.h, vp.h, s);
                 return;
@@ -477,6 +481,7 @@ impl GifEmojiPickerState {
             {
                 draw_centered_message(list, ts, vp, err, palette::ERROR, s);
                 self.gif_scroll.set_bounds(vp.h, vp.h, s);
+                self.last_requested_gif_page = None;
                 return;
             }
             if snapshot.gif_items.is_empty() {
@@ -579,10 +584,15 @@ impl GifEmojiPickerState {
             && !snapshot.gif_loading
             && !snapshot.gif_loading_more
         {
+            let trigger_threshold_dp = 2.0 * (GIF_CARD_H + GIF_CARD_GAP);
             let remaining_dp = self.gif_scroll.max_scroll_dp() - self.gif_scroll.offset_dp(s);
-            if remaining_dp < 2.0 * (GIF_CARD_H + GIF_CARD_GAP)
-                && self.last_requested_gif_page != Some(snapshot.gif_next_page)
-            {
+            if remaining_dp >= trigger_threshold_dp {
+                if snapshot.gif_error.is_some()
+                    && self.last_requested_gif_page == Some(snapshot.gif_next_page)
+                {
+                    self.last_requested_gif_page = None;
+                }
+            } else if self.last_requested_gif_page != Some(snapshot.gif_next_page) {
                 self.last_requested_gif_page = Some(snapshot.gif_next_page);
                 self.pending_commands.push(CoreCommand::LoadMoreGifs);
             }

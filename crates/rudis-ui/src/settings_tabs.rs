@@ -369,12 +369,6 @@ impl SettingsModalState {
         let mut next = snapshot.settings.clone();
         if self
             .layout
-            .toggle_tray_rect
-            .is_some_and(|r| rect_contains(r, x, y))
-        {
-            next.minimize_to_tray = !next.minimize_to_tray;
-        } else if self
-            .layout
             .toggle_notifications_rect
             .is_some_and(|r| rect_contains(r, x, y))
         {
@@ -432,7 +426,7 @@ impl SettingsModalState {
         let icons = &mut *ctx.icons;
         let s = safe_scale(scale);
         let pointer = self.pointer_pos();
-        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 340.0), s);
+        let card = snap_rect(Rect::new(rect.x, rect.y, rect.w, 296.0), s);
         draw_card_with_fill(list, card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
             list,
@@ -444,11 +438,6 @@ impl SettingsModalState {
             s,
         );
         let rows = [
-            (
-                "Сворачивать в системный трей при закрытии окна",
-                snapshot.settings.minimize_to_tray,
-                self.layout.toggle_tray_rect,
-            ),
             (
                 "Системные уведомления о новых сообщениях и звонках",
                 snapshot.settings.notifications_enabled,
@@ -548,7 +537,7 @@ impl SettingsModalState {
             );
         }
 
-        let diag_card = snap_rect(Rect::new(rect.x, rect.y + 352.0, rect.w, 114.0), s);
+        let diag_card = snap_rect(Rect::new(rect.x, rect.y + 308.0, rect.w, 114.0), s);
         draw_card_with_fill(list, diag_card, 10.0, palette::BG, palette::BORDER, s);
         draw_text(
             list,
@@ -682,12 +671,15 @@ impl SettingsModalState {
             .admin_create_invite_rect
             .is_some_and(|r| rect_contains(r, x, y))
         {
-            actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
-                CreateInviteRequest {
-                    max_uses: Some(1),
-                    expires_in_hours: Some(24),
-                },
-            )));
+            if !self.is_admin_create_invite_pending() {
+                self.mark_admin_create_invite_pending(snapshot);
+                actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
+                    CreateInviteRequest {
+                        max_uses: Some(1),
+                        expires_in_hours: Some(24),
+                    },
+                )));
+            }
         } else if let Some((act, _)) = self
             .layout
             .admin_user_actions
@@ -967,7 +959,7 @@ impl SettingsModalState {
             s,
         );
         if let Some(r) = self.layout.admin_create_invite_rect {
-            let st = self.button_state(r, false);
+            let st = self.button_state(r, self.is_admin_create_invite_pending());
             apply_button_cursor(st, cursor);
             draw_button(
                 list,

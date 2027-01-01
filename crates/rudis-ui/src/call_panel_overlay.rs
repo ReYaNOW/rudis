@@ -1257,3 +1257,7 @@ pub(crate) fn call_panel_overlay_cursor(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "call_panel_overlay_tests.rs"]
+mod tests;

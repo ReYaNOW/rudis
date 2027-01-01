@@ -2,7 +2,8 @@
 //! orphan attachment GC, and 7-day `chat_events` pruning.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use axum::Json;
 use axum::body::Body;
@@ -29,7 +30,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AppError, AuthUser, UserRateScope};
-use crate::routes_chats::require_active_member;
+use crate::routes_chats::{lock_chat_sequences, require_active_member};
 
 /// Maximum longest-side dimension for transcoded WebP images.
 pub const TARGET_IMAGE_MAX_DIM: u32 = 2560;
@@ -42,6 +43,31 @@ pub const MAX_GIF_UPLOAD_PIXELS: u64 = 4_194_304;
 
 /// Maximum concurrent image transcode jobs on the blocking pool.
 pub const IMAGE_TRANSCODE_CONCURRENCY: usize = 2;
+
+/// Maximum time a request waits for an image transcoding permit before failing with 503.
+pub const IMAGE_TRANSCODE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum age of stale temporary upload files under `storage_dir/.tmp` before GC removes them.
+const STALE_TMP_UPLOAD_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// Acquires an owned permit from the image transcoding semaphore within `timeout`,
+/// returning `503 Service Unavailable` if the wait times out or the semaphore is closed.
+pub(crate) async fn acquire_transcode_permit(
+    sem: &Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+    match tokio::time::timeout(timeout, Arc::clone(sem).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(AppError::new(
+            ErrorCode::ServiceUnavailable,
+            "image transcoder unavailable",
+        )),
+        Err(_) => Err(AppError::new(
+            ErrorCode::ServiceUnavailable,
+            "image transcoder busy, try again later",
+        )),
+    }
+}
 
 /// Background maintenance interval (orphan GC + 7-day `chat_events` pruning).
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -326,17 +352,11 @@ pub async fn upload_attachment(
                 AppError::new(ErrorCode::InternalError, "storage error")
             })?;
 
-            let permit = state
-                .image_transcode_sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    AppError::new(
-                        ErrorCode::ServiceUnavailable,
-                        "image transcoder unavailable",
-                    )
-                })?;
+            let permit = acquire_transcode_permit(
+                &state.image_transcode_sem,
+                IMAGE_TRANSCODE_ACQUIRE_TIMEOUT,
+            )
+            .await?;
 
             if detected_fmt == ImageFormat::Gif {
                 let validated = match tokio::task::spawn_blocking(move || {
@@ -520,33 +540,41 @@ pub async fn upload_attachment(
     let width_i32 = width.and_then(|v| i32::try_from(v).ok());
     let height_i32 = height.and_then(|v| i32::try_from(v).ok());
 
-    let insert_res = sqlx::query_scalar::<_, DateTime<Utc>>(
-        "INSERT INTO attachments \
-            (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
-             size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
-         VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, now()) \
-         RETURNING created_at",
-    )
-    .bind(attachment_id)
-    .bind(chat_id)
-    .bind(auth.user_id)
-    .bind(kind_str)
-    .bind(&original_filename)
-    .bind(&mime_type)
-    .bind(size_bytes)
-    .bind(&storage_rel_path)
-    .bind(width_i32)
-    .bind(height_i32)
-    .bind(thumbhash.as_deref())
-    .bind(&sha256_bytes)
-    .fetch_one(&state.pool)
+    let insert_res: Result<DateTime<Utc>, AppError> = async {
+        let mut tx = state.pool.begin().await?;
+        let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+        let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+        let ts = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "INSERT INTO attachments \
+                (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
+                 size_bytes, storage_rel_path, width, height, thumbhash, sha256, orphan_since) \
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, now()) \
+             RETURNING created_at",
+        )
+        .bind(attachment_id)
+        .bind(chat_id)
+        .bind(auth.user_id)
+        .bind(kind_str)
+        .bind(&original_filename)
+        .bind(&mime_type)
+        .bind(size_bytes)
+        .bind(&storage_rel_path)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(thumbhash.as_deref())
+        .bind(&sha256_bytes)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ts)
+    }
     .await;
 
     let created_at = match insert_res {
         Ok(ts) => ts,
         Err(err) => {
             let _ = tokio::fs::remove_file(&final_path).await;
-            return Err(err.into());
+            return Err(err);
         }
     };
 
@@ -737,8 +765,69 @@ pub async fn prune_expired_link_previews_once(pool: &PgPool) -> Result<u64, AppE
     Ok(res.rows_affected())
 }
 
+/// Removes stale regular files inside `storage_dir/.tmp` whose `modified` timestamp
+/// is older than `max_age`. Subdirectories, symlinks, fresh files, and missing `.tmp`
+/// directories are safely ignored without panicking.
+pub fn sweep_stale_tmp_uploads(storage_dir: &Path, max_age: Duration) -> usize {
+    sweep_stale_tmp_uploads_at(storage_dir, max_age, SystemTime::now())
+}
+
+fn sweep_stale_tmp_uploads_at(storage_dir: &Path, max_age: Duration, now: SystemTime) -> usize {
+    let tmp_dir = storage_dir.join(".tmp");
+    let entries = match std::fs::read_dir(&tmp_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    dir = %tmp_dir.display(),
+                    error = %err,
+                    "failed to read temp upload directory during GC"
+                );
+            }
+            return 0;
+        }
+    };
+
+    let mut removed: usize = 0;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed = removed.saturating_add(1);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to remove stale temp upload file"
+                );
+            }
+        }
+    }
+    removed
+}
+
 /// Spawns the background maintenance worker that runs orphan attachment GC,
-/// 7-day `chat_events` pruning, and expired `link_previews` GC periodically.
+/// stale `.tmp` upload sweeping, 7-day `chat_events` pruning, and expired `link_previews` GC periodically.
 pub fn spawn_background_maintenance(
     pool: PgPool,
     storage_dir: PathBuf,
@@ -755,6 +844,20 @@ pub fn spawn_background_maintenance(
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(error = ?err, "orphan attachment GC sweep failed");
+                }
+            }
+            let sweep_dir = storage_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                sweep_stale_tmp_uploads(&sweep_dir, STALE_TMP_UPLOAD_MAX_AGE)
+            })
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    tracing::info!(removed = n, "stale temp upload GC sweep completed");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "stale temp upload GC task panicked");
                 }
             }
             match prune_old_chat_events_once(&pool).await {
@@ -920,5 +1023,82 @@ mod tests {
             validate_gif_and_thumbhash(&oversized_gif, MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS)
                 .expect_err("oversized gif header must fail");
         assert_eq!(map_media_error(err).0.code, ErrorCode::PayloadTooLarge);
+    }
+
+    #[tokio::test]
+    async fn acquire_transcode_permit_times_out_when_exhausted_and_succeeds_after_release() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = acquire_transcode_permit(&sem, Duration::from_millis(50))
+            .await
+            .expect("initial permit should be acquired");
+
+        let err = acquire_transcode_permit(&sem, Duration::from_millis(20))
+            .await
+            .expect_err("exhausted semaphore should time out");
+        assert_eq!(err.0.code, ErrorCode::ServiceUnavailable);
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        drop(held);
+
+        let reacquired = acquire_transcode_permit(&sem, Duration::from_millis(50))
+            .await
+            .expect("permit should succeed after release");
+        drop(reacquired);
+
+        sem.close();
+        let closed_err = acquire_transcode_permit(&sem, Duration::from_millis(50))
+            .await
+            .expect_err("closed semaphore should fail");
+        assert_eq!(closed_err.0.code, ErrorCode::ServiceUnavailable);
+        assert_eq!(
+            closed_err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn sweep_stale_tmp_uploads_removes_expired_files_and_keeps_fresh_and_dirs() {
+        let base = std::env::temp_dir().join(format!("rudis-tmp-sweep-test-{}", Uuid::new_v4()));
+        // Missing `.tmp` directory must not panic and must return 0.
+        assert_eq!(sweep_stale_tmp_uploads(&base, Duration::ZERO), 0);
+
+        let tmp_dir = base.join(".tmp");
+        let nested_dir = tmp_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("create nested temp dir");
+
+        let stale_file = tmp_dir.join("upload-stale.part");
+        let nested_file = nested_dir.join("keep.part");
+        std::fs::write(&stale_file, b"stale").expect("write stale file");
+        std::fs::write(&nested_file, b"nested").expect("write nested file");
+
+        // Fresh check: simulated `now` is only 10s ahead, below a 1-hour threshold.
+        let near_future = SystemTime::now() + Duration::from_secs(10);
+        assert_eq!(
+            sweep_stale_tmp_uploads_at(&base, Duration::from_secs(3600), near_future),
+            0
+        );
+        assert!(stale_file.exists());
+        assert!(nested_file.exists());
+
+        // Stale check: simulated `now` is 2 hours ahead, exceeding the 1-hour threshold.
+        let far_future = SystemTime::now() + Duration::from_secs(2 * 3600);
+        assert_eq!(
+            sweep_stale_tmp_uploads_at(&base, Duration::from_secs(3600), far_future),
+            1
+        );
+        assert!(!stale_file.exists());
+        assert!(nested_dir.is_dir());
+        assert!(nested_file.exists());
+
+        // Public entry point with Duration::ZERO removes newly created files immediately.
+        let zero_age_file = tmp_dir.join("upload-zero.part");
+        std::fs::write(&zero_age_file, b"zero").expect("write zero-age file");
+        assert_eq!(sweep_stale_tmp_uploads(&base, Duration::ZERO), 1);
+        assert!(!zero_age_file.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

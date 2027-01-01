@@ -129,6 +129,8 @@ cmd_up() {
         docker run -d \
             --name "$CONTAINER" \
             --restart unless-stopped \
+            --cpu-shares 64 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=1g \
             -p "${HOST}:${PORT}:5432" \
             -e "POSTGRES_USER=${USER}" \
             -e "POSTGRES_PASSWORD=${PASSWORD}" \

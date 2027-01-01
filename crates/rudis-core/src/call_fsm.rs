@@ -11,10 +11,10 @@ use chrono::Utc;
 #[cfg(test)]
 use rudis_proto::CallParticipantDto;
 use rudis_proto::{
-    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallStatus, CallSummaryDto, ErrorCode,
-    MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame, StartCallRequest, StartCallResponse,
-    UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32,
-    vad_tenths_to_db,
+    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallParticipantState, CallStatus,
+    CallSummaryDto, ChatMemberChangeKind, ErrorCode, MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame,
+    StartCallRequest, StartCallResponse, UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB,
+    VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32, vad_tenths_to_db,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -61,6 +61,17 @@ const TOKEN_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// Maximum consecutive recovery attempts after `worker_exited` before ending the call.
 const MAX_WORKER_EXIT_RECOVERIES: u32 = 3;
+
+/// Returns `true` when a `MediaEvent::Disconnected` reason indicates an unexpected media worker
+/// process exit or crash (including extended suffixes like `worker_exited:signal=11(SIGSEGV)`).
+pub(crate) fn is_media_worker_crash_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("worker_exited")
+        || lower.contains("worker exited")
+        || lower.contains("worker_crashed")
+        || lower.contains("worker crash")
+        || (lower.contains("worker") && lower.contains("crash"))
+}
 
 /// Clamps a per-peer volume gain strictly into `0.0..=2.0`, replacing `NaN` with `1.0`.
 #[must_use]
@@ -636,6 +647,29 @@ impl CallFsm {
                 state.refresh_active_call_participant_telemetry(std::time::Instant::now());
                 state.bump_revision();
             }
+            ServerWsFrame::ChatMemberChanged {
+                chat_id,
+                user_id,
+                change: ChatMemberChangeKind::Removed | ChatMemberChangeKind::Left,
+                ..
+            } if state.me.as_ref().is_some_and(|me| me.id == *user_id) => {
+                if let Some(inc_id) = state
+                    .incoming_call
+                    .as_ref()
+                    .filter(|inc| inc.chat_id == *chat_id)
+                    .map(|inc| inc.call_id)
+                {
+                    self.clear_incoming_if_matches(inc_id, notifications, state);
+                }
+                if state
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|act| act.chat_id == *chat_id)
+                {
+                    let _ = media.leave_room().await;
+                    self.clear_active_call_local(media, notifications, state);
+                }
+            }
             _ => {}
         }
     }
@@ -683,7 +717,7 @@ impl CallFsm {
                         state.bump_revision();
                         return;
                     }
-                    let is_worker_exited = reason == "worker_exited";
+                    let is_worker_exited = is_media_worker_crash_reason(&reason);
                     if is_worker_exited {
                         if self.worker_exit_recoveries >= MAX_WORKER_EXIT_RECOVERIES {
                             if let Some(http_client) = http {
@@ -818,7 +852,7 @@ impl CallFsm {
             | MediaEvent::ScreenAudioUnavailable { .. }
             | MediaEvent::RemoteScreenShareChanged { .. }
             | MediaEvent::RemoteScreenAudioChanged { .. }) => {
-                self.on_screen_media_event(event, state);
+                self.on_screen_media_event(event, media, state);
             }
             MediaEvent::Error(err) => {
                 state.set_status_banner(Some(err));
@@ -1245,6 +1279,7 @@ impl CallFsm {
             reset_ptt_if_active(state, media);
             return;
         };
+        clear_chat_call_banner_on_local_leave(&active, state);
         self.token_refresh_deadline = None;
         let _ = media.leave_room().await;
         reset_ptt_if_active(state, media);
@@ -1430,7 +1465,12 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
-        let had_active = state.active_call.take().is_some();
+        let had_active = if let Some(active) = state.active_call.take() {
+            clear_chat_call_banner_on_local_leave(&active, state);
+            true
+        } else {
+            false
+        };
         reset_ptt_if_active(state, media);
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
@@ -1576,6 +1616,40 @@ fn resolve_user_display_name(user_id: Uuid, chat_id: Uuid, state: &AppState) -> 
         return chat.title.clone();
     }
     "Unknown".to_string()
+}
+
+fn clear_chat_call_banner_on_local_leave(active: &ActiveCallState, state: &mut AppState) {
+    let my_user_id = state.me.as_ref().map(|u| u.id);
+    let has_other_live_participants = active.kind == CallKind::Group
+        && active.participants.iter().any(|p| {
+            my_user_id != Some(p.user_id)
+                && matches!(
+                    p.state,
+                    CallParticipantState::Joined | CallParticipantState::Ringing
+                )
+        });
+    if has_other_live_participants {
+        if let Some(summary) = state.active_calls_by_chat.get_mut(&active.chat_id)
+            && summary.id == active.call_id
+            && let Some(me) = my_user_id
+        {
+            summary.participants.retain(|p| p.user_id != me);
+        }
+        return;
+    }
+
+    if state
+        .active_calls_by_chat
+        .get(&active.chat_id)
+        .is_some_and(|summary| summary.id == active.call_id)
+    {
+        state.active_calls_by_chat.remove(&active.chat_id);
+    }
+    if let Some(chat) = state.chats.get_mut(&active.chat_id)
+        && chat.active_call_id == Some(active.call_id)
+    {
+        chat.active_call_id = None;
+    }
 }
 
 fn set_participant_speaking(state: &mut AppState, user_id: Uuid, speaking: bool) -> bool {

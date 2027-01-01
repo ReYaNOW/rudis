@@ -4,6 +4,7 @@ TARGET ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(DIR)/target)
 LIBGL_ALWAYS_SOFTWARE ?= 1
 CARGO_BUILD_JOBS ?= 4
 RUST_TEST_THREADS ?= 4
+SERVER_DB_TEST_THREADS ?= 2
 CARGO_LOCK_FILE ?= /tmp/rudis-cargo-build.lock
 HAS_FLOCK := $(if $(CI),,$(shell command -v flock >/dev/null 2>&1 && echo 1))
 HAS_IONICE := $(if $(CI),,$(shell command -v ionice >/dev/null 2>&1 && echo 1))
@@ -70,7 +71,7 @@ test-server-db:
 			exit 1; \
 		fi; \
 	fi; \
-	DATABASE_URL="$$db_url" HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 $(CARGO_RUN) test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored
+	DATABASE_URL="$$db_url" HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 $(CARGO_RUN) test --manifest-path $(DIR)/Cargo.toml -p rudis-server -- --ignored $(if $(CI),,--test-threads=$(SERVER_DB_TEST_THREADS))
 
 test-e2e-rtc:
 	@test -n "$$DATABASE_URL" || (echo "ERROR: DATABASE_URL is not set" >&2; exit 1)

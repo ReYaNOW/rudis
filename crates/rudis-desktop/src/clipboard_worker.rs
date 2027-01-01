@@ -276,11 +276,32 @@ pub(crate) enum ClipboardCommand {
     },
 }
 
+#[derive(Clone)]
+enum WorkerEventSink {
+    EventLoop(EventLoopProxy<DesktopUserEvent>),
+    #[cfg(test)]
+    Channel(mpsc::Sender<DesktopUserEvent>),
+}
+
+impl WorkerEventSink {
+    fn send_event(&self, event: DesktopUserEvent) {
+        match self {
+            Self::EventLoop(proxy) => {
+                let _ = proxy.send_event(event);
+            }
+            #[cfg(test)]
+            Self::Channel(tx) => {
+                let _ = tx.send(event);
+            }
+        }
+    }
+}
+
 /// Lazily spawned clipboard worker thread so idle memory/threads stay at zero
 /// and `arboard` calls never block the `winit` UI thread.
 pub(crate) struct LazyClipboardWorker {
     tx: Option<mpsc::Sender<ClipboardCommand>>,
-    proxy: EventLoopProxy<DesktopUserEvent>,
+    proxy: WorkerEventSink,
     error_tx: mpsc::Sender<String>,
 }
 
@@ -291,9 +312,27 @@ impl LazyClipboardWorker {
     ) -> Self {
         Self {
             tx: None,
-            proxy,
+            proxy: WorkerEventSink::EventLoop(proxy),
             error_tx,
         }
+    }
+
+    #[cfg(test)]
+    fn with_sender_for_test(
+        tx: mpsc::Sender<ClipboardCommand>,
+        event_tx: mpsc::Sender<DesktopUserEvent>,
+        error_tx: mpsc::Sender<String>,
+    ) -> Self {
+        Self {
+            tx: Some(tx),
+            proxy: WorkerEventSink::Channel(event_tx),
+            error_tx,
+        }
+    }
+
+    fn report_error(&self, message: String) {
+        let _ = self.error_tx.send(message);
+        self.proxy.send_event(DesktopUserEvent::CoreWake);
     }
 
     pub(crate) fn send(&mut self, cmd: ClipboardCommand) {
@@ -301,7 +340,7 @@ impl LazyClipboardWorker {
             let (tx, rx) = mpsc::channel::<ClipboardCommand>();
             let proxy = self.proxy.clone();
             let error_tx = self.error_tx.clone();
-            if thread::Builder::new()
+            match thread::Builder::new()
                 .name("rudis-clipboard".to_string())
                 .spawn(move || {
                     let mut clipboard = Clipboard::deferred_system();
@@ -326,14 +365,31 @@ impl LazyClipboardWorker {
                             }
                         }
                     }
-                })
-                .is_ok()
-            {
-                self.tx = Some(tx);
+                }) {
+                Ok(_) => {
+                    self.tx = Some(tx);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to spawn clipboard worker thread");
+                    self.report_error(
+                        "Не удалось выполнить операцию с буфером обмена: не удалось запустить фоновый обработчик"
+                            .to_string(),
+                    );
+                    return;
+                }
             }
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(cmd);
+        let disconnected = match &self.tx {
+            Some(tx) => tx.send(cmd).is_err(),
+            None => false,
+        };
+        if disconnected {
+            tracing::warn!("clipboard worker channel disconnected");
+            self.tx = None;
+            self.report_error(
+                "Не удалось выполнить операцию с буфером обмена: фоновый обработчик недоступен"
+                    .to_string(),
+            );
         }
     }
 }
@@ -348,7 +404,7 @@ pub(crate) struct DropFileTask {
 /// file reads so dropping many files cannot spawn unbounded threads or block the UI.
 pub(crate) struct LazyDropWorker {
     tx: Option<mpsc::SyncSender<DropFileTask>>,
-    proxy: EventLoopProxy<DesktopUserEvent>,
+    proxy: WorkerEventSink,
     error_tx: mpsc::Sender<String>,
 }
 
@@ -359,9 +415,27 @@ impl LazyDropWorker {
     ) -> Self {
         Self {
             tx: None,
-            proxy,
+            proxy: WorkerEventSink::EventLoop(proxy),
             error_tx,
         }
+    }
+
+    #[cfg(test)]
+    fn with_sender_for_test(
+        tx: mpsc::SyncSender<DropFileTask>,
+        event_tx: mpsc::Sender<DesktopUserEvent>,
+        error_tx: mpsc::Sender<String>,
+    ) -> Self {
+        Self {
+            tx: Some(tx),
+            proxy: WorkerEventSink::Channel(event_tx),
+            error_tx,
+        }
+    }
+
+    fn report_error(&self, message: String) {
+        let _ = self.error_tx.send(message);
+        self.proxy.send_event(DesktopUserEvent::CoreWake);
     }
 
     pub(crate) fn enqueue(&mut self, task: DropFileTask) {
@@ -369,7 +443,7 @@ impl LazyDropWorker {
             let (tx, rx) = mpsc::sync_channel::<DropFileTask>(MAX_DROP_QUEUE);
             let proxy = self.proxy.clone();
             let error_tx = self.error_tx.clone();
-            if thread::Builder::new()
+            match thread::Builder::new()
                 .name("rudis-drop-file".to_string())
                 .spawn(move || {
                     while let Ok(task) = rx.recv() {
@@ -381,27 +455,44 @@ impl LazyDropWorker {
                             Some(task.target_chat_id),
                         ) {
                             Ok(event) => {
-                                let _ = proxy.send_event(event);
+                                proxy.send_event(event);
                             }
                             Err(message) => {
                                 let _ = error_tx.send(message);
-                                let _ = proxy.send_event(DesktopUserEvent::CoreWake);
+                                proxy.send_event(DesktopUserEvent::CoreWake);
                             }
                         }
                     }
-                })
-                .is_ok()
-            {
-                self.tx = Some(tx);
+                }) {
+                Ok(_) => {
+                    self.tx = Some(tx);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to spawn drop-file worker thread");
+                    self.report_error(
+                        "Не удалось обработать перетащенный файл: не удалось запустить фоновый обработчик"
+                            .to_string(),
+                    );
+                    return;
+                }
             }
         }
-        if let Some(tx) = &self.tx
-            && let Err(mpsc::TrySendError::Full(_)) = tx.try_send(task)
-        {
-            let _ = self.error_tx.send(format!(
-                "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
-            ));
-            let _ = self.proxy.send_event(DesktopUserEvent::CoreWake);
+        let send_result = self.tx.as_ref().map(|tx| tx.try_send(task));
+        match send_result {
+            Some(Ok(())) | None => {}
+            Some(Err(mpsc::TrySendError::Full(_))) => {
+                self.report_error(format!(
+                    "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
+                ));
+            }
+            Some(Err(mpsc::TrySendError::Disconnected(_))) => {
+                tracing::warn!("drop-file worker channel disconnected");
+                self.tx = None;
+                self.report_error(
+                    "Не удалось обработать перетащенный файл: фоновый обработчик недоступен"
+                        .to_string(),
+                );
+            }
         }
     }
 }
@@ -411,7 +502,7 @@ fn handle_clipboard_paste(
     allow_attachments: bool,
     target_chat_id: Option<Uuid>,
     max_attachment_bytes: u64,
-    proxy: &EventLoopProxy<DesktopUserEvent>,
+    proxy: &WorkerEventSink,
     error_tx: &mpsc::Sender<String>,
 ) {
     if allow_attachments {
@@ -424,11 +515,11 @@ fn handle_clipboard_paste(
                 target_chat_id,
             ) {
                 Ok(event) => {
-                    let _ = proxy.send_event(event);
+                    proxy.send_event(event);
                 }
                 Err(message) => {
                     let _ = error_tx.send(message);
-                    let _ = proxy.send_event(DesktopUserEvent::CoreWake);
+                    proxy.send_event(DesktopUserEvent::CoreWake);
                 }
             }
             return;
@@ -446,11 +537,11 @@ fn handle_clipboard_paste(
                     match read_picked_file_event(mode, &path, max_attachment_bytes, target_chat_id)
                     {
                         Ok(event) => {
-                            let _ = proxy.send_event(event);
+                            proxy.send_event(event);
                         }
                         Err(message) => {
                             let _ = error_tx.send(message);
-                            let _ = proxy.send_event(DesktopUserEvent::CoreWake);
+                            proxy.send_event(DesktopUserEvent::CoreWake);
                         }
                     }
                 }
@@ -460,7 +551,7 @@ fn handle_clipboard_paste(
     }
 
     if let Ok(text) = clipboard.get_text() {
-        let _ = proxy.send_event(DesktopUserEvent::ClipboardText(text));
+        proxy.send_event(DesktopUserEvent::ClipboardText(text));
     }
 }
 
@@ -540,5 +631,100 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_drop_worker_reports_error_and_clears_sender_when_disconnected() {
+        let (drop_tx, drop_rx) = mpsc::sync_channel::<DropFileTask>(MAX_DROP_QUEUE);
+        drop(drop_rx);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        let mut worker = LazyDropWorker::with_sender_for_test(drop_tx, event_tx, error_tx);
+
+        worker.enqueue(DropFileTask {
+            path: PathBuf::from("report.pdf"),
+            target_chat_id: Uuid::new_v4(),
+            max_attachment_bytes: 1024,
+        });
+
+        assert!(
+            worker.tx.is_none(),
+            "dead drop-file sender must be cleared after disconnect"
+        );
+        let error = error_rx
+            .try_recv()
+            .expect("disconnected drop worker must emit a user-facing error");
+        assert!(
+            error.contains("фоновый обработчик недоступен"),
+            "unexpected disconnect error: {error}"
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(DesktopUserEvent::CoreWake)
+        ));
+    }
+
+    #[test]
+    fn lazy_drop_worker_reports_error_when_queue_is_full() {
+        let (drop_tx, _drop_rx) = mpsc::sync_channel::<DropFileTask>(1);
+        drop_tx
+            .try_send(DropFileTask {
+                path: PathBuf::from("first.txt"),
+                target_chat_id: Uuid::new_v4(),
+                max_attachment_bytes: 1024,
+            })
+            .expect("first slot must fit");
+        let (event_tx, event_rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        let mut worker = LazyDropWorker::with_sender_for_test(drop_tx, event_tx, error_tx);
+
+        worker.enqueue(DropFileTask {
+            path: PathBuf::from("overflow.txt"),
+            target_chat_id: Uuid::new_v4(),
+            max_attachment_bytes: 1024,
+        });
+
+        assert!(
+            worker.tx.is_some(),
+            "full queue must keep the live worker sender"
+        );
+        let error = error_rx
+            .try_recv()
+            .expect("full drop queue must emit a user-facing error");
+        assert!(
+            error.contains("не более"),
+            "unexpected full-queue error: {error}"
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(DesktopUserEvent::CoreWake)
+        ));
+    }
+
+    #[test]
+    fn lazy_clipboard_worker_reports_error_and_clears_sender_when_disconnected() {
+        let (clip_tx, clip_rx) = mpsc::channel::<ClipboardCommand>();
+        drop(clip_rx);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        let mut worker = LazyClipboardWorker::with_sender_for_test(clip_tx, event_tx, error_tx);
+
+        worker.send(ClipboardCommand::Copy("hello".to_string()));
+
+        assert!(
+            worker.tx.is_none(),
+            "dead clipboard sender must be cleared after disconnect"
+        );
+        let error = error_rx
+            .try_recv()
+            .expect("disconnected clipboard worker must emit a user-facing error");
+        assert!(
+            error.contains("фоновый обработчик недоступен"),
+            "unexpected clipboard disconnect error: {error}"
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(DesktopUserEvent::CoreWake)
+        ));
     }
 }

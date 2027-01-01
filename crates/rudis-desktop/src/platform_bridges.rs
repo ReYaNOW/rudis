@@ -50,6 +50,7 @@ pub enum DesktopUserEvent {
     AvatarPickFailed(String),
     SaveFileChosen {
         attachment_id: Uuid,
+        user_id: Option<Uuid>,
         dest_path: PathBuf,
     },
     RestartForUpdate(rudis_platform::updater::PreparedUpdate),
@@ -88,6 +89,7 @@ pub fn dispatch_dialog_then_background<T, D, F>(
 /// Pending user-initiated attachment save awaiting download completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAttachmentSave {
+    pub user_id: Option<Uuid>,
     pub dest_path: PathBuf,
     pub saw_loading: bool,
 }
@@ -107,6 +109,7 @@ pub enum SaveRegistrationOutcome {
 pub fn register_pending_save(
     pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
     attachment_id: Uuid,
+    user_id: Option<Uuid>,
     dest_path: PathBuf,
     current_state: Option<&AttachmentLoadState>,
 ) -> SaveRegistrationOutcome {
@@ -124,6 +127,7 @@ pub fn register_pending_save(
     pending_saves.insert(
         attachment_id,
         PendingAttachmentSave {
+            user_id,
             dest_path,
             saw_loading: false,
         },
@@ -133,8 +137,14 @@ pub fn register_pending_save(
 
 pub fn collect_completed_attachment_saves(
     pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
+    current_user_id: Option<Uuid>,
     attachment_states: &HashMap<Uuid, AttachmentLoadState>,
 ) -> Vec<(Uuid, String, PathBuf)> {
+    if pending_saves.is_empty() {
+        return Vec::new();
+    }
+    pending_saves
+        .retain(|_, pending| current_user_id.is_some() && pending.user_id == current_user_id);
     if pending_saves.is_empty() {
         return Vec::new();
     }
@@ -190,6 +200,20 @@ impl PlatformStateStorage {
         &self.root
     }
 
+    fn ensure_no_symlink_at(path: &Path, rel: &str) -> Result<(), StorageError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if rudis_platform::metadata_is_link(&meta) => {
+                Err(StorageError::InvalidPath(format!(
+                    "refusing to access symlink in storage path '{rel}': {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
     fn resolve_rel(&self, rel: &str, allow_empty: bool) -> Result<(String, PathBuf), StorageError> {
         if rel.contains('\\') || rel.contains('\0') {
             return Err(StorageError::InvalidPath(rel.to_string()));
@@ -201,11 +225,13 @@ impl PlatformStateStorage {
         let trimmed = rel.trim_end_matches('/');
         if trimmed.is_empty() {
             if allow_empty {
+                Self::ensure_no_symlink_at(&self.root, rel)?;
                 return Ok((String::new(), self.root.clone()));
             }
             return Err(StorageError::InvalidPath("empty storage path".to_string()));
         }
 
+        Self::ensure_no_symlink_at(&self.root, rel)?;
         let mut normalized_parts = Vec::new();
         let mut full = self.root.clone();
         for segment in trimmed.split('/') {
@@ -219,6 +245,7 @@ impl PlatformStateStorage {
             }
             normalized_parts.push(segment);
             full.push(segment);
+            Self::ensure_no_symlink_at(&full, rel)?;
         }
 
         if !rudis_platform::path_is_within(&full, &self.root) {
@@ -377,6 +404,20 @@ impl PlatformSecretStore {
         }
     }
 
+    fn ensure_no_symlink_at(path: &Path, key: &str) -> Result<(), SecretStoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if rudis_platform::metadata_is_link(&meta) => {
+                Err(SecretStoreError::Io(format!(
+                    "refusing to access symlink for secret '{key}': {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(SecretStoreError::Io(err.to_string())),
+        }
+    }
+
     fn key_purpose_and_path(&self, key: &str) -> Result<(String, PathBuf), SecretStoreError> {
         if key.is_empty()
             || key.len() > 128
@@ -390,6 +431,8 @@ impl PlatformSecretStore {
         }
         let purpose = format!("{SECRET_PURPOSE_PREFIX}{key}");
         let path = self.secrets_dir.join(format!("{key}.sealed"));
+        Self::ensure_no_symlink_at(&self.secrets_dir, key)?;
+        Self::ensure_no_symlink_at(&path, key)?;
         Ok((purpose, path))
     }
 }
@@ -912,6 +955,7 @@ mod tests {
     #[test]
     fn pending_save_survives_stale_failed_until_loading_and_handles_ready_immediately() {
         let mut pending = HashMap::new();
+        let user_id = Some(Uuid::new_v4());
         let att_retry = Uuid::new_v4();
         let dest_retry = PathBuf::from("/tmp/retry.bin");
 
@@ -921,6 +965,7 @@ mod tests {
             register_pending_save(
                 &mut pending,
                 att_retry,
+                user_id,
                 dest_retry.clone(),
                 Some(&stale_failed)
             ),
@@ -930,7 +975,7 @@ mod tests {
 
         let mut states = HashMap::new();
         states.insert(att_retry, stale_failed);
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert!(
             pending.contains_key(&att_retry),
             "stale Failed before Loading must not discard pending save"
@@ -942,7 +987,7 @@ mod tests {
                 progress_pct: Some(50),
             },
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert_eq!(pending.get(&att_retry).map(|p| p.saw_loading), Some(true));
 
         states.insert(
@@ -951,7 +996,7 @@ mod tests {
                 local_path: Some("attachments/retry.bin".to_string()),
             },
         );
-        let ready = collect_completed_attachment_saves(&mut pending, &states);
+        let ready = collect_completed_attachment_saves(&mut pending, user_id, &states);
         assert_eq!(
             ready,
             vec![(att_retry, "attachments/retry.bin".to_string(), dest_retry)]
@@ -961,19 +1006,25 @@ mod tests {
         // 2. Fresh Failed after Loading clears the pending save.
         let att_fail = Uuid::new_v4();
         assert_eq!(
-            register_pending_save(&mut pending, att_fail, PathBuf::from("/tmp/fail.bin"), None),
+            register_pending_save(
+                &mut pending,
+                att_fail,
+                user_id,
+                PathBuf::from("/tmp/fail.bin"),
+                None
+            ),
             SaveRegistrationOutcome::NeedDownload
         );
         states.insert(
             att_fail,
             AttachmentLoadState::Loading { progress_pct: None },
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         states.insert(
             att_fail,
             AttachmentLoadState::Failed("fresh download error".to_string()),
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert!(!pending.contains_key(&att_fail));
 
         // 3. Already Ready at SaveFileChosen copies immediately without queueing a download.
@@ -986,6 +1037,7 @@ mod tests {
             register_pending_save(
                 &mut pending,
                 att_cached,
+                user_id,
                 dest_cached.clone(),
                 Some(&cached_state)
             ),
@@ -997,3 +1049,7 @@ mod tests {
         assert!(!pending.contains_key(&att_cached));
     }
 }
+
+#[cfg(test)]
+#[path = "platform_bridges_disk_tests.rs"]
+mod disk_tests;

@@ -934,9 +934,14 @@ pub async fn remove_member(
 
     if target_role_str == "owner" {
         let next_owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM chat_members \
-             WHERE chat_id = $1 AND left_at IS NULL \
-             ORDER BY joined_at ASC, user_id ASC LIMIT 1",
+            "SELECT cm.user_id \
+             FROM chat_members cm \
+             JOIN users u ON u.id = cm.user_id \
+             WHERE cm.chat_id = $1 \
+               AND cm.left_at IS NULL \
+               AND u.disabled_at IS NULL \
+               AND u.deleted_at IS NULL \
+             ORDER BY cm.joined_at ASC, cm.user_id ASC LIMIT 1",
         )
         .bind(chat_id)
         .fetch_optional(&mut *tx)

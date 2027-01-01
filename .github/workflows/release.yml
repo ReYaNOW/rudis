@@ -58,7 +58,9 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
             libpipewire-0.3-dev libspa-0.2-dev \
+            libva-dev nvidia-cuda-dev \
             libssl-dev libdbus-1-dev
+          test -f /usr/include/cuda.h
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 21
@@ -78,11 +80,13 @@ jobs:
             target/scratch
             target/release/build/webrtc-sys-*
             ~/.cache/livekit-webrtc
-          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-release-webrtc-sys-hw-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-webrtc-sys-
+            ${{ runner.os }}-release-webrtc-sys-hw-v1-
 
       - name: Build and package Linux release
+        env:
+          CUDA_HOME: /usr
         run: |
           set -euo pipefail
           cargo build --release --locked -p rudis-desktop
@@ -176,9 +180,9 @@ jobs:
             target/scratch
             target/*/release/build/webrtc-sys-*
             ~/.cache/livekit-webrtc
-          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-release-webrtc-sys-hw-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-webrtc-sys-
+            ${{ runner.os }}-release-webrtc-sys-hw-v1-
 
       - name: Build and package Windows release
         shell: bash
@@ -233,9 +237,9 @@ jobs:
             target/scratch
             target/*/release/build/webrtc-sys-*
             ~/.cache/livekit-webrtc
-          key: ${{ runner.os }}-release-webrtc-sys-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-release-webrtc-sys-hw-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-webrtc-sys-
+            ${{ runner.os }}-release-webrtc-sys-hw-v1-
 
       - name: Build and package macOS release
         shell: bash

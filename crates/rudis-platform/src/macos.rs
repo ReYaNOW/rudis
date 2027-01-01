@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command};
 
 const KEYCHAIN_SERVICE: &str = "com.rudis.Rudis";
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25_299;
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25_300;
+const MAX_KEYCHAIN_STORE_ATTEMPTS: usize = 4;
 
 type SecKeychainItemRef = *mut c_void;
 
@@ -102,61 +104,79 @@ pub(crate) fn store_keychain_secret(purpose: &str, bytes: &[u8]) -> io::Result<(
     let service_length = keychain_length(service.len(), "service name")?;
     let account_length = keychain_length(account.len(), "account name")?;
     let secret_length = keychain_length(bytes.len(), "secret")?;
-    let mut password_length = 0_u32;
-    let mut password_data = std::ptr::null_mut();
-    let mut item_ref = std::ptr::null_mut();
-    let status = unsafe {
-        SecKeychainFindGenericPassword(
-            std::ptr::null(),
-            service_length,
-            service.as_ptr().cast(),
-            account_length,
-            account.as_ptr().cast(),
-            &mut password_length,
-            &mut password_data,
-            &mut item_ref,
-        )
-    };
-    if !password_data.is_null() {
-        unsafe {
-            let _ = SecKeychainItemFreeContent(std::ptr::null(), password_data);
-        }
-    }
 
-    if status == 0 {
-        let update_status = unsafe {
-            SecKeychainItemModifyAttributesAndData(
-                item_ref,
+    for attempt in 0..MAX_KEYCHAIN_STORE_ATTEMPTS {
+        let mut password_length = 0_u32;
+        let mut password_data = std::ptr::null_mut();
+        let mut item_ref = std::ptr::null_mut();
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
                 std::ptr::null(),
-                secret_length,
-                bytes.as_ptr().cast(),
+                service_length,
+                service.as_ptr().cast(),
+                account_length,
+                account.as_ptr().cast(),
+                &mut password_length,
+                &mut password_data,
+                &mut item_ref,
             )
         };
+        if !password_data.is_null() {
+            unsafe {
+                let _ = SecKeychainItemFreeContent(std::ptr::null(), password_data);
+            }
+        }
+
+        if status == 0 {
+            if item_ref.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Keychain returned an empty item reference",
+                ));
+            }
+            let update_status = unsafe {
+                SecKeychainItemModifyAttributesAndData(
+                    item_ref,
+                    std::ptr::null(),
+                    secret_length,
+                    bytes.as_ptr().cast(),
+                )
+            };
+            unsafe { CFRelease(item_ref) };
+            if update_status == ERR_SEC_ITEM_NOT_FOUND && attempt + 1 < MAX_KEYCHAIN_STORE_ATTEMPTS
+            {
+                continue;
+            }
+            return os_status(update_status, "Keychain update");
+        }
         if !item_ref.is_null() {
             unsafe { CFRelease(item_ref) };
         }
-        return os_status(update_status, "Keychain update");
-    }
-    if !item_ref.is_null() {
-        unsafe { CFRelease(item_ref) };
-    }
-    if status != ERR_SEC_ITEM_NOT_FOUND {
-        return os_status(status, "Keychain lookup");
+        if status != ERR_SEC_ITEM_NOT_FOUND {
+            return os_status(status, "Keychain lookup");
+        }
+
+        let add_status = unsafe {
+            SecKeychainAddGenericPassword(
+                std::ptr::null(),
+                service_length,
+                service.as_ptr().cast(),
+                account_length,
+                account.as_ptr().cast(),
+                secret_length,
+                bytes.as_ptr().cast(),
+                std::ptr::null_mut(),
+            )
+        };
+        if add_status == ERR_SEC_DUPLICATE_ITEM && attempt + 1 < MAX_KEYCHAIN_STORE_ATTEMPTS {
+            continue;
+        }
+        return os_status(add_status, "Keychain insert");
     }
 
-    let add_status = unsafe {
-        SecKeychainAddGenericPassword(
-            std::ptr::null(),
-            service_length,
-            service.as_ptr().cast(),
-            account_length,
-            account.as_ptr().cast(),
-            secret_length,
-            bytes.as_ptr().cast(),
-            std::ptr::null_mut(),
-        )
-    };
-    os_status(add_status, "Keychain insert")
+    Err(io::Error::other(
+        "macOS Keychain store exceeded retry attempts due to concurrent modifications",
+    ))
 }
 
 pub(crate) fn is_keychain_item_not_found(error: &io::Error) -> bool {

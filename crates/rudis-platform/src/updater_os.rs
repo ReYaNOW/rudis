@@ -5,8 +5,13 @@ use crate::updater::{
     PE_MACHINE_I386, PreparedUpdate, PreparedUpdatePayload, StagedArtifactKind, TargetPlatformOs,
     UpdateError, UpdateTargetAccess, check_install_target_for_dir, extract_zip_safely,
     is_rudis_backup_name, is_within_updates_cache, read_binary_header, unique_staging_token,
-    validate_macho_header, validate_pe_header, validate_staged_payload, write_last_update_error_in,
+    validate_macho_header, validate_macos_app_bundle_symlinks, validate_pe_header,
+    validate_staged_payload, write_last_update_error_in,
 };
+#[cfg(unix)]
+use crate::updater::{SymlinkTargetStep, validate_bundle_symlink_target, validate_symlink_chains};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -51,18 +56,39 @@ pub fn check_current_install_target() -> UpdateTargetAccess {
                 reason: "Приложение запущено из AppTranslocation. Переместите Rudis.app в папку Программы и запустите снова.".to_string(),
             };
         }
-        if let Some(app_bundle) = detect_macos_app_bundle(&exe) {
-            let Some(parent_dir) = app_bundle.parent() else {
-                return UpdateTargetAccess::Unsupported {
-                    reason: "app bundle has no parent directory".to_string(),
+        match detect_macos_app_bundle(&exe) {
+            Ok(Some(app_bundle)) => {
+                let Some(parent_dir) = app_bundle.parent() else {
+                    return UpdateTargetAccess::Unsupported {
+                        reason: "app bundle has no parent directory".to_string(),
+                    };
                 };
-            };
-            let parent_access = check_install_target_for_dir(parent_dir);
-            if parent_access != UpdateTargetAccess::Writable {
-                return parent_access;
+                if let Err(error) =
+                    ensure_non_symlink_dir(parent_dir, "app bundle parent directory")
+                {
+                    return UpdateTargetAccess::Unsupported {
+                        reason: error.to_string(),
+                    };
+                }
+                let parent_access = check_install_target_for_dir(parent_dir);
+                if parent_access != UpdateTargetAccess::Writable {
+                    return parent_access;
+                }
+                return check_macos_bundle_rename_access(&app_bundle, parent_dir);
             }
-            return check_macos_bundle_rename_access(&app_bundle, parent_dir);
+            Ok(None) => {}
+            Err(error) => {
+                return UpdateTargetAccess::Unsupported {
+                    reason: error.to_string(),
+                };
+            }
         }
+    }
+
+    if let Err(error) = ensure_non_symlink_executable_and_parent(&exe) {
+        return UpdateTargetAccess::Unsupported {
+            reason: error.to_string(),
+        };
     }
 
     let resolved = fs::canonicalize(&exe).unwrap_or(exe);
@@ -74,28 +100,109 @@ pub fn check_current_install_target() -> UpdateTargetAccess {
     check_install_target_for_dir(install_dir)
 }
 
-#[cfg(target_os = "macos")]
-fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    let macos_dir = exe.parent()?;
+fn detect_macos_app_bundle(exe: &Path) -> Result<Option<PathBuf>, UpdateError> {
+    let Some(macos_dir) = exe.parent() else {
+        return Ok(None);
+    };
     if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
-        return None;
+        return Ok(None);
     }
-    let contents_dir = macos_dir.parent()?;
-    let info_plist = contents_dir.join("Info.plist");
-    let meta = fs::symlink_metadata(&info_plist).ok()?;
-    if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
-        return None;
+    let Some(contents_dir) = macos_dir.parent() else {
+        return Ok(None);
+    };
+    if contents_dir.file_name() != Some(OsStr::new("Contents")) {
+        return Ok(None);
     }
-    let app_bundle = contents_dir.parent()?;
+    let Some(app_bundle) = contents_dir.parent() else {
+        return Ok(None);
+    };
     let is_app = app_bundle
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(".app"));
-    if is_app {
-        Some(app_bundle.to_path_buf())
-    } else {
-        None
+    if !is_app {
+        return Ok(None);
     }
+
+    let check_bundle_dir = |path: &Path, label: &str| -> Result<bool, UpdateError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if crate::metadata_is_link(&meta) {
+                    return Err(UpdateError::PermissionDenied(format!(
+                        "{label} must not be a symlink: {}",
+                        path.display()
+                    )));
+                }
+                Ok(meta.is_dir())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(UpdateError::Io(format!(
+                "failed to inspect {label} {}: {error}",
+                path.display()
+            ))),
+        }
+    };
+
+    if !check_bundle_dir(app_bundle, "app bundle")? {
+        return Ok(None);
+    }
+    if !check_bundle_dir(contents_dir, "app bundle Contents directory")? {
+        return Ok(None);
+    }
+    if !check_bundle_dir(macos_dir, "app bundle Contents/MacOS directory")? {
+        return Ok(None);
+    }
+
+    let info_plist = contents_dir.join("Info.plist");
+    match fs::symlink_metadata(&info_plist) {
+        Ok(meta) => {
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "app bundle Info.plist must not be a symlink: {}",
+                    info_plist.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(UpdateError::Io(format!(
+                "failed to inspect app bundle Info.plist {}: {error}",
+                info_plist.display()
+            )));
+        }
+    }
+
+    match fs::symlink_metadata(exe) {
+        Ok(meta) => {
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "app bundle executable must not be a symlink: {}",
+                    exe.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(UpdateError::Io(format!(
+                "failed to inspect app bundle executable {}: {error}",
+                exe.display()
+            )));
+        }
+    }
+
+    Ok(Some(app_bundle.to_path_buf()))
+}
+
+fn ensure_non_symlink_executable_and_parent(current_exe: &Path) -> Result<&Path, UpdateError> {
+    let parent_dir = current_exe.parent().ok_or_else(|| {
+        UpdateError::UnsupportedInstall("current executable has no parent directory".to_string())
+    })?;
+    ensure_non_symlink_dir(parent_dir, "current executable parent directory")?;
+    ensure_non_symlink_file(current_exe, "current executable")?;
+    Ok(parent_dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -124,6 +231,22 @@ fn check_macos_bundle_rename_access(app_bundle: &Path, parent_dir: &Path) -> Upd
         UpdateTargetAccess::ReadOnlyRequiresElevation {
             install_dir: app_bundle.to_path_buf(),
         }
+    }
+}
+
+fn check_macos_app_bundle_access(app_bundle: &Path, parent_dir: &Path) -> UpdateTargetAccess {
+    let parent_access = check_install_target_for_dir(parent_dir);
+    if parent_access != UpdateTargetAccess::Writable {
+        return parent_access;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        check_macos_bundle_rename_access(app_bundle, parent_dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_bundle;
+        UpdateTargetAccess::Writable
     }
 }
 
@@ -160,15 +283,38 @@ fn prepare_linux_like_update(
     version: &str,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdate, UpdateError> {
+    let current_exe = std::env::current_exe()
+        .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
+    let cache_dir = crate::app_paths().cache;
+    prepare_linux_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        &current_exe,
+        &cache_dir,
+    )
+}
+
+/// Testable Linux/Unix in-place update preparation using explicit executable and cache paths.
+pub fn prepare_linux_update_in(
+    staged_archive: &Path,
+    kind: StagedArtifactKind,
+    version: &str,
+    target: TargetPlatformOs,
+    current_exe: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
     if kind != StagedArtifactKind::ZipArchive {
         return Err(UpdateError::UnsupportedInstall(
             "only zip archives are supported on this platform".to_string(),
         ));
     }
 
+    ensure_non_symlink_executable_and_parent(current_exe)?;
+
     // Fix canonical_exe ONCE before any rename (after rename /proc/self/exe becomes "(deleted)").
-    let canonical_exe = std::env::current_exe()
-        .and_then(fs::canonicalize)
+    let canonical_exe = fs::canonicalize(current_exe)
         .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
     let install_dir = canonical_exe.parent().ok_or_else(|| {
         UpdateError::UnsupportedInstall("current executable has no parent directory".to_string())
@@ -179,7 +325,9 @@ fn prepare_linux_like_update(
 
     ensure_dir_writable(install_dir)?;
 
-    let stage_dir = staging_root()?.join(format!("stage-{}", unique_staging_token()));
+    let stage_dir = cache_dir
+        .join("updates")
+        .join(format!("stage-{}", unique_staging_token()));
     let result = (|| {
         extract_zip_safely(staged_archive, &stage_dir)?;
         let staged = validate_staged_payload(&stage_dir, target)?;
@@ -194,7 +342,7 @@ fn prepare_linux_like_update(
 
     let _ = fs::remove_dir_all(&stage_dir);
     result?;
-    cleanup_consumed_archive_dir(staged_archive);
+    cleanup_consumed_archive_dir_in(cache_dir, staged_archive);
 
     Ok(PreparedUpdate {
         version: version.to_string(),
@@ -221,7 +369,8 @@ fn prepare_windows_update(
     )
 }
 
-fn prepare_windows_update_in(
+/// Testable Windows update staging using explicit executable and cache paths.
+pub fn prepare_windows_update_in(
     staged_archive: &Path,
     kind: StagedArtifactKind,
     version: &str,
@@ -229,14 +378,8 @@ fn prepare_windows_update_in(
     current_exe: &Path,
     cache_dir: &Path,
 ) -> Result<PreparedUpdate, UpdateError> {
-    let install_dir = current_exe
-        .parent()
-        .map(crate::canonicalize_or_absolutize)
-        .ok_or_else(|| {
-            UpdateError::UnsupportedInstall(
-                "current executable has no parent directory".to_string(),
-            )
-        })?;
+    let parent_dir = ensure_non_symlink_executable_and_parent(current_exe)?;
+    let install_dir = crate::canonicalize_or_absolutize(parent_dir);
 
     let stage_dir = cache_dir
         .join("updates")
@@ -303,6 +446,7 @@ fn stage_windows_installer(
     install_dir: &Path,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdatePayload, UpdateError> {
+    ensure_non_symlink_executable_and_parent(current_exe)?;
     validate_windows_installer_file(staged_archive, target)?;
     fs::create_dir_all(stage_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let staged_installer = stage_dir.join("rudis-setup.exe");
@@ -331,76 +475,133 @@ fn prepare_macos_update(
     version: &str,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdate, UpdateError> {
+    let current_exe = std::env::current_exe()
+        .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
+    let cache_dir = crate::app_paths().cache;
+    prepare_macos_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        &current_exe,
+        &cache_dir,
+    )
+}
+
+/// Testable macOS update preparation using explicit executable and cache paths.
+pub fn prepare_macos_update_in(
+    staged_archive: &Path,
+    kind: StagedArtifactKind,
+    version: &str,
+    target: TargetPlatformOs,
+    current_exe: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
     if kind != StagedArtifactKind::ZipArchive {
         return Err(UpdateError::UnsupportedInstall(
             "only zip archives are supported on macOS".to_string(),
         ));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let current_exe = std::env::current_exe()
-            .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
-        if let Some(app_bundle) = detect_macos_app_bundle(&current_exe) {
-            match check_current_install_target() {
-                UpdateTargetAccess::Writable => {}
-                UpdateTargetAccess::ReadOnlyRequiresElevation { install_dir } => {
-                    return Err(UpdateError::PermissionDenied(format!(
-                        "installation target is not writable: {}",
-                        install_dir.display()
-                    )));
-                }
-                UpdateTargetAccess::Unsupported { reason } => {
-                    return Err(UpdateError::UnsupportedInstall(reason));
-                }
-            }
-
-            let parent_dir = app_bundle.parent().ok_or_else(|| {
-                UpdateError::UnsupportedInstall("app bundle has no parent directory".to_string())
-            })?;
-            let updates_root = staging_root()?;
-            let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
-            let new_app = parent_dir.join(format!(".Rudis.app.new.{}", std::process::id()));
-
-            let outcome = (|| {
-                extract_zip_safely(staged_archive, &stage_dir)?;
-                let staged = validate_staged_payload(&stage_dir, target)?;
-                let extracted_app = staged.app_bundle.ok_or_else(|| {
-                    UpdateError::InvalidArchive(
-                        "expected macOS .app bundle inside update archive".to_string(),
-                    )
-                })?;
-                if crate::path_entry_exists(&new_app) {
-                    let _ = fs::remove_dir_all(&new_app);
-                }
-                move_directory_across_fs(&extracted_app, &new_app)?;
-                clear_macos_quarantine_xattrs(&new_app);
-                Ok(())
-            })();
-
-            let _ = fs::remove_dir_all(&stage_dir);
-            if let Err(error) = outcome {
-                let _ = fs::remove_dir_all(&new_app);
-                return Err(error);
-            }
-            cleanup_consumed_archive_dir(staged_archive);
-
-            let helper_exe = new_app.join("Contents").join("MacOS").join("Rudis");
-            return Ok(PreparedUpdate {
-                version: version.to_string(),
-                payload: PreparedUpdatePayload::MacOsApp {
-                    helper_exe,
-                    new_app,
-                    app_bundle,
-                },
-            });
+    if let Some(app_bundle) = detect_macos_app_bundle(current_exe)? {
+        if current_exe.to_string_lossy().contains("/AppTranslocation/") {
+            return Err(UpdateError::UnsupportedInstall(
+                "Приложение запущено из AppTranslocation. Переместите Rudis.app в папку Программы и запустите снова.".to_string(),
+            ));
         }
+
+        let parent_dir = app_bundle.parent().ok_or_else(|| {
+            UpdateError::UnsupportedInstall("app bundle has no parent directory".to_string())
+        })?;
+        ensure_non_symlink_dir(parent_dir, "app bundle parent directory")?;
+        match check_macos_app_bundle_access(&app_bundle, parent_dir) {
+            UpdateTargetAccess::Writable => {}
+            UpdateTargetAccess::ReadOnlyRequiresElevation { install_dir } => {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "installation target is not writable: {}",
+                    install_dir.display()
+                )));
+            }
+            UpdateTargetAccess::Unsupported { reason } => {
+                return Err(UpdateError::UnsupportedInstall(reason));
+            }
+        }
+
+        let updates_root = cache_dir.join("updates");
+        let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
+        let new_app = parent_dir.join(format!(".Rudis.app.new.{}", std::process::id()));
+
+        let outcome = (|| {
+            extract_zip_safely(staged_archive, &stage_dir)?;
+            let staged = validate_staged_payload(&stage_dir, target)?;
+            ensure_unix_executable(&staged.main_binary)?;
+            ensure_unix_executable(&staged.media_worker)?;
+            let extracted_app = staged.app_bundle.ok_or_else(|| {
+                UpdateError::InvalidArchive(
+                    "expected macOS .app bundle inside update archive".to_string(),
+                )
+            })?;
+            if crate::path_entry_exists(&new_app) {
+                let _ = fs::remove_dir_all(&new_app);
+            }
+            move_directory_across_fs(&extracted_app, &new_app)?;
+            #[cfg(target_os = "macos")]
+            clear_macos_quarantine_xattrs(&new_app);
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&stage_dir);
+        if let Err(error) = outcome {
+            let _ = fs::remove_dir_all(&new_app);
+            return Err(error);
+        }
+        cleanup_consumed_archive_dir_in(cache_dir, staged_archive);
+
+        let helper_exe = new_app.join("Contents").join("MacOS").join("Rudis");
+        return Ok(PreparedUpdate {
+            version: version.to_string(),
+            payload: PreparedUpdatePayload::MacOsApp {
+                helper_exe,
+                new_app,
+                app_bundle,
+            },
+        });
     }
 
-    prepare_linux_like_update(staged_archive, kind, version, target)
+    prepare_linux_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        current_exe,
+        cache_dir,
+    )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+fn ensure_unix_executable(path: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = fs::symlink_metadata(path).map_err(|error| UpdateError::Io(error.to_string()))?;
+    if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
+        return Err(UpdateError::InvalidBinary(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o100 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o755))
+            .map_err(|error| UpdateError::Io(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_unix_executable(_path: &Path) -> Result<(), UpdateError> {
+    Ok(())
+}
+
 fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), UpdateError> {
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
@@ -413,27 +614,104 @@ fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), Upd
     }
 }
 
-#[cfg(target_os = "macos")]
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), UpdateError> {
+    #[cfg(unix)]
+    {
+        let mut rel_parts = Vec::new();
+        let mut copied_symlinks = HashMap::new();
+        copy_dir_recursive_unix(source, destination, &mut rel_parts, &mut copied_symlinks)?;
+        validate_symlink_chains(&copied_symlinks, true)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
+        for entry in fs::read_dir(source).map_err(|error| UpdateError::Io(error.to_string()))? {
+            let entry = entry.map_err(|error| UpdateError::Io(error.to_string()))?;
+            let src_path = entry.path();
+            let dst_path = destination.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_path)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "unexpected symlink during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+            if meta.is_dir() {
+                copy_dir_recursive(&src_path, &dst_path)?;
+            } else if meta.file_type().is_file() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|error| UpdateError::Io(error.to_string()))?;
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            } else {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "unexpected special file during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn copy_dir_recursive_unix(
+    source: &Path,
+    destination: &Path,
+    rel_parts: &mut Vec<String>,
+    copied_symlinks: &mut HashMap<Vec<String>, Vec<SymlinkTargetStep>>,
+) -> Result<(), UpdateError> {
     fs::create_dir_all(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
     for entry in fs::read_dir(source).map_err(|error| UpdateError::Io(error.to_string()))? {
         let entry = entry.map_err(|error| UpdateError::Io(error.to_string()))?;
         let src_path = entry.path();
-        let dst_path = destination.join(entry.file_name());
+        let file_name = entry.file_name();
+        let dst_path = destination.join(&file_name);
         let meta =
             fs::symlink_metadata(&src_path).map_err(|error| UpdateError::Io(error.to_string()))?;
-        if crate::metadata_is_link(&meta) {
-            return Err(UpdateError::InvalidArchive(format!(
-                "unexpected symlink during app bundle staging: {}",
-                src_path.display()
-            )));
-        }
-        if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
+
+        let lower_name = match file_name.to_str() {
+            Some(name) => name.to_ascii_lowercase(),
+            None if crate::metadata_is_link(&meta) => {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "symlink has non-UTF-8 path during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+            None => file_name.to_string_lossy().to_ascii_lowercase(),
+        };
+
+        rel_parts.push(lower_name);
+        let step_result = if crate::metadata_is_link(&meta) {
+            let target =
+                fs::read_link(&src_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+            let target_str = target.to_str().ok_or_else(|| {
+                UpdateError::InvalidArchive(format!(
+                    "symlink target is not valid UTF-8 during app bundle staging: {}",
+                    src_path.display()
+                ))
+            })?;
+            let raw_name = rel_parts.join("/");
+            let steps = validate_bundle_symlink_target(rel_parts, target_str, &raw_name)?;
+            std::os::unix::fs::symlink(&target, &dst_path)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            copied_symlinks.insert(rel_parts.clone(), steps);
+            Ok(())
+        } else if meta.is_dir() {
+            copy_dir_recursive_unix(&src_path, &dst_path, rel_parts, copied_symlinks)
+        } else if meta.file_type().is_file() {
             fs::copy(&src_path, &dst_path).map_err(|error| UpdateError::Io(error.to_string()))?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
-        }
+            Ok(())
+        } else {
+            Err(UpdateError::InvalidArchive(format!(
+                "unexpected special file during app bundle staging: {}",
+                src_path.display()
+            )))
+        };
+        rel_parts.pop();
+        step_result?;
     }
     Ok(())
 }
@@ -478,10 +756,6 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), UpdateError> {
         }
         UpdateTargetAccess::Unsupported { reason } => Err(UpdateError::UnsupportedInstall(reason)),
     }
-}
-
-fn cleanup_consumed_archive_dir(staged_archive: &Path) {
-    cleanup_consumed_archive_dir_in(&crate::app_paths().cache, staged_archive);
 }
 
 fn cleanup_consumed_archive_dir_in(cache_dir: &Path, staged_archive: &Path) {
@@ -639,6 +913,25 @@ pub fn swap_linux_binaries_in_dir(
     new_main: &Path,
     new_worker: &Path,
 ) -> Result<(), UpdateError> {
+    swap_linux_binaries_in_dir_with_rename(
+        install_dir,
+        main_name,
+        new_main,
+        new_worker,
+        |src, dst| fs::rename(src, dst),
+    )
+}
+
+fn swap_linux_binaries_in_dir_with_rename<F>(
+    install_dir: &Path,
+    main_name: &OsStr,
+    new_main: &Path,
+    new_worker: &Path,
+    mut rename: F,
+) -> Result<(), UpdateError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
     let pid = std::process::id();
     let target_main = install_dir.join(main_name);
     let target_worker = install_dir.join("rudis-media-worker");
@@ -690,7 +983,7 @@ pub fn swap_linux_binaries_in_dir(
         _ => false,
     };
 
-    if let Err(error) = fs::rename(&staged_worker, &target_worker) {
+    if let Err(error) = rename(&staged_worker, &target_worker) {
         let _ = fs::remove_file(&staged_worker);
         let _ = fs::remove_file(&staged_main);
         let _ = fs::remove_file(&backup_worker);
@@ -702,18 +995,35 @@ pub fn swap_linux_binaries_in_dir(
         )));
     }
 
-    if let Err(error) = fs::rename(&staged_main, &target_main) {
-        // Roll back the first rename immediately.
-        if had_old_worker {
-            let _ = fs::rename(&backup_worker, &target_worker);
-        } else {
-            let _ = fs::remove_file(&target_worker);
-        }
+    if let Err(error) = rename(&staged_main, &target_main) {
         let _ = fs::remove_file(&staged_main);
-        let _ = fs::remove_file(&backup_worker);
         if had_main_backup {
             let _ = fs::remove_file(&backup_main);
         }
+        // Roll back the first rename immediately. If rollback fails, preserve backup_worker
+        // under an emergency `.rollback-backup.<pid>` name excluded from startup cleanup
+        // and surface the rollback error instead of silently deleting the backup.
+        if had_old_worker {
+            if let Err(rollback_error) = rename(&backup_worker, &target_worker) {
+                let emergency_backup =
+                    install_dir.join(format!(".rudis-media-worker.rollback-backup.{pid}"));
+                let preserved = match rename(&backup_worker, &emergency_backup) {
+                    Ok(()) => emergency_backup,
+                    Err(_) => backup_worker,
+                };
+                return Err(UpdateError::Io(format!(
+                    "failed to replace main executable: {error}; rollback of rudis-media-worker from {} failed: {rollback_error}",
+                    preserved.display()
+                )));
+            }
+        } else if let Err(rollback_error) = fs::remove_file(&target_worker)
+            && rollback_error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(UpdateError::Io(format!(
+                "failed to replace main executable: {error}; rollback removal of rudis-media-worker failed: {rollback_error}"
+            )));
+        }
+        let _ = fs::remove_file(&backup_worker);
         return Err(UpdateError::Io(format!(
             "failed to replace main executable: {error}"
         )));
@@ -864,6 +1174,7 @@ pub fn validate_apply_update_paths(
                     "macOS target_dir must be a .app bundle".to_string(),
                 ));
             }
+            ensure_non_symlink_dir(&target_dir.join("Contents"), "target Contents")?;
             ensure_non_symlink_file(
                 &target_dir.join("Contents").join("Info.plist"),
                 "target Contents/Info.plist",
@@ -896,10 +1207,16 @@ pub fn validate_apply_update_paths(
                 ));
             }
 
+            ensure_non_symlink_dir(&source_dir.join("Contents"), "source Contents")?;
             ensure_non_symlink_file(
                 &source_dir.join("Contents").join("Info.plist"),
                 "source Contents/Info.plist",
             )?;
+            ensure_non_symlink_dir(
+                &source_dir.join("Contents").join("MacOS"),
+                "source Contents/MacOS",
+            )?;
+            validate_macos_app_bundle_symlinks(source_dir)?;
             let expected_cputype = if target_os == TargetPlatformOs::MacOsAarch64 {
                 MACHO_CPU_TYPE_ARM64
             } else {
@@ -1224,7 +1541,27 @@ fn apply_windows_portable_update_in(
             }
             Ok(())
         }
-        Err(message) => {
+        Err(mut message) => {
+            if crate::path_entry_exists(&bak_main) {
+                let emergency_main =
+                    target_dir.join(format!(".rudis-desktop.rollback-backup.{pid}"));
+                if fs::rename(&bak_main, &emergency_main).is_ok() {
+                    message.push_str(&format!(
+                        " (main backup preserved at {})",
+                        emergency_main.display()
+                    ));
+                }
+            }
+            if crate::path_entry_exists(&bak_worker) {
+                let emergency_worker =
+                    target_dir.join(format!(".rudis-media-worker.rollback-backup.{pid}"));
+                if fs::rename(&bak_worker, &emergency_worker).is_ok() {
+                    message.push_str(&format!(
+                        " (worker backup preserved at {})",
+                        emergency_worker.display()
+                    ));
+                }
+            }
             record_last_update_error_in(state_dir, &message);
             if relaunch {
                 relaunch_windows_binary(&dst_main, None);
@@ -1350,6 +1687,53 @@ fn apply_macos_bundle_update(
     apply_macos_bundle_update_in(source_dir, target_dir, &state_dir, relaunch)
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct MacosBundleSwapError {
+    message: String,
+    rollback_failed: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn swap_macos_bundle_dirs<F>(
+    source_dir: &Path,
+    target_dir: &Path,
+    bak_app: &Path,
+    mut rename: F,
+) -> Result<(), MacosBundleSwapError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let _ = fs::remove_dir_all(bak_app);
+
+    if let Err(error) = rename(target_dir, bak_app) {
+        return Err(MacosBundleSwapError {
+            message: format!("failed to move existing app bundle to backup: {error}"),
+            rollback_failed: false,
+        });
+    }
+
+    if let Err(error) = rename(source_dir, target_dir) {
+        if let Err(rollback_error) = rename(bak_app, target_dir) {
+            return Err(MacosBundleSwapError {
+                message: format!(
+                    "failed to move new app bundle into place: {error}; rollback from {} failed: {rollback_error}",
+                    bak_app.display()
+                ),
+                rollback_failed: true,
+            });
+        }
+        return Err(MacosBundleSwapError {
+            message: format!("failed to move new app bundle into place: {error}"),
+            rollback_failed: false,
+        });
+    }
+
+    // Best-effort removal of .bak: failure after the second rename must NOT roll back the update.
+    let _ = fs::remove_dir_all(bak_app);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn apply_macos_bundle_update_in(
     source_dir: &Path,
@@ -1361,34 +1745,32 @@ fn apply_macos_bundle_update_in(
         UpdateError::UnsupportedInstall("macOS target_dir has no parent".to_string())
     })?;
     let bak_app = parent.join(format!(".Rudis.app.bak.{}", std::process::id()));
-    let _ = fs::remove_dir_all(&bak_app);
 
-    if let Err(error) = fs::rename(target_dir, &bak_app) {
-        let message = format!("failed to move existing app bundle to backup: {error}");
-        record_last_update_error_in(state_dir, &message);
-        if relaunch {
-            relaunch_macos_bundle(target_dir);
+    match swap_macos_bundle_dirs(source_dir, target_dir, &bak_app, |from, to| {
+        fs::rename(from, to)
+    }) {
+        Ok(()) => {
+            if relaunch {
+                relaunch_macos_bundle(target_dir);
+            }
+            Ok(())
         }
-        return Err(UpdateError::Io(message));
-    }
-
-    if let Err(error) = fs::rename(source_dir, target_dir) {
-        let _ = fs::rename(&bak_app, target_dir);
-        let message = format!("failed to move new app bundle into place: {error}");
-        record_last_update_error_in(state_dir, &message);
-        if relaunch {
-            relaunch_macos_bundle(target_dir);
+        Err(swap_err) => {
+            let mut message = swap_err.message;
+            if swap_err.rollback_failed {
+                let emergency_bak =
+                    parent.join(format!(".Rudis.app.rollback-backup.{}", std::process::id()));
+                if fs::rename(&bak_app, &emergency_bak).is_ok() {
+                    message.push_str(&format!(" (preserved at {})", emergency_bak.display()));
+                }
+            }
+            record_last_update_error_in(state_dir, &message);
+            if relaunch && !swap_err.rollback_failed {
+                relaunch_macos_bundle(target_dir);
+            }
+            Err(UpdateError::Io(message))
         }
-        return Err(UpdateError::Io(message));
     }
-
-    // Best-effort removal of .bak: failure after the second rename must NOT roll back the update.
-    let _ = fs::remove_dir_all(&bak_app);
-
-    if relaunch {
-        relaunch_macos_bundle(target_dir);
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1443,6 +1825,103 @@ pub fn run_apply_installer_cli(
     }
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_INSTALLER_TIMEOUT_MS: u32 = 15 * 60 * 1000;
+#[cfg(any(windows, test))]
+const WIN32_WAIT_OBJECT_0: u32 = 0;
+#[cfg(any(windows, test))]
+const WIN32_WAIT_TIMEOUT: u32 = 0x0000_0102;
+#[cfg(any(windows, test))]
+const WIN32_ERROR_CANCELLED: u32 = 1223;
+
+#[cfg(any(windows, test))]
+fn escape_windows_quoted_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_installer_params(target_dir: &Path) -> String {
+    let raw = target_dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let normalized = if trimmed.len() == 2 && trimmed.ends_with(':') {
+        // Preserve drive root (e.g. "C:\") so Windows does not treat "C:" as CWD on C:.
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    let escaped = escape_windows_quoted_arg(&normalized);
+    format!("/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR=\"{escaped}\" /CLOSEAPPLICATIONS")
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_installer_shell_error(win32_error: u32) -> UpdateError {
+    if win32_error == WIN32_ERROR_CANCELLED {
+        UpdateError::PermissionDenied(
+            "Windows UAC elevation was cancelled by user (error 1223)".to_string(),
+        )
+    } else {
+        UpdateError::HelperFailed(format!(
+            "ShellExecuteExW failed with Win32 error {win32_error}"
+        ))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_installer_wait_and_exit(
+    wait_rc: u32,
+    exit_code: Option<u32>,
+) -> Result<(), UpdateError> {
+    if wait_rc == WIN32_WAIT_TIMEOUT {
+        return Err(UpdateError::HelperFailed(format!(
+            "Windows installer timed out after {} seconds",
+            WINDOWS_INSTALLER_TIMEOUT_MS / 1000
+        )));
+    }
+    if wait_rc != WIN32_WAIT_OBJECT_0 {
+        return Err(UpdateError::HelperFailed(format!(
+            "WaitForSingleObject failed with code {wait_rc}"
+        )));
+    }
+    let Some(code) = exit_code else {
+        return Err(UpdateError::HelperFailed(
+            "Windows installer exit code unavailable".to_string(),
+        ));
+    };
+    match code {
+        0 => Ok(()),
+        WIN32_ERROR_CANCELLED => Err(UpdateError::PermissionDenied(
+            "Windows UAC elevation was cancelled by user (status code 1223)".to_string(),
+        )),
+        other => Err(UpdateError::HelperFailed(format!(
+            "Windows installer exited with status code {other}"
+        ))),
+    }
+}
+
 #[cfg(windows)]
 fn run_windows_elevated_installer(
     installer: &Path,
@@ -1454,9 +1933,7 @@ fn run_windows_elevated_installer(
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
@@ -1464,13 +1941,7 @@ fn run_windows_elevated_installer(
 
     let stage_dir = installer.parent();
     let target_exe = target_dir.join("rudis-desktop.exe");
-
-    let trimmed_dir = target_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
-    let params =
-        format!("/SILENT /SUPPRESSMSGBOXES /ALLUSERS /DIR=\"{trimmed_dir}\" /CLOSEAPPLICATIONS");
+    let params = build_windows_installer_params(target_dir);
 
     let to_wide_nul =
         |value: &OsStr| -> Vec<u16> { value.encode_wide().chain(std::iter::once(0)).collect() };
@@ -1486,7 +1957,7 @@ fn run_windows_elevated_installer(
         )
     };
 
-    let exec_result = (|| -> Result<u32, String> {
+    let exec_result = (|| -> Result<(), UpdateError> {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -1498,27 +1969,40 @@ fn run_windows_elevated_installer(
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
-            return Err(format!("ShellExecuteExW failed with Win32 error {code}"));
+            return Err(classify_windows_installer_shell_error(code));
         }
         if info.hProcess.is_null() {
-            return Err("ShellExecuteExW returned null process handle".to_string());
+            return Err(UpdateError::HelperFailed(
+                "ShellExecuteExW returned null process handle".to_string(),
+            ));
         }
 
-        let wait_rc = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
-        let mut exit_code: u32 = 1;
-        let got_exit = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
-        unsafe {
-            CloseHandle(info.hProcess);
-        }
+        let wait_rc = unsafe { WaitForSingleObject(info.hProcess, WINDOWS_INSTALLER_TIMEOUT_MS) };
+        let exit_code = if wait_rc == WIN32_WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            let got_exit = unsafe { GetExitCodeProcess(info.hProcess, &mut code) };
+            let last_err = if got_exit == 0 {
+                Some(unsafe { GetLastError() })
+            } else {
+                None
+            };
+            unsafe {
+                CloseHandle(info.hProcess);
+            }
+            if let Some(err_code) = last_err {
+                return Err(UpdateError::HelperFailed(format!(
+                    "GetExitCodeProcess failed with Win32 error {err_code}"
+                )));
+            }
+            Some(code)
+        } else {
+            unsafe {
+                CloseHandle(info.hProcess);
+            }
+            None
+        };
 
-        if wait_rc != 0 {
-            return Err(format!("WaitForSingleObject failed with code {wait_rc}"));
-        }
-        if got_exit == 0 {
-            let code = unsafe { GetLastError() };
-            return Err(format!("GetExitCodeProcess failed with Win32 error {code}"));
-        }
-        Ok(exit_code)
+        classify_windows_installer_wait_and_exit(wait_rc, exit_code)
     })();
 
     if com_hr >= 0 {
@@ -1526,26 +2010,18 @@ fn run_windows_elevated_installer(
     }
 
     match exec_result {
-        Ok(0) => {
+        Ok(()) => {
             if relaunch {
                 relaunch_windows_binary(&target_exe, stage_dir);
             }
             Ok(())
         }
-        Ok(code) => {
-            let message = format!("Windows installer exited with status code {code}");
-            record_last_update_error(&message);
+        Err(error) => {
+            record_last_update_error(&error.to_string());
             if relaunch {
                 relaunch_windows_binary(&target_exe, stage_dir);
             }
-            Err(UpdateError::HelperFailed(message))
-        }
-        Err(message) => {
-            record_last_update_error(&message);
-            if relaunch {
-                relaunch_windows_binary(&target_exe, stage_dir);
-            }
-            Err(UpdateError::HelperFailed(message))
+            Err(error)
         }
     }
 }

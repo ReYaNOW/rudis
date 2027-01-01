@@ -434,14 +434,14 @@ impl WaylandPortalState {
     }
 
     /// Updates the configured bindings. If Push-to-Talk is currently active and its binding was
-    /// cleared (`None`), clears `ptt_active` and emits [`PlatformHotkeyEvent::ForcePttRelease`].
+    /// changed or cleared, clears `ptt_active` and emits [`PlatformHotkeyEvent::ForcePttRelease`].
     pub(crate) fn on_update_config(
         &mut self,
         config: PlatformHotkeysConfig,
     ) -> Vec<PlatformHotkeyEvent> {
-        let ptt_cleared = config.push_to_talk.is_none();
+        let ptt_changed = self.config.push_to_talk != config.push_to_talk;
         self.config = config;
-        if self.ptt_active && ptt_cleared {
+        if self.ptt_active && ptt_changed {
             self.ptt_active = false;
             return vec![PlatformHotkeyEvent::ForcePttRelease];
         }
@@ -735,9 +735,9 @@ fn extract_window_identifier(window: Option<&WindowHost>) -> Option<ashpd::Windo
 #[cfg(target_os = "linux")]
 fn apply_wayland_update_config(shared: &Arc<Mutex<WaylandShared>>, config: PlatformHotkeysConfig) {
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    let ptt_cleared = config.push_to_talk.is_none();
+    let ptt_changed = guard.config.push_to_talk != config.push_to_talk;
     guard.config = config;
-    if ptt_cleared && guard.ptt_active {
+    if ptt_changed && guard.ptt_active {
         guard.ptt_active = false;
         guard.events.push(PlatformHotkeyEvent::ForcePttRelease);
     }
@@ -826,7 +826,13 @@ async fn run_wayland_portal_loop(
         BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, ListShortcutsOptions,
     };
 
-    let Ok(portal) = GlobalShortcuts::new().await else {
+    // Build a fresh per-session D-Bus connection instead of `GlobalShortcuts::new()`, which
+    // caches a process-global `zbus::Connection` bound to the first ephemeral Tokio runtime.
+    let Ok(connection) = ashpd::zbus::Connection::session().await else {
+        mark_wayland_unavailable(&shared);
+        return;
+    };
+    let Ok(portal) = GlobalShortcuts::with_connection(connection).await else {
         mark_wayland_unavailable(&shared);
         return;
     };
@@ -1321,3 +1327,124 @@ fn run_x11_xi2_loop(
 #[cfg(test)]
 #[path = "linux_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wayland_ptt_rebind_tests {
+    use super::*;
+    use crate::hotkeys::PlatformModifierSet;
+
+    fn key_binding(key: PlatformHotkeyKey) -> PlatformHotkeyBinding {
+        PlatformHotkeyBinding {
+            key,
+            modifiers: PlatformModifierSet::default(),
+        }
+    }
+
+    #[test]
+    fn wayland_portal_state_update_config_releases_ptt_on_rebind_or_clear() {
+        let initial_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyV)),
+            toggle_mute: Some(key_binding(PlatformHotkeyKey::KeyM)),
+            toggle_deafen: None,
+        };
+        let mut state = WaylandPortalState::new(2, initial_cfg);
+        let _ = state.on_bind_shortcuts([(WAYLAND_SHORTCUT_ID_PTT, "V")]);
+
+        // Keeping the same PTT binding while changing another binding preserves active PTT.
+        assert_eq!(
+            state.on_activated(WAYLAND_SHORTCUT_ID_PTT),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        let same_ptt_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyV)),
+            toggle_mute: None,
+            toggle_deafen: Some(key_binding(PlatformHotkeyKey::KeyD)),
+        };
+        assert!(state.on_update_config(same_ptt_cfg).is_empty());
+
+        // Rebinding PTT from KeyV to KeyB while active emits ForcePttRelease.
+        let rebound_ptt_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyB)),
+            toggle_mute: None,
+            toggle_deafen: None,
+        };
+        assert_eq!(
+            state.on_update_config(rebound_ptt_cfg),
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        );
+
+        // Clearing PTT while active emits ForcePttRelease.
+        assert_eq!(
+            state.on_activated(WAYLAND_SHORTCUT_ID_PTT),
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert_eq!(
+            state.on_update_config(PlatformHotkeysConfig::default()),
+            vec![PlatformHotkeyEvent::ForcePttRelease]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_wayland_update_config_releases_ptt_on_rebind_or_clear_and_keeps_same_bind() {
+        let initial_cfg = PlatformHotkeysConfig {
+            push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyV)),
+            toggle_mute: Some(key_binding(PlatformHotkeyKey::KeyM)),
+            toggle_deafen: None,
+        };
+        let shared = Arc::new(Mutex::new(WaylandShared {
+            status: PlatformHotkeyBackendStatus::WaylandPortal {
+                bound_actions: vec![PlatformHotkeyAction::PushToTalk],
+                needs_configuration: false,
+            },
+            events: Vec::new(),
+            config: initial_cfg,
+            ptt_active: true,
+            paused: false,
+        }));
+
+        // Keeping the same PTT binding does not reset active PTT or emit ForcePttRelease.
+        apply_wayland_update_config(
+            &shared,
+            PlatformHotkeysConfig {
+                push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyV)),
+                toggle_mute: None,
+                toggle_deafen: Some(key_binding(PlatformHotkeyKey::KeyD)),
+            },
+        );
+        {
+            let guard = shared.lock().unwrap();
+            assert!(guard.ptt_active);
+            assert!(guard.events.is_empty());
+        }
+
+        // Rebinding PTT from KeyV to KeyB while active resets ptt_active and emits release.
+        apply_wayland_update_config(
+            &shared,
+            PlatformHotkeysConfig {
+                push_to_talk: Some(key_binding(PlatformHotkeyKey::KeyB)),
+                toggle_mute: None,
+                toggle_deafen: None,
+            },
+        );
+        {
+            let mut guard = shared.lock().unwrap();
+            assert!(!guard.ptt_active);
+            assert_eq!(guard.events, vec![PlatformHotkeyEvent::ForcePttRelease]);
+            guard.events.clear();
+            guard.ptt_active = true;
+        }
+
+        // Clearing PTT while active resets ptt_active and emits release.
+        apply_wayland_update_config(&shared, PlatformHotkeysConfig::default());
+        {
+            let guard = shared.lock().unwrap();
+            assert!(!guard.ptt_active);
+            assert_eq!(guard.events, vec![PlatformHotkeyEvent::ForcePttRelease]);
+        }
+    }
+}

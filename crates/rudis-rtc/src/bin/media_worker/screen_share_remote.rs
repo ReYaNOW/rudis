@@ -30,8 +30,9 @@ use uuid::Uuid;
 use rudis_rtc::audio::TARGET_SAMPLE_RATE;
 use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent, encode_json_line};
 use rudis_rtc::screen_capture::{
-    CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession, i420_to_abgr,
-    list_audio_app_sources, list_video_sources, rgba_to_i420, scale_rgba_fit, target_bounding_box,
+    CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
+    fit_even_dimensions, i420_to_abgr, list_audio_app_sources, list_video_sources, rgba_to_i420,
+    scale_rgba_fit, target_bounding_box,
 };
 use rudis_rtc::video::I420Planes;
 
@@ -448,12 +449,16 @@ impl RemoteTrackRegistry {
 
 #[must_use]
 pub(super) fn bucket_remote_fps(measured_fps: f64) -> u32 {
-    if !measured_fps.is_finite() || measured_fps < 22.5 {
-        15
-    } else if measured_fps < 45.0 {
+    if !measured_fps.is_finite() || measured_fps < 1.0 {
+        return 0;
+    }
+    let rounded = measured_fps.round().clamp(1.0, 240.0) as u32;
+    if (28..=32).contains(&rounded) {
         30
-    } else {
+    } else if (58..=62).contains(&rounded) {
         60
+    } else {
+        rounded
     }
 }
 
@@ -578,18 +583,41 @@ pub(super) fn publish_paced_screen_frame(
     now: Instant,
 ) {
     let (max_w, max_h) = target_bounding_box(target_res);
-    let Some((dst_w, dst_h)) = scale_rgba_fit(
+    let Some((dst_w, dst_h)) = fit_even_dimensions(frame.width, frame.height, max_w, max_h) else {
+        return;
+    };
+    let rgba_slice: &[u8] = if dst_w == frame.width && dst_h == frame.height {
+        let Some(expected) = usize::try_from(frame.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(frame.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(slice) = frame.rgba.get(..expected) else {
+            return;
+        };
+        slice
+    } else if scale_rgba_fit(
         &frame.rgba,
         frame.width,
         frame.height,
         max_w,
         max_h,
         &mut scratch.scaled_rgba,
-    ) else {
+    )
+    .is_some()
+    {
+        scratch.scaled_rgba.as_slice()
+    } else {
         return;
     };
     if rgba_to_i420(
-        &scratch.scaled_rgba,
+        rgba_slice,
         dst_w,
         dst_h,
         &mut scratch.y_buf,
@@ -620,10 +648,10 @@ pub(super) fn publish_paced_screen_frame(
         return;
     }
     let preview = if dst_w <= LOCAL_PREVIEW_MAX_WIDTH && dst_h <= LOCAL_PREVIEW_MAX_HEIGHT {
-        Some((dst_w, dst_h, scratch.scaled_rgba.as_slice()))
+        Some((dst_w, dst_h, rgba_slice))
     } else {
         scale_rgba_fit(
-            &scratch.scaled_rgba,
+            rgba_slice,
             dst_w,
             dst_h,
             LOCAL_PREVIEW_MAX_WIDTH,
@@ -1370,5 +1398,25 @@ mod tests {
         assert_eq!(audio.source, TrackSource::ScreenshareAudio);
         assert!(!audio.dtx && audio.red);
         assert_eq!(audio.audio_encoding.unwrap().max_bitrate, 96_000);
+    }
+
+    #[test]
+    fn bucket_remote_fps_reports_honest_fps_with_soft_snap() {
+        assert_eq!(bucket_remote_fps(15.0), 15);
+        assert_eq!(bucket_remote_fps(21.0), 21);
+        assert_eq!(bucket_remote_fps(22.4), 22);
+        assert_eq!(bucket_remote_fps(28.0), 30);
+        assert_eq!(bucket_remote_fps(29.0), 30);
+        assert_eq!(bucket_remote_fps(32.0), 30);
+        assert_eq!(bucket_remote_fps(33.0), 33);
+        assert_eq!(bucket_remote_fps(58.5), 60);
+        assert_eq!(bucket_remote_fps(62.0), 60);
+        assert_eq!(bucket_remote_fps(63.0), 63);
+        assert_eq!(bucket_remote_fps(0.5), 0);
+        assert_eq!(bucket_remote_fps(-5.0), 0);
+        assert_eq!(bucket_remote_fps(f64::NAN), 0);
+        assert_eq!(bucket_remote_fps(f64::INFINITY), 0);
+        assert_eq!(bucket_remote_fps(f64::NEG_INFINITY), 0);
+        assert_eq!(bucket_remote_fps(300.0), 240);
     }
 }

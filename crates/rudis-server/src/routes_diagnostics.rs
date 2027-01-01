@@ -33,7 +33,7 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Secret key names matched case-insensitively before `=` or `:`.
 /// Ordered longest-first so compound names match before shorter suffixes.
-const SECRET_KEYS: [&str; 9] = [
+const SECRET_KEYS: [&str; 10] = [
     "rudis_master_secret",
     "livekit_api_secret",
     "refresh_token",
@@ -43,6 +43,7 @@ const SECRET_KEYS: [&str; 9] = [
     "api_key",
     "secret",
     "ticket",
+    "token",
 ];
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -64,7 +65,7 @@ pub struct AdminDiagnosticReportsQuery {
 }
 
 /// Redacts credentials, tokens, JWTs, tickets, and secrets from diagnostic text
-/// (`Bearer ...`, `eyJ...`, `refresh_token`, `access_token`, `password`, `ticket`,
+/// (`Bearer ...`, `eyJ...`, `refresh_token`, `access_token`, `token`, `password`, `ticket`,
 /// `secret`, `authorization`, `api_key`, `RUDIS_MASTER_SECRET`).
 #[must_use]
 pub fn sanitize_diagnostic_text(input: &str) -> String {
@@ -136,7 +137,19 @@ pub fn sanitize_diagnostic_json(value: serde_json::Value) -> serde_json::Value {
 
 fn is_sensitive_json_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    SECRET_KEYS.iter().any(|secret| lower.contains(secret))
+    let head = lower
+        .split(['=', ':'])
+        .next()
+        .unwrap_or(&lower)
+        .trim()
+        .trim_matches(['"', '\'']);
+    SECRET_KEYS.iter().any(|&secret| {
+        if secret == "token" {
+            head == "token" || head.ends_with("_token") || head.ends_with("-token")
+        } else {
+            lower.contains(secret)
+        }
+    })
 }
 
 fn escaped_quote_at(bytes: &[u8], pos: usize) -> Option<u8> {
@@ -860,5 +873,38 @@ mod tests {
         assert_eq!(cleaned["items"][0], "Bearer [REDACTED]");
         assert_eq!(cleaned["items"][1], 42);
         assert_eq!(cleaned["items"][2], true);
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_bare_token_and_preserves_non_secret_counters() {
+        let raw = "GET /rtc?token=opaque-secret-123&room=main \
+                   access_token=at_secret_456 \
+                   {\"token\": \"json-secret-789\", \"token_count\": 5}";
+        let cleaned = sanitize_diagnostic_text(raw);
+
+        assert!(!cleaned.contains("opaque-secret-123"));
+        assert!(!cleaned.contains("at_secret_456"));
+        assert!(!cleaned.contains("json-secret-789"));
+        assert!(cleaned.contains("token=[REDACTED]&room=main"));
+        assert!(cleaned.contains("access_token=[REDACTED]"));
+        assert!(cleaned.contains("\"token\": \"[REDACTED]\""));
+        assert!(cleaned.contains("\"token_count\": 5"));
+        assert_eq!(sanitize_diagnostic_text(&cleaned), cleaned);
+
+        let json_input = serde_json::json!({
+            "token": "secret",
+            "access_token": "at_secret",
+            "livekit_token": "lk_secret",
+            "token_count": 12,
+            "token_ttl_secs": 300,
+            "room": "general"
+        });
+        let cleaned_json = sanitize_diagnostic_json(json_input);
+        assert_eq!(cleaned_json["token"], "[REDACTED]");
+        assert_eq!(cleaned_json["access_token"], "[REDACTED]");
+        assert_eq!(cleaned_json["livekit_token"], "[REDACTED]");
+        assert_eq!(cleaned_json["token_count"], 12);
+        assert_eq!(cleaned_json["token_ttl_secs"], 300);
+        assert_eq!(cleaned_json["room"], "general");
     }
 }

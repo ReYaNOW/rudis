@@ -761,3 +761,499 @@ impl GifEmojiPickerState {
         tid
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ElementState, Modifiers, MouseButtonKind, UiAction, UiInputEvent};
+    use rudis_draw::TextureIds;
+    use rudis_proto::GifCategoryDto;
+    use rudis_text::{BitmapEmojiRaster, EmptyFallback, TextSystem};
+
+    fn make_text_system() -> TextSystem {
+        TextSystem::new(
+            Box::new(EmptyFallback),
+            Box::new(BitmapEmojiRaster::bundled_only()),
+            TextureIds::new(),
+        )
+    }
+
+    #[test]
+    fn category_click_overlapping_gif_button_searches_instead_of_toggling() {
+        let scale = 1.333_f32;
+        let vp = Viewport::new(2560, 1440, scale);
+        let anchor = Rect::new(1000.0, 900.0, 34.0, 34.0);
+        let snap = AppStateSnapshot {
+            gif_configured: true,
+            gif_categories_loaded: true,
+            gif_categories: vec![GifCategoryDto {
+                name: "Cats".to_string(),
+                query: "cats".to_string(),
+                preview_url: String::new(),
+            }],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut picker = GifEmojiPickerState::new();
+        let _ = picker.prepare_open(PickerTab::Gifs, Some(&snap));
+        picker.gif_sub_tab = GifSubTab::Categories;
+
+        let mut ts = make_text_system();
+        let mut list = DrawList::new();
+        let mut picker_rect = None;
+        let mut emoji_cells = Vec::new();
+
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        ts.begin_frame(&mut list);
+        picker.render(
+            &mut list,
+            &mut ts,
+            PickerRenderCtx {
+                snapshot: &snap,
+                target: EmojiPickerTarget::Composer,
+                anchor,
+                viewport: vp,
+            },
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+
+        let card_rect = picker.layout.card_rect.expect("picker card rect");
+        let cat = picker
+            .layout
+            .gif_categories
+            .first()
+            .expect("rendered category card")
+            .clone();
+        let overlapping_gif_btn = Rect::new(cat.rect.x + 4.0, cat.rect.y + 4.0, 34.0, 34.0);
+        let click_x = cat.rect.x + 12.0;
+        let click_y = cat.rect.y + 12.0;
+
+        let mut actions = Vec::new();
+        let outcome = picker.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: click_x,
+                y_dp: click_y,
+                modifiers: Modifiers::default(),
+            },
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap,
+                reply_to: None,
+                gif_btn_rect: overlapping_gif_btn,
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &emoji_cells,
+                scale,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(outcome, PickerEventOutcome::Consumed);
+        assert_eq!(picker.search_input.value(), "cats");
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::SearchGifs { query }) if query == "cats")),
+            "expected CoreCommand::SearchGifs(\"cats\"), got {actions:?}"
+        );
+
+        // Clicking the composer GIF button outside the open card must still toggle the tab.
+        let outside_gif_btn = Rect::new(
+            card_rect.right() + 20.0,
+            card_rect.bottom() + 20.0,
+            34.0,
+            34.0,
+        );
+        actions.clear();
+        let toggle_outcome = picker.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: outside_gif_btn.x + 10.0,
+                y_dp: outside_gif_btn.y + 10.0,
+                modifiers: Modifiers::default(),
+            },
+            PickerEventCtx {
+                target: EmojiPickerTarget::Composer,
+                snapshot: &snap,
+                reply_to: None,
+                gif_btn_rect: outside_gif_btn,
+                emoji_btn_rect: Rect::default(),
+                emoji_cells: &emoji_cells,
+                scale,
+            },
+            &mut ts,
+            &mut actions,
+        );
+        assert_eq!(
+            toggle_outcome,
+            PickerEventOutcome::ToggleComposerTab(PickerTab::Gifs)
+        );
+    }
+
+    #[test]
+    fn render_gif_grid_hides_stale_items_while_loading_new_query() {
+        let scale = 1.333_f32;
+        let vp = Viewport::new(2560, 1440, scale);
+        let anchor = Rect::new(1000.0, 900.0, 34.0, 34.0);
+        let mut snap = AppStateSnapshot {
+            gif_configured: true,
+            gif_loading: true,
+            gif_query: String::new(),
+            gif_items: vec![GifItemDto {
+                id: "trend-1".to_string(),
+                title: "Trending".to_string(),
+                gif_url: "https://media.klipy.example/trend-1.gif".to_string(),
+                preview_url: "https://media.klipy.example/trend-1-preview.gif".to_string(),
+                width: 320,
+                height: 240,
+            }],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut picker = GifEmojiPickerState::new();
+        let _ = picker.prepare_open(PickerTab::Gifs, Some(&snap));
+        picker.gif_sub_tab = GifSubTab::Categories;
+        picker.search_input.set_value("cats");
+
+        let mut ts = make_text_system();
+        let mut list = DrawList::new();
+        let mut picker_rect = None;
+        let mut emoji_cells = Vec::new();
+
+        // While loading with a mismatched snapshot query, stale Trending GIF cards must not appear.
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        ts.begin_frame(&mut list);
+        picker.render(
+            &mut list,
+            &mut ts,
+            PickerRenderCtx {
+                snapshot: &snap,
+                target: EmojiPickerTarget::Composer,
+                anchor,
+                viewport: vp,
+            },
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert!(
+            picker.layout.gif_cards.is_empty(),
+            "stale Trending GIF cards must not be populated while loading a new query"
+        );
+
+        // Even before CoreWorker flips gif_loading=true, a mismatched query without pending debounce
+        // must not draw stale Trending cards.
+        snap.gif_loading = false;
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        ts.begin_frame(&mut list);
+        picker.render(
+            &mut list,
+            &mut ts,
+            PickerRenderCtx {
+                snapshot: &snap,
+                target: EmojiPickerTarget::Composer,
+                anchor,
+                viewport: vp,
+            },
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert!(
+            picker.layout.gif_cards.is_empty(),
+            "stale Trending GIF cards must not be populated before SearchGifs snapshot arrives"
+        );
+
+        // Once the snapshot matches the search query and finishes loading, cards render normally.
+        snap.gif_query = "cats".to_string();
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        ts.begin_frame(&mut list);
+        picker.render(
+            &mut list,
+            &mut ts,
+            PickerRenderCtx {
+                snapshot: &snap,
+                target: EmojiPickerTarget::Composer,
+                anchor,
+                viewport: vp,
+            },
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(picker.layout.gif_cards.len(), 1);
+    }
+
+    #[test]
+    fn gif_load_more_error_does_not_spam_and_retries_after_scroll_away() {
+        let scale = 1.333_f32;
+        let vp = Viewport::new(2560, 1440, scale);
+        let anchor = Rect::new(1000.0, 900.0, 34.0, 34.0);
+        let items: Vec<GifItemDto> = (0..20)
+            .map(|i| GifItemDto {
+                id: format!("gif-{i}"),
+                title: format!("GIF {i}"),
+                gif_url: format!("https://media.klipy.example/gif-{i}.gif"),
+                preview_url: format!("https://media.klipy.example/gif-{i}-preview.gif"),
+                width: 320,
+                height: 240,
+            })
+            .collect();
+        let mut snap = AppStateSnapshot {
+            gif_configured: true,
+            gif_has_next: true,
+            gif_next_page: 2,
+            gif_items: items,
+            ..AppStateSnapshot::default()
+        };
+
+        let mut picker = GifEmojiPickerState::new();
+        let _ = picker.prepare_open(PickerTab::Gifs, Some(&snap));
+        picker.gif_sub_tab = GifSubTab::Trending;
+
+        let mut ts = make_text_system();
+        let mut list = DrawList::new();
+        let mut picker_rect = None;
+        let mut emoji_cells = Vec::new();
+
+        let render_once = |picker: &mut GifEmojiPickerState,
+                           snap: &AppStateSnapshot,
+                           list: &mut DrawList,
+                           ts: &mut TextSystem,
+                           picker_rect: &mut Option<Rect>,
+                           emoji_cells: &mut Vec<(&'static str, Rect)>| {
+            list.begin(vp.width_px, vp.height_px, vp.scale, None);
+            ts.begin_frame(list);
+            picker.render(
+                list,
+                ts,
+                PickerRenderCtx {
+                    snapshot: snap,
+                    target: EmojiPickerTarget::Composer,
+                    anchor,
+                    viewport: vp,
+                },
+                picker_rect,
+                emoji_cells,
+            );
+        };
+
+        let drain_load_more_gifs = |p: &mut GifEmojiPickerState| -> usize {
+            p.drain_pending_commands()
+                .into_iter()
+                .filter(|cmd| matches!(cmd, CoreCommand::LoadMoreGifs))
+                .count()
+        };
+
+        // Initial render at top establishes scroll bounds without requesting page 2.
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert!(picker.gif_scroll.max_scroll_dp() > 2.0 * (GIF_CARD_H + GIF_CARD_GAP));
+        assert_eq!(drain_load_more_gifs(&mut picker), 0);
+
+        // Scroll to bottom -> requests LoadMoreGifs once.
+        let max_scroll = picker.gif_scroll.max_scroll_dp();
+        picker.gif_scroll.set_offset_dp(max_scroll, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_gifs(&mut picker), 1);
+
+        // LoadMoreGifs fails: gif_error is set while gif_next_page remains 2.
+        // Staying at bottom across frames must NOT spam retries at 240 FPS.
+        snap.gif_error = Some("network timeout".to_string());
+        for _ in 0..5 {
+            render_once(
+                &mut picker,
+                &snap,
+                &mut list,
+                &mut ts,
+                &mut picker_rect,
+                &mut emoji_cells,
+            );
+            assert_eq!(
+                drain_load_more_gifs(&mut picker),
+                0,
+                "must not spam LoadMoreGifs on every frame while sitting at bottom after error"
+            );
+        }
+
+        // Scroll away from bottom -> clears last_requested_gif_page without issuing a request.
+        picker.gif_scroll.set_offset_dp(0.0, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_gifs(&mut picker), 0);
+        assert_eq!(picker.last_requested_gif_page, None);
+
+        // Scroll back to bottom -> retries LoadMoreGifs once, then stops again.
+        picker.gif_scroll.set_offset_dp(max_scroll, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_gifs(&mut picker), 1);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_gifs(&mut picker), 0);
+    }
+
+    #[test]
+    fn sticker_load_more_error_does_not_spam_and_retries_after_scroll_away() {
+        let scale = 1.333_f32;
+        let vp = Viewport::new(2560, 1440, scale);
+        let anchor = Rect::new(1000.0, 900.0, 34.0, 34.0);
+        let items: Vec<StickerItemDto> = (0..30)
+            .map(|i| StickerItemDto {
+                id: format!("st-{i}"),
+                title: format!("Sticker {i}"),
+                sticker_url: format!("https://media.klipy.example/st-{i}.webp"),
+                preview_url: format!("https://media.klipy.example/st-{i}-preview.webp"),
+                width: 256,
+                height: 256,
+            })
+            .collect();
+        let mut snap = AppStateSnapshot {
+            sticker_configured: true,
+            sticker_has_next: true,
+            sticker_next_page: 2,
+            sticker_items: items,
+            ..AppStateSnapshot::default()
+        };
+
+        let mut picker = GifEmojiPickerState::new();
+        let _ = picker.prepare_open(PickerTab::Stickers, Some(&snap));
+
+        let mut ts = make_text_system();
+        let mut list = DrawList::new();
+        let mut picker_rect = None;
+        let mut emoji_cells = Vec::new();
+
+        let render_once = |picker: &mut GifEmojiPickerState,
+                           snap: &AppStateSnapshot,
+                           list: &mut DrawList,
+                           ts: &mut TextSystem,
+                           picker_rect: &mut Option<Rect>,
+                           emoji_cells: &mut Vec<(&'static str, Rect)>| {
+            list.begin(vp.width_px, vp.height_px, vp.scale, None);
+            ts.begin_frame(list);
+            picker.render(
+                list,
+                ts,
+                PickerRenderCtx {
+                    snapshot: snap,
+                    target: EmojiPickerTarget::Composer,
+                    anchor,
+                    viewport: vp,
+                },
+                picker_rect,
+                emoji_cells,
+            );
+        };
+
+        let drain_load_more_stickers = |p: &mut GifEmojiPickerState| -> usize {
+            p.drain_pending_commands()
+                .into_iter()
+                .filter(|cmd| matches!(cmd, CoreCommand::LoadMoreStickers))
+                .count()
+        };
+
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert!(picker.sticker_scroll.max_scroll_dp() > 2.0 * (STICKER_CARD_H + STICKER_CARD_GAP));
+        assert_eq!(drain_load_more_stickers(&mut picker), 0);
+
+        let max_scroll = picker.sticker_scroll.max_scroll_dp();
+        picker.sticker_scroll.set_offset_dp(max_scroll, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_stickers(&mut picker), 1);
+
+        snap.sticker_error = Some("network timeout".to_string());
+        for _ in 0..5 {
+            render_once(
+                &mut picker,
+                &snap,
+                &mut list,
+                &mut ts,
+                &mut picker_rect,
+                &mut emoji_cells,
+            );
+            assert_eq!(
+                drain_load_more_stickers(&mut picker),
+                0,
+                "must not spam LoadMoreStickers on every frame while sitting at bottom after error"
+            );
+        }
+
+        picker.sticker_scroll.set_offset_dp(0.0, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_stickers(&mut picker), 0);
+        assert_eq!(picker.last_requested_sticker_page, None);
+
+        picker.sticker_scroll.set_offset_dp(max_scroll, scale);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_stickers(&mut picker), 1);
+        render_once(
+            &mut picker,
+            &snap,
+            &mut list,
+            &mut ts,
+            &mut picker_rect,
+            &mut emoji_cells,
+        );
+        assert_eq!(drain_load_more_stickers(&mut picker), 0);
+    }
+}

@@ -638,8 +638,17 @@ pub async fn decline_call(
     ensure_livekit_healthy(&state).await?;
 
     let mut tx = state.pool.begin().await?;
+    let chat_id: Uuid = sqlx::query_scalar("SELECT chat_id FROM calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
+
+    let _ = lock_chat_sequences(&mut tx, chat_id).await?;
+    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
+
     let row = sqlx::query(
-        "SELECT chat_id, kind, livekit_room, started_by \
+        "SELECT kind, livekit_room, started_by \
          FROM calls \
          WHERE id = $1 \
          FOR UPDATE",
@@ -649,12 +658,10 @@ pub async fn decline_call(
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "call not found"))?;
 
-    let chat_id: Uuid = row.try_get("chat_id")?;
     let kind = parse_call_kind(&row.try_get::<String, _>("kind")?);
     let livekit_room: String = row.try_get("livekit_room")?;
     let started_by: Uuid = row.try_get("started_by")?;
 
-    let _ = require_active_member(&mut tx, chat_id, auth.user_id).await?;
     if kind != CallKind::Dm {
         return Err(AppError::new(
             ErrorCode::CallNotActive,
@@ -688,6 +695,16 @@ pub async fn decline_call(
         "UPDATE call_participants \
          SET state = 'declined', left_at = now() \
          WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(call_id)
+    .bind(auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE call_participants \
+         SET state = 'left', left_at = now() \
+         WHERE call_id = $1 AND user_id <> $2 AND state IN ('ringing', 'joined')",
     )
     .bind(call_id)
     .bind(auth.user_id)
