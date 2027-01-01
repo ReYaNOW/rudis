@@ -247,6 +247,7 @@ impl MobileCallScreen {
         if self.fullscreen.is_some() {
             return GestureTarget {
                 drag: GestureDrag::Scroll(NODE_CALL_FULLSCREEN_PAN),
+                scroll_x: Some(NODE_CALL_FULLSCREEN_PAN),
                 ..GestureTarget::default()
             };
         }
@@ -362,9 +363,18 @@ impl MobileCallScreen {
 
         let top_dp = (args.insets.top_px.max(0) as f32 / s).round();
         let bot_dp = (args.insets.bottom_px.max(0) as f32 / s).round();
+        let left_dp = (args.insets.left_px.max(0) as f32 / s).round();
+        let right_dp = (args.insets.right_px.max(0) as f32 / s).round();
 
         if let Some(target) = self.fullscreen {
-            self.render_fullscreen(&mut args, target, vw, vh, top_dp, s);
+            self.render_fullscreen(
+                &mut args,
+                target,
+                vw,
+                vh,
+                (top_dp, bot_dp, left_dp, right_dp),
+                s,
+            );
         } else {
             self.render_portrait(&mut args, vw, vh, top_dp, bot_dp, s);
         }
@@ -419,9 +429,10 @@ impl MobileCallScreen {
         target: CallFullscreenTarget,
         vw: f32,
         vh: f32,
-        top_dp: f32,
+        insets_dp: (f32, f32, f32, f32),
         s: f32,
     ) {
+        let (top_dp, bot_dp, left_dp, right_dp) = insets_dp;
         let me_id = args.snapshot.me.as_ref().map(|u| u.id);
         let (frame, title) =
             resolve_fullscreen_media(args.snapshot, args.video_frames, target, me_id);
@@ -439,28 +450,29 @@ impl MobileCallScreen {
             ),
             s,
         );
+        let safe_left = (left_dp + 16.0).round();
+        let safe_right = (vw - right_dp - 16.0).max(safe_left + 40.0).round();
+        let safe_w = (safe_right - safe_left).max(60.0);
         if let Some(f) = frame {
             let fitted = fit_video_rect(media_rect, f.width, f.height, f.rotation_deg, s);
             args.videos
                 .draw_frame(args.list, fitted, f, false, 0.0, 1.0);
         } else {
-            args.list.rounded_rect(
-                snap_rect(
-                    Rect::new(
-                        16.0,
-                        top_dp + 64.0,
-                        (vw - 32.0).max(60.0),
-                        (vh - top_dp - 88.0).max(60.0),
-                    ),
-                    s,
+            let placeholder_rect = snap_rect(
+                Rect::new(
+                    safe_left,
+                    top_dp + 64.0,
+                    safe_w,
+                    (vh - top_dp - bot_dp - 88.0).max(60.0),
                 ),
-                [12.0; 4],
-                palette::BG_PANEL,
+                s,
             );
+            args.list
+                .rounded_rect(placeholder_rect, [12.0; 4], palette::BG_PANEL);
             draw_centered_text(
                 args.list,
                 args.text,
-                Rect::new(0.0, 0.0, vw, vh),
+                placeholder_rect,
                 "Ожидание видеопотока...",
                 14.0,
                 palette::TEXT_SECONDARY,
@@ -469,14 +481,16 @@ impl MobileCallScreen {
         }
 
         let bar_y = (top_dp + 10.0).round();
-        let max_pill_w = (vw - 80.0).max(88.0);
+        let exit_size = 40.0;
+        let exit_x = (safe_right - exit_size).max(safe_left).round();
+        let max_pill_w = (exit_x - safe_left - 12.0).max(88.0);
         let mut pill_para = Paragraph::new(Wrap::Words);
         pill_para.push(&title, TextStyle::sans_bold(13.5, palette::TEXT).ellipsis());
         pill_para.layout(args.text, (max_pill_w - 28.0).max(40.0), s);
         let pill_w = (pill_para.max_line_width_px() / s + 28.0)
             .clamp(88.0, max_pill_w)
             .round();
-        let pill_rect = snap_rect(Rect::new(16.0, bar_y, pill_w, 36.0), s);
+        let pill_rect = snap_rect(Rect::new(safe_left, bar_y, pill_w, 36.0), s);
         args.list
             .rounded_rect(pill_rect, [18.0; 4], palette::BG_PANEL.with_alpha(0.88));
         let ptx = round_px(pill_rect.x + 14.0, s) / s;
@@ -486,7 +500,7 @@ impl MobileCallScreen {
         ) / s;
         args.text.draw_paragraph(args.list, &pill_para, ptx, pty);
 
-        let exit_rect = snap_rect(Rect::new((vw - 56.0).max(16.0), bar_y, 40.0, 40.0), s);
+        let exit_rect = snap_rect(Rect::new(exit_x, bar_y, exit_size, exit_size), s);
         args.list
             .rounded_rect(exit_rect, [20.0; 4], palette::BTN_NEUTRAL);
         draw_icon(

@@ -123,8 +123,14 @@ pub struct MobileAuthScreen {
     submit_attempted: bool,
     password_visible: bool,
     scroll_y_px: f32,
+    last_render_scroll_y_px: f32,
+    content_base_height_px: f32,
     content_height_px: f32,
     viewport_height_px: f32,
+    last_clip_top_px: f32,
+    last_clip_bottom_px: f32,
+    pending_scroll_field: Option<ImeFieldId>,
+    needs_scroll_redraw: bool,
     last_require_invite_code: Option<bool>,
     last_mandatory_unsupported: bool,
     last_authenticating: bool,
@@ -150,8 +156,14 @@ impl MobileAuthScreen {
             submit_attempted: false,
             password_visible: false,
             scroll_y_px: 0.0,
+            last_render_scroll_y_px: 0.0,
+            content_base_height_px: 0.0,
             content_height_px: 0.0,
             viewport_height_px: 0.0,
+            last_clip_top_px: 0.0,
+            last_clip_bottom_px: 0.0,
+            pending_scroll_field: None,
+            needs_scroll_redraw: false,
             last_require_invite_code: None,
             last_mandatory_unsupported: false,
             last_authenticating: false,
@@ -301,10 +313,91 @@ impl MobileAuthScreen {
         self.probe_in_flight = false;
     }
 
+    /// Returns whether the invite code field is visible based on the last synced snapshot.
+    #[must_use]
+    pub fn is_invite_visible_cached(&self) -> bool {
+        self.active_tab != AuthTab::Login && self.last_require_invite_code.unwrap_or(true)
+    }
+
+    /// Returns whether the invite code field is strictly required based on the last synced snapshot.
+    #[must_use]
+    pub fn is_invite_required_cached(&self) -> bool {
+        self.active_tab != AuthTab::Login && self.last_require_invite_code.unwrap_or(false)
+    }
+
+    pub fn take_scroll_redraw_needed(&mut self) -> bool {
+        std::mem::take(&mut self.needs_scroll_redraw)
+    }
+
+    fn field_rect_dp(&self, field: ImeFieldId) -> Option<Rect> {
+        let r = match field {
+            ImeFieldId::AuthServerUrl => Some(self.layout.server_url_rect),
+            ImeFieldId::AuthDisplayName => self.layout.display_name_rect,
+            ImeFieldId::AuthUsername => self.layout.username_rect,
+            ImeFieldId::AuthPassword => self.layout.password_rect,
+            ImeFieldId::AuthInviteCode => self.layout.invite_code_rect,
+            _ => None,
+        }?;
+        (r.w > 0.0 && r.h > 0.0).then_some(r)
+    }
+
+    /// Adjusts vertical scroll so `field` stays visible below the status bar
+    /// and above the software keyboard with a 16 dp margin.
+    pub fn scroll_into_view(
+        &mut self,
+        field: ImeFieldId,
+        insets: MobileInsets,
+        scale: f32,
+    ) -> bool {
+        let s = safe_mobile_scale(scale);
+        let Some(rect_dp) = self.field_rect_dp(field) else {
+            self.pending_scroll_field = Some(field);
+            return false;
+        };
+        if self.viewport_height_px <= 0.0 {
+            self.pending_scroll_field = Some(field);
+            return false;
+        }
+        self.pending_scroll_field = None;
+        let effective_bottom_px = insets.ime_px.max(insets.bottom_px).max(0) as f32;
+        if self.content_base_height_px > 0.0 {
+            self.content_height_px = (self.content_base_height_px + effective_bottom_px).round();
+        }
+        let max_scroll = (self.content_height_px - self.viewport_height_px).max(0.0);
+        let visible_top = (insets.top_px.max(0) as f32).round();
+        let visible_bottom = (self.viewport_height_px - effective_bottom_px)
+            .max(visible_top)
+            .round();
+        let margin_px = (16.0 * s).round();
+
+        let delta_scroll = self.scroll_y_px - self.last_render_scroll_y_px;
+        let top_px = (rect_dp.y * s).round() - delta_scroll;
+        let bot_px = (rect_dp.bottom() * s).round() - delta_scroll;
+
+        let prev = self.scroll_y_px;
+        let mut next = prev;
+        if bot_px + margin_px > visible_bottom {
+            let need = (bot_px + margin_px) - visible_bottom;
+            next = (prev + need).clamp(0.0, max_scroll).round();
+            if top_px - (next - prev) < visible_top {
+                let top_need = visible_top - top_px;
+                next = (prev - top_need).clamp(0.0, max_scroll).round();
+            }
+        } else if top_px - margin_px < visible_top {
+            let need = visible_top - (top_px - margin_px);
+            next = (prev - need).clamp(0.0, max_scroll).round();
+        }
+        self.scroll_y_px = next;
+        (next - prev).abs() > 0.5
+    }
+
     pub fn on_logout(&mut self) {
         self.clear_sensitive_fields();
         self.user_edited_server_url = false;
         self.scroll_y_px = 0.0;
+        self.last_render_scroll_y_px = 0.0;
+        self.pending_scroll_field = None;
+        self.needs_scroll_redraw = false;
     }
 
     pub fn scroll_by_px(&mut self, dy_px: f32) {
@@ -514,6 +607,11 @@ impl MobileAuthScreen {
         let vw_dp = args.viewport_px.0 as f32 / s;
         let vh_dp = args.viewport_px.1 as f32 / s;
         self.viewport_height_px = args.viewport_px.1 as f32;
+        self.last_require_invite_code = args
+            .snapshot
+            .server_info
+            .as_ref()
+            .map(|i| i.require_invite_code);
         self.hits.clear();
         self.layout = MobileAuthLayout::default();
 
@@ -526,6 +624,12 @@ impl MobileAuthScreen {
         let bottom_inset_dp =
             (args.insets.bottom_px.max(args.insets.ime_px).max(0) as f32 / s).round();
         let scroll_dp = self.scroll_y_px.round() / s;
+        self.last_render_scroll_y_px = self.scroll_y_px.round();
+        self.last_clip_top_px = (args.insets.top_px.max(0) as f32).round();
+        self.last_clip_bottom_px = (self.viewport_height_px
+            - args.insets.ime_px.max(args.insets.bottom_px).max(0) as f32)
+            .max(self.last_clip_top_px)
+            .round();
         let bctx = AuthBlockCtx {
             snapshot: args.snapshot,
             ime_texts: args.ime_texts,
@@ -544,11 +648,17 @@ impl MobileAuthScreen {
         cy = self.draw_tab_fields(args.list, args.text, &bctx, cy);
         cy = self.draw_submit_and_footer(args.list, args.text, &bctx, cy);
 
+        self.content_base_height_px = (((cy + scroll_dp) + 16.0) * s).round();
         let total_dp = (cy + scroll_dp) + bottom_inset_dp + 16.0;
         self.content_height_px = (total_dp * s).round();
         let max_scroll = (self.content_height_px - self.viewport_height_px).max(0.0);
         if self.scroll_y_px > max_scroll {
             self.scroll_y_px = max_scroll.round();
+        }
+        if let Some(field) = self.pending_scroll_field.take()
+            && self.scroll_into_view(field, args.insets, s)
+        {
+            self.needs_scroll_redraw = true;
         }
     }
 
@@ -1027,60 +1137,91 @@ impl MobileAuthScreen {
             if self.password_visible {
                 for field in &mut auth_fields {
                     if field.id == ImeFieldId::AuthPassword {
-                        field.input_type = ImeInputType::Text;
+                        field.input_type = ImeInputType::VisiblePassword;
                     }
                 }
             }
             auth_fields
         } else {
-            vec![ImeFieldSpec {
-                id: ImeFieldId::AuthServerUrl,
-                layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: to_px(self.layout.server_url_rect),
-                text: get(ImeFieldId::AuthServerUrl).to_owned(),
-                placeholder: "https://rudis.example.com".to_owned(),
-                input_type: ImeInputType::Url,
-                autofill_hint: AutofillHint::None,
-                focused: focused == Some(ImeFieldId::AuthServerUrl),
-                multiline: false,
-                min_height_px: h_px,
-                max_height_px: h_px,
-            }]
+            let server_rect = to_px(self.layout.server_url_rect);
+            if server_rect.w > 0.0 && server_rect.h > 0.0 {
+                vec![ImeFieldSpec {
+                    id: ImeFieldId::AuthServerUrl,
+                    layer: ImeLayer::Screen(ScreenId::Auth),
+                    rect_px: server_rect,
+                    text: get(ImeFieldId::AuthServerUrl).to_owned(),
+                    placeholder: "https://rudis.example.com".to_owned(),
+                    input_type: ImeInputType::Url,
+                    autofill_hint: AutofillHint::None,
+                    focused: focused == Some(ImeFieldId::AuthServerUrl),
+                    multiline: false,
+                    min_height_px: h_px,
+                    max_height_px: h_px,
+                }]
+            } else {
+                Vec::new()
+            }
         };
 
         if let Some(name_rect) = self.layout.display_name_rect {
-            fields.push(ImeFieldSpec {
-                id: ImeFieldId::AuthDisplayName,
-                layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: to_px(name_rect),
-                text: get(ImeFieldId::AuthDisplayName).to_owned(),
-                placeholder: "Как к вам обращаться".to_owned(),
-                input_type: ImeInputType::Text,
-                autofill_hint: AutofillHint::None,
-                focused: focused == Some(ImeFieldId::AuthDisplayName),
-                multiline: false,
-                min_height_px: h_px,
-                max_height_px: h_px,
-            });
+            let rect_px = to_px(name_rect);
+            if rect_px.w > 0.0 && rect_px.h > 0.0 {
+                fields.push(ImeFieldSpec {
+                    id: ImeFieldId::AuthDisplayName,
+                    layer: ImeLayer::Screen(ScreenId::Auth),
+                    rect_px,
+                    text: get(ImeFieldId::AuthDisplayName).to_owned(),
+                    placeholder: "Как к вам обращаться".to_owned(),
+                    input_type: ImeInputType::Text,
+                    autofill_hint: AutofillHint::None,
+                    focused: focused == Some(ImeFieldId::AuthDisplayName),
+                    multiline: false,
+                    min_height_px: h_px,
+                    max_height_px: h_px,
+                });
+            }
         }
 
         if self.invite_field_visible(snapshot)
             && let Some(invite_rect) = self.layout.invite_code_rect
         {
-            fields.push(ImeFieldSpec {
-                id: ImeFieldId::AuthInviteCode,
-                layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: to_px(invite_rect),
-                text: get(ImeFieldId::AuthInviteCode).to_owned(),
-                placeholder: "Например, HOME-2026".to_owned(),
-                input_type: ImeInputType::Text,
-                autofill_hint: AutofillHint::None,
-                focused: focused == Some(ImeFieldId::AuthInviteCode),
-                multiline: false,
-                min_height_px: h_px,
-                max_height_px: h_px,
-            });
+            let rect_px = to_px(invite_rect);
+            if rect_px.w > 0.0 && rect_px.h > 0.0 {
+                fields.push(ImeFieldSpec {
+                    id: ImeFieldId::AuthInviteCode,
+                    layer: ImeLayer::Screen(ScreenId::Auth),
+                    rect_px,
+                    text: get(ImeFieldId::AuthInviteCode).to_owned(),
+                    placeholder: "Например, HOME-2026".to_owned(),
+                    input_type: ImeInputType::Text,
+                    autofill_hint: AutofillHint::None,
+                    focused: focused == Some(ImeFieldId::AuthInviteCode),
+                    multiline: false,
+                    min_height_px: h_px,
+                    max_height_px: h_px,
+                });
+            }
         }
+
+        let clip_top = self.last_clip_top_px;
+        let clip_bottom = self.last_clip_bottom_px;
+        let has_viewport = self.viewport_height_px > 0.0;
+        fields.retain(|f| {
+            let r = f.rect_px;
+            if !r.x.is_finite()
+                || !r.y.is_finite()
+                || !r.w.is_finite()
+                || !r.h.is_finite()
+                || r.w <= 0.0
+                || r.h <= 0.0
+            {
+                return false;
+            }
+            if has_viewport && (r.y < clip_top - 0.5 || r.y + r.h > clip_bottom + 0.5) {
+                return false;
+            }
+            true
+        });
 
         fields
     }
@@ -1455,7 +1596,7 @@ mod tests {
         );
         assert_eq!(pass_field.input_type, ImeInputType::Password);
 
-        // Toggling eye button reveals password and switches IME input_type to Text.
+        // Toggling eye button reveals password and switches IME input_type to VisiblePassword.
         tap_dp_center(&mut ui, eye_rect, 2.0, 20_000_000);
         let revealed = run_frame(&mut ui, &snapshot);
         let pass_revealed = revealed
@@ -1463,7 +1604,7 @@ mod tests {
             .iter()
             .find(|f| f.id == ImeFieldId::AuthPassword)
             .expect("AuthPassword IME field must remain exported");
-        assert_eq!(pass_revealed.input_type, ImeInputType::Text);
+        assert_eq!(pass_revealed.input_type, ImeInputType::VisiblePassword);
         assert!(pass_revealed.rect_px.x + pass_revealed.rect_px.w <= (eye_rect.x * 2.0).round());
 
         // Toggling again restores Password input_type.

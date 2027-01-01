@@ -142,6 +142,13 @@ pub struct MobileSettingsScreen {
     cached_audio_outputs: Vec<String>,
     guest_upgrade_open: bool,
     guest_upgrade_error: Option<String>,
+    viewport_height_px: f32,
+    content_height_px: f32,
+    last_render_scroll_y_px: f32,
+    last_clip_top_px: f32,
+    last_clip_bottom_px: f32,
+    pending_scroll_field: Option<ImeFieldId>,
+    needs_scroll_redraw: bool,
 }
 
 impl MobileSettingsScreen {
@@ -184,10 +191,120 @@ impl MobileSettingsScreen {
     pub fn reset(&mut self) {
         self.scroll_y_px = 0.0;
         self.max_scroll_px = 0;
+        self.viewport_height_px = 0.0;
+        self.content_height_px = 0.0;
+        self.last_render_scroll_y_px = 0.0;
+        self.last_clip_top_px = 0.0;
+        self.last_clip_bottom_px = 0.0;
+        self.pending_scroll_field = None;
+        self.needs_scroll_redraw = false;
         self.hits.clear();
         self.layout = MobileSettingsLayout::default();
         self.guest_upgrade_open = false;
         self.guest_upgrade_error = None;
+    }
+
+    pub fn take_scroll_redraw_needed(&mut self) -> bool {
+        std::mem::take(&mut self.needs_scroll_redraw)
+    }
+
+    fn field_rect_dp(&self, field: ImeFieldId) -> Option<Rect> {
+        let r = match field {
+            ImeFieldId::SettingsUpgradeUsername => self.layout.guest_upgrade_username_rect,
+            ImeFieldId::SettingsUpgradePassword => self.layout.guest_upgrade_password_rect,
+            _ => None,
+        }?;
+        (r.w > 0.0 && r.h > 0.0).then_some(r)
+    }
+
+    /// Adjusts vertical scroll so `field` stays visible below the Settings
+    /// header and above the software keyboard with a 16 dp margin.
+    pub fn scroll_into_view(
+        &mut self,
+        field: ImeFieldId,
+        insets: MobileInsets,
+        scale: f32,
+    ) -> bool {
+        let s = safe_mobile_scale(scale);
+        let Some(rect_dp) = self.field_rect_dp(field) else {
+            self.pending_scroll_field = Some(field);
+            return false;
+        };
+        if self.viewport_height_px <= 0.0 {
+            self.pending_scroll_field = Some(field);
+            return false;
+        }
+        self.pending_scroll_field = None;
+        let top_dp = (insets.top_px.max(0) as f32 / s).round();
+        let visible_top = ((top_dp + 52.0) * s).round();
+        let effective_bottom_px = insets.ime_px.max(insets.bottom_px).max(0) as f32;
+        let visible_bottom = (self.viewport_height_px - effective_bottom_px)
+            .max(visible_top)
+            .round();
+        let body_h_px = (visible_bottom - visible_top).max(0.0);
+        let max_scroll = (self.content_height_px - body_h_px).max(0.0);
+        self.max_scroll_px = max_scroll.round() as i32;
+        let margin_px = (16.0 * s).round();
+
+        let delta_scroll = self.scroll_y_px - self.last_render_scroll_y_px;
+        let top_px = (rect_dp.y * s).round() - delta_scroll;
+        let bot_px = (rect_dp.bottom() * s).round() - delta_scroll;
+
+        let prev = self.scroll_y_px;
+        let mut next = prev;
+        if bot_px + margin_px > visible_bottom {
+            let need = (bot_px + margin_px) - visible_bottom;
+            next = (prev + need).clamp(0.0, max_scroll).round();
+            if top_px - (next - prev) < visible_top {
+                let top_need = visible_top - top_px;
+                next = (prev - top_need).clamp(0.0, max_scroll).round();
+            }
+        } else if top_px - margin_px < visible_top {
+            let need = visible_top - (top_px - margin_px);
+            next = (prev - need).clamp(0.0, max_scroll).round();
+        }
+        self.scroll_y_px = next;
+        (next - prev).abs() > 0.5
+    }
+
+    /// Validates and submits the inline guest-upgrade form.
+    pub fn submit_guest_upgrade(
+        &mut self,
+        ime_texts: &HashMap<ImeFieldId, String>,
+    ) -> SettingsTapOutcome {
+        let mut out = SettingsTapOutcome::default();
+        if !self.guest_upgrade_open {
+            return out;
+        }
+        let username = ime_texts
+            .get(&ImeFieldId::SettingsUpgradeUsername)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let password = ime_texts
+            .get(&ImeFieldId::SettingsUpgradePassword)
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Err(msg) = validate_guest_upgrade(username, password, password) {
+            self.guest_upgrade_error = Some(msg.to_owned());
+            let focus_target = if username.is_empty() || msg.starts_with("Логин") {
+                ImeFieldId::SettingsUpgradeUsername
+            } else {
+                ImeFieldId::SettingsUpgradePassword
+            };
+            out.focus_field = Some(Some(focus_target));
+            return out;
+        }
+        self.guest_upgrade_error = None;
+        self.guest_upgrade_open = false;
+        out.commands.push(CoreCommand::UpgradeGuest {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            display_name: None,
+        });
+        out.focus_field = Some(None);
+        out.clear_upgrade_fields = true;
+        out
     }
 
     pub fn clear_guest_upgrade(&mut self) {
@@ -231,7 +348,7 @@ impl MobileSettingsScreen {
                     .cloned()
                     .unwrap_or_default(),
                 placeholder: "Логин".to_owned(),
-                input_type: ImeInputType::Text,
+                input_type: ImeInputType::Username,
                 autofill_hint: AutofillHint::NewUsername,
                 focused: focused == Some(ImeFieldId::SettingsUpgradeUsername),
                 multiline: false,
@@ -257,6 +374,25 @@ impl MobileSettingsScreen {
                 max_height_px: h,
             });
         }
+        let clip_top = self.last_clip_top_px;
+        let clip_bottom = self.last_clip_bottom_px;
+        let has_viewport = self.viewport_height_px > 0.0;
+        fields.retain(|f| {
+            let r = f.rect_px;
+            if !r.x.is_finite()
+                || !r.y.is_finite()
+                || !r.w.is_finite()
+                || !r.h.is_finite()
+                || r.w <= 0.0
+                || r.h <= 0.0
+            {
+                return false;
+            }
+            if has_viewport && (r.y < clip_top - 0.5 || r.y + r.h > clip_bottom + 0.5) {
+                return false;
+            }
+            true
+        });
         fields
     }
 
@@ -319,34 +455,7 @@ impl MobileSettingsScreen {
                 out.clear_upgrade_fields = true;
             }
             SettingsHitAction::SubmitGuestUpgrade => {
-                let username = ime_texts
-                    .get(&ImeFieldId::SettingsUpgradeUsername)
-                    .map(String::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let password = ime_texts
-                    .get(&ImeFieldId::SettingsUpgradePassword)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if let Err(msg) = validate_guest_upgrade(username, password, password) {
-                    self.guest_upgrade_error = Some(msg.to_owned());
-                    let focus_target = if username.is_empty() || msg.starts_with("Логин") {
-                        ImeFieldId::SettingsUpgradeUsername
-                    } else {
-                        ImeFieldId::SettingsUpgradePassword
-                    };
-                    out.focus_field = Some(Some(focus_target));
-                    return out;
-                }
-                self.guest_upgrade_error = None;
-                self.guest_upgrade_open = false;
-                out.commands.push(CoreCommand::UpgradeGuest {
-                    username: username.to_owned(),
-                    password: password.to_owned(),
-                    display_name: None,
-                });
-                out.focus_field = Some(None);
-                out.clear_upgrade_fields = true;
+                return self.submit_guest_upgrade(ime_texts);
             }
             SettingsHitAction::ToggleVoiceMode => {
                 let next = match self.cached_settings.voice_mode {
@@ -441,15 +550,19 @@ impl MobileSettingsScreen {
             .rounded_rect(Rect::new(0.0, 0.0, vw, vh), [0.0; 4], palette::BG);
 
         let top_dp = (args.insets.top_px.max(0) as f32 / s).round();
-        let bot_dp = (args.insets.bottom_px.max(0) as f32 / s).round();
+        let bot_dp = (args.insets.bottom_px.max(args.insets.ime_px).max(0) as f32 / s).round();
         let header_h = 52.0;
         let header_bottom = (top_dp + header_h).round();
         let pad = 16.0;
         let iw = (vw - pad * 2.0).max(120.0);
 
         let scroll_dp = (self.scroll_y_px / s).round();
+        self.viewport_height_px = args.viewport_px.1 as f32;
+        self.last_render_scroll_y_px = self.scroll_y_px.round();
         let body_top = header_bottom;
         let body_h = (vh - body_top - bot_dp).max(0.0);
+        self.last_clip_top_px = (body_top * s).round();
+        self.last_clip_bottom_px = ((body_top + body_h) * s).round();
         args.list.push_clip(Rect::new(0.0, body_top, vw, body_h));
 
         let mut cy = (body_top + 12.0 - scroll_dp).round();
@@ -486,11 +599,17 @@ impl MobileSettingsScreen {
         args.list.pop_clip();
 
         let content_h = (cy + scroll_dp - body_top).max(0.0);
+        self.content_height_px = (content_h * s).round();
         let max_scroll_dp = (content_h - body_h).max(0.0);
         self.max_scroll_px = (max_scroll_dp * s).round() as i32;
         self.scroll_y_px = self
             .scroll_y_px
             .clamp(0.0, self.max_scroll_px.max(0) as f32);
+        if let Some(field) = self.pending_scroll_field.take()
+            && self.scroll_into_view(field, args.insets, s)
+        {
+            self.needs_scroll_redraw = true;
+        }
 
         self.render_header(args.list, args.text, vw, top_dp, header_h, s);
     }

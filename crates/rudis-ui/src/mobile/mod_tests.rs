@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use rudis_core::traits::VideoSlot;
-use rudis_draw::DrawCmd;
+use rudis_draw::{DrawCmd, TextureId};
 
+use super::image_cache::MOBILE_IMAGE_TEX_BASE;
 use super::*;
 
 #[test]
@@ -626,4 +627,440 @@ fn test_picker_fling_scrolls_picker_and_keeps_chat_scroll_unchanged() {
     ui.close_picker();
     assert!(!ui.fling_in_picker);
     assert!(!ui.scroller().is_active());
+}
+
+fn render_test_frame(
+    ui: &mut MobileUi,
+    snapshot: &AppStateSnapshot,
+    viewport_px: (u32, u32),
+    scale: f32,
+    t_ns: u64,
+) -> MobileOutput {
+    let mut list = DrawList::new();
+    let mut text = TextSystem::without_fallback();
+    let mut avatars = AvatarTextureCache::new();
+    let mut videos = VideoTexturePool::new();
+    ui.frame(MobileFrameCtx {
+        snapshot,
+        video_frames: &[],
+        list: &mut list,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px,
+        scale,
+        frame_time_nanos: t_ns,
+    })
+}
+
+#[test]
+fn test_back_intercept_root_vs_chat_overlay_picker_and_search() {
+    let mut ui = MobileUi::new();
+    // Root Auth without overlays -> false.
+    assert_eq!(ui.stack().current_screen(), ScreenId::Auth);
+    assert!(!ui.back_intercept());
+
+    // Passive toast on root must not intercept Back.
+    ui.stack_mut().show_toast("ok", 1_000, 2_000_000_000);
+    assert!(!ui.back_intercept());
+
+    // Transition to root Chats -> false.
+    let auth_snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = render_test_frame(&mut ui, &auth_snap, (824, 1830), 2.0, 10_000_000);
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+    assert!(!ui.back_intercept());
+
+    // Opening Chats search intercepts Back and on_back closes search cleanly.
+    ui.chats_mut().set_search_open(true);
+    assert!(ui.back_intercept());
+    assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
+    assert!(!ui.chats().is_search_open());
+    assert!(!ui.back_intercept());
+
+    // Bottom sheet overlay intercepts Back.
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::NewChatOrGroup, 20_000_000);
+    assert!(ui.back_intercept());
+    assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
+    assert!(!ui.back_intercept());
+
+    // Pushed Chat screen intercepts Back; picker on Chat also intercepts Back.
+    let chat_id = Uuid::new_v4();
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    assert!(ui.back_intercept());
+    ui.ime_mut().set_picker_open(true);
+    assert!(ui.back_intercept());
+    assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
+    assert!(!ui.ime().is_picker_open());
+    assert!(ui.back_intercept());
+    assert_eq!(
+        ui.on_back(),
+        BackResult::PoppedScreen(ScreenId::Chat(chat_id))
+    );
+    assert!(!ui.back_intercept());
+}
+
+#[test]
+fn test_on_app_background_resets_in_flight_gesture_and_fling() {
+    let mut ui = MobileUi::new();
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: 100.0,
+        y: 300.0,
+        time_nanos: 1_000_000,
+    });
+    assert!(!ui.recognizer.idle());
+
+    ui.scroller.fling(1_000_000, 0.0, 2400.0, 0, 1000);
+    ui.fling_in_picker = true;
+    assert!(ui.scroller().is_active());
+
+    ui.on_app_background();
+    assert!(ui.recognizer.idle());
+    assert!(!ui.scroller().is_active());
+    assert!(!ui.fling_in_picker);
+}
+
+#[test]
+fn test_horizontal_insets_shift_fullscreen_call_controls() {
+    let mut ui = MobileUi::new();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = render_test_frame(&mut ui, &snap, (1830, 824), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+    ui.set_fullscreen_live(true);
+
+    ui.on_insets(MobileInsets::new(0, 24, 0));
+    let _ = render_test_frame(&mut ui, &snap, (1830, 824), 2.0, 2_000_000);
+    let exit_no_horiz = ui
+        .call()
+        .layout()
+        .fullscreen_exit_rect
+        .expect("fullscreen exit rect must be laid out");
+
+    ui.on_insets(MobileInsets::new(0, 24, 0).with_horizontal(100, 120));
+    let _ = render_test_frame(&mut ui, &snap, (1830, 824), 2.0, 3_000_000);
+    let exit_with_horiz = ui
+        .call()
+        .layout()
+        .fullscreen_exit_rect
+        .expect("fullscreen exit rect must be laid out");
+
+    assert!(
+        exit_with_horiz.right() <= exit_no_horiz.right() - 55.0,
+        "right inset must shift exit button inward: without={exit_no_horiz:?}, with={exit_with_horiz:?}"
+    );
+}
+
+#[test]
+fn test_on_ime_submit_advances_auth_focus_and_submits_forms() {
+    use crate::auth_screen::AuthTab;
+    use rudis_proto::ServerInfoDto;
+
+    let mut ui = MobileUi::new();
+    let mut snap = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        server_info: Some(ServerInfoDto {
+            server_name: "Test".to_owned(),
+            require_invite_code: false,
+            allow_guest_join: true,
+            max_attachment_bytes: 25 * 1024 * 1024,
+            proto_version: 1,
+        }),
+        ..AppStateSnapshot::default()
+    };
+    ui.auth_mut().set_tab(AuthTab::Login);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+
+    ui.on_ime_text(
+        ImeFieldId::AuthServerUrl,
+        "https://chat.example.com".to_owned(),
+    );
+    ui.on_ime_submit(ImeFieldId::AuthServerUrl);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthUsername));
+
+    ui.on_ime_text(ImeFieldId::AuthUsername, "alice".to_owned());
+    ui.on_ime_submit(ImeFieldId::AuthUsername);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthPassword));
+
+    ui.on_ime_text(ImeFieldId::AuthPassword, "secret123".to_owned());
+    ui.on_ime_submit(ImeFieldId::AuthPassword);
+    assert_eq!(ui.ime().focused_field(), None);
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        CoreCommand::Login { username, password, .. }
+        if username == "alice" && password == "secret123"
+    )));
+
+    // Register tab with require_invite_code=true: Password -> InviteCode -> Register.
+    if let Some(info) = snap.server_info.as_mut() {
+        info.require_invite_code = true;
+    }
+    ui.auth_mut().set_tab(AuthTab::Register);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 3_000_000);
+    ui.on_ime_submit(ImeFieldId::AuthServerUrl);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthDisplayName));
+    ui.on_ime_text(ImeFieldId::AuthDisplayName, "Alice".to_owned());
+    ui.on_ime_submit(ImeFieldId::AuthDisplayName);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthUsername));
+    ui.on_ime_submit(ImeFieldId::AuthUsername);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthPassword));
+    ui.on_ime_submit(ImeFieldId::AuthPassword);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthInviteCode));
+
+    ui.on_ime_text(ImeFieldId::AuthInviteCode, "INV-1".to_owned());
+    ui.on_ime_submit(ImeFieldId::AuthInviteCode);
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 4_000_000);
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        CoreCommand::Register { username, invite_code, .. }
+        if username == "alice" && invite_code.as_deref() == Some("INV-1")
+    )));
+}
+
+#[test]
+fn test_on_field_height_updates_composer_and_resets_on_clear() {
+    use rudis_core::ui_contract::ChatSummaryView;
+    use rudis_proto::ChatKind;
+
+    let chat_id = Uuid::new_v4();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Group,
+            title: "Team".to_owned(),
+            raw_title: Some("Team".to_owned()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 0,
+            last_read_seq: 0,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
+        ..AppStateSnapshot::default()
+    };
+    let mut ui = MobileUi::new();
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+
+    // Trailing newline fallback adds one line (+20 dp).
+    ui.on_ime_text(ImeFieldId::ChatComposer, "hello\n".to_owned());
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+    assert_eq!(ui.chat().layout().input_rect.h, 64.0);
+
+    // Native measured height overrides fallback (clamped to 44..144 dp).
+    ui.on_field_height(ImeFieldId::ChatComposer, 220.0);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 3_000_000);
+    assert_eq!(ui.chat().layout().input_rect.h, 110.0);
+
+    // Extreme height clamps to COMPOSER_MAX_HEIGHT_DP (144 dp).
+    ui.on_field_height(ImeFieldId::ChatComposer, 999.0);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 4_000_000);
+    assert_eq!(ui.chat().layout().input_rect.h, COMPOSER_MAX_HEIGHT_DP);
+
+    // Clearing text resets measured height back to None (44 dp default).
+    ui.on_ime_text(ImeFieldId::ChatComposer, String::new());
+    assert_eq!(ui.chat().measured_composer_height_px(), None);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 5_000_000);
+    assert_eq!(ui.chat().layout().input_rect.h, COMPOSER_MIN_HEIGHT_DP);
+}
+
+#[test]
+fn test_on_field_focus_switch_ignores_stale_blur_and_aborts_fling() {
+    let mut ui = MobileUi::new();
+    ui.scroller.fling(1_000_000, 0.0, 2000.0, 0, 1000);
+    assert!(ui.scroller().is_active());
+
+    ui.on_field_focus(ImeFieldId::AuthUsername, true);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthUsername));
+    assert!(!ui.scroller().is_active());
+
+    // Switch focus A -> B, then receive stale blur for A: focus must stay on B.
+    ui.on_field_focus(ImeFieldId::AuthPassword, true);
+    ui.on_field_focus(ImeFieldId::AuthUsername, false);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthPassword));
+
+    // Blur for currently focused B clears focus.
+    ui.on_field_focus(ImeFieldId::AuthPassword, false);
+    assert_eq!(ui.ime().focused_field(), None);
+}
+
+#[test]
+fn test_ime_clipping_empty_rects_and_scroll_into_view() {
+    use crate::auth_screen::AuthTab;
+
+    let mut ui = MobileUi::new();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    };
+
+    // Before first render (all rects 0x0), collect_ime_fields must emit nothing.
+    let pre_fields = ui.collect_ime_fields(&snap, 2.0);
+    assert!(pre_fields.is_empty(), "empty rects must never be emitted");
+
+    // Compact viewport so keyboard covers bottom fields until scrolled.
+    ui.auth_mut().set_tab(AuthTab::Register);
+    ui.on_insets(MobileInsets::new(64, 48, 0));
+    let _ = render_test_frame(&mut ui, &snap, (824, 1200), 2.0, 1_000_000);
+
+    // Keyboard opens (640 px) while AuthPassword is focused -> scroll_into_view must scroll down.
+    assert_eq!(ui.auth().scroll_y_px(), 0.0);
+    ui.on_field_focus(ImeFieldId::AuthPassword, true);
+    ui.on_insets(MobileInsets::new(64, 48, 640));
+    assert!(
+        ui.auth().scroll_y_px() > 0.0,
+        "scroll_into_view must shift Auth scroll when IME covers focused field"
+    );
+
+    let out = render_test_frame(&mut ui, &snap, (824, 1200), 2.0, 2_000_000);
+    let visible_top = 64.0_f32;
+    let visible_bottom = 1200.0 - 640.0;
+    for f in &out.ime_fields {
+        assert!(f.rect_px.w > 0.0 && f.rect_px.h > 0.0);
+        assert!(
+            f.rect_px.y >= visible_top - 0.5 && f.rect_px.bottom() <= visible_bottom + 0.5,
+            "exported field {:?} rect {:?} must stay within visible viewport [{visible_top}, {visible_bottom}]",
+            f.id,
+            f.rect_px
+        );
+    }
+    assert!(
+        out.ime_fields
+            .iter()
+            .any(|f| f.id == ImeFieldId::AuthPassword),
+        "focused AuthPassword must remain visible above IME after scroll_into_view"
+    );
+    assert!(
+        !out.ime_fields
+            .iter()
+            .any(|f| f.id == ImeFieldId::AuthServerUrl),
+        "scrolled-out AuthServerUrl above top inset must be clipped out"
+    );
+}
+
+#[test]
+fn test_ime_input_type_username_and_visible_password_serialization() {
+    assert_eq!(ImeInputType::Text.as_str(), "text");
+    assert_eq!(ImeInputType::Username.as_str(), "username");
+    assert_eq!(ImeInputType::Url.as_str(), "url");
+    assert_eq!(ImeInputType::Password.as_str(), "password");
+    assert_eq!(ImeInputType::VisiblePassword.as_str(), "visible_password");
+    assert_eq!(ImeInputType::MultilineMessage.as_str(), "multiline_message");
+    assert_eq!(ImeInputType::Search.as_str(), "search");
+
+    // AuthUsername exports ImeInputType::Username.
+    let mut ui = MobileUi::new();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    };
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    let user_field = out
+        .ime_fields
+        .iter()
+        .find(|f| f.id == ImeFieldId::AuthUsername)
+        .expect("AuthUsername must be present");
+    assert_eq!(user_field.input_type, ImeInputType::Username);
+}
+
+#[test]
+fn test_scroll_x_pans_zoomed_media_viewer_and_fullscreen_call() {
+    let mut ui = MobileUi::new();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+
+    // 1. MediaViewer at 2x zoom: horizontal drag pans pan_x_px.
+    ui.open_media_viewer(MediaViewerItem {
+        attachment_id: None,
+        gif_key: None,
+        filename: "pic.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        local_path: None,
+        width: Some(800),
+        height: Some(600),
+    });
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+    send_pinch_2x(&mut ui, 3_000_000);
+    assert!(ui.pinch_zoom().scale > 1.5);
+    let pan_x_before = ui.pinch_zoom().pan_x_px;
+
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: 300.0,
+        y: 600.0,
+        time_nanos: 10_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Move,
+        pointer_id: 0,
+        x: 420.0,
+        y: 602.0,
+        time_nanos: 20_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: 420.0,
+        y: 602.0,
+        time_nanos: 30_000_000,
+    });
+    assert!(
+        ui.pinch_zoom().pan_x_px > pan_x_before,
+        "rightward ScrollX must increase pan_x_px: before={pan_x_before}, after={}",
+        ui.pinch_zoom().pan_x_px
+    );
+
+    // 2. Fullscreen Call at 2x zoom: horizontal drag pans pan_x_px.
+    let _ = ui.on_back();
+    ui.stack_mut().push_screen(ScreenId::Call);
+    ui.set_fullscreen_live(true);
+    let _ = render_test_frame(&mut ui, &snap, (1830, 824), 2.0, 40_000_000);
+    send_pinch_2x(&mut ui, 50_000_000);
+    assert!(ui.pinch_zoom().scale > 1.5);
+    let call_pan_before = ui.pinch_zoom().pan_x_px;
+
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: 500.0,
+        y: 400.0,
+        time_nanos: 60_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Move,
+        pointer_id: 0,
+        x: 380.0,
+        y: 402.0,
+        time_nanos: 70_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: 380.0,
+        y: 402.0,
+        time_nanos: 80_000_000,
+    });
+    assert!(
+        ui.pinch_zoom().pan_x_px < call_pan_before,
+        "leftward ScrollX on fullscreen Call must decrease pan_x_px: before={call_pan_before}, after={}",
+        ui.pinch_zoom().pan_x_px
+    );
 }

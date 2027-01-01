@@ -1105,7 +1105,8 @@ mod media_engine_tests {
             ..MobileOutput::default()
         };
 
-        let bytes = serialize_frame_output(&output, Some(&snapshot), None, None, false);
+        let bytes =
+            serialize_frame_output(&output, Some(&snapshot), None, None, false, false, true);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
         let effects = parsed["shell_effects"]
             .as_array()
@@ -1172,6 +1173,8 @@ mod media_engine_tests {
             Some(screen_chat_id),
             None,
             false,
+            false,
+            true,
         );
         let parsed2: serde_json::Value = serde_json::from_slice(&bytes2).expect("valid frame json");
         let effects2 = parsed2["shell_effects"]
@@ -1218,7 +1221,7 @@ mod media_engine_tests {
             ..MobileOutput::default()
         };
 
-        let bytes = serialize_frame_output(&output, None, None, Some(&storage), false);
+        let bytes = serialize_frame_output(&output, None, None, Some(&storage), false, false, true);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
         let effects = parsed["shell_effects"]
             .as_array()

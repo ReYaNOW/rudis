@@ -38,6 +38,7 @@ const ACTIVITY_EVENT_TYPES: &[&str] = &[
     "call_join_approved",
     "set_camera_enabled",
     "trim_memory",
+    "open_from_notification",
 ];
 
 /// Errors returned when validating or parsing JNI payloads and media buffers.
@@ -204,6 +205,12 @@ pub enum ActivityEvent {
     },
     TrimMemory {
         level: TrimLevel,
+    },
+    OpenFromNotification {
+        #[serde(default)]
+        chat_id: Option<Uuid>,
+        #[serde(default)]
+        open_call: bool,
     },
 }
 
@@ -447,6 +454,22 @@ mod tests {
         assert_eq!(
             parse_activity_event(br#"{"type":"set_camera_enabled","enabled":true}"#),
             Ok(ActivityEvent::SetCameraEnabled { enabled: true })
+        );
+        let open_chat_payload =
+            format!(r#"{{"type":"open_from_notification","chat_id":"{chat_id}"}}"#);
+        assert_eq!(
+            parse_activity_event(open_chat_payload.as_bytes()),
+            Ok(ActivityEvent::OpenFromNotification {
+                chat_id: Some(chat_id),
+                open_call: false,
+            })
+        );
+        assert_eq!(
+            parse_activity_event(br#"{"type":"open_from_notification","open_call":true}"#),
+            Ok(ActivityEvent::OpenFromNotification {
+                chat_id: None,
+                open_call: true,
+            })
         );
         assert_eq!(
             parse_host_event(br#"{"type":"camera_failed","call_session_id":42}"#),

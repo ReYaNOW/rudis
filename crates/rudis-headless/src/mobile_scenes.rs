@@ -44,11 +44,7 @@ pub const MOBILE_SCENES: &[(&str, &str)] = &[
     ("mobile-gpu-lost", "mobile_gpu_lost.png"),
 ];
 
-const DEFAULT_INSETS: MobileInsets = MobileInsets {
-    top_px: 64,
-    bottom_px: 48,
-    ime_px: 0,
-};
+const DEFAULT_INSETS: MobileInsets = MobileInsets::new(64, 48, 0);
 
 /// Result of rendering a single mobile scene offscreen.
 pub struct RenderedMobileScene {
@@ -329,11 +325,7 @@ fn render_scene_call_landscape(
 ) -> Result<RenderedMobileScene, String> {
     let mut env = MobileRenderEnv::new(MOBILE_LANDSCAPE_WIDTH, MOBILE_LANDSCAPE_HEIGHT)?;
     let mut ui = MobileUi::new();
-    ui.on_insets(MobileInsets {
-        top_px: 0,
-        bottom_px: 24,
-        ime_px: 0,
-    });
+    ui.on_insets(MobileInsets::new(0, 24, 0));
     let mut landscape_snap = snaps.live_call.clone();
     if let Some(call) = landscape_snap.active_call.as_mut()
         && let Some(oleg) = call

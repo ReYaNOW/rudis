@@ -1173,6 +1173,8 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeSetInsets(
     activity_gen: jlong,
     top: jint,
     bottom: jint,
+    left: jint,
+    right: jint,
     ime: jint,
 ) -> jboolean {
     let ok = catch_unwind(AssertUnwindSafe(|| {
@@ -1184,7 +1186,67 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeSetInsets(
             let Some(session) = slot.as_mut() else {
                 return false;
             };
-            session.on_insets(activity_gen as u64, top, bottom, ime)
+            session.on_insets(activity_gen as u64, top, bottom, left, right, ime)
+        })
+    }));
+    if matches!(ok, Ok(true)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeFieldHeight(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    activity_gen: jlong,
+    field_id: JString<'_>,
+    height_px: jfloat,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        if activity_gen <= 0 || !height_px.is_finite() || height_px <= 0.0 {
+            return false;
+        }
+        let Ok(id) = read_jstring(&mut env, &field_id) else {
+            return false;
+        };
+        UI_SESSION.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return false;
+            };
+            session.on_field_height(activity_gen as u64, &id, height_px)
+        })
+    }));
+    if matches!(ok, Ok(true)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeFieldFocus(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    activity_gen: jlong,
+    field_id: JString<'_>,
+    focused: jboolean,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        if activity_gen <= 0 {
+            return false;
+        }
+        let Ok(id) = read_jstring(&mut env, &field_id) else {
+            return false;
+        };
+        UI_SESSION.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return false;
+            };
+            session.on_field_focus(activity_gen as u64, &id, focused != 0)
         })
     }));
     if matches!(ok, Ok(true)) {

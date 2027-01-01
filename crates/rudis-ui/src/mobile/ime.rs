@@ -103,10 +103,27 @@ pub enum AutofillHint {
 pub enum ImeInputType {
     #[default]
     Text,
+    Username,
     Url,
     Password,
+    VisiblePassword,
     MultilineMessage,
     Search,
+}
+
+impl ImeInputType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Username => "username",
+            Self::Url => "url",
+            Self::Password => "password",
+            Self::VisiblePassword => "visible_password",
+            Self::MultilineMessage => "multiline_message",
+            Self::Search => "search",
+        }
+    }
 }
 
 /// Owning UI layer for an [`ImeFieldSpec`].
@@ -237,17 +254,21 @@ impl ImeController {
         }
     }
 
-    /// Filters candidate `EditText` specs to strictly the topmost active layer.
+    /// Filters candidate `EditText` specs to strictly the topmost active layer,
+    /// dropping any non-positive or non-finite rects.
     #[must_use]
     pub fn filter_fields_for_top_layer(
         &self,
         stack: &ScreenStack,
         candidates: Vec<ImeFieldSpec>,
     ) -> Vec<ImeFieldSpec> {
+        let valid = candidates
+            .into_iter()
+            .filter(|f| has_non_empty_rect(f.rect_px));
+
         if let Some(overlay) = stack.top_interactive_overlay() {
             return match &overlay.kind {
-                OverlayKind::BottomSheet { kind, .. } => candidates
-                    .into_iter()
+                OverlayKind::BottomSheet { kind, .. } => valid
                     .filter(|f| f.layer == ImeLayer::BottomSheet(*kind))
                     .collect(),
                 OverlayKind::ContextMenu { .. }
@@ -259,19 +280,17 @@ impl ImeController {
         let screen = stack.current_screen();
         match screen {
             ScreenId::MediaViewer | ScreenId::Call => Vec::new(),
-            ScreenId::Chat(_) if self.picker_open => candidates
-                .into_iter()
+            ScreenId::Chat(_) if self.picker_open => valid
                 .filter(|f| f.layer == ImeLayer::Picker || f.layer == ImeLayer::Screen(screen))
                 .collect(),
-            _ => candidates
-                .into_iter()
+            _ => valid
                 .filter(|f| f.layer == ImeLayer::Screen(screen))
                 .collect(),
         }
     }
 
     /// Builds the stable set of `Auth` fields (`server_url`, `username`,
-    /// `password`) with Android Autofill hints.
+    /// `password`) with Android Autofill hints, skipping empty rects.
     #[must_use]
     pub fn build_auth_autofill_fields(layout: &AuthImeLayout<'_>) -> Vec<ImeFieldSpec> {
         let s = safe_mobile_scale(layout.scale);
@@ -281,11 +300,13 @@ impl ImeController {
         } else {
             (AutofillHint::Username, AutofillHint::Password)
         };
-        vec![
-            ImeFieldSpec {
+        let mut fields = Vec::with_capacity(3);
+        let server_rect = snap_rect_px(layout.server_url_rect);
+        if has_non_empty_rect(server_rect) {
+            fields.push(ImeFieldSpec {
                 id: ImeFieldId::AuthServerUrl,
                 layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: snap_rect_px(layout.server_url_rect),
+                rect_px: server_rect,
                 text: layout.server_url.to_owned(),
                 placeholder: "https://rudis.example.com".to_owned(),
                 input_type: ImeInputType::Url,
@@ -294,24 +315,30 @@ impl ImeController {
                 multiline: false,
                 min_height_px: h,
                 max_height_px: h,
-            },
-            ImeFieldSpec {
+            });
+        }
+        let user_rect = snap_rect_px(layout.username_rect);
+        if has_non_empty_rect(user_rect) {
+            fields.push(ImeFieldSpec {
                 id: ImeFieldId::AuthUsername,
                 layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: snap_rect_px(layout.username_rect),
+                rect_px: user_rect,
                 text: layout.username.to_owned(),
                 placeholder: "Ваш логин".to_owned(),
-                input_type: ImeInputType::Text,
+                input_type: ImeInputType::Username,
                 autofill_hint: user_hint,
                 focused: layout.focused == Some(ImeFieldId::AuthUsername),
                 multiline: false,
                 min_height_px: h,
                 max_height_px: h,
-            },
-            ImeFieldSpec {
+            });
+        }
+        let pass_rect = snap_rect_px(layout.password_rect);
+        if has_non_empty_rect(pass_rect) {
+            fields.push(ImeFieldSpec {
                 id: ImeFieldId::AuthPassword,
                 layer: ImeLayer::Screen(ScreenId::Auth),
-                rect_px: snap_rect_px(layout.password_rect),
+                rect_px: pass_rect,
                 text: layout.password.to_owned(),
                 placeholder: "Пароль".to_owned(),
                 input_type: ImeInputType::Password,
@@ -320,9 +347,20 @@ impl ImeController {
                 multiline: false,
                 min_height_px: h,
                 max_height_px: h,
-            },
-        ]
+            });
+        }
+        fields
     }
+}
+
+#[inline]
+pub(crate) fn has_non_empty_rect(r: Rect) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.w.is_finite()
+        && r.h.is_finite()
+        && r.w > 0.0
+        && r.h > 0.0
 }
 
 #[inline]

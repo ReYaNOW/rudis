@@ -65,27 +65,39 @@ impl MobileChatsScreen {
                 }
             },
             SheetHitAction::SubmitCreateGroup => {
-                let title = ime_texts
-                    .get(&ImeFieldId::SheetNewGroupTitle)
-                    .map(String::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if title.is_empty() {
-                    self.sheet.local_error = Some("Введите название группы".to_owned());
-                    return out;
-                }
-                let mut member_ids: Vec<Uuid> =
-                    self.sheet.selected_member_ids.iter().copied().collect();
-                member_ids.sort();
-                out.commands.push(CoreCommand::CreateGroup {
-                    title: title.to_owned(),
-                    member_ids,
-                });
-                out.close_sheet = true;
-                out.clear_sheet_fields = true;
-                self.sheet.reset();
+                return self.submit_create_group(ime_texts);
             }
         }
+        out
+    }
+
+    /// Validates and submits the "Новая группа" form from the new-chat sheet.
+    pub fn submit_create_group(
+        &mut self,
+        ime_texts: &HashMap<ImeFieldId, String>,
+    ) -> ChatsTapOutcome {
+        let mut out = ChatsTapOutcome::default();
+        if self.sheet.mode != NewChatSheetMode::Group {
+            return out;
+        }
+        let title = ime_texts
+            .get(&ImeFieldId::SheetNewGroupTitle)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            self.sheet.local_error = Some("Введите название группы".to_owned());
+            return out;
+        }
+        let mut member_ids: Vec<Uuid> = self.sheet.selected_member_ids.iter().copied().collect();
+        member_ids.sort();
+        out.commands.push(CoreCommand::CreateGroup {
+            title: title.to_owned(),
+            member_ids,
+        });
+        out.close_sheet = true;
+        out.clear_sheet_fields = true;
+        self.sheet.reset();
         out
     }
 

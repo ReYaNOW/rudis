@@ -388,6 +388,10 @@ impl MobileChatsScreen {
         self.search_open
     }
 
+    pub fn set_search_open(&mut self, open: bool) {
+        self.search_open = open;
+    }
+
     #[must_use]
     pub fn rendered_avatar_ids(&self) -> &HashSet<Uuid> {
         &self.rendered_avatar_ids

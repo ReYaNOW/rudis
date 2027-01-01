@@ -214,6 +214,7 @@ pub struct MobileChatScreen {
     attachment_local_paths: HashMap<Uuid, String>,
     pinned_image_ids: HashSet<Uuid>,
     pinned_avatar_ids: HashSet<Uuid>,
+    measured_composer_height_px: Option<f32>,
     layout: MobileChatLayout,
 }
 
@@ -243,6 +244,7 @@ impl MobileChatScreen {
             attachment_local_paths: HashMap::new(),
             pinned_image_ids: HashSet::new(),
             pinned_avatar_ids: HashSet::new(),
+            measured_composer_height_px: None,
             layout: MobileChatLayout::default(),
         }
     }
@@ -264,7 +266,30 @@ impl MobileChatScreen {
         self.attachment_local_paths.clear();
         self.pinned_image_ids.clear();
         self.pinned_avatar_ids.clear();
+        self.measured_composer_height_px = None;
         self.layout = MobileChatLayout::default();
+    }
+
+    /// Updates the native `EditText`-measured composer height (clamped to
+    /// `44 dp..=144 dp` in physical pixels). Pass `None` to fall back to line
+    /// count estimation.
+    pub fn set_measured_composer_height_px(&mut self, height_px: Option<f32>, scale: f32) {
+        let s = safe_mobile_scale(scale);
+        let min_px = (COMPOSER_MIN_HEIGHT_DP * s).round();
+        let max_px = (COMPOSER_MAX_HEIGHT_DP * s).round();
+        self.measured_composer_height_px = height_px
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map(|h| h.clamp(min_px, max_px).round());
+    }
+
+    /// Clears the measured composer height (e.g. after sending or clearing text).
+    pub fn clear_measured_composer_height(&mut self) {
+        self.measured_composer_height_px = None;
+    }
+
+    #[must_use]
+    pub fn measured_composer_height_px(&self) -> Option<f32> {
+        self.measured_composer_height_px
     }
 
     #[must_use]
@@ -512,6 +537,7 @@ impl MobileChatScreen {
                         reply_to_id: self.reply_to_id.take(),
                         attachment_ids: Vec::new(),
                     });
+                    self.measured_composer_height_px = None;
                     out.clear_composer = true;
                 }
             }
@@ -682,10 +708,18 @@ impl MobileChatScreen {
             .get(&ImeFieldId::ChatComposer)
             .map(String::as_str)
             .unwrap_or("");
-        let line_count = composer_text.lines().count().clamp(1, 5);
-        let input_h = (COMPOSER_MIN_HEIGHT_DP + (line_count.saturating_sub(1) as f32) * 20.0)
-            .clamp(COMPOSER_MIN_HEIGHT_DP, COMPOSER_MAX_HEIGHT_DP)
-            .round();
+        let input_h = if let Some(measured_px) = self.measured_composer_height_px {
+            (measured_px / s)
+                .clamp(COMPOSER_MIN_HEIGHT_DP, COMPOSER_MAX_HEIGHT_DP)
+                .round()
+        } else {
+            let base_lines = composer_text.lines().count();
+            let trailing_nl = usize::from(composer_text.ends_with('\n'));
+            let line_count = (base_lines + trailing_nl).clamp(1, 5);
+            (COMPOSER_MIN_HEIGHT_DP + (line_count.saturating_sub(1) as f32) * 20.0)
+                .clamp(COMPOSER_MIN_HEIGHT_DP, COMPOSER_MAX_HEIGHT_DP)
+                .round()
+        };
         let composer_h = (input_h + 16.0).round();
         let composer_y = (vh - bottom_dp - composer_h)
             .max(header_rect.bottom())

@@ -171,8 +171,10 @@ interface CallServiceController {
 /**
  * Process-lifetime `Application` host for Rudis.
  *
- * Loads `librudis_android.so`, initializes `RudisCoreHost`, prewarms EGL, and owns
+ * Loads `librudis_android.so`, initializes `RudisCoreHost`, and owns
  * `ConnectivityManager.NetworkCallback`. Never holds any reference to an `Activity`.
+ * EGL prewarm is started lazily from `MainActivity` so background service processes
+ * never initialize EGL.
  */
 class RudisApp : Application() {
 
@@ -261,7 +263,6 @@ class RudisApp : Application() {
                 osVersion,
                 fontPaths,
             )
-            NativeBridge.nativePrewarm()
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize native host: $t", t)
         }

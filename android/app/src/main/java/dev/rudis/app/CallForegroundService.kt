@@ -374,6 +374,7 @@ class CallForegroundService : Service() {
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_CALL, true)
         }
         val openPending = PendingIntent.getActivity(
             this,

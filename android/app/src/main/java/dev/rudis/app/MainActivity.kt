@@ -23,6 +23,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -252,6 +253,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         private const val TAG = "RudisMainActivity"
         private val NEXT_GENERATION = AtomicLong(0L)
         private const val IMMEDIATE_FRAME_THRESHOLD_MS = 16
+
+        const val EXTRA_CHAT_ID = "dev.rudis.app.extra.CHAT_ID"
+        const val EXTRA_OPEN_CALL = "dev.rudis.app.extra.OPEN_CALL"
+
+        init {
+            try {
+                System.loadLibrary("rudis_android")
+                NativeBridge.nativePrewarm()
+            } catch (t: Throwable) {
+                Log.w(TAG, "nativePrewarm skipped: $t")
+            }
+        }
     }
 
     private var activityGen: Long = 0L
@@ -270,13 +283,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     private var barsTop: Int = 0
     private var barsBottom: Int = 0
+    private var barsLeft: Int = 0
+    private var barsRight: Int = 0
     private var imeBottom: Int = 0
     private var sentTop: Int = -1
     private var sentBottom: Int = -1
+    private var sentLeft: Int = -1
+    private var sentRight: Int = -1
     private var sentIme: Int = -1
     private var imeAnimating: Boolean = false
 
     private var backCallback: OnBackInvokedCallback? = null
+    private var backInterceptActive: Boolean = false
     private var backRegistered: Boolean = false
 
     private val delayedFrameRunnable = Runnable {
@@ -355,16 +373,45 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 NativeBridge.sendActivityEventJson(activityGen, payload)
                 requestFrameOnMain()
             }
+
+            override fun onFieldHeight(fieldId: String, heightPx: Float) {
+                if (activityGen > 0L && NativeBridge.nativeFieldHeight(activityGen, fieldId, heightPx)) {
+                    requestFrameOnMain()
+                }
+            }
+
+            override fun onFieldFocus(fieldId: String, focused: Boolean) {
+                if (activityGen > 0L && NativeBridge.nativeFieldFocus(activityGen, fieldId, focused)) {
+                    requestFrameOnMain()
+                }
+            }
         })
 
         setupInsets()
-        setupBackCallback()
         setContentView(root)
+        applyDarkSystemBarsAppearance()
+        handleLaunchIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyDarkSystemBarsAppearance()
+        }
     }
 
     override fun onStart() {
         super.onStart()
         started = true
+        if (backInterceptActive) {
+            registerBackCallback()
+        }
         sendAppForeground(true)
         requestFrameOnMain()
     }
@@ -393,6 +440,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         framePosted = false
         fields.hideAll()
         unregisterBackCallback()
+        backCallback = null
 
         val gen = activityGen
         activityGen = 0L
@@ -405,7 +453,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (Build.VERSION.SDK_INT < 33) {
+        if (Build.VERSION.SDK_INT < 33 && backInterceptActive) {
             sendBackPressed()
             return
         }
@@ -496,7 +544,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (activityGen <= 0L || width <= 0 || height <= 0) return
-        density = resources.displayMetrics.density
+        val newDensity = resources.displayMetrics.density
+        if (newDensity != density) {
+            density = newDensity
+            fields.updateDensity(newDensity)
+        }
         if (NativeBridge.nativeSurfaceChanged(activityGen, width, height, density)) {
             requestFrameOnMain()
         }
@@ -548,8 +600,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         val orientation = json.optString("orientation", "portrait")
         orientationController.update(orientation)
 
-        // Layer-scoped native EditText sync.
-        fields.sync(json.optJSONArray("ime_fields"))
+        // Dynamic predictive back registration (API 33+) and legacy fallback flag.
+        updateBackIntercept(json.optBoolean("back_intercept", false))
+
+        // Layer-scoped native EditText sync (only when changed on the Rust side).
+        if (json.has("ime_fields")) {
+            fields.sync(json.optJSONArray("ime_fields"))
+        }
 
         // Dispatch shell effects (call join pre-flight, camera enable, pickers, downloads, clipboard).
         val effects = json.optJSONArray("shell_effects")
@@ -569,6 +626,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 mainHandler.removeCallbacks(delayedFrameRunnable)
                 mainHandler.postDelayed(delayedFrameRunnable, delayMs.toLong())
             }
+        } else {
+            mainHandler.removeCallbacks(delayedFrameRunnable)
         }
     }
 
@@ -751,15 +810,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         )
         barsTop = bars.top
         barsBottom = bars.bottom
+        barsLeft = bars.left
+        barsRight = bars.right
     }
 
     private fun pushInsets() {
         if (activityGen <= 0L) return
-        if (barsTop == sentTop && barsBottom == sentBottom && imeBottom == sentIme) return
+        if (barsTop == sentTop &&
+            barsBottom == sentBottom &&
+            barsLeft == sentLeft &&
+            barsRight == sentRight &&
+            imeBottom == sentIme
+        ) return
         sentTop = barsTop
         sentBottom = barsBottom
+        sentLeft = barsLeft
+        sentRight = barsRight
         sentIme = imeBottom
-        if (NativeBridge.nativeSetInsets(activityGen, barsTop, barsBottom, imeBottom)) {
+        if (NativeBridge.nativeSetInsets(activityGen, barsTop, barsBottom, barsLeft, barsRight, imeBottom)) {
             requestFrameOnMain()
         }
     }
@@ -850,12 +918,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         }
     }
 
-    // ---- Back navigation ----
+    // ---- Back navigation & system bars ----
 
-    private fun setupBackCallback() {
+    private fun applyDarkSystemBarsAppearance() {
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(0, mask)
+    }
+
+    private fun updateBackIntercept(intercept: Boolean) {
+        backInterceptActive = intercept
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (intercept) {
+                registerBackCallback()
+            } else {
+                unregisterBackCallback()
+            }
+        }
+    }
+
+    private fun registerBackCallback() {
         if (Build.VERSION.SDK_INT >= 33 && !backRegistered) {
-            val cb = OnBackInvokedCallback { sendBackPressed() }
-            backCallback = cb
+            val cb = backCallback ?: OnBackInvokedCallback { sendBackPressed() }.also {
+                backCallback = it
+            }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 cb,
@@ -867,9 +953,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     private fun unregisterBackCallback() {
         if (Build.VERSION.SDK_INT >= 33 && backRegistered) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
-            backCallback = null
             backRegistered = false
         }
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null || activityGen <= 0L) return
+        val openCall = intent.getBooleanExtra(EXTRA_OPEN_CALL, false)
+        val chatId = intent.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotEmpty() }
+        if (!openCall && chatId == null) return
+        intent.removeExtra(EXTRA_OPEN_CALL)
+        intent.removeExtra(EXTRA_CHAT_ID)
+        val payload = JSONObject().put("type", "open_from_notification")
+        if (openCall) {
+            payload.put("open_call", true)
+        }
+        if (chatId != null) {
+            payload.put("chat_id", chatId)
+        }
+        NativeBridge.sendActivityEventJson(activityGen, payload)
+        requestFrameOnMain()
     }
 
     // ---- Activity event helpers ----

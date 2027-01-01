@@ -20,6 +20,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -57,12 +58,14 @@ internal fun shouldApplyRustText(
 internal class Fields(
     private val context: Context,
     private val overlay: FrameLayout,
-    private val density: Float,
+    private var density: Float,
     private val listener: Listener,
 ) {
     interface Listener {
         fun onTextInput(fieldId: String, text: String, selectionStart: Int, selectionEnd: Int)
         fun onTextSubmit(fieldId: String)
+        fun onFieldHeight(fieldId: String, heightPx: Float)
+        fun onFieldFocus(fieldId: String, focused: Boolean)
     }
 
     companion object {
@@ -84,10 +87,29 @@ internal class Fields(
         var lastInputTypeKey: String = ""
         var lastAutofillKey: String = ""
         var lastFocusedByRust: Boolean = false
+        var lastReportedHeightPx: Int = 0
+        var minHeightPx: Int = 0
+        var maxHeightPx: Int = 0
     }
 
     private val slots = LinkedHashMap<String, Slot>()
     private val regularFont: Typeface = loadBundledFont(context)
+    private var syncingFocus: Boolean = false
+
+    fun updateDensity(newDensity: Float) {
+        if (newDensity <= 0f || !newDensity.isFinite() || newDensity == density) return
+        density = newDensity
+        val padX = (12f * density).roundToInt()
+        val padY = (8f * density).roundToInt()
+        for (slot in slots.values) {
+            slot.view.setTextSize(TypedValue.COMPLEX_UNIT_PX, DEFAULT_TEXT_SIZE_SP * density)
+            slot.view.setPadding(padX, padY, padX, padY)
+            slot.lastReportedHeightPx = 0
+            if (slot.multiline && slot.view.parent != null) {
+                reportSoon(slot)
+            }
+        }
+    }
 
     private fun loadBundledFont(ctx: Context): Typeface = try {
         Typeface.Builder(ctx.assets, "fonts/Inter-Regular.otf").build()
@@ -106,16 +128,20 @@ internal class Fields(
 
         val activeIds = HashSet<String>(count)
         var anyFocusedInNewFrame = false
+        for (i in 0 until count) {
+            val obj = imeFields?.optJSONObject(i) ?: continue
+            if (obj.optString("id", "").isNotEmpty() && obj.optBoolean("focused", false)) {
+                anyFocusedInNewFrame = true
+                break
+            }
+        }
 
         for (i in 0 until count) {
             val obj = imeFields?.optJSONObject(i) ?: continue
             val id = obj.optString("id", "")
             if (id.isEmpty()) continue
             activeIds.add(id)
-            if (obj.optBoolean("focused", false)) {
-                anyFocusedInNewFrame = true
-            }
-            syncField(id, obj)
+            syncField(id, obj, anyFocusedInNewFrame)
         }
 
         // Detach any fields that are no longer part of the topmost active layer.
@@ -134,7 +160,7 @@ internal class Fields(
         }
     }
 
-    private fun syncField(id: String, spec: JSONObject) {
+    private fun syncField(id: String, spec: JSONObject, anyFocusedInNewFrame: Boolean) {
         val slot = slots.getOrPut(id) { createSlot(id) }
         val view = slot.view
         val multiline = spec.optBoolean("multiline", false)
@@ -170,6 +196,8 @@ internal class Fields(
             .coerceAtLeast(1)
         val maxH = spec.optInt("max_height_px", (COMPOSER_MAX_HEIGHT_DP * density).roundToInt())
             .coerceAtLeast(minH)
+        slot.minHeightPx = minH
+        slot.maxHeightPx = maxH
         val h = if (multiline) rawH.coerceIn(minH, maxH) else rawH
 
         val attach = view.parent == null
@@ -194,17 +222,27 @@ internal class Fields(
             } else {
                 view.layoutParams = params
             }
+            if (multiline) {
+                reportSoon(slot)
+            }
         }
         if (view.visibility != View.VISIBLE) {
             view.visibility = View.VISIBLE
         }
 
         val focused = spec.optBoolean("focused", false)
-        if (focused && (!slot.lastFocusedByRust || !view.hasFocus())) {
+        if (focused) {
+            val needFocus = !slot.lastFocusedByRust || !view.hasFocus()
             slot.lastFocusedByRust = true
-            focusAndShowIme(view)
-        } else if (!focused) {
+            if (needFocus) {
+                focusAndShowIme(slot)
+            }
+        } else {
+            val wasFocusedByRust = slot.lastFocusedByRust
             slot.lastFocusedByRust = false
+            if (!anyFocusedInNewFrame && (wasFocusedByRust || view.hasFocus())) {
+                clearFocusAndHideIme(view)
+            }
         }
     }
 
@@ -247,6 +285,45 @@ internal class Fields(
         } finally {
             slot.setting = false
         }
+        if (slot.multiline) {
+            reportSoon(slot)
+        }
+    }
+
+    private fun reportSoon(slot: Slot) {
+        if (!slot.multiline) return
+        slot.view.post { reportDesiredHeight(slot) }
+    }
+
+    private fun reportDesiredHeight(slot: Slot) {
+        val view = slot.view
+        if (!slot.multiline || view.parent == null) return
+        val widthPx = view.width
+        if (widthPx <= 0) return
+        val layout = view.layout
+        val content = if (layout != null) {
+            layout.height + view.compoundPaddingTop + view.compoundPaddingBottom
+        } else {
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            view.measuredHeight
+        }
+        val minH = if (slot.minHeightPx > 0) {
+            slot.minHeightPx
+        } else {
+            (COMPOSER_MIN_HEIGHT_DP * density).roundToInt()
+        }
+        val maxH = if (slot.maxHeightPx >= minH && slot.maxHeightPx > 0) {
+            slot.maxHeightPx
+        } else {
+            (COMPOSER_MAX_HEIGHT_DP * density).roundToInt().coerceAtLeast(minH)
+        }
+        val desired = content.coerceIn(minH, maxH)
+        if (abs(desired - slot.lastReportedHeightPx) <= 1) return
+        slot.lastReportedHeightPx = desired
+        listener.onFieldHeight(slot.id, desired.toFloat())
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -277,8 +354,24 @@ internal class Fields(
                 val selStart = minOf(rawStart, rawEnd)
                 val selEnd = maxOf(rawStart, rawEnd)
                 listener.onTextInput(slot.id, text, selStart, selEnd)
+                if (slot.multiline) {
+                    reportSoon(slot)
+                }
             }
         })
+
+        view.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (!slot.multiline) return@addOnLayoutChangeListener
+            val width = right - left
+            if (width > 0 && width != oldRight - oldLeft) {
+                reportSoon(slot)
+            }
+        }
+
+        view.setOnFocusChangeListener { _, hasFocus ->
+            if (syncingFocus) return@setOnFocusChangeListener
+            listener.onFieldFocus(slot.id, hasFocus)
+        }
 
         view.setOnTouchListener { v, event ->
             val action = event.actionMasked
@@ -308,8 +401,10 @@ internal class Fields(
 
     private fun applyInputType(view: EditText, inputTypeKey: String, multiline: Boolean) {
         val type = when (inputTypeKey) {
+            "username" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             "url" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             "password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            "visible_password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             "search" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_NORMAL
             "multiline_message" -> InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
@@ -375,23 +470,54 @@ internal class Fields(
         }
     }
 
-    private fun focusAndShowIme(view: EditText) {
+    private fun focusAndShowIme(slot: Slot) {
+        val view = slot.view
         if (view.parent == null) return
-        view.requestFocus()
-        view.post {
-            if (view.parent == null) return@post
-            if (!view.hasFocus()) {
+        if (!view.hasFocus()) {
+            syncingFocus = true
+            try {
                 view.requestFocus()
+            } finally {
+                syncingFocus = false
+            }
+        }
+        view.post {
+            if (view.parent == null || !slot.lastFocusedByRust) return@post
+            if (!view.hasFocus()) {
+                syncingFocus = true
+                try {
+                    view.requestFocus()
+                } finally {
+                    syncingFocus = false
+                }
             }
             val imm = context.getSystemService(InputMethodManager::class.java)
             imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
+    private fun clearFocusAndHideIme(view: EditText) {
+        if (view.hasFocus()) {
+            syncingFocus = true
+            try {
+                view.clearFocus()
+            } finally {
+                syncingFocus = false
+            }
+        }
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
     private fun detachSlot(slot: Slot, hideIme: Boolean) {
         val view = slot.view
         if (view.hasFocus()) {
-            view.clearFocus()
+            syncingFocus = true
+            try {
+                view.clearFocus()
+            } finally {
+                syncingFocus = false
+            }
             if (hideIme) {
                 val imm = context.getSystemService(InputMethodManager::class.java)
                 imm?.hideSoftInputFromWindow(view.windowToken, 0)
@@ -399,5 +525,6 @@ internal class Fields(
         }
         (view.parent as? ViewGroup)?.removeView(view)
         slot.lastFocusedByRust = false
+        slot.lastReportedHeightPx = 0
     }
 }

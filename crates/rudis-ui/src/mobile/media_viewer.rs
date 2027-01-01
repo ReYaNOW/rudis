@@ -149,13 +149,17 @@ impl MobileMediaViewer {
                 ..GestureTarget::default()
             };
         }
-        let drag = if pinch_scale > 1.01 {
-            GestureDrag::Scroll(NODE_VIEWER_DRAG_SCROLL)
+        let (drag, scroll_x) = if pinch_scale > 1.01 {
+            (
+                GestureDrag::Scroll(NODE_VIEWER_DRAG_SCROLL),
+                Some(NODE_VIEWER_DRAG_SCROLL),
+            )
         } else {
-            GestureDrag::Sheet(NODE_VIEWER_DRAG_SHEET)
+            (GestureDrag::Sheet(NODE_VIEWER_DRAG_SHEET), None)
         };
         GestureTarget {
             drag,
+            scroll_x,
             ..GestureTarget::default()
         }
     }

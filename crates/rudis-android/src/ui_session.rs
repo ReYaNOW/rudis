@@ -13,7 +13,7 @@ use rudis_gl::GlExecutor;
 use rudis_proto::{AttachmentUploadMode, CallKind, CallStatus};
 use rudis_text::{BitmapEmojiRaster, SystemFallbackFonts, TextSystem};
 use rudis_ui::mobile::{
-    AutofillHint, BackResult, ImeFieldId, ImeFieldSpec, ImeInputType, MobileFrameCtx, MobileInsets,
+    AutofillHint, BackResult, ImeFieldId, ImeFieldSpec, MobileFrameCtx, MobileInsets,
     MobileOrientation, MobileOutput, MobileUi, ScreenId, ShellEffect, TouchAction, TouchInput,
     safe_mobile_scale,
 };
@@ -118,7 +118,9 @@ impl UiWaker for ActivityUiWaker {
 struct FrameJson<'a> {
     next_frame_ms: Option<u32>,
     orientation: &'static str,
-    ime_fields: Vec<ImeFieldJson<'a>>,
+    back_intercept: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ime_fields: Option<Vec<ImeFieldJson<'a>>>,
     shell_effects: Vec<ShellEffectJson<'a>>,
 }
 
@@ -178,16 +180,24 @@ pub(crate) fn serialize_frame_output(
     active_chat_id: Option<Uuid>,
     storage: Option<&AndroidStateStorage>,
     exit_app: bool,
+    back_intercept: bool,
+    include_ime_fields: bool,
 ) -> Vec<u8> {
     let orientation = match output.orientation {
         MobileOrientation::Portrait => "portrait",
         MobileOrientation::LandscapeAllowed => "landscape_allowed",
     };
-    let ime_fields = output
-        .ime_fields
-        .iter()
-        .map(ime_field_to_json)
-        .collect::<Vec<_>>();
+    let ime_fields = if include_ime_fields {
+        Some(
+            output
+                .ime_fields
+                .iter()
+                .map(ime_field_to_json)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     let picker_chat_id = active_chat_id.or_else(|| snapshot.and_then(|s| s.selected_chat_id));
     let max_attachment_bytes = snapshot
         .and_then(|s| s.server_info.as_ref())
@@ -204,6 +214,7 @@ pub(crate) fn serialize_frame_output(
     let payload = FrameJson {
         next_frame_ms: output.next_frame_ms,
         orientation,
+        back_intercept,
         ime_fields,
         shell_effects,
     };
@@ -211,13 +222,7 @@ pub(crate) fn serialize_frame_output(
 }
 
 fn ime_field_to_json(field: &ImeFieldSpec) -> ImeFieldJson<'_> {
-    let input_type = match field.input_type {
-        ImeInputType::Text => "text",
-        ImeInputType::Url => "url",
-        ImeInputType::Password => "password",
-        ImeInputType::MultilineMessage => "multiline_message",
-        ImeInputType::Search => "search",
-    };
+    let input_type = field.input_type.as_str();
     let autofill_hint = match field.autofill_hint {
         AutofillHint::None => "none",
         AutofillHint::Username => "username",
@@ -314,6 +319,7 @@ pub struct UiSession<E: Executor = GlExecutor> {
     viewport_px: (u32, u32),
     density: f32,
     pending_exit_app: bool,
+    last_sent_ime_fields: Option<Vec<ImeFieldSpec>>,
 }
 
 fn resolve_call_join_command(
@@ -367,6 +373,7 @@ impl<E: Executor> UiSession<E> {
             viewport_px: (0, 0),
             density: 2.0,
             pending_exit_app: false,
+            last_sent_ime_fields: None,
         }
     }
 
@@ -415,6 +422,7 @@ impl<E: Executor> UiSession<E> {
             }
             self.viewport_px = (0, 0);
             self.pending_exit_app = false;
+            self.last_sent_ime_fields = None;
         }
         self.activity_gen = activity_gen;
         let _ = self.waker.attach(activity_gen, wake_cb);
@@ -431,6 +439,7 @@ impl<E: Executor> UiSession<E> {
         let _ = self.waker.detach(activity_gen);
         self.activity_gen = 0;
         self.pending_exit_app = false;
+        self.last_sent_ime_fields = None;
         true
     }
 
@@ -443,6 +452,7 @@ impl<E: Executor> UiSession<E> {
                 .on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos);
             self.executor = None;
         }
+        self.last_sent_ime_fields = None;
         self.executor = Some(executor);
         true
     }
@@ -474,6 +484,7 @@ impl<E: Executor> UiSession<E> {
         self.executor = None;
         self.surface_backend.destroy_surface();
         self.viewport_px = (0, 0);
+        self.last_sent_ime_fields = None;
         true
     }
 
@@ -496,7 +507,6 @@ impl<E: Executor> UiSession<E> {
             y,
             time_nanos,
         });
-        self.waker.wake();
         true
     }
 
@@ -505,17 +515,38 @@ impl<E: Executor> UiSession<E> {
         activity_gen: u64,
         top_px: i32,
         bottom_px: i32,
+        left_px: i32,
+        right_px: i32,
         ime_px: i32,
     ) -> bool {
         if !self.is_active_gen(activity_gen) {
             return false;
         }
-        self.mobile_ui.on_insets(MobileInsets {
-            top_px,
-            bottom_px,
-            ime_px,
-        });
-        self.waker.wake();
+        self.mobile_ui.on_insets(
+            MobileInsets::new(top_px, bottom_px, ime_px).with_horizontal(left_px, right_px),
+        );
+        true
+    }
+
+    pub fn on_field_height(&mut self, activity_gen: u64, field_id: &str, height_px: f32) -> bool {
+        if !self.is_active_gen(activity_gen) || !height_px.is_finite() || height_px <= 0.0 {
+            return false;
+        }
+        let Some(id) = ImeFieldId::parse(field_id) else {
+            return false;
+        };
+        self.mobile_ui.on_field_height(id, height_px);
+        true
+    }
+
+    pub fn on_field_focus(&mut self, activity_gen: u64, field_id: &str, focused: bool) -> bool {
+        if !self.is_active_gen(activity_gen) {
+            return false;
+        }
+        let Some(id) = ImeFieldId::parse(field_id) else {
+            return false;
+        };
+        self.mobile_ui.on_field_focus(id, focused);
         true
     }
 
@@ -538,6 +569,11 @@ impl<E: Executor> UiSession<E> {
     fn dispatch_activity_event(&mut self, host: &RudisCoreHost, event: ActivityEvent) {
         match event {
             ActivityEvent::SetAppForeground { foreground } => {
+                if foreground {
+                    self.last_sent_ime_fields = None;
+                } else {
+                    self.mobile_ui.on_app_background();
+                }
                 let _ = host
                     .runtime()
                     .send_command(CoreCommand::SetAppForeground(foreground));
@@ -554,8 +590,7 @@ impl<E: Executor> UiSession<E> {
             }
             ActivityEvent::TextSubmit { field_id } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
-                    // Keep focus synchronized; screen-specific submit actions run via touch/UI.
-                    self.mobile_ui.ime_mut().set_focused_field(Some(id));
+                    self.mobile_ui.on_ime_submit(id);
                 }
             }
             ActivityEvent::UploadPickedFile {
@@ -636,6 +671,38 @@ impl<E: Executor> UiSession<E> {
                     pinned_avatar_ids: self.mobile_ui.pinned_avatar_ids(),
                 });
             }
+            ActivityEvent::OpenFromNotification { chat_id, open_call } => {
+                let snapshot = host.runtime().snapshot();
+                if open_call {
+                    if snapshot.active_call.is_some()
+                        && self.mobile_ui.stack().current_screen() != ScreenId::Auth
+                        && self.mobile_ui.stack().current_screen() != ScreenId::Call
+                    {
+                        while self.mobile_ui.stack().has_interactive_overlay() {
+                            let _ = self.mobile_ui.on_back();
+                        }
+                        if self.mobile_ui.ime().is_picker_open() {
+                            let _ = self.mobile_ui.on_back();
+                        }
+                        self.mobile_ui.ime_mut().set_focused_field(None);
+                        self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
+                    }
+                } else if let Some(target_chat_id) = chat_id
+                    && snapshot.auth_phase == rudis_core::AuthPhase::Authenticated
+                {
+                    if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
+                        self.mobile_ui.ime_mut().set_picker_open(false);
+                        self.mobile_ui.ime_mut().set_focused_field(None);
+                        self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+                        self.mobile_ui
+                            .stack_mut()
+                            .push_screen(ScreenId::Chat(target_chat_id));
+                    }
+                    let _ = host.runtime().send_command(CoreCommand::SelectChat {
+                        chat_id: Some(target_chat_id),
+                    });
+                }
+            }
         }
     }
 
@@ -691,7 +758,7 @@ impl<E: Executor> UiSession<E> {
     }
 
     /// Renders one frame for `activity_gen`, executes GPU commands, presents, dispatches core commands,
-    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, ime_fields, shell_effects }`.
+    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, back_intercept, ime_fields?, shell_effects }`.
     pub fn render_frame(
         &mut self,
         activity_gen: u64,
@@ -709,6 +776,8 @@ impl<E: Executor> UiSession<E> {
                 None,
                 Some(host.storage().as_ref()),
                 exit_app,
+                self.mobile_ui.back_intercept(),
+                false,
             ));
         }
 
@@ -742,12 +811,18 @@ impl<E: Executor> UiSession<E> {
             _ => snapshot.selected_chat_id,
         };
         let exit_app = std::mem::take(&mut self.pending_exit_app);
+        let include_ime_fields = self.last_sent_ime_fields.as_ref() != Some(&output.ime_fields);
+        if include_ime_fields {
+            self.last_sent_ime_fields = Some(output.ime_fields.clone());
+        }
         Some(serialize_frame_output(
             &output,
             Some(&snapshot),
             active_chat_id,
             Some(host.storage().as_ref()),
             exit_app,
+            self.mobile_ui.back_intercept(),
+            include_ime_fields,
         ))
     }
 }
@@ -764,712 +839,5 @@ struct FramePassCtx<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use rudis_core::{
-        CoreCommand, MediaDevice, MediaEngineError, SecretStoreError, UiVideoFrame, UiWaker,
-        VideoSlot,
-    };
-    use rudis_draw::{Color, DrawCmd, DrawList, Executor, TextureIds};
-    use rudis_text::{
-        EmojiBitmap, EmojiRaster, Paragraph, SystemFallbackFonts, TextStyle, TextSystem, Wrap,
-    };
-    use rudis_ui::mobile::{MobileOutput, ShellEffect};
-    use uuid::Uuid;
-
-    use super::{ActivityUiWaker, SurfaceBackend, UiSession};
-    use crate::media::{CallMediaBridge, JoinRoomCommand, PlayoutVolumes, RoomConnectionState};
-    use crate::storage::KeystoreBridge;
-    use crate::{HostBridges, HostInitConfig, HostShellBridge, NotificationBridge, RudisCoreHost};
-
-    struct CountingBackend {
-        destroys: Arc<AtomicUsize>,
-        presents: Arc<AtomicUsize>,
-    }
-
-    impl CountingBackend {
-        fn new(destroys: Arc<AtomicUsize>) -> Self {
-            Self {
-                destroys,
-                presents: Arc::new(AtomicUsize::new(0)),
-            }
-        }
-    }
-
-    impl SurfaceBackend for CountingBackend {
-        fn resize_surface(&mut self, _width: u32, _height: u32) {}
-        fn destroy_surface(&mut self) {
-            self.destroys.fetch_add(1, Ordering::SeqCst);
-        }
-        fn present(&mut self) {
-            self.presents.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    struct CountingExecutor {
-        execute_calls: Arc<AtomicUsize>,
-    }
-
-    impl Executor for CountingExecutor {
-        fn execute(&mut self, _list: &DrawList) {
-            self.execute_calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn read_rgba(&mut self, _w: u32, _h: u32) -> Vec<u8> {
-            Vec::new()
-        }
-    }
-
-    struct RecordingExecutor {
-        batches: Arc<Mutex<Vec<Vec<DrawCmd>>>>,
-    }
-
-    impl Executor for RecordingExecutor {
-        fn execute(&mut self, list: &DrawList) {
-            self.batches
-                .lock()
-                .expect("batches lock")
-                .push(list.cmds().to_vec());
-        }
-
-        fn read_rgba(&mut self, _w: u32, _h: u32) -> Vec<u8> {
-            Vec::new()
-        }
-    }
-
-    struct StubEmojiRaster;
-
-    impl EmojiRaster for StubEmojiRaster {
-        fn raster(&mut self, _cluster: &str, _size_px: u32) -> Option<EmojiBitmap> {
-            Some(EmojiBitmap {
-                w: 8,
-                h: 8,
-                rgba_premul: vec![255u8; 8 * 8 * 4],
-            })
-        }
-    }
-
-    struct NoopKeystore;
-    impl KeystoreBridge for NoopKeystore {
-        fn save_secret(&self, _key: &str, _bytes: &[u8]) -> Result<(), SecretStoreError> {
-            Ok(())
-        }
-        fn load_secret(&self, _key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
-            Ok(None)
-        }
-        fn delete_secret(&self, _key: &str) -> Result<(), SecretStoreError> {
-            Ok(())
-        }
-    }
-
-    struct NoopCallBridge;
-    impl CallMediaBridge for NoopCallBridge {
-        fn join_room(&self, _cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn refresh_token(
-            &self,
-            _call_session_id: u64,
-            _url: &str,
-            _token: &str,
-            _state: RoomConnectionState,
-        ) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn leave_room(&self, _call_session_id: u64) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn set_camera_enabled(
-            &self,
-            _call_session_id: u64,
-            _enabled: bool,
-            _device_id: &str,
-        ) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn switch_camera(
-            &self,
-            _call_session_id: u64,
-            _device_id: &str,
-        ) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn set_audio_output(&self, _device_id: Option<&str>) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn set_playout_volumes(
-            &self,
-            _call_session_id: u64,
-            _volumes: &PlayoutVolumes,
-        ) -> Result<(), MediaEngineError> {
-            Ok(())
-        }
-        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct NoopNotifications;
-    impl NotificationBridge for NoopNotifications {
-        fn notify_message(&self, _chat_id: Uuid, _title: &str, _body: &str) {}
-        fn start_ringtone(&self, _call_id: Uuid, _caller_name: &str) {}
-        fn stop_ringtone(&self) {}
-        fn play_message_sound(&self) {}
-        fn set_unread_badge(&self, _count: u32) {}
-    }
-
-    struct NoopShellBridge;
-    impl HostShellBridge for NoopShellBridge {
-        fn set_network_callback_active(&self, _active: bool) {}
-        fn clear_upload_cache(&self) {}
-    }
-
-    #[test]
-    fn test_ui_session_activity_gen_drops_stale_detach_and_waker_noop_when_detached() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-        );
-
-        // Waker is a no-op before any Activity attaches.
-        waker.wake();
-        assert_eq!(session.activity_gen(), 0);
-
-        let wakes_gen1 = Arc::new(AtomicUsize::new(0));
-        let w1 = Arc::clone(&wakes_gen1);
-        assert!(session.attach_activity(
-            1,
-            Some(Arc::new(move || {
-                w1.fetch_add(1, Ordering::SeqCst);
-            })),
-        ));
-        waker.wake();
-        assert_eq!(wakes_gen1.load(Ordering::SeqCst), 1);
-
-        // Attach newer Activity (gen=2) before gen=1's onDestroy fires.
-        let wakes_gen2 = Arc::new(AtomicUsize::new(0));
-        let w2 = Arc::clone(&wakes_gen2);
-        assert!(session.attach_activity(
-            2,
-            Some(Arc::new(move || {
-                w2.fetch_add(1, Ordering::SeqCst);
-            })),
-        ));
-        assert_eq!(session.activity_gen(), 2);
-
-        // Stale detach(1) must be dropped without affecting gen=2.
-        assert!(!session.detach_activity(1));
-        assert_eq!(session.activity_gen(), 2);
-        waker.wake();
-        assert_eq!(wakes_gen1.load(Ordering::SeqCst), 1);
-        assert_eq!(wakes_gen2.load(Ordering::SeqCst), 1);
-
-        // Current detach(2) succeeds; subsequent wake() is a no-op.
-        assert!(session.detach_activity(2));
-        assert_eq!(session.activity_gen(), 0);
-        waker.wake();
-        assert_eq!(wakes_gen2.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn test_ui_session_surface_destroyed_calls_on_gpu_lost_without_gl_calls() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let exec_calls = Arc::new(AtomicUsize::new(0));
-
-        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-        );
-        assert!(session.attach_activity(1, None));
-        assert!(session.on_surface_created(
-            1,
-            CountingExecutor {
-                execute_calls: Arc::clone(&exec_calls),
-            },
-        ));
-        assert!(session.has_executor());
-
-        // Populate VideoTexturePool with a frame at version=1.
-        let frame = UiVideoFrame {
-            slot: VideoSlot::LocalPreview,
-            version: 1,
-            width: 2,
-            height: 2,
-            premul_rgba: Arc::from(vec![255u8; 16]),
-            yuv_i420: None,
-            rotation_deg: 0,
-            mirror: false,
-        };
-        let mut list = DrawList::new();
-        list.begin(100, 100, 1.0, None);
-        let _ = session.videos_mut().bind_frame(&mut list, &frame);
-        assert!(
-            list.cmds()
-                .iter()
-                .any(|c| matches!(c, DrawCmd::UploadTexture(_))),
-            "initial frame must upload texture"
-        );
-
-        // Stale surface_destroyed(99) must be ignored.
-        assert!(!session.on_surface_destroyed(99));
-        assert!(session.has_executor());
-        assert_eq!(destroys.load(Ordering::SeqCst), 0);
-
-        // Valid surface_destroyed(1) resets GPU caches via MobileUi::on_gpu_lost and drops
-        // executor with ZERO GL execute() calls.
-        assert!(session.on_surface_destroyed(1));
-        assert!(!session.has_executor());
-        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(destroys.load(Ordering::SeqCst), 1);
-
-        // Re-drawing the SAME frame.version=1 must re-upload after on_gpu_lost.
-        let mut list_after = DrawList::new();
-        list_after.begin(100, 100, 1.0, None);
-        let _ = session.videos_mut().bind_frame(&mut list_after, &frame);
-        assert!(
-            list_after
-                .cmds()
-                .iter()
-                .any(|c| matches!(c, DrawCmd::UploadTexture(_))),
-            "after on_surface_destroyed -> on_gpu_lost, VideoTexturePool must re-upload even with unchanged version"
-        );
-    }
-
-    #[test]
-    fn test_render_frame_preserves_begin_frame_frees_and_does_not_evict_current_frame_emoji() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let mut text = TextSystem::new(
-            Box::new(SystemFallbackFonts::headless()),
-            Box::new(StubEmojiRaster),
-            TextureIds::new(),
-        );
-        text.set_emoji_cache_limit(1);
-
-        let mut session = UiSession::<RecordingExecutor>::new(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-            text,
-        );
-        assert!(session.attach_activity(1, None));
-        assert!(session.on_surface_created(
-            1,
-            RecordingExecutor {
-                batches: Arc::clone(&batches),
-            },
-        ));
-        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
-
-        // Frame 1: draws an emoji. `begin_frame` must NOT run at the tail after rendering,
-        // so the current-frame emoji stays cached and is not freed in the same frame.
-        let _ = session.execute_frame_passes(|ctx| {
-            ctx.list
-                .begin(ctx.viewport_px.0, ctx.viewport_px.1, ctx.scale, None);
-            let mut para = Paragraph::new(Wrap::Words);
-            para.push(
-                "😀",
-                TextStyle::sans(
-                    16.0,
-                    Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                ),
-            );
-            para.layout(ctx.text, 200.0, ctx.scale);
-            ctx.text.draw_paragraph(ctx.list, &para, 10.0, 10.0);
-            MobileOutput::default()
-        });
-        assert_eq!(
-            session.text.emoji_cache_len(),
-            1,
-            "current-frame emoji must not be prematurely evicted by a trailing begin_frame"
-        );
-        {
-            let recorded = batches.lock().expect("batches lock");
-            assert!(
-                !recorded
-                    .iter()
-                    .flatten()
-                    .any(|cmd| matches!(cmd, DrawCmd::FreeTexture(_))),
-                "no FreeTexture should be emitted in the frame that first drew the emoji"
-            );
-        }
-
-        batches.lock().expect("batches lock").clear();
-
-        // Frame 2: does not draw the emoji; `list.begin(...)` clears `draw_list`,
-        // yet `DrawCmd::FreeTexture` from `text.begin_frame` must survive and execute first.
-        let _ = session.execute_frame_passes(|ctx| {
-            ctx.list
-                .begin(ctx.viewport_px.0, ctx.viewport_px.1, ctx.scale, None);
-            MobileOutput::default()
-        });
-        assert_eq!(session.text.emoji_cache_len(), 0);
-        let recorded = batches.lock().expect("batches lock");
-        assert_eq!(
-            recorded.len(),
-            2,
-            "prep_draw_list (with FreeTexture) and draw_list must both execute"
-        );
-        assert!(
-            recorded[0]
-                .iter()
-                .any(|cmd| matches!(cmd, DrawCmd::FreeTexture(_))),
-            "DrawCmd::FreeTexture from text.begin_frame must not be erased by list.begin()"
-        );
-    }
-
-    #[test]
-    fn test_render_frame_atlas_overflow_merges_commands_and_shell_effects() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let mut session = UiSession::<RecordingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-        );
-        assert!(session.attach_activity(1, None));
-        assert!(session.on_surface_created(
-            1,
-            RecordingExecutor {
-                batches: Arc::clone(&batches),
-            },
-        ));
-        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
-
-        let mut pass = 0usize;
-        let output = session.execute_frame_passes(|ctx| {
-            pass += 1;
-            ctx.list
-                .begin(ctx.viewport_px.0, ctx.viewport_px.1, ctx.scale, None);
-            if pass == 1 {
-                // Fill the 1024x1024 glyph atlas with large glyphs to trigger a real overflow.
-                let mut para = Paragraph::new(Wrap::Words);
-                para.push(
-                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-                    TextStyle::sans(
-                        220.0,
-                        Color {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 1.0,
-                        },
-                    ),
-                );
-                para.layout(ctx.text, 4000.0, ctx.scale);
-                ctx.text.draw_paragraph(ctx.list, &para, 0.0, 0.0);
-                assert!(
-                    ctx.text.atlas_overflowed(),
-                    "test setup must overflow the glyph atlas on pass 1"
-                );
-                MobileOutput {
-                    commands: vec![CoreCommand::SetAppForeground(true)],
-                    shell_effects: vec![ShellEffect::OpenPhotoPicker],
-                    ..MobileOutput::default()
-                }
-            } else {
-                MobileOutput {
-                    commands: vec![CoreCommand::SetAppForeground(false)],
-                    shell_effects: vec![ShellEffect::OpenFilePicker],
-                    ..MobileOutput::default()
-                }
-            }
-        });
-
-        assert_eq!(pass, 2, "atlas overflow must trigger a second render pass");
-        assert_eq!(output.commands.len(), 2);
-        assert!(matches!(
-            output.commands[0],
-            CoreCommand::SetAppForeground(true)
-        ));
-        assert!(matches!(
-            output.commands[1],
-            CoreCommand::SetAppForeground(false)
-        ));
-        assert_eq!(output.shell_effects.len(), 2);
-        assert!(matches!(
-            output.shell_effects[0],
-            ShellEffect::OpenPhotoPicker
-        ));
-        assert!(matches!(
-            output.shell_effects[1],
-            ShellEffect::OpenFilePicker
-        ));
-    }
-
-    #[test]
-    fn test_attach_activity_new_gen_tears_down_old_surface_and_blocks_stale_render() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let presents = Arc::new(AtomicUsize::new(0));
-        let exec_calls = Arc::new(AtomicUsize::new(0));
-
-        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend {
-                destroys: Arc::clone(&destroys),
-                presents: Arc::clone(&presents),
-            }),
-        );
-        assert!(session.attach_activity(1, None));
-        assert!(session.on_surface_created(
-            1,
-            CountingExecutor {
-                execute_calls: Arc::clone(&exec_calls),
-            },
-        ));
-        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
-        assert!(session.has_executor());
-        assert_eq!(session.viewport_px, (800, 1600));
-
-        // New Activity generation arrives before gen=1's surfaceDestroyed/onDestroy.
-        assert!(session.attach_activity(2, None));
-        assert_eq!(destroys.load(Ordering::SeqCst), 1);
-        assert!(!session.has_executor());
-        assert_eq!(session.viewport_px, (0, 0));
-
-        let dir = std::env::temp_dir().join(format!("rudis-ui-session-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let host = RudisCoreHost::new(
-            HostInitConfig {
-                files_dir: dir.clone(),
-                device_label: "Android Test".to_string(),
-                default_server_url: Some("https://rudis.example.test".to_string()),
-                os_version: "Android 15 (API 35)".to_string(),
-            },
-            HostBridges {
-                keystore: Arc::new(NoopKeystore),
-                media: Arc::new(NoopCallBridge),
-                notifications: Arc::new(NoopNotifications),
-                shell: Arc::new(NoopShellBridge),
-                waker: Arc::clone(&waker) as Arc<dyn UiWaker>,
-            },
-        )
-        .expect("host init");
-
-        // render_frame(2) before surfaceCreated(2) must NOT render into gen=1's old surface.
-        let out = session.render_frame(2, &host, 1_000_000);
-        assert!(out.is_some());
-        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(presents.load(Ordering::SeqCst), 0);
-
-        drop(host);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_call_join_approved_and_camera_enable_activity_events() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let wakes_cb = Arc::clone(&wakes);
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-        );
-        assert!(session.attach_activity(
-            1,
-            Some(Arc::new(move || {
-                wakes_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-        ));
-
-        let dir = std::env::temp_dir().join(format!("rudis-ui-call-join-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let host = RudisCoreHost::new(
-            HostInitConfig {
-                files_dir: dir.clone(),
-                device_label: "Android Test".to_string(),
-                default_server_url: Some("https://rudis.example.test".to_string()),
-                os_version: "Android 15 (API 35)".to_string(),
-            },
-            HostBridges {
-                keystore: Arc::new(NoopKeystore),
-                media: Arc::new(NoopCallBridge),
-                notifications: Arc::new(NoopNotifications),
-                shell: Arc::new(NoopShellBridge),
-                waker: Arc::clone(&waker) as Arc<dyn UiWaker>,
-            },
-        )
-        .expect("host init");
-
-        let chat_id = Uuid::new_v4();
-        let call_id = Uuid::new_v4();
-        let call_join_payload = format!(
-            r#"{{"type":"call_join_approved","chat_id":"{chat_id}","with_video":true,"accept_call_id":"{call_id}"}}"#
-        );
-        let handled = session
-            .on_activity_event(1, &host, call_join_payload.as_bytes())
-            .expect("call_join_approved must parse and dispatch");
-        assert!(handled);
-
-        let cam_payload = br#"{"type":"set_camera_enabled","enabled":true}"#;
-        let cam_handled = session
-            .on_activity_event(1, &host, cam_payload)
-            .expect("set_camera_enabled must parse and dispatch");
-        assert!(cam_handled);
-        assert!(wakes.load(Ordering::SeqCst) >= 2);
-
-        drop(host);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_back_pressed_on_root_screen_emits_one_shot_exit_app_effect() {
-        let waker = Arc::new(ActivityUiWaker::new());
-        let destroys = Arc::new(AtomicUsize::new(0));
-        let exec_calls = Arc::new(AtomicUsize::new(0));
-        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
-            Arc::clone(&waker),
-            Box::new(CountingBackend::new(Arc::clone(&destroys))),
-        );
-        assert!(session.attach_activity(1, None));
-        assert!(session.on_surface_created(
-            1,
-            CountingExecutor {
-                execute_calls: Arc::clone(&exec_calls),
-            },
-        ));
-        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
-
-        let dir = std::env::temp_dir().join(format!("rudis-ui-exit-app-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let host = RudisCoreHost::new(
-            HostInitConfig {
-                files_dir: dir.clone(),
-                device_label: "Android Test".to_string(),
-                default_server_url: Some("https://rudis.example.test".to_string()),
-                os_version: "Android 15 (API 35)".to_string(),
-            },
-            HostBridges {
-                keystore: Arc::new(NoopKeystore),
-                media: Arc::new(NoopCallBridge),
-                notifications: Arc::new(NoopNotifications),
-                shell: Arc::new(NoopShellBridge),
-                waker: Arc::clone(&waker) as Arc<dyn UiWaker>,
-            },
-        )
-        .expect("host init");
-
-        let handled = session
-            .on_activity_event(1, &host, br#"{"type":"back_pressed"}"#)
-            .expect("back_pressed must parse");
-        assert!(handled);
-
-        let frame1 = session
-            .render_frame(1, &host, 1_000_000)
-            .expect("frame1 json");
-        let json1: serde_json::Value = serde_json::from_slice(&frame1).expect("valid json1");
-        let effects1 = json1["shell_effects"]
-            .as_array()
-            .expect("shell_effects array");
-        assert!(
-            effects1
-                .iter()
-                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("exit_app")),
-            "root back_pressed must emit exit_app shell effect, got: {json1}"
-        );
-
-        // Second frame must NOT re-emit exit_app (one-shot).
-        let frame2 = session
-            .render_frame(1, &host, 2_000_000)
-            .expect("frame2 json");
-        let json2: serde_json::Value = serde_json::from_slice(&frame2).expect("valid json2");
-        let effects2 = json2["shell_effects"]
-            .as_array()
-            .expect("shell_effects array");
-        assert!(
-            !effects2
-                .iter()
-                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("exit_app")),
-            "exit_app must be consumed on first frame, got: {json2}"
-        );
-
-        drop(host);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_resolve_call_join_command_accept_join_and_start() {
-        use rudis_core::AppStateSnapshot;
-        use rudis_proto::{CallKind, CallStatus, CallSummaryDto};
-
-        let chat_id = Uuid::new_v4();
-        let incoming_call_id = Uuid::new_v4();
-        let group_call_id = Uuid::new_v4();
-        let starter_id = Uuid::new_v4();
-
-        // 1. accept_call_id present -> AcceptCall.
-        let empty = AppStateSnapshot::default();
-        assert!(matches!(
-            super::resolve_call_join_command(&empty, chat_id, true, Some(incoming_call_id)),
-            CoreCommand::AcceptCall {
-                call_id,
-                with_video: true,
-            } if call_id == incoming_call_id
-        ));
-
-        // 2. No accept_call_id, active group call in chat -> JoinCall.
-        let active_group: CallSummaryDto = serde_json::from_value(serde_json::json!({
-            "id": group_call_id,
-            "chat_id": chat_id,
-            "kind": CallKind::Group,
-            "status": CallStatus::Active,
-            "started_by": starter_id,
-            "started_at": "2027-01-01T00:00:00Z",
-            "participants": [],
-        }))
-        .expect("active group CallSummaryDto");
-        let mut with_group = AppStateSnapshot::default();
-        with_group
-            .active_calls_by_chat
-            .insert(chat_id, active_group);
-        assert!(matches!(
-            super::resolve_call_join_command(&with_group, chat_id, false, None),
-            CoreCommand::JoinCall {
-                call_id,
-                with_video: false,
-            } if call_id == group_call_id
-        ));
-
-        // 3. No active call -> StartCall.
-        assert!(matches!(
-            super::resolve_call_join_command(&empty, chat_id, true, None),
-            CoreCommand::StartCall {
-                chat_id: cid,
-                with_video: true,
-            } if cid == chat_id
-        ));
-
-        // 4. Ended group call -> StartCall (not JoinCall).
-        let ended_group: CallSummaryDto = serde_json::from_value(serde_json::json!({
-            "id": group_call_id,
-            "chat_id": chat_id,
-            "kind": CallKind::Group,
-            "status": CallStatus::Ended,
-            "started_by": starter_id,
-            "started_at": "2027-01-01T00:00:00Z",
-            "participants": [],
-        }))
-        .expect("ended group CallSummaryDto");
-        let mut with_ended = AppStateSnapshot::default();
-        with_ended.active_calls_by_chat.insert(chat_id, ended_group);
-        assert!(matches!(
-            super::resolve_call_join_command(&with_ended, chat_id, false, None),
-            CoreCommand::StartCall {
-                chat_id: cid,
-                with_video: false,
-            } if cid == chat_id
-        ));
-    }
-}
+#[path = "ui_session_tests.rs"]
+mod tests;

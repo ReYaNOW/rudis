@@ -71,7 +71,23 @@ object NativeBridge {
         activityGen: Long,
         top: Int,
         bottom: Int,
+        left: Int,
+        right: Int,
         ime: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeFieldHeight(
+        activityGen: Long,
+        fieldId: String,
+        heightPx: Float,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeFieldFocus(
+        activityGen: Long,
+        fieldId: String,
+        focused: Boolean,
     ): Boolean
 
     @JvmStatic

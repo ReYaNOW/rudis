@@ -15,7 +15,9 @@ pub mod chat;
 pub mod chats;
 pub mod gesture;
 pub(crate) mod icons;
+pub mod image_cache;
 pub mod ime;
+mod ime_dispatch;
 pub mod media_viewer;
 pub mod picker;
 pub mod settings;
@@ -26,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 use rudis_core::traits::UiVideoFrame;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
-use rudis_draw::{DrawList, TextureId};
+use rudis_draw::DrawList;
 use rudis_text::{IconRasterizer, TextSystem};
 use uuid::Uuid;
 
@@ -46,6 +48,9 @@ pub use gesture::{
     Gesture, GestureDrag, GestureNodeId, GestureRecognizer, GestureTarget, OverScroller,
     PinchZoomState, Spline, TouchAction, TouchInput, VelocityTracker, safe_mobile_scale,
 };
+pub use image_cache::{
+    ImageCacheKey, ImageTextureCache, MOBILE_IMAGE_GPU_BUDGET_BYTES, THUMB_PX, VIEWER_PX,
+};
 pub use ime::{
     AuthImeLayout, AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP,
     DEFAULT_IME_HEIGHT_DP, ImeController, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
@@ -60,190 +65,6 @@ pub use stack::{
     ScreenStack,
 };
 pub use window::{WORK_BUDGET_NS, Window, WindowItem};
-
-/// Maximum GPU texture memory budget for mobile attachment/GIF previews (16 MiB).
-pub const MOBILE_IMAGE_GPU_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-/// Target thumbnail dimension for chat feed attachment previews (px).
-pub const THUMB_PX: u32 = 480;
-/// Target max dimension for full-screen `MediaViewer` textures (px).
-pub const VIEWER_PX: u32 = 1600;
-/// Disjoint `TextureId` base for mobile image cache (`0x8000_0000`).
-const MOBILE_IMAGE_TEX_BASE: u32 = 0x8000_0000;
-
-/// Cache key for [`ImageTextureCache`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ImageCacheKey {
-    Attachment { id: Uuid, max_dim: u32 },
-    Gif { id: String, frame_index: u32 },
-}
-
-struct ImageCacheEntry {
-    tex_id: TextureId,
-    width: u32,
-    height: u32,
-    bytes: usize,
-    last_used_tick: u64,
-}
-
-/// Bounded LRU GPU texture cache (≤ 16 MiB) for mobile attachments and GIFs.
-pub struct ImageTextureCache {
-    entries: HashMap<ImageCacheKey, ImageCacheEntry>,
-    pending_frees: Vec<TextureId>,
-    total_bytes: usize,
-    max_bytes: usize,
-    tick: u64,
-    next_id: u32,
-}
-
-impl Default for ImageTextureCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ImageTextureCache {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_budget(MOBILE_IMAGE_GPU_BUDGET_BYTES)
-    }
-
-    #[must_use]
-    pub fn with_budget(max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            pending_frees: Vec::new(),
-            total_bytes: 0,
-            max_bytes,
-            tick: 0,
-            next_id: MOBILE_IMAGE_TEX_BASE,
-        }
-    }
-
-    #[must_use]
-    pub fn bytes_used(&self) -> usize {
-        self.total_bytes
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[must_use]
-    pub fn pending_free_count(&self) -> usize {
-        self.pending_frees.len()
-    }
-
-    /// Emits `DrawCmd::FreeTexture` for any evicted textures.
-    pub fn flush_pending_frees(&mut self, list: &mut DrawList) {
-        for tid in self.pending_frees.drain(..) {
-            list.free_texture(tid);
-        }
-    }
-
-    /// Drops all tracked GPU handles and `pending_frees` without emitting GL
-    /// `FreeTexture` commands (used on EGL context loss).
-    pub fn reset_gpu(&mut self) {
-        self.entries.clear();
-        self.pending_frees.clear();
-        self.total_bytes = 0;
-    }
-
-    /// Returns cached `TextureId` if present, otherwise uploads premultiplied
-    /// RGBA pixels after evicting LRU entries to stay within `max_bytes`.
-    pub fn get_or_upload(
-        &mut self,
-        key: ImageCacheKey,
-        width: u32,
-        height: u32,
-        rgba_premul: &[u8],
-        list: &mut DrawList,
-    ) -> Option<TextureId> {
-        self.tick = self.tick.saturating_add(1);
-        let now_tick = self.tick;
-
-        if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.width == width && entry.height == height {
-                entry.last_used_tick = now_tick;
-                return Some(entry.tex_id);
-            }
-            let old_tid = entry.tex_id;
-            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-            self.entries.remove(&key);
-            self.pending_frees.push(old_tid);
-        }
-
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))?;
-        if rgba_premul.len() != bytes || bytes > self.max_bytes {
-            return None;
-        }
-
-        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-
-        let tex_id = TextureId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id < MOBILE_IMAGE_TEX_BASE {
-            self.next_id = MOBILE_IMAGE_TEX_BASE;
-        }
-        list.upload_texture(tex_id, width, height, rgba_premul);
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(
-            key,
-            ImageCacheEntry {
-                tex_id,
-                width,
-                height,
-                bytes,
-                last_used_tick: now_tick,
-            },
-        );
-        Some(tex_id)
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let Some(victim_key) = self
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used_tick)
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        if let Some(entry) = self.entries.remove(&victim_key) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-            self.pending_frees.push(entry.tex_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns attachment UUIDs currently resident in GPU cache.
-    #[must_use]
-    pub fn pinned_attachment_ids(&self) -> HashSet<Uuid> {
-        self.entries
-            .keys()
-            .filter_map(|k| match k {
-                ImageCacheKey::Attachment { id, .. } => Some(*id),
-                ImageCacheKey::Gif { .. } => None,
-            })
-            .collect()
-    }
-}
 
 /// Allowed screen orientation requested from the Android `Activity`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,12 +94,34 @@ pub enum ShellEffect {
     CopyToClipboard(String),
 }
 
-/// System bar and IME insets in physical pixels.
+/// System bar, display cutout, and IME insets in physical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MobileInsets {
     pub top_px: i32,
     pub bottom_px: i32,
+    pub left_px: i32,
+    pub right_px: i32,
     pub ime_px: i32,
+}
+
+impl MobileInsets {
+    #[must_use]
+    pub const fn new(top_px: i32, bottom_px: i32, ime_px: i32) -> Self {
+        Self {
+            top_px,
+            bottom_px,
+            left_px: 0,
+            right_px: 0,
+            ime_px,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_horizontal(mut self, left_px: i32, right_px: i32) -> Self {
+        self.left_px = left_px;
+        self.right_px = right_px;
+        self
+    }
 }
 
 /// Per-frame context passed into [`MobileUi::frame`].
@@ -555,37 +398,46 @@ impl MobileUi {
         self.apply_gestures(input.time_nanos);
     }
 
-    /// Updates system bar and IME insets (physical pixels).
+    /// Updates system bar, cutout, and IME insets (physical pixels).
     pub fn on_insets(&mut self, insets: MobileInsets) {
+        let prev_ime = self.insets.ime_px;
         self.insets = MobileInsets {
             top_px: insets.top_px.max(0),
             bottom_px: insets.bottom_px.max(0),
+            left_px: insets.left_px.max(0),
+            right_px: insets.right_px.max(0),
             ime_px: insets.ime_px.max(0),
         };
         self.ime.on_ime_inset(self.insets.ime_px);
+        if self.insets.ime_px > 0 && self.insets.ime_px != prev_ime {
+            self.scroll_focused_field_into_view();
+        }
     }
 
-    /// Applies edited text coming back from a native Android `EditText`.
-    pub fn on_ime_text(&mut self, field_id: ImeFieldId, text: String) {
-        if field_id == ImeFieldId::AuthServerUrl
-            && let Some(cmd) = self.auth.on_server_url_edited(&text)
-        {
-            self.pending_commands.push(cmd);
-        } else if field_id == ImeFieldId::PickerSearch {
-            self.picker
-                .on_search_edited(&text, self.last_frame_time_nanos);
-        } else if field_id == ImeFieldId::SheetChatSearch
-            && let ScreenId::Chat(chat_id) = self.stack.current_screen()
-            && let Some(cmd) = self.chat.on_sheet_search_edited(chat_id, &text)
-        {
-            self.pending_commands.push(cmd);
-        } else if matches!(
-            field_id,
-            ImeFieldId::SettingsUpgradeUsername | ImeFieldId::SettingsUpgradePassword
-        ) {
-            self.settings.clear_guest_upgrade_error();
+    /// Resets in-flight touch gestures and active scroll flings when the app
+    /// moves to the background.
+    pub fn on_app_background(&mut self) {
+        self.recognizer.reset();
+        self.scroller.abort();
+        self.fling_in_picker = false;
+    }
+
+    /// Returns `true` when Android predictive/system `Back` should be
+    /// intercepted by [`MobileUi::on_back`] instead of leaving the app.
+    #[must_use]
+    pub fn back_intercept(&self) -> bool {
+        if self.stack.has_interactive_overlay() || self.ime.is_picker_open() {
+            return true;
         }
-        self.ime_texts.insert(field_id, text);
+        if self.stack.screens().len() > 1 {
+            return true;
+        }
+        match self.stack.current_screen() {
+            ScreenId::Chats => self.chats.is_search_open(),
+            ScreenId::Call => self.is_call_fullscreen(),
+            ScreenId::MediaViewer => true,
+            _ => false,
+        }
     }
 
     /// Returns the last text recorded for `field_id`, if any.
@@ -610,6 +462,17 @@ impl MobileUi {
             self.fullscreen_live = false;
             self.call.set_fullscreen(false);
             self.pinch_zoom.reset();
+            return BackResult::DismissedOverlay;
+        }
+        if !self.stack.has_interactive_overlay()
+            && self.stack.current_screen() == ScreenId::Chats
+            && self.chats.is_search_open()
+        {
+            self.chats.set_search_open(false);
+            self.ime_texts.remove(&ImeFieldId::ChatsSearch);
+            if self.ime.focused_field() == Some(ImeFieldId::ChatsSearch) {
+                self.ime.set_focused_field(None);
+            }
             return BackResult::DismissedOverlay;
         }
         let result = self.dismiss_top_overlay();
@@ -720,6 +583,8 @@ impl MobileUi {
         self.render_active_screen(&mut ctx);
         self.pending_commands
             .extend(ctx.avatars.drain_pending_commands());
+        let scroll_redraw =
+            self.auth.take_scroll_redraw_needed() | self.settings.take_scroll_redraw_needed();
 
         let orientation =
             if self.is_call_fullscreen() && self.stack.current_screen() == ScreenId::Call {
@@ -736,7 +601,7 @@ impl MobileUi {
         let next_frame_ms = self.compute_next_frame_ms(
             ctx.snapshot,
             ctx.video_frames,
-            fling_active,
+            fling_active || scroll_redraw,
             ctx.frame_time_nanos,
         );
 
@@ -1079,7 +944,22 @@ impl MobileUi {
                     }
                     self.handle_long_press(node_id);
                 }
-                Gesture::ScrollX { .. } | Gesture::ScrollXEnd { .. } => {}
+                Gesture::ScrollX { dx_px, .. } => {
+                    if !self.stack.has_interactive_overlay() && self.pinch_zoom.scale > 1.01 {
+                        let screen = self.stack.current_screen();
+                        if screen == ScreenId::MediaViewer
+                            || (screen == ScreenId::Call && self.is_call_fullscreen())
+                        {
+                            self.pinch_zoom.apply_pan(
+                                dx_px,
+                                0.0,
+                                self.viewport_px.0 as f32,
+                                self.viewport_px.1 as f32,
+                            );
+                        }
+                    }
+                }
+                Gesture::ScrollXEnd { .. } => {}
             }
         }
     }
@@ -1110,6 +990,9 @@ impl MobileUi {
             }
             if let Some(focus) = outcome.focus_field {
                 self.ime.set_focused_field(focus);
+                if focus.is_some() && self.insets.ime_px > 0 {
+                    self.scroll_focused_field_into_view();
+                }
             }
             return;
         }
@@ -1136,6 +1019,9 @@ impl MobileUi {
             }
             if let Some(focus) = outcome.focus_field {
                 self.ime.set_focused_field(focus);
+                if focus.is_some() && self.insets.ime_px > 0 {
+                    self.scroll_focused_field_into_view();
+                }
             }
             return;
         }
@@ -1201,6 +1087,9 @@ impl MobileUi {
             }
             if let Some(focus) = out.focus_field {
                 self.ime.set_focused_field(focus);
+                if focus.is_some() && self.insets.ime_px > 0 {
+                    self.scroll_focused_field_into_view();
+                }
             }
             if out.pop_settings {
                 let _ = self.stack.pop_screen();
@@ -1416,42 +1305,6 @@ impl MobileUi {
                         scale,
                     });
             }
-        }
-    }
-
-    fn collect_ime_fields(&self, snapshot: &AppStateSnapshot, scale: f32) -> Vec<ImeFieldSpec> {
-        match self.stack.current_screen() {
-            ScreenId::Auth => self.auth.collect_ime_fields(
-                snapshot,
-                &self.ime_texts,
-                self.ime.focused_field(),
-                scale,
-            ),
-            ScreenId::Chats => {
-                self.chats
-                    .collect_ime_fields(&self.ime_texts, self.ime.focused_field(), scale)
-            }
-            ScreenId::Chat(chat_id) => {
-                let mut fields = self.chat.collect_ime_fields(
-                    chat_id,
-                    &self.ime_texts,
-                    self.ime.focused_field(),
-                    scale,
-                );
-                if self.ime.is_picker_open() {
-                    fields.extend(self.picker.collect_ime_fields(
-                        &self.ime_texts,
-                        self.ime.focused_field(),
-                        scale,
-                    ));
-                }
-                fields
-            }
-            ScreenId::Settings => {
-                self.settings
-                    .collect_ime_fields(&self.ime_texts, self.ime.focused_field(), scale)
-            }
-            _ => Vec::new(),
         }
     }
 

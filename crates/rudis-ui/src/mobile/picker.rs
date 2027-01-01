@@ -314,6 +314,11 @@ impl MobilePicker {
         }
     }
 
+    /// Immediately flushes any pending debounced search command (used on IME submit).
+    pub fn flush_pending_search(&mut self) -> Option<CoreCommand> {
+        self.tick(u64::MAX)
+    }
+
     /// Hit-tests `(x_px, y_px)` inside the picker panel.
     #[must_use]
     pub fn hit_test(&self, x_px: f32, y_px: f32, scale: f32) -> Option<GestureTarget> {
