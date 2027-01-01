@@ -407,6 +407,26 @@ fn is_presentation(c: char) -> bool {
     )
 }
 
+/// Returns `true` if `c` (with lookahead `next`) can legally follow a ZWJ (`\u{200D}`)
+/// in an emoji ZWJ sequence.
+fn is_valid_zwj_component(c: char, next: Option<char>) -> bool {
+    if next == Some(VS15) || matches!(c, '\u{1F3FB}'..='\u{1F3FF}') {
+        return false;
+    }
+    if is_presentation(c) {
+        return true;
+    }
+    let is_text_emoji_symbol = matches!(
+        c as u32,
+        0x2194..=0x2199
+            | 0x2600..=0x27BF
+            | 0x2B05..=0x2B07
+            | 0x1F300..=0x1F3FA
+            | 0x1F400..=0x1FAFF
+    );
+    is_text_emoji_symbol && (next == Some(VS16) || matches!(c as u32, 0x2640 | 0x2642))
+}
+
 /// Byte length of the emoji cluster at the start of `s`, matching
 /// `rudis-text::emoji::cluster_len`.
 fn emoji_cluster_len(s: &str) -> Option<usize> {
@@ -429,10 +449,15 @@ fn emoji_cluster_len(s: &str) -> Option<usize> {
                 end += c.len_utf8();
             }
             ZWJ => {
-                end += c.len_utf8();
-                if let Some(n) = s[end..].chars().next() {
-                    end += n.len_utf8();
+                let after_zwj = end + c.len_utf8();
+                let mut rest = s[after_zwj..].chars();
+                let Some(n) = rest.next() else {
+                    break;
+                };
+                if !is_valid_zwj_component(n, rest.next()) {
+                    break;
                 }
+                end = after_zwj + n.len_utf8();
             }
             _ => break,
         }
@@ -763,4 +788,73 @@ pub fn validate_diagnostic_report(req: &DiagnosticReportRequest) -> Result<(), V
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zwj_emoji_accepts_valid_sequences() {
+        let valid = [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", // 👨‍👩‍👧‍👦
+            "\u{1F469}\u{200D}\u{1F4BB}",                                   // 👩‍💻
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",                           // 🏳️‍🌈
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",                            // ❤️‍🔥
+            "\u{1F3C3}\u{200D}\u{2640}\u{FE0F}",                            // 🏃‍♀️
+            "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}",           // 👩‍❤️‍👨
+            "\u{1F636}\u{200D}\u{1F32B}\u{FE0F}",                           // 😶‍🌫️
+            "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}",                            // 🏴‍☠️
+            "\u{1F642}\u{200D}\u{2194}\u{FE0F}",                            // 🙂‍↔️
+        ];
+        for emoji in valid {
+            assert!(
+                is_single_emoji_cluster(emoji),
+                "expected valid ZWJ emoji to pass: {emoji:?}"
+            );
+            assert!(
+                validate_reaction_emoji(emoji).is_ok(),
+                "expected validate_reaction_emoji to accept: {emoji:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zwj_emoji_rejects_non_emoji_and_dangling_suffixes() {
+        let invalid = [
+            "\u{1F469}\u{200D}A",                 // Latin letter after ZWJ
+            "\u{1F469}\u{200D}A\u{FE0F}",         // Latin letter + VS16 after ZWJ
+            "\u{1F600}\u{200D}\u{0301}",          // combining mark after ZWJ
+            "\u{1F469}\u{200D}",                  // trailing ZWJ
+            "\u{1F600}\u{200D}\u{200D}\u{1F600}", // double ZWJ
+            "\u{1F600}\u{200D}\u{FE0F}",          // ZWJ + VS16 without emoji component
+            "\u{1F600}\u{200D}\u{1F3FB}",         // ZWJ + skin tone modifier
+            "\u{1F600}\u{200D}\u{2764}\u{FE0E}",  // ZWJ + text presentation VS15
+        ];
+        for bad in invalid {
+            assert!(
+                !is_single_emoji_cluster(bad),
+                "expected invalid ZWJ sequence to fail: {bad:?}"
+            );
+            assert_eq!(
+                validate_reaction_emoji(bad),
+                Err(ValidationError::InvalidEmoji),
+                "expected InvalidEmoji for: {bad:?}"
+            );
+        }
+
+        // Verify emoji_cluster_len itself stops before an invalid or trailing ZWJ.
+        assert_eq!(
+            emoji_cluster_len("\u{1F469}\u{200D}"),
+            Some('\u{1F469}'.len_utf8())
+        );
+        assert_eq!(
+            emoji_cluster_len("\u{1F469}\u{200D}A"),
+            Some('\u{1F469}'.len_utf8())
+        );
+        assert_eq!(
+            emoji_cluster_len("\u{1F600}\u{200D}\u{0301}"),
+            Some('\u{1F600}'.len_utf8())
+        );
+    }
 }

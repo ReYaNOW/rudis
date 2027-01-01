@@ -2,7 +2,7 @@
 //! `WsSyncClient`) against a real loopback `axum` HTTP + WebSocket server.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use rudis_core::{
     AppState, AuthPhase, BackoffPolicy, CallFsmConfig, CoreCommand, CoreRuntime, CoreRuntimeConfig,
-    CountingUiWaker, InMemorySecretStore, InMemoryStorage, MockMediaEngine, NoopNotificationSink,
-    WsConnectionState,
+    CountingUiWaker, HttpClient, InMemorySecretStore, InMemoryStorage, MockMediaEngine,
+    NoopNotificationSink, SessionTokens, WsConnectionState, WsSyncClient, WsSyncEvent,
 };
 use rudis_proto::{
     ApiError, AuthResponse, AuthTokensDto, ChatDto, ChatKind, ChatMemberDto, ChatMemberRole,
@@ -820,4 +820,169 @@ async fn http_401_triggers_single_flight_token_refresh_and_retries_request() {
     assert_eq!(snap.auth_phase, AuthPhase::Authenticated);
     assert_eq!(snap.messages.len(), 1);
     assert_eq!(snap.messages[0].body, "delivered after 401 refresh");
+}
+
+#[tokio::test]
+async fn ws_pending_outbound_frame_survives_session_drop_and_delivers_after_reconnect() {
+    struct DropOnceWsState {
+        ticket_hits: AtomicUsize,
+        conn_count: AtomicUsize,
+        conn1_closed: AtomicBool,
+        received_on_conn2: Mutex<Vec<ClientWsFrame>>,
+    }
+
+    async fn ticket_handler(State(st): State<Arc<DropOnceWsState>>) -> Response {
+        let n = st.ticket_hits.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            StatusCode::OK,
+            Json(WsTicketResponse {
+                ticket: format!("drop-once-ticket-{n}"),
+                expires_in_secs: 30,
+            }),
+        )
+            .into_response()
+    }
+
+    async fn ws_handler(
+        ws: WebSocketUpgrade,
+        State(st): State<Arc<DropOnceWsState>>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |mut socket| async move {
+            let conn_idx = st.conn_count.fetch_add(1, Ordering::SeqCst) + 1;
+
+            // Wait for client Hello on this connection.
+            loop {
+                let Some(Ok(msg)) = socket.recv().await else {
+                    return;
+                };
+                if let AxumWsMessage::Text(txt) = msg
+                    && matches!(
+                        serde_json::from_str::<ClientWsFrame>(&txt),
+                        Ok(ClientWsFrame::Hello { .. })
+                    )
+                {
+                    let ack = ServerWsFrame::HelloAck {
+                        chats: Vec::new(),
+                        online_user_ids: Vec::new(),
+                        active_calls: Vec::new(),
+                    };
+                    let ack_json = serde_json::to_string(&ack).unwrap();
+                    if socket
+                        .send(AxumWsMessage::Text(ack_json.into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    break;
+                }
+            }
+
+            if conn_idx == 1 {
+                // Immediately close connection #1 right after HelloAck.
+                let _ = socket.send(AxumWsMessage::Close(None)).await;
+                drop(socket);
+                st.conn1_closed.store(true, Ordering::SeqCst);
+                return;
+            }
+
+            while let Some(Ok(msg)) = socket.recv().await {
+                match msg {
+                    AxumWsMessage::Text(txt) => {
+                        if let Ok(frame) = serde_json::from_str::<ClientWsFrame>(&txt) {
+                            st.received_on_conn2.lock().unwrap().push(frame);
+                        }
+                    }
+                    AxumWsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    let state = Arc::new(DropOnceWsState {
+        ticket_hits: AtomicUsize::new(0),
+        conn_count: AtomicUsize::new(0),
+        conn1_closed: AtomicBool::new(false),
+        received_on_conn2: Mutex::new(Vec::new()),
+    });
+
+    let app = Router::new()
+        .route("/api/v1/ws-ticket", post(ticket_handler))
+        .route("/api/v1/ws", get(ws_handler))
+        .with_state(Arc::clone(&state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = HttpClient::new(&format!("http://{addr}")).unwrap();
+    http.set_tokens(Some(SessionTokens {
+        access_token: "test-access".to_string(),
+        refresh_token: "test-refresh".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 900,
+    }))
+    .await;
+
+    let ws_client = WsSyncClient::new(http).with_backoff(BackoffPolicy {
+        base_ms: 20,
+        max_ms: 60,
+        jitter_ratio: 0.0,
+    });
+    let (handle, mut events) = ws_client.spawn(BTreeMap::new());
+
+    // Wait for initial HelloAck / Connected on connection #1 and server-side close.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            if matches!(ev, WsSyncEvent::StateChanged(WsConnectionState::Connected)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial Connected");
+    wait_until(Duration::from_secs(5), || {
+        state.conn1_closed.load(Ordering::SeqCst)
+    })
+    .await;
+
+    let call_id = Uuid::new_v4();
+    assert!(handle.send_call_peer_telemetry(call_id, 42, Some(-350), Some(1000)));
+
+    wait_until(Duration::from_secs(5), || {
+        state.received_on_conn2.lock().unwrap().iter().any(|frame| {
+            matches!(
+                frame,
+                ClientWsFrame::CallPeerTelemetry {
+                    call_id: cid,
+                    rtt_ms: 42,
+                    vad_threshold_db_tenths: Some(-350),
+                    mic_gain_permille: Some(1000),
+                } if *cid == call_id
+            )
+        })
+    })
+    .await;
+
+    assert!(
+        state.conn_count.load(Ordering::SeqCst) >= 2,
+        "client must have reconnected on a second WS session"
+    );
+
+    handle.stop();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            if matches!(
+                ev,
+                WsSyncEvent::StateChanged(WsConnectionState::Disconnected)
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Disconnected after stop");
 }

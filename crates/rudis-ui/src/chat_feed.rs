@@ -2080,8 +2080,11 @@ impl ChatFeedState {
                     } else if self.active_status_banner(snapshot).is_some() {
                         self.dismissed_status_banner_seq = Some(snapshot.status_banner_seq);
                     } else {
+                        if self.editing_message_id.take().is_some() {
+                            self.composer.set_value("");
+                            self.mention_popup.clear();
+                        }
                         self.reply_to = None;
-                        self.editing_message_id = None;
                     }
                     return (actions, outcome);
                 }
@@ -4316,6 +4319,83 @@ mod tests {
         assert!(
             (anchor_screen_after - anchor_screen_before).abs() < 1.0,
             "anchor jumped after prepend height measurement: before={anchor_screen_before}, after={anchor_screen_after}"
+        );
+    }
+
+    #[test]
+    fn banner_close_cancels_edit_and_clears_composer() {
+        let chat_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+        feed.editing_message_id = Some(msg_id);
+        feed.composer.set_value("Original message being edited");
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+
+        assert_eq!(feed.editing_message_id, None);
+        assert!(
+            feed.composer.value().is_empty(),
+            "cancelling edit via banner close must clear composer text"
+        );
+    }
+
+    #[test]
+    fn banner_close_cancels_reply_without_clearing_composer_draft() {
+        let chat_id = Uuid::new_v4();
+        let reply_msg_id = Uuid::new_v4();
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+        feed.reply_to = Some(reply_msg_id);
+        feed.composer.set_value("My unsent draft");
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+
+        assert_eq!(feed.reply_to, None);
+        assert_eq!(
+            feed.composer.value(),
+            "My unsent draft",
+            "cancelling reply via banner close must preserve user draft"
         );
     }
 }

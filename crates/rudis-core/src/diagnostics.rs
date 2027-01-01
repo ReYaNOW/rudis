@@ -29,6 +29,7 @@ pub const DEFAULT_DIAGNOSTIC_LOG_LINES: usize = 150;
 pub const DEFAULT_DIAGNOSTIC_LOG_BYTES: usize = 120 * 1024;
 
 const REDACTED: &str = "[REDACTED]";
+const REDACTED_USER: &str = "<USER>";
 const MAX_CRASH_EXTRA_CONTEXT_BYTES: usize = 32 * 1024;
 const SENSITIVE_KEYS: &[&str] = &[
     "rudis_master_secret",
@@ -202,8 +203,8 @@ fn sanitize_meta_chars(raw: &str, max_chars: usize) -> String {
 }
 
 /// Sanitizes diagnostic text by stripping NUL bytes and redacting bearer tokens, JWTs,
-/// and sensitive key/value pairs (`refresh_token`, `access_token`, `ticket`, `password`,
-/// `secret`, `authorization`, `api_key`, `rudis_master_secret`).
+/// sensitive key/value pairs (`refresh_token`, `access_token`, `ticket`, `password`,
+/// `secret`, `authorization`, `api_key`, `rudis_master_secret`), and OS user home paths.
 #[must_use]
 pub fn sanitize_diagnostic_text(input: &str) -> String {
     if input.is_empty() {
@@ -216,7 +217,8 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
     };
     let step1 = redact_sensitive_key_values(&no_nul);
     let step2 = redact_bearer_tokens(&step1);
-    redact_jwt_tokens(&step2)
+    let step3 = redact_jwt_tokens(&step2);
+    redact_user_home_paths(&step3)
 }
 
 fn is_unquoted_value_delimiter(ch: char) -> bool {
@@ -594,6 +596,126 @@ fn redact_jwt_tokens(input: &str) -> String {
                     }
                 }
             }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn is_user_segment_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '/' | '\\'
+                | '"'
+                | '\''
+                | ')'
+                | ']'
+                | '}'
+                | ','
+                | ';'
+                | '<'
+                | '>'
+                | '|'
+                | '*'
+                | '?'
+                | ':'
+                | '`'
+        )
+}
+
+fn match_path_sep(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b'/' {
+        Some(pos + 1)
+    } else if bytes[pos] == b'\\' {
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'\\' {
+            Some(pos + 2)
+        } else {
+            Some(pos + 1)
+        }
+    } else {
+        None
+    }
+}
+
+fn match_unix_home_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    let at_boundary = i == 0
+        || (!bytes[i - 1].is_ascii_alphanumeric()
+            && !matches!(bytes[i - 1], b'_' | b'-' | b'.' | b'/'))
+        || (i >= 7 && bytes[i - 7..i].eq_ignore_ascii_case(b"file://"));
+    if !at_boundary {
+        return None;
+    }
+    if bytes[i..].starts_with(b"/home/") {
+        Some(i + b"/home/".len())
+    } else if bytes[i..].starts_with(b"/Users/") {
+        Some(i + b"/Users/".len())
+    } else {
+        None
+    }
+}
+
+fn match_windows_users_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+    if !at_boundary {
+        return None;
+    }
+    if i + 2 >= bytes.len() || !bytes[i].is_ascii_alphabetic() || bytes[i + 1] != b':' {
+        return None;
+    }
+    let after_sep1 = match_path_sep(bytes, i + 2)?;
+    if after_sep1 + 5 > bytes.len()
+        || !bytes[after_sep1..after_sep1 + 5].eq_ignore_ascii_case(b"users")
+    {
+        return None;
+    }
+    match_path_sep(bytes, after_sep1 + 5)
+}
+
+fn scan_user_segment_end(input: &str, user_start: usize) -> Option<usize> {
+    if user_start >= input.len() {
+        return None;
+    }
+    let mut end = user_start;
+    for (rel, ch) in input[user_start..].char_indices() {
+        if is_user_segment_delimiter(ch) {
+            break;
+        }
+        end = user_start + rel + ch.len_utf8();
+    }
+    let segment = &input[user_start..end];
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return None;
+    }
+    Some(end)
+}
+
+fn redact_user_home_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let user_start =
+            match_unix_home_prefix(bytes, i).or_else(|| match_windows_users_prefix(bytes, i));
+        if let Some(user_start) = user_start
+            && let Some(user_end) = scan_user_segment_end(input, user_start)
+        {
+            out.push_str(&input[i..user_start]);
+            out.push_str(REDACTED_USER);
+            i = user_end;
+            continue;
         }
 
         if let Some(ch) = input[i..].chars().next() {
@@ -1036,5 +1158,49 @@ mod tests {
             q1.len(),
             "telemetry/pending_queue_".len() + 16 + ".json".len()
         );
+    }
+
+    #[test]
+    fn sanitize_diagnostic_text_redacts_cross_os_user_home_paths() {
+        let input = concat!(
+            "linux=/home/alice/projects/rudis/src/main.rs:42\n",
+            "macos=\"/Users/bob/Library/Application Support/Rudis/config.json\"\n",
+            "win=C:\\Users\\Charlie\\AppData\\Roaming\\Rudis\\rudis.log\n",
+            "win_fwd=D:/Users/dave/Documents/crash.txt\n",
+            "win_json={\"path\":\"E:\\\\Users\\\\Eve\\\\AppData\\\\Local\\\\Rudis\\\\log.txt\"}\n",
+            "file_uri=file:///home/frank/notes.txt\n",
+            "unicode=/home/иван/file.txt\n",
+            "empty_linux=/home/ empty_macos=/Users/ empty_win=C:\\Users\\ empty_json=C:\\\\Users\\\\\n",
+            "bare=/home /Users C:\\Users dot=/home/. dotdot=/home/..\n",
+            "url=https://example.com/home/about https://example.com/Users/profile nested=/var/home/svc"
+        );
+        let out = sanitize_diagnostic_text(input);
+
+        for leaked in ["alice", "bob", "Charlie", "dave", "Eve", "frank", "иван"] {
+            assert!(
+                !out.contains(leaked),
+                "expected username '{leaked}' to be redacted in: {out}"
+            );
+        }
+
+        assert!(out.contains("linux=/home/<USER>/projects/rudis/src/main.rs:42"));
+        assert!(
+            out.contains("macos=\"/Users/<USER>/Library/Application Support/Rudis/config.json\"")
+        );
+        assert!(out.contains("win=C:\\Users\\<USER>\\AppData\\Roaming\\Rudis\\rudis.log"));
+        assert!(out.contains("win_fwd=D:/Users/<USER>/Documents/crash.txt"));
+        assert!(out.contains(
+            "win_json={\"path\":\"E:\\\\Users\\\\<USER>\\\\AppData\\\\Local\\\\Rudis\\\\log.txt\"}"
+        ));
+        assert!(out.contains("file_uri=file:///home/<USER>/notes.txt"));
+        assert!(out.contains("unicode=/home/<USER>/file.txt"));
+
+        // Paths without a username or non-home paths must remain intact.
+        assert!(out.contains("empty_linux=/home/ empty_macos=/Users/ empty_win=C:\\Users\\ empty_json=C:\\\\Users\\\\"));
+        assert!(out.contains("bare=/home /Users C:\\Users dot=/home/. dotdot=/home/.."));
+        assert!(out.contains("url=https://example.com/home/about https://example.com/Users/profile nested=/var/home/svc"));
+
+        // Idempotent on re-sanitization.
+        assert_eq!(sanitize_diagnostic_text(&out), out);
     }
 }

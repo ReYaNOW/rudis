@@ -1007,7 +1007,9 @@ impl TextInput {
 
         match key {
             KeyCode::Enter => {
-                self.preedit = None;
+                if self.preedit.is_some() {
+                    return TextInputOutcome::Consumed;
+                }
                 if self.multiline && modifiers.shift {
                     self.insert_str("\n");
                     TextInputOutcome::Changed
@@ -1550,4 +1552,102 @@ fn next_char_boundary(text: &str, byte: usize) -> usize {
         return text.len();
     };
     idx + ch.len_utf8()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter_event(shift: bool) -> UiInputEvent {
+        UiInputEvent::KeyDown {
+            key: KeyCode::Enter,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            physical_key: None,
+        }
+    }
+
+    #[test]
+    fn single_line_ime_enter_consumes_without_submitting_or_clearing_preedit() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 40.0);
+        let mut input = TextInput::single_line("placeholder");
+        input.set_focused(true);
+
+        let preedit = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: "に".to_string(),
+                cursor: Some((0, "に".len())),
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(preedit, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let enter_during_ime = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert!(input.value().is_empty());
+
+        let commit = input.handle_event(
+            &UiInputEvent::ImeCommit("日本".to_string()),
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(commit, TextInputOutcome::Changed);
+        assert_eq!(input.preedit_text(), None);
+        assert_eq!(input.value(), "日本");
+
+        let enter_after_commit = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_after_commit, TextInputOutcome::Submitted);
+    }
+
+    #[test]
+    fn multiline_ime_enter_consumes_until_preedit_cleared() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 80.0);
+        let mut input = TextInput::multiline("message");
+        input.set_focused(true);
+
+        let preedit = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: "に".to_string(),
+                cursor: Some((0, "に".len())),
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(preedit, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let enter_during_ime = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let shift_enter_during_ime = input.handle_event(&enter_event(true), rect, &mut ts, 1.0);
+        assert_eq!(shift_enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert!(input.value().is_empty());
+
+        let clear = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: String::new(),
+                cursor: None,
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(clear, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), None);
+
+        let enter_after_clear = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_after_clear, TextInputOutcome::Submitted);
+    }
 }

@@ -42,6 +42,10 @@ pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
 const CONN_CHANNEL_CAPACITY: usize = 512;
 /// Minimum interval between inbound `CallPeerTelemetry` frames per session.
 const CALL_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Minimum interval between inbound `Typing` frames per `(user_id, chat_id)`.
+const TYPING_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum number of per-`(user_id, chat_id)` typing throttle entries kept in memory.
+const TYPING_THROTTLE_MAX_ENTRIES: usize = 50_000;
 
 /// Timing configuration for [`WsHub`] (defaults match Stage 1 spec).
 #[derive(Clone, Copy, Debug)]
@@ -143,6 +147,7 @@ struct HubInner {
     chat_conns: HashMap<Uuid, HashSet<u64>>,
     presence: HashMap<Uuid, PresenceEntry>,
     call_telemetry_last_at: HashMap<Uuid, Instant>,
+    typing_last_at: HashMap<(Uuid, Uuid), Instant>,
 }
 
 /// Real in-memory WebSocket fan-out hub, ticket store, and presence tracker.
@@ -405,6 +410,46 @@ impl WsHub {
             return false;
         }
         guard.call_telemetry_last_at.insert(session_id, now);
+        true
+    }
+
+    /// Enforces [`TYPING_MIN_INTERVAL`] per `(user_id, chat_id)` across all WS connections
+    /// belonging to that user, pruning expired entries and bounding map size.
+    #[must_use]
+    pub fn allow_typing(&self, user_id: Uuid, chat_id: Uuid, now: Instant) -> bool {
+        self.allow_typing_with_limit(user_id, chat_id, now, TYPING_THROTTLE_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    fn allow_typing_with_limit(
+        &self,
+        user_id: Uuid,
+        chat_id: Uuid,
+        now: Instant,
+        max_entries: usize,
+    ) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        guard
+            .typing_last_at
+            .retain(|_, prev| now.saturating_duration_since(*prev) < TYPING_MIN_INTERVAL);
+        let key = (user_id, chat_id);
+        if guard.typing_last_at.contains_key(&key) {
+            return false;
+        }
+        let max_entries = max_entries.max(1);
+        if guard.typing_last_at.len() >= max_entries {
+            let oldest_key = guard
+                .typing_last_at
+                .iter()
+                .min_by_key(|(_, prev)| **prev)
+                .map(|(k, _)| *k);
+            if let Some(oldest_key) = oldest_key {
+                guard.typing_last_at.remove(&oldest_key);
+            }
+        }
+        guard.typing_last_at.insert(key, now);
         true
     }
 
@@ -1538,11 +1583,13 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                             Ok(ClientWsFrame::Typing { chat_id }) => {
                                 // Enforce active membership before broadcasting typing.
                                 if hub.is_conn_in_chat(conn_id, chat_id) {
-                                    hub.publish_chat_frame_inner(
-                                        chat_id,
-                                        ServerWsFrame::Typing { chat_id, user_id },
-                                        Some(user_id),
-                                    );
+                                    if hub.allow_typing(user_id, chat_id, Instant::now()) {
+                                        hub.publish_chat_frame_inner(
+                                            chat_id,
+                                            ServerWsFrame::Typing { chat_id, user_id },
+                                            Some(user_id),
+                                        );
+                                    }
                                 } else {
                                     let _ = send_ws_frame(
                                         &mut socket,
@@ -1552,7 +1599,8 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                                                 "not an active member of this chat",
                                             ),
                                         },
-                                    ).await;
+                                    )
+                                    .await;
                                 }
                             }
                             Ok(ClientWsFrame::CallPeerTelemetry {
@@ -2068,6 +2116,59 @@ mod tests {
 
         hub.unregister_connection(conn_reconnected);
         hub.unregister_connection(other_conn);
+    }
+
+    #[tokio::test]
+    async fn typing_throttle_bounds_rate_per_user_chat_and_caps_memory() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let chat_1 = Uuid::new_v4();
+        let chat_2 = Uuid::new_v4();
+
+        let t0 = Instant::now();
+        let mut allowed = 0usize;
+        for i in 0..30u64 {
+            if hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(i * 10)) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 1, "30 rapid typing frames must allow only 1");
+
+        // Independent per-chat and per-user windows remain open.
+        assert!(hub.allow_typing(user_a, chat_2, t0 + Duration::from_millis(50)));
+        assert!(hub.allow_typing(user_b, chat_1, t0 + Duration::from_millis(50)));
+
+        // Still throttled right before TYPING_MIN_INTERVAL elapses.
+        assert!(!hub.allow_typing(
+            user_a,
+            chat_1,
+            t0 + TYPING_MIN_INTERVAL - Duration::from_millis(1)
+        ));
+
+        // Window reopens at TYPING_MIN_INTERVAL and prunes expired entries.
+        let t1 = t0 + TYPING_MIN_INTERVAL + Duration::from_millis(100);
+        assert!(hub.allow_typing(user_a, chat_1, t1));
+        {
+            let guard = hub.inner.lock().unwrap();
+            assert!(guard.typing_last_at.contains_key(&(user_a, chat_1)));
+            assert!(!guard.typing_last_at.contains_key(&(user_a, chat_2)));
+            assert!(!guard.typing_last_at.contains_key(&(user_b, chat_1)));
+        }
+
+        // Memory cap evicts oldest entry so map size never exceeds max_entries.
+        for i in 0..6u64 {
+            assert!(hub.allow_typing_with_limit(
+                Uuid::new_v4(),
+                chat_1,
+                t1 + Duration::from_millis(i + 1),
+                3,
+            ));
+        }
+        assert_eq!(hub.inner.lock().unwrap().typing_last_at.len(), 3);
     }
 
     #[tokio::test]
