@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Response, StatusCode};
@@ -21,7 +22,10 @@ use rudis_proto::{
     EditMessageRequest, ErrorCode, MessageDto, MessagesPageResponse, RefreshRequest,
     RegisterRequest, SearchMessagesResponse, SendMessageRequest,
 };
-use rudis_server::config::{IpCidr, NoopLiveKitClient, ServerConfig, init_crypto_provider};
+use rudis_server::config::{
+    CryptoKeys, IpCidr, NoopLiveKitClient, ServerConfig, generate_invite_code,
+    init_crypto_provider, sha256_bytes,
+};
 use rudis_server::ws_hub::{WsHub, WsHubConfig};
 use rudis_server::{AppState, bootstrap_db, build_router};
 use serde::Serialize;
@@ -1177,4 +1181,137 @@ async fn reactions_and_search_permission_matrix_and_deleted_redaction(pool: PgPo
         ErrorCode::NotMember,
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Static invite rotation TOCTOU barrier (FOR SHARE vs UPDATE)
+// ---------------------------------------------------------------------------
+
+async fn wait_for_lock_waiter(pool: &PgPool, query_substring: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pattern = format!("%{query_substring}%");
+    while Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE $1 \
+             )",
+        )
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    type PgActivityRow = (
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let active: Vec<PgActivityRow> = sqlx::query_as(
+        "SELECT pid, state, wait_event_type, wait_event, query \
+         FROM pg_stat_activity \
+         WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    panic!(
+        "timed out waiting for lock waiter matching {query_substring:?}; pg_stat_activity={active:?}"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn register_blocks_on_static_invite_rotation_and_rejects_old_code_after_commit(pool: PgPool) {
+    let srv = TestServer::start(pool.clone()).await;
+    let old_invite = srv.static_invite.clone();
+
+    let keys = CryptoKeys::derive(&[0x5Cu8; 32]).expect("derive keys");
+    let new_code = generate_invite_code();
+    assert_ne!(new_code, old_invite);
+    let new_hash = sha256_bytes(&new_code);
+    let (new_encrypted, new_nonce) = keys.encrypt_invite(&new_code).expect("encrypt new invite");
+
+    // Hold an uncommitted UPDATE on `server_settings (id = 1)` simulating an in-flight
+    // static invite rotation. Concurrent registration must block on `FOR SHARE` and then
+    // re-evaluate against the committed new hash instead of accepting the rotated-out code.
+    let mut rotate_tx = pool.begin().await.expect("begin rotate tx");
+    sqlx::query(
+        "UPDATE server_settings \
+         SET static_invite_code_hash = $1, \
+             static_invite_code_encrypted = $2, \
+             static_invite_nonce = $3, \
+             updated_at = now() \
+         WHERE id = 1",
+    )
+    .bind(new_hash.as_slice())
+    .bind(new_encrypted.as_slice())
+    .bind(new_nonce.as_slice())
+    .execute(&mut *rotate_tx)
+    .await
+    .expect("update static invite in tx");
+
+    let client = srv.client.clone();
+    let register_url = srv.url("/api/v1/auth/register");
+    let ip = srv.alloc_ip();
+    let reg_task = tokio::spawn(async move {
+        client
+            .post(&register_url)
+            .header("x-forwarded-for", &ip)
+            .json(&RegisterRequest {
+                username: "alice_invite_toctou".to_owned(),
+                display_name: "Alice TOCTOU".to_owned(),
+                password: "StrongPassword123!".to_owned(),
+                device_label: "linux-desktop".to_owned(),
+                invite_code: Some(old_invite),
+            })
+            .send()
+            .await
+            .expect("send register with old invite")
+    });
+
+    wait_for_lock_waiter(&pool, "FROM server_settings WHERE id = 1 FOR SHARE").await;
+    assert!(
+        !reg_task.is_finished(),
+        "register must remain blocked until static invite rotation commits"
+    );
+
+    rotate_tx.commit().await.expect("commit rotate tx");
+
+    let resp = reg_task.await.expect("join register task");
+    assert_error(resp, StatusCode::FORBIDDEN, ErrorCode::InviteInvalid).await;
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
+        .bind("alice_invite_toctou")
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(user_count, 0);
+
+    // Registration with the newly committed static invite code succeeds.
+    let ip2 = srv.alloc_ip();
+    let ok_resp = srv
+        .client
+        .post(srv.url("/api/v1/auth/register"))
+        .header("x-forwarded-for", &ip2)
+        .json(&RegisterRequest {
+            username: "alice_invite_toctou".to_owned(),
+            display_name: "Alice TOCTOU".to_owned(),
+            password: "StrongPassword123!".to_owned(),
+            device_label: "linux-desktop".to_owned(),
+            invite_code: Some(new_code),
+        })
+        .send()
+        .await
+        .expect("send register with new invite");
+    assert_eq!(ok_resp.status(), StatusCode::CREATED);
 }

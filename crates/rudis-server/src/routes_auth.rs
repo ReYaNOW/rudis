@@ -676,7 +676,7 @@ struct InviteSettingsRow {
 async fn load_invite_settings(conn: &mut PgConnection) -> Result<InviteSettingsRow, AppError> {
     let row = sqlx::query(
         "SELECT require_invite_code, allow_guest_join, static_invite_code_hash \
-         FROM server_settings WHERE id = 1",
+         FROM server_settings WHERE id = 1 FOR SHARE",
     )
     .fetch_one(conn)
     .await?;

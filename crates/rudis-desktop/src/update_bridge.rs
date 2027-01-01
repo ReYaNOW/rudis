@@ -1,6 +1,6 @@
 //! Auto-update CLI parsing, close/tray policy, and [`UpdateInstaller`] bridge for `rudis-desktop`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,19 +65,36 @@ enum HelperMode {
     ApplyInstaller,
 }
 
+#[cfg(unix)]
+fn strip_ascii_prefix_os(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    arg.as_bytes()
+        .strip_prefix(prefix.as_bytes())
+        .map(|rest| OsStr::from_bytes(rest).to_os_string())
+}
+
+#[cfg(windows)]
+fn strip_ascii_prefix_os(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let prefix_wide: Vec<u16> = prefix.encode_utf16().collect();
+    wide.strip_prefix(prefix_wide.as_slice())
+        .map(OsString::from_wide)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn strip_ascii_prefix_os(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    arg.to_str()
+        .and_then(|s| s.strip_prefix(prefix))
+        .map(OsString::from)
+}
+
 fn require_non_empty_path(flag: &str, value: Option<OsString>) -> Result<PathBuf, String> {
     let raw = value.ok_or_else(|| format!("{flag} requires a path value"))?;
     if raw.is_empty() {
         return Err(format!("{flag} path cannot be empty"));
     }
     Ok(PathBuf::from(raw))
-}
-
-fn parse_inline_path(flag: &str, value: &str) -> Result<PathBuf, String> {
-    if value.is_empty() {
-        return Err(format!("{flag} path cannot be empty"));
-    }
-    Ok(PathBuf::from(value))
 }
 
 pub fn parse_cli_args<S>(args: impl IntoIterator<Item = S>) -> Result<DesktopLaunchMode, String>
@@ -97,6 +114,23 @@ where
     let mut relaunch = false;
 
     while let Some(arg) = iter.next() {
+        if let Some(value) = strip_ascii_prefix_os(&arg, "--source-dir=") {
+            source_dir = Some(require_non_empty_path("--source-dir", Some(value))?);
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_os(&arg, "--target-dir=") {
+            target_dir = Some(require_non_empty_path("--target-dir", Some(value))?);
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_os(&arg, "--installer=") {
+            installer = Some(require_non_empty_path("--installer", Some(value))?);
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_os(&arg, "--cleanup-update=") {
+            cleanup_update = Some(require_non_empty_path("--cleanup-update", Some(value))?);
+            continue;
+        }
+
         let Some(flag) = arg.to_str() else {
             return Err(format!("unknown argument: {}", arg.to_string_lossy()));
         };
@@ -121,20 +155,12 @@ where
             relaunch = true;
         } else if flag == "--source-dir" {
             source_dir = Some(require_non_empty_path("--source-dir", iter.next())?);
-        } else if let Some(value) = flag.strip_prefix("--source-dir=") {
-            source_dir = Some(parse_inline_path("--source-dir", value)?);
         } else if flag == "--target-dir" {
             target_dir = Some(require_non_empty_path("--target-dir", iter.next())?);
-        } else if let Some(value) = flag.strip_prefix("--target-dir=") {
-            target_dir = Some(parse_inline_path("--target-dir", value)?);
         } else if flag == "--installer" {
             installer = Some(require_non_empty_path("--installer", iter.next())?);
-        } else if let Some(value) = flag.strip_prefix("--installer=") {
-            installer = Some(parse_inline_path("--installer", value)?);
         } else if flag == "--cleanup-update" {
             cleanup_update = Some(require_non_empty_path("--cleanup-update", iter.next())?);
-        } else if let Some(value) = flag.strip_prefix("--cleanup-update=") {
-            cleanup_update = Some(parse_inline_path("--cleanup-update", value)?);
         } else if flag == "--smoke-exit-ms" {
             let value = iter
                 .next()
@@ -476,5 +502,116 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_cli_args_preserves_non_utf8_unix_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_source = OsString::from_vec(b"/tmp/stage-\xff\xfe".to_vec());
+        let raw_target = OsString::from_vec(b"/opt/rudis-\x80\x81".to_vec());
+
+        let separate = parse_cli_args([
+            OsString::from("rudis-desktop"),
+            OsString::from("--apply-update"),
+            OsString::from("--wait-stdin"),
+            OsString::from("--source-dir"),
+            raw_source.clone(),
+            OsString::from("--target-dir"),
+            raw_target.clone(),
+        ])
+        .expect("separate non-UTF-8 paths must parse on Unix");
+        assert_eq!(
+            separate,
+            DesktopLaunchMode::ApplyUpdate {
+                source_dir: PathBuf::from(raw_source.clone()),
+                target_dir: PathBuf::from(raw_target.clone()),
+                wait_stdin: true,
+                relaunch: false,
+            }
+        );
+
+        let mut inline_source = OsString::from("--source-dir=");
+        inline_source.push(&raw_source);
+        let mut inline_target = OsString::from("--target-dir=");
+        inline_target.push(&raw_target);
+
+        let inline = parse_cli_args([
+            OsString::from("rudis-desktop"),
+            OsString::from("--apply-update"),
+            OsString::from("--wait-stdin"),
+            inline_source,
+            inline_target,
+            OsString::from("--relaunch"),
+        ])
+        .expect("inline non-UTF-8 paths must parse on Unix");
+        assert_eq!(
+            inline,
+            DesktopLaunchMode::ApplyUpdate {
+                source_dir: PathBuf::from(raw_source),
+                target_dir: PathBuf::from(raw_target),
+                wait_stdin: true,
+                relaunch: true,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_cli_args_preserves_unpaired_utf16_windows_paths() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut source_wide: Vec<u16> = "C:\\Temp\\stage-".encode_utf16().collect();
+        source_wide.push(0xD800);
+        let raw_source = OsString::from_wide(&source_wide);
+
+        let mut target_wide: Vec<u16> = "C:\\Program Files\\Rudis-".encode_utf16().collect();
+        target_wide.push(0xDC00);
+        let raw_target = OsString::from_wide(&target_wide);
+
+        let separate = parse_cli_args([
+            OsString::from("rudis-desktop"),
+            OsString::from("--apply-update"),
+            OsString::from("--wait-stdin"),
+            OsString::from("--source-dir"),
+            raw_source.clone(),
+            OsString::from("--target-dir"),
+            raw_target.clone(),
+        ])
+        .expect("separate unpaired UTF-16 paths must parse on Windows");
+        assert_eq!(
+            separate,
+            DesktopLaunchMode::ApplyUpdate {
+                source_dir: PathBuf::from(raw_source.clone()),
+                target_dir: PathBuf::from(raw_target.clone()),
+                wait_stdin: true,
+                relaunch: false,
+            }
+        );
+
+        let mut inline_source = OsString::from("--source-dir=");
+        inline_source.push(&raw_source);
+        let mut inline_target = OsString::from("--target-dir=");
+        inline_target.push(&raw_target);
+
+        let inline = parse_cli_args([
+            OsString::from("rudis-desktop"),
+            OsString::from("--apply-update"),
+            OsString::from("--wait-stdin"),
+            inline_source,
+            inline_target,
+            OsString::from("--relaunch"),
+        ])
+        .expect("inline unpaired UTF-16 paths must parse on Windows");
+        assert_eq!(
+            inline,
+            DesktopLaunchMode::ApplyUpdate {
+                source_dir: PathBuf::from(raw_source),
+                target_dir: PathBuf::from(raw_target),
+                wait_stdin: true,
+                relaunch: true,
+            }
+        );
     }
 }
