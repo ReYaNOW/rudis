@@ -29,18 +29,23 @@ pub(crate) fn extended_length_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
     const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
     let units = path.as_os_str().encode_wide().collect::<Vec<_>>();
     let extended = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
     if starts_with_ascii_case_insensitive(&units, &extended) {
         return nul_terminated(units);
     }
 
+    let normalized = units
+        .into_iter()
+        .map(|unit| if unit == SLASH { BACKSLASH } else { unit })
+        .collect::<Vec<_>>();
     let mut out = extended.to_vec();
-    if units.starts_with(&[BACKSLASH, BACKSLASH]) {
+    if normalized.starts_with(&[BACKSLASH, BACKSLASH]) {
         out.extend([b'U' as u16, b'N' as u16, b'C' as u16, BACKSLASH]);
-        out.extend_from_slice(&units[2..]);
+        out.extend_from_slice(&normalized[2..]);
     } else {
-        out.extend_from_slice(&units);
+        out.extend_from_slice(&normalized);
     }
     nul_terminated(out)
 }
@@ -589,5 +594,12 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         assert_eq!(extended_length_path(extended), expected_already_extended);
+
+        let mixed = Path::new(r"C:\state\diagnostics/pending_crash_1.json");
+        let expected_mixed: Vec<u16> = r"\\?\C:\state\diagnostics\pending_crash_1.json"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(extended_length_path(mixed), expected_mixed);
     }
 }

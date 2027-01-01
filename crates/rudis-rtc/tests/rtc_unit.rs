@@ -779,6 +779,14 @@ fn spawn_mock_worker_instance(
         std::env::consts::EXE_SUFFIX
     ));
     let cfg_path = bin_path.with_extension("cfg");
+    // On Unix, hard-linking the already-closed template avoids opening `bin_path`
+    // for writing in this process, preventing ETXTBSY when a concurrent test forks
+    // before another thread execs its mock worker.
+    #[cfg(unix)]
+    if std::fs::hard_link(template, &bin_path).is_err() {
+        std::fs::copy(template, &bin_path).expect("copy mock worker binary");
+    }
+    #[cfg(not(unix))]
     std::fs::copy(template, &bin_path).expect("copy mock worker binary");
 
     let mut cfg_body = format!("mode={}\nlog={}\n", cfg.mode, cfg.log_path.display());

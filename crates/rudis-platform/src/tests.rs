@@ -105,6 +105,11 @@ fn atomic_write_replaces_content_and_leaves_no_temp_file() {
     atomic_write(&path, b"new").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"new");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let nested = root.join("diagnostics/pending_crash_test.json");
+    atomic_write_secret(&nested, b"{}").unwrap();
+    assert_eq!(fs::read(&nested).unwrap(), b"{}");
+
     let _ = fs::remove_dir_all(root);
 }
 

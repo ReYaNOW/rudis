@@ -134,7 +134,10 @@ fn persist_panic_crash_marker(
     let marker = build_pending_crash_marker(panic_summary, log_path, None, Some(backtrace_text));
     let bytes =
         encode_pending_crash_marker(&marker).map_err(|err| io::Error::other(err.to_string()))?;
-    let target = state_dir.join(pending_crash_storage_path(Uuid::new_v4()));
+    let mut target = state_dir.to_path_buf();
+    for segment in pending_crash_storage_path(Uuid::new_v4()).split('/') {
+        target.push(segment);
+    }
     atomic_write_secret(&target, &bytes)?;
     Ok(target)
 }
@@ -308,11 +311,21 @@ mod tests {
         .expect("persist second crash marker");
 
         assert_ne!(written_path, second_path);
-        let rel = written_path
+        let rel_path = written_path
             .strip_prefix(&state_dir)
-            .expect("marker inside state_dir")
-            .to_string_lossy()
-            .replace('\\', "/");
+            .expect("marker inside state_dir");
+        for component in rel_path.components() {
+            let segment = component
+                .as_os_str()
+                .to_str()
+                .expect("UTF-8 crash marker path segment");
+            rudis_platform::validate_child_name_for_platform(
+                segment,
+                rudis_platform::PlatformKind::Windows,
+            )
+            .expect("crash marker path segment must be Windows-safe");
+        }
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
         assert!(rudis_core::diagnostics::is_pending_crash_path(&rel));
 
         #[cfg(unix)]
