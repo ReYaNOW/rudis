@@ -587,22 +587,60 @@ fn device_enumeration_graceful_and_dormant_without_hardware() {
 
 #[tokio::test]
 async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device() {
-    use tokio::io::AsyncWriteExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Bind a local listener that immediately rejects the HTTP/WS upgrade with 401 so LiveKit
-    // fails fast (<10ms, no retry) on Windows/macOS/Linux.
+    // Bind a local listener that drains the HTTP request and rejects the upgrade with 401 so
+    // LiveKit fails fast without retry on Windows/macOS/Linux and Winsock does not emit TCP RST.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local rejecting listener");
     let reject_addr = listener.local_addr().expect("listener local_addr");
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let accepted_connections_task = Arc::clone(&accepted_connections);
     let reject_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
+            accepted_connections_task.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    while req_buf.len() < 8192 {
+                        let max_read = chunk.len().min(8192 - req_buf.len());
+                        match stream.read(&mut chunk[..max_read]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
                 .await;
-            let _ = stream.shutdown().await;
+
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    let mut drain_buf = [0u8; 256];
+                    while let Ok(n) = stream.read(&mut drain_buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            });
         }
     });
 
@@ -625,16 +663,54 @@ async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device
 
     // Wait for the unreachable LiveKit URL error so we know the real worker processed Join and
     // stayed alive.
-    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let join_error_timeout = EVENT_TIMEOUT.max(Duration::from_secs(20));
+    let deadline = tokio::time::Instant::now() + join_error_timeout;
     let mut saw_join_error = false;
+    let mut seen_events: Vec<String> = Vec::new();
     while !saw_join_error {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for unreachable LiveKit Join error from real worker"
-        );
-        if let Ok(Ok(MediaEvent::Error(_))) = tokio::time::timeout(remaining, rx.recv()).await {
-            saw_join_error = true;
+        if remaining.is_zero() {
+            panic!(
+                "timed out after {join_error_timeout:?} waiting for unreachable LiveKit Join error from real worker \
+                 (accepted_connections={}, worker_running={}, seen_events={seen_events:?})",
+                accepted_connections.load(Ordering::Relaxed),
+                engine.is_worker_running(),
+            );
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(MediaEvent::Error(_))) => {
+                saw_join_error = true;
+            }
+            Ok(Ok(MediaEvent::Disconnected { reason })) => {
+                panic!(
+                    "received unexpected MediaEvent::Disconnected {{ reason: {reason:?} }} while waiting for Join error \
+                     (accepted_connections={}, worker_running={}, seen_events={seen_events:?})",
+                    accepted_connections.load(Ordering::Relaxed),
+                    engine.is_worker_running(),
+                );
+            }
+            Ok(Ok(other)) => {
+                seen_events.push(format!("{other:?}"));
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                seen_events.push(format!("Lagged({n})"));
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                panic!(
+                    "media event channel closed while waiting for Join error \
+                     (accepted_connections={}, worker_running={}, seen_events={seen_events:?})",
+                    accepted_connections.load(Ordering::Relaxed),
+                    engine.is_worker_running(),
+                );
+            }
+            Err(_) => {
+                panic!(
+                    "timed out after {join_error_timeout:?} waiting for unreachable LiveKit Join error from real worker \
+                     (accepted_connections={}, worker_running={}, seen_events={seen_events:?})",
+                    accepted_connections.load(Ordering::Relaxed),
+                    engine.is_worker_running(),
+                );
+            }
         }
     }
     assert!(
