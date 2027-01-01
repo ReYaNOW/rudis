@@ -719,19 +719,34 @@ impl ScreenSharePickerModal {
         let is_portal = self.is_wayland_portal_mode(snapshot);
         let show_echo = self.echo_warning_visible();
 
+        let max_card_h = (vp.height_dp() - 32.0).max(280.0);
+        let quality_h =
+            (LABEL_H + 6.0 + SEGMENT_H) * 2.0 + SECTION_GAP + 6.0 + HINT_H + SECTION_GAP;
+        let audio_h =
+            LABEL_H + 6.0 + DROPDOWN_H + if show_echo { 8.0 + ECHO_BANNER_H } else { 0.0 };
+        let source_list_h = if is_start && !is_portal {
+            let fixed_h = HEADER_H
+                + 16.0
+                + TAB_ROW_H
+                + 8.0
+                + SECTION_GAP
+                + quality_h
+                + audio_h
+                + 16.0
+                + FOOTER_H;
+            (max_card_h - fixed_h).clamp(SOURCE_ROW_H + 12.0, SOURCE_LIST_H)
+        } else {
+            SOURCE_LIST_H
+        };
         let source_h = if !is_start {
             0.0
         } else if is_portal {
             PORTAL_CARD_H + SECTION_GAP
         } else {
-            TAB_ROW_H + 8.0 + SOURCE_LIST_H + SECTION_GAP
+            TAB_ROW_H + 8.0 + source_list_h + SECTION_GAP
         };
-        let quality_h =
-            (LABEL_H + 6.0 + SEGMENT_H) * 2.0 + SECTION_GAP + 6.0 + HINT_H + SECTION_GAP;
-        let audio_h =
-            LABEL_H + 6.0 + DROPDOWN_H + if show_echo { 8.0 + ECHO_BANNER_H } else { 0.0 };
-        let card_h = (HEADER_H + 16.0 + source_h + quality_h + audio_h + 16.0 + FOOTER_H)
-            .min((vp.height_dp() - 32.0).max(280.0));
+        let card_h =
+            (HEADER_H + 16.0 + source_h + quality_h + audio_h + 16.0 + FOOTER_H).min(max_card_h);
 
         l.card_rect = srect(
             ((vp.width_dp() - card_w) * 0.5).max(16.0),
@@ -768,7 +783,7 @@ impl ScreenSharePickerModal {
                 l.refresh_sources_rect = srect(ix + iw - 124.0, cy, 124.0, TAB_ROW_H, s);
                 cy = snap_dp(cy + TAB_ROW_H + 8.0, s);
 
-                let list_rect = srect(ix, cy, iw, SOURCE_LIST_H, s);
+                let list_rect = srect(ix, cy, iw, source_list_h, s);
                 l.source_list_rect = list_rect;
                 let sources = self.filtered_sources(snapshot);
                 let content_h = if sources.is_empty() {
@@ -792,7 +807,7 @@ impl ScreenSharePickerModal {
                         srect(list_rect.x + 6.0, ry, row_w, SOURCE_ROW_H, s),
                     ));
                 }
-                cy = snap_dp(cy + SOURCE_LIST_H + SECTION_GAP, s);
+                cy = snap_dp(cy + source_list_h + SECTION_GAP, s);
             }
         }
 

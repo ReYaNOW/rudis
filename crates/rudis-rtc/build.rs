@@ -270,6 +270,7 @@ fn build_linux_pipewire_wrap_shim() {
         .flag("-Wall")
         .flag("-Wextra")
         .warnings(true)
+        .link_lib_modifier("+whole-archive")
         .compile("rudis_pw_wrap_shim");
 
     println!("cargo:rustc-link-lib=dl");

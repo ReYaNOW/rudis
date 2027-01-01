@@ -608,7 +608,7 @@ pub fn scale_rgba_fit(
             return None;
         };
 
-        for (dst_px, &(x0, x1, wx)) in dst_row.chunks_exact_mut(4).zip(&x_table) {
+        for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_table) {
             let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
                 row0.get(x0..x0 + 4),
                 row0.get(x1..x1 + 4),
