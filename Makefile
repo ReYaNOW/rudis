@@ -11,19 +11,20 @@ HAS_IONICE := $(if $(CI),,$(shell command -v ionice >/dev/null 2>&1 && echo 1))
 CARGO_NICE := nice -n 19 $(if $(HAS_IONICE),ionice -c 3,)
 
 ifneq ($(CI),)
-CARGO_RUN := cargo
+LOCKED_RUN :=
 else ifeq ($(RUDIS_CARGO_LOCKED),1)
-CARGO_RUN := env CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE) cargo
+LOCKED_RUN := env CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE)
 else ifeq ($(HAS_FLOCK),1)
-CARGO_RUN := flock $(CARGO_LOCK_FILE) env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE) cargo
+LOCKED_RUN := flock $(CARGO_LOCK_FILE) env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE)
 else
-CARGO_RUN := env CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE) cargo
+LOCKED_RUN := env CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) RUST_TEST_THREADS=$(RUST_TEST_THREADS) $(CARGO_NICE)
 endif
+CARGO_RUN := $(strip $(LOCKED_RUN) cargo)
 
 HOMESRV_DRY_RUN_FLAG = $(if $(filter 1 true yes,$(DRY_RUN)),--dry-run,)
 
 .NOTPARALLEL:
-.PHONY: fmt fmt-check check clippy clippy-windows test test-server-db test-db-up test-db-down test-db-status test-db-clean test-e2e-rtc test-e2e-rtc-degraded headless-smoke ci-local build-desktop rss homesrv-status homesrv-deploy homesrv-restart homesrv-publish-release homesrv-backup homesrv-config
+.PHONY: fmt fmt-check check clippy clippy-windows test test-server-db test-db-up test-db-down test-db-status test-db-clean test-e2e-rtc test-e2e-rtc-degraded headless-smoke ci-local build-desktop android-apk rss homesrv-status homesrv-deploy homesrv-restart homesrv-publish-release homesrv-backup homesrv-config
 
 fmt:
 	cargo fmt --all --manifest-path $(DIR)/Cargo.toml
@@ -121,6 +122,9 @@ homesrv-config:
 
 build-desktop:
 	$(CARGO_RUN) build --release --manifest-path $(DIR)/Cargo.toml -p rudis-desktop -p rudis-rtc --bin rudis-desktop --bin rudis-media-worker
+
+android-apk:
+	$(LOCKED_RUN) env -u RUSTFLAGS "$(DIR)/android/build.sh"
 
 rss:
 	python3 $(DIR)/scripts/measure_rss.py $(TARGET)/release/rudis-desktop
