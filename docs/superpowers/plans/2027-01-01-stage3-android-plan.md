@@ -21,7 +21,8 @@
 
 - **Платформа и ABI:** `minSdk = 30`, `targetSdk = 35`, только `arm64-v8a`; `android:allowBackup="false"`, `android:extractNativeLibs="false"`, Gradle `useLegacyPackaging = false`, линковка `-Wl,-z,max-page-size=16384`; каждый `.so` внутри APK обязан иметь `p_align == 0x4000`, APK обязан проходить `zipalign -c -P 16 -v 4`.
 - **Гигиена сборок и тестов (параллельная сессия `#1489`):** все локальные `cargo` и `make` вызовы оборачивать в `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 ...`; для `rudis-headless` и EGL-тестов всегда `LIBGL_ALWAYS_SOFTWARE=1`; `CARGO_TARGET_DIR` не экспортировать.
-- **Безопасность Rust и `clippy.toml`:** ноль `.unwrap()` / `.expect()` в production-коде; не вызывать `std::process::Command::{spawn,output,status}` и `std::env::{set_var,remove_var}` вне `rudis-platform`; не подавлять предупреждения `#[allow(...)]`; файлы ≤ 1500 строк.
+- **Безопасность Rust и `clippy.toml`:** ноль `.unwrap()` / `.expect()` в production-коде; не вызывать `std::process::Command::{spawn,output,status}` и `std::env::{set_var,remove_var}` вне `rudis-platform`; не подавлять предупреждения `#[allow(...)]`; соблюдать пороги `clippy.toml` (`too-many-lines-threshold = 200`, `cognitive-complexity-threshold = 40`); новые файлы ≤ 1500 строк (существующие крупные `runtime.rs`, `store.rs`, `rudis-ui/src/lib.rs` не раздувать лишним кодом).
+- **Ветка SDD и `make test-server-db`:** Tasks 1–16 выполняются в отдельной ветке/worktree (например, `.worktrees/stage3-android`); перед слиянием в `main` обязательно прогоняются `make ci-local` и `make test-server-db` (по `AGENTS.md`).
 - **Копирайтинг и цвета (O1):** понятные семье русские формулировки, без сленга («Войс», «Мик») и техножаргона («P2P», «FCM», «GLES»); `LIVE` и `мс` оставляем; цвета строго из `rudis_draw::palette` (включая `BG_PANEL #262933` и `BTN_NEUTRAL #383A47`).
 - **Округление и 120 FPS:** скролл, координаты и базовые линии текста округляются в целые пиксели; 0 FPS в покое (damage-driven); `CoreWorker` полностью уходит в suspend в фоне вне звонка (`0%` wake-up); `LiveKit.create()` вызывается только при `join_room`.
 - **Владение `Cargo.toml` / `Cargo.lock`:** корневой `Cargo.toml` правят последовательно только Task 1 (`rudis-denoise`) и Task 11 (`rudis-android` + `jni`).
@@ -38,11 +39,11 @@
 
 | Компонент | Интерфейс / контракт | Поставщик | Потребители |
 |---|---|---|---|
-| `rudis-denoise` | `VoiceNoiseSuppressor::process_samples(&mut self, samples: &mut [i16]) -> bool`, `VoiceNoiseSuppressor::reset()`, `FeEngineSlot` (`Mutex::try_lock`), `GateMode`, `VoiceGate::evaluate_at_ms` | Task 1 | Task 1 (`rudis-rtc`), Task 11, Task 12 |
-| `rudis-draw` / `rudis-gl` | `palette::{BG_PANEL, BTN_NEUTRAL}`, `QuadKind::YuvI420 = 5`, `YuvColorSpace`, `YuvI420Upload`, `DrawCmd::UploadYuvI420`, `DrawList::upload_yuv_i420`, `DrawList::yuv_image` | Task 2 | Task 6, Task 8–10, Task 17 |
-| `rudis-core` | `CoreRuntimeConfig::for_android`, `CoreRuntime::{subscribe_snapshots -> Receiver<Arc<AppStateSnapshot>>, snapshot_if_changed}`, `UiVideoFrame { .., mirror: bool, yuv_i420: Option<Arc<YuvI420Frame>> }`, `SecretStoreError::Corrupted(String)`, `CoreCommand::{SetAppForeground, NetworkChanged, UploadAttachmentFromPath, TrimMemory, ClearMediaCache}`, `AppStateSnapshot::{active_audio_output, media_cache_bytes}`, `StateStorage::{resolve_path, exists_file}` | Task 3, Task 4, Task 5 | Task 6–12, Task 17 |
-| `rudis-ui` | `AvatarTextureCache::reset_gpu`, `VideoTexturePool::{reset_gpu, bind_frame}` (RGBA + I420 + `mirror`), `mobile::MobileUi::{new, frame, on_touch, on_insets, on_back, on_gpu_lost, needs_redraw, active_ime_fields, requested_orientation}` | Task 6, Task 7–10 | Task 12, Task 17 |
-| `rudis-android` ↔ Kotlin | `RudisCoreHost`, JNI 4 домена (`nativeAttachActivity`/`nativeFrame`/`nativeTouch`/`nativeSetInsets`/`nativeEvent`, `nativeVideoFrameYuv`/`nativeVideoFrame`, `nativeAudioProcessFrame`), канонические `DeviceId` (`"front"`, `"back"`, `"speaker"`, `"earpiece"`, `"wired"`, `"bluetooth"`) | Task 11, Task 12 | Task 13–16 |
+| `rudis-denoise` | `VoiceNoiseSuppressor::process_samples(&mut self, samples: &mut [i16]) -> Result<(), DenoiseError>`, `static FE_SLOT: FeEngineSlot` (`try_lock` + `fe_free`), `GateMode`, `VoiceGate`, `SmoothGateEnvelope`, `PeakLimiter`, `soft_clip` | Task 1 | Task 1 (`rudis-rtc`), Task 11, Task 12 |
+| `rudis-draw` / `rudis-gl` | `palette::{BG_PANEL, BTN_NEUTRAL}`, `QuadKind::YuvI420 = 5`, `YuvColorSpace`, `YuvI420Upload`, `DrawCmd::UploadYuvI420`, `DrawList::{upload_yuv_i420, yuv_image, image_rotated}` (с `angle_rad`) | Task 2 | Task 6, Task 8–10, Task 17 |
+| `rudis-core` | `CoreRuntimeConfig::for_android`, `CoreRuntime::{subscribe_snapshots -> Receiver<Arc<AppStateSnapshot>>, snapshot_if_changed}`, `UiVideoFrame { .., rotation_deg: u16, mirror: bool, yuv_i420: Option<Arc<YuvI420Frame>> }`, `SecretStoreError::Corrupted(String)`, `CoreCommand::{SetAppForeground, NetworkChanged, UploadAttachmentFromPath, TrimMemory, ClearMediaCache}`, `AppStateSnapshot::{is_suspended, active_audio_output, media_cache_bytes}`, `StateStorage::{resolve_path, exists_file}` | Task 3, Task 4, Task 5 | Task 6–12, Task 17 |
+| `rudis-ui` | `AvatarTextureCache::reset_gpu`, `VideoTexturePool::{reset_gpu, draw_frame}` (RGBA + I420 + `cover` + `mirror` + `rotation_deg`), `ImageTextureCache` (≤16 МБ GPU + `reset_gpu`), `mobile::{MobileUi, MobileFrameCtx, MobileOutput, ShellEffect, TouchInput, MobileInsets, MobileOrientation}` | Task 6, Task 7–10 | Task 12, Task 17 |
+| `rudis-android` ↔ Kotlin | `RudisCoreHost`, `KeystoreBridge`/`NotificationBridge`/`CallMediaBridge`/`HostShellBridge`, JNI: `nativeInitHost(app, filesDir, cacheDir, osVersion, fontPaths)`, `nativePrewarm`, `nativeHostEvent(payloadUtf8)`, `nativeAttachActivity`/`DetachActivity`, `nativeSurfaceCreated`/`Changed`/`Destroyed`, `nativeTouch`/`Frame -> ByteArray`/`SetInsets`/`ActivityEvent`, `nativeVideoFrameYuv(9 args)`/`nativeVideoFrame`, `nativeAudioProcessFrame(6 args)`/`nativeDesiredWebRtcNs`, `EmojiBridge.raster(String, Int)` (20-байтный заголовок) | Task 11, Task 12 | Task 13–16 |
 
 ---
 
@@ -50,18 +51,16 @@
 
 ### Task 1: Вынос чистого DSP-крейта `crates/rudis-denoise` (`FastEnhancer` + `VoiceGate`) и рефакторинг `rudis-rtc`
 
-**Объём:** результатов 2 · тестов 7 · вход ~28k · дифф ~650 строк
-**Агенты:** implementer `ds-low-agentic` · reviewer `ds-high — high: task review concurrency FFI FastEnhancer`
+**Объём:** результатов 2 · тестов 7 · вход ~28k · дифф ~650 строк (вендор переносится через `git mv`)
+**Агенты:** implementer `ds-low` · reviewer `ds-high — high: task review concurrency FFI FastEnhancer`
 **Снимки:** нет
 **Зависит от:** нет
 
 **Files:**
-- Create: `crates/rudis-denoise/Cargo.toml`
-- Create: `crates/rudis-denoise/build.rs` (перенос логики `crates/rudis-rtc/build.rs:1-255` с `-DFE_QGEMM_QUIET` для release/android и без гейта на фичу `worker`)
-- Create: `crates/rudis-denoise/vendor/faster-enhancer/` (перенос из `crates/rudis-rtc/vendor/faster-enhancer/`, с `#[cfg]`-защитой `#if !defined(__ANDROID__)` вокруг `mlock()` в `src/fe_pipeline.c:45-69`)
-- Create: `crates/rudis-denoise/src/lib.rs`, `crates/rudis-denoise/src/denoise.rs`, `crates/rudis-denoise/src/gate.rs`
-- Modify: `Cargo.toml` (добавить `crates/rudis-denoise` в `workspace.members` и `workspace.dependencies`)
-- Modify: `crates/rudis-rtc/Cargo.toml`, `crates/rudis-rtc/build.rs`, `crates/rudis-rtc/src/audio.rs`, `crates/rudis-rtc/src/audio/denoise.rs` (делегировать в `rudis-denoise`, удалить дубликат `crates/rudis-rtc/vendor/faster-enhancer/`)
+- Create: `crates/rudis-denoise/Cargo.toml`, `crates/rudis-denoise/build.rs` (добавить `.define("FE_QGEMM_QUIET", None)` при `profile == "release" || target_os == "android"`), `crates/rudis-denoise/src/{lib.rs,denoise.rs,gate.rs,dsp.rs}`
+- Move: `crates/rudis-rtc/vendor/faster-enhancer/` → `crates/rudis-denoise/vendor/faster-enhancer/` (`#if !defined(__ANDROID__)` вокруг `mlock()` в `src/fe_pipeline.c:45-69`)
+- Modify: `Cargo.toml`, `Cargo.lock` (добавить `crates/rudis-denoise` в `workspace.members` и `workspace.dependencies`)
+- Modify: `crates/rudis-rtc/Cargo.toml`, `crates/rudis-rtc/build.rs`, `crates/rudis-rtc/src/audio.rs` (тонкий адаптер `VoiceMode ↔ GateMode` и реэкспорт `soft_clip`, чтобы `media_worker/audio_io.rs` не менялся), `crates/rudis-rtc/src/audio/denoise.rs`, `crates/rudis-rtc/src/audio/dsp.rs` (реэкспорт `SmoothGateEnvelope`, `GateEnvelopeTarget`, `PeakLimiter` из `rudis-denoise`)
 
 *(См. карту `.superpowers/sdd/2027-01-01-stage3-android-plan/facts/rudis-media-ui-map.md`, пп. 1–4.)*
 
@@ -71,9 +70,9 @@
   - `rudis_denoise::NoiseSuppressionMode { Off, WebRtcClean, FastEnhancer }`
   - `rudis_denoise::VoiceProcessingConfig { pub noise_mode: NoiseSuppressionMode, pub agc_enabled: bool }`
   - `rudis_denoise::fast_enhancer_available() -> bool`
-  - `rudis_denoise::FeEngineSlot` (под `Mutex`: non-blocking `try_process_samples(&self, session_id: u64, samples: &mut [i16]) -> FeProcessOutcome`, `reset_for_session(&self, session_id: u64)`, `free_if_idle(&self)`)
-  - `rudis_denoise::VoiceNoiseSuppressor` (адаптер 320-сэмпловых кадров с `ADAPTER_PREFILL_SAMPLES = 320`, `ADAPTER_BUF_CAP = 5120`, поддержкой `1 <= samples.len() <= 4800`, `process_10ms(&mut self, frame: &mut [i16; 480])`, `process_samples(&mut self, samples: &mut [i16]) -> Result<(), DenoiseError>`)
-  - `rudis_denoise::GateMode { AlwaysOn, VoiceActivity { threshold_db: f32 }, PushToTalk { active: bool } }` и `rudis_denoise::VoiceGate` (`new`, `set_mode`, `evaluate_at_ms`, `evaluate`, `force_release`, `VoiceGateOutput`).
+  - Единый глобальный `static FE_SLOT: FeEngineSlot` (инкапсулирует `Mutex<FeInner>` и используется и `VoiceNoiseSuppressor`, и `Android`, с FFI-биндингом `fe_free()` из `vendor/faster-enhancer/include/fe.h:55`): non-blocking `try_process_samples(&self, session_id: u64, samples: &mut [i16]) -> FeProcessOutcome`, `reset_for_session(&self, session_id: u64)`, `free_if_idle(&self)`
+  - `rudis_denoise::VoiceNoiseSuppressor` (`process_10ms(&mut self, frame: &mut [i16; 480])` сохраняет `ADAPTER_PREFILL_SAMPLES = 160` без лишней задержки на десктопе; произвольный `process_samples(&mut self, samples: &mut [i16]) -> Result<(), DenoiseError>` использует `PREFILL = 320`, `BUF_CAP = 5120`, `1 <= samples.len() <= 4800`)
+  - `rudis_denoise::GateMode { AlwaysOn, VoiceActivity { threshold_db: f32 }, PushToTalk { active: bool } }`, `VoiceGate`, `SmoothGateEnvelope`, `GateEnvelopeTarget`, `PeakLimiter`, `soft_clip`.
 
 - [ ] **Step 1: Написать тесты в `crates/rudis-denoise/src/denoise.rs` и `gate.rs`**
   - `test_process_samples_arbitrary_chunk_sizes`: прогнать `160`, `320`, `480`, `960`, `4800` сэмплов 48 kHz PCM; убедиться, что длина сохраняется, значения конечные и не NaN/0 при ненулевом сигнале после prefill (320 сэмплов).
@@ -89,7 +88,7 @@
 
 - [ ] **Step 3: Реализовать `crates/rudis-denoise` и переключить `crates/rudis-rtc`**
   - В `vendor/faster-enhancer/src/fe_pipeline.c` обернуть `mlock()` в `#if !defined(__ANDROID__)` (на Android — no-op).
-  - В `crates/rudis-denoise/src/denoise.rs` реализовать `FastEnhancerAdapter` с `ADAPTER_PREFILL_SAMPLES = 320`, `ADAPTER_BUF_CAP = 5120`, и `FeEngineSlot` на `Mutex` с `try_lock()` без блокировки RT-потока; логировать код ошибки `fe_init` из Rust.
+  - В `crates/rudis-denoise/src/denoise.rs` реализовать `FastEnhancerAdapter` с `ADAPTER_PREFILL_10MS = 160` для `process_10ms` (без лишней задержки на десктопе) и `ADAPTER_PREFILL_ARBITRARY = 320`, `ADAPTER_BUF_CAP = 5120` для `process_samples`, и единый `static FE_SLOT: FeEngineSlot` (с внутренним `Mutex` и `try_lock()` без блокировки RT-потока); логировать код ошибки `fe_init` из Rust.
   - В `crates/rudis-rtc` заменить локальный вендор и `denoise.rs`/`VoiceGate` на реэкспорт/адаптер из `rudis-denoise` (маппинг `rudis_core::traits::VoiceMode ↔ rudis_denoise::GateMode`).
 
 - [ ] **Step 4: Проверить тесты `rudis-denoise` и `rudis-rtc`**
@@ -110,7 +109,7 @@
 
 **Files:**
 - Modify: `crates/rudis-draw/src/geometry.rs` (добавить `palette::BG_PANEL` `#262933` и `palette::BTN_NEUTRAL` `#383A47`)
-- Modify: `crates/rudis-draw/src/draw_list.rs` (`QuadKind::YuvI420 = 5`, `YuvColorSpace`, `YuvI420Upload`, `DrawCmd::UploadYuvI420`, методы `DrawList::upload_yuv_i420` и `DrawList::yuv_image`)
+- Modify: `crates/rudis-draw/src/draw_list.rs` (`QuadKind::YuvI420 = 5`, `YuvColorSpace`, `YuvI420Upload`, `DrawCmd::UploadYuvI420`, методы `DrawList::upload_yuv_i420`, `DrawList::yuv_image` с `angle_rad: f32` и `DrawList::image_rotated` с `angle_rad: f32` в `Quad::params[6]`)
 - Modify: `crates/rudis-draw/src/lib.rs` (реэкспорт `YuvColorSpace`, `YuvI420Upload`)
 - Modify: `crates/rudis-gl/src/shaders.rs` (семплеры `u_yuv_u`, `u_yuv_v` и ветка `kind == 5.0` с BT.601/BT.709 limited/full + rounded corner coverage)
 - Modify: `crates/rudis-gl/src/lib.rs` (хранение 3-плоскостных R8 текстур `(Y, U, V)` по `TextureId`, `GL_UNPACK_ALIGNMENT = 1`, `UploadYuvI420`, очистка в `FreeTexture`, биндинг юнитов 1/2/3 при `QuadKind::YuvI420`)
@@ -119,29 +118,30 @@
 *(См. карту `.superpowers/sdd/2027-01-01-stage3-android-plan/facts/rudis-media-ui-map.md`, пп. 5–10.)*
 
 **Interfaces:**
-- Consumes: `rudis_draw::DrawList`, `rudis_gl::GlExecutor`, `rudis_headless::HeadlessRenderer`.
+- Consumes: `rudis_draw::DrawList`, `rudis_gl::GlExecutor`, `rudis_headless::HeadlessGl` (тест-образец `crates/rudis-headless/tests/gl_executor.rs:68`).
 - Produces:
   - `rudis_draw::palette::{BG_PANEL, BTN_NEUTRAL}`
   - `rudis_draw::QuadKind::YuvI420 = 5`
   - `rudis_draw::YuvColorSpace { Bt601Limited = 0, Bt709Limited = 1, Bt601Full = 2, Bt709Full = 3 }`
   - `rudis_draw::YuvI420Upload { pub tex: TextureId, pub w: u32, pub h: u32, pub offset: usize }` (плотно упакованные плоскости: `Y = w*h`, `U = cw*ch`, `V = cw*ch`, где `cw = w.div_ceil(2)`, `ch = h.div_ceil(2)`)
   - `DrawList::upload_yuv_i420(&mut self, tex: TextureId, w: u32, h: u32, y: &[u8], u: &[u8], v: &[u8])` (проверяет длины плоскостей, при несоответствии — no-op без паники)
-  - `DrawList::yuv_image(&mut self, rect: Rect, tex: TextureId, uv: [f32; 4], radius: f32, alpha: f32, color_space: YuvColorSpace)`.
+  - `DrawList::yuv_image(&mut self, rect: Rect, tex: TextureId, uv: [f32; 4], radius: f32, alpha: f32, color_space: YuvColorSpace, angle_rad: f32)` (пишет `angle_rad` в `Quad::params[6]`, по аналогии с `glyph_px_rotated`)
+  - `DrawList::image_rotated(&mut self, rect: Rect, tex: TextureId, uv: [f32; 4], radius: f32, alpha: f32, angle_rad: f32)` (для RGBA-fallback видеокадров с `rotation_deg != 0`).
 
 - [ ] **Step 1: Написать тесты в `crates/rudis-draw` и `crates/rudis-headless/tests/yuv_shader.rs`**
   - `test_palette_android_colors`: проверка `BG_PANEL == #262933` и `BTN_NEUTRAL == #383A47`.
   - `test_upload_yuv_i420_rejects_invalid_dims_or_lengths`: негативные кейсы `w == 0`, `h == 0`, короткий срез `u`/`v` → команда не добавляется, без паники.
   - `test_shader_sources_include_yuv_samplers_both_profiles`: проверка наличия `u_yuv_u`/`u_yuv_v` в GLES 300 es и Desktop 330 core.
-  - `test_headless_yuv_bt601_and_bt709_colors`: рендер через `HeadlessRenderer` (Mesa GLES 3.0) синтетических I420-кадров (чистый красный, зелёный, синий, белый, чёрный) в BT.601 limited и BT.709 limited; сверка `read_rgba` с допуском `±4/255`.
-  - `test_headless_yuv_mirror_and_odd_dimensions`: левый/правый контрастный кадр `17×13` с `uv = [1.0, 0.0, 0.0, 1.0]` (`mirror = true`) меняет левую и правую половины местами.
+  - `test_headless_yuv_bt601_and_bt709_colors`: рендер через `HeadlessGl` + `GlExecutor::read_rgba` (Mesa GLES 3.0) синтетических I420-кадров (чистый красный, зелёный, синий, белый, чёрный) в BT.601 limited и BT.709 limited; сверка `read_rgba` с допуском `±4/255`.
+  - `test_headless_yuv_mirror_and_odd_dimensions`: левый/правый контрастный кадр `17×13` с `uv = [1.0, 0.0, 0.0, 1.0]` (`mirror = true`, `angle_rad = 0.0`) меняет левую и правую половины местами; дополнительно проверить поворот `90°`/`270°` (`angle_rad = ±FRAC_PI_2`) + `mirror` через инверсию `[v0, v1] → [v1, v0]` (левая и правая половины на экране меняются местами без переворота вверх ногами).
   - `test_headless_yuv_free_and_reupload_same_id`: `free_texture(id)` + повторный `upload_yuv_i420(id, ...)` нового размера без GL-ошибок.
 
 - [ ] **Step 2: Проверить красный прогон тестов**
   - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-draw -p rudis-gl -p rudis-headless --test yuv_shader`
 
 - [ ] **Step 3: Реализовать `rudis-draw` и `rudis-gl`**
-  - В `shaders.rs`: при `kind == 5.0` читать `y = texture(u_image, v_uv).r`, `u = texture(u_yuv_u, v_uv).r`, `v = texture(u_yuv_v, v_uv).r`, применять точную матрицу BT.601/BT.709 (limited `[16..235]/[16..240]` или full `[0..255]`) по `v_kind_dir.y`, clamp `[0, 1]`, скругление по `v_radii.x` и premultiplied alpha.
-  - В `rudis-gl/src/lib.rs`: хранить `yuv_textures: HashMap<TextureId, (glow::Texture, glow::Texture, glow::Texture)>`; при батчинге `QuadKind::YuvI420` привязывать 3 R8-текстуры на `TEXTURE1`, `TEXTURE2`, `TEXTURE3` и сбрасывать `GL_UNPACK_ALIGNMENT` обратно в `4` после загрузки (или всегда выставлять явно).
+  - В `shaders.rs`: при `kind == 5.0` читать `y = texture(u_image, v_uv).r`, `u = texture(u_yuv_u, v_uv).r`, `v = texture(u_yuv_v, v_uv).r`, выбирать матрицу BT.601/BT.709 (limited `[16..235]/[16..240]` или full `[0..255]`) по `v_kind_dir.y` (`Quad::params[7]`) через пороги `< 0.5` / `< 1.5` / `< 2.5` (без `==` для float), clamp `[0, 1]`, скругление по `v_radii.x` (`Quad::params[1]`, как у `QuadKind::Image`) и premultiplied alpha.
+  - В `rudis-gl/src/lib.rs`: хранить `yuv_textures: HashMap<TextureId, (glow::Texture, glow::Texture, glow::Texture, u32, u32)>` (с `(w, h)` для быстрого `tex_sub_image_2d` на 60 FPS); в `GlExecutor::new` пробиндить `u_yuv_u = 2`, `u_yuv_v = 3` и 1×1 fallback-текстуры на `TEXTURE2`/`TEXTURE3`; заменить `image_tex()` на `enum BoundTex { None, Rgba(u32), Yuv(u32) }`; при отсутствии `TextureId` в `yuv_textures` пропускать `draw_arrays_instanced` (чтобы fallback `[0,0,0,0]` не рисовал ярко-зелёный квадрат); взаимно очищать `textures` ↔ `yuv_textures` в `UploadTexture`/`UploadYuvI420`/`FreeTexture`; выставлять `GL_UNPACK_ALIGNMENT = 1` при загрузке R8 и возвращать `4`.
 
 - [ ] **Step 4: Запустить тесты и убедиться в зелёном проходе**
   - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-draw -p rudis-gl -p rudis-headless --test yuv_shader`
@@ -153,24 +153,23 @@
 
 ### Task 3: `rudis-core` — `Arc<AppStateSnapshot>`, `CoreRuntimeConfig::for_android`, `UiVideoFrame` (`mirror`+`yuv_i420`), `SecretStoreError::Corrupted` и `SelectDevices` камеры
 
-**Объём:** результатов 3 · тестов 6 · вход ~42k · дифф ~450 строк
-**Агенты:** implementer `ds-low-agentic` · reviewer `ds-high — high: task review concurrency CoreRuntime contracts`
+**Объём:** результатов 3 · тестов 7 · вход ~44k · дифф ~480 строк
+**Агенты:** implementer `ds-low` · reviewer `ds-high — high: task review concurrency CoreRuntime contracts`
 **Снимки:** нет
 **Зависит от:** Task 2
 
 **Files:**
-- Modify: `crates/rudis-core/src/traits.rs` (см. карту `rudis-core-map.md`, F10–F12: `SecretStoreError::Corrupted(String)`, `YuvI420Frame`, `UiVideoFrame` + `mirror` + `yuv_i420`, `StateStorage::{resolve_path, exists_file}` default-методы)
-- Modify: `crates/rudis-core/src/ui_contract.rs` (см. карту `rudis-core-map.md`, F14–F15: `MemoryTrimLevel`, `CoreCommand::{SetAppForeground, NetworkChanged, UploadAttachmentFromPath, TrimMemory, ClearMediaCache}`, `AppStateSnapshot::{active_audio_output, media_cache_bytes}`, `OutboxStatus::Failed { error: String, retryable: bool }`)
-- Modify: `crates/rudis-core/src/runtime.rs` (см. карту `rudis-core-map.md`, F1–F2, F5: `CoreRuntimeConfig` с лимитами RAM-кэшей и `max_decoded_image_dim` + `for_android`, `watch::channel<Arc<AppStateSnapshot>>`, `subscribe_snapshots`, `snapshot`, `snapshot_if_changed`, однократное стартовое чтение секрета в `with_config`, `SelectDevices` для активной камеры, `AudioOutputSwitched` → `active_audio_output`)
-- Modify: `crates/rudis-rtc/src/video.rs` (заполнить `mirror: false, yuv_i420: None` в `UiVideoFrame` на строке 468–474)
-- Modify: `crates/rudis-server/tests/e2e_core_server.rs` (обновить вызов `subscribe_snapshots` на строке 304 под `Arc<AppStateSnapshot>`)
-- Modify: `crates/rudis-server/tests/e2e_rtc_call.rs` (обновить вызов `subscribe_snapshots` на строке 438 под `Arc<AppStateSnapshot>`)
+- Modify: `crates/rudis-core/src/traits.rs` (см. карту `rudis-core-map.md`, F10–F12: `SecretStoreError::Corrupted(String)`, `VideoColorSpace`, `YuvI420Frame`, `UiVideoFrame` + `rotation_deg: u16` + `mirror: bool` + `yuv_i420`, `StateStorage::{resolve_path, exists_file}` default-методы)
+- Modify: `crates/rudis-core/src/ui_contract.rs` (см. `rudis-core-map.md`, F14–F15: `MemoryTrimLevel`, `CoreCommand::{SetAppForeground, NetworkChanged, UploadAttachmentFromPath, TrimMemory, ClearMediaCache}`, `AppStateSnapshot::{is_suspended, active_audio_output, media_cache_bytes}`, `OutboxStatus::Failed { error: String, retryable: bool }`)
+- Modify: `crates/rudis-core/src/store.rs` (см. `rudis-core-map.md`, F16: `AppState::load_stored_session_result` на `:715`, `OutboxStatus::Failed` на `:930`, сборка `AppStateSnapshot` на `:1662`)
+- Modify: `crates/rudis-core/src/runtime.rs` и `crates/rudis-core/src/runtime_update.rs` (`CoreRuntimeConfig` с лимитами RAM-кэшей, `max_decoded_image_dim`, `os_version: Option<String>` + `for_android`, `watch::channel<Arc<AppStateSnapshot>>`, `subscribe_snapshots`, `snapshot` сохраняет сигнатуру для десктопа, `snapshot_if_changed`, однократное стартовое чтение секрета для 3 стартовых вызовов `runtime.rs:341,2220` и `runtime_update.rs:285`, НЕ ломая явный `pre_login_update_check` на `runtime_update.rs:486`, `SelectDevices` для активной камеры, `AudioOutputSwitched` → `active_audio_output`)
+- Modify (механические правки литералов `UiVideoFrame`, `CoreRuntimeConfig`, `OutboxStatus::Failed`, `subscribe_snapshots`): `crates/rudis-core/src/lib.rs:167`, `crates/rudis-core/tests/{updater_runtime.rs,sync_store_regressions.rs}`, `crates/rudis-rtc/src/video.rs:468`, `crates/rudis-ui/tests/{call_settings.rs,stage2_screenshare_ui.rs}`, `crates/rudis-headless/src/{lib.rs:740,stage2_scenes.rs}`, `crates/rudis-server/tests/{e2e_core_server.rs,e2e_rtc_call.rs}` (`e2e_core_server.rs:268,304,324,1049,1743`, `e2e_rtc_call.rs:438,452`)
 
 **Interfaces:**
-- Consumes: `rudis_draw::YuvColorSpace` (или собственный `rudis_core::traits::VideoColorSpace` — без зависимости `rudis-core` от `rudis-draw`! Использовать `rudis_core::traits::VideoColorSpace { Bt601Limited, Bt709Limited, Bt601Full, Bt709Full }`).
+- Consumes: `rudis_core::traits::VideoColorSpace { Bt601Limited, Bt709Limited, Bt601Full, Bt709Full }`.
 - Produces:
   - `YuvI420Frame { pub width: u32, pub height: u32, pub y: Arc<[u8]>, pub u: Arc<[u8]>, pub v: Arc<[u8]>, pub color_space: VideoColorSpace }`
-  - `UiVideoFrame { pub slot: VideoSlot, pub version: u64, pub width: u32, pub height: u32, pub premul_rgba: Arc<[u8]>, pub yuv_i420: Option<Arc<YuvI420Frame>>, pub mirror: bool }`
+  - `UiVideoFrame { pub slot: VideoSlot, pub version: u64, pub width: u32, pub height: u32, pub premul_rgba: Arc<[u8]>, pub yuv_i420: Option<Arc<YuvI420Frame>>, pub rotation_deg: u16, pub mirror: bool }`
   - `CoreRuntimeConfig::for_android(device_label: String, default_server_url: Option<String>, os_version: String) -> Self` (лимиты: `decoded_images = 16 MiB`, `gif_compact = 16 MiB`, `gif_animated = 16 MiB`, `avatar_images = 8 MiB`, `max_decoded_image_dim = Some(1600)`, `target_platform = "android-aarch64"`, `NoopUpdateInstaller`)
   - `CoreRuntime::subscribe_snapshots(&self) -> watch::Receiver<Arc<AppStateSnapshot>>`, `snapshot_if_changed(&self, last_rev: &mut u64) -> Option<Arc<AppStateSnapshot>>`
   - `SecretStoreError::Corrupted(String)`
@@ -182,7 +181,8 @@
   - `test_select_devices_switches_active_camera_and_rolls_back_on_error`: при активном звонке с `camera_on == true` `SelectDevices { camera: Some("back") }` вызывает `media.set_camera_enabled(true, Some("back"))`; при ошибке откатывает `selected_camera` и ставит `status_banner`.
   - `test_audio_output_switched_event_updates_snapshot`: `MediaEvent::AudioOutputSwitched(Some("bluetooth"))` отражается в `snapshot.active_audio_output`.
   - `test_for_android_config_limits`: проверяет все 4 лимита кэшей (16/16/16/8 MiB), `max_decoded_image_dim == Some(1600)` и `target_platform == "android-aarch64"`.
-  - `test_state_storage_default_exists_and_resolve_path`: проверка default-реализаций на `MemoryStateStorage`.
+  - `test_state_storage_default_exists_and_resolve_path`: проверка default-реализаций на `InMemoryStorage` (`traits.rs:1499`).
+  - `test_select_devices_camera_outside_call_or_camera_off_does_not_enable_camera`: негативный кейс — при `camera_on == false` или вне звонка `SelectDevices` обновляет `settings.selected_camera`, но не вызывает `media.set_camera_enabled`.
 
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --lib`
@@ -191,11 +191,11 @@
   - Однократное чтение секрета: `CoreRuntime::with_config` вызывает `AppState::load_stored_session_result(&*secret_store)` ровно один раз и передаёт `Result<Option<StoredSession>, SecretStoreError>` в `CoreWorker` (убрать повторные вызовы в `restore_stored_session` и `run_startup_sequence`).
   - Негативный кейс: `SelectDevices` при `camera_on == false` или вне звонка обновляет `settings.selected_camera`, но не включает камеру в `MediaEngine`.
 
-- [ ] **Step 4: Запустить узкие тесты и компиляцию затронутых крейтов**
-  - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core -p rudis-rtc && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check -p rudis-server --tests`
+- [ ] **Step 4: Запустить узкие тесты и проверку компиляции всего workspace**
+  - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core -p rudis-rtc && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check --workspace --all-targets`
 
 - [ ] **Step 5: Commit**
-  - `git add crates/rudis-core crates/rudis-rtc/src/video.rs crates/rudis-server/tests/e2e_core_server.rs crates/rudis-server/tests/e2e_rtc_call.rs && git commit -m "feat(core): add Android config, Arc snapshots, mirror/YUV video frame, and camera switching"`
+  - `git add crates/rudis-core crates/rudis-rtc crates/rudis-ui crates/rudis-headless crates/rudis-server && git commit -m "feat(core): add Android config, Arc snapshots, mirror/YUV video frame, and camera switching"`
 
 ---
 
@@ -207,9 +207,9 @@
 **Зависит от:** Task 3
 
 **Files:**
-- Modify: `crates/rudis-core/src/ws_sync.rs` (см. `rudis-core-map.md`, F18: хранить `JoinHandle<()>` внутри `WsSyncHandle`, добавить `pub fn abort(&self)`)
-- Modify: `crates/rudis-core/src/runtime.rs` (см. `rudis-core-map.md`, F3–F4: `app_in_background`, `is_suspended()`, сброс всех 7 дедлайнов, запрет перепланирования телеметрии в suspend, `SetAppForeground`, `NetworkChanged`, авто-suspend при завершении звонка в фоне, асинхронный FIFO-дренаж `retryable` outbox с `in_flight` guard и `session_epoch`)
-- Modify: `crates/rudis-core/src/runtime_update.rs` (см. `rudis-core-map.md`, F7: учёт `is_suspended()` и `cancel_background_startup_checks()`)
+- Modify: `crates/rudis-core/src/ws_sync.rs` (см. `rudis-core-map.md`, F18: хранить `Arc<tokio::task::AbortHandle>` внутри `WsSyncHandle` — сохраняя `#[derive(Clone)]` — и добавить `pub fn abort(&self)`)
+- Modify: `crates/rudis-core/src/store.rs` (см. `rudis-core-map.md`, F16: обработка `retryable` в `OutboxEntry` и очередь повторов)
+- Modify: `crates/rudis-core/src/runtime.rs` (см. `rudis-core-map.md`, F3–F4: `app_in_background`, `is_suspended()`, сброс всех 7 дедлайнов, запрет перепланирования телеметрии в suspend, `SetAppForeground`, `NetworkChanged`, авто-suspend при завершении звонка в фоне, вызов `diagnostics::set_os_version_override` из `config.os_version`, асинхронный FIFO-дренаж `retryable` outbox с `in_flight` guard и `session_epoch`)
 - Modify: `crates/rudis-core/src/telemetry.rs` (см. `rudis-core-map.md`, F17: ветка `target_os = "android" => "and_"` в `platform_screen_code!`)
 - Modify: `crates/rudis-core/src/diagnostics.rs` (см. `rudis-core-map.md`, F17: `set_os_version_override(version: String)` для передачи `Android 15 (API 35)`)
 - Create: `crates/rudis-core/tests/android_lifecycle.rs` (локальный in-process `axum` HTTP/WS harness + реальный `CoreRuntime`, без Postgres)
@@ -223,7 +223,7 @@
 
 - [ ] **Step 1: Написать интеграционные тесты в `crates/rudis-core/tests/android_lifecycle.rs` (in-process `axum` HTTP/WS)**
   - `test_suspend_aborts_ws_and_clears_all_seven_deadlines`: после `SetAppForeground(false)` вне звонка WS обрывается, `ws_state == Disconnected`, ни один из 7 таймеров не будит `CoreWorker` (и `telemetry_flush_deadline` не перепланируется).
-  - `test_suspend_deferred_during_call_then_auto_suspends_on_leave`: при активном звонке `SetAppForeground(false)` НЕ рвёт WS; после `LeaveCall` / `CallEnded` в фоне WS и таймеры автоматически останавливаются.
+  - `test_suspend_deferred_during_call_then_auto_suspends_on_leave_or_incoming_timeout`: при активном или входящем звонке `SetAppForeground(false)` НЕ рвёт WS; после `LeaveCall` / `CallEnded` или истечения `incoming_ring_deadline` (`on_incoming_timeout`) в фоне WS и все 7 таймеров автоматически останавливаются, а `snapshot.is_suspended` становится `true`.
   - `test_network_changed_noop_when_suspended_or_logged_out`: негативный кейс — `NetworkChanged { force_reconnect: true }` при `is_suspended()` и на экране `Auth` не создаёт WS-подключений.
   - `test_foreground_resume_and_network_changed_catchup`: при `SetAppForeground(true)` (только при `Authenticated`) и `NetworkChanged` выполняется реконнект со сбросом backoff и catch-up пропущенных сообщений по курсору.
   - `test_outbox_async_fifo_drain_retryable_only_with_session_epoch`: 5xx/сетевая ошибка помечается `retryable = true` и дренируется в FIFO при `WS Connected` / `SetAppForeground(true)` без блокировки `CoreWorker`; 4xx помечается `retryable = false` и не повторяется; смена `session_epoch` (`Logout`) отбрасывает in-flight результат.
@@ -234,7 +234,7 @@
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --test android_lifecycle`
 
 - [ ] **Step 3: Реализовать suspend, `WsSyncHandle::abort()`, outbox-дренаж, `telemetry`/`diagnostics`**
-  - При переходе в `is_suspended() == true` предварительно сбрасывать накопленную телеметрию на диск (один раз, без повторного перепланирования) и сбрасывать все 7 дедлайнов `runtime.rs:689-701`.
+  - При переходе в `is_suspended() == true` предварительно сбрасывать накопленную телеметрию на диск (один раз, без повторного перепланирования `telemetry_flush_deadline` и `peer_telemetry_retry_deadline`), сбрасывать все 7 дедлайнов `runtime.rs:689-701` и публиковать `snapshot.is_suspended = true`.
 
 - [ ] **Step 4: Запустить тесты**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --test android_lifecycle && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --lib`
@@ -246,16 +246,18 @@
 
 ### Task 5: `rudis-core` — потоковые вложения, даунскейл фото ≤1600 px, `TrimMemory`, `ClearMediaCache` и быстрый `Logout` (3 с)
 
-**Объём:** результатов 3 · тестов 7 · вход ~42k · дифф ~520 строк
-**Агенты:** implementer `ds-low-agentic` · reviewer `ds-high — high: task review concurrency streaming attachments logout`
+**Объём:** результатов 3 · тестов 7 · вход ~46k · дифф ~620 строк
+**Агенты:** implementer `ds-low` · reviewer `ds-high — high: task review concurrency streaming attachments logout`
 **Снимки:** нет
 **Зависит от:** Task 4
 
 **Files:**
-- Modify: `crates/rudis-core/Cargo.toml` (добавить `tokio-util = { workspace = true }` для `ReaderStream`)
-- Modify: `crates/rudis-core/src/http_client.rs` (см. `rudis-core-map.md`, F19: добавить `upload_attachment_from_path` через `tokio::fs::File` + `ReaderStream` + `Part::stream_with_length` с переоткрытием на 401-ретрае; добавить `download_attachment_to_writer` / потоковую запись в файл без `Vec<u8>`)
-- Modify: `crates/rudis-core/src/store.rs` (см. `rudis-core-map.md`, F8–F9, F16: настраиваемые лимиты `DecodedImageLru` / `AvatarImageCache` / `gif_previews`, `decode_image_background` с `max_decoded_image_dim: Option<u32>`, fallback первого кадра GIF / `AttachmentLoadState::Failed`, `AttachmentCache::clear` + `total_bytes()`, `AttachmentCache::has_cached`, `TrimMemory` очистка)
-- Modify: `crates/rudis-core/src/runtime.rs` (см. `rudis-core-map.md`, F5–F6: фоновые `tokio::spawn` для `UploadAttachmentFromPath` и `DownloadAttachment` с `session_epoch`, `ClearMediaCache` через `spawn_blocking` + `media_cache_bytes`, `TrimMemory`, `Logout` с `tokio::time::timeout(3s)` на `http.leave_call` и весь `http.logout()` + `spawn_blocking` для `AttachmentCache::clear()`)
+- Modify: `crates/rudis-core/Cargo.toml` (добавить `tokio-util = { workspace = true }` — фича `io` включает `tokio_util::io::ReaderStream`)
+- Modify: `crates/rudis-media/src/{lib.rs,raster.rs}` (добавить публичные `decode_image_premul_scaled(bytes, max_dim)` и `decode_image_first_frame_premul_scaled(bytes, max_dim)` поверх `downscale_rgba_box`)
+- Modify: `crates/rudis-core/src/http_client.rs` (см. `rudis-core-map.md`, F19: добавить `send_authed_raw_async` для 401-ретрая поверх `refresh_single_flight`, `upload_attachment_from_path` через `tokio::fs::File` + `ReaderStream` + `Part::stream_with_length`, и потоковую запись `download_attachment_to_path` без `Vec<u8>`)
+- Modify: `crates/rudis-core/src/store.rs` (см. `rudis-core-map.md`, F8–F9: настраиваемые лимиты `DecodedImageLru` / `AvatarImageCache`, `decode_image_background` с `max_decoded_image_dim: Option<u32>`, fallback первого кадра GIF / `AttachmentLoadState::Failed`, `AttachmentCache::{clear, total_bytes, has_cached, commit_streamed_file}` с fallback на `storage.write_file` при `resolve_path() == None`, `TrimMemory` очистка с учётом `pinned_image_ids`/`pinned_avatar_ids`)
+- Modify: `crates/rudis-core/src/picker_cache.rs` (`MAX_GIF_COMPACT_BYTES` / `MAX_GIF_ANIMATED_BYTES` конфигурируемые + эвикция по `TrimMemory`) и `crates/rudis-core/src/runtime_picker.rs:760` (обновление вызова `decode_image_background`)
+- Modify: `crates/rudis-core/src/call_fsm.rs:1251` и `crates/rudis-core/src/runtime.rs` (фоновые `tokio::spawn` для `UploadAttachmentFromPath` и `DownloadAttachment` с `session_epoch`, `ClearMediaCache` через `spawn_blocking` + `media_cache_bytes`, `TrimMemory`; в `Logout` — единый общий бюджет `tokio::time::timeout(Duration::from_secs(3), ...)` на сетевой хвост `http.leave_call` + flush телеметрии + `http.logout()`, и извлечение `AttachmentCache` из `AppState` с очисткой через `spawn_blocking` в обеих ветках `http.is_some()` и `http.is_none()`)
 - Create: `crates/rudis-core/tests/android_streaming_cache.rs` (in-process `axum` harness)
 
 **Interfaces:**
@@ -272,7 +274,7 @@
   - `test_decode_image_downscales_over_1600px_and_gif_fallback`: PNG `4000×3000` даунскейлится до ≤ 1600 px по длинной стороне и помещается в 16 MiB `DecodedImageLru`, при этом на диске в `AttachmentCache` лежит оригинал; слишком большой многокадровый GIF откатывается на 1-й кадр или `AttachmentLoadState::Failed` (никогда не «пустой `Ready`»).
   - `test_trim_memory_moderate_and_critical_preserves_pinned`: `Moderate` и `Critical` освобождают незакреплённые записи, оставляя `pinned_image_ids` и `pinned_avatar_ids`.
   - `test_clear_media_cache_updates_bytes_counter`: `ClearMediaCache` очищает дисковый кэш в `spawn_blocking` и обнуляет `snapshot.media_cache_bytes`.
-  - `test_logout_during_call_with_hanging_server_completes_within_4s`: `axum` держит `/calls/leave` и `/auth/logout` 15 с; `Logout` завершается за < 4 с (таймауты по 3 с), очищает локальную сессию и кэш.
+  - `test_logout_during_call_with_hanging_server_completes_within_5s`: `axum` держит `/calls/leave`, `/telemetry` и `/auth/logout` 15 с; `Logout` завершается за < 5 с (единый 3 с бюджет сетевого хвоста), очищает локальную сессию и кэш в `spawn_blocking`.
 
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --test android_streaming_cache`
@@ -284,7 +286,7 @@
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-core --test android_streaming_cache`
 
 - [ ] **Step 5: Commit**
-  - `git add crates/rudis-core && git commit -m "feat(core): add streaming attachments, image downscale, TrimMemory, and bounded Logout"`
+  - `git add crates/rudis-core crates/rudis-media && git commit -m "feat(core): add streaming attachments, image downscale, TrimMemory, and bounded Logout"`
 
 ---
 
@@ -296,22 +298,23 @@
 **Зависит от:** Task 2, Task 3
 
 **Files:**
-- Modify: `crates/rudis-text/src/text/emoji_raster.rs` (см. карту `rudis-media-ui-map.md`, п. 10: явно `#[cfg(target_os = "android")]` → пустой `Vec::new()` в `system_emoji_candidates()`, убедиться что `BitmapEmojiRaster::bundled_only()` не трогает `/system/fonts/NotoColorEmoji.ttf`)
-- Modify: `crates/rudis-ui/src/avatar_cache.rs` (см. `rudis-media-ui-map.md`, п. 13: добавить `pub fn reset_gpu(&mut self)` — очищает `textures` и `pending_frees`, не трогая `requested` и `pending_commands`)
-- Modify: `crates/rudis-ui/src/call_panel_overlay.rs` (см. `rudis-media-ui-map.md`, п. 12: добавить `pub fn reset_gpu(&mut self)` в `VideoTexturePool`; поддержать в `bind_frame` / `render_participant_tile` загрузку `frame.yuv_i420` через `DrawList::upload_yuv_i420` + `DrawList::yuv_image` и инверсию `[u0, u1] → [u1, u0]` при `frame.mirror == true`)
+- Modify: `crates/rudis-text/src/text/emoji_raster.rs` (см. `rudis-media-ui-map.md`, п. 10: ветка `not(any(linux, macos, windows))` на `:335` уже возвращает пустой `Vec::new()` на Android — добавить комментарий и тест, подтверждающий что `BitmapEmojiRaster::bundled_only()` не трогает `/system/fonts/NotoColorEmoji.ttf`)
+- Modify: `crates/rudis-ui/src/avatar_cache.rs` (см. `rudis-media-ui-map.md`, п. 13: добавить `pub fn reset_gpu(&mut self)` — очищает `textures` и `pending_frees` без GL-вызовов, сохраняя `requested` и `pending_commands`, т.к. декодированные байты уже лежат в `snapshot.avatar_images`)
+- Modify: `crates/rudis-ui/src/call_panel_overlay.rs` (см. `rudis-media-ui-map.md`, п. 12: сделать `cover_uv` `pub(crate)`; добавить `pub fn reset_gpu(&mut self)` в `VideoTexturePool`; добавить `draw_frame(&mut self, list, rect, frame, cover: bool, radius, alpha)` с конверсией `VideoColorSpace → YuvColorSpace`, `DrawList::upload_yuv_i420`/`yuv_image`/`image_rotated`, поддержкой `frame.rotation_deg` (`0|90|180|270`): при `90`/`270` менять местами `w`/`h` целевого `rect` вокруг его центра, вычислять `cover_uv(rect.h, rect.w, frame.width as f32, frame.height as f32)` (а при `0`/`180` — `cover_uv(rect.w, rect.h, frame.width as f32, frame.height as f32)`; при `cover == false` — `[0.0, 0.0, 1.0, 1.0]`), передавать `angle_rad = (frame.rotation_deg as f32).to_radians()` и при `frame.mirror == true` инвертировать **`[v0, v1] → [v1, v0]`** (а `[u0, u1] → [u1, u0]` — только при `0`/`180`), и использовать `draw_frame` в `render_participant_tile`)
 
 **Interfaces:**
-- Consumes: `UiVideoFrame { mirror, yuv_i420 }` (Task 3), `DrawList::{upload_yuv_i420, yuv_image}` (Task 2).
+- Consumes: `UiVideoFrame { rotation_deg, mirror, yuv_i420 }` (Task 3), `DrawList::{upload_yuv_i420, yuv_image, image_rotated}` (Task 2).
 - Produces:
   - `AvatarTextureCache::reset_gpu(&mut self)`
   - `VideoTexturePool::reset_gpu(&mut self)`
-  - `VideoTexturePool::draw_frame(&mut self, list: &mut DrawList, rect: Rect, frame: &UiVideoFrame, uv: [f32; 4], radius: f32, alpha: f32)` (единый хелпер для десктопа и `mobile/`, поддерживающий и RGBA, и I420, и `frame.mirror`).
+  - `VideoTexturePool::draw_frame(&mut self, list: &mut DrawList, rect: Rect, frame: &UiVideoFrame, cover: bool, radius: f32, alpha: f32)` (единый хелпер для десктопа и `mobile/`, поддерживающий RGBA, I420, `cover_uv` с учётом `rotation_deg`, GPU-поворот и корректное зеркалирование `frame.mirror`).
 
 - [ ] **Step 1: Написать unit-тесты в `avatar_cache.rs`, `call_panel_overlay.rs`, `emoji_raster.rs`**
   - `test_avatar_cache_reset_gpu_clears_textures_and_pending_frees_keeps_requested`.
   - `test_video_pool_reset_gpu_forces_reupload_on_same_version`: после `reset_gpu()` тот же `UiVideoFrame` с неизменным `version` снова эмитит `UploadTexture` / `UploadYuvI420`.
-  - `test_video_pool_draw_frame_yuv_and_mirror`: при `frame.yuv_i420.is_some()` эмитит `UploadYuvI420` + `QuadKind::YuvI420`, а при `frame.mirror == true` меняет `u0` и `u1` местами.
-  - `test_video_pool_draw_frame_rgba_fallback`: при `yuv_i420 == None` работает существующий RGBA-путь.
+  - `test_video_pool_draw_frame_yuv_and_mirror`: при `frame.yuv_i420.is_some()` эмитит `UploadYuvI420` + `QuadKind::YuvI420`, а при `rotation_deg = 0` и `frame.mirror == true` меняет `u0` и `u1` местами.
+  - `test_video_pool_draw_frame_rotation_90_270_with_mirror`: при `rotation_deg = 90` и `270` проверяет центрированный swap `(rect.h, rect.w)`, `angle_rad == FRAC_PI_2` / `3.0 * FRAC_PI_2` (с допуском float), корректный `cover_uv(rect.h, rect.w, frame.width as f32, frame.height as f32)` под повёрнутые стороны и инверсию `[v0, v1] → [v1, v0]` при `frame.mirror == true` (не `u`!).
+  - `test_video_pool_draw_frame_rgba_fallback`: при `yuv_i420 == None` работает существующий RGBA-путь (включая `image_rotated` при `rotation_deg != 0`).
   - `test_bundled_only_emoji_raster_skips_system_candidates`.
 
 - [ ] **Step 2: Проверить красный прогон**
@@ -341,19 +344,16 @@
 - Create: `crates/rudis-ui/src/mobile/window.rs` (перенос `/home/reyan/projects/rlaude/crates/app-ui/src/window.rs`: виртуализированная лента `Window<I>` в окне `[y0 - 2*vh, y1 + 2*vh]` + `pin = vh`, сохранение `height_px: u32`)
 - Create: `crates/rudis-ui/src/mobile/stack.rs` (`ScreenId`: `Auth`, `Chats`, `Chat(Uuid)`, `Call`, `Settings`, `MediaViewer`; оверлеи `Scrim`, `BottomSheet` с мёртвой зоной 400 мс, `ContextMenu`, `Toast`; обработка `Back`)
 - Create: `crates/rudis-ui/src/mobile/ime.rs` (`ImeFieldSpec`, `ImeLayer`, layer-scoped владение `EditText`, стабильный набор `Auth` с `AutofillHint`, фиксация `last_ime_height_px` 320 dp, подъём пикера над IME при фокусе его поля поиска)
-- Create: `crates/rudis-ui/src/mobile/mod.rs` (`MobileUi`, `MobileOutput`, `MobileOrientation { Portrait, LandscapeAllowed }`, `ShellEffect`, `MobileInsets`, единый `on_gpu_lost(&mut self, text: &mut TextSystem)`, диспетчер с заглушками экранов для Tasks 8–10)
+- Create: `crates/rudis-ui/src/mobile/mod.rs` (`MobileUi`, `ImageTextureCache` LRU ≤ 16 МБ GPU для вложений/GIF `THUMB_PX = 480` / `VIEWER_PX = 1600` с `flush_pending_frees` и `reset_gpu()`, `MobileOutput`, `MobileOrientation { Portrait, LandscapeAllowed }`, закрытый enum `ShellEffect { RequestCallJoin { chat_id, with_video, accept_call_id }, RequestCameraEnable, OpenPhotoPicker, OpenFilePicker, OpenAvatarPicker, SaveToDownloads { local_path, filename, mime }, CopyToClipboard(String) }`, `MobileInsets`, единый `on_gpu_lost(&mut self, text: &mut TextSystem, avatars: &mut AvatarTextureCache, videos: &mut VideoTexturePool)` сбрасывающий `ImageTextureCache` + `AvatarTextureCache` + `VideoTexturePool` + `TextSystem::reset_atlas()`, диспетчер с заглушками экранов для Tasks 8–10)
 - Modify: `crates/rudis-ui/src/lib.rs` (добавить `pub mod mobile;`)
 
 **Interfaces:**
 - Consumes: `Arc<AppStateSnapshot>`, `CoreCommand`, `AvatarTextureCache`, `VideoTexturePool`, `TextSystem`, `DrawList`.
 - Produces:
-  - `MobileUi::new() -> Self`
-  - `MobileUi::frame(&mut self, ctx: &mut MobileFrameCtx) -> MobileOutput` (возвращает `commands: Vec<CoreCommand>`, `shell_effects: Vec<ShellEffect>`, `ime_fields: Vec<ImeFieldSpec>`, `next_frame_ms: Option<u32>` — `None` в покое = 0 FPS, `Some(33)` для спиннеров, `Some(0)` при fling/видео, `orientation: MobileOrientation`)
-  - `MobileUi::on_touch(&mut self, event: TouchInput)`
-  - `MobileUi::on_insets(&mut self, insets: MobileInsets)`
-  - `MobileUi::on_ime_text(&mut self, field_id: u32, text: String, action_submit: bool)`
-  - `MobileUi::on_back(&mut self) -> bool` (false = свернуть/выйти из Activity)
-  - `MobileUi::on_gpu_lost(&mut self, text: &mut TextSystem)`.
+  - `TouchInput { pub action: TouchAction, pub pointer_id: i32, pub x: f32, pub y: f32, pub time_nanos: u64 }`
+  - `MobileFrameCtx<'a> { pub snapshot: &'a AppStateSnapshot, pub video_frames: &'a [UiVideoFrame], pub list: &'a mut DrawList, pub text: &'a mut TextSystem, pub avatars: &'a mut AvatarTextureCache, pub videos: &'a mut VideoTexturePool, pub viewport_px: (u32, u32), pub scale: f32, pub frame_time_nanos: u64 }`
+  - `MobileOutput { pub commands: Vec<CoreCommand>, pub shell_effects: Vec<ShellEffect>, pub ime_fields: Vec<ImeFieldSpec>, pub next_frame_ms: Option<u32>, pub orientation: MobileOrientation }` (`next_frame_ms == None` в покое = 0 FPS, `Some(33)` для спиннеров, `Some(0)` при fling/видео)
+  - `MobileUi::{new, frame, on_touch, on_insets, on_ime_text, on_back, on_gpu_lost, pinned_image_ids, pinned_avatar_ids}`.
 
 - [ ] **Step 1: Написать unit-тесты в `gesture.rs`, `window.rs`, `stack.rs`, `ime.rs`**
   - `test_velocity_tracker_zeroes_after_40ms_pause` и `test_overscroller_monotonic_deceleration_integer_px`.
@@ -391,7 +391,7 @@
 - Modify: `crates/rudis-ui/src/mobile/mod.rs` (подключить `auth` и `chats` вместо заглушек)
 
 **Interfaces:**
-- Consumes: `MobileUi`, `NavStack`, `ImeFieldSpec`, `active_group_banner_summary`, `draw_user_avatar`, `rudis_draw::palette` (`BG_PANEL`, `BTN_NEUTRAL`), `docs/superpowers/specs/assets/stage3-android/01-auth.png`, `02-chats.png`.
+- Consumes: `MobileUi`, `NavStack`, `ImeFieldSpec`, `active_group_banner_summary`, `draw_user_avatar`, `rudis_draw::palette` (`BG_PANEL`, `BTN_NEUTRAL`), `docs/superpowers/specs/assets/stage3-android/06-auth-login.png`, `01-chats-list.png`.
 - Produces: готовые экраны `Auth` и `Chats` (O1, без нижней панели вкладок) + шторка «Новое ЛС / Новая группа».
 
 - [ ] **Step 1: Написать тесты в `mobile/auth.rs` и `mobile/chats.rs`**
@@ -405,7 +405,7 @@
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-ui --lib mobile`
 
-- [ ] **Step 3: Реализовать `auth.rs` и `chats.rs` строго по O1-макетам (`01-auth.png`, `02-chats.png`)**
+- [ ] **Step 3: Реализовать `auth.rs` и `chats.rs` строго по O1-макетам (`06-auth-login.png`, `01-chats-list.png`)**
   - Все действия запуска/принятия звонка («Войти», «Принять») эмитят `ShellEffect::RequestCallJoin { .. }` для pre-flight проверки разрешений `RECORD_AUDIO`/`CAMERA` до отправки `CoreCommand`.
 
 - [ ] **Step 4: Запустить тесты**
@@ -421,7 +421,7 @@
 **Объём:** результатов 3 · тестов 7 · вход ~36k · дифф ~900 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
 **Снимки:** `chat_feed_composer`, `picker_gifs_stickers_emoji`, `media_viewer_zoom`, `chat_search_sheet`
-**Зависит от:** Task 7
+**Зависит от:** Task 5, Task 7
 
 **Files:**
 - Create: `crates/rudis-ui/src/mobile/chat.rs` (лента сообщений в `Window<I>`, composer, reply bar, «↓ Вниз», typing, шторка «Участники и поиск по чату»)
@@ -430,7 +430,7 @@
 - Modify: `crates/rudis-ui/src/mobile/mod.rs` (подключить `chat`, `picker`, `media_viewer`)
 
 **Interfaces:**
-- Consumes: `Window<I>`, `parse_message_blocks`, `is_message_grouped`, `EMOJI_CATALOG`, `docs/superpowers/specs/assets/stage3-android/03-chat.png`, `04-picker.png`.
+- Consumes: `Window<I>`, `parse_message_blocks`, `is_message_grouped`, `EMOJI_CATALOG`, `docs/superpowers/specs/assets/stage3-android/02-chat-feed.png`, `03-chat-ime-gif.png`.
 - Produces: экраны `Chat`, `GifEmojiPicker`, `MediaViewer`, шторка «Участники / Поиск по чату».
 
 - [ ] **Step 1: Написать тесты в `chat.rs`, `picker.rs`, `media_viewer.rs`**
@@ -445,7 +445,7 @@
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-ui --lib mobile`
 
-- [ ] **Step 3: Реализовать `chat.rs`, `picker.rs`, `media_viewer.rs` по макетам `03-chat.png`, `04-picker.png`**
+- [ ] **Step 3: Реализовать `chat.rs`, `picker.rs`, `media_viewer.rs` по макетам `02-chat-feed.png`, `03-chat-ime-gif.png`**
   - Сохранять `pinned_image_ids` и `pinned_avatar_ids` видимого окна ленты для передачи в `CoreCommand::TrimMemory`.
 
 - [ ] **Step 4: Запустить тесты**
@@ -460,7 +460,7 @@
 **Объём:** результатов 2 · тестов 6 · вход ~34k · дифф ~820 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
 **Снимки:** `call_live_grid`, `call_live_fullscreen_landscape`, `call_more_sheet`, `settings_o1`
-**Зависит от:** Task 6, Task 7
+**Зависит от:** Task 5, Task 6, Task 7
 
 **Files:**
 - Create: `crates/rudis-ui/src/mobile/call.rs` (OLED `#1F2129`, шапка `↓` / чат / `● MM:SS · N мс` / аудиовыход / смена камеры, карточка `● LIVE · Экран <Имя>` + полноэкранный режим с pinch-to-zoom и `MobileOrientation::LandscapeAllowed`, сетка участников с `VideoTexturePool::draw_frame` для RGBA/I420+`mirror`, док 6 кнопок, шторка `⋯` с громкостью и разбивкой `Вы → сервер · Участник → сервер`)
@@ -468,7 +468,7 @@
 - Modify: `crates/rudis-ui/src/mobile/mod.rs` (подключить `call` и `settings`)
 
 **Interfaces:**
-- Consumes: `VideoTexturePool::draw_frame`, `route_ping_ms`, `format_route_breakdown_line`, `format_self_rtt_line`, `MobileOrientation`, `docs/superpowers/specs/assets/stage3-android/05-call.png`, `06-settings.png`.
+- Consumes: `VideoTexturePool::draw_frame`, `route_ping_ms`, `format_route_breakdown_line`, `format_self_rtt_line`, `MobileOrientation`, `docs/superpowers/specs/assets/stage3-android/04-voice-video-call.png`, `05-settings-profile.png`.
 - Produces: готовые экраны `Call` (включая `O2` landscape для полноэкранного `LIVE`/видео) и `Settings`.
 
 - [ ] **Step 1: Написать тесты в `call.rs` и `settings.rs`**
@@ -482,7 +482,7 @@
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-ui --lib mobile`
 
-- [ ] **Step 3: Реализовать `call.rs` и `settings.rs` по макетам `05-call.png`, `06-settings.png`**
+- [ ] **Step 3: Реализовать `call.rs` и `settings.rs` по макетам `04-voice-video-call.png`, `05-settings-profile.png`**
   - В `call.rs` на полноэкранном просмотре `LIVE` или видео-участника выставлять `MobileOutput::orientation = MobileOrientation::LandscapeAllowed`, на всех остальных экранах — `Portrait`.
 
 - [ ] **Step 4: Запустить тесты**
@@ -503,15 +503,15 @@
 **Зависит от:** Task 1, Task 3, Task 4, Task 5
 
 **Files:**
-- Modify: `Cargo.toml` (добавить `crates/rudis-android` в `workspace.members` и `jni = "0.21"` в `workspace.dependencies`)
-- Create: `crates/rudis-android/Cargo.toml` (`crate-type = ["cdylib", "rlib"]`; `jni` и `libc` только под `target_os = "android"` или `jni` общий, чистая логика компилируется на Linux для `cargo test`)
-- Create: `crates/rudis-android/src/storage.rs` (`AndroidStateStorage` с атомарным temp+rename и `resolve_path`, `AndroidSecretStore` через трейт-мост с `SecretStoreError::Corrupted`)
-- Create: `crates/rudis-android/src/media.rs` (`AndroidMediaEngine` с изоляцией `call_session_id: AtomicU64`, pre-join кэшем, полным автоматом `refresh_token` в `CONNECTED`/`RECONNECTING`/`DISCONNECTED`, переключением камеры `set_camera_enabled(true, dev)` при смене `"front"`/`"back"`, каноническими `DeviceId`, ping-pong видеослотами `YuvI420Frame`/RGBA с ресайклом `Arc<[u8]>`, `AudioPipelineState` поверх `rudis_denoise::FeEngineSlot` + `VoiceGate` + атомик `desired_webrtc_ns`)
-- Create: `crates/rudis-android/src/protocol.rs` (парсер UTF-8 `byte[]` JNI-событий, валидация границ видео/аудио буферов `1 <= w,h <= 1920`, `frames <= 4800`, валидация UUID `participant.identity`)
-- Create: `crates/rudis-android/src/lib.rs` (`RudisCoreHost` в `OnceLock`, `AndroidNotificationSink`, публичные модули)
+- Modify: `Cargo.toml`, `Cargo.lock` (добавить `crates/rudis-android` в `workspace.members` и `jni = "0.21"` в `workspace.dependencies`)
+- Create: `crates/rudis-android/Cargo.toml` (`crate-type = ["cdylib", "rlib"]`; сразу объявить все зависимости для Tasks 11–12: `rudis-core`, `rudis-denoise`, `rudis-draw`, `rudis-gl`, `rudis-text`, `rudis-ui`, `rustls`, `serde`, `serde_json`, `uuid`, `tokio`, плюс `jni`/`libc` для `target_os = "android"`)
+- Create: `crates/rudis-android/src/storage.rs` (`AndroidStateStorage` с атомарным temp+rename и `resolve_path`, трейт `KeystoreBridge: Send + Sync` и `AndroidSecretStore` с `SecretStoreError::Corrupted`)
+- Create: `crates/rudis-android/src/media.rs` (`trait CallMediaBridge: Send + Sync` для вызовов Rust → Kotlin: `join_room`, `refresh_token`, `leave_room`, `set_camera_enabled`/`switch_camera`, `set_audio_output`, `set_playout_volumes`, `list_audio_outputs`; `AndroidMediaEngine` с изоляцией `call_session_id: AtomicU64`, pre-join кэшем, полным автоматом `refresh_token` в `CONNECTED`/`RECONNECTING`/`DISCONNECTED`, переключением камеры `set_camera_enabled(true, dev)` при смене `"front"`/`"back"`, каноническими `DeviceId`, ping-pong видеослотами `YuvI420Frame`/RGBA с `rotation_deg` + `mirror` и ресайклом `Arc<[u8]>`; `AudioPipelineState` поверх `rudis_denoise::{FE_SLOT, VoiceGate, SmoothGateEnvelope, PeakLimiter, soft_clip}` + атомик `desired_webrtc_ns`: `on_audio_process_frame` выполняется **всегда** на любых `sampleRate`/`channels`/`bands` — mute/deafen zeroing, mono downmix, `VoiceGate`, `SmoothGateEnvelope`, `input_gain` + `PeakLimiter`, `LocalMicLevel` (при смене `sample_rate` переинициализировать stack-структуры `PeakLimiter::new(sample_rate)` и `SmoothGateEnvelope::new(sample_rate)` без heap-аллокаций) — а `48000 Hz` + проверенный PCM-формат гейтит **только** шаг `FastEnhancer`)
+- Create: `crates/rudis-android/src/protocol.rs` (парсер UTF-8 `byte[]` JNI-событий для `nativeHostEvent` и `nativeActivityEvent`, валидация границ RGBA `len == w*h*4` и YUV `len == w*h + 2*ceil(w/2)*ceil(h/2)`, `1 <= w,h <= 1920`, `rotation_deg ∈ {0,90,180,270}`, валидация аудиобуфера: `1 <= frames <= 4800`, `1 <= channels <= 2`, `1 <= bands <= 3` и `frames.checked_mul(channels)?.checked_mul(bands)?.checked_mul(sample_bytes) <= Some(cap)`, валидация UUID `participant.identity`)
+- Create: `crates/rudis-android/src/lib.rs` (`RudisCoreHost` в `OnceLock`, трейты `NotificationBridge: Send + Sync` и `HostShellBridge: Send + Sync` (`set_network_callback_active(bool)`, `clear_upload_cache()`), фоновая Tokio-задача на `subscribe_snapshots()` вызывающая `set_network_callback_active(!snap.is_suspended)` и `clear_upload_cache()` при любом переходе `auth_phase → LoggedOut` без участия `Activity`, `AndroidNotificationSink`, публичные модули)
 
 **Interfaces:**
-- Consumes: `rudis_core::{CoreRuntime, CoreRuntimeConfig, traits::*}`, `rudis_denoise::{FeEngineSlot, VoiceGate, GateMode}`.
+- Consumes: `rudis_core::{CoreRuntime, CoreRuntimeConfig, traits::*}`, `rudis_denoise::{FE_SLOT, VoiceGate, GateMode, SmoothGateEnvelope, GateEnvelopeTarget, PeakLimiter, soft_clip}`.
 - Produces:
   - `RudisCoreHost` (владеет `CoreRuntime`, `AndroidMediaEngine`, `AndroidStateStorage`, `AndroidSecretStore`, `AudioPipelineState`, `session_epoch: AtomicU64`)
   - `AndroidMediaEngine` (реализует `MediaEngine` + методы приёма коллбэков от Kotlin: `on_room_event`, `on_video_frame_yuv`, `on_video_frame_rgba`, `on_audio_process_frame`, `on_leave_ack`, `desired_webrtc_ns() -> bool`)
@@ -525,7 +525,7 @@
   - `test_media_engine_ignores_non_uuid_participant_identity_and_uses_canonical_devices`.
   - `test_audio_pipeline_non_blocking_try_lock_16khz_skip_and_5_slow_frames_fallback`: проверяет `desired_webrtc_ns` атомик и passthrough при занятом слоте.
   - `test_video_frame_yuv_buffer_validation_and_arc_recycle`: валидные I420-размеры сохраняют `YuvI420Frame` + `mirror`, при `strong_count == 1` буфер переиспользуется.
-  - `test_protocol_negative_inputs`: невалидный UTF-8, битый JSON, неизвестный тип события, `w = 0`, `w = 1921`, `len != w*h*4`, `frames = 4801` → чистая ошибка без паники.
+  - `test_protocol_negative_inputs`: невалидный UTF-8, битый JSON, неизвестный тип события, `w = 0`, `h = 0`, `w = 1921`, `len != w*h*4` (RGBA), `len != w*h + 2*ceil(w/2)*ceil(h/2)` (YUV), `frames = 0`, `frames = 4801` → чистая ошибка без паники.
 
 - [ ] **Step 2: Проверить красный прогон**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-android`
@@ -533,8 +533,8 @@
 - [ ] **Step 3: Реализовать `crates/rudis-android` (`storage.rs`, `media.rs`, `protocol.rs`, `lib.rs`)**
   - В `Cargo.toml` убедиться, что `make check` / `make clippy` / `make test` на Linux остаются зелёными.
 
-- [ ] **Step 4: Запустить тесты и clippy**
-  - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-android && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo clippy -p rudis-android --all-targets -- -D clippy::all`
+- [ ] **Step 4: Запустить тесты, clippy и проверку кросс-платформенной совместимости `rlib`**
+  - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-android && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo clippy -p rudis-android --all-targets -- -D clippy::all && flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo check --target x86_64-pc-windows-gnu -p rudis-android` (гарантирует отсутствие Unix-only импортов вне `#[cfg(target_os = "android")]` для `desktop-os` CI).
 
 - [ ] **Step 5: Commit**
   - `git add Cargo.toml Cargo.lock crates/rudis-android && git commit -m "feat(android): add rudis-android host core, media engine, storage, and JNI protocol"`
@@ -550,9 +550,9 @@
 
 **Files:**
 - Create: `crates/rudis-android/src/egl.rs` (перенос `/home/reyan/projects/rlaude/crates/app-android/src/egl.rs`: `dlopen` `libEGL.so`/`libGLESv2.so`/`libandroid.so`, `gl-prewarm` с `EGL_KHR_surfaceless_context` + `EGL_WINDOW_BIT` + `eglMakeCurrent(NO_SURFACE, NO_CONTEXT)`, синхронный fallback при `EGL_BAD_MATCH`, `eglSwapInterval(1)`)
-- Create: `crates/rudis-android/src/ui_session.rs` (`UiSession` с поколением `activityGen`, владеет `EglState`, `Option<GlExecutor>`, `TextSystem`, `MobileUi`, `AvatarTextureCache`, `VideoTexturePool`; `UiWaker` со слабой/атомарной привязкой к текущей `Activity`; `on_surface_destroyed` → `MobileUi::on_gpu_lost`)
-- Create: `crates/rudis-android/src/emoji.rs` (`AndroidEmojiRaster`: композиция `BitmapEmojiRaster::bundled_only()` + JNI-вызов `EmojiBridge.rasterize(cluster, sizePx) -> ByteArray` с premultiplied RGBA)
-- Create: `crates/rudis-android/src/jni_entry.rs` (`#[cfg(target_os = "android")]`, `#[unsafe(no_mangle)]` `JNI_OnLoad` с однократным `rustls::crypto::ring::default_provider().install_default()`, все 4 потоковых домена JNI: `nativeInitHost`, `nativePrewarm`, `nativeAttachActivity`/`nativeDetachActivity`, `nativeSurfaceCreated`/`Changed`/`Destroyed`, `nativeTouch`, `nativeFrame`, `nativeSetInsets`, `nativeEvent`, `nativeVideoFrameYuv`, `nativeVideoFrame`, `nativeAudioProcessFrame`, `nativeDesiredWebRtcNs`)
+- Create: `crates/rudis-android/src/ui_session.rs` (`UiSession` с поколением `activityGen`, владеет `EglState`, `Option<GlExecutor>`, `TextSystem`, `MobileUi`, `AvatarTextureCache`, `VideoTexturePool`; `UiWaker` со слабой/атомарной привязкой к текущей `Activity`; `on_surface_destroyed` → `self.mobile_ui.on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos)`)
+- Create: `crates/rudis-android/src/emoji.rs` (`AndroidEmojiRaster`: композиция `BitmapEmojiRaster::bundled_only()` + JNI-вызов `EmojiBridge.raster(cluster: String, sizePx: Int): ByteArray?` с 20-байтным заголовком `(w, h, baseline, advance_bits, elapsed_ns)` как в `rlaude/EmojiBridge.java:70-72`; `baseline/advance/elapsed` игнорируются, обязательна `w.checked_mul(h)?.checked_mul(4)` проверка от переполнения)
+- Create: `crates/rudis-android/src/jni_entry.rs` (`#[cfg(target_os = "android")]`, `#[unsafe(no_mangle)]` `JNI_OnLoad` с однократным `rustls::crypto::ring::default_provider().install_default()`; `nativeInitHost(app: JObject, filesDir, cacheDir, osVersion, systemFontPaths: JObjectArray)` сохраняет `JavaVM`, `GlobalRef` на `RudisApp` и классы мостов на UI-потоке — исключает `ClassNotFoundException` из Tokio — и передаёт `systemFontPaths` в `UiSession` → `SystemFallbackFonts::from_paths`; реализации `KeystoreBridge`/`NotificationBridge`/`CallMediaBridge`/`HostShellBridge`; точные JNI-сигнатуры с проверками на null-буфер/null-surface: `nativePrewarm()`, `nativeHostEvent(payloadUtf8)` (`Application`-scope, без `activityGen`), `nativeAttachActivity(activity, gen)`/`nativeDetachActivity(gen)`, `nativeSurfaceCreated(gen, surface)`/`Changed(gen, w, h, density)`/`Destroyed(gen)`, `nativeTouch(gen, action, pointerId, x, y, timeNanos)`, `nativeFrame(gen, frameTimeNanos) -> ByteArray` (UTF-8 JSON `{ next_frame_ms, orientation, ime_fields, shell_effects }`), `nativeSetInsets(gen, top, bottom, ime)`, `nativeActivityEvent(gen, payloadUtf8)`, `nativeVideoFrameYuv(sessionId, slotKind, peerUuid, w, h, rotationDeg, mirror, colorSpace, yuvDirectBuf)` (9 аргументов, один плотный `DirectByteBuffer`), `nativeVideoFrame(sessionId, slotKind, peerUuid, w, h, rotationDeg, mirror, rgbaDirectBuf)` (fallback), `nativeAudioProcessFrame(sessionId, pcmDirectBuf, frames, sampleRate, channels, bands)`, `nativeDesiredWebRtcNs()`)
 - Modify: `crates/rudis-android/src/lib.rs` (подключить `egl`, `ui_session`, `emoji`, `jni_entry`)
 
 **Interfaces:**
@@ -569,12 +569,12 @@
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-android`
 
 - [ ] **Step 3: Реализовать `egl.rs`, `ui_session.rs`, `emoji.rs`, `jni_entry.rs`**
-  - В `nativeAudioProcessFrame` (RT аудио-поток): строго zero-alloc, zero-JNI-вызовов, `DirectByteBuffer` указатель через `get_direct_buffer_address`/`capacity`, проверка границ `frames <= 4800 && frames * 2 <= cap`.
-  - В `nativeVideoFrameYuv`: чтение 3 плоскостей из `DirectByteBuffer` (или 3 `DirectByteBuffer`), копирование в ресайкленный ping-pong `Arc<[u8]>` слота + `UiWaker::wake()`.
+  - В `nativeAudioProcessFrame` (RT аудио-поток): строго zero-alloc, zero-JNI-вызовов, `DirectByteBuffer` указатель через `get_direct_buffer_address`/`capacity`, переполненчески-безопасная проверка границ `1 <= frames <= 4800`, `1 <= channels <= 2`, `1 <= bands <= 3` и `frames.checked_mul(channels)?.checked_mul(bands)?.checked_mul(sample_bytes) <= Some(cap)` (где `sample_bytes = 2` для `i16` или `4` для `f32` — согласованно с проверенным в Task 16 форматом `AudioProcessorInterface`).
+  - В `nativeVideoFrameYuv`: чтение 3 плоскостей из одного плотного `DirectByteBuffer`, копирование в ресайкленный ping-pong `Arc<[u8]>` слота + `UiWaker::wake()`.
 
 - [ ] **Step 4: Проверить сборку и тесты на Linux И кросс-компиляцию `aarch64-linux-android`**
   - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-android`
-  - Run: `flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 CC_aarch64_linux_android=/opt/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang AR_aarch64_linux_android=/opt/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/opt/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang cargo check --target aarch64-linux-android -p rudis-android`
+  - Run: `NDK="${ANDROID_SDK_ROOT:-/opt/android-sdk}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"; flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 CC_aarch64_linux_android="$NDK/aarch64-linux-android30-clang" AR_aarch64_linux_android="$NDK/llvm-ar" CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/aarch64-linux-android30-clang" cargo check --target aarch64-linux-android -p rudis-android`
   - Expected: `PASS` на Linux + чистый `cargo check --target aarch64-linux-android`.
 
 - [ ] **Step 5: Commit**
@@ -585,18 +585,19 @@
 ### Task 13: Android Gradle-каркас, `AndroidManifest.xml`, `proguard-rules.pro` и скрипт сборки `android/build.sh`
 
 **Объём:** результатов 2 · тестов 2 · вход ~24k · дифф ~420 строк
-**Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
+**Агенты:** implementer `ds-low` · reviewer `ds-low`
 **Снимки:** нет
 **Зависит от:** Task 12
 
 **Files:**
-- Create: `android/settings.gradle.kts`, `android/build.gradle.kts`, `android/app/build.gradle.kts` (`compileSdk = 35`, `minSdk = 30`, `targetSdk = 35`, `abiFilters += "arm64-v8a"`, `packaging { jniLibs { useLegacyPackaging = false } }`, `isMinifyEnabled = true`, `isShrinkResources = true`, зависимость `io.livekit:livekit-android:2.32.0`, `org.jetbrains.kotlinx:kotlinx-coroutines-android`, копирование `Inter-Regular.otf` в `assets/fonts/`)
+- Create: `android/settings.gradle.kts`, `android/build.gradle.kts`, `android/gradlew`, `android/gradle/wrapper/{gradle-wrapper.jar,gradle-wrapper.properties}` (генерация через системный `gradle wrapper`)
+- Create: `android/app/build.gradle.kts` (`compileSdk = 35`, `minSdk = 30`, `targetSdk = 35`, `abiFilters += "arm64-v8a"`, `packaging { jniLibs { useLegacyPackaging = false } }`, `isMinifyEnabled = true`, `isShrinkResources = true`, `signingConfig = signingConfigs.getByName("debug")` для локальной установки release APK по `adb`, `io.livekit:livekit-android:2.32.0`, `kotlinx-coroutines-android`, `testImplementation("junit:junit:4.13.2")`, копирование `crates/rudis-text/fonts/Inter-Regular.otf` в `assets/fonts/`)
 - Create: `android/app/proguard-rules.pro` (`-keep` для всех классов/методов `dev.rudis.app.*` с JNI-вызовами и `livekit.org.webrtc.**` / `io.livekit.android.**`)
-- Create: `android/app/src/main/AndroidManifest.xml` (`allowBackup="false"`, `dataExtractionRules` в `res/xml/data_extraction_rules.xml`, `extractNativeLibs="false"`, разрешения из §3.2, `MainActivity` с `configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"`, `CallForegroundService` с `foregroundServiceType="microphone|camera"` и `stopWithTask="false"`, `FilesProvider`)
-- Create: `android/build.sh` (единый скрипт сборки `librudis_android.so` с `-C link-arg=-Wl,-z,max-page-size=16384`, копирование в `jniLibs/arm64-v8a/`, `./gradlew :app:assembleRelease`, вывод размеров APK/`.so`, обязательная авто-проверка `readelf -l` `p_align == 0x4000` для всех `.so` внутри APK и `zipalign -c -P 16 -v 4`, self-check `--check-env`)
+- Create: `android/app/src/main/AndroidManifest.xml`, `android/app/src/main/res/xml/data_extraction_rules.xml`, `android/app/src/main/res/drawable/ic_call_notification.xml` (`allowBackup="false"`, `extractNativeLibs="false"`, разрешения из §3.2, `MainActivity` с `android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode"` для плавного поворота `O2` через `surfaceChanged`, `CallForegroundService` с `foregroundServiceType="microphone|camera"` и `stopWithTask="false"`)
+- Create: `android/build.sh` (единый скрипт сборки `librudis_android.so` с `-C link-arg=-Wl,-z,max-page-size=16384`, копирование в `jniLibs/arm64-v8a/`, `./gradlew :app:assembleRelease`, вывод размеров APK/`.so`, обязательная авто-проверка `readelf -l` `p_align == 0x4000` для всех `.so` внутри APK и `zipalign -c -P 16 -v 4`, флаги `--check-env` и `--rust-only`)
 
 **Interfaces:**
-- Consumes: `crates/rudis-android` (`librudis_android.so`), `crates/rudis-text/assets/fonts/Inter-Regular.otf`.
+- Consumes: `crates/rudis-android` (`librudis_android.so`), `crates/rudis-text/fonts/Inter-Regular.otf`.
 - Produces: рабочий Gradle-проект и скрипт `android/build.sh` с автоматической проверкой 16 KB alignment.
 
 - [ ] **Step 1: Создать Gradle-файлы, `proguard-rules.pro`, `AndroidManifest.xml`, `data_extraction_rules.xml` и `android/build.sh`**
@@ -613,21 +614,22 @@
 
 ### Task 14: Kotlin-оболочка UI/IME/Keystore (`RudisApp`, `MainActivity`, `Fields`, `KeystoreBridge`, `SystemFontsBridge`, `EmojiBridge`)
 
-**Объём:** результатов 3 · тестов 3 · вход ~42k · дифф ~900 строк
-**Агенты:** implementer `ds-low-agentic` · reviewer `ds-high — high: task review security Keystore permissions lifecycle`
+**Объём:** результатов 3 · тестов 4 · вход ~42k · дифф ~900 строк
+**Агенты:** implementer `ds-low` · reviewer `ds-high — high: task review security Keystore permissions lifecycle`
 **Снимки:** нет
 **Зависит от:** Task 12, Task 13
 
 **Files:**
-- Create: `android/app/src/main/java/dev/rudis/app/RudisApp.kt` (`Application`-scope: `System.loadLibrary("rudis_android")`, `nativeInitHost(filesDir, cacheDir, osVersion)`, владение `NetworkCallback` со снятием при `is_suspended()` и игнором первичного `onAvailable`, без ссылок на `Activity`)
-- Create: `android/app/src/main/java/dev/rudis/app/MainActivity.kt` (перенос логики `rlaude/android/java/dev/rlaude/app/MainActivity.java`: чистая `android.app.Activity`, `SurfaceView` `RGBX_8888`, `setDecorFitsSystemWindows(false)`, `WindowInsetsAnimation.Callback`, `Choreographer` 0/30/120 FPS с дедупликацией `framePosted`, `MotionEvent` с `getHistorySize()` и наносекундами, `OnBackInvokedCallback` API 33+ / `onBackPressed` API 30–32, `!isChangingConfigurations` в `onStop`, `onTrimMemory`, pre-flight gate `RECORD_AUDIO`/`CAMERA`/`BLUETOOTH_CONNECT`/`POST_NOTIFICATIONS`, переключение `requestedOrientation` по `MobileOrientation` для `O2`)
+- Create: `android/app/src/main/java/dev/rudis/app/RudisApp.kt` (`Application`-scope: `System.loadLibrary("rudis_android")`, `nativeInitHost(this, filesDir, cacheDir, osVersion, SystemFontsBridge.listPaths())`, `nativePrewarm()`, владение `NetworkCallback` со снятием/включением по `HostShellBridge.setNetworkCallbackActive(bool)` и игнором первичного `onAvailable`, отправка `NetworkChanged` через `nativeHostEvent`, без ссылок на `Activity`)
+- Create: `android/app/src/main/java/dev/rudis/app/MainActivity.kt` (перенос логики `rlaude/android/java/dev/rlaude/app/MainActivity.java`: чистая `android.app.Activity`, `SurfaceView` `RGBX_8888`, `setDecorFitsSystemWindows(false)`, `WindowInsetsAnimation.Callback`, `Choreographer` 0/30/120 FPS с дедупликацией `framePosted`, `MotionEvent` с `getHistorySize()` и наносекундами, `OnBackInvokedCallback` API 33+ / `onBackPressed` API 30–32, `!isChangingConfigurations` в `onStop`, `onTrimMemory`, pre-flight gate `RECORD_AUDIO`/`CAMERA`/`BLUETOOTH_CONNECT`/`POST_NOTIFICATIONS`, переключение `requestedOrientation` для `O2`: `SCREEN_ORIENTATION_USER` при `LandscapeAllowed` и `SCREEN_ORIENTATION_PORTRAIT` при `Portrait`)
 - Create: `android/app/src/main/java/dev/rudis/app/Fields.kt` (перенос `rlaude/Fields.java`: пул `EditText` поверх `SurfaceView`, шрифт `Inter-Regular.otf`, layer-scoped синхронизация, `AUTOFILL_HINT_USERNAME`/`PASSWORD` на `Auth`, защита IME composing / Backspace, автовысота `44..144 dp`)
 - Create: `android/app/src/main/java/dev/rudis/app/KeystoreBridge.kt` (перенос `rlaude/KeystoreKey.java`: AES-256-GCM в `AndroidKeyStore`, приватный файл `0600`, удаление файла И alias `keyStore.deleteEntry(alias)` при `AEADBadTagException`/`KeyPermanentlyInvalidatedException` → код ошибки `Corrupted`)
 - Create: `android/app/src/main/java/dev/rudis/app/SystemFontsBridge.kt` (перенос `rlaude/SystemFontsBridge.java`, фильтр тяжёлых `.ttc` > 15 МБ)
-- Create: `android/app/src/main/java/dev/rudis/app/EmojiBridge.kt` (перенос `rlaude/EmojiBridge.java`: `Canvas`/`Paint` → premultiplied RGBA `ByteArray`)
+- Create: `android/app/src/main/java/dev/rudis/app/EmojiBridge.kt` (перенос `rlaude/EmojiBridge.java`: `raster(cluster: String, sizePx: Int): ByteArray?` с 20-байтным заголовком + premultiplied RGBA)
+- Create: `android/app/src/test/java/dev/rudis/app/CoreShellLogicTest.kt` (JVM unit-тесты pre-flight разрешений, фильтрации `NetworkCallback`, `O2` ориентации и ветки `AEADBadTagException → Corrupted` с удалением файла + alias)
 
 **Interfaces:**
-- Consumes: JNI entrypoints из Task 12 (`nativeInitHost`, `nativePrewarm`, `nativeAttachActivity`, `nativeFrame`, `nativeTouch`, `nativeSetInsets`, `nativeEvent`).
+- Consumes: все JNI entrypoints из Task 12 (`nativeInitHost`, `nativePrewarm`, `nativeHostEvent`, `nativeAttachActivity`/`DetachActivity`, `nativeSurfaceCreated`/`Changed`/`Destroyed`, `nativeFrame -> ByteArray`, `nativeTouch`, `nativeSetInsets`, `nativeActivityEvent`).
 - Produces: базовое Android-приложение с UI, IME, Keystore, системными шрифтами, эмодзи и `O2` landscape.
 
 - [ ] **Step 1: Реализовать 6 Kotlin-файлов в `android/app/src/main/java/dev/rudis/app/`**
@@ -645,25 +647,24 @@
 
 ---
 
-### Task 15: Kotlin-оболочка медиа, пикеров и уведомлений (`PickersBridge`, `MediaBridge`, `FilesProvider`, `AndroidNotificationSink`)
+### Task 15: Kotlin-оболочка медиа, пикеров и уведомлений (`PickersBridge`, `MediaBridge`, `AndroidNotificationSink`)
 
-**Объём:** результатов 2 · тестов 2 · вход ~28k · дифф ~520 строк
+**Объём:** результатов 2 · тестов 2 · вход ~26k · дифф ~450 строк
 **Агенты:** implementer `ds-low-agentic` · reviewer `ds-low`
 **Снимки:** нет
 **Зависит от:** Task 14
 
 **Files:**
-- Create: `android/app/src/main/java/dev/rudis/app/PickersBridge.kt` (перенос `rlaude/Pickers.java`: `ACTION_PICK_IMAGES` на API 33+ / `ACTION_OPEN_DOCUMENT` на API 30–32, потоковое копирование `ContentResolver` в `cacheDir/uploads/` с проверкой `max_attachment_bytes`, отброс опоздавших коллбэков по `session_epoch`, очистка всей папки `cacheDir/uploads/` при `LoggedOut`/`SessionRevoked`)
+- Create: `android/app/src/main/java/dev/rudis/app/PickersBridge.kt` (перенос `rlaude/Pickers.java`: `ACTION_PICK_IMAGES` на API 33+ / `ACTION_OPEN_DOCUMENT` на API 30–32, потоковое копирование `ContentResolver` в `cacheDir/uploads/` с проверкой `max_attachment_bytes`, отброс опоздавших коллбэков по `session_epoch`, очистка всей папки `cacheDir/uploads/` по `HostShellBridge.clearUploadCache()`)
 - Create: `android/app/src/main/java/dev/rudis/app/MediaBridge.kt` (перенос `rlaude/MediaBridge.java`: `saveToDownloads` в `MediaStore.Downloads` с `IS_PENDING = 1 → 0`, `ClipboardManager`)
-- Create: `android/app/src/main/java/dev/rudis/app/FilesProvider.kt` (перенос `rlaude/FilesProvider.java`)
-- Create: `android/app/src/main/java/dev/rudis/app/AndroidNotificationSink.kt` (внутрипроцессные звуки через `SoundPool` и системный рингтон входящего звонка с `AudioAttributes`, уважающий DND/беззвучный режим и не конфликтующий с `AudioFocus` звонка)
+- Create: `android/app/src/main/java/dev/rudis/app/AndroidNotificationSink.kt` (реализует JNI callback `onNotification(kind, chatId, title, body)` от `NotificationBridge` Task 11–12; внутрипроцессные звуки через `SoundPool` с программной генерацией коротких PCM/WAV-клипов в `cacheDir/sfx/` — без бинарных `res/raw/` — и системный рингтон входящего звонка с `AudioAttributes`, уважающий DND/беззвучный режим и не конфликтующий с `AudioFocus` звонка)
 - Modify: `android/app/src/main/java/dev/rudis/app/RudisApp.kt` и `MainActivity.kt` (подключить `PickersBridge`, `MediaBridge`, `AndroidNotificationSink`)
 
 **Interfaces:**
-- Consumes: `RudisApp`, `MainActivity` (Task 14), `CoreCommand::UploadAttachmentFromPath` (Task 5).
+- Consumes: `RudisApp`, `MainActivity` (Task 14), `NotificationBridge` и `HostShellBridge` JNI callbacks (Task 11–12), `CoreCommand::UploadAttachmentFromPath` (Task 5).
 - Produces: потоковый выбор фото/файлов, сохранение в `Downloads`, буфер обмена, внутрипроцессные звуки и рингтон.
 
-- [ ] **Step 1: Реализовать `PickersBridge.kt`, `MediaBridge.kt`, `FilesProvider.kt`, `AndroidNotificationSink.kt` и подключить в `RudisApp`/`MainActivity`**
+- [ ] **Step 1: Реализовать `PickersBridge.kt`, `MediaBridge.kt`, `AndroidNotificationSink.kt` и подключить в `RudisApp`/`MainActivity`**
 
 - [ ] **Step 2: Добавить JVM unit-тесты для `session_epoch` фильтрации и лимита `max_attachment_bytes` в `PickersBridge`**
 
@@ -671,7 +672,7 @@
   - Run: `cd android && ./gradlew :app:testDebugUnitTest :app:compileReleaseKotlin`
 
 - [ ] **Step 4: Commit**
-  - `git add android && git commit -m "feat(android): add PickersBridge, MediaBridge, FilesProvider, and NotificationSink"`
+  - `git add android && git commit -m "feat(android): add PickersBridge, MediaBridge, and NotificationSink"`
 
 ---
 
@@ -685,16 +686,16 @@
 **Files:**
 - Create: `android/app/src/main/java/dev/rudis/app/CallForegroundService.kt` (старт из видимой `Activity` в `try/catch (SecurityException | ForegroundServiceStartNotAllowedException)` → при ошибке вернуть `Unavailable`; начальный тип `MICROPHONE | CAMERA` при `with_video == true` и выданной `CAMERA`, иначе `MICROPHONE`; понижение до `MICROPHONE` при выключении камеры / `onStop`; кнопки уведомления «Микрофон» и «Выйти» → `RudisApp` / `RudisCoreHost`)
 - Create: `android/app/src/main/java/dev/rudis/app/AudioOutputObserver.kt` (перечисление аудиовыходов через `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` до звонка без создания LiveKit, маппинг в канонические ID `"speaker"`, `"earpiece"`, `"wired"`, `"bluetooth"` / `"bluetooth:<key>"`)
-- Create: `android/app/src/main/java/dev/rudis/app/LiveKitBridge.kt` (`io.livekit:livekit-android:2.32.0`: ленивый `LiveKit.create()` только в `join_room`, `disableAudioPrewarming = true`, `setUseHardwareNoiseSuppressor(false)`, `AudioSwitchHandler`, `AudioFocus` с mute+playout mute и восстановлением, `AudioProcessorInterface` с проверкой `sampleRateHz`/`numChannels`/`numBands` → `nativeAudioProcessFrame` + out-of-band coroutine для `desired_webrtc_ns`, `RemoteAudioTrack.setVolume`, полный автомат `refresh_token` без `Room.release()` на сетевом `Disconnected`, `Track.getRTCStats()` раз в 2 с, `VideoSink` с ping-pong `DirectByteBuffer` I420 → `nativeVideoFrameYuv` (`O3`, `try/finally { i420.release() }`), `LocalVideoTrack.switchCamera()`, `mirror = (facing == FRONT)`, явный `leave_room` → `disconnect + release + stopForeground` + ack в Rust)
+- Create: `android/app/src/main/java/dev/rudis/app/LiveKitBridge.kt` (`io.livekit:livekit-android:2.32.0`: ленивый `LiveKit.create()` только в `join_room`, `disableAudioPrewarming = true`, `setUseHardwareNoiseSuppressor(false)`, `AudioSwitchHandler` с интеграцией `AudioFocus` через его `focusChangeListener` — без дублирующего `AudioManager.requestAudioFocus` — mute+playout mute и восстановление, `AudioProcessorInterface` вызывающий `nativeAudioProcessFrame(..., sampleRate, channels, bands)` **всегда** + out-of-band coroutine для `desired_webrtc_ns`, `RemoteAudioTrack.setVolume`, полный автомат `refresh_token` без `Room.release()` на сетевом `Disconnected`, `Track.getRTCStats()` раз в 2 с, `VideoSink` с `I420Buffer.cropAndScale(...)` + ping-pong `DirectByteBuffer` → 9-аргументный `nativeVideoFrameYuv(sessionId, slotKind, peerUuid, w, h, rotationDeg, mirror, colorSpace, directBuf)` (`O3`, RGBA-путь только как fallback, `try/finally { i420.release() }`), `LocalVideoTrack.switchCamera()`, `mirror = (facing == FRONT)`, явный `leave_room` → `disconnect + release + stopForeground` + `nativeHostEvent` ack в Rust)
 - Modify: `android/app/src/main/java/dev/rudis/app/RudisApp.kt` (подключить `CallForegroundService`, `AudioOutputObserver`, `LiveKitBridge`)
 
 **Interfaces:**
-- Consumes: `AndroidMediaEngine` JNI callbacks (Tasks 11–12), `RudisApp` (Task 14).
-- Produces: полностью собираемый R8 release APK `android/app/build/outputs/apk/release/app-release-unsigned.apk` (или подписанный debug-ключом для `adb`).
+- Consumes: `AndroidMediaEngine` / `CallMediaBridge` JNI callbacks и `nativeHostEvent` (Tasks 11–12), `RudisApp` (Task 14).
+- Produces: полностью собираемый подписанный R8 release APK `android/app/build/outputs/apk/release/app-release.apk`.
 
 - [ ] **Step 1: Реализовать `CallForegroundService.kt`, `AudioOutputObserver.kt`, `LiveKitBridge.kt` и подключить в `RudisApp.kt`**
-  - В `AudioProcessorInterface.processAudio`: никогда не вызывать JNI-переключение WebRTC NS с RT-потока; проверять `sampleRateHz == 48000 && numChannels == 1 && numBands == 1` перед передачей в `FastEnhancer`, иначе fail-safe пропуск и `desired_webrtc_ns = true`.
-  - В `VideoSink.onFrame`: в `try/finally { i420.release() }` упаковывать плотные плоскости `Y/U/V` (с учётом `stride` и `rotation`, downscale ≤ 1920 px / ≤ 1280 px в сетке) в ping-pong `DirectByteBuffer` и вызывать `nativeVideoFrameYuv(sessionId, slot, w, h, mirror, colorSpace, directBuf)`.
+  - В `AudioProcessorInterface.processAudio`: никогда не вызывать JNI-переключение WebRTC NS с RT-потока; проверить фактическую сигнатуру/формат `AudioProcessorInterface.processAudio` в `io.livekit:livekit-android:2.32.0` (`LITTLE_ENDIAN`, `i16` vs `f32`, фактическое `numBands` при 48 kHz), однократно залогировать `(sampleRateHz, numChannels, numBands, buffer.capacity())` при старте звонка и **всегда** вызывать `nativeAudioProcessFrame(sessionId, buffer, frames, sampleRate, channels, bands)` (внутри Rust на любых `sampleRate`/`channels` работают mute/deafen/VAD/gain/limiter, а `FastEnhancer` включается только на совместимом 48 kHz PCM).
+  - В `VideoSink.onFrame`: в `try/finally { i420.release() }` использовать нативный `I420Buffer.cropAndScale(...)` для downscale (`≤ 1920 px` / `≤ 1280 px` в сетке), упаковать плотные плоскости `Y/U/V` в ping-pong `DirectByteBuffer` и вызвать `nativeVideoFrameYuv(sessionId, slotKind, peerUuid, w, h, frame.rotation, mirror, colorSpace, directBuf)` (без CPU-поворота и без CPU I420→RGBA).
 
 - [ ] **Step 2: Добавить JVM unit-тесты для канонического маппинга `AudioOutputObserver` и автомата `refresh_token` (чистая логика переходов)**
 
@@ -717,8 +718,9 @@
 **Зависит от:** Task 5, Task 8, Task 9, Task 10
 
 **Files:**
-- Create: `crates/rudis-headless/src/mobile_scenes.rs` (сцены `824×1830 @ 2.0` и `1830×824 @ 2.0` для всех 6 экранов O1 + шторки на реальном `CoreRuntime` против локального `axum` harness + тест `GpuLost` с пересозданием `HeadlessGl` + `GlExecutor` и `MobileUi::on_gpu_lost` с попиксельным сравнением текста, эмодзи, аватара, фото-вложения и I420 видео-слота без смены `frame.version` + тест 0 FPS в покое и 120 Гц `OverScroller` fling)
-- Modify: `crates/rudis-headless/src/lib.rs` и `crates/rudis-headless/src/main.rs` (зарегистрировать `--scene mobile-*` и `--scene mobile-all`)
+- Modify: `crates/rudis-headless/Cargo.toml` (добавить `tokio` и `axum` из workspace в `[dependencies]` — НЕ `[dev-dependencies]`, т.к. `src/mobile_scenes.rs` компилируется в `src/lib.rs` и `src/main.rs`; вместо `tempfile` использовать `std::env::temp_dir().join(format!("rudis-headless-{}", Uuid::new_v4()))` с RAII-очисткой, без новых крейтов в `Cargo.lock`)
+- Create: `crates/rudis-headless/src/mobile_scenes.rs` (сцены `824×1830 @ 2.0` и `1830×824 @ 2.0` для всех 6 экранов O1 + шторки на реальном `CoreRuntime` против локального `axum` harness + тест `GpuLost` с пересозданием `HeadlessGl` + `GlExecutor` и `MobileUi::on_gpu_lost` с попиксельным сравнением текста, эмодзи, аватара, фото-вложения и I420 видео-слота без смены `frame.version` + тест 0 FPS в покое и 120 Гц `OverScroller` fling; все имена тестов начинаются с `mobile_`)
+- Modify: `crates/rudis-headless/src/lib.rs` и `crates/rudis-headless/src/main.rs` (зарегистрировать `--scene mobile-*`, `--scene mobile-all` и флаг `--out-dir <dir>` для пакетного вывода PNG)
 - Modify: `crates/rudis-server/tests/e2e_core_server.rs` (добавить `#[ignore]` DB-тест `test_android_background_suspend_streaming_and_logout` против реального `rudis-server` + Postgres)
 
 **Interfaces:**
@@ -726,13 +728,14 @@
 - Produces: автоматический регрессионный набор мобильных UI-сцен + PNG в `/tmp/rudis-stage3-ui/` + DB E2E тест.
 
 - [ ] **Step 1: Реализовать `mobile_scenes.rs` и подключить в `rudis-headless/src/{lib,main}.rs`**
-  - В тесте `GpuLost`: отрендерить сцену с текстом, эмодзи, аватаром, картинкой-вложением и I420 видео-слотом → сохранить буфер `before` → уничтожить `HeadlessGl` + `GlExecutor` → вызвать `MobileUi::on_gpu_lost(&mut text)` → создать новый `HeadlessGl` + `GlExecutor` → отрендерить тот же кадр без смены `frame.version` → сверить `before == after` попиксельно!
+  - В тесте `GpuLost`: отрендерить сцену с текстом, эмодзи, аватаром, картинкой-вложением и I420 видео-слотом → сохранить буфер `before` → уничтожить `HeadlessGl` + `GlExecutor` → вызвать `MobileUi::on_gpu_lost(&mut text, &mut avatars, &mut videos)` → создать новый `HeadlessGl` + `GlExecutor` → отрендерить тот же кадр без смены `frame.version` → сверить `before == after` попиксельно!
 
 - [ ] **Step 2: Добавить DB E2E тест `test_android_background_suspend_streaming_and_logout` в `crates/rudis-server/tests/e2e_core_server.rs`**
 
-- [ ] **Step 3: Запустить мобильные headless-тесты и снять PNG всех экранов**
-  - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-headless mobile`
-  - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo run -p rudis-headless -- --scene mobile-all --out /tmp/rudis-stage3-ui`
+- [ ] **Step 3: Запустить мобильные headless-тесты, DB E2E тест и снять PNG всех экранов**
+  - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo test -p rudis-headless mobile_`
+  - Run: `LIBGL_ALWAYS_SOFTWARE=1 flock /tmp/rudis-cargo-build.lock env RUDIS_CARGO_LOCKED=1 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 nice -n 19 ionice -c 3 cargo run -p rudis-headless -- --scene mobile-all --out-dir /tmp/rudis-stage3-ui`
+  - Run: `make test-server-db` (подтверждает `test_android_background_suspend_streaming_and_logout` против реального `rudis-server` + Postgres)
   - Expected: все тесты зелёные, в `/tmp/rudis-stage3-ui/` сохранены PNG всех экранов (`824×1830` и `1830×824`).
 
 - [ ] **Step 4: Commit**
@@ -748,7 +751,7 @@
 **Зависит от:** Task 16, Task 17
 
 **Files:**
-- Modify: `.github/workflows/ci.yml` (добавить третью джобу `android-apk` на `ubuntu-24.04`: Rust stable + target `aarch64-linux-android`, Android SDK/NDK `28.2.13676358` + build-tools `35.0.0`, кэш Cargo/Gradle, запуск `./android/build.sh` с проверками `readelf -l` и `zipalign -c -P 16 -v 4`, запуск `LIBGL_ALWAYS_SOFTWARE=1 cargo test -p rudis-headless mobile`, upload APK artifact)
+- Modify: `.github/workflows/ci.yml` (добавить третью джобу `android-apk` на `ubuntu-24.04`: установка Mesa EGL/GLES пакетов `libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm1 binutils`, Rust stable + target `aarch64-linux-android`, проверка/доустановка `ndk;28.2.13676358` и `build-tools;35.0.0` через `sdkmanager`, кэш Cargo/Gradle, запуск `./android/build.sh` с проверками `readelf -l` и `zipalign -c -P 16 -v 4`, запуск `LIBGL_ALWAYS_SOFTWARE=1 cargo test -p rudis-headless mobile_`, upload `app-release.apk` artifact)
 - Modify: `Makefile` (добавить цель `android-apk` → `./android/build.sh`)
 
 **Interfaces:**
