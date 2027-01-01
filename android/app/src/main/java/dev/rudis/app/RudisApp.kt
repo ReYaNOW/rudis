@@ -113,9 +113,20 @@ interface HostShellDelegate {
 
 /** Delegate for system photo/file/avatar pickers (implemented in Task 15: `PickersBridge`). */
 interface PickersDelegate {
-    fun openPhotoPicker(activity: Activity) {}
-    fun openFilePicker(activity: Activity) {}
-    fun openAvatarPicker(activity: Activity) {}
+    fun openPhotoPicker(
+        activity: Activity,
+        chatId: String = "",
+        maxAttachmentBytes: Long = PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+    ) {}
+    fun openFilePicker(
+        activity: Activity,
+        chatId: String = "",
+        maxAttachmentBytes: Long = PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+    ) {}
+    fun openAvatarPicker(
+        activity: Activity,
+        maxAttachmentBytes: Long = PickersBridge.DEFAULT_MAX_AVATAR_BYTES,
+    ) {}
     fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean = false
 }
 
@@ -221,6 +232,11 @@ class RudisApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        val pickers = PickersBridge()
+        pickersDelegate = pickers
+        hostShellDelegate = pickers
+        mediaDelegate = MediaBridge()
+        notificationDelegate = AndroidNotificationSink()
         initNativeHost()
     }
 

@@ -598,9 +598,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 val decision = permissionGate.onCameraEnableRequested(isActivityVisible())
                 handleCameraEnableDecision(decision)
             }
-            "open_photo_picker" -> RudisApp.pickersDelegate.openPhotoPicker(this)
-            "open_file_picker" -> RudisApp.pickersDelegate.openFilePicker(this)
-            "open_avatar_picker" -> RudisApp.pickersDelegate.openAvatarPicker(this)
+            "open_photo_picker" -> {
+                val chatId = effect.optString("chat_id", "")
+                val maxBytes = effect.optLong(
+                    "max_attachment_bytes",
+                    PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+                )
+                RudisApp.pickersDelegate.openPhotoPicker(this, chatId, maxBytes)
+            }
+            "open_file_picker" -> {
+                val chatId = effect.optString("chat_id", "")
+                val maxBytes = effect.optLong(
+                    "max_attachment_bytes",
+                    PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+                )
+                RudisApp.pickersDelegate.openFilePicker(this, chatId, maxBytes)
+            }
+            "open_avatar_picker" -> {
+                val maxBytes = effect.optLong(
+                    "max_attachment_bytes",
+                    PickersBridge.DEFAULT_MAX_AVATAR_BYTES,
+                )
+                RudisApp.pickersDelegate.openAvatarPicker(this, maxBytes)
+            }
             "save_to_downloads" -> {
                 val localPath = effect.optString("local_path", "")
                 val filename = effect.optString("filename", "")
@@ -853,6 +873,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     }
 
     // ---- Activity event helpers ----
+
+    internal fun sendPickedEventUtf8(payloadUtf8: ByteArray): Boolean {
+        if (activityGen <= 0L) return false
+        val dispatched = NativeBridge.nativeActivityEvent(activityGen, payloadUtf8)
+        if (dispatched) {
+            requestFrameOnMain()
+        }
+        return dispatched
+    }
 
     private fun isActivityVisible(): Boolean = started && !isFinishing && !isDestroyed
 
