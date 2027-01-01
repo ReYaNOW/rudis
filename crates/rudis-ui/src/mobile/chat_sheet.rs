@@ -1,0 +1,402 @@
+//! Bottom sheet «Участники и поиск по чату» (`BottomSheetKind::ChatMembersAndSearch`).
+//!
+//! Features:
+//! - Two tabs: `Участники` (member list, add member for groups, leave group) and
+//!   `Поиск по чату` (layer-scoped `ImeFieldId::SheetChatSearch`, search results,
+//!   tap result → `CoreCommand::JumpAroundSeq` and dismiss sheet).
+
+use std::collections::{HashMap, HashSet};
+
+use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
+use rudis_draw::{Color, DrawList, Rect, palette};
+use rudis_proto::ChatKind;
+use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+use uuid::Uuid;
+
+use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
+use crate::widgets::{round_px, snap_rect};
+
+use super::chat_feed::{resolve_sender_name, truncate_single_line};
+use super::{
+    ChatSheetTab, ChatTapOutcome, MobileChatScreen, NODE_SHEET_DYNAMIC_BASE, NODE_SHEET_LEAVE_CHAT,
+    NODE_SHEET_SCRIM, NODE_SHEET_SEARCH_FIELD, NODE_SHEET_TAB_MEMBERS, NODE_SHEET_TAB_SEARCH,
+    SheetHitAction,
+};
+use crate::mobile::MobileInsets;
+use crate::mobile::gesture::GestureNodeId;
+use crate::mobile::ime::{COMPOSER_MIN_HEIGHT_DP, ImeFieldId};
+
+pub(super) struct SheetDrawArgs<'a> {
+    pub(super) list: &'a mut DrawList,
+    pub(super) text: &'a mut TextSystem,
+    pub(super) avatars: &'a mut AvatarTextureCache,
+    pub(super) snapshot: &'a AppStateSnapshot,
+    pub(super) chat_id: Uuid,
+    pub(super) ime_texts: &'a HashMap<ImeFieldId, String>,
+    pub(super) focused: Option<ImeFieldId>,
+    pub(super) insets: MobileInsets,
+    pub(super) vp: (f32, f32),
+    pub(super) drag_dp: f32,
+    pub(super) s: f32,
+}
+
+impl MobileChatScreen {
+    pub(super) fn handle_sheet_tap(
+        &mut self,
+        node_id: GestureNodeId,
+        chat_id: Uuid,
+    ) -> ChatTapOutcome {
+        let Some(action) = self
+            .sheet_hits
+            .iter()
+            .find(|(id, _, _)| *id == node_id)
+            .map(|(_, _, a)| a.clone())
+        else {
+            return ChatTapOutcome::default();
+        };
+        let mut out = ChatTapOutcome::default();
+        match action {
+            SheetHitAction::ScrimTap => out.dismiss_sheet_scrim = true,
+            SheetHitAction::SetTab(tab) => {
+                self.sheet.tab = tab;
+                if tab == ChatSheetTab::Search {
+                    out.focus_field = Some(Some(ImeFieldId::SheetChatSearch));
+                } else {
+                    out.focus_field = Some(None);
+                }
+            }
+            SheetHitAction::FocusSearch => {
+                self.sheet.tab = ChatSheetTab::Search;
+                out.focus_field = Some(Some(ImeFieldId::SheetChatSearch));
+            }
+            SheetHitAction::AddMember(user_id) => {
+                out.commands
+                    .push(CoreCommand::AddMember { chat_id, user_id });
+            }
+            SheetHitAction::LeaveChat => {
+                out.commands.push(CoreCommand::LeaveChat { chat_id });
+                out.close_sheet = true;
+                out.clear_sheet_fields = true;
+                out.pop_chat = true;
+            }
+            SheetHitAction::JumpToResult { seq } => {
+                out.commands
+                    .push(CoreCommand::JumpAroundSeq { chat_id, seq });
+                out.close_sheet = true;
+                out.clear_sheet_fields = true;
+                out.focus_field = Some(None);
+                self.pinned_to_bottom = false;
+            }
+        }
+        out
+    }
+
+    pub(super) fn draw_members_search_sheet(&mut self, args: SheetDrawArgs<'_>) {
+        let (vw, vh) = args.vp;
+        let s = args.s;
+        let full = Rect::new(0.0, 0.0, vw, vh);
+        args.list
+            .rounded_rect(full, [0.0; 4], Color::hex(0x000000).with_alpha(0.55));
+        self.sheet_hits
+            .push((NODE_SHEET_SCRIM, full, SheetHitAction::ScrimTap));
+
+        let sheet_h = (vh * 0.72).clamp(320.0, vh - 48.0).round();
+        let ime_dp = (args.insets.ime_px.max(0) as f32 / s).round();
+        let sy = (vh - sheet_h - ime_dp * 0.4 + args.drag_dp.max(0.0))
+            .max(32.0)
+            .round();
+        let sr = snap_rect(Rect::new(0.0, sy, vw, vh - sy), s);
+        self.layout.sheet_rect = Some(sr);
+        args.list
+            .rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(sr, [16.0, 16.0, 0.0, 0.0], 1.0, palette::BORDER);
+
+        let handle = snap_rect(Rect::new((vw - 36.0) * 0.5, sy + 10.0, 36.0, 4.0), s);
+        args.list
+            .rounded_rect(handle, [2.0; 4], palette::TEXT_MUTED);
+
+        let pad = 16.0;
+        let iw = (vw - 32.0).max(160.0);
+        let tab_y = (sy + 24.0).round();
+        let half_w = ((iw - 8.0) * 0.5).round();
+        let mem_r = snap_rect(Rect::new(pad, tab_y, half_w, 36.0), s);
+        let srch_r = snap_rect(Rect::new(mem_r.right() + 8.0, tab_y, half_w, 36.0), s);
+
+        for (tab, label, rect, node) in [
+            (
+                ChatSheetTab::Members,
+                "Участники",
+                mem_r,
+                NODE_SHEET_TAB_MEMBERS,
+            ),
+            (
+                ChatSheetTab::Search,
+                "Поиск по чату",
+                srch_r,
+                NODE_SHEET_TAB_SEARCH,
+            ),
+        ] {
+            let active = self.sheet.tab == tab;
+            let bg = if active {
+                palette::ACCENT
+            } else {
+                palette::BTN_NEUTRAL
+            };
+            args.list.rounded_rect(rect, [10.0; 4], bg);
+            draw_centered_text(args.list, args.text, rect, label, 13.5, palette::TEXT, s);
+            self.sheet_hits
+                .push((node, rect, SheetHitAction::SetTab(tab)));
+        }
+        self.layout.sheet_tab_members_rect = Some(mem_r);
+        self.layout.sheet_tab_search_rect = Some(srch_r);
+
+        let mut cy = (mem_r.bottom() + 12.0).round();
+        let bot_limit = (vh - (args.insets.bottom_px.max(0) as f32 / s).round() - 16.0).round();
+
+        match self.sheet.tab {
+            ChatSheetTab::Search => {
+                let query = args
+                    .ime_texts
+                    .get(&ImeFieldId::SheetChatSearch)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let sq = snap_rect(Rect::new(pad, cy, iw, COMPOSER_MIN_HEIGHT_DP), s);
+                draw_input_box(
+                    args.list,
+                    args.text,
+                    sq,
+                    query,
+                    "Поиск по чату...",
+                    args.focused == Some(ImeFieldId::SheetChatSearch),
+                    s,
+                );
+                self.layout.sheet_search_rect = Some(sq);
+                self.sheet_hits
+                    .push((NODE_SHEET_SEARCH_FIELD, sq, SheetHitAction::FocusSearch));
+                cy = (sq.bottom() + 10.0).round();
+
+                let mut next_node = NODE_SHEET_DYNAMIC_BASE;
+                for msg in &args.snapshot.search_results {
+                    if msg.chat_id != args.chat_id || cy + 52.0 > bot_limit {
+                        continue;
+                    }
+                    let rr = snap_rect(Rect::new(pad, cy, iw, 52.0), s);
+                    args.list.rounded_rect(rr, [10.0; 4], palette::SURFACE);
+                    let author = resolve_sender_name(args.snapshot, msg.chat_id, msg.sender_id);
+                    let title = format!("{} · {}", author, msg.created_at.format("%H:%M"));
+                    let snippet = truncate_single_line(&msg.body, 56);
+                    draw_two_line(
+                        args.list,
+                        args.text,
+                        Rect::new(rr.x + 12.0, rr.y + 6.0, rr.w - 24.0, rr.h - 12.0),
+                        &title,
+                        &snippet,
+                        s,
+                    );
+                    self.layout.sheet_search_result_rects.push((msg.seq, rr));
+                    self.sheet_hits.push((
+                        GestureNodeId(next_node),
+                        rr,
+                        SheetHitAction::JumpToResult { seq: msg.seq },
+                    ));
+                    next_node += 1;
+                    cy = (rr.bottom() + 8.0).round();
+                }
+                if self.layout.sheet_search_result_rects.is_empty() && !query.trim().is_empty() {
+                    let er = snap_rect(Rect::new(pad, cy, iw, 32.0), s);
+                    draw_centered_text(
+                        args.list,
+                        args.text,
+                        er,
+                        "Ничего не найдено",
+                        13.5,
+                        palette::TEXT_MUTED,
+                        s,
+                    );
+                }
+            }
+            ChatSheetTab::Members => {
+                let members = args
+                    .snapshot
+                    .chat_members
+                    .get(&args.chat_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let member_ids: HashSet<Uuid> = members.iter().map(|m| m.user_id).collect();
+                for m in members {
+                    if cy + 48.0 > bot_limit - 56.0 {
+                        break;
+                    }
+                    let rr = snap_rect(Rect::new(pad, cy, iw, 44.0), s);
+                    args.list.rounded_rect(rr, [8.0; 4], palette::SURFACE);
+                    let av = snap_rect(Rect::new(rr.x + 8.0, rr.y + 6.0, 32.0, 32.0), s);
+                    draw_user_avatar(
+                        args.list,
+                        args.text,
+                        args.avatars,
+                        args.snapshot,
+                        UserAvatarSpec {
+                            user_id: m.user_id,
+                            display_name: &m.display_name,
+                            avatar_hash: m.avatar_hash.as_deref(),
+                            rect: av,
+                            is_group: false,
+                            scale: s,
+                        },
+                    );
+                    let name_r = Rect::new(av.right() + 10.0, rr.y, (rr.w - 58.0).max(40.0), rr.h);
+                    draw_left_text(
+                        args.list,
+                        args.text,
+                        name_r,
+                        &m.display_name,
+                        14.0,
+                        palette::TEXT,
+                        s,
+                    );
+                    cy = (rr.bottom() + 6.0).round();
+                }
+
+                let is_group = args
+                    .snapshot
+                    .chats
+                    .iter()
+                    .find(|c| c.id == args.chat_id)
+                    .is_some_and(|c| c.kind == ChatKind::Group);
+                if is_group {
+                    let mut next_node = NODE_SHEET_DYNAMIC_BASE;
+                    for u in &args.snapshot.directory_users {
+                        if member_ids.contains(&u.id) || cy + 44.0 > bot_limit - 56.0 {
+                            continue;
+                        }
+                        let rr = snap_rect(Rect::new(pad, cy, iw, 40.0), s);
+                        args.list.rounded_rect(rr, [8.0; 4], palette::BTN_NEUTRAL);
+                        let label = format!("+ Добавить {}", u.display_name);
+                        draw_left_text(
+                            args.list,
+                            args.text,
+                            Rect::new(rr.x + 12.0, rr.y, rr.w - 24.0, rr.h),
+                            &label,
+                            13.0,
+                            palette::TEXT,
+                            s,
+                        );
+                        self.sheet_hits.push((
+                            GestureNodeId(next_node),
+                            rr,
+                            SheetHitAction::AddMember(u.id),
+                        ));
+                        next_node += 1;
+                        cy = (rr.bottom() + 6.0).round();
+                    }
+
+                    let leave_r =
+                        snap_rect(Rect::new(pad, (bot_limit - 44.0).max(cy), iw, 44.0), s);
+                    args.list.rounded_rect(leave_r, [10.0; 4], palette::ERROR);
+                    draw_centered_text(
+                        args.list,
+                        args.text,
+                        leave_r,
+                        "Выйти из группы",
+                        14.0,
+                        palette::TEXT,
+                        s,
+                    );
+                    self.sheet_hits.push((
+                        NODE_SHEET_LEAVE_CHAT,
+                        leave_r,
+                        SheetHitAction::LeaveChat,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn draw_input_box(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    rect: Rect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    s: f32,
+) {
+    list.rounded_rect(rect, [10.0; 4], palette::BG);
+    let border = if focused {
+        palette::ACCENT_FOCUS
+    } else {
+        palette::BORDER
+    };
+    list.rounded_rect_border(rect, [10.0; 4], 1.0, border);
+    let (shown, color) = if value.is_empty() {
+        (placeholder, palette::TEXT_MUTED)
+    } else {
+        (value, palette::TEXT)
+    };
+    draw_left_text(
+        list,
+        ts,
+        Rect::new(rect.x + 12.0, rect.y, (rect.w - 24.0).max(20.0), rect.h),
+        shown,
+        14.0,
+        color,
+        s,
+    );
+}
+
+fn draw_two_line(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    rect: Rect,
+    line1: &str,
+    line2: &str,
+    s: f32,
+) {
+    let mut p = Paragraph::new(Wrap::Words);
+    let first = format!("{line1}\n");
+    p.push(&first, TextStyle::sans_bold(12.5, palette::TEXT));
+    p.push(line2, TextStyle::sans(12.5, palette::TEXT_SECONDARY));
+    p.layout(ts, rect.w.max(20.0), s);
+    let x = round_px(rect.x, s) / s;
+    let y = round_px(rect.y, s) / s;
+    ts.draw_paragraph(list, &p, x, y);
+}
+
+fn draw_centered_text(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    rect: Rect,
+    text: &str,
+    size: f32,
+    color: Color,
+    scale: f32,
+) {
+    let mut p = Paragraph::new(Wrap::Words);
+    p.push(text, TextStyle::sans(size, color));
+    p.layout(ts, rect.w.max(16.0), scale);
+    let tw = p.max_line_width_px() / scale;
+    let th = p.height_px() as f32 / scale;
+    let x = round_px(rect.x + (rect.w - tw) * 0.5, scale) / scale;
+    let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
+    ts.draw_paragraph(list, &p, x, y);
+}
+
+fn draw_left_text(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    rect: Rect,
+    text: &str,
+    size: f32,
+    color: Color,
+    scale: f32,
+) {
+    let mut p = Paragraph::new(Wrap::Words);
+    p.push(text, TextStyle::sans(size, color));
+    p.layout(ts, rect.w.max(16.0), scale);
+    let th = p.height_px() as f32 / scale;
+    let x = round_px(rect.x, scale) / scale;
+    let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
+    ts.draw_paragraph(list, &p, x, y);
+}

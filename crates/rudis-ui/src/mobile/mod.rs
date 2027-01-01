@@ -10,9 +10,12 @@
 //! - Damage-driven frame scheduling (`next_frame_ms == None` in idle = 0 FPS).
 
 pub mod auth;
+pub mod chat;
 pub mod chats;
 pub mod gesture;
 pub mod ime;
+pub mod media_viewer;
+pub mod picker;
 pub mod stack;
 pub mod window;
 
@@ -28,6 +31,9 @@ use crate::avatar_cache::AvatarTextureCache;
 use crate::call_panel::VideoTexturePool;
 
 pub use auth::{MobileAuthLayout, MobileAuthScreen, ServerProbeStatus};
+pub use chat::{
+    ChatSheetState, ChatSheetTab, MobileChatLayout, MobileChatScreen, RenderedMessageRow,
+};
 pub use chats::{
     MobileChatsLayout, MobileChatsScreen, NewChatSheetMode, NewChatSheetState,
     RenderedDmAcceptButton, RenderedGroupCallTree,
@@ -39,6 +45,10 @@ pub use gesture::{
 pub use ime::{
     AuthImeLayout, AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP,
     DEFAULT_IME_HEIGHT_DP, ImeController, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+};
+pub use media_viewer::{MediaViewerItem, MobileMediaViewer, MobileMediaViewerLayout};
+pub use picker::{
+    GifSubtab, MobilePicker, MobilePickerLayout, PICKER_SEARCH_DEBOUNCE_NS, PickerMode, PickerTab,
 };
 pub use stack::{
     BOTTOM_SHEET_DEADZONE_NS, BackResult, BottomSheetKind, OverlayKind, OverlayLayer, ScreenId,
@@ -301,9 +311,13 @@ pub struct MobileUi {
     images: ImageTextureCache,
     auth: MobileAuthScreen,
     chats: MobileChatsScreen,
+    chat: MobileChatScreen,
+    picker: MobilePicker,
+    media_viewer: MobileMediaViewer,
     insets: MobileInsets,
     viewport_px: (u32, u32),
     scale: f32,
+    last_frame_time_nanos: u64,
     fullscreen_live: bool,
     pending_commands: Vec<CoreCommand>,
     pending_shell_effects: Vec<ShellEffect>,
@@ -331,9 +345,13 @@ impl MobileUi {
             images: ImageTextureCache::new(),
             auth: MobileAuthScreen::new(),
             chats: MobileChatsScreen::new(),
+            chat: MobileChatScreen::new(),
+            picker: MobilePicker::new(),
+            media_viewer: MobileMediaViewer::new(),
             insets: MobileInsets::default(),
             viewport_px: (0, 0),
             scale: 2.0,
+            last_frame_time_nanos: 0,
             fullscreen_live: false,
             pending_commands: Vec::new(),
             pending_shell_effects: Vec::new(),
@@ -404,6 +422,41 @@ impl MobileUi {
         &mut self.chats
     }
 
+    #[must_use]
+    pub fn chat(&self) -> &MobileChatScreen {
+        &self.chat
+    }
+
+    pub fn chat_mut(&mut self) -> &mut MobileChatScreen {
+        &mut self.chat
+    }
+
+    #[must_use]
+    pub fn picker(&self) -> &MobilePicker {
+        &self.picker
+    }
+
+    pub fn picker_mut(&mut self) -> &mut MobilePicker {
+        &mut self.picker
+    }
+
+    #[must_use]
+    pub fn media_viewer(&self) -> &MobileMediaViewer {
+        &self.media_viewer
+    }
+
+    pub fn media_viewer_mut(&mut self) -> &mut MobileMediaViewer {
+        &mut self.media_viewer
+    }
+
+    pub fn open_media_viewer(&mut self, item: MediaViewerItem) {
+        self.close_picker();
+        self.pinch_zoom.reset();
+        self.media_viewer.open(item);
+        self.ime.set_focused_field(None);
+        self.stack.push_screen(ScreenId::MediaViewer);
+    }
+
     pub fn set_fullscreen_live(&mut self, fullscreen: bool) {
         self.fullscreen_live = fullscreen;
     }
@@ -468,6 +521,14 @@ impl MobileUi {
             && let Some(cmd) = self.auth.on_server_url_edited(&text)
         {
             self.pending_commands.push(cmd);
+        } else if field_id == ImeFieldId::PickerSearch {
+            self.picker
+                .on_search_edited(&text, self.last_frame_time_nanos);
+        } else if field_id == ImeFieldId::SheetChatSearch
+            && let ScreenId::Chat(chat_id) = self.stack.current_screen()
+            && let Some(cmd) = self.chat.on_sheet_search_edited(chat_id, &text)
+        {
+            self.pending_commands.push(cmd);
         }
         self.ime_texts.insert(field_id, text);
     }
@@ -484,7 +545,7 @@ impl MobileUi {
     /// Dispatches Android system `Back`.
     pub fn on_back(&mut self) -> BackResult {
         if self.ime.is_picker_open() && !self.stack.has_interactive_overlay() {
-            self.ime.set_picker_open(false);
+            self.close_picker();
             return BackResult::DismissedOverlay;
         }
         if !self.stack.has_interactive_overlay()
@@ -499,6 +560,11 @@ impl MobileUi {
         match result {
             BackResult::PoppedScreen(ScreenId::MediaViewer) => {
                 self.pinch_zoom.reset();
+                self.media_viewer.reset();
+                self.ime.set_focused_field(None);
+            }
+            BackResult::PoppedScreen(ScreenId::Chat(_)) => {
+                self.cleanup_chat_exit();
             }
             BackResult::PoppedScreen(ScreenId::Call) => {
                 self.fullscreen_live = false;
@@ -543,10 +609,17 @@ impl MobileUi {
         let scale = safe_mobile_scale(ctx.scale);
         self.viewport_px = ctx.viewport_px;
         self.scale = scale;
+        self.last_frame_time_nanos = ctx.frame_time_nanos;
         self.recognizer.set_scale(scale);
         self.scroller.set_scale(scale);
 
         self.sync_auth_root(ctx.snapshot.auth_phase);
+        if let Some(cmd) = self.picker.tick(ctx.frame_time_nanos) {
+            self.pending_commands.push(cmd);
+        }
+        if let Some(eff) = self.media_viewer.sync_pending_save(ctx.snapshot) {
+            self.pending_shell_effects.push(eff);
+        }
         ctx.list
             .begin(ctx.viewport_px.0, ctx.viewport_px.1, scale, None);
         if self.stack.current_screen() == ScreenId::Auth
@@ -618,6 +691,9 @@ impl MobileUi {
                     self.pinch_zoom.reset();
                     self.auth.on_logout();
                     self.chats.on_logout();
+                    self.chat.reset();
+                    self.picker.reset();
+                    self.media_viewer.reset();
                 }
             }
             AuthPhase::Authenticated => {
@@ -631,30 +707,65 @@ impl MobileUi {
         }
     }
 
-    fn is_new_chat_sheet_open(&self) -> bool {
-        self.stack.top_interactive_overlay().is_some_and(|o| {
-            matches!(
-                o.kind,
-                OverlayKind::BottomSheet {
-                    kind: BottomSheetKind::NewChatOrGroup,
-                    ..
-                }
-            )
-        })
+    fn top_sheet_kind(&self) -> Option<BottomSheetKind> {
+        self.stack
+            .top_interactive_overlay()
+            .and_then(|o| match o.kind {
+                OverlayKind::BottomSheet { kind, .. } => Some(kind),
+                _ => None,
+            })
     }
 
-    fn reset_new_chat_sheet(&mut self) {
-        self.chats.sheet_mut().reset();
-        self.ime_texts.remove(&ImeFieldId::SheetNewChatSearch);
-        self.ime_texts.remove(&ImeFieldId::SheetNewGroupTitle);
+    fn is_new_chat_sheet_open(&self) -> bool {
+        self.top_sheet_kind() == Some(BottomSheetKind::NewChatOrGroup)
+    }
+
+    fn is_chat_sheet_open(&self) -> bool {
+        self.top_sheet_kind() == Some(BottomSheetKind::ChatMembersAndSearch)
+    }
+
+    fn close_picker(&mut self) {
+        self.ime.set_picker_open(false);
+        self.picker.reset();
+        self.ime_texts.remove(&ImeFieldId::PickerSearch);
+        if self.ime.focused_field() == Some(ImeFieldId::PickerSearch) {
+            self.ime.set_focused_field(None);
+        }
+    }
+
+    fn cleanup_chat_exit(&mut self) {
+        self.close_picker();
+        self.chat.reset();
+        self.pinned_images.clear();
+        self.ime_texts.remove(&ImeFieldId::ChatComposer);
+        self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
         self.ime.set_focused_field(None);
     }
 
+    fn cleanup_sheet(&mut self, kind: BottomSheetKind) {
+        match kind {
+            BottomSheetKind::NewChatOrGroup => {
+                self.chats.sheet_mut().reset();
+                self.ime_texts.remove(&ImeFieldId::SheetNewChatSearch);
+                self.ime_texts.remove(&ImeFieldId::SheetNewGroupTitle);
+                self.ime.set_focused_field(None);
+            }
+            BottomSheetKind::ChatMembersAndSearch => {
+                self.chat.sheet_mut().reset();
+                self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
+                self.ime.set_focused_field(None);
+            }
+            _ => self.ime.set_focused_field(None),
+        }
+    }
+
     fn dismiss_top_overlay(&mut self) -> BackResult {
-        let was_new_chat_sheet = self.is_new_chat_sheet_open();
+        let sheet_kind = self.top_sheet_kind();
         let result = self.stack.on_back();
-        if result == BackResult::DismissedOverlay && was_new_chat_sheet {
-            self.reset_new_chat_sheet();
+        if result == BackResult::DismissedOverlay
+            && let Some(kind) = sheet_kind
+        {
+            self.cleanup_sheet(kind);
         }
         result
     }
@@ -663,9 +774,10 @@ impl MobileUi {
         if self.is_new_chat_sheet_open() {
             return self.chats.hit_test(x, y, self.scale, true);
         }
-        if let Some(overlay) = self.stack.top_interactive_overlay()
-            && matches!(overlay.kind, OverlayKind::BottomSheet { .. })
-        {
+        if self.is_chat_sheet_open() {
+            return self.chat.hit_test(x, y, self.scale, true);
+        }
+        if self.top_sheet_kind().is_some() {
             return GestureTarget {
                 drag: GestureDrag::Sheet(1),
                 ..GestureTarget::default()
@@ -674,14 +786,41 @@ impl MobileUi {
         match self.stack.current_screen() {
             ScreenId::Auth => self.auth.hit_test(x, y, self.scale),
             ScreenId::Chats => self.chats.hit_test(x, y, self.scale, false),
+            ScreenId::Chat(_) => {
+                if self.ime.is_picker_open()
+                    && let Some(t) = self.picker.hit_test(x, y, self.scale)
+                {
+                    return t;
+                }
+                self.chat.hit_test(x, y, self.scale, false)
+            }
+            ScreenId::MediaViewer => {
+                self.media_viewer
+                    .hit_test(x, y, self.scale, self.pinch_zoom.scale)
+            }
             _ => GestureTarget::default(),
         }
     }
 
-    fn apply_scroll_delta(&mut self, dy_px: f32) {
+    fn apply_scroll_delta(&mut self, dy_px: f32, drag_id: u64) {
         match self.stack.current_screen() {
             ScreenId::Auth => self.auth.scroll_by_px(dy_px),
             ScreenId::Chats if !self.is_new_chat_sheet_open() => self.chats.scroll_by_px(dy_px),
+            ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
+                if (picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&drag_id) {
+                    self.picker.scroll_by_px(dy_px);
+                } else {
+                    self.chat.scroll_by_px(dy_px);
+                }
+            }
+            ScreenId::MediaViewer if self.pinch_zoom.scale > 1.01 => {
+                self.pinch_zoom.apply_pan(
+                    0.0,
+                    -dy_px,
+                    self.viewport_px.0 as f32,
+                    self.viewport_px.1 as f32,
+                );
+            }
             _ => {}
         }
     }
@@ -692,6 +831,9 @@ impl MobileUi {
             ScreenId::Chats if !self.is_new_chat_sheet_open() => {
                 self.chats.set_scroll_y_px(pos_px);
             }
+            ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
+                self.chat.set_scroll_y_px(pos_px);
+            }
             _ => {}
         }
     }
@@ -701,12 +843,31 @@ impl MobileUi {
         for g in gestures {
             match g {
                 Gesture::SheetDrag { offset_px, .. } => {
-                    self.stack.update_sheet_drag(offset_px);
+                    if self.stack.current_screen() == ScreenId::MediaViewer
+                        && !self.stack.has_interactive_overlay()
+                    {
+                        self.media_viewer.set_dismiss_drag_px(offset_px);
+                    } else {
+                        self.stack.update_sheet_drag(offset_px);
+                    }
                 }
                 Gesture::SheetRelease { close, .. } => {
-                    let was_new_chat_sheet = self.is_new_chat_sheet_open();
-                    if self.stack.release_sheet_drag(close, now_ns) && was_new_chat_sheet {
-                        self.reset_new_chat_sheet();
+                    if self.stack.current_screen() == ScreenId::MediaViewer
+                        && !self.stack.has_interactive_overlay()
+                    {
+                        if self.media_viewer.release_swipe_drag(close, self.scale) {
+                            let _ = self.stack.pop_screen();
+                            self.pinch_zoom.reset();
+                            self.media_viewer.reset();
+                            self.ime.set_focused_field(None);
+                        }
+                    } else {
+                        let sheet_kind = self.top_sheet_kind();
+                        if self.stack.release_sheet_drag(close, now_ns)
+                            && let Some(kind) = sheet_kind
+                        {
+                            self.cleanup_sheet(kind);
+                        }
                     }
                 }
                 Gesture::Pinch { factor, x_px, y_px } => {
@@ -724,12 +885,15 @@ impl MobileUi {
                     }
                 }
                 Gesture::Tap(node_id) => self.handle_tap(node_id, now_ns),
-                Gesture::Scroll { dy_px, .. } => self.apply_scroll_delta(-dy_px),
+                Gesture::Scroll { node, dy_px } => self.apply_scroll_delta(-dy_px, node.0),
                 Gesture::Fling { v_px_s, .. } => {
                     let (pos, max_y) = match self.stack.current_screen() {
                         ScreenId::Auth => (self.auth.scroll_y_px(), self.auth.max_scroll_px()),
                         ScreenId::Chats if !self.is_new_chat_sheet_open() => {
                             (self.chats.scroll_y_px(), self.chats.max_scroll_px())
+                        }
+                        ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
+                            (self.chat.scroll_y_px(), self.chat.max_scroll_px())
                         }
                         _ => (0.0, 0),
                     };
@@ -772,11 +936,8 @@ impl MobileUi {
             if let Some(kind) = outcome.open_sheet {
                 self.stack.open_bottom_sheet(kind, now_ns);
             }
-            if outcome.dismiss_sheet_scrim {
-                let was_new_chat_sheet = self.is_new_chat_sheet_open();
-                if self.stack.try_dismiss_scrim_tap(now_ns) && was_new_chat_sheet {
-                    self.reset_new_chat_sheet();
-                }
+            if outcome.dismiss_sheet_scrim && self.stack.try_dismiss_scrim_tap(now_ns) {
+                self.cleanup_sheet(BottomSheetKind::NewChatOrGroup);
             }
             if outcome.close_sheet {
                 let _ = self.dismiss_top_overlay();
@@ -788,6 +949,95 @@ impl MobileUi {
             if let Some(focus) = outcome.focus_field {
                 self.ime.set_focused_field(focus);
             }
+            return;
+        }
+        if (chat::CHAT_NODE_MIN..=chat::CHAT_NODE_MAX).contains(&node_id.0)
+            && let ScreenId::Chat(chat_id) = self.stack.current_screen()
+        {
+            self.handle_chat_tap(node_id, chat_id, now_ns);
+            return;
+        }
+        if (picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&node_id.0)
+            && let ScreenId::Chat(chat_id) = self.stack.current_screen()
+            && self.ime.is_picker_open()
+        {
+            let out = self
+                .picker
+                .handle_tap(node_id, chat_id, self.chat.reply_to_id());
+            self.pending_commands.extend(out.commands);
+            if let Some(emoji) = out.append_composer_text {
+                self.ime_texts
+                    .entry(ImeFieldId::ChatComposer)
+                    .or_default()
+                    .push_str(&emoji);
+            }
+            if let Some(q) = out.set_picker_search_text {
+                self.ime_texts.insert(ImeFieldId::PickerSearch, q);
+            }
+            if out.close_picker {
+                self.close_picker();
+            }
+            if let Some(focus) = out.focus_field {
+                self.ime.set_focused_field(focus);
+            }
+            return;
+        }
+        if (media_viewer::VIEWER_NODE_MIN..=media_viewer::VIEWER_NODE_MAX).contains(&node_id.0)
+            && self.stack.current_screen() == ScreenId::MediaViewer
+        {
+            let out = self.media_viewer.handle_tap(node_id);
+            self.pending_commands.extend(out.commands);
+            self.pending_shell_effects.extend(out.shell_effects);
+            if out.close_viewer {
+                let _ = self.stack.pop_screen();
+                self.pinch_zoom.reset();
+                self.media_viewer.reset();
+                self.ime.set_focused_field(None);
+            }
+        }
+    }
+
+    fn handle_chat_tap(&mut self, node_id: GestureNodeId, chat_id: Uuid, now_ns: u64) {
+        let sheet_open = self.is_chat_sheet_open();
+        let out = self
+            .chat
+            .handle_tap(node_id, chat_id, &self.ime_texts, sheet_open);
+        self.pending_commands.extend(out.commands);
+        self.pending_shell_effects.extend(out.shell_effects);
+        if out.clear_composer {
+            self.ime_texts.remove(&ImeFieldId::ChatComposer);
+        }
+        if out.toggle_picker {
+            if self.ime.is_picker_open() {
+                self.close_picker();
+            } else {
+                self.picker.open_composer(PickerTab::Gifs);
+                self.ime.set_picker_open(true);
+                self.ime.set_focused_field(None);
+            }
+        }
+        if let Some(item) = out.open_media {
+            self.open_media_viewer(item);
+        }
+        if let Some(kind) = out.open_sheet {
+            self.close_picker();
+            self.stack.open_bottom_sheet(kind, now_ns);
+        }
+        if out.dismiss_sheet_scrim && self.stack.try_dismiss_scrim_tap(now_ns) {
+            self.cleanup_sheet(BottomSheetKind::ChatMembersAndSearch);
+        }
+        if out.close_sheet {
+            let _ = self.dismiss_top_overlay();
+        }
+        if out.clear_sheet_fields {
+            self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
+        }
+        if out.pop_chat {
+            let _ = self.stack.pop_screen();
+            self.cleanup_chat_exit();
+        }
+        if let Some(focus) = out.focus_field {
+            self.ime.set_focused_field(focus);
         }
     }
 
@@ -822,6 +1072,68 @@ impl MobileUi {
                 self.pinned_avatars
                     .extend(self.chats.rendered_avatar_ids().iter().copied());
             }
+            ScreenId::Chat(chat_id) => {
+                let picker_open =
+                    self.ime.is_picker_open() && !self.stack.has_interactive_overlay();
+                let picker_rect_px = if picker_open {
+                    Some(self.ime.picker_panel_rect_px(
+                        ctx.viewport_px.0,
+                        ctx.viewport_px.1,
+                        self.insets.bottom_px,
+                        scale,
+                    ))
+                } else {
+                    None
+                };
+                let bottom_reserved_px = picker_rect_px
+                    .map(|r| (ctx.viewport_px.1 as f32 - r.y).max(0.0).round() as i32)
+                    .unwrap_or_else(|| self.insets.ime_px.max(self.insets.bottom_px));
+                let chat_cmds = self.chat.render(chat::ChatRenderArgs {
+                    list: ctx.list,
+                    text: ctx.text,
+                    avatars: ctx.avatars,
+                    images: &mut self.images,
+                    snapshot: ctx.snapshot,
+                    stack: &self.stack,
+                    chat_id,
+                    ime_texts: &self.ime_texts,
+                    focused_field: self.ime.focused_field(),
+                    bottom_reserved_px,
+                    insets: self.insets,
+                    viewport_px: ctx.viewport_px,
+                    scale,
+                });
+                self.pending_commands.extend(chat_cmds);
+                self.pinned_images = self.chat.pinned_image_ids().clone();
+                self.pinned_avatars = self.chat.pinned_avatar_ids().clone();
+                if let Some(pr) = picker_rect_px {
+                    let q = self.ime_text(ImeFieldId::PickerSearch).to_owned();
+                    let picker_cmds = self.picker.render(picker::PickerRenderArgs {
+                        list: ctx.list,
+                        text: ctx.text,
+                        images: &mut self.images,
+                        snapshot: ctx.snapshot,
+                        panel_rect_px: pr,
+                        search_text: &q,
+                        focused_field: self.ime.focused_field(),
+                        scale,
+                    });
+                    self.pending_commands.extend(picker_cmds);
+                }
+            }
+            ScreenId::MediaViewer => {
+                self.media_viewer
+                    .render(media_viewer::MediaViewerRenderArgs {
+                        list: ctx.list,
+                        text: ctx.text,
+                        images: &mut self.images,
+                        snapshot: ctx.snapshot,
+                        pinch_zoom: self.pinch_zoom,
+                        insets: self.insets,
+                        viewport_px: ctx.viewport_px,
+                        scale,
+                    });
+            }
             screen => {
                 let vw_dp = ctx.viewport_px.0 as f32 / scale;
                 let vh_dp = ctx.viewport_px.1 as f32 / scale;
@@ -853,6 +1165,22 @@ impl MobileUi {
                 self.chats
                     .collect_ime_fields(&self.ime_texts, self.ime.focused_field(), scale)
             }
+            ScreenId::Chat(chat_id) => {
+                let mut fields = self.chat.collect_ime_fields(
+                    chat_id,
+                    &self.ime_texts,
+                    self.ime.focused_field(),
+                    scale,
+                );
+                if self.ime.is_picker_open() {
+                    fields.extend(self.picker.collect_ime_fields(
+                        &self.ime_texts,
+                        self.ime.focused_field(),
+                        scale,
+                    ));
+                }
+                fields
+            }
             _ => Vec::new(),
         }
     }
@@ -878,12 +1206,15 @@ impl MobileUi {
             return Some(33);
         }
         let mut soonest_ms: Option<u32> = None;
-        if let Some(deadline) = self.recognizer.deadline() {
+        for deadline in [
+            self.recognizer.deadline(),
+            self.stack.next_toast_expiry_ns(),
+            self.picker.next_deadline_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let rem_ms = deadline.saturating_sub(now_ns).div_ceil(1_000_000);
-            soonest_ms = Some(rem_ms.clamp(1, u64::from(u32::MAX)) as u32);
-        }
-        if let Some(expiry) = self.stack.next_toast_expiry_ns() {
-            let rem_ms = expiry.saturating_sub(now_ns).div_ceil(1_000_000);
             let clamped = rem_ms.clamp(1, u64::from(u32::MAX)) as u32;
             soonest_ms = Some(match soonest_ms {
                 Some(prev) => prev.min(clamped),
@@ -895,489 +1226,5 @@ impl MobileUi {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use rudis_core::traits::VideoSlot;
-    use rudis_draw::DrawCmd;
-
-    use super::*;
-
-    #[test]
-    fn test_mobile_ui_idle_returns_zero_fps_redraw_none() {
-        let mut ui = MobileUi::new();
-        let snapshot = AppStateSnapshot {
-            auth_phase: AuthPhase::Authenticated,
-            ..AppStateSnapshot::default()
-        };
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-
-        let out = ui.frame(MobileFrameCtx {
-            snapshot: &snapshot,
-            video_frames: &[],
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (824, 1830),
-            scale: 2.0,
-            frame_time_nanos: 10_000_000,
-        });
-
-        assert_eq!(out.next_frame_ms, None, "idle mobile UI must request 0 FPS");
-        assert_eq!(out.orientation, MobileOrientation::Portrait);
-        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
-    }
-
-    #[test]
-    fn test_image_texture_cache_enforces_16mb_budget_and_gpu_reset() {
-        let mut cache = ImageTextureCache::new();
-        let mut list = DrawList::new();
-
-        // Each 1024x1024 RGBA texture is 4 MiB; 5 uploads => 20 MiB > 16 MiB budget.
-        let pixels = vec![0xFF_u8; 1024 * 1024 * 4];
-        let mut ids = Vec::new();
-        for _ in 0..5 {
-            let id = Uuid::new_v4();
-            ids.push(id);
-            let tid = cache.get_or_upload(
-                ImageCacheKey::Attachment {
-                    id,
-                    max_dim: VIEWER_PX,
-                },
-                1024,
-                1024,
-                &pixels,
-                &mut list,
-            );
-            assert!(tid.is_some());
-        }
-
-        assert!(cache.bytes_used() <= MOBILE_IMAGE_GPU_BUDGET_BYTES);
-        assert_eq!(cache.len(), 4);
-        assert_eq!(cache.pending_free_count(), 1);
-
-        // Flush emits FreeTexture and clears pending_frees.
-        cache.flush_pending_frees(&mut list);
-        assert_eq!(cache.pending_free_count(), 0);
-        assert!(
-            list.cmds()
-                .iter()
-                .any(|c| matches!(c, DrawCmd::FreeTexture(_)))
-        );
-
-        // Evict one more, then reset_gpu drops pending_frees without emitting FreeTexture.
-        let extra = Uuid::new_v4();
-        let _ = cache.get_or_upload(
-            ImageCacheKey::Attachment {
-                id: extra,
-                max_dim: VIEWER_PX,
-            },
-            1024,
-            1024,
-            &pixels,
-            &mut list,
-        );
-        assert_eq!(cache.pending_free_count(), 1);
-
-        cache.reset_gpu();
-        assert!(cache.is_empty());
-        assert_eq!(cache.bytes_used(), 0);
-        assert_eq!(cache.pending_free_count(), 0);
-    }
-
-    #[test]
-    fn test_mobile_ui_on_gpu_lost_resets_all_gpu_caches() {
-        let mut ui = MobileUi::new();
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-
-        // Populate ImageTextureCache.
-        let att_id = Uuid::new_v4();
-        let rgba = vec![255_u8; 4 * 4 * 4];
-        let _ = ui.images_mut().get_or_upload(
-            ImageCacheKey::Attachment {
-                id: att_id,
-                max_dim: THUMB_PX,
-            },
-            4,
-            4,
-            &rgba,
-            &mut list,
-        );
-        assert_eq!(ui.images().len(), 1);
-
-        // Populate VideoTexturePool with a frame at version 1.
-        let frame = UiVideoFrame {
-            slot: VideoSlot::LocalPreview,
-            version: 1,
-            width: 2,
-            height: 2,
-            premul_rgba: Arc::from([255_u8; 16]),
-            yuv_i420: None,
-            rotation_deg: 0,
-            mirror: true,
-        };
-        let _ = videos.bind_frame(&mut list, &frame);
-
-        // Simulate EGL context loss: must reset all caches without panic and
-        // force video re-upload even on the same frame.version == 1.
-        ui.on_gpu_lost(&mut text, &mut avatars, &mut videos);
-        assert!(ui.images().is_empty());
-        assert_eq!(ui.images().pending_free_count(), 0);
-
-        let mut list2 = DrawList::new();
-        let _ = videos.bind_frame(&mut list2, &frame);
-        assert!(
-            list2
-                .cmds()
-                .iter()
-                .any(|c| matches!(c, DrawCmd::UploadTexture(_))),
-            "after on_gpu_lost, VideoTexturePool must re-upload even with unchanged version"
-        );
-    }
-
-    fn send_pinch_2x(ui: &mut MobileUi, t0: u64) {
-        ui.on_touch(TouchInput {
-            action: TouchAction::Down,
-            pointer_id: 0,
-            x: 100.0,
-            y: 200.0,
-            time_nanos: t0,
-        });
-        ui.on_touch(TouchInput {
-            action: TouchAction::Down,
-            pointer_id: 1,
-            x: 200.0,
-            y: 200.0,
-            time_nanos: t0 + 1_000_000,
-        });
-        ui.on_touch(TouchInput {
-            action: TouchAction::Move,
-            pointer_id: 1,
-            x: 300.0,
-            y: 200.0,
-            time_nanos: t0 + 2_000_000,
-        });
-        ui.on_touch(TouchInput {
-            action: TouchAction::Up,
-            pointer_id: 1,
-            x: 300.0,
-            y: 200.0,
-            time_nanos: t0 + 3_000_000,
-        });
-        ui.on_touch(TouchInput {
-            action: TouchAction::Up,
-            pointer_id: 0,
-            x: 100.0,
-            y: 200.0,
-            time_nanos: t0 + 4_000_000,
-        });
-    }
-
-    #[test]
-    fn test_pinch_uses_viewport_and_only_applies_on_viewer_or_fullscreen_call() {
-        let mut ui = MobileUi::new();
-        let snapshot = AppStateSnapshot {
-            auth_phase: AuthPhase::Authenticated,
-            ..AppStateSnapshot::default()
-        };
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-
-        let _ = ui.frame(MobileFrameCtx {
-            snapshot: &snapshot,
-            video_frames: &[],
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (1000, 2000),
-            scale: 2.0,
-            frame_time_nanos: 1_000_000,
-        });
-        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
-
-        // Pinch on Chats must be ignored.
-        send_pinch_2x(&mut ui, 10_000_000);
-        assert_eq!(ui.pinch_zoom().scale, 1.0);
-        assert_eq!(ui.pinch_zoom().pan_x_px, 0.0);
-
-        // Pinch on Call without fullscreen_live must be ignored.
-        ui.stack_mut().push_screen(ScreenId::Call);
-        send_pinch_2x(&mut ui, 20_000_000);
-        assert_eq!(ui.pinch_zoom().scale, 1.0);
-
-        // Pinch on fullscreen Call must zoom with non-zero focal pan.
-        ui.set_fullscreen_live(true);
-        send_pinch_2x(&mut ui, 30_000_000);
-        assert!((ui.pinch_zoom().scale - 2.0).abs() < 1e-3);
-        assert!(
-            ui.pinch_zoom().pan_x_px.abs() > 0.0 && ui.pinch_zoom().pan_y_px.abs() > 0.0,
-            "pinch must compute focal pan using real viewport dimensions"
-        );
-
-        // Pinch on MediaViewer must also zoom with non-zero focal pan.
-        let _ = ui.on_back(); // exits fullscreen_live and resets pinch_zoom
-        ui.stack_mut().push_screen(ScreenId::MediaViewer);
-        send_pinch_2x(&mut ui, 40_000_000);
-        assert!((ui.pinch_zoom().scale - 2.0).abs() < 1e-3);
-        assert!(
-            ui.pinch_zoom().pan_x_px.abs() > 0.0 && ui.pinch_zoom().pan_y_px.abs() > 0.0,
-            "MediaViewer pinch must compute focal pan using real viewport dimensions"
-        );
-    }
-
-    #[test]
-    fn test_o2_orientation_and_back_reset_for_fullscreen_live() {
-        let mut ui = MobileUi::new();
-        let snapshot = AppStateSnapshot {
-            auth_phase: AuthPhase::Authenticated,
-            ..AppStateSnapshot::default()
-        };
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-
-        let mut run_frame = |ui: &mut MobileUi, t: u64| {
-            ui.frame(MobileFrameCtx {
-                snapshot: &snapshot,
-                video_frames: &[],
-                list: &mut list,
-                text: &mut text,
-                avatars: &mut avatars,
-                videos: &mut videos,
-                viewport_px: (1000, 2000),
-                scale: 2.0,
-                frame_time_nanos: t,
-            })
-        };
-
-        let out = run_frame(&mut ui, 1_000_000);
-        assert_eq!(out.orientation, MobileOrientation::Portrait);
-
-        // Fullscreen LIVE on Call allows landscape.
-        ui.stack_mut().push_screen(ScreenId::Call);
-        ui.set_fullscreen_live(true);
-        let out = run_frame(&mut ui, 2_000_000);
-        assert_eq!(out.orientation, MobileOrientation::LandscapeAllowed);
-
-        // Zoom in while fullscreen LIVE, then press Back: exits fullscreen and resets pinch.
-        send_pinch_2x(&mut ui, 10_000_000);
-        assert!(ui.pinch_zoom().scale > 1.0);
-        assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
-        assert_eq!(ui.stack().current_screen(), ScreenId::Call);
-        assert_eq!(ui.pinch_zoom().scale, 1.0);
-        let out = run_frame(&mut ui, 20_000_000);
-        assert_eq!(out.orientation, MobileOrientation::Portrait);
-
-        // Second Back pops Call.
-        assert_eq!(ui.on_back(), BackResult::PoppedScreen(ScreenId::Call));
-        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
-
-        // Even if fullscreen_live is true on a non-Call screen, orientation stays Portrait.
-        ui.set_fullscreen_live(true);
-        let out = run_frame(&mut ui, 30_000_000);
-        assert_eq!(out.orientation, MobileOrientation::Portrait);
-    }
-
-    #[test]
-    fn test_image_texture_cache_default_has_budget_and_disjoint_id() {
-        let mut cache = ImageTextureCache::default();
-        let mut list = DrawList::new();
-        let rgba = vec![0xFF_u8; 4 * 4 * 4];
-        let tid = cache.get_or_upload(
-            ImageCacheKey::Attachment {
-                id: Uuid::new_v4(),
-                max_dim: THUMB_PX,
-            },
-            4,
-            4,
-            &rgba,
-            &mut list,
-        );
-        assert_eq!(tid, Some(TextureId(MOBILE_IMAGE_TEX_BASE)));
-    }
-
-    #[test]
-    fn test_idle_zero_fps_when_video_call_minimized() {
-        let mut ui = MobileUi::new();
-        let snapshot = AppStateSnapshot {
-            auth_phase: AuthPhase::Authenticated,
-            ..AppStateSnapshot::default()
-        };
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-        let video_frame = UiVideoFrame {
-            slot: VideoSlot::LocalPreview,
-            version: 1,
-            width: 2,
-            height: 2,
-            premul_rgba: Arc::from([255_u8; 16]),
-            yuv_i420: None,
-            rotation_deg: 0,
-            mirror: true,
-        };
-
-        // Transition to Chats and render with active video frames while call is minimized.
-        let out = ui.frame(MobileFrameCtx {
-            snapshot: &snapshot,
-            video_frames: std::slice::from_ref(&video_frame),
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (824, 1830),
-            scale: 2.0,
-            frame_time_nanos: 10_000_000,
-        });
-        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
-        assert_eq!(
-            out.next_frame_ms, None,
-            "minimized video call on non-Call screen must stay at 0 FPS"
-        );
-
-        // On Call screen with video frames, immediate redraw is requested.
-        ui.stack_mut().push_screen(ScreenId::Call);
-        let out = ui.frame(MobileFrameCtx {
-            snapshot: &snapshot,
-            video_frames: std::slice::from_ref(&video_frame),
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (824, 1830),
-            scale: 2.0,
-            frame_time_nanos: 20_000_000,
-        });
-        assert_eq!(out.next_frame_ms, Some(0));
-
-        // On Call screen without video frames in idle, stay at 0 FPS.
-        let out = ui.frame(MobileFrameCtx {
-            snapshot: &snapshot,
-            video_frames: &[],
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (824, 1830),
-            scale: 2.0,
-            frame_time_nanos: 30_000_000,
-        });
-        assert_eq!(out.next_frame_ms, None);
-    }
-
-    #[test]
-    fn test_sync_auth_root_clears_ram_on_logout_and_password_on_login() {
-        let mut ui = MobileUi::new();
-        let mut list = DrawList::new();
-        let mut text = TextSystem::without_fallback();
-        let mut avatars = AvatarTextureCache::new();
-        let mut videos = VideoTexturePool::new();
-
-        // Populate auth fields before login.
-        ui.on_ime_text(
-            ImeFieldId::AuthServerUrl,
-            "https://chat.example".to_string(),
-        );
-        ui.on_ime_text(ImeFieldId::AuthUsername, "alice".to_string());
-        ui.on_ime_text(ImeFieldId::AuthPassword, "s3cr3t".to_string());
-        ui.ime_mut()
-            .set_focused_field(Some(ImeFieldId::AuthPassword));
-
-        let authed = AppStateSnapshot {
-            auth_phase: AuthPhase::Authenticated,
-            ..AppStateSnapshot::default()
-        };
-        let _ = ui.frame(MobileFrameCtx {
-            snapshot: &authed,
-            video_frames: &[],
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (1000, 2000),
-            scale: 2.0,
-            frame_time_nanos: 1_000_000,
-        });
-        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
-        assert_eq!(
-            ui.ime_text(ImeFieldId::AuthPassword),
-            "",
-            "AuthPassword must be cleared from RAM upon Authenticated"
-        );
-        assert_eq!(
-            ui.ime_text(ImeFieldId::AuthServerUrl),
-            "https://chat.example"
-        );
-
-        // Populate session RAM state while authenticated.
-        ui.on_ime_text(ImeFieldId::ChatComposer, "secret draft".to_string());
-        ui.on_ime_text(ImeFieldId::ChatsSearch, "private query".to_string());
-        ui.ime_mut()
-            .set_focused_field(Some(ImeFieldId::ChatComposer));
-        ui.ime_mut().set_picker_open(true);
-        ui.pinned_images.insert(Uuid::new_v4());
-        ui.pinned_avatars.insert(Uuid::new_v4());
-        ui.stack_mut().push_screen(ScreenId::Call);
-        ui.set_fullscreen_live(true);
-        send_pinch_2x(&mut ui, 10_000_000);
-        assert!(ui.pinch_zoom().scale > 1.0);
-        ui.recognizer.down(
-            0,
-            100.0,
-            200.0,
-            20_000_000,
-            GestureTarget {
-                long: Some(GestureNodeId(1)),
-                ..GestureTarget::default()
-            },
-        );
-        assert!(ui.recognizer.deadline().is_some());
-        ui.scroller.fling(20_000_000, 0.0, 4000.0, 0, 10_000);
-        assert!(ui.scroller().is_active());
-
-        // Transition to LoggedOut (Logout / SessionRevoked) must clear RAM state.
-        let logged_out = AppStateSnapshot {
-            auth_phase: AuthPhase::LoggedOut,
-            ..AppStateSnapshot::default()
-        };
-        let _ = ui.frame(MobileFrameCtx {
-            snapshot: &logged_out,
-            video_frames: &[],
-            list: &mut list,
-            text: &mut text,
-            avatars: &mut avatars,
-            videos: &mut videos,
-            viewport_px: (1000, 2000),
-            scale: 2.0,
-            frame_time_nanos: 25_000_000,
-        });
-        assert_eq!(ui.stack().current_screen(), ScreenId::Auth);
-        assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
-        assert_eq!(ui.ime_text(ImeFieldId::ChatsSearch), "");
-        assert_eq!(ui.ime_text(ImeFieldId::AuthUsername), "");
-        assert_eq!(
-            ui.ime_text(ImeFieldId::AuthServerUrl),
-            "https://chat.example"
-        );
-        assert_eq!(ui.ime().focused_field(), None);
-        assert!(!ui.ime().is_picker_open());
-        assert!(ui.pinned_images.is_empty());
-        assert!(ui.pinned_avatars.is_empty());
-        assert!(!ui.fullscreen_live);
-        assert_eq!(ui.pinch_zoom().scale, 1.0);
-        assert!(!ui.scroller().is_active());
-        assert_eq!(ui.recognizer.deadline(), None);
-    }
-}
+#[path = "mod_tests.rs"]
+mod tests;
