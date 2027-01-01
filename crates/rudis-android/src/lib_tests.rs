@@ -1072,4 +1072,110 @@ mod media_engine_tests {
         assert!(pipeline.desired_webrtc_ns());
         pipeline.set_simulated_fe_duration(None);
     }
+
+    #[test]
+    fn test_picker_shell_effects_serialize_chat_id_and_max_attachment_bytes() {
+        use rudis_core::AppStateSnapshot;
+        use rudis_proto::ServerInfoDto;
+        use rudis_ui::mobile::{MobileOutput, ShellEffect};
+
+        use crate::protocol::{ActivityEvent, parse_activity_event};
+        use crate::ui_session::serialize_frame_output;
+
+        let chat_id = Uuid::new_v4();
+        let max_bytes: i64 = 25 * 1024 * 1024;
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            server_info: Some(ServerInfoDto {
+                server_name: "Test".to_string(),
+                require_invite_code: false,
+                allow_guest_join: false,
+                max_attachment_bytes: max_bytes,
+                proto_version: 1,
+            }),
+            ..AppStateSnapshot::default()
+        };
+
+        let output = MobileOutput {
+            shell_effects: vec![
+                ShellEffect::OpenPhotoPicker,
+                ShellEffect::OpenFilePicker,
+                ShellEffect::OpenAvatarPicker,
+            ],
+            ..MobileOutput::default()
+        };
+
+        let bytes = serialize_frame_output(&output, Some(&snapshot), None, false);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
+        let effects = parsed["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert_eq!(effects.len(), 3);
+
+        for (idx, expected_type) in [(0, "open_photo_picker"), (1, "open_file_picker")] {
+            assert_eq!(effects[idx]["type"].as_str(), Some(expected_type));
+            assert_eq!(
+                effects[idx]["chat_id"].as_str(),
+                Some(chat_id.to_string().as_str()),
+                "{expected_type} must include active chat_id"
+            );
+            assert_eq!(
+                effects[idx]["max_attachment_bytes"].as_u64(),
+                Some(max_bytes as u64),
+                "{expected_type} must include server_info.max_attachment_bytes"
+            );
+        }
+
+        // OpenAvatarPicker keeps Kotlin's 16 MiB avatar default and carries no chat_id.
+        assert_eq!(effects[2]["type"].as_str(), Some("open_avatar_picker"));
+        assert!(effects[2].get("chat_id").is_none());
+        assert!(effects[2].get("max_attachment_bytes").is_none());
+
+        // Round-trip: chat_id emitted to Kotlin parses cleanly in upload_picked_file.
+        let emitted_chat_id = effects[0]["chat_id"].as_str().expect("emitted chat_id");
+        let upload_json = serde_json::json!({
+            "type": "upload_picked_file",
+            "session_epoch": 1,
+            "chat_id": emitted_chat_id,
+            "path": "/data/user/0/dev.rudis.app/cache/uploads/photo.jpg",
+            "filename": "photo.jpg",
+            "mime_type": "image/jpeg",
+            "mode": "image",
+        })
+        .to_string();
+        let event =
+            parse_activity_event(upload_json.as_bytes()).expect("upload_picked_file must parse");
+        assert!(matches!(
+            event,
+            ActivityEvent::UploadPickedFile {
+                chat_id: parsed_chat_id,
+                ..
+            } if parsed_chat_id == chat_id
+        ));
+
+        // Active screen chat_id overrides snapshot.selected_chat_id; missing/non-positive limit omits field.
+        let screen_chat_id = Uuid::new_v4();
+        let empty_snap = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            server_info: Some(ServerInfoDto {
+                server_name: "Test".to_string(),
+                require_invite_code: false,
+                allow_guest_join: false,
+                max_attachment_bytes: 0,
+                proto_version: 1,
+            }),
+            ..AppStateSnapshot::default()
+        };
+        let bytes2 =
+            serialize_frame_output(&output, Some(&empty_snap), Some(screen_chat_id), false);
+        let parsed2: serde_json::Value = serde_json::from_slice(&bytes2).expect("valid frame json");
+        let effects2 = parsed2["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert_eq!(
+            effects2[0]["chat_id"].as_str(),
+            Some(screen_chat_id.to_string().as_str())
+        );
+        assert!(effects2[0].get("max_attachment_bytes").is_none());
+    }
 }

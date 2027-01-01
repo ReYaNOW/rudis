@@ -13,7 +13,7 @@ use rudis_proto::{AttachmentUploadMode, CallKind, CallStatus};
 use rudis_text::{BitmapEmojiRaster, SystemFallbackFonts, TextSystem};
 use rudis_ui::mobile::{
     AutofillHint, BackResult, ImeFieldId, ImeFieldSpec, ImeInputType, MobileFrameCtx, MobileInsets,
-    MobileOrientation, MobileOutput, MobileUi, ShellEffect, TouchAction, TouchInput,
+    MobileOrientation, MobileOutput, MobileUi, ScreenId, ShellEffect, TouchAction, TouchInput,
     safe_mobile_scale,
 };
 use rudis_ui::{AvatarTextureCache, VideoTexturePool};
@@ -146,8 +146,18 @@ enum ShellEffectJson<'a> {
         accept_call_id: Option<String>,
     },
     RequestCameraEnable,
-    OpenPhotoPicker,
-    OpenFilePicker,
+    OpenPhotoPicker {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_attachment_bytes: Option<u64>,
+    },
+    OpenFilePicker {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_attachment_bytes: Option<u64>,
+    },
     OpenAvatarPicker,
     SaveToDownloads {
         local_path: &'a str,
@@ -160,7 +170,12 @@ enum ShellEffectJson<'a> {
     ExitApp,
 }
 
-fn serialize_frame_output(output: &MobileOutput, exit_app: bool) -> Vec<u8> {
+pub(crate) fn serialize_frame_output(
+    output: &MobileOutput,
+    snapshot: Option<&AppStateSnapshot>,
+    active_chat_id: Option<Uuid>,
+    exit_app: bool,
+) -> Vec<u8> {
     let orientation = match output.orientation {
         MobileOrientation::Portrait => "portrait",
         MobileOrientation::LandscapeAllowed => "landscape_allowed",
@@ -170,10 +185,15 @@ fn serialize_frame_output(output: &MobileOutput, exit_app: bool) -> Vec<u8> {
         .iter()
         .map(ime_field_to_json)
         .collect::<Vec<_>>();
+    let picker_chat_id = active_chat_id.or_else(|| snapshot.and_then(|s| s.selected_chat_id));
+    let max_attachment_bytes = snapshot
+        .and_then(|s| s.server_info.as_ref())
+        .and_then(|info| u64::try_from(info.max_attachment_bytes).ok())
+        .filter(|&bytes| bytes > 0);
     let mut shell_effects = output
         .shell_effects
         .iter()
-        .map(shell_effect_to_json)
+        .map(|effect| shell_effect_to_json(effect, picker_chat_id, max_attachment_bytes))
         .collect::<Vec<_>>();
     if exit_app {
         shell_effects.push(ShellEffectJson::ExitApp);
@@ -219,7 +239,11 @@ fn ime_field_to_json(field: &ImeFieldSpec) -> ImeFieldJson<'_> {
     }
 }
 
-fn shell_effect_to_json(effect: &ShellEffect) -> ShellEffectJson<'_> {
+fn shell_effect_to_json(
+    effect: &ShellEffect,
+    picker_chat_id: Option<Uuid>,
+    max_attachment_bytes: Option<u64>,
+) -> ShellEffectJson<'_> {
     match effect {
         ShellEffect::RequestCallJoin {
             chat_id,
@@ -231,8 +255,14 @@ fn shell_effect_to_json(effect: &ShellEffect) -> ShellEffectJson<'_> {
             accept_call_id: accept_call_id.map(|id| id.to_string()),
         },
         ShellEffect::RequestCameraEnable => ShellEffectJson::RequestCameraEnable,
-        ShellEffect::OpenPhotoPicker => ShellEffectJson::OpenPhotoPicker,
-        ShellEffect::OpenFilePicker => ShellEffectJson::OpenFilePicker,
+        ShellEffect::OpenPhotoPicker => ShellEffectJson::OpenPhotoPicker {
+            chat_id: picker_chat_id.map(|id| id.to_string()),
+            max_attachment_bytes,
+        },
+        ShellEffect::OpenFilePicker => ShellEffectJson::OpenFilePicker {
+            chat_id: picker_chat_id.map(|id| id.to_string()),
+            max_attachment_bytes,
+        },
         ShellEffect::OpenAvatarPicker => ShellEffectJson::OpenAvatarPicker,
         ShellEffect::SaveToDownloads {
             local_path,
@@ -658,7 +688,12 @@ impl<E: Executor> UiSession<E> {
         }
         if self.viewport_px.0 == 0 || self.viewport_px.1 == 0 {
             let exit_app = std::mem::take(&mut self.pending_exit_app);
-            return Some(serialize_frame_output(&MobileOutput::default(), exit_app));
+            return Some(serialize_frame_output(
+                &MobileOutput::default(),
+                None,
+                None,
+                exit_app,
+            ));
         }
 
         let snapshot = host.runtime().snapshot();
@@ -686,8 +721,17 @@ impl<E: Executor> UiSession<E> {
             let _ = host.runtime().send_command(cmd.clone());
         }
 
+        let active_chat_id = match self.mobile_ui.stack().current_screen() {
+            ScreenId::Chat(chat_id) => Some(chat_id),
+            _ => snapshot.selected_chat_id,
+        };
         let exit_app = std::mem::take(&mut self.pending_exit_app);
-        Some(serialize_frame_output(&output, exit_app))
+        Some(serialize_frame_output(
+            &output,
+            Some(&snapshot),
+            active_chat_id,
+            exit_app,
+        ))
     }
 }
 
