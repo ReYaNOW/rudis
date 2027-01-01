@@ -1711,7 +1711,10 @@ impl CoreWorker {
                     )),
                     _ => None,
                 };
-                let is_read_receipt = matches!(frame, ServerWsFrame::ReadReceipt { .. });
+                let syncs_unread = matches!(
+                    frame,
+                    ServerWsFrame::ReadReceipt { .. } | ServerWsFrame::MessageDeleted { .. }
+                );
                 let call_frame = match &frame {
                     ServerWsFrame::CallRinging { .. }
                     | ServerWsFrame::CallUpdated { .. }
@@ -1746,7 +1749,7 @@ impl CoreWorker {
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
                     self.maybe_notify_message(chat_id, sender_id, &body, has_attachments);
                     self.sync_unread_badge();
-                } else if is_read_receipt {
+                } else if syncs_unread {
                     self.sync_unread_badge();
                 }
             }
@@ -2438,7 +2441,9 @@ impl CoreWorker {
             return Ok((bytes, Some(cache.rel_path_for(attachment_id))));
         }
         let bytes = http.download_attachment(attachment_id).await?;
-        let stored = if let Some(cache) = self.state.attachment_cache.clone() {
+        let stored = if bytes.is_empty() {
+            None
+        } else if let Some(cache) = self.state.attachment_cache.clone() {
             cache
                 .put_background(attachment_id, bytes.clone())
                 .await
@@ -2636,29 +2641,58 @@ impl CoreWorker {
                 None
             };
 
-            let fetched = if let Some(hit) = cached {
-                Ok(hit)
+            let (fetched, from_cache) = if let Some(hit) = cached {
+                (Ok(hit), true)
             } else {
                 match http.download_attachment(attachment_id).await {
-                    Ok(bytes) => {
-                        let stored = if let Some(cache) = attachment_cache {
-                            cache
-                                .put_background(attachment_id, bytes.clone())
-                                .await
-                                .ok()
-                        } else {
-                            None
-                        };
-                        Ok((bytes, stored))
-                    }
-                    Err(err) => Err(err.to_string()),
+                    Ok(bytes) => (Ok((bytes, None)), false),
+                    Err(err) => (Err(err.to_string()), false),
                 }
             };
 
             let result = match fetched {
                 Ok((bytes, stored)) => {
-                    match AttachmentCache::decode_image_background(bytes).await {
-                        Ok(decoded) => Ok((decoded, stored)),
+                    match AttachmentCache::decode_image_background(bytes.clone()).await {
+                        Ok(decoded) => {
+                            let final_stored = if from_cache || bytes.is_empty() {
+                                stored
+                            } else if let Some(cache) = attachment_cache.as_ref() {
+                                cache.put_background(attachment_id, bytes).await.ok()
+                            } else {
+                                None
+                            };
+                            Ok((decoded, final_stored))
+                        }
+                        Err(_) if from_cache => {
+                            if let Some(cache) = attachment_cache.as_ref() {
+                                let _ = cache.remove_background(attachment_id).await;
+                            }
+                            match http.download_attachment(attachment_id).await {
+                                Ok(fresh_bytes) => {
+                                    match AttachmentCache::decode_image_background(
+                                        fresh_bytes.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(decoded) => {
+                                            let fresh_stored = if fresh_bytes.is_empty() {
+                                                None
+                                            } else if let Some(cache) = attachment_cache.as_ref() {
+                                                cache
+                                                    .put_background(attachment_id, fresh_bytes)
+                                                    .await
+                                                    .ok()
+                                            } else {
+                                                None
+                                            };
+                                            Ok((decoded, fresh_stored))
+                                        }
+                                        Err(retry_err) => Err(retry_err.to_string()),
+                                    }
+                                }
+                                Err(retry_err) => Err(retry_err.to_string()),
+                            }
+                        }
                         Err(err) => Err(err.to_string()),
                     }
                 }

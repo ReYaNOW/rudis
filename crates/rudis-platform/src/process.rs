@@ -36,7 +36,7 @@ pub struct ManagedChild {
 impl ManagedChild {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         configure_managed_command(command);
-        let mut child = command.spawn()?;
+        let mut child = spawn_with_etxtbsy_retry(command)?;
         let tree = match ProcessTree::attach_std_child(&child) {
             Ok(tree) => tree,
             Err(error) => {
@@ -336,7 +336,7 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
-        let child = command.spawn()?;
+        let child = spawn_with_etxtbsy_retry(command)?;
         Ok(child.id())
     }
 
@@ -350,11 +350,11 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 
         let base_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
         command.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB);
-        match command.spawn() {
+        match spawn_with_etxtbsy_retry(command) {
             Ok(child) => Ok(child.id()),
             Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 command.creation_flags(base_flags);
-                let child = command.spawn()?;
+                let child = spawn_with_etxtbsy_retry(command)?;
                 Ok(child.id())
             }
             Err(error) => Err(error),
@@ -363,7 +363,7 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 
     #[cfg(not(any(unix, windows)))]
     {
-        let child = command.spawn()?;
+        let child = spawn_with_etxtbsy_retry(command)?;
         Ok(child.id())
     }
 }
@@ -371,6 +371,29 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 /// Spawns a detached child process with null stdin, stdout, and stderr.
 pub fn spawn_detached(command: &mut Command) -> io::Result<u32> {
     spawn_detached_with_stdin(command, Stdio::null())
+}
+
+#[cfg(unix)]
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> io::Result<Child> {
+    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+    for delay_ms in RETRY_DELAYS_MS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    || error.raw_os_error() == Some(libc::ETXTBSY) =>
+            {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    command.spawn()
+}
+
+#[cfg(not(unix))]
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
 }
 
 fn configure_managed_command(command: &mut Command) {
@@ -1242,5 +1265,58 @@ mod tests {
                 .trim(),
             "rudis-win-eof-marker"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_script_creation_and_spawn_retries_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 16;
+
+        let root = Arc::new(std::env::temp_dir().join(format!(
+            "rudis-platform-etxtbsy-{}",
+            crate::next_operation_id()
+        )));
+        std::fs::create_dir_all(root.as_ref()).expect("create temp test dir");
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for thread_idx in 0..THREADS {
+            let root = Arc::clone(&root);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..ITERATIONS {
+                    let script_path = root.join(format!("script-{thread_idx}-{iter}.sh"));
+                    std::fs::write(&script_path, b"#!/bin/sh\nprintf ok\n")
+                        .expect("write temp script");
+                    let perms = std::fs::Permissions::from_mode(0o755);
+                    std::fs::set_permissions(&script_path, perms).expect("chmod temp script");
+
+                    let mut command = Command::new(&script_path);
+                    let output = run_command_output(&mut command, Duration::from_secs(5))
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "thread {thread_idx} iter {iter} failed ({:?}): {error}",
+                                error.kind()
+                            )
+                        });
+                    assert!(
+                        output.status.success(),
+                        "temp script exited with {:?}",
+                        output.status.code()
+                    );
+                    assert_eq!(output.stdout, b"ok");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+        let _ = std::fs::remove_dir_all(root.as_ref());
     }
 }

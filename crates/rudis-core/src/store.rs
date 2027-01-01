@@ -198,22 +198,52 @@ impl AttachmentCache {
     }
 
     /// Reads an attachment from the scoped cache and updates its LRU recency.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
     pub fn get(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
         let rel_path = self.rel_path_for(attachment_id);
-        let data = self.storage.read_file(&rel_path)?;
-        if data.is_some() {
-            self.touch(&rel_path);
+        let Some(data) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            let _ = self.remove(attachment_id);
+            return Ok(None);
         }
-        Ok(data)
+        self.touch(&rel_path);
+        Ok(Some(data))
     }
 
     /// Writes an attachment to the scoped cache and evicts oldest entries above `budget_bytes`.
+    ///
+    /// Empty slices are ignored so 0-byte files cannot poison the cache.
     pub fn put(&self, attachment_id: Uuid, bytes: &[u8]) -> Result<String, StorageError> {
         let rel_path = self.rel_path_for(attachment_id);
+        if bytes.is_empty() {
+            return Ok(rel_path);
+        }
         self.storage.write_file(&rel_path, bytes)?;
         self.touch(&rel_path);
         self.evict_over_budget(Some(&rel_path))?;
         Ok(rel_path)
+    }
+
+    /// Removes a single attachment entry from the scoped cache.
+    pub(crate) fn remove(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.remove(&rel_path);
+        }
+        self.storage.delete_file(&rel_path)
+    }
+
+    /// Removes a single attachment entry from the scoped cache on a blocking thread.
+    pub(crate) async fn remove_background(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.remove(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment cache remove task failed: {err}"))
+            })?
     }
 
     /// Writes an attachment and runs LRU eviction on a blocking thread off the UI/async worker.
@@ -1283,6 +1313,8 @@ impl AppState {
             } => {
                 self.advance_cursor(chat_id, event_seq);
                 let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let my_id = self.me.as_ref().map(|u| u.id);
+                let mut deleted_unread_candidate: Option<i64> = None;
                 let new_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) {
                     let was_latest_non_deleted = msgs
                         .iter()
@@ -1290,6 +1322,11 @@ impl AppState {
                         .find(|m| m.deleted_at.is_none())
                         .is_some_and(|m| m.id == message_id);
                     if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                        let was_deleted = msg.deleted_at.is_some();
+                        let is_own = my_id == Some(msg.sender_id);
+                        if !was_deleted && !is_own {
+                            deleted_unread_candidate = Some(msg.seq);
+                        }
                         msg.body.clear();
                         msg.attachments.clear();
                         msg.reactions.clear();
@@ -1305,6 +1342,12 @@ impl AppState {
                 } else {
                     None
                 };
+                if let Some(msg_seq) = deleted_unread_candidate
+                    && let Some(chat) = self.chats.get_mut(&chat_id)
+                    && msg_seq > chat.last_read_seq
+                {
+                    chat.unread_count = chat.unread_count.saturating_sub(1);
+                }
                 if let Some(fallback_msg) = new_latest {
                     let next_preview = fallback_msg
                         .as_ref()
