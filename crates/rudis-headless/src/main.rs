@@ -51,6 +51,7 @@ const STAGE1_SCENES: [(&str, SceneFactory); 12] = [
 #[derive(Clone, Debug, PartialEq)]
 struct HeadlessConfig {
     out: PathBuf,
+    out_dir: Option<PathBuf>,
     width: u32,
     height: u32,
     scale: f32,
@@ -63,6 +64,7 @@ impl Default for HeadlessConfig {
     fn default() -> Self {
         Self {
             out: std::env::temp_dir().join(DEFAULT_OUT_FILE),
+            out_dir: None,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             scale: DEFAULT_SCALE,
@@ -105,10 +107,17 @@ fn parse_non_empty_scene(flag: &str, value: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err(format!("{flag} requires a non-empty scene name"));
     }
-    if !rudis_headless::NAMED_SCENES.contains(&trimmed) {
+    if !rudis_headless::NAMED_SCENES.contains(&trimmed) && !rudis_headless::is_mobile_scene(trimmed)
+    {
         return Err(format!(
-            "unknown {flag} value '{trimmed}'; expected one of: {}",
-            rudis_headless::NAMED_SCENES.join(", ")
+            "unknown {flag} value '{trimmed}'; expected one of: {}, {}, {}",
+            rudis_headless::NAMED_SCENES.join(", "),
+            rudis_headless::MOBILE_SCENES
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>()
+                .join(", "),
+            rudis_headless::MOBILE_ALL_SCENE,
         ));
     }
     Ok(trimmed.to_string())
@@ -144,6 +153,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
             config.scale = parse_positive_f32("--scale", value)?;
         } else if arg == "--smoke" {
             config.scene = None;
+            config.out_dir = None;
             config.dump_stage1_scenes = None;
             config.dump_update_scenes = None;
         } else if arg == "--scene" {
@@ -153,6 +163,13 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
             config.scene = Some(parse_non_empty_scene("--scene", &value)?);
         } else if let Some(value) = arg.strip_prefix("--scene=") {
             config.scene = Some(parse_non_empty_scene("--scene", value)?);
+        } else if arg == "--out-dir" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--out-dir requires a directory path".to_string())?;
+            config.out_dir = Some(parse_non_empty_dir("--out-dir", &value)?);
+        } else if let Some(value) = arg.strip_prefix("--out-dir=") {
+            config.out_dir = Some(parse_non_empty_dir("--out-dir", value)?);
         } else if arg == "--dump-stage1-scenes" {
             let value = iter
                 .next()
@@ -190,6 +207,11 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
             "--scene, --dump-stage1-scenes, and --dump-update-scenes cannot be combined"
                 .to_string(),
         );
+    }
+
+    if config.scene.as_deref() == Some(rudis_headless::MOBILE_ALL_SCENE) && config.out_dir.is_none()
+    {
+        return Err("--scene mobile-all requires --out-dir <dir>".to_string());
     }
 
     Ok(config)
@@ -292,6 +314,39 @@ fn main() {
     }
 
     if let Some(scene_name) = config.scene.as_deref() {
+        if scene_name == rudis_headless::MOBILE_ALL_SCENE {
+            let Some(dir) = config.out_dir.as_deref() else {
+                eprintln!("rudis-headless failed: --scene mobile-all requires --out-dir <dir>");
+                std::process::exit(1);
+            };
+            match rudis_headless::export_mobile_scenes(dir) {
+                Ok(paths) => {
+                    for path in paths {
+                        println!("{}", path.display());
+                    }
+                }
+                Err(err) => {
+                    eprintln!("rudis-headless failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        if let Some(default_filename) = rudis_headless::mobile_scene_filename(scene_name) {
+            let out_path = config
+                .out_dir
+                .as_deref()
+                .map(|dir| dir.join(default_filename))
+                .unwrap_or_else(|| config.out.clone());
+            match rudis_headless::render_mobile_scene_to_png(scene_name, &out_path) {
+                Ok(_) => println!("{}", out_path.display()),
+                Err(err) => {
+                    eprintln!("rudis-headless failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         match rudis_headless::build_named_scene(scene_name).and_then(|mut app| {
             rudis_headless::render_ui_scene_png(
                 &config.out,
@@ -488,5 +543,34 @@ mod tests {
 
         assert_eq!(STAGE1_SCENES.len(), 12);
         assert_eq!(rudis_headless::UPDATE_SCENES.len(), 5);
+
+        let mobile_all = parse_cli_args([
+            "rudis-headless".to_string(),
+            "--scene".to_string(),
+            "mobile-all".to_string(),
+            "--out-dir".to_string(),
+            "/tmp/rudis-stage3-ui".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(mobile_all.scene.as_deref(), Some("mobile-all"));
+        assert_eq!(
+            mobile_all.out_dir,
+            Some(PathBuf::from("/tmp/rudis-stage3-ui"))
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--scene=mobile-all".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli_args([
+                "rudis-headless".to_string(),
+                "--scene=mobile-all".to_string(),
+                "--out-dir=".to_string(),
+            ])
+            .is_err()
+        );
     }
 }
