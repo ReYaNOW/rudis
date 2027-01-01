@@ -448,8 +448,6 @@ class CoreShellLogicTest {
                 rustText = "",
                 currentText = "привет",
                 lastSentText = "привет",
-                hasComposing = true,
-                hasFocus = true,
             ),
         )
 
@@ -459,8 +457,6 @@ class CoreShellLogicTest {
                 rustText = "слово👍",
                 currentText = "слово",
                 lastSentText = "слово",
-                hasComposing = true,
-                hasFocus = true,
             ),
         )
 
@@ -470,8 +466,6 @@ class CoreShellLogicTest {
                 rustText = "слово",
                 currentText = "слово1",
                 lastSentText = "слово",
-                hasComposing = true,
-                hasFocus = true,
             ),
         )
 
@@ -481,8 +475,6 @@ class CoreShellLogicTest {
                 rustText = "слово",
                 currentText = "слово",
                 lastSentText = "пред",
-                hasComposing = true,
-                hasFocus = true,
             ),
         )
     }

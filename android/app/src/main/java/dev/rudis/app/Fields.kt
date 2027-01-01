@@ -36,8 +36,6 @@ internal fun shouldApplyRustText(
     rustText: String,
     currentText: String,
     lastSentText: String,
-    hasComposing: Boolean,
-    hasFocus: Boolean,
 ): Boolean {
     if (rustText == currentText || rustText == lastSentText) {
         return false
@@ -225,7 +223,7 @@ internal class Fields(
         val hasComposing = editable != null &&
             BaseInputConnection.getComposingSpanStart(editable) >= 0
         val hasFocus = view.hasFocus()
-        if (!shouldApplyRustText(rustText, currentText, slot.lastSentText, hasComposing, hasFocus)) {
+        if (!shouldApplyRustText(rustText, currentText, slot.lastSentText)) {
             return
         }
         setViewText(slot, rustText)
@@ -269,8 +267,10 @@ internal class Fields(
                 if (slot.setting) return
                 val text = s?.toString() ?: ""
                 slot.lastSentText = text
-                val selStart = view.selectionStart.coerceAtLeast(0)
-                val selEnd = view.selectionEnd.coerceAtLeast(selStart)
+                val rawStart = view.selectionStart.coerceAtLeast(0)
+                val rawEnd = view.selectionEnd.coerceAtLeast(0)
+                val selStart = minOf(rawStart, rawEnd)
+                val selEnd = maxOf(rawStart, rawEnd)
                 listener.onTextInput(slot.id, text, selStart, selEnd)
             }
         })

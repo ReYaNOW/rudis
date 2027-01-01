@@ -431,8 +431,10 @@ impl<I: WindowItem> Window<I> {
 
     #[must_use]
     pub fn scroll_for(&self, anchor: usize, frac: f32) -> f64 {
-        self.tops[anchor] as f64
-            + f64::from(frac.clamp(0.0, 1.0)) * f64::from(self.items[anchor].height_px())
+        let (Some(&top), Some(item)) = (self.tops.get(anchor), self.items.get(anchor)) else {
+            return self.range_top as f64;
+        };
+        top as f64 + f64::from(frac.clamp(0.0, 1.0)) * f64::from(item.height_px())
     }
 
     pub fn apply_width(&mut self, ts: &mut TextSystem, width: i64, scroll: f64) -> f64 {

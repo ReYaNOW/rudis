@@ -504,6 +504,7 @@ unsafe fn upload_yuv_texture(
                         (ty, tu, tv)
                     }
                 };
+                while gl.get_error() != glow::NO_ERROR {}
                 for (tex, pw, ph, data) in [
                     (ty, u.w, u.h, y_slice),
                     (tu, cw, ch, u_slice),
@@ -522,7 +523,16 @@ unsafe fn upload_yuv_texture(
                         glow::PixelUnpackData::Slice(Some(data)),
                     );
                 }
-                let err = gl.get_error();
+                let mut err = glow::NO_ERROR;
+                loop {
+                    let e = gl.get_error();
+                    if e == glow::NO_ERROR {
+                        break;
+                    }
+                    if err == glow::NO_ERROR {
+                        err = e;
+                    }
+                }
                 if err != glow::NO_ERROR {
                     delete_yuv_planes(gl, ty, tu, tv);
                     yuv_textures.remove(&u.tex);

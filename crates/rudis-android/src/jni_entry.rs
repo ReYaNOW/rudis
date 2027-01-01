@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock};
 use jni::objects::{
     GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JObjectArray, JString, JValue,
 };
-use jni::sys::{JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jbyteArray, jfloat, jint, jlong};
+use jni::sys::{
+    JNI_ERR, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jbyteArray, jfloat, jint, jlong,
+};
 use jni::{JNIEnv, JavaVM};
 use rudis_core::{MediaDevice, MediaEngineError, SecretStoreError, VideoColorSpace, VideoSlot};
 use rudis_draw::TextureIds;
@@ -78,38 +80,45 @@ fn take_java_exception(env: &mut JNIEnv<'_>) -> String {
     if exc.is_null() {
         return "JavaException".to_string();
     }
-    let class_name = env
-        .get_object_class(&exc)
-        .ok()
-        .and_then(|cls| {
-            env.call_method(cls, "getName", "()Ljava/lang/String;", &[])
-                .ok()
-        })
-        .and_then(|v| v.l().ok())
-        .and_then(|obj| {
-            let jstr = JString::from(obj);
-            env.get_string(&jstr)
-                .ok()
-                .map(|s| s.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "Throwable".to_string());
-    let msg = env
-        .call_method(&exc, "getMessage", "()Ljava/lang/String;", &[])
-        .ok()
-        .and_then(|v| v.l().ok())
-        .filter(|obj| !obj.is_null())
-        .and_then(|obj| {
-            let jstr = JString::from(obj);
-            env.get_string(&jstr)
-                .ok()
-                .map(|s| s.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    if msg.is_empty() {
-        class_name
-    } else {
-        format!("{class_name}: {msg}")
-    }
+    let result = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+        let class_name = env
+            .get_object_class(&exc)
+            .ok()
+            .and_then(|cls| {
+                env.call_method(cls, "getName", "()Ljava/lang/String;", &[])
+                    .ok()
+            })
+            .and_then(|v| v.l().ok())
+            .and_then(|obj| {
+                let jstr = JString::from(obj);
+                env.get_string(&jstr)
+                    .ok()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Throwable".to_string());
+        let _ = env.exception_clear();
+        let msg = env
+            .call_method(&exc, "getMessage", "()Ljava/lang/String;", &[])
+            .ok()
+            .and_then(|v| v.l().ok())
+            .filter(|obj| !obj.is_null())
+            .and_then(|obj| {
+                let jstr = JString::from(obj);
+                env.get_string(&jstr)
+                    .ok()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let _ = env.exception_clear();
+        if msg.is_empty() {
+            Ok(class_name)
+        } else {
+            Ok(format!("{class_name}: {msg}"))
+        }
+    });
+    let _ = env.delete_local_ref(exc);
+    let _ = env.exception_clear();
+    result.unwrap_or_else(|_| "JavaException".to_string())
 }
 
 fn classify_keystore_error(env: &mut JNIEnv<'_>, err: jni::errors::Error) -> SecretStoreError {
@@ -461,14 +470,12 @@ impl HostShellBridge for JniHostShellBridge {
 }
 
 #[derive(Serialize)]
-struct PlayoutVolumesJson<'a> {
+struct PlayoutVolumesJson {
     deafened: bool,
     audio_focus_muted: bool,
     master_volume: f32,
     peer_volumes: Vec<(String, f32)>,
     screen_volumes: Vec<(String, f32)>,
-    #[serde(skip)]
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 #[derive(Serialize)]
@@ -483,10 +490,10 @@ struct JoinRoomCommandJson<'a> {
     mic_muted: bool,
     deafened: bool,
     desired_webrtc_ns: bool,
-    playout_volumes: PlayoutVolumesJson<'a>,
+    playout_volumes: PlayoutVolumesJson,
 }
 
-fn volumes_to_json(v: &PlayoutVolumes) -> PlayoutVolumesJson<'_> {
+fn volumes_to_json(v: &PlayoutVolumes) -> PlayoutVolumesJson {
     PlayoutVolumesJson {
         deafened: v.deafened,
         audio_focus_muted: v.audio_focus_muted,
@@ -501,7 +508,6 @@ fn volumes_to_json(v: &PlayoutVolumes) -> PlayoutVolumesJson<'_> {
             .iter()
             .map(|(k, val)| (k.to_string(), *val))
             .collect(),
-        _marker: std::marker::PhantomData,
     }
 }
 
@@ -792,9 +798,12 @@ fn empty_byte_array(env: &mut JNIEnv<'_>) -> jbyteArray {
 /// Called by `System.loadLibrary("rudis_android")`: caches `JavaVM` and installs rustls ring once.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
-    RudisCoreHost::install_crypto_provider();
-    let _ = JVM_PTR.set(vm.get_java_vm_pointer() as usize);
-    JNI_VERSION_1_6
+    catch_unwind(AssertUnwindSafe(|| {
+        RudisCoreHost::install_crypto_provider();
+        let _ = JVM_PTR.set(vm.get_java_vm_pointer() as usize);
+        JNI_VERSION_1_6
+    }))
+    .unwrap_or(JNI_ERR)
 }
 
 #[unsafe(no_mangle)]
@@ -1001,6 +1010,7 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeSurfaceCreated(
                 Ok(exec) => exec,
                 Err(err) => {
                     tracing::error!("nativeSurfaceCreated failed: {err}");
+                    let _ = session.on_surface_destroyed(activity_gen as u64);
                     return false;
                 }
             };
@@ -1129,7 +1139,10 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeFrame(
         Ok(Some(buf)) => env
             .byte_array_from_slice(&buf)
             .map(|arr| arr.into_raw())
-            .unwrap_or_else(|_| empty_byte_array(&mut env)),
+            .unwrap_or_else(|_| {
+                let _ = env.exception_clear();
+                empty_byte_array(&mut env)
+            }),
         _ => empty_byte_array(&mut env),
     }
 }

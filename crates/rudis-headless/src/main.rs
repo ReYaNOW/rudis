@@ -185,9 +185,17 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<HeadlessConf
         } else if let Some(value) = arg.strip_prefix("--dump-update-scenes=") {
             config.dump_update_scenes = Some(parse_non_empty_dir("--dump-update-scenes", value)?);
         } else if arg == "--help" || arg == "-h" {
+            let mobile_scenes = rudis_headless::MOBILE_SCENES
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "Usage: rudis-headless [--smoke] [--scene <name>] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --dump-stage1-scenes <dir>\n       rudis-headless --dump-update-scenes <dir>\nScenes: {}",
-                rudis_headless::NAMED_SCENES.join(", ")
+                "Usage: rudis-headless [--smoke] [--scene <name>] [--out-dir <dir>] [--width <px>] [--height <px>] [--scale <factor>] [output.png]\n       rudis-headless --scene {} --out-dir <dir>\n       rudis-headless --dump-stage1-scenes <dir>\n       rudis-headless --dump-update-scenes <dir>\nScenes: {}\nMobile scenes: {}, {}",
+                rudis_headless::MOBILE_ALL_SCENE,
+                rudis_headless::NAMED_SCENES.join(", "),
+                mobile_scenes,
+                rudis_headless::MOBILE_ALL_SCENE,
             ));
         } else if arg.starts_with('-') {
             return Err(format!("unknown argument: {arg}"));

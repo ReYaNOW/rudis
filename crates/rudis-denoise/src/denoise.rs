@@ -483,7 +483,9 @@ impl FeInner {
                 self.free_count += 1;
             }
         }
-        self.state = FeInitState::Uninit;
+        if self.state != FeInitState::Failed {
+            self.state = FeInitState::Uninit;
+        }
         self.active_session_id = None;
         self.slow_frame_streak = 0;
         self.adapter.reset(ADAPTER_PREFILL_10MS);

@@ -1158,7 +1158,10 @@ impl CoreWorker {
                 } => {
                     match maybe_ws {
                         Some(event) => self.handle_ws_event(event).await,
-                        None => self.ws_rx = None,
+                        None => {
+                            self.ws_rx = None;
+                            self.ws_handle = None;
+                        }
                     }
                 }
                 media_ev = async {

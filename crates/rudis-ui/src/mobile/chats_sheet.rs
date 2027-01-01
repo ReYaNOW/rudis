@@ -104,7 +104,9 @@ impl MobileChatsScreen {
         self.sheet_hits
             .push((NODE_SHEET_SCRIM, full, SheetHitAction::ScrimTap));
 
-        let sheet_h = (vh * 0.72).clamp(320.0, vh - 48.0).round();
+        let max_h = (vh - 48.0).max(0.0);
+        let min_h = 320.0_f32.min(max_h);
+        let sheet_h = (vh * 0.72).clamp(min_h, max_h).round();
         let ime_dp = (insets.ime_px.max(0) as f32 / env.s).round();
         let sy = (vh - sheet_h - ime_dp * 0.4 + drag_dp.max(0.0))
             .max(32.0)

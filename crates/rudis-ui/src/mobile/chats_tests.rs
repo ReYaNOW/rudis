@@ -367,6 +367,51 @@ fn test_new_group_sheet_owns_ime_fields_and_creates_group() {
 }
 
 #[test]
+fn test_new_dm_sheet_creates_dm_and_resets_sheet_and_ime() {
+    let (mut ui, anna, boris) = (MobileUi::new(), Uuid::new_v4(), Uuid::new_v4());
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(sample_me(Uuid::new_v4())),
+        directory_users: vec![sample_user(anna, "Аня"), sample_user(boris, "Борис")],
+        ..AppStateSnapshot::default()
+    };
+
+    let _ = run_frame(&mut ui, &snap);
+    let add = ui.chats().layout().header_add_rect;
+    tap_dp_center(&mut ui, add, 2.0, 600_000_000);
+    let _ = run_frame(&mut ui, &snap);
+    assert!(ui.stack().has_interactive_overlay());
+    assert_eq!(ui.chats().sheet().mode, NewChatSheetMode::DirectMessage);
+
+    let search = ui.chats().layout().sheet_search_rect.expect("search rect");
+    tap_dp_center(&mut ui, search, 2.0, 650_000_000);
+    ui.on_ime_text(ImeFieldId::SheetNewChatSearch, "Борис".to_owned());
+    let _ = run_frame(&mut ui, &snap);
+    assert_eq!(
+        ui.ime().focused_field(),
+        Some(ImeFieldId::SheetNewChatSearch)
+    );
+    assert_eq!(ui.chats().layout().sheet_user_rects.len(), 1);
+    assert_eq!(ui.chats().layout().sheet_user_rects[0].0, boris);
+
+    let row = ui.chats().layout().sheet_user_rects[0].1;
+    tap_dp_center(&mut ui, row, 2.0, 700_000_000);
+    let out = run_frame(&mut ui, &snap);
+    assert!(
+        out.commands
+            .iter()
+            .any(|c| matches!(c, CoreCommand::CreateDm { peer_user_id } if *peer_user_id == boris))
+    );
+    assert!(!ui.stack().has_interactive_overlay());
+    assert_eq!(ui.chats().sheet().mode, NewChatSheetMode::DirectMessage);
+    assert!(ui.chats().sheet().selected_member_ids.is_empty());
+    assert!(ui.chats().sheet().local_error.is_none());
+    assert_eq!(ui.ime().focused_field(), None);
+    assert!(ui.ime_text(ImeFieldId::SheetNewChatSearch).is_empty());
+    assert!(ui.ime_text(ImeFieldId::SheetNewGroupTitle).is_empty());
+}
+
+#[test]
 fn test_new_chat_sheet_dismiss_resets_state_ime_and_focus() {
     use crate::mobile::BackResult;
 

@@ -403,6 +403,9 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
         let _ = env.render_frame(&mut ui, &snaps.chat_media, &[], 130_000_000)?;
         ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
         let (before_chat, _) = env.render_frame(&mut ui, &snaps.chat_media, &[], 140_000_000)?;
+        if !is_non_uniform_rgba(&before_chat) {
+            return Err("chat frame before GpuLost must not be uniform/black".to_owned());
+        }
         if ui.images().is_empty() {
             return Err(
                 "expected photo attachment uploaded to ImageTextureCache before GpuLost".to_owned(),
@@ -463,6 +466,13 @@ fn count_differing_pixels(a: &[u8], b: &[u8]) -> usize {
         .zip(b.chunks_exact(4))
         .filter(|(pa, pb)| pa != pb)
         .count()
+}
+
+fn is_non_uniform_rgba(rgba: &[u8]) -> bool {
+    let Some(first) = rgba.chunks_exact(4).next() else {
+        return false;
+    };
+    rgba.chunks_exact(4).any(|px| px != first)
 }
 
 fn dispatch_mobile_scene(
@@ -535,13 +545,6 @@ mod tests {
     use super::*;
     use crate::mobile_harness::TempDirGuard;
     use rudis_ui::mobile::{TouchAction, TouchInput};
-
-    fn is_non_uniform_rgba(rgba: &[u8]) -> bool {
-        let Some(first) = rgba.chunks_exact(4).next() else {
-            return false;
-        };
-        rgba.chunks_exact(4).any(|px| px != first)
-    }
 
     #[test]
     fn mobile_gpu_lost_pixel_exact_recovery() {

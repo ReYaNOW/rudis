@@ -362,6 +362,7 @@ class AudioOutputObserver(private val appContext: Context) {
     fun listAudioOutputsJson(): String = serializeAudioOutputsJson(listCanonicalOutputs())
 
     private fun emitOutputsSnapshot() {
+        if (!RudisApp.hostInitialized) return
         val outputs = listCanonicalOutputs()
         val activeId = outputs.firstOrNull { it.isDefault }?.id
         val payload = serializeAudioOutputsChangedEvent(outputs, activeId)

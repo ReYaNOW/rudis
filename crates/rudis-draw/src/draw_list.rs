@@ -98,7 +98,7 @@ pub struct Quad {
     /// `[kind, radius top-left, top-right, bottom-right, bottom-left (px),
     /// border width px, rotation angle rad, gradient direction]`.
     pub params: [f32; 8],
-    /// `TextureId` for `QuadKind::Image`, 0 otherwise.
+    /// `TextureId` for `QuadKind::Image` and `QuadKind::YuvI420`, 0 otherwise.
     pub tex: u32,
 }
 
@@ -408,7 +408,8 @@ impl DrawList {
     /// `params.angle_rad` rotates around the quad centre.
     pub fn yuv_image(&mut self, rect: Rect, tex: TextureId, params: YuvImageParams) {
         let px = rect.scaled(self.scale).snapped();
-        let radius_px = (params.radius * self.scale).clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
+        let max_r = (px.w * 0.5).min(px.h * 0.5).max(0.0);
+        let radius_px = (params.radius * self.scale).clamp(0.0, max_r);
         let color = Color {
             r: 1.0,
             g: 1.0,
