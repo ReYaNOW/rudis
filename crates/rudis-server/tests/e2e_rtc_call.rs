@@ -404,7 +404,7 @@ impl E2eRtcServer {
 
 struct RtcTestClient {
     runtime: CoreRuntime,
-    snapshots: watch::Receiver<AppStateSnapshot>,
+    snapshots: watch::Receiver<Arc<AppStateSnapshot>>,
     storage: Arc<InMemoryStorage>,
     media: Arc<LiveKitMediaEngine>,
 }
@@ -453,7 +453,7 @@ impl RtcTestClient {
         F: FnMut(&AppStateSnapshot) -> bool,
     {
         {
-            let current = self.snapshots.borrow().clone();
+            let current = (**self.snapshots.borrow()).clone();
             if predicate(&current) {
                 return current;
             }
@@ -463,7 +463,7 @@ impl RtcTestClient {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                let latest = self.snapshots.borrow().clone();
+                let latest = (**self.snapshots.borrow()).clone();
                 panic!(
                     "timed out waiting for {description}; auth={:?} ws={:?} call={:?} banner={:?}",
                     latest.auth_phase, latest.ws_state, latest.active_call, latest.status_banner
@@ -471,14 +471,14 @@ impl RtcTestClient {
             }
             match tokio::time::timeout(remaining, self.snapshots.changed()).await {
                 Ok(Ok(())) => {
-                    let current = self.snapshots.borrow().clone();
+                    let current = (**self.snapshots.borrow()).clone();
                     if predicate(&current) {
                         return current;
                     }
                 }
                 Ok(Err(_)) => panic!("snapshot channel closed while waiting for {description}"),
                 Err(_) => {
-                    let latest = self.snapshots.borrow().clone();
+                    let latest = (**self.snapshots.borrow()).clone();
                     panic!(
                         "timed out waiting for {description}; auth={:?} ws={:?} call={:?} banner={:?}",
                         latest.auth_phase,

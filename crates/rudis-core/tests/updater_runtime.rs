@@ -710,7 +710,7 @@ async fn wait_for(
 ) -> AppStateSnapshot {
     let mut rx = runtime.subscribe_snapshots();
     {
-        let current = rx.borrow().clone();
+        let current = (**rx.borrow()).clone();
         if predicate(&current) {
             return current;
         }
@@ -732,7 +732,7 @@ async fn wait_for(
             .await
             .expect("timed out waiting for snapshot change")
             .expect("snapshot channel closed");
-        let snap = rx.borrow().clone();
+        let snap = (**rx.borrow()).clone();
         if predicate(&snap) {
             return snap;
         }

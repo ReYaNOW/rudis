@@ -471,6 +471,9 @@ impl VideoFrameDoubleBuffer {
                 width,
                 height,
                 premul_rgba: Arc::from(vec![0_u8; byte_len]),
+                yuv_i420: None,
+                rotation_deg: 0,
+                mirror: false,
             },
         };
 

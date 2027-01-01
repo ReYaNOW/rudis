@@ -68,7 +68,14 @@ pub struct ChatSummaryView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutboxStatus {
     Sending,
-    Failed(String),
+    Failed { error: String, retryable: bool },
+}
+
+/// OS memory pressure level forwarded to [`CoreCommand::TrimMemory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryTrimLevel {
+    Moderate,
+    Critical,
 }
 
 /// Optimistic in-memory message awaiting server acknowledgment.
@@ -443,6 +450,9 @@ pub struct AppStateSnapshot {
     pub avatar_images: HashMap<(Uuid, String), Arc<DecodedRgba>>,
     pub avatar_uploading: bool,
     pub avatar_error: Option<String>,
+    pub is_suspended: bool,
+    pub active_audio_output: Option<DeviceId>,
+    pub media_cache_bytes: u64,
 }
 
 impl Default for AppStateSnapshot {
@@ -531,6 +541,9 @@ impl Default for AppStateSnapshot {
             avatar_images: HashMap::new(),
             avatar_uploading: false,
             avatar_error: None,
+            is_suspended: false,
+            active_audio_output: None,
+            media_cache_bytes: 0,
         }
     }
 }
@@ -841,4 +854,23 @@ pub enum CoreCommand {
         summary: Option<String>,
         log_excerpt: Option<String>,
     },
+
+    // Mobile / lifecycle & cache management
+    SetAppForeground(bool),
+    NetworkChanged {
+        force_reconnect: bool,
+    },
+    UploadAttachmentFromPath {
+        chat_id: Uuid,
+        path: String,
+        filename: String,
+        mime_type: String,
+        mode: AttachmentUploadMode,
+    },
+    TrimMemory {
+        level: MemoryTrimLevel,
+        pinned_image_ids: HashSet<Uuid>,
+        pinned_avatar_ids: HashSet<Uuid>,
+    },
+    ClearMediaCache,
 }

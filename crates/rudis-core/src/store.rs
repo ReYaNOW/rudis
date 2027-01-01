@@ -53,6 +53,9 @@ pub const PEER_TELEMETRY_TTL: Duration = Duration::from_secs(6);
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
 pub const SECRET_STORE_WARNING: &str =
     "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска";
+/// Non-blocking banner text shown when the OS secret store failed to decrypt stored credentials.
+pub const SECRET_STORE_CORRUPTED_WARNING: &str =
+    "Хранилище секретов повреждено — сохранённая сессия сброшена, войдите снова";
 
 /// Cached per-peer call telemetry reported over WebSocket or updated optimistically by an admin.
 #[derive(Clone, Debug, PartialEq)]
@@ -533,6 +536,9 @@ pub struct AppState {
     avatar_images: AvatarImageCache,
     pub avatar_uploading: bool,
     pub avatar_error: Option<String>,
+    pub is_suspended: bool,
+    pub active_audio_output: Option<crate::traits::DeviceId>,
+    pub media_cache_bytes: u64,
 }
 
 impl Default for AppState {
@@ -630,6 +636,9 @@ impl AppState {
             avatar_images: AvatarImageCache::default(),
             avatar_uploading: false,
             avatar_error: None,
+            is_suspended: false,
+            active_audio_output: None,
+            media_cache_bytes: 0,
         }
     }
 
@@ -711,10 +720,22 @@ impl AppState {
         self.bump_revision();
     }
 
+    /// Loads a previously persisted session from [`SecretStore`], preserving store errors
+    /// (such as [`crate::traits::SecretStoreError::Corrupted`]) for startup handling.
+    pub fn load_stored_session_result(
+        secret_store: &dyn SecretStore,
+    ) -> Result<Option<StoredSession>, crate::traits::SecretStoreError> {
+        let Some(bytes) = secret_store.load_secret(SESSION_SECRET_KEY)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
     /// Loads a previously persisted session from [`SecretStore`], if available.
     pub fn load_stored_session(secret_store: &dyn SecretStore) -> Option<StoredSession> {
-        let bytes = secret_store.load_secret(SESSION_SECRET_KEY).ok()??;
-        serde_json::from_slice(&bytes).ok()
+        Self::load_stored_session_result(secret_store)
+            .ok()
+            .flatten()
     }
 
     /// Performs full logout: best-effort `POST /auth/logout`, deletes secret, clears outbox,
@@ -921,13 +942,13 @@ impl AppState {
     }
 
     /// Marks an outbox entry as failed if it was not already confirmed via WS.
-    pub fn on_send_message_failed(&mut self, client_msg_id: Uuid, error: String) {
+    pub fn on_send_message_failed(&mut self, client_msg_id: Uuid, error: String, retryable: bool) {
         if let Some(entry) = self
             .outbox
             .iter_mut()
             .find(|o| o.client_msg_id == client_msg_id)
         {
-            entry.status = OutboxStatus::Failed(error);
+            entry.status = OutboxStatus::Failed { error, retryable };
             self.bump_revision();
         }
     }
@@ -1743,6 +1764,9 @@ impl AppState {
             avatar_images: self.avatar_images.snapshot_map(),
             avatar_uploading: self.avatar_uploading,
             avatar_error: self.avatar_error.clone(),
+            is_suspended: self.is_suspended,
+            active_audio_output: self.active_audio_output.clone(),
+            media_cache_bytes: self.media_cache_bytes,
         }
     }
 

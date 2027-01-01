@@ -265,7 +265,7 @@ impl ControllableProxy {
 
 struct TestClient {
     runtime: CoreRuntime,
-    snapshots: watch::Receiver<AppStateSnapshot>,
+    snapshots: watch::Receiver<Arc<AppStateSnapshot>>,
     storage: Arc<dyn StateStorage>,
     secrets: Arc<InMemorySecretStore>,
     media: Arc<MockMediaEngine>,
@@ -321,7 +321,7 @@ impl TestClient {
         F: FnMut(&AppStateSnapshot) -> bool,
     {
         {
-            let current = self.snapshots.borrow().clone();
+            let current = (**self.snapshots.borrow()).clone();
             if predicate(&current) {
                 return current;
             }
@@ -331,7 +331,7 @@ impl TestClient {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                let latest = self.snapshots.borrow().clone();
+                let latest = (**self.snapshots.borrow()).clone();
                 panic!(
                     "timed out waiting for {description}; auth={:?} ws={:?} banner={:?} auth_err={:?}",
                     latest.auth_phase, latest.ws_state, latest.status_banner, latest.auth_error
@@ -339,14 +339,14 @@ impl TestClient {
             }
             match tokio::time::timeout(remaining, self.snapshots.changed()).await {
                 Ok(Ok(())) => {
-                    let current = self.snapshots.borrow().clone();
+                    let current = (**self.snapshots.borrow()).clone();
                     if predicate(&current) {
                         return current;
                     }
                 }
                 Ok(Err(_)) => panic!("snapshot channel closed while waiting for {description}"),
                 Err(_) => {
-                    let latest = self.snapshots.borrow().clone();
+                    let latest = (**self.snapshots.borrow()).clone();
                     panic!(
                         "timed out waiting for {description}; auth={:?} ws={:?} banner={:?} auth_err={:?}",
                         latest.auth_phase, latest.ws_state, latest.status_banner, latest.auth_error
@@ -1046,7 +1046,7 @@ async fn e2e_ws_reconnect_sync_and_negative_access(pool: PgPool) {
             s.status_banner.is_some()
                 || s.outbox
                     .iter()
-                    .any(|o| matches!(o.status, rudis_core::OutboxStatus::Failed(_)))
+                    .any(|o| matches!(o.status, rudis_core::OutboxStatus::Failed { .. }))
         })
         .await;
     assert!(
@@ -1752,6 +1752,7 @@ async fn e2e_auto_update_core_to_server(pool: PgPool) {
         current_version: AppVersion::new(0, 1, 0),
         target_platform,
         update_installer: Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+        ..CoreRuntimeConfig::default()
     };
     let mut client = TestClient::spawn_with(Arc::new(InMemoryStorage::new()), config);
 

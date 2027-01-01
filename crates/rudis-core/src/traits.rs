@@ -49,6 +49,8 @@ pub enum StorageError {
 pub enum SecretStoreError {
     #[error("system secret store unavailable: {0}")]
     Unavailable(String),
+    #[error("secret store corrupted: {0}")]
+    Corrupted(String),
     #[error("secret store I/O error: {0}")]
     Io(String),
 }
@@ -848,7 +850,28 @@ pub enum VideoSlot {
     RemoteScreen(Uuid),
 }
 
-/// Premultiplied RGBA8 video frame delivered to the UI without per-frame copies.
+/// Color space matrix and range for raw planar YUV I420 video frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoColorSpace {
+    #[default]
+    Bt601Limited,
+    Bt709Limited,
+    Bt601Full,
+    Bt709Full,
+}
+
+/// Planar YUV 4:2:0 (I420) video frame delivered to GPU YUV shaders without CPU RGBA conversion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YuvI420Frame {
+    pub width: u32,
+    pub height: u32,
+    pub y: Arc<[u8]>,
+    pub u: Arc<[u8]>,
+    pub v: Arc<[u8]>,
+    pub color_space: VideoColorSpace,
+}
+
+/// Video frame delivered to the UI without per-frame copies (RGBA or direct YUV I420).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiVideoFrame {
     pub slot: VideoSlot,
@@ -856,6 +879,9 @@ pub struct UiVideoFrame {
     pub width: u32,
     pub height: u32,
     pub premul_rgba: Arc<[u8]>,
+    pub yuv_i420: Option<Arc<YuvI420Frame>>,
+    pub rotation_deg: u16,
+    pub mirror: bool,
 }
 
 /// Non-blocking sink invoked on the UI thread during [`MediaEngine::poll_video_frames`].
@@ -956,6 +982,16 @@ pub trait StateStorage: Send + Sync + 'static {
     fn delete_file(&self, rel_path: &str) -> Result<(), StorageError>;
     fn list_files(&self, rel_dir: &str) -> Result<Vec<StoredFileEntry>, StorageError>;
     fn remove_dir_all(&self, rel_dir: &str) -> Result<(), StorageError>;
+
+    /// Resolves a relative storage path to a local filesystem path when backed by disk.
+    fn resolve_path(&self, _rel_path: &str) -> Option<PathBuf> {
+        None
+    }
+
+    /// Returns `true` if a file exists at `rel_path` without requiring callers to inspect bytes.
+    fn exists_file(&self, rel_path: &str) -> bool {
+        matches!(self.read_file(rel_path), Ok(Some(_)))
+    }
 }
 
 /// Platform-independent secret storage trait (OS keyring / sealed secret in `rudis-desktop`).

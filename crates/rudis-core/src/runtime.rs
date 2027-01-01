@@ -44,7 +44,11 @@ use crate::diagnostics::{
     truncate_utf8_tail,
 };
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
-use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
+use crate::store::{
+    AppState, AttachmentCache, MAX_AVATAR_IMAGE_BYTES, MAX_DECODED_IMAGE_BYTES,
+    MAX_GIF_ANIMATED_BYTES, MAX_GIF_COMPACT_BYTES, OutboxEntry, SECRET_STORE_CORRUPTED_WARNING,
+    SESSION_SECRET_KEY, StoredSession,
+};
 use crate::telemetry::{
     DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_TELEMETRY_BATCH_SIZE, PipelineTelemetryTracker,
     ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
@@ -52,10 +56,10 @@ use crate::telemetry::{
     screen_audio_fallback_code, screen_share_failed_code,
 };
 use crate::traits::{
-    AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
-    HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
-    NotificationSink, ScreenSourceInfo, SecretStore, StateStorage, UiWaker, UpdateInstaller,
-    VoiceMode, parse_legacy_ptt_key,
+    AudioAppSourceInfo, DeviceId, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig,
+    HotkeyBinding, HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet,
+    NoopUpdateInstaller, NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError,
+    StateStorage, UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
@@ -254,6 +258,12 @@ pub struct CoreRuntimeConfig {
     pub current_version: AppVersion,
     pub target_platform: String,
     pub update_installer: Arc<dyn UpdateInstaller>,
+    pub os_version: Option<String>,
+    pub decoded_image_cache_bytes: usize,
+    pub gif_compact_cache_bytes: usize,
+    pub gif_animated_cache_bytes: usize,
+    pub avatar_image_cache_bytes: usize,
+    pub max_decoded_image_dim: Option<u32>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -266,6 +276,12 @@ impl Default for CoreRuntimeConfig {
             current_version: crate::current_app_version(),
             target_platform: crate::current_target_platform(),
             update_installer: Arc::new(NoopUpdateInstaller),
+            os_version: None,
+            decoded_image_cache_bytes: MAX_DECODED_IMAGE_BYTES,
+            gif_compact_cache_bytes: MAX_GIF_COMPACT_BYTES,
+            gif_animated_cache_bytes: MAX_GIF_ANIMATED_BYTES,
+            avatar_image_cache_bytes: MAX_AVATAR_IMAGE_BYTES,
+            max_decoded_image_dim: None,
         }
     }
 }
@@ -283,12 +299,36 @@ impl CoreRuntimeConfig {
             ..Self::default()
         }
     }
+
+    /// Builds the Android mobile configuration with bounded RAM caches, image downscaling,
+    /// `android-aarch64` target platform, and [`NoopUpdateInstaller`].
+    #[must_use]
+    pub fn for_android(
+        device_label: String,
+        default_server_url: Option<String>,
+        os_version: String,
+    ) -> Self {
+        Self {
+            device_label,
+            default_server_url,
+            current_version: crate::current_app_version(),
+            target_platform: "android-aarch64".to_owned(),
+            update_installer: Arc::new(NoopUpdateInstaller),
+            os_version: Some(os_version),
+            decoded_image_cache_bytes: 16 * 1024 * 1024,
+            gif_compact_cache_bytes: 16 * 1024 * 1024,
+            gif_animated_cache_bytes: 16 * 1024 * 1024,
+            avatar_image_cache_bytes: 8 * 1024 * 1024,
+            max_decoded_image_dim: Some(1600),
+            ..Self::default()
+        }
+    }
 }
 
 /// Facade owning the background `rudis-core` Tokio worker and non-blocking UI channels.
 pub struct CoreRuntime {
     cmd_tx: mpsc::UnboundedSender<CoreCommand>,
-    snapshot_rx: watch::Receiver<AppStateSnapshot>,
+    snapshot_rx: watch::Receiver<Arc<AppStateSnapshot>>,
     shutdown_tx: watch::Sender<bool>,
     media: Arc<dyn MediaEngine>,
     waker: Arc<dyn UiWaker>,
@@ -338,12 +378,30 @@ impl CoreRuntime {
         let _ = media.set_master_output_volume(initial_state.settings.master_output_volume);
         let _ = media.set_voice_mode(initial_state.settings.voice_mode);
         let _ = media.set_ai_noise_suppression(initial_state.settings.ai_noise_suppression);
-        if AppState::load_stored_session(secret_store.as_ref()).is_some() {
-            initial_state.restoring_session = true;
-        } else if let Some(default_url) = config.default_server_url.as_ref() {
-            initial_state.server_url = default_url.clone();
+        let startup_stored_session = AppState::load_stored_session_result(secret_store.as_ref());
+        match &startup_stored_session {
+            Ok(Some(_)) => {
+                initial_state.restoring_session = true;
+            }
+            Ok(None) => {
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
+            Err(SecretStoreError::Corrupted(_)) => {
+                initial_state.secret_store_warning =
+                    Some(SECRET_STORE_CORRUPTED_WARNING.to_string());
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
+            Err(SecretStoreError::Unavailable(_) | SecretStoreError::Io(_)) => {
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
         }
-        let initial_snapshot = initial_state.snapshot();
+        let initial_snapshot = Arc::new(initial_state.snapshot());
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
@@ -384,6 +442,7 @@ impl CoreRuntime {
                             client_log_path: worker_client_log_path,
                             telemetry_retry_base_delay: worker_telemetry_retry_base_delay,
                             meta_notify_rx,
+                            startup_stored_session,
                         },
                         config,
                     );
@@ -437,7 +496,7 @@ impl CoreRuntime {
     /// Returns a clone of the latest published [`AppStateSnapshot`] without blocking.
     #[must_use]
     pub fn snapshot(&self) -> AppStateSnapshot {
-        let mut snap = self.snapshot_rx.borrow().clone();
+        let mut snap = (**self.snapshot_rx.borrow()).clone();
         if let Some(render_ms) = self.render_telemetry.load() {
             snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
         }
@@ -449,10 +508,22 @@ impl CoreRuntime {
         snap
     }
 
-    /// Returns a watch receiver for observing snapshot updates asynchronously.
+    /// Returns a watch receiver for observing snapshot updates asynchronously without deep clones.
     #[must_use]
-    pub fn subscribe_snapshots(&self) -> watch::Receiver<AppStateSnapshot> {
+    pub fn subscribe_snapshots(&self) -> watch::Receiver<Arc<AppStateSnapshot>> {
         self.snapshot_rx.clone()
+    }
+
+    /// Returns the latest shared [`AppStateSnapshot`] only when its revision differs from
+    /// `*last_rev`, updating `*last_rev` without deep-cloning the snapshot.
+    #[must_use]
+    pub fn snapshot_if_changed(&self, last_rev: &mut u64) -> Option<Arc<AppStateSnapshot>> {
+        let current = self.snapshot_rx.borrow();
+        if current.revision == *last_rev {
+            return None;
+        }
+        *last_rev = current.revision;
+        Some(Arc::clone(&current))
     }
 
     /// Non-blocking pull of latest video frames on the UI thread.
@@ -487,12 +558,13 @@ struct WorkerDeps {
     media: Arc<dyn MediaEngine>,
     notifications: Arc<dyn NotificationSink>,
     waker: Arc<dyn UiWaker>,
-    snapshot_tx: watch::Sender<AppStateSnapshot>,
+    snapshot_tx: watch::Sender<Arc<AppStateSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
     render_telemetry: Arc<SharedRenderTelemetry>,
     client_log_path: Arc<Mutex<Option<String>>>,
     telemetry_retry_base_delay: Arc<Mutex<Duration>>,
     meta_notify_rx: mpsc::UnboundedReceiver<()>,
+    startup_stored_session: Result<Option<StoredSession>, SecretStoreError>,
 }
 
 type LinkPreviewFetchMsg = (u64, Vec<String>, Result<Vec<LinkPreviewDto>, ()>);
@@ -519,8 +591,9 @@ struct CoreWorker {
     notifications: Arc<dyn NotificationSink>,
     muted_notifications: RingtoneMutedNotificationSink,
     waker: Arc<dyn UiWaker>,
-    snapshot_tx: watch::Sender<AppStateSnapshot>,
+    snapshot_tx: watch::Sender<Arc<AppStateSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+    startup_stored_session: Option<Result<Option<StoredSession>, SecretStoreError>>,
     deferred_cmds: VecDeque<CoreCommand>,
     http: Option<HttpClient>,
     ws_handle: Option<WsSyncHandle>,
@@ -596,6 +669,7 @@ impl CoreWorker {
             waker: deps.waker,
             snapshot_tx: deps.snapshot_tx,
             cmd_rx: deps.cmd_rx,
+            startup_stored_session: Some(deps.startup_stored_session),
             deferred_cmds: VecDeque::new(),
             http: None,
             ws_handle: None,
@@ -977,6 +1051,9 @@ impl CoreWorker {
         if self.state.revision == self.last_published_revision && !self.devices_dirty {
             return;
         }
+        if self.state.revision == self.last_published_revision {
+            self.state.bump_revision();
+        }
         let mut snap = self.state.snapshot();
         if let Some(render_ms) = self.render_telemetry.load() {
             snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
@@ -994,7 +1071,7 @@ impl CoreWorker {
         snap.global_hotkey_status = self.global_hotkey_status.clone();
         self.last_published_revision = snap.revision;
         self.devices_dirty = false;
-        let _ = self.snapshot_tx.send(snap);
+        let _ = self.snapshot_tx.send(Arc::new(snap));
         self.waker.wake();
     }
 
@@ -1847,6 +1924,16 @@ impl CoreWorker {
                 } else if self.pending_audio_output_rollback.is_some() {
                     self.pending_audio_output_rollback = Some(applied.clone());
                 }
+                if self.state.active_audio_output != *applied {
+                    self.state.active_audio_output = applied.clone();
+                    self.state.bump_revision();
+                }
+                if let Ok(outputs) = self.media.list_audio_outputs()
+                    && self.audio_outputs != outputs
+                {
+                    self.audio_outputs = outputs;
+                    self.devices_dirty = true;
+                }
             }
             MediaEvent::Disconnected { .. } => {
                 self.pending_audio_input_rollback = None;
@@ -2217,7 +2304,7 @@ impl CoreWorker {
     }
 
     async fn restore_stored_session(&mut self) {
-        let Some(stored) = AppState::load_stored_session(self.secret_store.as_ref()) else {
+        let Some(Ok(Some(stored))) = self.startup_stored_session.take() else {
             if self.state.restoring_session {
                 self.state.restoring_session = false;
                 self.commit();
@@ -2518,8 +2605,9 @@ impl CoreWorker {
                 self.handle_session_revoked(err.to_string()).await;
             }
             Err(err) => {
+                let retryable = is_retryable_outbox_error(&err);
                 self.state
-                    .on_send_message_failed(req.client_msg_id, err.to_string());
+                    .on_send_message_failed(req.client_msg_id, err.to_string(), retryable);
                 self.publish_snapshot();
             }
         }
@@ -3134,7 +3222,27 @@ impl CoreWorker {
                         }
                     }
                 }
-                self.state.settings.selected_camera = camera;
+                if camera != self.state.settings.selected_camera {
+                    let call_camera_active = self
+                        .state
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|call| call.camera_on);
+                    if call_camera_active {
+                        match self.media.set_camera_enabled(true, camera.clone()) {
+                            Ok(()) => {
+                                self.state.settings.selected_camera = camera;
+                            }
+                            Err(err) => {
+                                self.state.set_status_banner(Some(format!(
+                                    "Failed to switch camera: {err}"
+                                )));
+                            }
+                        }
+                    } else {
+                        self.state.settings.selected_camera = camera;
+                    }
+                }
                 if audio_devices_changed && self.state.mic_test_active {
                     self.restart_mic_test_loopback();
                 }
@@ -3237,6 +3345,11 @@ impl CoreWorker {
                     });
                 }
             }
+            CoreCommand::SetAppForeground(_)
+            | CoreCommand::NetworkChanged { .. }
+            | CoreCommand::UploadAttachmentFromPath { .. }
+            | CoreCommand::TrimMemory { .. }
+            | CoreCommand::ClearMediaCache => {}
             authed => {
                 let Some(http) = self.require_http() else {
                     return;
@@ -4120,8 +4233,26 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
     settings.recent_emojis = cleaned;
 }
 
+fn is_retryable_outbox_error(err: &HttpError) -> bool {
+    match err {
+        HttpError::Transport(_) => true,
+        HttpError::Api { status, .. } | HttpError::HttpStatus { status, .. } => {
+            *status >= 500 || *status == 408 || *status == 429
+        }
+        HttpError::InvalidUrl(_)
+        | HttpError::InvalidJson { .. }
+        | HttpError::NoSession
+        | HttpError::Validation(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::traits::MediaEngineError;
+    use crate::ui_contract::ActiveCallState;
+
     use super::*;
 
     #[test]
@@ -4382,9 +4513,9 @@ mod tests {
         );
     }
 
-    fn make_test_worker() -> (CoreWorker, watch::Receiver<AppStateSnapshot>) {
+    fn make_test_worker() -> (CoreWorker, watch::Receiver<Arc<AppStateSnapshot>>) {
         let state = AppState::new();
-        let initial_snapshot = state.snapshot();
+        let initial_snapshot = Arc::new(state.snapshot());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let _keep_tx = cmd_tx;
         let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
@@ -4405,6 +4536,7 @@ mod tests {
                     DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
                 )),
                 meta_notify_rx,
+                startup_stored_session: Ok(None),
             },
             CoreRuntimeConfig::default(),
         );
@@ -4862,7 +4994,7 @@ mod tests {
         let media = Arc::new(crate::traits::MockMediaEngine::new());
         let storage = Arc::new(crate::traits::InMemoryStorage::new());
         let state = AppState::new();
-        let initial_snapshot = state.snapshot();
+        let initial_snapshot = Arc::new(state.snapshot());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let _keep_tx = cmd_tx;
         let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
@@ -4883,6 +5015,7 @@ mod tests {
                     DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
                 )),
                 meta_notify_rx,
+                startup_stored_session: Ok(None),
             },
             CoreRuntimeConfig::default(),
         );
@@ -5332,5 +5465,432 @@ mod tests {
             snapshot_rx.borrow().diagnostic_report_status,
             DiagnosticReportStatus::Failed(_)
         ));
+    }
+
+    struct CountingCorruptedSecretStore {
+        load_calls: AtomicUsize,
+    }
+
+    impl CountingCorruptedSecretStore {
+        fn new() -> Self {
+            Self {
+                load_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecretStore for CountingCorruptedSecretStore {
+        fn save_secret(&self, _key: &str, _bytes: &[u8]) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+
+        fn load_secret(&self, _key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
+            let n = self.load_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(SecretStoreError::Corrupted(
+                    "AndroidKeyStore key invalidated".to_owned(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn delete_secret(&self, _key: &str) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingCameraMedia {
+        inner: crate::traits::MockMediaEngine,
+        camera_calls: Mutex<Vec<(bool, Option<DeviceId>)>>,
+        fail_camera: Mutex<Option<String>>,
+    }
+
+    impl RecordingCameraMedia {
+        fn new() -> Self {
+            Self {
+                inner: crate::traits::MockMediaEngine::new(),
+                camera_calls: Mutex::new(Vec::new()),
+                fail_camera: Mutex::new(None),
+            }
+        }
+
+        fn set_fail_camera(&self, err: Option<String>) {
+            *self.fail_camera.lock().unwrap_or_else(|e| e.into_inner()) = err;
+        }
+
+        fn camera_calls(&self) -> Vec<(bool, Option<DeviceId>)> {
+            self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl MediaEngine for RecordingCameraMedia {
+        fn list_audio_inputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_inputs()
+        }
+
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_outputs()
+        }
+
+        fn list_cameras(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_cameras()
+        }
+
+        fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_input(device_id)
+        }
+
+        fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_output(device_id)
+        }
+
+        fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.start_mic_test(device_id)
+        }
+
+        fn stop_mic_test(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_mic_test()
+        }
+
+        fn start_camera_preview(
+            &self,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.inner.start_camera_preview(device_id)
+        }
+
+        fn stop_camera_preview(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_camera_preview()
+        }
+
+        fn join_room(
+            &self,
+            params: crate::traits::JoinParams,
+        ) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.join_room(params)
+        }
+
+        fn refresh_token(
+            &self,
+            token: String,
+        ) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.refresh_token(token)
+        }
+
+        fn leave_room(&self) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.leave_room()
+        }
+
+        fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_mic_muted(muted)
+        }
+
+        fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_deafened(deafened)
+        }
+
+        fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
+            self.inner.set_voice_mode(mode)
+        }
+
+        fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
+            self.inner.set_peer_volume(user_id, gain)
+        }
+
+        fn set_camera_enabled(
+            &self,
+            enabled: bool,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((enabled, device_id.clone()));
+            if let Some(msg) = self
+                .fail_camera
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return Err(MediaEngineError::OperationFailed(msg));
+            }
+            self.inner.set_camera_enabled(enabled, device_id)
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
+            self.inner.subscribe_events()
+        }
+
+        fn poll_video_frames(&self, sink: &mut dyn FrameSink) {
+            self.inner.poll_video_frames(sink);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_if_changed_skips_same_revision() {
+        let runtime = CoreRuntime::with_config(
+            Arc::new(crate::traits::InMemoryStorage::new()),
+            Arc::new(crate::traits::InMemorySecretStore::new()),
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+        let mut rx = runtime.subscribe_snapshots();
+        let initial = Arc::clone(&rx.borrow());
+        let mut last_rev = initial.revision;
+        assert!(runtime.snapshot_if_changed(&mut last_rev).is_none());
+
+        assert!(runtime.send_command(CoreCommand::SelectDevices {
+            audio_in: None,
+            audio_out: None,
+            camera: Some("cam-1".to_owned()),
+        }));
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("snapshot update timeout")
+            .expect("watch channel open");
+
+        let updated = runtime
+            .snapshot_if_changed(&mut last_rev)
+            .expect("expected new Arc snapshot");
+        assert!(updated.revision > initial.revision);
+        assert_eq!(last_rev, updated.revision);
+        assert!(Arc::ptr_eq(&updated, &rx.borrow()));
+        assert!(runtime.snapshot_if_changed(&mut last_rev).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_corrupted_secret_store_read_once_shows_warning_on_auth() {
+        let secret_store = Arc::new(CountingCorruptedSecretStore::new());
+        let runtime = CoreRuntime::with_config(
+            Arc::new(crate::traits::InMemoryStorage::new()),
+            Arc::clone(&secret_store) as Arc<dyn SecretStore>,
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+
+        let mut rx = runtime.subscribe_snapshots();
+        assert!(runtime.send_command(CoreCommand::RefreshDevices));
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("startup + refresh timeout")
+            .expect("watch channel open");
+
+        assert_eq!(secret_store.load_calls.load(Ordering::SeqCst), 1);
+        let snap = runtime.snapshot();
+        assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
+        assert!(snap.secret_store_warning.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_select_devices_switches_active_camera_and_rolls_back_on_error() {
+        let media = Arc::new(RecordingCameraMedia::new());
+        let mut worker = CoreWorker::new(
+            AppState::new(),
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx: watch::channel(Arc::new(AppState::new().snapshot())).0,
+                cmd_rx: mpsc::unbounded_channel().1,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                meta_notify_rx: mpsc::unbounded_channel().1,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.state.settings.selected_camera = Some("front".to_owned());
+        worker.state.active_call = Some(ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: true,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("back".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert_eq!(media.camera_calls(), vec![(true, Some("back".to_owned()))]);
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(worker.state.status_banner.is_none());
+
+        media.set_fail_camera(Some("camera busy".to_owned()));
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("wide".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(worker.state.status_banner.is_some());
+        assert!(
+            worker
+                .state
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.camera_on)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_audio_output_switched_event_updates_snapshot() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        worker
+            .handle_media_event(MediaEvent::AudioOutputSwitched(Some(
+                "bluetooth".to_owned(),
+            )))
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().active_audio_output.as_deref(),
+            Some("bluetooth")
+        );
+    }
+
+    #[test]
+    fn test_for_android_config_limits() {
+        let cfg = CoreRuntimeConfig::for_android(
+            "Pixel 9".to_owned(),
+            Some("https://rudis.test".to_owned()),
+            "Android 15 (API 35)".to_owned(),
+        );
+        assert_eq!(cfg.decoded_image_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.gif_compact_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.gif_animated_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.avatar_image_cache_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.max_decoded_image_dim, Some(1600));
+        assert_eq!(cfg.target_platform, "android-aarch64");
+        assert_eq!(cfg.os_version.as_deref(), Some("Android 15 (API 35)"));
+        assert_eq!(cfg.device_label, "Pixel 9");
+        assert_eq!(
+            cfg.default_server_url.as_deref(),
+            Some("https://rudis.test")
+        );
+    }
+
+    #[test]
+    fn test_state_storage_default_exists_and_resolve_path() {
+        let storage = crate::traits::InMemoryStorage::new();
+        assert_eq!(storage.resolve_path("cache/item.bin"), None);
+        assert!(!storage.exists_file("cache/item.bin"));
+        storage
+            .write_file("cache/item.bin", b"payload")
+            .expect("write file");
+        assert!(storage.exists_file("cache/item.bin"));
+        assert_eq!(storage.resolve_path("cache/item.bin"), None);
+    }
+
+    #[tokio::test]
+    async fn test_select_devices_camera_outside_call_or_camera_off_does_not_enable_camera() {
+        let media = Arc::new(RecordingCameraMedia::new());
+        let mut worker = CoreWorker::new(
+            AppState::new(),
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx: watch::channel(Arc::new(AppState::new().snapshot())).0,
+                cmd_rx: mpsc::unbounded_channel().1,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                meta_notify_rx: mpsc::unbounded_channel().1,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("front".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("front")
+        );
+        assert!(media.camera_calls().is_empty());
+
+        worker.state.active_call = Some(ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("back".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(media.camera_calls().is_empty());
     }
 }

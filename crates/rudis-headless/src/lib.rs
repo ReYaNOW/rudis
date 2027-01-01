@@ -743,6 +743,9 @@ pub fn scene_call_active_grid() -> UiApp {
         width: 160,
         height: 90,
         premul_rgba: synthetic_video_rgba(160, 90),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     // Open Олег's volume popover anchored near the top-right of the call grid.
     app.call_panel_mut().open_volume_popover(

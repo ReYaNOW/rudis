@@ -188,6 +188,9 @@ fn make_frame(slot: VideoSlot) -> UiVideoFrame {
         height: 4,
         premul_rgba: Arc::from(vec![255u8; 4 * 4 * 4]),
         version: 1,
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     }
 }
 
@@ -741,6 +744,9 @@ fn make_screen_frame(slot: VideoSlot, width: u32, height: u32) -> UiVideoFrame {
         height,
         premul_rgba: Arc::from(vec![200u8; (width * height * 4) as usize]),
         version: 1,
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     }
 }
 

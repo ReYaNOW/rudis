@@ -1220,9 +1220,9 @@ mod tests {
     };
     use crate::ui_contract::AppStateSnapshot;
 
-    fn make_test_worker() -> (CoreWorker, watch::Receiver<AppStateSnapshot>) {
+    fn make_test_worker() -> (CoreWorker, watch::Receiver<Arc<AppStateSnapshot>>) {
         let state = AppState::new();
-        let (snapshot_tx, snapshot_rx) = watch::channel(state.snapshot());
+        let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(state.snapshot()));
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
         let deps = WorkerDeps {
@@ -1239,6 +1239,7 @@ mod tests {
                 crate::telemetry::DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
             )),
             meta_notify_rx,
+            startup_stored_session: Ok(None),
         };
         let mut worker = CoreWorker::new(state, deps, CoreRuntimeConfig::default());
         worker.http = Some(HttpClient::new("http://127.0.0.1:1").expect("valid client"));

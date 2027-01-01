@@ -559,7 +559,7 @@ struct RuntimeMockState {
 }
 
 async fn wait_for_snapshot<F>(
-    rx: &mut watch::Receiver<AppStateSnapshot>,
+    rx: &mut watch::Receiver<Arc<AppStateSnapshot>>,
     mut predicate: F,
 ) -> AppStateSnapshot
 where
@@ -567,7 +567,7 @@ where
 {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let snap = rx.borrow().clone();
+            let snap = (**rx.borrow()).clone();
             if predicate(&snap) {
                 return snap;
             }
