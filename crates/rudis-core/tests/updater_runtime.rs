@@ -692,6 +692,17 @@ fn save_stored_session(secrets: &InMemorySecretStore, server_url: &str) {
     secrets.save_secret(SESSION_SECRET_KEY, &bytes).unwrap();
 }
 
+async fn wait_for_condition(timeout: Duration, condition: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for test condition"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn wait_for(
     runtime: &CoreRuntime,
     timeout: Duration,
@@ -1202,6 +1213,10 @@ async fn download_verify_prepare_mutes_ringtone_stops_call_and_notifies_restart_
     .await;
     assert!(ready.incoming_call.is_none());
     assert_eq!(installer.prepare_calls().len(), 1);
+    wait_for_condition(Duration::from_secs(3), || {
+        installer.restart_notifications() == 1
+    })
+    .await;
     assert_eq!(installer.restart_notifications(), 1);
     drop(runtime);
 
@@ -1280,6 +1295,10 @@ async fn download_verify_prepare_mutes_ringtone_stops_call_and_notifies_restart_
     );
     assert!(media_b.snapshot().active_room.is_none());
     assert!(media_b.snapshot().leave_count >= 1);
+    wait_for_condition(Duration::from_secs(3), || {
+        installer_b.restart_notifications() == 1
+    })
+    .await;
     assert_eq!(
         installer_b.event_log(),
         vec![

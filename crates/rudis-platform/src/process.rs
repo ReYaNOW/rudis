@@ -1145,32 +1145,81 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[ignore]
+    fn windows_detached_stdin_eof_helper() {
+        use std::io::{BufRead, Read};
+        use std::path::PathBuf;
+
+        let Some(ready_path) = std::env::var_os("RUDIS_TEST_DETACHED_READY_PATH") else {
+            return;
+        };
+        let Some(out_path) = std::env::var_os("RUDIS_TEST_DETACHED_OUT_PATH") else {
+            return;
+        };
+        let ready_path = PathBuf::from(ready_path);
+        let out_path = PathBuf::from(out_path);
+
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut first_line = String::new();
+        reader
+            .read_line(&mut first_line)
+            .expect("read marker line from detached child stdin");
+
+        let ready_tmp = ready_path.with_extension("txt.tmp");
+        std::fs::write(&ready_tmp, b"ready").expect("write ready tmp file");
+        std::fs::rename(&ready_tmp, &ready_path).expect("publish ready file");
+
+        let mut rest = String::new();
+        reader
+            .read_to_string(&mut rest)
+            .expect("read detached child stdin until EOF");
+
+        let out_tmp = out_path.with_extension("txt.tmp");
+        std::fs::write(&out_tmp, format!("{first_line}{rest}")).expect("write out tmp file");
+        std::fs::rename(&out_tmp, &out_path).expect("publish out file");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn windows_spawn_detached_with_stdin_receives_eof() {
         use std::io::Write;
 
         let root = TempDirGuard::new("rudis-win-detached-eof");
+        let ready_file = root.path().join("ready.txt");
         let out_file = root.path().join("out.txt");
-        let tmp_file = root.path().join("out.txt.tmp");
+        let out_tmp_file = root.path().join("out.txt.tmp");
 
         let (read_end, mut write_end) = std::io::pipe().expect("create anonymous pipe");
-        let mut command = Command::new("powershell.exe");
-        command.current_dir(root.path()).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$ErrorActionPreference = 'Stop'; $data = [Console]::In.ReadToEnd(); [System.IO.File]::WriteAllText('out.txt.tmp', $data); Move-Item -Force 'out.txt.tmp' 'out.txt'",
-        ]);
+        let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+        command
+            .args([
+                "--exact",
+                "process::tests::windows_detached_stdin_eof_helper",
+                "--ignored",
+            ])
+            .env("RUDIS_TEST_DETACHED_READY_PATH", &ready_file)
+            .env("RUDIS_TEST_DETACHED_OUT_PATH", &out_file);
 
         let pid =
             spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
         assert_ne!(pid, 0);
 
         write_end
-            .write_all(b"rudis-win-eof-marker\r\n")
+            .write_all(b"rudis-win-eof-marker\n")
             .expect("write marker to detached child stdin");
         write_end.flush().expect("flush pipe write end");
 
-        thread::sleep(Duration::from_millis(150));
+        let ready_deadline = Instant::now() + Duration::from_secs(20);
+        while !ready_file.exists() && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            ready_file.exists(),
+            "detached child did not signal readiness after reading stdin marker"
+        );
+
+        thread::sleep(Duration::from_millis(100));
         assert!(
             !out_file.exists(),
             "detached child should keep waiting until stdin pipe reaches EOF"
@@ -1178,14 +1227,14 @@ mod tests {
 
         drop(write_end);
 
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !out_file.exists() && Instant::now() < deadline {
+        let out_deadline = Instant::now() + Duration::from_secs(20);
+        while !out_file.exists() && Instant::now() < out_deadline {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
             out_file.exists(),
             "detached child did not finish after stdin EOF (tmp exists: {})",
-            tmp_file.exists()
+            out_tmp_file.exists()
         );
         assert_eq!(
             std::fs::read_to_string(&out_file)
