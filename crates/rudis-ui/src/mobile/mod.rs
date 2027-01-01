@@ -558,13 +558,23 @@ impl MobileUi {
                 if self.stack.current_screen() != ScreenId::Auth {
                     self.stack.replace_root(ScreenId::Auth);
                     self.ime.set_picker_open(false);
+                    self.ime.set_focused_field(None);
                     self.fullscreen_live = false;
+                    self.ime_texts
+                        .retain(|id, _| *id == ImeFieldId::AuthServerUrl);
+                    self.pinned_images.clear();
+                    self.pinned_avatars.clear();
+                    self.scroller.abort();
+                    self.recognizer.reset();
+                    self.pinch_zoom.reset();
                 }
             }
             AuthPhase::Authenticated => {
                 if self.stack.current_screen() == ScreenId::Auth {
                     self.stack.replace_root(ScreenId::Chats);
+                    self.ime.set_focused_field(None);
                 }
+                self.ime_texts.remove(&ImeFieldId::AuthPassword);
             }
         }
     }
@@ -662,7 +672,9 @@ impl MobileUi {
         fling_active: bool,
         now_ns: u64,
     ) -> Option<u32> {
-        if fling_active || !video_frames.is_empty() {
+        if fling_active
+            || (self.stack.current_screen() == ScreenId::Call && !video_frames.is_empty())
+        {
             return Some(0);
         }
         let spinner_active = snapshot.restoring_session
@@ -1001,5 +1013,179 @@ mod tests {
             &mut list,
         );
         assert_eq!(tid, Some(TextureId(MOBILE_IMAGE_TEX_BASE)));
+    }
+
+    #[test]
+    fn test_idle_zero_fps_when_video_call_minimized() {
+        let mut ui = MobileUi::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+        let video_frame = UiVideoFrame {
+            slot: VideoSlot::LocalPreview,
+            version: 1,
+            width: 2,
+            height: 2,
+            premul_rgba: Arc::from([255_u8; 16]),
+            yuv_i420: None,
+            rotation_deg: 0,
+            mirror: true,
+        };
+
+        // Transition to Chats and render with active video frames while call is minimized.
+        let out = ui.frame(MobileFrameCtx {
+            snapshot: &snapshot,
+            video_frames: std::slice::from_ref(&video_frame),
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (824, 1830),
+            scale: 2.0,
+            frame_time_nanos: 10_000_000,
+        });
+        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+        assert_eq!(
+            out.next_frame_ms, None,
+            "minimized video call on non-Call screen must stay at 0 FPS"
+        );
+
+        // On Call screen with video frames, immediate redraw is requested.
+        ui.stack_mut().push_screen(ScreenId::Call);
+        let out = ui.frame(MobileFrameCtx {
+            snapshot: &snapshot,
+            video_frames: std::slice::from_ref(&video_frame),
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (824, 1830),
+            scale: 2.0,
+            frame_time_nanos: 20_000_000,
+        });
+        assert_eq!(out.next_frame_ms, Some(0));
+
+        // On Call screen without video frames in idle, stay at 0 FPS.
+        let out = ui.frame(MobileFrameCtx {
+            snapshot: &snapshot,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (824, 1830),
+            scale: 2.0,
+            frame_time_nanos: 30_000_000,
+        });
+        assert_eq!(out.next_frame_ms, None);
+    }
+
+    #[test]
+    fn test_sync_auth_root_clears_ram_on_logout_and_password_on_login() {
+        let mut ui = MobileUi::new();
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+
+        // Populate auth fields before login.
+        ui.on_ime_text(
+            ImeFieldId::AuthServerUrl,
+            "https://chat.example".to_string(),
+        );
+        ui.on_ime_text(ImeFieldId::AuthUsername, "alice".to_string());
+        ui.on_ime_text(ImeFieldId::AuthPassword, "s3cr3t".to_string());
+        ui.ime_mut()
+            .set_focused_field(Some(ImeFieldId::AuthPassword));
+
+        let authed = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &authed,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 1_000_000,
+        });
+        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+        assert_eq!(
+            ui.ime_text(ImeFieldId::AuthPassword),
+            "",
+            "AuthPassword must be cleared from RAM upon Authenticated"
+        );
+        assert_eq!(
+            ui.ime_text(ImeFieldId::AuthServerUrl),
+            "https://chat.example"
+        );
+
+        // Populate session RAM state while authenticated.
+        ui.on_ime_text(ImeFieldId::ChatComposer, "secret draft".to_string());
+        ui.on_ime_text(ImeFieldId::ChatsSearch, "private query".to_string());
+        ui.ime_mut()
+            .set_focused_field(Some(ImeFieldId::ChatComposer));
+        ui.ime_mut().set_picker_open(true);
+        ui.pinned_images.insert(Uuid::new_v4());
+        ui.pinned_avatars.insert(Uuid::new_v4());
+        ui.stack_mut().push_screen(ScreenId::Call);
+        ui.set_fullscreen_live(true);
+        send_pinch_2x(&mut ui, 10_000_000);
+        assert!(ui.pinch_zoom().scale > 1.0);
+        ui.recognizer.down(
+            0,
+            100.0,
+            200.0,
+            20_000_000,
+            GestureTarget {
+                long: Some(GestureNodeId(1)),
+                ..GestureTarget::default()
+            },
+        );
+        assert!(ui.recognizer.deadline().is_some());
+        ui.scroller.fling(20_000_000, 0.0, 4000.0, 0, 10_000);
+        assert!(ui.scroller().is_active());
+
+        // Transition to LoggedOut (Logout / SessionRevoked) must clear RAM state.
+        let logged_out = AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            ..AppStateSnapshot::default()
+        };
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &logged_out,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 25_000_000,
+        });
+        assert_eq!(ui.stack().current_screen(), ScreenId::Auth);
+        assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+        assert_eq!(ui.ime_text(ImeFieldId::ChatsSearch), "");
+        assert_eq!(ui.ime_text(ImeFieldId::AuthUsername), "");
+        assert_eq!(
+            ui.ime_text(ImeFieldId::AuthServerUrl),
+            "https://chat.example"
+        );
+        assert_eq!(ui.ime().focused_field(), None);
+        assert!(!ui.ime().is_picker_open());
+        assert!(ui.pinned_images.is_empty());
+        assert!(ui.pinned_avatars.is_empty());
+        assert!(!ui.fullscreen_live);
+        assert_eq!(ui.pinch_zoom().scale, 1.0);
+        assert!(!ui.scroller().is_active());
+        assert_eq!(ui.recognizer.deadline(), None);
     }
 }
