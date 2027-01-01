@@ -11,7 +11,10 @@
 //! - Pinned visible attachment & avatar IDs reported to `MobileUi` for
 //!   `CoreCommand::TrimMemory`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::time::Instant;
 
 use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
@@ -32,7 +35,7 @@ use super::ime::{
 };
 use super::media_viewer::MediaViewerItem;
 use super::stack::{BottomSheetKind, OverlayKind, ScreenId, ScreenStack};
-use super::window::Window;
+use super::window::{WORK_BUDGET_NS, Window};
 use super::{ImageTextureCache, MobileInsets, ShellEffect};
 
 #[path = "chat_feed.rs"]
@@ -184,10 +187,11 @@ pub(crate) struct ChatRenderArgs<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FeedSyncKey {
     chat_id: Option<Uuid>,
-    revision: u64,
+    me_id: Option<Uuid>,
     count: usize,
     first_id: Option<Uuid>,
     last_id: Option<Uuid>,
+    content_hash: u64,
     scale_bits: u32,
 }
 
@@ -197,6 +201,7 @@ pub struct MobileChatScreen {
     sync_key: FeedSyncKey,
     scroll_y_px: f32,
     max_scroll_px: i32,
+    pending_top_shift_px: i64,
     pinned_to_bottom: bool,
     reply_to_id: Option<Uuid>,
     sheet: ChatSheetState,
@@ -225,6 +230,7 @@ impl MobileChatScreen {
             sync_key: FeedSyncKey::default(),
             scroll_y_px: 0.0,
             max_scroll_px: 0,
+            pending_top_shift_px: 0,
             pinned_to_bottom: true,
             reply_to_id: None,
             sheet: ChatSheetState::default(),
@@ -245,6 +251,7 @@ impl MobileChatScreen {
         self.sync_key = FeedSyncKey::default();
         self.scroll_y_px = 0.0;
         self.max_scroll_px = 0;
+        self.pending_top_shift_px = 0;
         self.pinned_to_bottom = true;
         self.reply_to_id = None;
         self.sheet.reset();
@@ -292,6 +299,10 @@ impl MobileChatScreen {
         self.max_scroll_px
     }
 
+    pub(crate) fn take_scroll_origin_shift_px(&mut self) -> i64 {
+        std::mem::take(&mut self.pending_top_shift_px)
+    }
+
     #[must_use]
     pub fn pinned_image_ids(&self) -> &HashSet<Uuid> {
         &self.pinned_image_ids
@@ -307,7 +318,12 @@ impl MobileChatScreen {
             return;
         }
         let max_y = self.max_scroll_px.max(0) as f32;
-        self.scroll_y_px = (self.scroll_y_px + dy_px).clamp(0.0, max_y).round();
+        let min_y = if self.window.at_start() {
+            0.0
+        } else {
+            f32::NEG_INFINITY
+        };
+        self.scroll_y_px = (self.scroll_y_px + dy_px).clamp(min_y, max_y).round();
         self.pinned_to_bottom = (max_y - self.scroll_y_px) <= 4.0;
     }
 
@@ -571,11 +587,25 @@ impl MobileChatScreen {
         let s = safe_mobile_scale(scale);
         let mut out = Vec::new();
         let ir = self.layout.input_rect;
-        if ir.w > 0.0 && ir.h > 0.0 {
+        let pr = self.layout.picker_toggle_rect;
+        let ime_w = if pr.w > 0.0 && pr.x > ir.x {
+            (pr.x - ir.x).min(ir.w)
+        } else {
+            ir.w
+        };
+        let ime_r = Rect::new(ir.x, ir.y, ime_w, ir.h);
+        if ime_r.w > 0.0 && ime_r.h > 0.0 {
+            let mut rect_px = scale_rect_px(ime_r, s);
+            if pr.w > 0.0 {
+                let picker_left_px = (pr.x * s).round();
+                if rect_px.x + rect_px.w > picker_left_px {
+                    rect_px.w = (picker_left_px - rect_px.x).max(0.0);
+                }
+            }
             out.push(ImeFieldSpec {
                 id: ImeFieldId::ChatComposer,
                 layer: ImeLayer::Screen(ScreenId::Chat(chat_id)),
-                rect_px: scale_rect_px(ir, s),
+                rect_px,
                 text: ime_texts
                     .get(&ImeFieldId::ChatComposer)
                     .cloned()
@@ -1036,7 +1066,7 @@ impl MobileChatScreen {
         let input_tap_r = Rect::new(
             input_r.x,
             input_r.y,
-            (picker_r.x - input_r.x).max(20.0),
+            (picker_r.x - input_r.x).max(0.0),
             input_r.h,
         );
         self.hits.push((
@@ -1065,27 +1095,9 @@ impl MobileChatScreen {
         let images = &mut *args.images;
         let snapshot = args.snapshot;
         let chat_id = args.chat_id;
-        let mut count = 0usize;
-        let mut first_id = None;
-        let mut last_id = None;
-        for m in &snapshot.messages {
-            if m.chat_id == chat_id {
-                if first_id.is_none() {
-                    first_id = Some(m.id);
-                }
-                last_id = Some(m.id);
-                count += 1;
-            }
-        }
-        let key = FeedSyncKey {
-            chat_id: Some(chat_id),
-            revision: snapshot.revision,
-            count,
-            first_id,
-            last_id,
-            scale_bits: s.to_bits(),
-        };
-        if key != self.sync_key {
+        let key = compute_feed_sync_key(chat_id, snapshot, s);
+        let rebuilt = key != self.sync_key;
+        if rebuilt {
             self.window = build_feed_window(chat_id, snapshot, s);
             self.sync_key = key;
         }
@@ -1093,6 +1105,7 @@ impl MobileChatScreen {
         if self.window.is_empty() {
             self.max_scroll_px = 0;
             self.scroll_y_px = 0.0;
+            self.pending_top_shift_px = 0;
             draw_centered_text(
                 list,
                 ts,
@@ -1111,10 +1124,45 @@ impl MobileChatScreen {
             self.window
                 .set_width(ts, feed_w_px, self.window.len().saturating_sub(1));
         }
-        self.window.ensure_start(ts);
-        self.window.ensure_end(ts);
 
-        let content_h_px = (self.window.content_bottom() - self.window.content_top()).max(0);
+        let prev_top = self.window.content_top();
+        let (target_y0, target_y1) = if self.pinned_to_bottom {
+            let y1 = self.window.content_bottom();
+            (y1 - feed_h_px, y1)
+        } else {
+            let y0 = prev_top + self.scroll_y_px.round() as i64;
+            (y0, y0 + feed_h_px)
+        };
+        let cover_margin = feed_h_px.saturating_mul(2);
+        self.window.set_viewport_window(target_y0, target_y1);
+        self.window.ensure_cover(
+            ts,
+            target_y0.saturating_sub(cover_margin),
+            target_y1.saturating_add(cover_margin),
+        );
+
+        let work_start = Instant::now();
+        let budget_ns = u128::from(WORK_BUDGET_NS);
+        while !self.window.complete() {
+            let _ = self.window.background_step(ts, 4);
+            if work_start.elapsed().as_nanos() >= budget_ns {
+                break;
+            }
+        }
+        if self.window.complete() {
+            while work_start.elapsed().as_nanos() < budget_ns && self.window.prefetch(ts, 4) {}
+        }
+
+        let new_top = self.window.content_top();
+        if !self.pinned_to_bottom && new_top != prev_top {
+            let delta = prev_top - new_top;
+            self.scroll_y_px += delta as f32;
+            if !rebuilt {
+                self.pending_top_shift_px = self.pending_top_shift_px.saturating_add(delta);
+            }
+        }
+
+        let content_h_px = (self.window.content_bottom() - new_top).max(0);
         let max_scroll = (content_h_px - feed_h_px).max(0);
         self.max_scroll_px = max_scroll.min(i64::from(i32::MAX)) as i32;
         if self.pinned_to_bottom {
@@ -1126,7 +1174,7 @@ impl MobileChatScreen {
                 .round();
         }
 
-        let view_y0 = self.window.content_top() + self.scroll_y_px.round() as i64;
+        let view_y0 = new_top + self.scroll_y_px.round() as i64;
         let view_y1 = view_y0 + feed_h_px;
         self.window.set_viewport_window(view_y0, view_y1);
         self.window.ensure_cover(ts, view_y0, view_y1);
@@ -1167,6 +1215,76 @@ impl MobileChatScreen {
             &mut overlay_out,
         );
         list.pop_clip();
+    }
+}
+
+fn compute_feed_sync_key(chat_id: Uuid, snapshot: &AppStateSnapshot, scale: f32) -> FeedSyncKey {
+    let me_id = snapshot.me.as_ref().map(|m| m.id);
+    let mut hasher = DefaultHasher::new();
+    chat_id.hash(&mut hasher);
+    me_id.hash(&mut hasher);
+    if let Some(me) = &snapshot.me {
+        me.display_name.hash(&mut hasher);
+    }
+
+    let mut count = 0usize;
+    let mut first_id = None;
+    let mut last_id = None;
+    for m in &snapshot.messages {
+        if m.chat_id != chat_id {
+            continue;
+        }
+        if first_id.is_none() {
+            first_id = Some(m.id);
+        }
+        last_id = Some(m.id);
+        count += 1;
+
+        m.id.hash(&mut hasher);
+        m.seq.hash(&mut hasher);
+        m.sender_id.hash(&mut hasher);
+        m.created_at.timestamp().hash(&mut hasher);
+        m.created_at.timestamp_subsec_nanos().hash(&mut hasher);
+        m.reply_to_id.hash(&mut hasher);
+        m.deleted_at.is_some().hash(&mut hasher);
+        m.body.hash(&mut hasher);
+        m.attachments.len().hash(&mut hasher);
+        for att in &m.attachments {
+            att.id.hash(&mut hasher);
+            std::mem::discriminant(&att.kind).hash(&mut hasher);
+            att.width.hash(&mut hasher);
+            att.height.hash(&mut hasher);
+            att.original_filename.hash(&mut hasher);
+            att.source_gif_key.hash(&mut hasher);
+        }
+        m.reactions.len().hash(&mut hasher);
+        for r in &m.reactions {
+            r.emoji.hash(&mut hasher);
+            r.user_ids.hash(&mut hasher);
+        }
+    }
+
+    if let Some(members) = snapshot.chat_members.get(&chat_id) {
+        members.len().hash(&mut hasher);
+        for member in members {
+            member.user_id.hash(&mut hasher);
+            member.display_name.hash(&mut hasher);
+        }
+    }
+    snapshot.directory_users.len().hash(&mut hasher);
+    for user in &snapshot.directory_users {
+        user.id.hash(&mut hasher);
+        user.display_name.hash(&mut hasher);
+    }
+
+    FeedSyncKey {
+        chat_id: Some(chat_id),
+        me_id,
+        count,
+        first_id,
+        last_id,
+        content_hash: hasher.finish(),
+        scale_bits: scale.to_bits(),
     }
 }
 

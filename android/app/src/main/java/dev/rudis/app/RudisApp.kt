@@ -94,6 +94,7 @@ interface CallMediaDelegate {
     fun joinRoom(context: Context, commandJson: String) {}
     fun refreshToken(context: Context, callSessionId: Long, url: String, token: String, state: String) {}
     fun leaveRoom(context: Context, callSessionId: Long) {}
+    fun setMicMuted(context: Context, callSessionId: Long, muted: Boolean) {}
     fun setCameraEnabled(context: Context, callSessionId: Long, enabled: Boolean, deviceId: String) {}
     fun switchCamera(context: Context, callSessionId: Long, deviceId: String) {}
     fun setAudioOutput(context: Context, deviceId: String?) {}
@@ -389,6 +390,11 @@ object CallMediaBridge {
     @JvmStatic
     fun leaveRoom(context: Context, callSessionId: Long) {
         RudisApp.callMediaDelegate.leaveRoom(context, callSessionId)
+    }
+
+    @JvmStatic
+    fun setMicMuted(context: Context, callSessionId: Long, muted: Boolean) {
+        RudisApp.callMediaDelegate.setMicMuted(context, callSessionId, muted)
     }
 
     @JvmStatic

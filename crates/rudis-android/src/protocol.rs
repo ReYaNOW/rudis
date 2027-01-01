@@ -19,6 +19,7 @@ const HOST_EVENT_TYPES: &[&str] = &[
     "set_muted",
     "set_deafened",
     "leave_call",
+    "camera_failed",
     "audio_outputs_changed",
     "audio_focus_changed",
     "room_event",
@@ -134,6 +135,9 @@ pub enum HostEvent {
         deafened: bool,
     },
     LeaveCall,
+    CameraFailed {
+        call_session_id: u64,
+    },
     AudioOutputsChanged {
         outputs: Vec<MediaDevice>,
         active_id: Option<DeviceId>,
@@ -443,6 +447,12 @@ mod tests {
         assert_eq!(
             parse_activity_event(br#"{"type":"set_camera_enabled","enabled":true}"#),
             Ok(ActivityEvent::SetCameraEnabled { enabled: true })
+        );
+        assert_eq!(
+            parse_host_event(br#"{"type":"camera_failed","call_session_id":42}"#),
+            Ok(HostEvent::CameraFailed {
+                call_session_id: 42
+            })
         );
 
         // Video dimensions out of bounds: w = 0, h = 0, w = 1921, h = 1921.

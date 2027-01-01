@@ -562,4 +562,49 @@ class CallShellLogicTest {
         assertEquals(0.5f, cleared.peerVolumes["peer-1"]!!, 0.001f)
         assertEquals(1.0f, cleared.screenVolumes["peer-2"]!!, 0.001f)
     }
+
+    // ---- 9. S3-I2: initial connect failure transitions to Disconnected for retry ----
+
+    @Test
+    fun initialConnectFailureTransitionsToDisconnectedAndTriggersReconnectOnRefresh() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 9L, url = "wss://lk.example", token = "tok-initial")
+
+        // Before onRoomConnected ever runs, initial connect fails -> non-local disconnect.
+        assertEquals(
+            DisconnectHandling.KeepRoomForReconnect,
+            sm.onRoomDisconnected(callSessionId = 9L, isLocalLeave = false),
+        )
+        assertFalse(sm.isReconnectInFlight)
+
+        // Subsequent refresh_token must trigger ReconnectNow instead of TokenCachedOnly.
+        val decision = sm.onRefreshToken(
+            callSessionId = 9L,
+            url = "wss://lk.example",
+            token = "tok-retry",
+            reportedState = "disconnected",
+        )
+        assertEquals(
+            RefreshTokenDecision.ReconnectNow(
+                callSessionId = 9L,
+                url = "wss://lk.example",
+                token = "tok-retry",
+            ),
+            decision,
+        )
+        assertTrue(sm.isReconnectInFlight)
+
+        // If local leave was requested before connect failure callback arrives, do not reconnect.
+        val smLeaving = RefreshTokenStateMachine()
+        smLeaving.onJoinStarted(callSessionId = 10L, url = "wss://lk.example", token = "tok-1")
+        assertTrue(smLeaving.onLeaveRequested(10L))
+        assertEquals(
+            DisconnectHandling.ReleaseRoom,
+            smLeaving.onRoomDisconnected(callSessionId = 10L, isLocalLeave = false),
+        )
+        assertEquals(
+            RefreshTokenDecision.IgnoreStale,
+            smLeaving.onRefreshToken(10L, "wss://lk.example", "tok-2", "disconnected"),
+        )
+    }
 }

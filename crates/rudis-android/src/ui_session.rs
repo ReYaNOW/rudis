@@ -1,11 +1,12 @@
 //! `Activity`-lifetime UI session (`UiSession`) and generation-guarded [`ActivityUiWaker`].
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rudis_core::{
-    AppStateSnapshot, CoreCommand, FrameSink, MemoryTrimLevel, UiVideoFrame, UiWaker,
+    AppStateSnapshot, CoreCommand, FrameSink, MemoryTrimLevel, StateStorage, UiVideoFrame, UiWaker,
 };
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use crate::RudisCoreHost;
 use crate::protocol::{ActivityEvent, ProtocolError, TrimLevel, parse_activity_event};
+use crate::storage::AndroidStateStorage;
 
 /// Maximum avatar file size read from a temporary picked file (`16 MiB`).
 const MAX_AVATAR_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -160,7 +162,7 @@ enum ShellEffectJson<'a> {
     },
     OpenAvatarPicker,
     SaveToDownloads {
-        local_path: &'a str,
+        local_path: Cow<'a, str>,
         filename: &'a str,
         mime: &'a str,
     },
@@ -174,6 +176,7 @@ pub(crate) fn serialize_frame_output(
     output: &MobileOutput,
     snapshot: Option<&AppStateSnapshot>,
     active_chat_id: Option<Uuid>,
+    storage: Option<&AndroidStateStorage>,
     exit_app: bool,
 ) -> Vec<u8> {
     let orientation = match output.orientation {
@@ -193,7 +196,7 @@ pub(crate) fn serialize_frame_output(
     let mut shell_effects = output
         .shell_effects
         .iter()
-        .map(|effect| shell_effect_to_json(effect, picker_chat_id, max_attachment_bytes))
+        .map(|effect| shell_effect_to_json(effect, picker_chat_id, max_attachment_bytes, storage))
         .collect::<Vec<_>>();
     if exit_app {
         shell_effects.push(ShellEffectJson::ExitApp);
@@ -239,11 +242,12 @@ fn ime_field_to_json(field: &ImeFieldSpec) -> ImeFieldJson<'_> {
     }
 }
 
-fn shell_effect_to_json(
-    effect: &ShellEffect,
+fn shell_effect_to_json<'a>(
+    effect: &'a ShellEffect,
     picker_chat_id: Option<Uuid>,
     max_attachment_bytes: Option<u64>,
-) -> ShellEffectJson<'_> {
+    storage: Option<&AndroidStateStorage>,
+) -> ShellEffectJson<'a> {
     match effect {
         ShellEffect::RequestCallJoin {
             chat_id,
@@ -268,11 +272,20 @@ fn shell_effect_to_json(
             local_path,
             filename,
             mime,
-        } => ShellEffectJson::SaveToDownloads {
-            local_path,
-            filename,
-            mime,
-        },
+        } => {
+            let resolved_path = if Path::new(local_path).is_absolute() {
+                Cow::Borrowed(local_path.as_str())
+            } else if let Some(resolved) = storage.and_then(|s| s.resolve_path(local_path)) {
+                Cow::Owned(resolved.to_string_lossy().into_owned())
+            } else {
+                Cow::Borrowed(local_path.as_str())
+            };
+            ShellEffectJson::SaveToDownloads {
+                local_path: resolved_path,
+                filename,
+                mime,
+            }
+        }
         ShellEffect::CopyToClipboard(text) => ShellEffectJson::CopyToClipboard { text },
     }
 }
@@ -692,6 +705,7 @@ impl<E: Executor> UiSession<E> {
                 &MobileOutput::default(),
                 None,
                 None,
+                Some(host.storage().as_ref()),
                 exit_app,
             ));
         }
@@ -730,6 +744,7 @@ impl<E: Executor> UiSession<E> {
             &output,
             Some(&snapshot),
             active_chat_id,
+            Some(host.storage().as_ref()),
             exit_app,
         ))
     }

@@ -440,8 +440,9 @@ impl MobileCallScreen {
             s,
         );
         if let Some(f) = frame {
+            let fitted = fit_video_rect(media_rect, f.width, f.height, f.rotation_deg, s);
             args.videos
-                .draw_frame(args.list, media_rect, f, false, 0.0, 1.0);
+                .draw_frame(args.list, fitted, f, false, 0.0, 1.0);
         } else {
             args.list.rounded_rect(
                 snap_rect(
@@ -675,8 +676,9 @@ impl MobileCallScreen {
             .iter()
             .find(|f| f.slot == VideoSlot::RemoteScreen(sharer_id))
         {
+            let fitted = fit_video_rect(rect, frame.width, frame.height, frame.rotation_deg, s);
             args.videos
-                .draw_frame(args.list, rect, frame, false, 14.0, 1.0);
+                .draw_frame(args.list, fitted, frame, false, 14.0, 1.0);
         }
 
         let label = format!("LIVE · Экран {sharer_name}");
@@ -1201,6 +1203,30 @@ pub(super) fn draw_left_text(
     let x = round_px(rect.x, s) / s;
     let y = round_px(rect.y + (rect.h - th) * 0.5, s) / s;
     text.draw_paragraph(list, &para, x, y);
+}
+
+pub(crate) fn fit_video_rect(
+    bounds: Rect,
+    frame_w: u32,
+    frame_h: u32,
+    rotation_deg: u16,
+    scale: f32,
+) -> Rect {
+    if frame_w == 0 || frame_h == 0 || bounds.w <= 0.0 || bounds.h <= 0.0 {
+        return bounds;
+    }
+    let quarter = matches!(rotation_deg % 360, 90 | 270);
+    let (src_w, src_h) = if quarter {
+        (frame_h as f32, frame_w as f32)
+    } else {
+        (frame_w as f32, frame_h as f32)
+    };
+    let ratio = (bounds.w / src_w).min(bounds.h / src_h);
+    let fit_w = (src_w * ratio).min(bounds.w);
+    let fit_h = (src_h * ratio).min(bounds.h);
+    let fit_x = bounds.x + (bounds.w - fit_w) * 0.5;
+    let fit_y = bounds.y + (bounds.h - fit_h) * 0.5;
+    snap_rect(Rect::new(fit_x, fit_y, fit_w, fit_h), scale)
 }
 
 #[cfg(test)]

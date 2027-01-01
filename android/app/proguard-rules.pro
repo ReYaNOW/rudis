@@ -31,6 +31,7 @@
     public static void joinRoom(android.content.Context, java.lang.String);
     public static void refreshToken(android.content.Context, long, java.lang.String, java.lang.String, java.lang.String);
     public static void leaveRoom(android.content.Context, long);
+    public static void setMicMuted(android.content.Context, long, boolean);
     public static void setCameraEnabled(android.content.Context, long, boolean, java.lang.String);
     public static void switchCamera(android.content.Context, long, java.lang.String);
     public static void setAudioOutput(android.content.Context, java.lang.String);

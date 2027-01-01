@@ -236,6 +236,20 @@ impl OverScroller {
         self.fling = None;
     }
 
+    /// Shifts the coordinate origin when content is prepended above the top,
+    /// keeping `min_px` at its floor so an active upward fling continues
+    /// smoothly into newly laid-out history without jumping.
+    pub fn shift_origin_px(&mut self, delta_px: i64) {
+        if delta_px == 0 {
+            return;
+        }
+        self.max_px = self.max_px.saturating_add(delta_px).max(self.min_px);
+        self.position += delta_px as f64;
+        if let Some(fling) = &mut self.fling {
+            fling.start += delta_px as f64;
+        }
+    }
+
     /// Starts a spline fling clamped to `[min_px, max_px]`.
     pub fn fling(
         &mut self,
@@ -929,6 +943,30 @@ mod tests {
         }
         assert!(!scroller.is_active());
         assert!(prev_pos > 100);
+    }
+
+    #[test]
+    fn test_overscroller_shift_origin_px_preserves_upward_fling() {
+        let mut scroller = OverScroller::new(2.0);
+        scroller.fling(1_000_000, 1_500.0, -6_000.0, 0, 2_000);
+        assert!(scroller.is_active());
+
+        let step_ns = 8_333_333_u64;
+        let (p1, a1) = scroller.advance(1_000_000 + step_ns);
+        assert!(a1);
+        assert!(p1 < 1_500);
+
+        // Simulate 600 px of older history prepended above the top.
+        scroller.shift_origin_px(600);
+        let (p2, a2) = scroller.advance(1_000_000 + 2 * step_ns);
+        assert!(a2);
+        // In world coordinates (`p - origin_shift`), p2 - 600 must continue decreasing smoothly.
+        let world1 = p1;
+        let world2 = p2 - 600;
+        assert!(
+            world2 < world1 && (world1 - world2) <= (1_500 - p1) + 1,
+            "world scroll must continue smoothly across origin shift: world1={world1}, world2={world2}"
+        );
     }
 
     #[test]

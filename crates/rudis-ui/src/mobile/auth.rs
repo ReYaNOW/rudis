@@ -966,26 +966,44 @@ impl MobileAuthScreen {
         let h_px = (COMPOSER_MIN_HEIGHT_DP * s).round() as i32;
         let to_px = |r: Rect| r.scaled(s).snapped();
 
+        let password_rect_px = match (self.layout.password_rect, self.layout.password_toggle_rect) {
+            (Some(pass_r), Some(eye_r)) => {
+                let w = (eye_r.x - pass_r.x).clamp(0.0, pass_r.w);
+                let mut rect_px = to_px(Rect::new(pass_r.x, pass_r.y, w, pass_r.h));
+                let eye_left_px = (eye_r.x * s).round();
+                if rect_px.x + rect_px.w > eye_left_px {
+                    rect_px.w = (eye_left_px - rect_px.x).max(0.0);
+                }
+                rect_px
+            }
+            (Some(pass_r), None) => to_px(pass_r),
+            _ => Rect::new(0.0, 0.0, 0.0, 0.0),
+        };
+
         let mut fields = if matches!(self.active_tab, AuthTab::Login | AuthTab::Register) {
-            ImeController::build_auth_autofill_fields(&AuthImeLayout {
+            let mut auth_fields = ImeController::build_auth_autofill_fields(&AuthImeLayout {
                 server_url_rect: to_px(self.layout.server_url_rect),
                 username_rect: to_px(
                     self.layout
                         .username_rect
                         .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)),
                 ),
-                password_rect: to_px(
-                    self.layout
-                        .password_rect
-                        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)),
-                ),
+                password_rect: password_rect_px,
                 server_url: get(ImeFieldId::AuthServerUrl),
                 username: get(ImeFieldId::AuthUsername),
                 password: get(ImeFieldId::AuthPassword),
                 is_register: self.active_tab == AuthTab::Register,
                 focused,
                 scale: s,
-            })
+            });
+            if self.password_visible {
+                for field in &mut auth_fields {
+                    if field.id == ImeFieldId::AuthPassword {
+                        field.input_type = ImeInputType::Text;
+                    }
+                }
+            }
+            auth_fields
         } else {
             vec![ImeFieldSpec {
                 id: ImeFieldId::AuthServerUrl,
@@ -1371,5 +1389,57 @@ mod tests {
                 ..
             } if username == "alice" && password == "s3cr3t"
         )));
+    }
+
+    #[test]
+    fn test_auth_password_ime_excludes_eye_button_and_reflects_visibility() {
+        let mut ui = MobileUi::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            server_info: Some(server_info(false)),
+            ..AppStateSnapshot::default()
+        };
+
+        ui.auth_mut().set_tab(AuthTab::Login);
+        let out = run_frame(&mut ui, &snapshot);
+        let eye_rect = ui
+            .auth()
+            .layout()
+            .password_toggle_rect
+            .expect("password toggle button must be laid out on Login");
+        let pass_field = out
+            .ime_fields
+            .iter()
+            .find(|f| f.id == ImeFieldId::AuthPassword)
+            .expect("AuthPassword IME field must be exported");
+        assert!(pass_field.rect_px.w > 0.0);
+        assert!(
+            pass_field.rect_px.x + pass_field.rect_px.w <= (eye_rect.x * 2.0).round(),
+            "AuthPassword EditText rect {:?} must not overlap eye toggle {:?}",
+            pass_field.rect_px,
+            eye_rect
+        );
+        assert_eq!(pass_field.input_type, ImeInputType::Password);
+
+        // Toggling eye button reveals password and switches IME input_type to Text.
+        tap_dp_center(&mut ui, eye_rect, 2.0, 20_000_000);
+        let revealed = run_frame(&mut ui, &snapshot);
+        let pass_revealed = revealed
+            .ime_fields
+            .iter()
+            .find(|f| f.id == ImeFieldId::AuthPassword)
+            .expect("AuthPassword IME field must remain exported");
+        assert_eq!(pass_revealed.input_type, ImeInputType::Text);
+        assert!(pass_revealed.rect_px.x + pass_revealed.rect_px.w <= (eye_rect.x * 2.0).round());
+
+        // Toggling again restores Password input_type.
+        tap_dp_center(&mut ui, eye_rect, 2.0, 50_000_000);
+        let masked = run_frame(&mut ui, &snapshot);
+        let pass_masked = masked
+            .ime_fields
+            .iter()
+            .find(|f| f.id == ImeFieldId::AuthPassword)
+            .expect("AuthPassword IME field must remain exported");
+        assert_eq!(pass_masked.input_type, ImeInputType::Password);
     }
 }

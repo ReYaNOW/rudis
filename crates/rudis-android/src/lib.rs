@@ -265,6 +265,13 @@ impl RudisCoreHost {
             HostEvent::LeaveCall => {
                 let _ = self.runtime.send_command(CoreCommand::LeaveCall);
             }
+            HostEvent::CameraFailed { call_session_id } => {
+                if self.media.on_camera_failed(call_session_id) {
+                    let _ = self
+                        .runtime
+                        .send_command(CoreCommand::SetCameraEnabled(false));
+                }
+            }
             HostEvent::AudioOutputsChanged { outputs, active_id } => {
                 self.media.on_audio_outputs_changed(outputs, active_id);
             }

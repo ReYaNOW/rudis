@@ -1105,7 +1105,7 @@ mod media_engine_tests {
             ..MobileOutput::default()
         };
 
-        let bytes = serialize_frame_output(&output, Some(&snapshot), None, false);
+        let bytes = serialize_frame_output(&output, Some(&snapshot), None, None, false);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
         let effects = parsed["shell_effects"]
             .as_array()
@@ -1166,8 +1166,13 @@ mod media_engine_tests {
             }),
             ..AppStateSnapshot::default()
         };
-        let bytes2 =
-            serialize_frame_output(&output, Some(&empty_snap), Some(screen_chat_id), false);
+        let bytes2 = serialize_frame_output(
+            &output,
+            Some(&empty_snap),
+            Some(screen_chat_id),
+            None,
+            false,
+        );
         let parsed2: serde_json::Value = serde_json::from_slice(&bytes2).expect("valid frame json");
         let effects2 = parsed2["shell_effects"]
             .as_array()
@@ -1178,4 +1183,97 @@ mod media_engine_tests {
         );
         assert!(effects2[0].get("max_attachment_bytes").is_none());
     }
+
+    #[test]
+    fn test_save_to_downloads_resolves_relative_and_keeps_absolute_path() {
+        use std::path::Path;
+
+        use rudis_ui::mobile::{MobileOutput, ShellEffect};
+
+        use crate::ui_session::serialize_frame_output;
+
+        let files_dir = std::env::temp_dir().join(format!("rudis-downloads-{}", Uuid::new_v4()));
+        let storage = crate::AndroidStateStorage::new(files_dir.clone());
+        let rel_path = "attachments/sample-123.bin";
+        let expected_resolved = files_dir.join("attachments").join("sample-123.bin");
+        let abs_path = files_dir
+            .join("external")
+            .join("already-abs.pdf")
+            .to_string_lossy()
+            .into_owned();
+
+        let output = MobileOutput {
+            shell_effects: vec![
+                ShellEffect::SaveToDownloads {
+                    local_path: rel_path.to_string(),
+                    filename: "photo.jpg".to_string(),
+                    mime: "image/jpeg".to_string(),
+                },
+                ShellEffect::SaveToDownloads {
+                    local_path: abs_path.clone(),
+                    filename: "doc.pdf".to_string(),
+                    mime: "application/pdf".to_string(),
+                },
+            ],
+            ..MobileOutput::default()
+        };
+
+        let bytes = serialize_frame_output(&output, None, None, Some(&storage), false);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
+        let effects = parsed["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert_eq!(effects.len(), 2);
+
+        let resolved_str = effects[0]["local_path"]
+            .as_str()
+            .expect("resolved local_path");
+        assert!(Path::new(resolved_str).is_absolute());
+        assert_eq!(resolved_str, expected_resolved.to_string_lossy().as_ref());
+        assert_eq!(effects[0]["type"].as_str(), Some("save_to_downloads"));
+        assert_eq!(effects[0]["filename"].as_str(), Some("photo.jpg"));
+        assert_eq!(effects[0]["mime"].as_str(), Some("image/jpeg"));
+
+        assert_eq!(effects[1]["type"].as_str(), Some("save_to_downloads"));
+        assert_eq!(effects[1]["local_path"].as_str(), Some(abs_path.as_str()));
+        assert_eq!(effects[1]["filename"].as_str(), Some("doc.pdf"));
+        assert_eq!(effects[1]["mime"].as_str(), Some("application/pdf"));
+    }
+}
+
+#[test]
+fn test_host_event_camera_failed_resets_media_camera_state() {
+    let files_dir = std::env::temp_dir().join(format!("rudis-cam-fail-{}", Uuid::new_v4()));
+    let host = RudisCoreHost::new(
+        HostInitConfig {
+            files_dir: files_dir.clone(),
+            device_label: "Test".to_string(),
+            default_server_url: None,
+            os_version: "Android 14".to_string(),
+        },
+        HostBridges {
+            keystore: Arc::new(NoopKeystore),
+            media: Arc::new(NoopCallBridge),
+            notifications: Arc::new(NoopNotifications),
+            shell: Arc::new(RecordingShellBridge::new()),
+            waker: Arc::new(CountingUiWaker::new()),
+        },
+    )
+    .expect("host init");
+
+    host.media().set_call_session_id_for_test(7);
+    host.media().set_camera_state_for_test(true, "front");
+    assert!(host.media().inspect_call_state_for_test().1);
+
+    // Stale session event is ignored.
+    host.handle_host_event(br#"{"type":"camera_failed","call_session_id":6}"#)
+        .expect("stale camera_failed parses");
+    assert!(host.media().inspect_call_state_for_test().1);
+
+    // Active session event resets camera_enabled to false.
+    host.handle_host_event(br#"{"type":"camera_failed","call_session_id":7}"#)
+        .expect("active camera_failed parses");
+    assert!(!host.media().inspect_call_state_for_test().1);
+    drop(host);
+    let _ = std::fs::remove_dir_all(&files_dir);
 }

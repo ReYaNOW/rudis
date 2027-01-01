@@ -482,3 +482,148 @@ fn test_sync_auth_root_clears_ram_on_logout_and_password_on_login() {
     assert!(!ui.scroller().is_active());
     assert_eq!(ui.recognizer.deadline(), None);
 }
+
+#[test]
+fn test_picker_fling_scrolls_picker_and_keeps_chat_scroll_unchanged() {
+    use chrono::{Duration, TimeZone, Utc};
+    use rudis_core::ui_contract::ChatSummaryView;
+    use rudis_proto::{ChatKind, MessageDto, UserDto, UserKind};
+
+    let me_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let base = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+    let messages: Vec<MessageDto> = (1..=40)
+        .map(|seq| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id: me_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("Сообщение #{seq} для проверки скролла ленты"),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: base + Duration::seconds(seq),
+            edited_at: None,
+            deleted_at: None,
+        })
+        .collect();
+
+    let snapshot = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(UserDto {
+            id: me_id,
+            username: Some("sergey".to_owned()),
+            display_name: "Сергей".to_owned(),
+            kind: UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: base,
+            last_seen_at: None,
+            avatar_hash: None,
+        }),
+        selected_chat_id: Some(chat_id),
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Group,
+            title: "Тест пикера".to_owned(),
+            raw_title: Some("Тест пикера".to_owned()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 40,
+            last_read_seq: 40,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
+        messages,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut ui = MobileUi::new();
+    let mut list = DrawList::new();
+    let mut text = TextSystem::without_fallback();
+    let mut avatars = AvatarTextureCache::new();
+    let mut videos = VideoTexturePool::new();
+
+    // First frame authenticates root -> Chats, then open Chat with Emoji picker.
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snapshot,
+        video_frames: &[],
+        list: &mut list,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 1_000_000,
+    });
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    ui.picker_mut().open_composer(PickerTab::Emoji);
+    ui.ime_mut().set_picker_open(true);
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snapshot,
+        video_frames: &[],
+        list: &mut list,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 10_000_000,
+    });
+
+    assert!(
+        ui.chat().max_scroll_px() > 0,
+        "chat feed must be scrollable in test setup"
+    );
+    assert!(
+        ui.picker().max_scroll_px() > 0,
+        "emoji picker must be scrollable in test setup"
+    );
+
+    let chat_dist_from_bottom_before =
+        (ui.chat().max_scroll_px() as f32 - ui.chat().scroll_y_px()).round();
+    assert_eq!(ui.picker().scroll_y_px(), 0.0);
+
+    // Fling inside picker node range -> must scroll picker, not chat feed.
+    ui.gesture_scratch.push(Gesture::Fling {
+        node: GestureNodeId(picker::PICKER_NODE_MIN + 99),
+        v_px_s: -2400.0,
+    });
+    ui.apply_gestures(20_000_000);
+    assert!(ui.fling_in_picker);
+    assert!(ui.scroller().is_active());
+
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snapshot,
+        video_frames: &[],
+        list: &mut list,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 100_000_000,
+    });
+
+    assert!(
+        ui.picker().scroll_y_px() > 0.0,
+        "picker must advance scroll during fling"
+    );
+    let chat_dist_from_bottom_after =
+        (ui.chat().max_scroll_px() as f32 - ui.chat().scroll_y_px()).round();
+    assert_eq!(
+        chat_dist_from_bottom_after, chat_dist_from_bottom_before,
+        "chat feed scroll position relative to bottom must remain unchanged during picker fling"
+    );
+
+    // Closing picker aborts picker fling and clears target flag.
+    ui.close_picker();
+    assert!(!ui.fling_in_picker);
+    assert!(!ui.scroller().is_active());
+}

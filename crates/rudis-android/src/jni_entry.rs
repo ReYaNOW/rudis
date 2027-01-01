@@ -616,6 +616,25 @@ impl CallMediaBridge for JniCallMediaBridge {
         .map_err(MediaEngineError::OperationFailed)?
     }
 
+    fn set_mic_muted(&self, call_session_id: u64, muted: bool) -> Result<(), MediaEngineError> {
+        with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setMicMuted",
+                "(Landroid/content/Context;JZ)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Bool(if muted { JNI_TRUE } else { JNI_FALSE }),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
+    }
+
     fn set_camera_enabled(
         &self,
         call_session_id: u64,

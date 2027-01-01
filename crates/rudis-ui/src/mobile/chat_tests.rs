@@ -827,3 +827,97 @@ fn test_chat_empty_and_whitespace_send_rejected_and_overlay_dismiss_resets_ime()
     assert_eq!(ui.ime_text(ImeFieldId::SheetChatSearch), "");
     assert_eq!(ui.ime().focused_field(), None);
 }
+
+#[test]
+fn test_chat_composer_ime_rect_excludes_picker_toggle_button() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let snap = base_snapshot(chat_id, me_id, peer_id);
+
+    for (vp, scale) in [((720, 1440), 2.0_f32), ((1080, 2400), 2.625_f32)] {
+        let mut ui = MobileUi::new();
+        let _ = run_frame(&mut ui, &snap, 1_000_000);
+        ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+        let out = ui.frame(MobileFrameCtx {
+            snapshot: &snap,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: vp,
+            scale,
+            frame_time_nanos: 2_000_000,
+        });
+
+        let picker_r = ui.chat().layout().picker_toggle_rect;
+        let composer = out
+            .ime_fields
+            .iter()
+            .find(|f| f.id == ImeFieldId::ChatComposer)
+            .expect("ChatComposer IME field must be exported");
+        assert!(composer.rect_px.w > 0.0);
+        assert!(
+            composer.rect_px.x + composer.rect_px.w <= (picker_r.x * scale).round(),
+            "ChatComposer EditText rect {:?} must not overlap picker button {:?} at scale {scale}",
+            composer.rect_px,
+            picker_r
+        );
+    }
+}
+
+#[test]
+fn test_chat_revision_bump_without_message_changes_preserves_window_cache() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    for i in 0..6 {
+        let sender = if i % 2 == 0 { peer_id } else { me_id };
+        snap.messages.push(make_message(
+            chat_id,
+            i + 1,
+            sender,
+            &format!("Сообщение #{i}"),
+            i * 400,
+            None,
+        ));
+    }
+    snap.revision = 1;
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let initial_key = ui.chat().sync_key;
+    let initial_layouts = ui.chat().window.layouts;
+    assert!(initial_layouts > 0, "initial render must lay out messages");
+    assert_eq!(ui.chat().layout().rendered_rows.len(), 6);
+
+    // Bump global revision + unrelated typing/presence changes: Window must NOT rebuild.
+    snap.revision = 2;
+    snap.typing_users.insert(chat_id, vec!["Максим".to_owned()]);
+    snap.online_user_ids.insert(peer_id);
+    let _ = run_frame(&mut ui, &snap, 3_000_000);
+
+    assert_eq!(ui.chat().sync_key, initial_key);
+    assert_eq!(
+        ui.chat().window.layouts,
+        initial_layouts,
+        "global revision bump without message changes must not recreate Window"
+    );
+
+    // Mutating an actual message in the active chat updates sync_key and rebuilds Window.
+    snap.revision = 3;
+    snap.messages[5].body = "Отредактированное сообщение".to_owned();
+    let _ = run_frame(&mut ui, &snap, 4_000_000);
+
+    assert_ne!(ui.chat().sync_key, initial_key);
+    assert_eq!(ui.chat().layout().rendered_rows.len(), 6);
+}

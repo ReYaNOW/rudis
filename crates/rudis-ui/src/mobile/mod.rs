@@ -312,6 +312,7 @@ pub struct MobileUi {
     ime: ImeController,
     recognizer: GestureRecognizer,
     scroller: OverScroller,
+    fling_in_picker: bool,
     pinch_zoom: PinchZoomState,
     images: ImageTextureCache,
     icons: IconRasterizer,
@@ -350,6 +351,7 @@ impl MobileUi {
             ime: ImeController::new(),
             recognizer: GestureRecognizer::new(2.0),
             scroller: OverScroller::new(2.0),
+            fling_in_picker: false,
             pinch_zoom: PinchZoomState::default(),
             images: ImageTextureCache::new(),
             icons: IconRasterizer::new(2.0),
@@ -511,6 +513,7 @@ impl MobileUi {
         match input.action {
             TouchAction::Down => {
                 self.scroller.abort();
+                self.fling_in_picker = false;
                 let target = self.hit_test_stub(input.x, input.y);
                 self.recognizer
                     .down(input.pointer_id, input.x, input.y, input.time_nanos, target);
@@ -694,6 +697,9 @@ impl MobileUi {
         if was_flinging {
             self.set_scroll_position_px(scroll_pos_px as f32);
         }
+        if !fling_active {
+            self.fling_in_picker = false;
+        }
         self.stack.expire_toasts(ctx.frame_time_nanos);
         self.gesture_scratch.clear();
         self.recognizer
@@ -745,6 +751,7 @@ impl MobileUi {
                     self.pinned_images.clear();
                     self.pinned_avatars.clear();
                     self.scroller.abort();
+                    self.fling_in_picker = false;
                     self.recognizer.reset();
                     self.pinch_zoom.reset();
                     self.auth.on_logout();
@@ -808,6 +815,10 @@ impl MobileUi {
     }
 
     fn close_picker(&mut self) {
+        if self.fling_in_picker {
+            self.scroller.abort();
+            self.fling_in_picker = false;
+        }
         self.ime.set_picker_open(false);
         self.picker.reset();
         self.ime_texts.remove(&ImeFieldId::PickerSearch);
@@ -945,7 +956,13 @@ impl MobileUi {
                 self.chats.set_scroll_y_px(pos_px);
             }
             ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
-                self.chat.set_scroll_y_px(pos_px);
+                if self.fling_in_picker {
+                    if self.ime.is_picker_open() {
+                        self.picker.set_scroll_y_px(pos_px);
+                    }
+                } else {
+                    self.chat.set_scroll_y_px(pos_px);
+                }
             }
             ScreenId::Settings => self.settings.set_scroll_y_px(pos_px),
             _ => {}
@@ -998,16 +1015,35 @@ impl MobileUi {
                         );
                     }
                 }
-                Gesture::Tap(node_id) => self.handle_tap(node_id, now_ns),
-                Gesture::Scroll { node, dy_px } => self.apply_scroll_delta(-dy_px, node.0),
-                Gesture::Fling { v_px_s, .. } => {
+                Gesture::Tap(node_id) => {
+                    if !(picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&node_id.0) {
+                        self.fling_in_picker = false;
+                    }
+                    self.handle_tap(node_id, now_ns);
+                }
+                Gesture::Scroll { node, dy_px } => {
+                    if !(picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&node.0) {
+                        self.fling_in_picker = false;
+                    }
+                    self.apply_scroll_delta(-dy_px, node.0);
+                }
+                Gesture::Fling { node, v_px_s } => {
+                    let in_picker = matches!(self.stack.current_screen(), ScreenId::Chat(_))
+                        && !self.is_chat_sheet_open()
+                        && self.ime.is_picker_open()
+                        && (picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&node.0);
+                    self.fling_in_picker = in_picker;
                     let (pos, max_y) = match self.stack.current_screen() {
                         ScreenId::Auth => (self.auth.scroll_y_px(), self.auth.max_scroll_px()),
                         ScreenId::Chats if !self.is_new_chat_sheet_open() => {
                             (self.chats.scroll_y_px(), self.chats.max_scroll_px())
                         }
                         ScreenId::Chat(_) if !self.is_chat_sheet_open() => {
-                            (self.chat.scroll_y_px(), self.chat.max_scroll_px())
+                            if in_picker {
+                                (self.picker.scroll_y_px(), self.picker.max_scroll_px())
+                            } else {
+                                (self.chat.scroll_y_px(), self.chat.max_scroll_px())
+                            }
                         }
                         ScreenId::Settings => {
                             (self.settings.scroll_y_px(), self.settings.max_scroll_px())
@@ -1022,9 +1058,16 @@ impl MobileUi {
                             0,
                             i64::from(max_y),
                         );
+                    } else {
+                        self.fling_in_picker = false;
                     }
                 }
-                Gesture::LongPress(node_id) => self.handle_long_press(node_id),
+                Gesture::LongPress(node_id) => {
+                    if !(picker::PICKER_NODE_MIN..=picker::PICKER_NODE_MAX).contains(&node_id.0) {
+                        self.fling_in_picker = false;
+                    }
+                    self.handle_long_press(node_id);
+                }
                 Gesture::ScrollX { .. } | Gesture::ScrollXEnd { .. } => {}
             }
         }
@@ -1293,6 +1336,10 @@ impl MobileUi {
                     scale,
                 });
                 self.pending_commands.extend(chat_cmds);
+                let scroll_shift_px = self.chat.take_scroll_origin_shift_px();
+                if scroll_shift_px != 0 && !self.fling_in_picker {
+                    self.scroller.shift_origin_px(scroll_shift_px);
+                }
                 self.pinned_images = self.chat.pinned_image_ids().clone();
                 self.pinned_avatars = self.chat.pinned_avatar_ids().clone();
                 if let Some(pr) = picker_rect_px {

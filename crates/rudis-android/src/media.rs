@@ -100,6 +100,9 @@ pub trait CallMediaBridge: Send + Sync + 'static {
         state: RoomConnectionState,
     ) -> Result<(), MediaEngineError>;
     fn leave_room(&self, call_session_id: u64) -> Result<(), MediaEngineError>;
+    fn set_mic_muted(&self, _call_session_id: u64, _muted: bool) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
     fn set_camera_enabled(
         &self,
         call_session_id: u64,
@@ -490,26 +493,6 @@ impl AudioPipelineState {
         };
         inner.maybe_emit_mic_level(level, now)
     }
-
-    #[cfg(test)]
-    pub(crate) fn set_simulated_fe_duration(&self, duration: Option<Duration>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .simulated_fe_duration = duration;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_simulated_fe_prepare_result(&self, result: Option<bool>) {
-        let code = result.map_or(-1, i8::from);
-        self.simulated_fe_prepare_result
-            .store(code, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lock_for_contention_test(&self) -> impl Drop + '_ {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 type YuvPlaneTriple = (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>);
@@ -798,30 +781,6 @@ impl AndroidMediaEngine {
             .leave_ack_timeout = timeout;
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_state_lock_for_test(&self) -> impl Drop + '_ {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    #[cfg(test)]
-    pub(crate) fn hold_video_slots_lock_for_test(&self) -> impl Drop + '_ {
-        self.video_slots.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    #[cfg(test)]
-    pub(crate) fn set_call_session_id_for_test(&self, sid: u64) {
-        self.call_session_id.store(sid, Ordering::Release);
-    }
-    #[cfg(test)]
-    pub(crate) fn inspect_call_state_for_test(&self) -> (RoomConnectionState, bool) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.room_state, st.camera_enabled)
-    }
-    #[cfg(test)]
-    pub(crate) fn set_camera_state_for_test(&self, enabled: bool, camera: &str) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.camera_enabled = enabled;
-        st.selected_camera = camera.to_string();
-    }
-
     fn is_active_session(&self, call_session_id: u64) -> bool {
         call_session_id != 0 && self.call_session_id.load(Ordering::Acquire) == call_session_id
     }
@@ -844,6 +803,32 @@ impl AndroidMediaEngine {
         if sid != 0 {
             let _ = self.bridge.set_playout_volumes(sid, volumes);
         }
+    }
+
+    fn push_mic_muted_if_in_call(&self, muted: bool) {
+        let sid = self.call_session_id.load(Ordering::Acquire);
+        if sid != 0 {
+            let _ = self.bridge.set_mic_muted(sid, muted);
+        }
+    }
+
+    /// Rolls back local camera state when Kotlin fails to start the camera asynchronously.
+    pub fn on_camera_failed(&self, call_session_id: u64) -> bool {
+        if !self.is_active_session(call_session_id) {
+            return false;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.call_session_id.load(Ordering::Acquire) != call_session_id {
+                return false;
+            }
+            st.camera_enabled = false;
+        }
+        self.video_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&VideoSlot::LocalPreview);
+        true
     }
 
     /// Handles a room event callback from Kotlin `LiveKitBridge`, dropping stale sessions.
@@ -1230,7 +1215,7 @@ impl MediaEngine for AndroidMediaEngine {
                     with_video: params.with_video,
                     camera: st.selected_camera.clone(),
                     audio_output: st.selected_audio_output.clone(),
-                    mic_muted: st.mic_muted,
+                    mic_muted: st.mic_muted || st.deafened,
                     deafened: st.deafened,
                     desired_webrtc_ns: self.audio_pipeline.desired_webrtc_ns(),
                     playout_volumes: st.playout_volumes(),
@@ -1270,37 +1255,49 @@ impl MediaEngine for AndroidMediaEngine {
                 return Err(MediaEngineError::NotInRoom);
             }
 
-            let (url, room_state, camera_enabled, camera_device, volumes) = {
+            let (url, room_state) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(url) = st.active_url.clone() else {
                     return Err(MediaEngineError::NotInRoom);
                 };
                 st.latest_token = Some(token.clone());
-                (
-                    url,
-                    st.room_state,
-                    st.camera_enabled,
-                    st.selected_camera.clone(),
-                    st.playout_volumes(),
-                )
+                (url, st.room_state)
             };
 
-            match room_state {
-                RoomConnectionState::Connected | RoomConnectionState::Reconnecting => {
-                    self.bridge.refresh_token(sid, &url, &token, room_state)?;
-                    Ok(())
-                }
-                RoomConnectionState::Disconnected => {
-                    self.bridge
-                        .refresh_token(sid, &url, &token, RoomConnectionState::Disconnected)
-                        .map_err(|err| MediaEngineError::OperationFailed(err.to_string()))?;
-                    let _ = self.bridge.set_playout_volumes(sid, &volumes);
-                    if camera_enabled {
-                        let _ = self.bridge.set_camera_enabled(sid, true, &camera_device);
+            let bridge = Arc::clone(&self.bridge);
+            let res = tokio::task::spawn_blocking(move || {
+                bridge.refresh_token(sid, &url, &token, room_state)
+            })
+            .await
+            .map_err(|err| MediaEngineError::OperationFailed(err.to_string()))?;
+
+            if let Err(err) = res {
+                return Err(match room_state {
+                    RoomConnectionState::Disconnected => {
+                        MediaEngineError::OperationFailed(err.to_string())
                     }
-                    Ok(())
+                    RoomConnectionState::Connected | RoomConnectionState::Reconnecting => err,
+                });
+            }
+
+            if room_state == RoomConnectionState::Disconnected && self.is_active_session(sid) {
+                let (camera_enabled, camera_device, volumes) = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.is_active_session(sid) {
+                        return Ok(());
+                    }
+                    (
+                        st.camera_enabled,
+                        st.selected_camera.clone(),
+                        st.playout_volumes(),
+                    )
+                };
+                let _ = self.bridge.set_playout_volumes(sid, &volumes);
+                if camera_enabled && self.is_active_session(sid) {
+                    let _ = self.bridge.set_camera_enabled(sid, true, &camera_device);
                 }
             }
+            Ok(())
         })
     }
 
@@ -1348,21 +1345,24 @@ impl MediaEngine for AndroidMediaEngine {
 
     fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
         self.audio_pipeline.set_mic_muted(muted);
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mic_muted = muted;
+        let effective_muted = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mic_muted = muted;
+            st.mic_muted || st.deafened
+        };
+        self.push_mic_muted_if_in_call(effective_muted);
         Ok(())
     }
 
     fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
         self.audio_pipeline.set_deafened(deafened);
-        let volumes = {
+        let (volumes, effective_muted) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.deafened = deafened;
-            st.playout_volumes()
+            (st.playout_volumes(), st.mic_muted || st.deafened)
         };
         self.push_playout_volumes_if_in_call(&volumes);
+        self.push_mic_muted_if_in_call(effective_muted);
         Ok(())
     }
 
@@ -1486,3 +1486,7 @@ impl MediaEngine for AndroidMediaEngine {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

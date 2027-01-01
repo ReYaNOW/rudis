@@ -24,6 +24,7 @@ import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -398,6 +399,11 @@ class LiveKitBridge(
         }
     }
 
+    override fun setMicMuted(context: Context, callSessionId: Long, muted: Boolean) {
+        if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
+        CallForegroundService.updateMuteState(appContext, muted)
+    }
+
     override fun setCameraEnabled(
         context: Context,
         callSessionId: Long,
@@ -432,8 +438,7 @@ class LiveKitBridge(
                         cameraActive = true
                         attachLocalCameraSink(callSessionId, room)
                     } else {
-                        cameraActive = false
-                        CallForegroundService.downgradeToMicrophone(appContext)
+                        rollbackFailedCameraStart(callSessionId)
                     }
                 } else {
                     cameraActive = false
@@ -448,8 +453,12 @@ class LiveKitBridge(
                 if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId) &&
                     (!enabled || !cameraActive)
                 ) {
-                    cameraActive = false
-                    CallForegroundService.downgradeToMicrophone(appContext)
+                    if (enabled) {
+                        rollbackFailedCameraStart(callSessionId)
+                    } else {
+                        cameraActive = false
+                        CallForegroundService.downgradeToMicrophone(appContext)
+                    }
                 }
             }
         }
@@ -539,11 +548,25 @@ class LiveKitBridge(
 
             applyPlayoutVolumes(room, latestVolumes)
 
-            if (cmd.withVideo && CallForegroundService.hasCameraPermission(appContext)) {
-                val ok = room.localParticipant.setCameraEnabled(true)
-                if (activeSessionId.get() == cmd.callSessionId && ok) {
-                    cameraActive = true
-                    attachLocalCameraSink(cmd.callSessionId, room)
+            if (cmd.withVideo) {
+                if (CallForegroundService.hasCameraPermission(appContext)) {
+                    val ok = try {
+                        room.localParticipant.setCameraEnabled(true)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Log.w(TAG, "Initial setCameraEnabled(true) failed: $e")
+                        false
+                    }
+                    if (activeSessionId.get() == cmd.callSessionId) {
+                        if (ok) {
+                            cameraActive = true
+                            attachLocalCameraSink(cmd.callSessionId, room)
+                        } else {
+                            rollbackFailedCameraStart(cmd.callSessionId)
+                        }
+                    }
+                } else if (activeSessionId.get() == cmd.callSessionId) {
+                    rollbackFailedCameraStart(cmd.callSessionId)
                 }
             }
 
@@ -552,16 +575,30 @@ class LiveKitBridge(
                 pollRtcStatsOnce(cmd.callSessionId, room)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.w(TAG, "joinRoom connect failed: $e")
-            if (activeSessionId.get() == cmd.callSessionId) {
-                emitRoomEvent(
-                    cmd.callSessionId,
-                    JSONObject()
-                        .put("kind", "error")
-                        .put("message", e.message ?: "Connection failed"),
-                )
-            }
+            handleConnectFailure(cmd.callSessionId, e.message ?: "Connection failed")
         }
+    }
+
+    private fun handleConnectFailure(callSessionId: Long, message: String) {
+        if (activeSessionId.get() != callSessionId) return
+        val handling = refreshMachine.onRoomDisconnected(callSessionId, isLocalLeave = false)
+        if (handling != DisconnectHandling.KeepRoomForReconnect) return
+        val reason = message.ifBlank { "Connection failed" }
+        emitRoomEvent(
+            callSessionId,
+            JSONObject()
+                .put("kind", "error")
+                .put("message", reason),
+        )
+        emitRoomEvent(
+            callSessionId,
+            JSONObject()
+                .put("kind", "disconnected")
+                .put("reason", reason)
+                .put("is_local_leave", false),
+        )
     }
 
     private suspend fun republishAfterReconnect(callSessionId: Long, room: Room) {
@@ -576,10 +613,24 @@ class LiveKitBridge(
         room.localParticipant.setMicrophoneEnabled(true)
         if (activeSessionId.get() != callSessionId) return
         applyPlayoutVolumes(room, latestVolumes)
-        if (cameraActive && CallForegroundService.hasCameraPermission(appContext)) {
-            val ok = room.localParticipant.setCameraEnabled(true)
-            if (activeSessionId.get() == callSessionId && ok) {
-                attachLocalCameraSink(callSessionId, room)
+        if (cameraActive) {
+            if (CallForegroundService.hasCameraPermission(appContext)) {
+                val ok = try {
+                    room.localParticipant.setCameraEnabled(true)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Reconnect setCameraEnabled(true) failed: $e")
+                    false
+                }
+                if (activeSessionId.get() == callSessionId) {
+                    if (ok) {
+                        attachLocalCameraSink(callSessionId, room)
+                    } else {
+                        rollbackFailedCameraStart(callSessionId)
+                    }
+                }
+            } else if (activeSessionId.get() == callSessionId) {
+                rollbackFailedCameraStart(callSessionId)
             }
         }
     }
@@ -666,11 +717,9 @@ class LiveKitBridge(
                 )
             }
             is RoomEvent.FailedToConnect -> {
-                emitRoomEvent(
+                handleConnectFailure(
                     callSessionId,
-                    JSONObject()
-                        .put("kind", "error")
-                        .put("message", event.error.message ?: "Failed to connect"),
+                    event.error.message ?: "Failed to connect",
                 )
             }
             is RoomEvent.ActiveSpeakersChanged -> {
@@ -984,6 +1033,22 @@ class LiveKitBridge(
                 Log.w(TAG, "room.release failed: $e")
             }
         }
+    }
+
+    private fun rollbackFailedCameraStart(callSessionId: Long) {
+        if (!shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) return
+        cameraActive = false
+        detachSinkByKey("local_preview")
+        CallForegroundService.downgradeToMicrophone(appContext)
+        emitCameraFailed(callSessionId)
+    }
+
+    private fun emitCameraFailed(callSessionId: Long) {
+        if (activeSessionId.get() != callSessionId) return
+        val payload = JSONObject()
+            .put("type", "camera_failed")
+            .put("call_session_id", callSessionId)
+        NativeBridge.sendHostEventJson(payload)
     }
 
     private fun emitRoomEvent(callSessionId: Long, eventJson: JSONObject) {

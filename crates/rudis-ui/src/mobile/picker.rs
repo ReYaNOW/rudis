@@ -234,6 +234,22 @@ impl MobilePicker {
         self.scroll_y_px = 0.0;
     }
 
+    #[must_use]
+    pub fn scroll_y_px(&self) -> f32 {
+        self.scroll_y_px
+    }
+
+    #[must_use]
+    pub fn max_scroll_px(&self) -> i32 {
+        self.max_scroll_px
+    }
+
+    pub fn set_scroll_y_px(&mut self, y_px: f32) {
+        if y_px.is_finite() {
+            self.scroll_y_px = y_px.clamp(0.0, self.max_scroll_px.max(0) as f32).round();
+        }
+    }
+
     pub fn scroll_by_px(&mut self, dy_px: f32) {
         if dy_px.is_finite() {
             self.scroll_y_px = (self.scroll_y_px + dy_px)

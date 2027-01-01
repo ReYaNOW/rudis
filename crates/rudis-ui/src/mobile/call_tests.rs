@@ -522,3 +522,136 @@ fn test_call_sheets_small_viewport_do_not_panic() {
     let _ = render_frame(&mut ui, &snap, &[], (320, 200), 7_000_000);
     assert!(ui.call().layout().sheet_rect.is_some());
 }
+
+#[test]
+fn test_call_video_aspect_ratio_fit_portrait_landscape_and_rotated() {
+    use super::fit_video_rect;
+
+    // Zero-dimension fallback must return bounds without NaN/div-by-zero.
+    let bounds = Rect::new(10.0, 20.0, 300.0, 200.0);
+    assert_eq!(fit_video_rect(bounds, 0, 1080, 0, 2.0), bounds);
+    assert_eq!(fit_video_rect(bounds, 1920, 0, 90, 2.0), bounds);
+
+    let (snap, _me_id, peer_id, _chat_id) = make_call_snapshot(false, true, false);
+    let rgba = Arc::<[u8]>::from(vec![0x80_u8; 160 * 90 * 4]);
+    let make_frame = |rotation_deg: u16| UiVideoFrame {
+        slot: VideoSlot::RemoteScreen(peer_id),
+        version: 1,
+        width: 160,
+        height: 90,
+        premul_rgba: Arc::clone(&rgba),
+        yuv_i420: None,
+        rotation_deg,
+        mirror: false,
+    };
+
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+
+    // 1. LIVE card in portrait preserves 16:9 inside live_card_rect.
+    let frame_0 = make_frame(0);
+    let (_, list) = render_frame(
+        &mut ui,
+        &snap,
+        std::slice::from_ref(&frame_0),
+        (824, 1830),
+        2_000_000,
+    );
+    let card_rect = ui
+        .call()
+        .layout()
+        .live_card_rect
+        .expect("LIVE card must be laid out");
+    let card_quad = list
+        .quads()
+        .iter()
+        .find(|q| q.kind() == QuadKind::Image)
+        .expect("LIVE card must emit an Image quad");
+    let card_ratio = card_quad.rect[2] / card_quad.rect[3];
+    assert!(
+        (card_ratio - 16.0 / 9.0).abs() < 0.03,
+        "LIVE card video must preserve 16:9 aspect ratio, got {card_ratio}"
+    );
+    assert!(card_quad.rect[2] <= card_rect.w * 2.0 + 1.0);
+    assert!(card_quad.rect[3] <= card_rect.h * 2.0 + 1.0);
+
+    // 2. Fullscreen 16:9 in portrait (9:20) -> letterboxed to 16:9, centered vertically.
+    ui.set_fullscreen_live(true);
+    let (_, list) = render_frame(
+        &mut ui,
+        &snap,
+        std::slice::from_ref(&frame_0),
+        (900, 2000),
+        3_000_000,
+    );
+    let q_port = list
+        .quads()
+        .iter()
+        .find(|q| q.kind() == QuadKind::Image)
+        .expect("fullscreen portrait must emit an Image quad");
+    let port_ratio = q_port.rect[2] / q_port.rect[3];
+    assert!(
+        (port_ratio - 16.0 / 9.0).abs() < 0.02,
+        "portrait fullscreen must preserve 16:9, got {port_ratio}"
+    );
+    assert!((q_port.rect[2] - 900.0).abs() <= 2.0);
+    assert!(
+        q_port.rect[3] < 600.0,
+        "portrait 16:9 must not stretch to full height"
+    );
+    let port_cy = q_port.rect[1] + q_port.rect[3] * 0.5;
+    assert!(
+        (port_cy - 1000.0).abs() <= 2.0,
+        "portrait video must be vertically centered"
+    );
+
+    // 3. Fullscreen 16:9 in landscape (20:9) -> pillarboxed to 16:9, centered horizontally.
+    let (_, list) = render_frame(&mut ui, &snap, &[frame_0], (2000, 900), 4_000_000);
+    let q_land = list
+        .quads()
+        .iter()
+        .find(|q| q.kind() == QuadKind::Image)
+        .expect("fullscreen landscape must emit an Image quad");
+    let land_ratio = q_land.rect[2] / q_land.rect[3];
+    assert!(
+        (land_ratio - 16.0 / 9.0).abs() < 0.02,
+        "landscape fullscreen must preserve 16:9, got {land_ratio}"
+    );
+    assert!((q_land.rect[3] - 900.0).abs() <= 2.0);
+    assert!(
+        q_land.rect[2] < 1700.0,
+        "landscape 16:9 must not stretch to full width"
+    );
+    let land_cx = q_land.rect[0] + q_land.rect[2] * 0.5;
+    assert!(
+        (land_cx - 1000.0).abs() <= 2.0,
+        "landscape video must be horizontally centered"
+    );
+
+    // 4. Fullscreen 16:9 with rotation_deg = 90 in portrait (9:20) -> visual 9:16 fit.
+    let frame_90 = make_frame(90);
+    let (_, list) = render_frame(&mut ui, &snap, &[frame_90], (900, 2000), 5_000_000);
+    let q_rot = list
+        .quads()
+        .iter()
+        .find(|q| q.kind() == QuadKind::Image)
+        .expect("rotated fullscreen must emit an Image quad");
+    // draw_frame swaps w/h into draw_rect and rotates by 90 deg around center, so
+    // unrotated quad w/h matches raw 16:9 and visual rotated w/h (rect[3]/rect[2]) is 9:16.
+    let raw_ratio = q_rot.rect[2] / q_rot.rect[3];
+    assert!(
+        (raw_ratio - 16.0 / 9.0).abs() < 0.02,
+        "rotated 90° quad must keep raw 16:9 texture aspect, got {raw_ratio}"
+    );
+    assert!(
+        (q_rot.rect[3] - 900.0).abs() <= 2.0,
+        "rotated 90° visual width must fit portrait width 900px, got {}",
+        q_rot.rect[3]
+    );
+    assert!(
+        (q_rot.rect[2] - 1600.0).abs() <= 2.0,
+        "rotated 90° visual height must be 1600px (9:16), got {}",
+        q_rot.rect[2]
+    );
+}
