@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::avatar_cache::AvatarTextureCache;
 use crate::call_panel::VideoTexturePool;
 use crate::mobile::chat::ChatSheetTab;
-use crate::mobile::gesture::{TouchAction, TouchInput};
+use crate::mobile::gesture::{LONG_PRESS_NS, TouchAction, TouchInput};
 use crate::mobile::ime::ImeFieldId;
 use crate::mobile::media_viewer::MediaViewerItem;
-use crate::mobile::picker::{GifSubtab, PICKER_SEARCH_DEBOUNCE_NS, PickerTab};
+use crate::mobile::picker::{GifSubtab, PICKER_SEARCH_DEBOUNCE_NS, PickerMode, PickerTab};
 use crate::mobile::stack::{BOTTOM_SHEET_DEADZONE_NS, BackResult, BottomSheetKind, ScreenId};
 use crate::mobile::{MobileFrameCtx, MobileOutput, MobileUi, ShellEffect};
 
@@ -457,6 +457,120 @@ fn test_picker_emoji_reaction_mode_shows_only_emoji_tab() {
         emoji: emoji.to_owned(),
     }));
     assert!(!ui.ime().is_picker_open());
+}
+
+#[test]
+fn test_long_press_message_opens_reaction_picker_and_toggles_reaction() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    let msg = make_message(chat_id, 1, peer_id, "Привет, поставь реакцию", 0, None);
+    let msg_id = msg.id;
+    snap.messages = vec![msg];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Focus composer first to ensure long-press clears keyboard/composer focus.
+    ui.ime_mut()
+        .set_focused_field(Some(ImeFieldId::ChatComposer));
+    let _ = run_frame(&mut ui, &snap, 3_000_000);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::ChatComposer));
+
+    let row_rect = ui.chat().layout().rendered_rows[0].row_rect;
+    let cx = (row_rect.x + row_rect.w * 0.5) * 2.0;
+    let cy = (row_rect.y + row_rect.h * 0.5) * 2.0;
+    let t0 = 10_000_000;
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: cx,
+        y: cy,
+        time_nanos: t0,
+    });
+    // Frame tick at >= LONG_PRESS_NS fires Gesture::LongPress.
+    let _ = run_frame(&mut ui, &snap, t0 + LONG_PRESS_NS);
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: cx,
+        y: cy,
+        time_nanos: t0 + LONG_PRESS_NS + 10_000_000,
+    });
+    let _ = run_frame(&mut ui, &snap, t0 + LONG_PRESS_NS + 20_000_000);
+
+    assert!(ui.ime().is_picker_open());
+    assert_eq!(ui.ime().focused_field(), None);
+    assert_eq!(ui.chat().reply_to_id(), None);
+    assert_eq!(
+        ui.picker().mode(),
+        PickerMode::Reaction { message_id: msg_id }
+    );
+    let layout = ui.picker().layout().clone();
+    assert_eq!(layout.visible_tabs, vec![PickerTab::Emoji]);
+    assert_eq!(layout.header_title.as_deref(), Some("Реакция"));
+    assert!(layout.tab_gifs_rect.is_none());
+    assert!(layout.tab_stickers_rect.is_none());
+    assert!(!layout.emoji_rects.is_empty());
+
+    let (emoji, rect) = layout.emoji_rects[0];
+    let tap_t = t0 + LONG_PRESS_NS + 50_000_000;
+    tap_rect(&mut ui, rect, 2.0, tap_t);
+    let out = run_frame(&mut ui, &snap, tap_t + 30_000_000);
+    assert!(out.commands.contains(&CoreCommand::ToggleReaction {
+        chat_id,
+        message_id: msg_id,
+        emoji: emoji.to_owned(),
+    }));
+    assert!(!ui.ime().is_picker_open());
+}
+
+#[test]
+fn test_long_press_deleted_and_unsent_messages_does_not_open_reaction_picker() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+
+    let mut deleted = make_message(chat_id, 1, peer_id, "Удалено", 0, None);
+    deleted.deleted_at = Some(Utc::now());
+    let unsent = make_message(chat_id, 0, me_id, "Локальное из outbox", 10, None);
+    snap.messages = vec![deleted, unsent];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+    assert_eq!(ui.chat().layout().rendered_rows.len(), 2);
+
+    for (idx, row) in ui.chat().layout().rendered_rows.clone().iter().enumerate() {
+        let cx = (row.row_rect.x + row.row_rect.w * 0.5) * 2.0;
+        let cy = (row.row_rect.y + row.row_rect.h * 0.5) * 2.0;
+        let t0 = 10_000_000 + (idx as u64) * 1_000_000_000;
+        ui.on_touch(TouchInput {
+            action: TouchAction::Down,
+            pointer_id: 0,
+            x: cx,
+            y: cy,
+            time_nanos: t0,
+        });
+        let _ = run_frame(&mut ui, &snap, t0 + LONG_PRESS_NS);
+        ui.on_touch(TouchInput {
+            action: TouchAction::Up,
+            pointer_id: 0,
+            x: cx,
+            y: cy,
+            time_nanos: t0 + LONG_PRESS_NS + 10_000_000,
+        });
+        let _ = run_frame(&mut ui, &snap, t0 + LONG_PRESS_NS + 20_000_000);
+        assert!(
+            !ui.ime().is_picker_open(),
+            "row {idx} must not open reaction picker"
+        );
+    }
 }
 
 #[test]

@@ -907,7 +907,24 @@ impl MobileUi {
                         );
                     }
                 }
-                Gesture::LongPress(_) | Gesture::ScrollX { .. } | Gesture::ScrollXEnd { .. } => {}
+                Gesture::LongPress(node_id) => self.handle_long_press(node_id),
+                Gesture::ScrollX { .. } | Gesture::ScrollXEnd { .. } => {}
+            }
+        }
+    }
+
+    fn handle_long_press(&mut self, node_id: GestureNodeId) {
+        if (chat::CHAT_NODE_MIN..=chat::CHAT_NODE_MAX).contains(&node_id.0)
+            && matches!(self.stack.current_screen(), ScreenId::Chat(_))
+            && !self.stack.has_interactive_overlay()
+        {
+            let sheet_open = self.is_chat_sheet_open();
+            let out = self.chat.handle_long_press(node_id, sheet_open);
+            if let Some(msg_id) = out.open_reaction {
+                self.picker.open_reaction(msg_id);
+                self.ime.set_picker_open(true);
+                self.ime.set_focused_field(None);
+                self.ime_texts.remove(&ImeFieldId::PickerSearch);
             }
         }
     }

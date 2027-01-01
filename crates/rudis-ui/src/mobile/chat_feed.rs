@@ -89,6 +89,7 @@ pub(super) struct MobileMessageItem {
     pub(super) time_label: String,
     pub(super) is_grouped: bool,
     pub(super) is_own: bool,
+    pub(super) is_deleted: bool,
     pub(super) reply_quote: Option<(i64, String, String)>,
     pub(super) blocks: Vec<MessageBlock>,
     pub(super) attachments: Vec<AttachmentDto>,
@@ -133,7 +134,8 @@ impl MobileMessageItem {
                 (0, "Сообщение".to_owned(), "…".to_owned())
             }
         });
-        let blocks = if msg.deleted_at.is_some() {
+        let is_deleted = msg.deleted_at.is_some();
+        let blocks = if is_deleted {
             vec![MessageBlock::Text(vec![InlineToken::Plain(
                 "Сообщение удалено".to_owned(),
             )])]
@@ -151,6 +153,7 @@ impl MobileMessageItem {
             time_label,
             is_grouped,
             is_own,
+            is_deleted,
             reply_quote,
             blocks,
             attachments: msg.attachments.clone(),
@@ -164,6 +167,10 @@ impl MobileMessageItem {
             attachment_rects_rel: Vec::new(),
             reaction_rects_rel: Vec::new(),
         }
+    }
+
+    pub(super) fn can_react(&self) -> bool {
+        !self.is_deleted && self.seq > 0 && !self.id.is_nil()
     }
 }
 
@@ -424,6 +431,7 @@ pub(super) fn build_feed_window(
 pub(super) struct FeedOverlayOut<'a> {
     pub(super) next_node: &'a mut u64,
     pub(super) hits: &'a mut Vec<(GestureNodeId, Rect, FeedHitAction)>,
+    pub(super) long_hits: &'a mut Vec<(GestureNodeId, Rect, Uuid)>,
     pub(super) rendered_rows: &'a mut Vec<RenderedMessageRow>,
     pub(super) pinned_images: &'a mut HashSet<Uuid>,
     pub(super) pinned_avatars: &'a mut HashSet<Uuid>,
@@ -477,13 +485,20 @@ pub(super) fn render_feed_overlays(
             );
         }
 
-        // Body tap / long-press target for reply.
+        // Body tap target for reply.
         out.hits.push((
             GestureNodeId(*out.next_node),
             row_rect,
             FeedHitAction::ReplyToMessage(item.id),
         ));
         *out.next_node += 1;
+
+        // Long-press target for emoji reaction picker (only real server messages).
+        if item.can_react() {
+            out.long_hits
+                .push((GestureNodeId(*out.next_node), row_rect, item.id));
+            *out.next_node += 1;
+        }
 
         if let (Some((reply_seq, _, _)), Some(rr)) = (&item.reply_quote, item.reply_rect_rel)
             && *reply_seq > 0

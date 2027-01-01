@@ -157,6 +157,7 @@ pub struct ChatTapOutcome {
     pub clear_sheet_fields: bool,
     pub clear_composer: bool,
     pub toggle_picker: bool,
+    pub open_reaction: Option<Uuid>,
     pub open_media: Option<MediaViewerItem>,
     pub focus_field: Option<Option<ImeFieldId>>,
 }
@@ -199,6 +200,7 @@ pub struct MobileChatScreen {
     sheet: ChatSheetState,
     hits: Vec<(GestureNodeId, Rect, ChatHitAction)>,
     feed_hits: Vec<(GestureNodeId, Rect, FeedHitAction)>,
+    feed_long_hits: Vec<(GestureNodeId, Rect, Uuid)>,
     sheet_hits: Vec<(GestureNodeId, Rect, SheetHitAction)>,
     has_newer_or_around: bool,
     attachment_local_paths: HashMap<Uuid, String>,
@@ -226,6 +228,7 @@ impl MobileChatScreen {
             sheet: ChatSheetState::default(),
             hits: Vec::new(),
             feed_hits: Vec::new(),
+            feed_long_hits: Vec::new(),
             sheet_hits: Vec::new(),
             has_newer_or_around: false,
             attachment_local_paths: HashMap::new(),
@@ -245,6 +248,7 @@ impl MobileChatScreen {
         self.sheet.reset();
         self.hits.clear();
         self.feed_hits.clear();
+        self.feed_long_hits.clear();
         self.sheet_hits.clear();
         self.has_newer_or_around = false;
         self.attachment_local_paths.clear();
@@ -358,10 +362,20 @@ impl MobileChatScreen {
                 };
             }
         }
+        let long_node = if rect_contains(self.layout.feed_rect, x, y) {
+            self.feed_long_hits
+                .iter()
+                .rev()
+                .find(|(_, rect, _)| rect_contains(*rect, x, y))
+                .map(|(id, _, _)| *id)
+        } else {
+            None
+        };
         for (id, rect, _) in self.feed_hits.iter().rev() {
             if rect_contains(*rect, x, y) {
                 return GestureTarget {
                     tap: Some(*id),
+                    long: long_node,
                     drag: GestureDrag::Scroll(CHAT_FEED_SCROLL_DRAG),
                     ..GestureTarget::default()
                 };
@@ -369,11 +383,33 @@ impl MobileChatScreen {
         }
         if rect_contains(self.layout.feed_rect, x, y) {
             return GestureTarget {
+                long: long_node,
                 drag: GestureDrag::Scroll(CHAT_FEED_SCROLL_DRAG),
                 ..GestureTarget::default()
             };
         }
         GestureTarget::default()
+    }
+
+    /// Handles a long-press on a chat message row, returning `open_reaction`
+    /// for server-confirmed, non-deleted messages.
+    pub fn handle_long_press(
+        &mut self,
+        node_id: GestureNodeId,
+        sheet_open: bool,
+    ) -> ChatTapOutcome {
+        if sheet_open {
+            return ChatTapOutcome::default();
+        }
+        if let Some((_, _, message_id)) =
+            self.feed_long_hits.iter().find(|(id, _, _)| *id == node_id)
+        {
+            return ChatTapOutcome {
+                open_reaction: Some(*message_id),
+                ..ChatTapOutcome::default()
+            };
+        }
+        ChatTapOutcome::default()
     }
 
     /// Handles a tap on `Chat` controls, feed items, or the members/search sheet.
@@ -577,6 +613,7 @@ impl MobileChatScreen {
     pub(crate) fn render(&mut self, mut args: ChatRenderArgs<'_>) -> Vec<CoreCommand> {
         self.hits.clear();
         self.feed_hits.clear();
+        self.feed_long_hits.clear();
         self.sheet_hits.clear();
         self.pinned_image_ids.clear();
         self.pinned_avatar_ids.clear();
@@ -1058,6 +1095,7 @@ impl MobileChatScreen {
         let mut overlay_out = FeedOverlayOut {
             next_node: &mut next_node,
             hits: &mut self.feed_hits,
+            long_hits: &mut self.feed_long_hits,
             rendered_rows: &mut self.layout.rendered_rows,
             pinned_images: &mut self.pinned_image_ids,
             pinned_avatars: &mut self.pinned_avatar_ids,
