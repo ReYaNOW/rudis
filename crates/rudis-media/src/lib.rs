@@ -80,8 +80,20 @@ pub(crate) fn straight_to_premul_in_place(rgba: &mut [u8]) {
 }
 
 pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (u32, u32, Vec<u8>) {
+    if sw == 0 || sh == 0 {
+        return (0, 0, Vec::new());
+    }
+    let Some(expected_bytes) = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return (0, 0, Vec::new());
+    };
+    if src.len() < expected_bytes {
+        return (0, 0, Vec::new());
+    }
     if max_px == 0 || (sw <= max_px && sh <= max_px) {
-        return (sw, sh, src.to_vec());
+        return (sw, sh, src[..expected_bytes].to_vec());
     }
     let (dw, dh) = if sw >= sh {
         let dh = ((sh as u64 * max_px as u64 + sw as u64 / 2) / sw as u64).max(1) as u32;
@@ -90,8 +102,17 @@ pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (
         let dw = ((sw as u64 * max_px as u64 + sh as u64 / 2) / sh as u64).max(1) as u32;
         (dw, max_px)
     };
+    if dw == 0 || dh == 0 {
+        return (0, 0, Vec::new());
+    }
+    let Some(dst_bytes) = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return (0, 0, Vec::new());
+    };
 
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let mut dst = vec![0u8; dst_bytes];
     for dy in 0..dh {
         let y0 = (dy as u64 * sh as u64 / dh as u64) as u32;
         let y1 = (((dy + 1) as u64 * sh as u64).div_ceil(dh as u64))
@@ -109,20 +130,26 @@ pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (
                 let row = (sy as usize) * (sw as usize) * 4;
                 for sx in x0..x1 {
                     let off = row + (sx as usize) * 4;
-                    acc[0] += src[off] as u64;
-                    acc[1] += src[off + 1] as u64;
-                    acc[2] += src[off + 2] as u64;
-                    acc[3] += src[off + 3] as u64;
-                    count += 1;
+                    if let Some(px) = src.get(off..off + 4) {
+                        acc[0] += px[0] as u64;
+                        acc[1] += px[1] as u64;
+                        acc[2] += px[2] as u64;
+                        acc[3] += px[3] as u64;
+                        count += 1;
+                    }
                 }
             }
 
-            let out = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
-            let half = count / 2;
-            dst[out] = ((acc[0] + half) / count) as u8;
-            dst[out + 1] = ((acc[1] + half) / count) as u8;
-            dst[out + 2] = ((acc[2] + half) / count) as u8;
-            dst[out + 3] = ((acc[3] + half) / count) as u8;
+            if count > 0 {
+                let out = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
+                if let Some(out_px) = dst.get_mut(out..out + 4) {
+                    let half = count / 2;
+                    out_px[0] = ((acc[0] + half) / count) as u8;
+                    out_px[1] = ((acc[1] + half) / count) as u8;
+                    out_px[2] = ((acc[2] + half) / count) as u8;
+                    out_px[3] = ((acc[3] + half) / count) as u8;
+                }
+            }
         }
     }
     (dw, dh, dst)
@@ -376,6 +403,37 @@ mod tests {
                 e2,
                 MediaError::InvalidInput | MediaError::DecodeFailed
             ));
+        }
+    }
+
+    #[test]
+    fn downscale_rgba_box_handles_zero_dims_short_buffers_and_valid_scaling() {
+        assert_eq!(downscale_rgba_box(&[], 0, 100, 50), (0, 0, Vec::new()));
+        assert_eq!(downscale_rgba_box(&[], 100, 0, 50), (0, 0, Vec::new()));
+        assert_eq!(downscale_rgba_box(&[], 0, 0, 50), (0, 0, Vec::new()));
+        assert_eq!(
+            downscale_rgba_box(&[1, 2, 3, 4], 0, 200, 64),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_rgba_box(&[1, 2, 3, 4], 200, 0, 64),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_rgba_box(&[42; 12], 200, 100, 50),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_rgba_box(&[0; 16], u32::MAX, u32::MAX, 64),
+            (0, 0, Vec::new())
+        );
+
+        let src = [120u8, 60, 30, 255].repeat(200 * 100);
+        let (dw, dh, out) = downscale_rgba_box(&src, 200, 100, 50);
+        assert_eq!((dw, dh), (50, 25));
+        assert_eq!(out.len(), 50 * 25 * 4);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(*px, [120, 60, 30, 255]);
         }
     }
 }
