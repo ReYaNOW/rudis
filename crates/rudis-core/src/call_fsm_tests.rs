@@ -1937,3 +1937,127 @@ async fn ai_noise_suppression_defaults_true_and_propagates_to_join_params() {
         Some(false)
     );
 }
+
+#[tokio::test]
+async fn local_leave_clears_dm_and_solo_group_banner_but_keeps_active_group_banner() {
+    use crate::ui_contract::ChatSummaryView;
+    use rudis_proto::{ChatKind, ChatMemberRole};
+
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+    let media = MockMediaEngine::new();
+    let sounds = SoundRecorder::default();
+
+    let insert_chat = |state: &mut AppState, chat_id: Uuid, kind: ChatKind| {
+        state.chats.insert(
+            chat_id,
+            ChatSummaryView {
+                id: chat_id,
+                kind,
+                title: "Test Chat".to_string(),
+                raw_title: None,
+                peer_user_id: (kind == ChatKind::Dm).then_some(peer_id),
+                peer_online: true,
+                member_count: 2,
+                my_role: Some(ChatMemberRole::Member),
+                last_msg_seq: 0,
+                last_read_seq: 0,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            },
+        );
+    };
+
+    // 1. DM call: local leave clears active_calls_by_chat and chat.active_call_id immediately,
+    // even when HTTP leave_call fails and no WS CallEnded frame arrives.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Dm);
+
+        let mut fsm = CallFsm::new();
+        let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+        assert!(state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+
+    // 2. Group call where only local user remains live (peer already Left): local leave clears banner.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Group);
+
+        let mut fsm = CallFsm::new();
+        let mut resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        resp.call.kind = CallKind::Group;
+        resp.call.participants[1].state = CallParticipantState::Left;
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+        assert!(state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+
+    // 3. Group call with another live participant: local leave keeps Join banner for rejoining.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Group);
+
+        let mut fsm = CallFsm::new();
+        let mut resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        resp.call.kind = CallKind::Group;
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        let summary = state
+            .active_calls_by_chat
+            .get(&chat_id)
+            .expect("group call banner must remain while other participants are live");
+        assert_eq!(summary.id, call_id);
+        assert!(summary.participants.iter().all(|p| p.user_id != me_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+    }
+
+    // 4. clear_active_call_local on DM call also clears banner immediately.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Dm);
+
+        let mut fsm = CallFsm::new();
+        let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+
+        fsm.clear_active_call_local(&media, &sounds, &mut state);
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+}

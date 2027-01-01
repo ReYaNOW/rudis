@@ -701,6 +701,16 @@ pub async fn decline_call(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "UPDATE call_participants \
+         SET state = 'left', left_at = now() \
+         WHERE call_id = $1 AND user_id <> $2 AND state IN ('ringing', 'joined')",
+    )
+    .bind(call_id)
+    .bind(auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
 
     if let Err(err) = state.livekit.delete_room(&livekit_room).await {

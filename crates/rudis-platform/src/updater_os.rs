@@ -789,17 +789,27 @@ pub fn swap_linux_binaries_in_dir(
     }
 
     if let Err(error) = fs::rename(&staged_main, &target_main) {
-        // Roll back the first rename immediately.
-        if had_old_worker {
-            let _ = fs::rename(&backup_worker, &target_worker);
-        } else {
-            let _ = fs::remove_file(&target_worker);
-        }
         let _ = fs::remove_file(&staged_main);
-        let _ = fs::remove_file(&backup_worker);
         if had_main_backup {
             let _ = fs::remove_file(&backup_main);
         }
+        // Roll back the first rename immediately. If rollback fails, preserve backup_worker
+        // on disk and surface the rollback error instead of silently deleting the backup.
+        if had_old_worker {
+            if let Err(rollback_error) = fs::rename(&backup_worker, &target_worker) {
+                return Err(UpdateError::Io(format!(
+                    "failed to replace main executable: {error}; rollback of rudis-media-worker from {} failed: {rollback_error}",
+                    backup_worker.display()
+                )));
+            }
+        } else if let Err(rollback_error) = fs::remove_file(&target_worker)
+            && rollback_error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(UpdateError::Io(format!(
+                "failed to replace main executable: {error}; rollback removal of rudis-media-worker failed: {rollback_error}"
+            )));
+        }
+        let _ = fs::remove_file(&backup_worker);
         return Err(UpdateError::Io(format!(
             "failed to replace main executable: {error}"
         )));

@@ -11,10 +11,10 @@ use chrono::Utc;
 #[cfg(test)]
 use rudis_proto::CallParticipantDto;
 use rudis_proto::{
-    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallStatus, CallSummaryDto,
-    ChatMemberChangeKind, ErrorCode, MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame, StartCallRequest,
-    StartCallResponse, UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB,
-    mic_gain_permille_to_f32, vad_tenths_to_db,
+    ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallDto, CallKind, CallParticipantState, CallStatus,
+    CallSummaryDto, ChatMemberChangeKind, ErrorCode, MIC_GAIN_MAX, MIC_GAIN_MIN, ServerWsFrame,
+    StartCallRequest, StartCallResponse, UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB,
+    VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32, vad_tenths_to_db,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -1279,6 +1279,7 @@ impl CallFsm {
             reset_ptt_if_active(state, media);
             return;
         };
+        clear_chat_call_banner_on_local_leave(&active, state);
         self.token_refresh_deadline = None;
         let _ = media.leave_room().await;
         reset_ptt_if_active(state, media);
@@ -1464,7 +1465,12 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
-        let had_active = state.active_call.take().is_some();
+        let had_active = if let Some(active) = state.active_call.take() {
+            clear_chat_call_banner_on_local_leave(&active, state);
+            true
+        } else {
+            false
+        };
         reset_ptt_if_active(state, media);
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
@@ -1610,6 +1616,40 @@ fn resolve_user_display_name(user_id: Uuid, chat_id: Uuid, state: &AppState) -> 
         return chat.title.clone();
     }
     "Unknown".to_string()
+}
+
+fn clear_chat_call_banner_on_local_leave(active: &ActiveCallState, state: &mut AppState) {
+    let my_user_id = state.me.as_ref().map(|u| u.id);
+    let has_other_live_participants = active.kind == CallKind::Group
+        && active.participants.iter().any(|p| {
+            my_user_id != Some(p.user_id)
+                && matches!(
+                    p.state,
+                    CallParticipantState::Joined | CallParticipantState::Ringing
+                )
+        });
+    if has_other_live_participants {
+        if let Some(summary) = state.active_calls_by_chat.get_mut(&active.chat_id)
+            && summary.id == active.call_id
+            && let Some(me) = my_user_id
+        {
+            summary.participants.retain(|p| p.user_id != me);
+        }
+        return;
+    }
+
+    if state
+        .active_calls_by_chat
+        .get(&active.chat_id)
+        .is_some_and(|summary| summary.id == active.call_id)
+    {
+        state.active_calls_by_chat.remove(&active.chat_id);
+    }
+    if let Some(chat) = state.chats.get_mut(&active.chat_id)
+        && chat.active_call_id == Some(active.call_id)
+    {
+        chat.active_call_id = None;
+    }
 }
 
 fn set_participant_speaking(state: &mut AppState, user_id: Uuid, speaking: bool) -> bool {

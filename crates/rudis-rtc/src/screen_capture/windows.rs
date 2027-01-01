@@ -145,7 +145,7 @@ mod imp {
     use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible,
+        IsWindow, IsWindowVisible,
     };
     use windows_sys::core::BOOL;
 
@@ -156,8 +156,9 @@ mod imp {
     use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
     use crate::screen_capture::{
         CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
-        checked_capture_rgba_len, downmix_stereo_to_mono_i16, fit_even_dimensions, scale_rgba_fit,
-        target_bounding_box,
+        WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS, WindowsAudioReopenDecision, WindowsSourceId,
+        checked_capture_rgba_len, decide_windows_audio_reopen, downmix_stereo_to_mono_i16,
+        fit_even_dimensions, parse_windows_source_id, scale_rgba_fit, target_bounding_box,
     };
 
     const WIN_MONITOR_PREFIX: &str = "win:monitor:";
@@ -522,11 +523,47 @@ mod imp {
         Ok(client)
     }
 
+    fn open_loopback_client(
+        plan: &WindowsAudioPlan,
+        wave_format: &WaveFormat,
+    ) -> Result<AudioClient, String> {
+        match plan {
+            WindowsAudioPlan::ApplicationLoopback { pid } => {
+                // Privacy invariant: NEVER fall back to System on Application failure.
+                let mut client = AudioClient::new_application_loopback_client(*pid, true)
+                    .join()
+                    .map_err(|err| {
+                        format!("Не удалось активировать захват звука приложения: {err}")
+                    })?;
+                client
+                    .initialize_client(wave_format, Direction::Capture, wasapi_stream_mode(), None)
+                    .map_err(|err| format!("Не удалось изолировать звук приложения: {err}"))?;
+                Ok(client)
+            }
+            WindowsAudioPlan::SystemExcludeSelfPid { self_pid } => {
+                let mut client = AudioClient::new_application_loopback_client(*self_pid, false)
+                    .join()
+                    .map_err(|err| format!("WASAPI exclude-self-PID activation failed: {err}"))?;
+                client
+                    .initialize_client(wave_format, Direction::Capture, wasapi_stream_mode(), None)
+                    .map_err(|err| format!("WASAPI exclude-self-PID init failed: {err}"))?;
+                Ok(client)
+            }
+            WindowsAudioPlan::SystemRenderLoopback { .. } => {
+                open_system_render_loopback(wave_format)
+                    .map_err(|err| format!("WASAPI render loopback failed: {err}"))
+            }
+            WindowsAudioPlan::Disabled => Err("WASAPI audio capture is disabled".to_string()),
+            WindowsAudioPlan::Unavailable { reason } => Err(reason.clone()),
+        }
+    }
+
     struct WasapiAudioWorker {
         stop_flag: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
         unavailable_reason: Arc<Mutex<Option<String>>>,
         rx: mpsc::Receiver<ScreenAudioPacket>,
+        done_rx: Option<mpsc::Receiver<()>>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -543,6 +580,7 @@ mod imp {
                     active,
                     unavailable_reason,
                     rx,
+                    done_rx: None,
                     thread: None,
                 };
             }
@@ -551,10 +589,13 @@ mod imp {
             let act = Arc::clone(&active);
             let unavail = Arc::clone(&unavailable_reason);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
             let thread = thread::Builder::new()
                 .name("rudis-wasapi-screen-audio".to_string())
                 .spawn(move || {
+                    // Dropping `_done_tx` on any return or panic unblocks `stop()`'s watchdog.
+                    let _done_tx = done_tx;
                     if let Err(err) = init_com_mta() {
                         if let Ok(mut g) = unavail.lock() {
                             *g = Some(format!("WASAPI MTA init failed: {err}"));
@@ -574,10 +615,9 @@ mod imp {
                         None,
                     );
 
-                    let mut is_render_loopback = false;
                     let self_pid = std::process::id();
 
-                    let mut client: AudioClient = match &mode {
+                    let (active_plan, mut client): (WindowsAudioPlan, AudioClient) = match &mode {
                         ScreenAudioMode::None => {
                             let _ = ready_tx.send(());
                             return;
@@ -599,33 +639,12 @@ mod imp {
                                 let _ = ready_tx.send(());
                                 return;
                             };
-                            match AudioClient::new_application_loopback_client(target_pid, true)
-                                .join()
-                            {
-                                Ok(mut client) => {
-                                    if let Err(err) = client.initialize_client(
-                                        &wave_format,
-                                        Direction::Capture,
-                                        wasapi_stream_mode(),
-                                        None,
-                                    ) {
-                                        // Privacy invariant: NEVER fall back to System on Application failure.
-                                        if let Ok(mut g) = unavail.lock() {
-                                            *g = Some(format!(
-                                                "Не удалось изолировать звук приложения: {err}"
-                                            ));
-                                        }
-                                        let _ = ready_tx.send(());
-                                        return;
-                                    }
-                                    client
-                                }
+                            let plan = WindowsAudioPlan::ApplicationLoopback { pid: target_pid };
+                            match open_loopback_client(&plan, &wave_format) {
+                                Ok(client) => (plan, client),
                                 Err(err) => {
-                                    // Privacy invariant: NEVER fall back to System on Application failure.
                                     if let Ok(mut g) = unavail.lock() {
-                                        *g = Some(format!(
-                                            "Не удалось активировать захват звука приложения: {err}"
-                                        ));
+                                        *g = Some(err);
                                     }
                                     let _ = ready_tx.send(());
                                     return;
@@ -634,19 +653,14 @@ mod imp {
                         }
                         ScreenAudioMode::System => {
                             // Prefer exclude-self-PID process loopback to prevent call audio echo.
-                            if let Ok(mut client) =
-                                AudioClient::new_application_loopback_client(self_pid, false).join()
-                                && client
-                                    .initialize_client(
-                                        &wave_format,
-                                        Direction::Capture,
-                                        wasapi_stream_mode(),
-                                        None,
-                                    )
-                                    .is_ok()
+                            let exclude_plan = WindowsAudioPlan::SystemExcludeSelfPid { self_pid };
+                            let render_plan =
+                                WindowsAudioPlan::SystemRenderLoopback { echo_warning: None };
+                            if let Ok(client) = open_loopback_client(&exclude_plan, &wave_format) {
+                                (exclude_plan, client)
+                            } else if let Ok(client) =
+                                open_loopback_client(&render_plan, &wave_format)
                             {
-                                client
-                            } else if let Ok(client) = open_system_render_loopback(&wave_format) {
                                 // Fallback only for explicit `System` selection on Windows < 20348.
                                 if let Ok(mut g) = unavail.lock() {
                                     *g = Some(
@@ -654,11 +668,12 @@ mod imp {
                                             .to_string(),
                                     );
                                 }
-                                is_render_loopback = true;
-                                client
+                                (render_plan, client)
                             } else {
                                 if let Ok(mut g) = unavail.lock() {
-                                    *g = Some("Не удалось запустить захват системного звука".to_string());
+                                    *g = Some(
+                                        "Не удалось запустить захват системного звука".to_string(),
+                                    );
                                 }
                                 let _ = ready_tx.send(());
                                 return;
@@ -671,6 +686,7 @@ mod imp {
                     let mut stereo_scratch: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS * 2);
                     let mut mono_scratch: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS);
                     let mut mono_accum: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES_10MS * 2);
+                    let mut reopen_attempts: u32 = 0;
 
                     loop {
                         let Ok(event_handle) = client.set_get_eventhandle() else {
@@ -713,9 +729,24 @@ mod imp {
                         while !sf.load(Ordering::Acquire) {
                             if let Err(err) = event_handle.wait_for_event(50)
                                 && is_device_invalidated(&err)
-                                && is_render_loopback
                             {
-                                need_reopen = true;
+                                if decide_windows_audio_reopen(
+                                    &active_plan,
+                                    true,
+                                    reopen_attempts,
+                                    WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                                ) == WindowsAudioReopenDecision::Reopen
+                                {
+                                    need_reopen = true;
+                                } else {
+                                    act.store(false, Ordering::Release);
+                                    if let Ok(mut g) = unavail.lock() {
+                                        *g = Some(
+                                            "Превышен лимит переподключений устройства вывода WASAPI"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                                 break;
                             }
                             if sf.load(Ordering::Acquire) {
@@ -724,7 +755,13 @@ mod imp {
                             if let Err(err) =
                                 capture_client.read_from_device_to_deque(&mut byte_queue)
                             {
-                                if is_device_invalidated(&err) && is_render_loopback {
+                                if decide_windows_audio_reopen(
+                                    &active_plan,
+                                    is_device_invalidated(&err),
+                                    reopen_attempts,
+                                    WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                                ) == WindowsAudioReopenDecision::Reopen
+                                {
                                     need_reopen = true;
                                     break;
                                 }
@@ -738,6 +775,7 @@ mod imp {
                             if full_frames == 0 {
                                 continue;
                             }
+                            reopen_attempts = 0;
                             stereo_scratch.clear();
                             for _ in 0..full_frames {
                                 let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
@@ -768,8 +806,9 @@ mod imp {
                             break;
                         }
 
-                        // Reopen default render device after AUDCLNT_E_DEVICE_INVALIDATED on
-                        // Windows < 20348 System render-device loopback, with bounded backoff.
+                        // Reopen active WASAPI loopback client after AUDCLNT_E_DEVICE_INVALIDATED
+                        // with bounded retry attempts and backoff.
+                        reopen_attempts = reopen_attempts.saturating_add(1);
                         byte_queue.clear();
                         mono_accum.clear();
                         let mut reopened: Option<AudioClient> = None;
@@ -783,7 +822,9 @@ mod imp {
                             if sf.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Ok(new_client) = open_system_render_loopback(&wave_format) {
+                            if let Ok(new_client) =
+                                open_loopback_client(&active_plan, &wave_format)
+                            {
                                 reopened = Some(new_client);
                                 break;
                             }
@@ -805,12 +846,44 @@ mod imp {
                 })
                 .ok();
 
-            let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+            if thread.is_none() {
+                active.store(false, Ordering::Release);
+                if let Ok(mut g) = unavailable_reason.lock()
+                    && g.is_none()
+                {
+                    *g = Some("Не удалось запустить поток захвата звука WASAPI".to_string());
+                }
+            } else {
+                match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        active.store(false, Ordering::Release);
+                        if let Ok(mut g) = unavailable_reason.lock()
+                            && g.is_none()
+                        {
+                            *g = Some(
+                                "Таймаут запуска захвата звука WASAPI (превышено 2 с)".to_string(),
+                            );
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if !active.load(Ordering::Acquire)
+                            && let Ok(mut g) = unavailable_reason.lock()
+                            && g.is_none()
+                        {
+                            *g = Some(
+                                "Поток захвата звука WASAPI завершился при запуске".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
             Self {
                 stop_flag,
                 active,
                 unavailable_reason,
                 rx,
+                done_rx: thread.as_ref().map(|_| done_rx),
                 thread,
             }
         }
@@ -818,8 +891,20 @@ mod imp {
         fn stop(&mut self) {
             self.stop_flag.store(true, Ordering::Release);
             self.active.store(false, Ordering::Release);
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+            let handle = self.thread.take();
+            let done_rx = self.done_rx.take();
+            if let Some(handle) = handle {
+                let exited = done_rx.is_none_or(|rx| {
+                    matches!(
+                        rx.recv_timeout(Duration::from_secs(2)),
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    )
+                });
+                if exited {
+                    let _ = handle.join();
+                } else {
+                    tracing::warn!("WASAPI audio worker did not stop within 2s; detaching thread");
+                }
             }
         }
     }
@@ -853,68 +938,70 @@ mod imp {
             let vs_clone = Arc::clone(&video_state);
             let source_id = config.source_id.clone();
 
-            let wgc_control = if let Some(rest) = source_id.strip_prefix(WIN_MONITOR_PREFIX) {
-                let raw = rest.parse::<isize>().map_err(|_| {
-                    MediaEngineError::InvalidArgument(format!("invalid monitor id: {source_id}"))
-                })?;
-                if raw == 0 {
-                    return Err(MediaEngineError::InvalidArgument(format!(
-                        "invalid monitor id: {source_id}"
-                    )));
+            let parsed_source =
+                parse_windows_source_id(&source_id).map_err(MediaEngineError::InvalidArgument)?;
+            let wgc_control = match parsed_source {
+                WindowsSourceId::Monitor(raw) => {
+                    let hmonitor = raw as HMONITOR;
+                    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+                    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                    // SAFETY: `info.monitorInfo.cbSize` is initialized; `GetMonitorInfoW` validates `hmonitor`.
+                    if unsafe { GetMonitorInfoW(hmonitor, &raw mut info.monitorInfo) } == 0 {
+                        return Err(MediaEngineError::InvalidArgument(format!(
+                            "invalid monitor handle: {source_id}"
+                        )));
+                    }
+                    let monitor = Monitor::from_raw_hmonitor(raw as *mut std::ffi::c_void);
+                    let settings = Settings::new(
+                        monitor,
+                        CursorCaptureSettings::Default,
+                        DrawBorderSettings::Default,
+                        SecondaryWindowSettings::Default,
+                        min_interval,
+                        DirtyRegionSettings::Default,
+                        ColorFormat::Rgba8,
+                        WgcFlags {
+                            video_state: vs_clone,
+                            is_window: false,
+                        },
+                    );
+                    WgcHandler::start_free_threaded(settings).map_err(|err| {
+                        video_state
+                            .mark_closed(format!("Не удалось запустить захват монитора: {err}"));
+                        MediaEngineError::OperationFailed(format!(
+                            "failed to start WGC monitor capture: {err}"
+                        ))
+                    })?
                 }
-                let monitor = Monitor::from_raw_hmonitor(raw as *mut std::ffi::c_void);
-                let settings = Settings::new(
-                    monitor,
-                    CursorCaptureSettings::Default,
-                    DrawBorderSettings::Default,
-                    SecondaryWindowSettings::Default,
-                    min_interval,
-                    DirtyRegionSettings::Default,
-                    ColorFormat::Rgba8,
-                    WgcFlags {
-                        video_state: vs_clone,
-                        is_window: false,
-                    },
-                );
-                WgcHandler::start_free_threaded(settings).map_err(|err| {
-                    video_state.mark_closed(format!("Не удалось запустить захват монитора: {err}"));
-                    MediaEngineError::OperationFailed(format!(
-                        "failed to start WGC monitor capture: {err}"
-                    ))
-                })?
-            } else if let Some(rest) = source_id.strip_prefix(WIN_WINDOW_PREFIX) {
-                let raw = rest.parse::<isize>().map_err(|_| {
-                    MediaEngineError::InvalidArgument(format!("invalid window id: {source_id}"))
-                })?;
-                if raw == 0 {
-                    return Err(MediaEngineError::InvalidArgument(format!(
-                        "invalid window id: {source_id}"
-                    )));
+                WindowsSourceId::Window(raw) => {
+                    let hwnd = raw as HWND;
+                    // SAFETY: `IsWindow` safely validates whether `hwnd` refers to an existing window.
+                    if unsafe { IsWindow(hwnd) } == 0 {
+                        return Err(MediaEngineError::InvalidArgument(format!(
+                            "invalid window handle: {source_id}"
+                        )));
+                    }
+                    let window = Window::from_raw_hwnd(raw as *mut std::ffi::c_void);
+                    let settings = Settings::new(
+                        window,
+                        CursorCaptureSettings::Default,
+                        DrawBorderSettings::Default,
+                        SecondaryWindowSettings::Default,
+                        min_interval,
+                        DirtyRegionSettings::Default,
+                        ColorFormat::Rgba8,
+                        WgcFlags {
+                            video_state: vs_clone,
+                            is_window: true,
+                        },
+                    );
+                    WgcHandler::start_free_threaded(settings).map_err(|err| {
+                        video_state.mark_closed(format!("Не удалось запустить захват окна: {err}"));
+                        MediaEngineError::OperationFailed(format!(
+                            "failed to start WGC window capture: {err}"
+                        ))
+                    })?
                 }
-                let window = Window::from_raw_hwnd(raw as *mut std::ffi::c_void);
-                let settings = Settings::new(
-                    window,
-                    CursorCaptureSettings::Default,
-                    DrawBorderSettings::Default,
-                    SecondaryWindowSettings::Default,
-                    min_interval,
-                    DirtyRegionSettings::Default,
-                    ColorFormat::Rgba8,
-                    WgcFlags {
-                        video_state: vs_clone,
-                        is_window: true,
-                    },
-                );
-                WgcHandler::start_free_threaded(settings).map_err(|err| {
-                    video_state.mark_closed(format!("Не удалось запустить захват окна: {err}"));
-                    MediaEngineError::OperationFailed(format!(
-                        "failed to start WGC window capture: {err}"
-                    ))
-                })?
-            } else {
-                return Err(MediaEngineError::InvalidArgument(format!(
-                    "unsupported Windows screen source id: {source_id}"
-                )));
             };
 
             let audio = if matches!(config.audio_mode, ScreenAudioMode::None) {
@@ -1143,8 +1230,16 @@ mod imp {
             for invalid_id in [
                 "",
                 "invalid",
+                "window:-1",
+                "window:0",
+                "monitor:-1",
+                "monitor:0",
+                "win:monitor:-1",
                 "win:monitor:0",
+                "win:monitor:999999",
+                "win:window:-1",
                 "win:window:0",
+                "win:window:999999",
                 "win:monitor:notanumber",
             ] {
                 let cfg = ScreenShareConfig {

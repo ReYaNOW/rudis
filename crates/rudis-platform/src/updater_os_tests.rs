@@ -943,3 +943,55 @@ fn windows_installer_exit_and_wait_policy_handles_success_uac_cancel_timeout_and
         "WAIT_FAILED must map to HelperFailed, got {wait_failed_err:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_swap_binaries_rolls_back_worker_when_main_is_directory() {
+    use super::swap_linux_binaries_in_dir;
+
+    let dir = TempDir::new();
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).expect("create install dir");
+    fs::create_dir_all(&stage_dir).expect("create stage dir");
+
+    let old_worker = b"old-linux-media-worker-v1-bytes";
+    let new_main = b"new-linux-desktop-v2-bytes";
+    let new_worker = b"new-linux-media-worker-v2-bytes";
+
+    fs::write(install_dir.join("rudis-media-worker"), old_worker).expect("write old worker");
+    // Make target_main a directory so the second rename fails with EISDIR after worker is swapped.
+    fs::create_dir(install_dir.join("rudis-desktop")).expect("create target_main dir");
+    fs::write(stage_dir.join("rudis-desktop"), new_main).expect("write staged main");
+    fs::write(stage_dir.join("rudis-media-worker"), new_worker).expect("write staged worker");
+
+    let err = swap_linux_binaries_in_dir(
+        &install_dir,
+        OsStr::new("rudis-desktop"),
+        &stage_dir.join("rudis-desktop"),
+        &stage_dir.join("rudis-media-worker"),
+    )
+    .expect_err("renaming file over directory must fail and roll back worker");
+
+    assert!(
+        matches!(err, UpdateError::Io(ref msg) if msg.contains("failed to replace main executable")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fs::read(install_dir.join("rudis-media-worker")).expect("read restored worker"),
+        old_worker,
+        "old worker must be restored byte-for-byte after rollback"
+    );
+    assert!(
+        install_dir.join("rudis-desktop").is_dir(),
+        "target_main directory must remain intact"
+    );
+    for entry in fs::read_dir(&install_dir).expect("read install dir") {
+        let name = entry.expect("dir entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains(".new.") && !name.contains(".bak."),
+            "unexpected leftover staging/backup file after successful rollback: {name}"
+        );
+    }
+}

@@ -36,6 +36,75 @@ pub fn is_portal_cancelled_error(err: &MediaEngineError) -> bool {
     matches!(err, MediaEngineError::OperationFailed(msg) if msg == PORTAL_CANCELLED_ERR)
 }
 
+/// Maximum number of consecutive WASAPI device-invalidation reopen attempts before giving up.
+pub const WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS: u32 = 3;
+
+/// Decision for handling an error on an active Windows WASAPI loopback stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsAudioReopenDecision {
+    /// Reopen the active loopback client (application, exclude-self-PID, or render loopback).
+    Reopen,
+    /// Stop retrying and surface audio as unavailable.
+    GiveUp,
+}
+
+/// Decide whether a Windows WASAPI loopback stream should attempt a reopen after an error.
+///
+/// Reopen is allowed for every active loopback plan (`ApplicationLoopback`,
+/// `SystemExcludeSelfPid`, `SystemRenderLoopback`) when the error is a device invalidation
+/// (`AUDCLNT_E_DEVICE_INVALIDATED`) and `reopen_attempts` is below `max_attempts`.
+#[must_use]
+pub fn decide_windows_audio_reopen(
+    plan: &windows::WindowsAudioPlan,
+    device_invalidated: bool,
+    reopen_attempts: u32,
+    max_attempts: u32,
+) -> WindowsAudioReopenDecision {
+    let is_loopback_plan = matches!(
+        plan,
+        windows::WindowsAudioPlan::ApplicationLoopback { .. }
+            | windows::WindowsAudioPlan::SystemExcludeSelfPid { .. }
+            | windows::WindowsAudioPlan::SystemRenderLoopback { .. }
+    );
+    if is_loopback_plan && device_invalidated && reopen_attempts < max_attempts {
+        WindowsAudioReopenDecision::Reopen
+    } else {
+        WindowsAudioReopenDecision::GiveUp
+    }
+}
+
+/// Parsed Windows screen-capture source identifier (`win:monitor:<id>` or `win:window:<id>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsSourceId {
+    Monitor(isize),
+    Window(isize),
+}
+
+/// Parse a Windows screen-capture source identifier (`win:monitor:<id>` or `win:window:<id>`).
+///
+/// Rejects empty/unknown prefixes, non-numeric IDs, and non-positive handle values (`<= 0`).
+pub fn parse_windows_source_id(source_id: &str) -> Result<WindowsSourceId, String> {
+    if let Some(rest) = source_id.strip_prefix("win:monitor:") {
+        let raw = rest
+            .parse::<isize>()
+            .map_err(|_| format!("invalid monitor id: {source_id}"))?;
+        if raw <= 0 {
+            return Err(format!("invalid monitor id: {source_id}"));
+        }
+        Ok(WindowsSourceId::Monitor(raw))
+    } else if let Some(rest) = source_id.strip_prefix("win:window:") {
+        let raw = rest
+            .parse::<isize>()
+            .map_err(|_| format!("invalid window id: {source_id}"))?;
+        if raw <= 0 {
+            return Err(format!("invalid window id: {source_id}"));
+        }
+        Ok(WindowsSourceId::Window(raw))
+    } else {
+        Err(format!("unsupported Windows screen source id: {source_id}"))
+    }
+}
+
 /// Detected Linux display server backend for screen capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinuxDisplayBackend {
@@ -1516,5 +1585,183 @@ mod tests {
                 "app: denied".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn windows_audio_reopen_decision_table_covers_all_plans_and_retry_bounds() {
+        use super::windows::WindowsAudioPlan;
+        use super::{
+            WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS, WindowsAudioReopenDecision,
+            decide_windows_audio_reopen,
+        };
+
+        let app_plan = WindowsAudioPlan::ApplicationLoopback { pid: 4242 };
+        let exclude_self_plan = WindowsAudioPlan::SystemExcludeSelfPid { self_pid: 1001 };
+        let render_plan = WindowsAudioPlan::SystemRenderLoopback { echo_warning: None };
+        let disabled_plan = WindowsAudioPlan::Disabled;
+        let unavail_plan = WindowsAudioPlan::Unavailable {
+            reason: "denied".to_string(),
+        };
+
+        let cases: &[(
+            &WindowsAudioPlan,
+            bool,
+            u32,
+            u32,
+            WindowsAudioReopenDecision,
+        )] = &[
+            // All active loopback plans reopen on device invalidation while below max_attempts.
+            (
+                &app_plan,
+                true,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::Reopen,
+            ),
+            (
+                &app_plan,
+                true,
+                2,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::Reopen,
+            ),
+            (
+                &app_plan,
+                true,
+                3,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            (
+                &exclude_self_plan,
+                true,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::Reopen,
+            ),
+            (
+                &exclude_self_plan,
+                true,
+                2,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::Reopen,
+            ),
+            (
+                &exclude_self_plan,
+                true,
+                3,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            (
+                &render_plan,
+                true,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::Reopen,
+            ),
+            (
+                &render_plan,
+                true,
+                3,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            // Non-invalidation errors never trigger reopen.
+            (
+                &app_plan,
+                false,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            (
+                &exclude_self_plan,
+                false,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            (
+                &render_plan,
+                false,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            // Disabled / Unavailable plans never trigger reopen.
+            (
+                &disabled_plan,
+                true,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            (
+                &unavail_plan,
+                true,
+                0,
+                WINDOWS_AUDIO_MAX_REOPEN_ATTEMPTS,
+                WindowsAudioReopenDecision::GiveUp,
+            ),
+            // Zero retry budget gives up immediately.
+            (&app_plan, true, 0, 0, WindowsAudioReopenDecision::GiveUp),
+        ];
+
+        for &(plan, invalidated, attempts, max_attempts, expected) in cases {
+            assert_eq!(
+                decide_windows_audio_reopen(plan, invalidated, attempts, max_attempts),
+                expected,
+                "plan={plan:?} invalidated={invalidated} attempts={attempts} max={max_attempts}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_windows_source_id_table_validates_prefixes_and_positive_handles() {
+        use super::{WindowsSourceId, parse_windows_source_id};
+
+        let valid_cases = [
+            ("win:monitor:1", WindowsSourceId::Monitor(1)),
+            ("win:monitor:65537", WindowsSourceId::Monitor(65_537)),
+            ("win:window:42", WindowsSourceId::Window(42)),
+            ("win:window:131072", WindowsSourceId::Window(131_072)),
+        ];
+        for (input, expected) in valid_cases {
+            assert_eq!(
+                parse_windows_source_id(input),
+                Ok(expected),
+                "expected Ok for '{input}'"
+            );
+        }
+
+        let invalid_cases = [
+            "",
+            "invalid",
+            "monitor:1",
+            "window:1",
+            "monitor:0",
+            "monitor:-1",
+            "window:0",
+            "window:-1",
+            "win:monitor:",
+            "win:window:",
+            "win:monitor:0",
+            "win:monitor:-1",
+            "win:monitor:-42",
+            "win:window:0",
+            "win:window:-1",
+            "win:window:-99",
+            "win:monitor:abc",
+            "win:window:notanumber",
+            "win:monitor: 1",
+            "win:window:1 ",
+        ];
+        for input in invalid_cases {
+            assert!(
+                parse_windows_source_id(input).is_err(),
+                "expected Err for invalid Windows source_id '{input}'"
+            );
+        }
     }
 }

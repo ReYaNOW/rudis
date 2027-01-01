@@ -1,6 +1,8 @@
 //! Safe auto-update staging, archive extraction, and binary header validation.
 
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -255,6 +257,8 @@ pub fn extract_zip_safely_with_limits(
         create_dir_all_tracked(dest_dir, &mut created_dirs)?;
 
         let mut seen_paths = HashSet::with_capacity(archive.len());
+        #[cfg(unix)]
+        let mut extracted_symlinks: HashMap<Vec<String>, Vec<SymlinkTargetStep>> = HashMap::new();
         let mut total_unpacked: u64 = 0;
         let mut extracted_files = Vec::new();
 
@@ -327,13 +331,54 @@ pub fn extract_zip_safely_with_limits(
 
             let is_dir = entry.is_dir();
             let unix_mode = entry.unix_mode();
-            validate_zip_unix_mode(unix_mode, is_dir, &raw_name)?;
+            let entry_kind = validate_zip_unix_mode(unix_mode, is_dir, &raw_name)?;
 
             let out_path = dest_dir.join(&enclosed);
             ensure_no_symlinks_under_dest(dest_dir, &enclosed)?;
-            if is_dir {
-                create_dir_all_tracked(&out_path, &mut created_dirs)?;
-                continue;
+            match entry_kind {
+                ZipEntryKind::Directory => {
+                    create_dir_all_tracked(&out_path, &mut created_dirs)?;
+                    continue;
+                }
+                #[cfg(unix)]
+                ZipEntryKind::Symlink => {
+                    if let Some(parent) = out_path.parent() {
+                        create_dir_all_tracked(parent, &mut created_dirs)?;
+                    }
+                    let remaining = max_unpacked_bytes.saturating_sub(total_unpacked);
+                    let target_limit = remaining.min(MAX_SYMLINK_TARGET_BYTES);
+                    let mut target_bytes = Vec::new();
+                    (&mut entry)
+                        .take(target_limit.saturating_add(1))
+                        .read_to_end(&mut target_bytes)
+                        .map_err(|error| UpdateError::Io(error.to_string()))?;
+                    let target_len = target_bytes.len() as u64;
+                    if target_len > remaining {
+                        return Err(UpdateError::InvalidArchive(format!(
+                            "unpacked archive size exceeds limit of {max_unpacked_bytes} bytes"
+                        )));
+                    }
+                    if target_len > MAX_SYMLINK_TARGET_BYTES {
+                        return Err(UpdateError::InvalidArchive(format!(
+                            "symlink target exceeds maximum length for archive entry '{raw_name}'"
+                        )));
+                    }
+                    total_unpacked = total_unpacked.saturating_add(target_len);
+                    let target_str = std::str::from_utf8(&target_bytes).map_err(|_| {
+                        UpdateError::InvalidArchive(format!(
+                            "symlink target is not valid UTF-8 for archive entry '{raw_name}'"
+                        ))
+                    })?;
+                    let target_steps =
+                        validate_relative_symlink_target(&normalized_parts, target_str, &raw_name)?;
+                    std::os::unix::fs::symlink(target_str, &out_path)
+                        .map_err(|error| UpdateError::Io(error.to_string()))?;
+                    created_files.push(out_path.clone());
+                    extracted_symlinks.insert(normalized_parts, target_steps);
+                    extracted_files.push(out_path);
+                    continue;
+                }
+                ZipEntryKind::File => {}
             }
 
             if let Some(parent) = out_path.parent() {
@@ -363,6 +408,9 @@ pub fn extract_zip_safely_with_limits(
             apply_extracted_file_permissions(&out_path, unix_mode)?;
             extracted_files.push(out_path);
         }
+
+        #[cfg(unix)]
+        validate_symlink_chains(&extracted_symlinks)?;
 
         Ok(extracted_files)
     })();
@@ -427,24 +475,166 @@ fn create_dir_all_tracked(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
+const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZipEntryKind {
+    File,
+    Directory,
+    #[cfg(unix)]
+    Symlink,
+}
+
 fn validate_zip_unix_mode(
     unix_mode: Option<u32>,
     is_dir: bool,
     raw_name: &str,
-) -> Result<(), UpdateError> {
+) -> Result<ZipEntryKind, UpdateError> {
     let Some(mode) = unix_mode else {
-        return Ok(());
+        return Ok(if is_dir {
+            ZipEntryKind::Directory
+        } else {
+            ZipEntryKind::File
+        });
     };
     let file_type = mode & 0o170000;
     if file_type == 0 {
-        return Ok(());
+        return Ok(if is_dir {
+            ZipEntryKind::Directory
+        } else {
+            ZipEntryKind::File
+        });
     }
     match (file_type, is_dir) {
-        (0o100000, false) | (0o040000, true) => Ok(()),
+        (0o100000, false) => Ok(ZipEntryKind::File),
+        (0o040000, true) => Ok(ZipEntryKind::Directory),
+        #[cfg(unix)]
+        (0o120000, false) => Ok(ZipEntryKind::Symlink),
         _ => Err(UpdateError::InvalidArchive(format!(
             "unsupported unix file type {file_type:#o} for archive entry '{raw_name}'"
         ))),
     }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SymlinkTargetStep {
+    Parent,
+    Normal(String),
+}
+
+#[cfg(unix)]
+fn validate_relative_symlink_target(
+    entry_parts: &[String],
+    target: &str,
+    raw_name: &str,
+) -> Result<Vec<SymlinkTargetStep>, UpdateError> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains(':')
+        || target.contains('\0')
+    {
+        return Err(UpdateError::InvalidArchive(format!(
+            "disallowed symlink target '{target}' for archive entry '{raw_name}'"
+        )));
+    }
+
+    let mut resolved: Vec<String> = entry_parts[..entry_parts.len().saturating_sub(1)].to_vec();
+    let mut steps = Vec::new();
+    for component in Path::new(target).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.pop().is_none() {
+                    return Err(UpdateError::InvalidArchive(format!(
+                        "symlink target '{target}' escapes destination directory for '{raw_name}'"
+                    )));
+                }
+                steps.push(SymlinkTargetStep::Parent);
+            }
+            Component::Normal(part) => {
+                let segment = part.to_str().ok_or_else(|| {
+                    UpdateError::InvalidArchive(format!(
+                        "symlink target is not valid UTF-8 for archive entry '{raw_name}'"
+                    ))
+                })?;
+                crate::validate_child_name(segment).map_err(|reason| {
+                    UpdateError::InvalidArchive(format!(
+                        "invalid symlink target segment '{segment}' in '{raw_name}': {reason}"
+                    ))
+                })?;
+                let lower = segment.to_ascii_lowercase();
+                resolved.push(lower.clone());
+                steps.push(SymlinkTargetStep::Normal(lower));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "absolute symlink target '{target}' is not allowed for '{raw_name}'"
+                )));
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return Err(UpdateError::InvalidArchive(format!(
+            "symlink target '{target}' resolves to destination root for '{raw_name}'"
+        )));
+    }
+
+    Ok(steps)
+}
+
+#[cfg(unix)]
+fn validate_symlink_chains(
+    symlinks: &HashMap<Vec<String>, Vec<SymlinkTargetStep>>,
+) -> Result<(), UpdateError> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    for (entry_parts, initial_steps) in symlinks {
+        let mut current: Vec<String> = entry_parts[..entry_parts.len().saturating_sub(1)].to_vec();
+        let mut queue: VecDeque<SymlinkTargetStep> = initial_steps.iter().cloned().collect();
+        let mut hops = 0usize;
+
+        while let Some(step) = queue.pop_front() {
+            match step {
+                SymlinkTargetStep::Parent => {
+                    if current.pop().is_none() {
+                        return Err(UpdateError::InvalidArchive(format!(
+                            "symlink chain from '{}' escapes destination directory",
+                            entry_parts.join("/")
+                        )));
+                    }
+                }
+                SymlinkTargetStep::Normal(segment) => {
+                    current.push(segment);
+                    if let Some(next_steps) = symlinks.get(&current) {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(UpdateError::InvalidArchive(format!(
+                                "symlink chain from '{}' exceeds maximum resolution depth",
+                                entry_parts.join("/")
+                            )));
+                        }
+                        current.pop();
+                        for next_step in next_steps.iter().rev() {
+                            queue.push_front(next_step.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if current.is_empty() {
+            return Err(UpdateError::InvalidArchive(format!(
+                "symlink chain from '{}' resolves to destination root",
+                entry_parts.join("/")
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -457,9 +647,12 @@ fn apply_extracted_file_permissions(
     let Some(mode) = unix_mode else {
         return Ok(());
     };
+    // Keep owner read/write (0o600) so staged files can always be validated, copied, and
+    // cleaned up, and only grant owner execute (0o700) when an execute bit is present—never
+    // widen group/other bits beyond what the archive specified.
     let mut perm_bits = (mode & 0o777) | 0o600;
     if mode & 0o111 != 0 {
-        perm_bits |= 0o755;
+        perm_bits |= 0o700;
     }
     fs::set_permissions(path, fs::Permissions::from_mode(perm_bits))
         .map_err(|error| UpdateError::Io(error.to_string()))
@@ -934,4 +1127,208 @@ pub fn is_within_updates_cache(cache_dir: &Path, candidate: &Path) -> bool {
     }
 
     depth > 0
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", unique_staging_token()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_zip_with_cd_modes(path: &Path, entries: &[(&str, &[u8], Option<u16>)]) {
+        let file = File::create(path).expect("create zip");
+        let mut writer = ZipWriter::new(file);
+        for (name, data, mode) in entries {
+            let mut options = SimpleFileOptions::default();
+            if let Some(m) = mode {
+                options = options.unix_permissions(u32::from(*m & 0o777));
+            }
+            if name.ends_with('/') {
+                writer.add_directory(*name, options).expect("add dir");
+            } else {
+                writer.start_file(*name, options).expect("start file");
+                writer.write_all(data).expect("write data");
+            }
+        }
+        writer.finish().expect("finish zip");
+
+        let mut bytes = fs::read(path).expect("read zip");
+        let mut pos = 0usize;
+        let mut entry_idx = 0usize;
+        while pos + 46 <= bytes.len() {
+            if &bytes[pos..pos + 4] == b"PK\x01\x02" {
+                let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+                let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
+                let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
+                if let Some((_, _, Some(unix_mode))) = entries.get(entry_idx) {
+                    bytes[pos + 5] = 3; // Unix host OS
+                    bytes[pos + 40..pos + 42].copy_from_slice(&unix_mode.to_le_bytes());
+                }
+                entry_idx += 1;
+                pos += 46 + name_len + extra_len + comment_len;
+            } else {
+                pos += 1;
+            }
+        }
+        assert_eq!(entry_idx, entries.len(), "patched all CD entries");
+        fs::write(path, bytes).expect("write patched zip");
+    }
+
+    #[test]
+    fn extract_zip_safely_allows_internal_relative_framework_symlinks() {
+        let dir = TempDir::new("rudis-zip-rel-symlink");
+        let zip_path = dir.path().join("bundle.zip");
+        let dest = dir.path().join("out");
+
+        write_zip_with_cd_modes(
+            &zip_path,
+            &[
+                (
+                    "Rudis.app/Contents/Frameworks/Foo.framework/Versions/A/Foo",
+                    b"framework-binary",
+                    Some(0o100755),
+                ),
+                (
+                    "Rudis.app/Contents/Frameworks/Foo.framework/Versions/Current",
+                    b"A",
+                    Some(0o120777),
+                ),
+                (
+                    "Rudis.app/Contents/Frameworks/Foo.framework/Foo",
+                    b"Versions/Current/Foo",
+                    Some(0o120777),
+                ),
+            ],
+        );
+
+        extract_zip_safely(&zip_path, &dest).expect("internal relative symlinks must be allowed");
+
+        let current_link =
+            dest.join("Rudis.app/Contents/Frameworks/Foo.framework/Versions/Current");
+        let top_link = dest.join("Rudis.app/Contents/Frameworks/Foo.framework/Foo");
+        assert_eq!(
+            fs::read_link(&current_link).expect("read Current symlink"),
+            Path::new("A")
+        );
+        assert_eq!(
+            fs::read_link(&top_link).expect("read top Foo symlink"),
+            Path::new("Versions/Current/Foo")
+        );
+        assert_eq!(
+            fs::read(&top_link).expect("read through framework symlink chain"),
+            b"framework-binary"
+        );
+    }
+
+    #[test]
+    fn extract_zip_safely_rejects_absolute_escaping_and_chained_symlinks() {
+        let dir = TempDir::new("rudis-zip-bad-symlink");
+
+        // 1. Absolute symlink target.
+        let abs_zip = dir.path().join("abs.zip");
+        let abs_dest = dir.path().join("out-abs");
+        write_zip_with_cd_modes(&abs_zip, &[("link", b"/etc/passwd", Some(0o120777))]);
+        let err = extract_zip_safely(&abs_zip, &abs_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+        assert!(fs::symlink_metadata(abs_dest.join("link")).is_err());
+
+        // 2. Relative symlink escaping extraction root.
+        let esc_zip = dir.path().join("esc.zip");
+        let esc_dest = dir.path().join("out-esc");
+        write_zip_with_cd_modes(&esc_zip, &[("sub/link", b"../../evil", Some(0o120777))]);
+        let err = extract_zip_safely(&esc_zip, &esc_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+        assert!(fs::symlink_metadata(esc_dest.join("sub/link")).is_err());
+
+        // 3. Symlink chain that looks lexical-safe individually but escapes root when resolved.
+        let chain_zip = dir.path().join("chain.zip");
+        let chain_dest = dir.path().join("out-chain");
+        write_zip_with_cd_modes(
+            &chain_zip,
+            &[
+                ("a/b/l1", b"..", Some(0o120777)),
+                ("a/l2", b"b/l1/../../evil", Some(0o120777)),
+            ],
+        );
+        let err = extract_zip_safely(&chain_zip, &chain_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+        assert!(fs::symlink_metadata(chain_dest.join("a/b/l1")).is_err());
+        assert!(fs::symlink_metadata(chain_dest.join("a/l2")).is_err());
+
+        // 4. Symlink cycle.
+        let loop_zip = dir.path().join("loop.zip");
+        let loop_dest = dir.path().join("out-loop");
+        write_zip_with_cd_modes(
+            &loop_zip,
+            &[
+                ("a/l1", b"l2", Some(0o120777)),
+                ("a/l2", b"l1", Some(0o120777)),
+            ],
+        );
+        let err = extract_zip_safely(&loop_zip, &loop_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+        assert!(fs::symlink_metadata(loop_dest.join("a/l1")).is_err());
+    }
+
+    #[test]
+    fn extract_zip_safely_does_not_widen_group_or_other_permissions() {
+        let dir = TempDir::new("rudis-zip-perms");
+        let zip_path = dir.path().join("perms.zip");
+        let dest = dir.path().join("out");
+
+        write_zip_with_cd_modes(
+            &zip_path,
+            &[
+                ("owner-only-exec", b"bin", Some(0o100700)),
+                ("other-exec-only", b"bin", Some(0o100641)),
+                ("regular-644", b"txt", Some(0o100644)),
+                ("zero-mode", b"txt", Some(0o100000)),
+            ],
+        );
+
+        extract_zip_safely(&zip_path, &dest).expect("extract permission test zip");
+
+        let mode_of = |name: &str| {
+            fs::symlink_metadata(dest.join(name))
+                .expect("stat extracted file")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        assert_eq!(
+            mode_of("owner-only-exec"),
+            0o700,
+            "0o700 must not be widened to 0o755"
+        );
+        assert_eq!(
+            mode_of("other-exec-only"),
+            0o741,
+            "0o641 must not widen group/other bits to 0o755"
+        );
+        assert_eq!(mode_of("regular-644"), 0o644);
+        assert_eq!(mode_of("zero-mode"), 0o600);
+    }
 }

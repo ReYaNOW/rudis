@@ -38,6 +38,43 @@ impl MacOsVersion {
     }
 }
 
+/// Parsed macOS ScreenCaptureKit source identifier (`macos:display:<u32>` or `macos:window:<u32>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacOsSourceId {
+    Display(u32),
+    Window(u32),
+}
+
+/// Validate and parse a macOS screen-capture `source_id` against `source_kind` before calling
+/// `SCShareableContent`, so malformed IDs deterministically fail with `InvalidArgument` even
+/// without TCC Screen Recording permission.
+pub fn parse_macos_source_id(
+    source_id: &str,
+    source_kind: ScreenSourceKind,
+) -> Result<MacOsSourceId, String> {
+    match source_kind {
+        ScreenSourceKind::Monitor => {
+            let id = source_id
+                .strip_prefix("macos:display:")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("Некорректный идентификатор дисплея: {source_id}"))?;
+            Ok(MacOsSourceId::Display(id))
+        }
+        ScreenSourceKind::Window => {
+            let id = source_id
+                .strip_prefix("macos:window:")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("Некорректный идентификатор окна: {source_id}"))?;
+            Ok(MacOsSourceId::Window(id))
+        }
+        ScreenSourceKind::Portal => Err(format!(
+            "Портальный источник не поддерживается на macOS: {source_id}"
+        )),
+    }
+}
+
 /// Content filter flavor for an `SCStream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScStreamFilterKind {
@@ -964,14 +1001,14 @@ mod imp {
         content: &SCShareableContent,
         source_id: &str,
     ) -> Result<Retained<SCDisplay>, MediaEngineError> {
-        let target_id = source_id
-            .strip_prefix("macos:display:")
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| {
-                MediaEngineError::InvalidArgument(format!(
-                    "Некорректный идентификатор дисплея: {source_id}"
-                ))
-            })?;
+        let super::MacOsSourceId::Display(target_id) =
+            super::parse_macos_source_id(source_id, ScreenSourceKind::Monitor)
+                .map_err(MediaEngineError::InvalidArgument)?
+        else {
+            return Err(MediaEngineError::InvalidArgument(format!(
+                "Некорректный идентификатор дисплея: {source_id}"
+            )));
+        };
         let displays = unsafe { content.displays() };
         let count = displays.count();
         if count == 0 {
@@ -1010,14 +1047,14 @@ mod imp {
         content: &SCShareableContent,
         source_id: &str,
     ) -> Result<Retained<SCWindow>, MediaEngineError> {
-        let target_id = source_id
-            .strip_prefix("macos:window:")
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| {
-                MediaEngineError::Unavailable(format!(
-                    "Некорректный идентификатор окна: {source_id}"
-                ))
-            })?;
+        let super::MacOsSourceId::Window(target_id) =
+            super::parse_macos_source_id(source_id, ScreenSourceKind::Window)
+                .map_err(MediaEngineError::InvalidArgument)?
+        else {
+            return Err(MediaEngineError::InvalidArgument(format!(
+                "Некорректный идентификатор окна: {source_id}"
+            )));
+        };
         let windows = unsafe { content.windows() };
         for idx in 0..windows.count() {
             let win = windows.objectAtIndex(idx);
@@ -1290,9 +1327,14 @@ mod imp {
     impl MacOsScreenCapture {
         /// Open a ScreenCaptureKit session for `config` following the 6-cell topology matrix.
         pub fn open(config: &ScreenShareConfig) -> Result<Self, MediaEngineError> {
+            // Validate source_id syntax before touching SCShareableContent so malformed IDs
+            // deterministically return `InvalidArgument` even without TCC permission.
+            super::parse_macos_source_id(&config.source_id, config.source_kind)
+                .map_err(MediaEngineError::InvalidArgument)?;
+
             let ver = current_macos_version();
             let audio_selectors_ok = ver.supports_audio() && audio_selectors_available();
-            let topology = plan_scstream_topology(
+            let mut topology = plan_scstream_topology(
                 config.source_kind,
                 &config.audio_mode,
                 ver,
@@ -1334,17 +1376,57 @@ mod imp {
                 audio_accum: Mutex::new(Vec::with_capacity(FRAME_SAMPLES_10MS * 2)),
             });
 
-            // Register audio output on the video stream when Monitor+System uses 1-stream capture,
-            // or keep `accept_audio = true` on Monitor so `update_audio_mode` can toggle audio on.
-            let video_accept_audio = topology.video_stream.captures_audio;
-            let video_stream = start_sc_stream(
-                &video_filter,
-                &video_cfg,
-                Arc::clone(&state),
-                true,
-                video_accept_audio,
-                "com.rudis.screencapture.video",
-            )?;
+            // Register audio output on the video stream when Monitor+System uses 1-stream capture.
+            // If embedded audio setup/start fails, degrade cleanly to video-only instead of aborting.
+            let video_stream = if topology.video_stream.captures_audio {
+                match start_sc_stream(
+                    &video_filter,
+                    &video_cfg,
+                    Arc::clone(&state),
+                    true,
+                    true,
+                    "com.rudis.screencapture.video",
+                ) {
+                    Ok(stream) => stream,
+                    Err(audio_err) => {
+                        tracing::warn!(
+                            error = %audio_err,
+                            "macOS embedded screen audio failed on start; falling back to video-only"
+                        );
+                        topology.video_stream.captures_audio = false;
+                        state.audio_active.store(false, Ordering::Release);
+                        if let Ok(mut guard) = state.audio_unavailable_reason.lock() {
+                            *guard = Some(format!(
+                                "Захват системного звука экрана недоступен: {audio_err}"
+                            ));
+                        }
+                        let fallback_cfg = build_stream_configuration(
+                            topology.video_stream,
+                            source_size,
+                            config.resolution,
+                            config.fps,
+                            audio_selectors_ok,
+                        );
+                        start_sc_stream(
+                            &video_filter,
+                            &fallback_cfg,
+                            Arc::clone(&state),
+                            true,
+                            false,
+                            "com.rudis.screencapture.video",
+                        )?
+                    }
+                }
+            } else {
+                start_sc_stream(
+                    &video_filter,
+                    &video_cfg,
+                    Arc::clone(&state),
+                    true,
+                    false,
+                    "com.rudis.screencapture.video",
+                )?
+            };
 
             let audio_stream = topology.audio_stream.and_then(|audio_spec| {
                 start_helper_audio_stream(
@@ -1509,18 +1591,34 @@ mod imp {
             if next.video_stream.captures_audio != self.topology.video_stream.captures_audio
                 && let Some(video_stream) = self.video_stream.as_mut()
             {
-                video_stream
-                    .output
-                    .ivars()
-                    .accept_audio
-                    .store(next.video_stream.captures_audio, Ordering::Release);
+                if !next.video_stream.captures_audio {
+                    video_stream
+                        .output
+                        .ivars()
+                        .accept_audio
+                        .store(false, Ordering::Release);
+                }
                 if next.video_stream.captures_audio && !video_stream.audio_output_registered {
-                    add_stream_output(
+                    if let Err(err) = add_stream_output(
                         &video_stream.stream,
                         &video_stream.output,
                         &video_stream.queue,
                         SCStreamOutputType::Audio,
-                    )?;
+                    ) {
+                        video_stream
+                            .output
+                            .ivars()
+                            .accept_audio
+                            .store(false, Ordering::Release);
+                        self.topology.video_stream.captures_audio = false;
+                        self.topology.audio_stream = None;
+                        self.state.audio_active.store(false, Ordering::Release);
+                        if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
+                            *reason =
+                                Some(format!("Не удалось подключить аудиовыход экрана: {err}"));
+                        }
+                        return Err(err);
+                    }
                     video_stream.audio_output_registered = true;
                 }
                 let cfg = build_stream_configuration(
@@ -1530,7 +1628,27 @@ mod imp {
                     self.fps,
                     selectors_ok,
                 );
-                update_stream_config(&video_stream.stream, &cfg)?;
+                if let Err(err) = update_stream_config(&video_stream.stream, &cfg) {
+                    video_stream
+                        .output
+                        .ivars()
+                        .accept_audio
+                        .store(false, Ordering::Release);
+                    self.topology.video_stream.captures_audio = false;
+                    self.topology.audio_stream = None;
+                    self.state.audio_active.store(false, Ordering::Release);
+                    if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
+                        *reason = Some(format!(
+                            "Не удалось обновить конфигурацию звука экрана: {err}"
+                        ));
+                    }
+                    return Err(err);
+                }
+                video_stream
+                    .output
+                    .ivars()
+                    .accept_audio
+                    .store(next.video_stream.captures_audio, Ordering::Release);
             }
 
             let (new_tx, new_rx) = sync_channel(AUDIO_CHANNEL_CAPACITY);
@@ -1541,7 +1659,23 @@ mod imp {
 
             let mut active = next.video_stream.captures_audio;
             if let Some(audio_spec) = next.audio_stream {
-                let content = fetch_shareable_content()?;
+                let content = match fetch_shareable_content() {
+                    Ok(content) => content,
+                    Err(err) => {
+                        self.state.audio_active.store(false, Ordering::Release);
+                        self.audio_rx = None;
+                        if let Ok(mut tx_slot) = self.state.audio_tx.lock() {
+                            *tx_slot = None;
+                        }
+                        self.topology.audio_stream = None;
+                        if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
+                            *reason = Some(format!(
+                                "Не удалось получить список источников для звука экрана: {err}"
+                            ));
+                        }
+                        return Err(err);
+                    }
+                };
                 self.audio_stream = start_helper_audio_stream(
                     &content,
                     audio_spec,
@@ -1796,5 +1930,43 @@ mod tests {
             vec![300]
         );
         assert!(decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, false, 0).is_empty());
+    }
+
+    #[test]
+    fn parse_macos_source_id_validates_prefix_kind_and_positive_ids() {
+        use rudis_core::traits::ScreenSourceKind;
+
+        use super::{MacOsSourceId, parse_macos_source_id};
+
+        assert_eq!(
+            parse_macos_source_id("macos:display:1", ScreenSourceKind::Monitor),
+            Ok(MacOsSourceId::Display(1))
+        );
+        assert_eq!(
+            parse_macos_source_id("macos:window:42", ScreenSourceKind::Window),
+            Ok(MacOsSourceId::Window(42))
+        );
+
+        let invalid_cases = [
+            ("", ScreenSourceKind::Monitor),
+            ("mac:display:1", ScreenSourceKind::Monitor),
+            ("display:1", ScreenSourceKind::Monitor),
+            ("macos:display:0", ScreenSourceKind::Monitor),
+            ("macos:display:-1", ScreenSourceKind::Monitor),
+            ("macos:display:abc", ScreenSourceKind::Monitor),
+            ("macos:window:1", ScreenSourceKind::Monitor),
+            ("", ScreenSourceKind::Window),
+            ("window:1", ScreenSourceKind::Window),
+            ("macos:window:0", ScreenSourceKind::Window),
+            ("macos:window:-1", ScreenSourceKind::Window),
+            ("macos:window:abc", ScreenSourceKind::Window),
+            ("macos:display:1", ScreenSourceKind::Window),
+        ];
+        for (source_id, kind) in invalid_cases {
+            assert!(
+                parse_macos_source_id(source_id, kind).is_err(),
+                "expected Err for macOS source_id '{source_id}' with kind {kind:?}"
+            );
+        }
     }
 }

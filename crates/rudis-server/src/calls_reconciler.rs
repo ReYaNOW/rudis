@@ -172,13 +172,13 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
         }
 
         let participants = load_call_participants(&mut tx, call_id).await?;
-        let mut changed = false;
+        let mut evicted_user_ids = Vec::new();
         for p in &participants {
             if p.state == CallParticipantState::Joined
                 && !live_set.contains(&p.user_id.to_string())
                 && should_evict_missing_participant(p.joined_at, polled_at)
             {
-                sqlx::query(
+                let res = sqlx::query(
                     "UPDATE call_participants \
                      SET state = 'left', left_at = now() \
                      WHERE call_id = $1 AND user_id = $2 AND state = 'joined'",
@@ -187,7 +187,9 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
                 .bind(p.user_id)
                 .execute(&mut *tx)
                 .await?;
-                changed = true;
+                if res.rows_affected() > 0 {
+                    evicted_user_ids.push(p.user_id);
+                }
             }
         }
 
@@ -202,6 +204,14 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
                 "UPDATE calls \
                  SET status = 'ended', ended_at = now(), end_reason = 'reconciler_empty' \
                  WHERE id = $1 AND status = 'active'",
+            )
+            .bind(call_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE call_participants \
+                 SET state = 'left', left_at = now() \
+                 WHERE call_id = $1 AND state IN ('ringing', 'joined')",
             )
             .bind(call_id)
             .execute(&mut *tx)
@@ -223,9 +233,25 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
                 )
                 .await;
             report.ended_active = report.ended_active.saturating_add(1);
-        } else if changed {
+        } else if !evicted_user_ids.is_empty() {
             let call = load_call_dto(&mut tx, call_id).await?;
             tx.commit().await?;
+
+            for user_id in evicted_user_ids {
+                let identity = user_id.to_string();
+                if let Err(err) = state
+                    .livekit
+                    .remove_participant(&livekit_room, &identity)
+                    .await
+                {
+                    tracing::warn!(
+                        room = %livekit_room,
+                        user_id = %user_id,
+                        error = %err,
+                        "livekit remove_participant failed on reconciler eviction"
+                    );
+                }
+            }
 
             let summary = call_summary_from_dto(&call);
             state

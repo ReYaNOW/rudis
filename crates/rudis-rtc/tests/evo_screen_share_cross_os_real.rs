@@ -486,6 +486,7 @@ mod linux_tests {
 #[cfg(target_os = "windows")]
 mod windows_tests {
     use super::*;
+    use rudis_core::traits::MediaEngineError;
     use rudis_rtc::screen_capture::list_audio_app_sources;
 
     #[test]
@@ -530,7 +531,14 @@ mod windows_tests {
     fn windows_open_capture_session_rejects_invalid_sources() {
         let invalid_cases = [
             ("win:monitor:999999", ScreenSourceKind::Monitor),
+            ("win:monitor:-1", ScreenSourceKind::Monitor),
+            ("win:monitor:0", ScreenSourceKind::Monitor),
+            ("win:window:-1", ScreenSourceKind::Window),
             ("win:window:0", ScreenSourceKind::Window),
+            ("monitor:-1", ScreenSourceKind::Monitor),
+            ("monitor:0", ScreenSourceKind::Monitor),
+            ("window:-1", ScreenSourceKind::Window),
+            ("window:0", ScreenSourceKind::Window),
             ("", ScreenSourceKind::Monitor),
         ];
 
@@ -543,47 +551,73 @@ mod windows_tests {
                 content_type: ScreenContentType::Smoothness,
                 audio_mode: ScreenAudioMode::None,
             };
-            let result = open_capture_session(&cfg);
-            assert!(
-                result.is_err(),
-                "expected Err for invalid Windows source_id '{source_id}'"
-            );
+            match open_capture_session(&cfg) {
+                Err(MediaEngineError::InvalidArgument(_)) => {}
+                Ok(_) => panic!(
+                    "expected InvalidArgument for invalid Windows source_id '{source_id}', got Ok"
+                ),
+                Err(other) => panic!(
+                    "expected InvalidArgument for invalid Windows source_id '{source_id}', got Err({other:?})"
+                ),
+            }
         }
     }
 
     #[test]
     fn windows_monitor_capture_probe_does_not_hang_or_panic() {
         let sources = list_video_sources().expect("Windows list_video_sources failed");
-        let Some(monitor) = sources
+        let monitor = sources
             .into_iter()
             .find(|s| s.kind == ScreenSourceKind::Monitor)
-        else {
-            return;
-        };
+            .expect("expected at least one Monitor source from Windows list_video_sources");
 
         let (tx, rx) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("rudis-win-capture-probe".to_string())
             .spawn(move || {
                 let cfg = ScreenShareConfig {
-                    source_id: monitor.id,
+                    source_id: monitor.id.clone(),
                     source_kind: ScreenSourceKind::Monitor,
                     resolution: ScreenResolution::P720,
                     fps: ScreenFrameRate::Fps30,
                     content_type: ScreenContentType::Smoothness,
                     audio_mode: ScreenAudioMode::None,
                 };
-                if let Ok(mut session) = open_capture_session(&cfg) {
-                    if let Ok(Some(frame)) = session.next_video_frame(Duration::from_secs(2)) {
-                        assert!(frame.width > 0 && frame.height > 0);
-                        assert_eq!(frame.width % 2, 0);
-                        assert_eq!(frame.height % 2, 0);
-                        assert_eq!(
-                            frame.rgba.len(),
-                            (frame.width as usize) * (frame.height as usize) * 4
+                match open_capture_session(&cfg) {
+                    Ok(mut session) => {
+                        match session.next_video_frame(Duration::from_secs(2)) {
+                            Ok(Some(frame)) => {
+                                assert!(frame.width > 0 && frame.height > 0);
+                                assert_eq!(frame.width % 2, 0);
+                                assert_eq!(frame.height % 2, 0);
+                                assert_eq!(
+                                    frame.rgba.len(),
+                                    (frame.width as usize) * (frame.height as usize) * 4
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                assert!(
+                                    !err.to_string().trim().is_empty(),
+                                    "Windows next_video_frame error must be non-empty"
+                                );
+                            }
+                        }
+                        session.stop();
+                    }
+                    Err(MediaEngineError::OperationFailed(msg))
+                    | Err(MediaEngineError::Unavailable(msg)) => {
+                        assert!(
+                            !msg.trim().is_empty(),
+                            "Windows monitor open error must be non-empty"
                         );
                     }
-                    session.stop();
+                    Err(other) => {
+                        panic!(
+                            "unexpected error opening real Windows monitor '{}': {other:?}",
+                            monitor.id
+                        );
+                    }
                 }
                 let _ = tx.send(());
             })
@@ -600,6 +634,7 @@ mod windows_tests {
 #[cfg(target_os = "macos")]
 mod macos_tests {
     use super::*;
+    use rudis_core::traits::MediaEngineError;
     use rudis_rtc::screen_capture::list_audio_app_sources;
 
     #[test]
@@ -656,27 +691,48 @@ mod macos_tests {
     #[test]
     fn macos_open_capture_session_rejects_invalid_sources() {
         let invalid_cases = [
-            ("macos:display:999999", ScreenSourceKind::Monitor),
             ("mac:display:999999", ScreenSourceKind::Monitor),
             ("", ScreenSourceKind::Monitor),
-            ("macos:window:999999", ScreenSourceKind::Window),
+            ("macos:display:0", ScreenSourceKind::Monitor),
+            ("macos:display:notanumber", ScreenSourceKind::Monitor),
+            ("macos:window:0", ScreenSourceKind::Window),
+            ("macos:window:notanumber", ScreenSourceKind::Window),
+            ("macos:display:1", ScreenSourceKind::Window),
+            ("macos:window:1", ScreenSourceKind::Monitor),
         ];
 
-        for (source_id, source_kind) in invalid_cases {
-            let cfg = ScreenShareConfig {
-                source_id: source_id.to_string(),
-                source_kind,
-                resolution: ScreenResolution::P720,
-                fps: ScreenFrameRate::Fps30,
-                content_type: ScreenContentType::Smoothness,
-                audio_mode: ScreenAudioMode::None,
-            };
-            let result = open_capture_session(&cfg);
-            assert!(
-                result.is_err(),
-                "expected Err for invalid macOS source_id '{source_id}'"
-            );
-        }
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("rudis-macos-invalid-source".to_string())
+            .spawn(move || {
+                for (source_id, source_kind) in invalid_cases {
+                    let cfg = ScreenShareConfig {
+                        source_id: source_id.to_string(),
+                        source_kind,
+                        resolution: ScreenResolution::P720,
+                        fps: ScreenFrameRate::Fps30,
+                        content_type: ScreenContentType::Smoothness,
+                        audio_mode: ScreenAudioMode::None,
+                    };
+                    match open_capture_session(&cfg) {
+                        Err(MediaEngineError::InvalidArgument(_)) => {}
+                        Ok(_) => panic!(
+                            "expected InvalidArgument for invalid macOS source_id '{source_id}', got Ok"
+                        ),
+                        Err(other) => panic!(
+                            "expected InvalidArgument for invalid macOS source_id '{source_id}', got Err({other:?})"
+                        ),
+                    }
+                }
+                let _ = tx.send(());
+            })
+            .expect("spawn macOS invalid source test thread");
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("macOS invalid source check hung beyond 10s");
+        handle
+            .join()
+            .expect("macOS invalid source test thread panicked");
     }
 }
 
