@@ -64,7 +64,6 @@ struct ImageCacheEntry {
 }
 
 /// Bounded LRU GPU texture cache (≤ 16 MiB) for mobile attachments and GIFs.
-#[derive(Default)]
 pub struct ImageTextureCache {
     entries: HashMap<ImageCacheKey, ImageCacheEntry>,
     pending_frees: Vec<TextureId>,
@@ -72,6 +71,12 @@ pub struct ImageTextureCache {
     max_bytes: usize,
     tick: u64,
     next_id: u32,
+}
+
+impl Default for ImageTextureCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ImageTextureCache {
@@ -288,6 +293,7 @@ pub struct MobileUi {
     pinch_zoom: PinchZoomState,
     images: ImageTextureCache,
     insets: MobileInsets,
+    viewport_px: (u32, u32),
     scale: f32,
     fullscreen_live: bool,
     pending_commands: Vec<CoreCommand>,
@@ -315,6 +321,7 @@ impl MobileUi {
             pinch_zoom: PinchZoomState::default(),
             images: ImageTextureCache::new(),
             insets: MobileInsets::default(),
+            viewport_px: (0, 0),
             scale: 2.0,
             fullscreen_live: false,
             pending_commands: Vec::new(),
@@ -446,9 +453,24 @@ impl MobileUi {
             self.ime.set_picker_open(false);
             return BackResult::DismissedOverlay;
         }
-        let result = self.stack.on_back();
-        if matches!(result, BackResult::PoppedScreen(ScreenId::MediaViewer)) {
+        if !self.stack.has_interactive_overlay()
+            && self.stack.current_screen() == ScreenId::Call
+            && self.fullscreen_live
+        {
+            self.fullscreen_live = false;
             self.pinch_zoom.reset();
+            return BackResult::DismissedOverlay;
+        }
+        let result = self.stack.on_back();
+        match result {
+            BackResult::PoppedScreen(ScreenId::MediaViewer) => {
+                self.pinch_zoom.reset();
+            }
+            BackResult::PoppedScreen(ScreenId::Call) => {
+                self.fullscreen_live = false;
+                self.pinch_zoom.reset();
+            }
+            _ => {}
         }
         result
     }
@@ -485,6 +507,7 @@ impl MobileUi {
     /// orientation, and damage-driven redraw scheduling.
     pub fn frame(&mut self, mut ctx: MobileFrameCtx<'_>) -> MobileOutput {
         let scale = safe_mobile_scale(ctx.scale);
+        self.viewport_px = ctx.viewport_px;
         self.scale = scale;
         self.recognizer.set_scale(scale);
         self.scroller.set_scale(scale);
@@ -502,7 +525,7 @@ impl MobileUi {
 
         self.render_screen_stub(&mut ctx);
 
-        let orientation = if self.fullscreen_live {
+        let orientation = if self.fullscreen_live && self.stack.current_screen() == ScreenId::Call {
             MobileOrientation::LandscapeAllowed
         } else {
             MobileOrientation::Portrait
@@ -569,7 +592,18 @@ impl MobileUi {
                     self.stack.release_sheet_drag(close, now_ns);
                 }
                 Gesture::Pinch { factor, x_px, y_px } => {
-                    self.pinch_zoom.apply_pinch(factor, x_px, y_px, 0.0, 0.0);
+                    let screen = self.stack.current_screen();
+                    if screen == ScreenId::MediaViewer
+                        || (screen == ScreenId::Call && self.fullscreen_live)
+                    {
+                        self.pinch_zoom.apply_pinch(
+                            factor,
+                            x_px,
+                            y_px,
+                            self.viewport_px.0 as f32,
+                            self.viewport_px.1 as f32,
+                        );
+                    }
                 }
                 Gesture::Tap(_)
                 | Gesture::LongPress(_)
@@ -802,5 +836,170 @@ mod tests {
                 .any(|c| matches!(c, DrawCmd::UploadTexture(_))),
             "after on_gpu_lost, VideoTexturePool must re-upload even with unchanged version"
         );
+    }
+
+    fn send_pinch_2x(ui: &mut MobileUi, t0: u64) {
+        ui.on_touch(TouchInput {
+            action: TouchAction::Down,
+            pointer_id: 0,
+            x: 100.0,
+            y: 200.0,
+            time_nanos: t0,
+        });
+        ui.on_touch(TouchInput {
+            action: TouchAction::Down,
+            pointer_id: 1,
+            x: 200.0,
+            y: 200.0,
+            time_nanos: t0 + 1_000_000,
+        });
+        ui.on_touch(TouchInput {
+            action: TouchAction::Move,
+            pointer_id: 1,
+            x: 300.0,
+            y: 200.0,
+            time_nanos: t0 + 2_000_000,
+        });
+        ui.on_touch(TouchInput {
+            action: TouchAction::Up,
+            pointer_id: 1,
+            x: 300.0,
+            y: 200.0,
+            time_nanos: t0 + 3_000_000,
+        });
+        ui.on_touch(TouchInput {
+            action: TouchAction::Up,
+            pointer_id: 0,
+            x: 100.0,
+            y: 200.0,
+            time_nanos: t0 + 4_000_000,
+        });
+    }
+
+    #[test]
+    fn test_pinch_uses_viewport_and_only_applies_on_viewer_or_fullscreen_call() {
+        let mut ui = MobileUi::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &snapshot,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 1_000_000,
+        });
+        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+
+        // Pinch on Chats must be ignored.
+        send_pinch_2x(&mut ui, 10_000_000);
+        assert_eq!(ui.pinch_zoom().scale, 1.0);
+        assert_eq!(ui.pinch_zoom().pan_x_px, 0.0);
+
+        // Pinch on Call without fullscreen_live must be ignored.
+        ui.stack_mut().push_screen(ScreenId::Call);
+        send_pinch_2x(&mut ui, 20_000_000);
+        assert_eq!(ui.pinch_zoom().scale, 1.0);
+
+        // Pinch on fullscreen Call must zoom with non-zero focal pan.
+        ui.set_fullscreen_live(true);
+        send_pinch_2x(&mut ui, 30_000_000);
+        assert!((ui.pinch_zoom().scale - 2.0).abs() < 1e-3);
+        assert!(
+            ui.pinch_zoom().pan_x_px.abs() > 0.0 && ui.pinch_zoom().pan_y_px.abs() > 0.0,
+            "pinch must compute focal pan using real viewport dimensions"
+        );
+
+        // Pinch on MediaViewer must also zoom with non-zero focal pan.
+        let _ = ui.on_back(); // exits fullscreen_live and resets pinch_zoom
+        ui.stack_mut().push_screen(ScreenId::MediaViewer);
+        send_pinch_2x(&mut ui, 40_000_000);
+        assert!((ui.pinch_zoom().scale - 2.0).abs() < 1e-3);
+        assert!(
+            ui.pinch_zoom().pan_x_px.abs() > 0.0 && ui.pinch_zoom().pan_y_px.abs() > 0.0,
+            "MediaViewer pinch must compute focal pan using real viewport dimensions"
+        );
+    }
+
+    #[test]
+    fn test_o2_orientation_and_back_reset_for_fullscreen_live() {
+        let mut ui = MobileUi::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+
+        let mut run_frame = |ui: &mut MobileUi, t: u64| {
+            ui.frame(MobileFrameCtx {
+                snapshot: &snapshot,
+                video_frames: &[],
+                list: &mut list,
+                text: &mut text,
+                avatars: &mut avatars,
+                videos: &mut videos,
+                viewport_px: (1000, 2000),
+                scale: 2.0,
+                frame_time_nanos: t,
+            })
+        };
+
+        let out = run_frame(&mut ui, 1_000_000);
+        assert_eq!(out.orientation, MobileOrientation::Portrait);
+
+        // Fullscreen LIVE on Call allows landscape.
+        ui.stack_mut().push_screen(ScreenId::Call);
+        ui.set_fullscreen_live(true);
+        let out = run_frame(&mut ui, 2_000_000);
+        assert_eq!(out.orientation, MobileOrientation::LandscapeAllowed);
+
+        // Zoom in while fullscreen LIVE, then press Back: exits fullscreen and resets pinch.
+        send_pinch_2x(&mut ui, 10_000_000);
+        assert!(ui.pinch_zoom().scale > 1.0);
+        assert_eq!(ui.on_back(), BackResult::DismissedOverlay);
+        assert_eq!(ui.stack().current_screen(), ScreenId::Call);
+        assert_eq!(ui.pinch_zoom().scale, 1.0);
+        let out = run_frame(&mut ui, 20_000_000);
+        assert_eq!(out.orientation, MobileOrientation::Portrait);
+
+        // Second Back pops Call.
+        assert_eq!(ui.on_back(), BackResult::PoppedScreen(ScreenId::Call));
+        assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+
+        // Even if fullscreen_live is true on a non-Call screen, orientation stays Portrait.
+        ui.set_fullscreen_live(true);
+        let out = run_frame(&mut ui, 30_000_000);
+        assert_eq!(out.orientation, MobileOrientation::Portrait);
+    }
+
+    #[test]
+    fn test_image_texture_cache_default_has_budget_and_disjoint_id() {
+        let mut cache = ImageTextureCache::default();
+        let mut list = DrawList::new();
+        let rgba = vec![0xFF_u8; 4 * 4 * 4];
+        let tid = cache.get_or_upload(
+            ImageCacheKey::Attachment {
+                id: Uuid::new_v4(),
+                max_dim: THUMB_PX,
+            },
+            4,
+            4,
+            &rgba,
+            &mut list,
+        );
+        assert_eq!(tid, Some(TextureId(MOBILE_IMAGE_TEX_BASE)));
     }
 }
