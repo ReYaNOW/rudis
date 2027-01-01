@@ -147,6 +147,19 @@ fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String>
         .map_err(|err| err.to_string())
 }
 
+fn with_attached_local_frame<T>(
+    capacity: i32,
+    f: impl FnOnce(&mut JNIEnv<'_>, &'static CachedClasses) -> T,
+) -> Result<T, String> {
+    let classes = cached_classes()?;
+    let vm = get_jvm()?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    env.with_local_frame(capacity, |env| -> jni::errors::Result<T> {
+        Ok(f(env, classes))
+    })
+    .map_err(|e| e.to_string())
+}
+
 fn read_font_paths(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Vec<PathBuf> {
     if array.is_null() {
         return Vec::new();
@@ -159,128 +172,124 @@ fn read_font_paths(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Vec<PathBu
     }
     let mut paths = Vec::with_capacity(len as usize);
     for idx in 0..len {
-        let Ok(elem) = env.get_object_array_element(array, idx) else {
-            continue;
-        };
-        if elem.is_null() {
-            continue;
-        }
-        let jstr = JString::from(elem);
-        if let Ok(path) = env.get_string(&jstr) {
-            let s = path.to_string_lossy();
-            if !s.is_empty() {
-                paths.push(PathBuf::from(s.as_ref()));
+        let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+            if let Ok(elem) = env.get_object_array_element(array, idx)
+                && !elem.is_null()
+            {
+                let jstr = JString::from(elem);
+                if let Ok(path) = env.get_string(&jstr) {
+                    let s = path.to_string_lossy();
+                    if !s.is_empty() {
+                        paths.push(PathBuf::from(s.as_ref()));
+                    }
+                }
             }
-        }
+            Ok(())
+        });
     }
     paths
 }
 
 /// Calls `dev.rudis.app.EmojiBridge.raster(cluster: String, sizePx: Int): ByteArray?`.
 pub(crate) fn raster_emoji_via_jni(cluster: &str, size_px: u32) -> Option<Vec<u8>> {
-    let classes = cached_classes().ok()?;
-    let vm = get_jvm().ok()?;
-    let mut env = vm.attach_current_thread().ok()?;
-    let cls = <&JClass>::from(classes.emoji.as_obj());
-    let jcluster = env.new_string(cluster).ok()?;
     let size_i32 = i32::try_from(size_px).ok()?;
-    let result = match env.call_static_method(
-        cls,
-        "raster",
-        "(Ljava/lang/String;I)[B",
-        &[JValue::Object(&jcluster), JValue::Int(size_i32)],
-    ) {
-        Ok(val) => val,
-        Err(jni::errors::Error::JavaException) => {
-            let _ = take_java_exception(&mut env);
+    with_attached_local_frame(8, |env, classes| {
+        let cls = <&JClass>::from(classes.emoji.as_obj());
+        let jcluster = env.new_string(cluster).ok()?;
+        let result = match env.call_static_method(
+            cls,
+            "raster",
+            "(Ljava/lang/String;I)[B",
+            &[JValue::Object(&jcluster), JValue::Int(size_i32)],
+        ) {
+            Ok(val) => val,
+            Err(jni::errors::Error::JavaException) => {
+                let _ = take_java_exception(env);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let obj = result.l().ok()?;
+        if obj.is_null() {
             return None;
         }
-        Err(_) => return None,
-    };
-    let obj = result.l().ok()?;
-    if obj.is_null() {
-        return None;
-    }
-    let arr = JByteArray::from(obj);
-    env.convert_byte_array(arr).ok()
+        let arr = JByteArray::from(obj);
+        env.convert_byte_array(arr).ok()
+    })
+    .ok()
+    .flatten()
 }
 
 struct JniKeystoreBridge;
 
 impl KeystoreBridge for JniKeystoreBridge {
     fn save_secret(&self, key: &str, bytes: &[u8]) -> Result<(), SecretStoreError> {
-        let classes = cached_classes().map_err(SecretStoreError::Unavailable)?;
-        let vm = get_jvm().map_err(SecretStoreError::Unavailable)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-        let cls = <&JClass>::from(classes.keystore.as_obj());
-        let jkey = env
-            .new_string(key)
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        let jbytes = env
-            .byte_array_from_slice(bytes)
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        env.call_static_method(
-            cls,
-            "saveSecret",
-            "(Landroid/content/Context;Ljava/lang/String;[B)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Object(&jkey),
-                JValue::Object(&jbytes),
-            ],
-        )
-        .map_err(|err| classify_keystore_error(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.keystore.as_obj());
+            let jkey = env
+                .new_string(key)
+                .map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            let jbytes = env
+                .byte_array_from_slice(bytes)
+                .map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            env.call_static_method(
+                cls,
+                "saveSecret",
+                "(Landroid/content/Context;Ljava/lang/String;[B)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Object(&jkey),
+                    JValue::Object(&jbytes),
+                ],
+            )
+            .map_err(|err| classify_keystore_error(env, err))?;
+            Ok(())
+        })
+        .map_err(SecretStoreError::Unavailable)?
     }
 
     fn load_secret(&self, key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
-        let classes = cached_classes().map_err(SecretStoreError::Unavailable)?;
-        let vm = get_jvm().map_err(SecretStoreError::Unavailable)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-        let cls = <&JClass>::from(classes.keystore.as_obj());
-        let jkey = env
-            .new_string(key)
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        let val = env
-            .call_static_method(
-                cls,
-                "loadSecret",
-                "(Landroid/content/Context;Ljava/lang/String;)[B",
-                &[JValue::Object(classes.app.as_obj()), JValue::Object(&jkey)],
-            )
-            .map_err(|err| classify_keystore_error(&mut env, err))?;
-        let obj = val.l().map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        if obj.is_null() {
-            return Ok(None);
-        }
-        let bytes = env
-            .convert_byte_array(JByteArray::from(obj))
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        Ok(Some(bytes))
+        with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.keystore.as_obj());
+            let jkey = env
+                .new_string(key)
+                .map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            let val = env
+                .call_static_method(
+                    cls,
+                    "loadSecret",
+                    "(Landroid/content/Context;Ljava/lang/String;)[B",
+                    &[JValue::Object(classes.app.as_obj()), JValue::Object(&jkey)],
+                )
+                .map_err(|err| classify_keystore_error(env, err))?;
+            let obj = val.l().map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            if obj.is_null() {
+                return Ok(None);
+            }
+            let bytes = env
+                .convert_byte_array(JByteArray::from(obj))
+                .map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            Ok(Some(bytes))
+        })
+        .map_err(SecretStoreError::Unavailable)?
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), SecretStoreError> {
-        let classes = cached_classes().map_err(SecretStoreError::Unavailable)?;
-        let vm = get_jvm().map_err(SecretStoreError::Unavailable)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-        let cls = <&JClass>::from(classes.keystore.as_obj());
-        let jkey = env
-            .new_string(key)
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-        env.call_static_method(
-            cls,
-            "deleteSecret",
-            "(Landroid/content/Context;Ljava/lang/String;)V",
-            &[JValue::Object(classes.app.as_obj()), JValue::Object(&jkey)],
-        )
-        .map_err(|err| classify_keystore_error(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.keystore.as_obj());
+            let jkey = env
+                .new_string(key)
+                .map_err(|e| SecretStoreError::Io(e.to_string()))?;
+            env.call_static_method(
+                cls,
+                "deleteSecret",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[JValue::Object(classes.app.as_obj()), JValue::Object(&jkey)],
+            )
+            .map_err(|err| classify_keystore_error(env, err))?;
+            Ok(())
+        })
+        .map_err(SecretStoreError::Unavailable)?
     }
 }
 
@@ -288,99 +297,75 @@ struct JniNotificationBridge;
 
 impl JniNotificationBridge {
     fn call_void(&self, method: &str) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.notification.as_obj());
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            method,
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(classes.app.as_obj())],
-        ) {
-            tracing::warn!(
-                "NotificationBridge.{method}: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.notification.as_obj());
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                method,
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(classes.app.as_obj())],
+            ) {
+                tracing::warn!("NotificationBridge.{method}: {}", take_java_exception(env));
+            }
+        });
     }
 }
 
 impl NotificationBridge for JniNotificationBridge {
     fn notify_message(&self, chat_id: Uuid, title: &str, body: &str) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.notification.as_obj());
-        let (Ok(jchat), Ok(jtitle), Ok(jbody)) = (
-            env.new_string(chat_id.to_string()),
-            env.new_string(title),
-            env.new_string(body),
-        ) else {
-            return;
-        };
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            "notifyMessage",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Object(&jchat),
-                JValue::Object(&jtitle),
-                JValue::Object(&jbody),
-            ],
-        ) {
-            tracing::warn!(
-                "NotificationBridge.notifyMessage: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.notification.as_obj());
+            let (Ok(jchat), Ok(jtitle), Ok(jbody)) = (
+                env.new_string(chat_id.to_string()),
+                env.new_string(title),
+                env.new_string(body),
+            ) else {
+                return;
+            };
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                "notifyMessage",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Object(&jchat),
+                    JValue::Object(&jtitle),
+                    JValue::Object(&jbody),
+                ],
+            ) {
+                tracing::warn!(
+                    "NotificationBridge.notifyMessage: {}",
+                    take_java_exception(env)
+                );
+            }
+        });
     }
 
     fn start_ringtone(&self, call_id: Uuid, caller_name: &str) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.notification.as_obj());
-        let (Ok(jcall), Ok(jname)) = (
-            env.new_string(call_id.to_string()),
-            env.new_string(caller_name),
-        ) else {
-            return;
-        };
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            "startRingtone",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Object(&jcall),
-                JValue::Object(&jname),
-            ],
-        ) {
-            tracing::warn!(
-                "NotificationBridge.startRingtone: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.notification.as_obj());
+            let (Ok(jcall), Ok(jname)) = (
+                env.new_string(call_id.to_string()),
+                env.new_string(caller_name),
+            ) else {
+                return;
+            };
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                "startRingtone",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Object(&jcall),
+                    JValue::Object(&jname),
+                ],
+            ) {
+                tracing::warn!(
+                    "NotificationBridge.startRingtone: {}",
+                    take_java_exception(env)
+                );
+            }
+        });
     }
 
     fn stop_ringtone(&self) {
@@ -392,28 +377,21 @@ impl NotificationBridge for JniNotificationBridge {
     }
 
     fn set_unread_badge(&self, count: u32) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.notification.as_obj());
         let count_i32 = i32::try_from(count).unwrap_or(i32::MAX);
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            "setUnreadBadge",
-            "(Landroid/content/Context;I)V",
-            &[JValue::Object(classes.app.as_obj()), JValue::Int(count_i32)],
-        ) {
-            tracing::warn!(
-                "NotificationBridge.setUnreadBadge: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.notification.as_obj());
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                "setUnreadBadge",
+                "(Landroid/content/Context;I)V",
+                &[JValue::Object(classes.app.as_obj()), JValue::Int(count_i32)],
+            ) {
+                tracing::warn!(
+                    "NotificationBridge.setUnreadBadge: {}",
+                    take_java_exception(env)
+                );
+            }
+        });
     }
 
     fn play_mute_sound(&self) {
@@ -445,54 +423,40 @@ struct JniHostShellBridge;
 
 impl HostShellBridge for JniHostShellBridge {
     fn set_network_callback_active(&self, active: bool) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.host_shell.as_obj());
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            "setNetworkCallbackActive",
-            "(Landroid/content/Context;Z)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Bool(if active { JNI_TRUE } else { JNI_FALSE }),
-            ],
-        ) {
-            tracing::warn!(
-                "HostShellBridge.setNetworkCallbackActive: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.host_shell.as_obj());
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                "setNetworkCallbackActive",
+                "(Landroid/content/Context;Z)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Bool(if active { JNI_TRUE } else { JNI_FALSE }),
+                ],
+            ) {
+                tracing::warn!(
+                    "HostShellBridge.setNetworkCallbackActive: {}",
+                    take_java_exception(env)
+                );
+            }
+        });
     }
 
     fn clear_upload_cache(&self) {
-        let Ok(classes) = cached_classes() else {
-            return;
-        };
-        let Ok(vm) = get_jvm() else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let cls = <&JClass>::from(classes.host_shell.as_obj());
-        if let Err(jni::errors::Error::JavaException) = env.call_static_method(
-            cls,
-            "clearUploadCache",
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(classes.app.as_obj())],
-        ) {
-            tracing::warn!(
-                "HostShellBridge.clearUploadCache: {}",
-                take_java_exception(&mut env)
-            );
-        }
+        let _ = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.host_shell.as_obj());
+            if let Err(jni::errors::Error::JavaException) = env.call_static_method(
+                cls,
+                "clearUploadCache",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(classes.app.as_obj())],
+            ) {
+                tracing::warn!(
+                    "HostShellBridge.clearUploadCache: {}",
+                    take_java_exception(env)
+                );
+            }
+        });
     }
 }
 
@@ -555,11 +519,6 @@ impl JniCallMediaBridge {
 
 impl CallMediaBridge for JniCallMediaBridge {
     fn join_room(&self, cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
         let payload = JoinRoomCommandJson {
             call_session_id: cmd.call_session_id,
             url: &cmd.url,
@@ -575,18 +534,21 @@ impl CallMediaBridge for JniCallMediaBridge {
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jjson = env
-            .new_string(json)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "joinRoom",
-            "(Landroid/content/Context;Ljava/lang/String;)V",
-            &[JValue::Object(classes.app.as_obj()), JValue::Object(&jjson)],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jjson = env
+                .new_string(&json)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "joinRoom",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[JValue::Object(classes.app.as_obj()), JValue::Object(&jjson)],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn refresh_token(
@@ -596,60 +558,56 @@ impl CallMediaBridge for JniCallMediaBridge {
         token: &str,
         state: RoomConnectionState,
     ) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
         let state_str = match state {
             RoomConnectionState::Disconnected => "disconnected",
             RoomConnectionState::Reconnecting => "reconnecting",
             RoomConnectionState::Connected => "connected",
         };
-        let jurl = env
-            .new_string(url)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jtoken = env
-            .new_string(token)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jstate = env
-            .new_string(state_str)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "refreshToken",
-            "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Long(call_session_id as jlong),
-                JValue::Object(&jurl),
-                JValue::Object(&jtoken),
-                JValue::Object(&jstate),
-            ],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jurl = env
+                .new_string(url)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jtoken = env
+                .new_string(token)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jstate = env
+                .new_string(state_str)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "refreshToken",
+                "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&jurl),
+                    JValue::Object(&jtoken),
+                    JValue::Object(&jstate),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn leave_room(&self, call_session_id: u64) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "leaveRoom",
-            "(Landroid/content/Context;J)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Long(call_session_id as jlong),
-            ],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "leaveRoom",
+                "(Landroid/content/Context;J)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn set_camera_enabled(
@@ -658,76 +616,70 @@ impl CallMediaBridge for JniCallMediaBridge {
         enabled: bool,
         device_id: &str,
     ) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jdev = env
-            .new_string(device_id)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "setCameraEnabled",
-            "(Landroid/content/Context;JZLjava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Long(call_session_id as jlong),
-                JValue::Bool(if enabled { JNI_TRUE } else { JNI_FALSE }),
-                JValue::Object(&jdev),
-            ],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jdev = env
+                .new_string(device_id)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setCameraEnabled",
+                "(Landroid/content/Context;JZLjava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Bool(if enabled { JNI_TRUE } else { JNI_FALSE }),
+                    JValue::Object(&jdev),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn switch_camera(&self, call_session_id: u64, device_id: &str) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jdev = env
-            .new_string(device_id)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "switchCamera",
-            "(Landroid/content/Context;JLjava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Long(call_session_id as jlong),
-                JValue::Object(&jdev),
-            ],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jdev = env
+                .new_string(device_id)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "switchCamera",
+                "(Landroid/content/Context;JLjava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&jdev),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn set_audio_output(&self, device_id: Option<&str>) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jdev = match device_id {
-            Some(id) => env
-                .new_string(id)
-                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?
-                .into(),
-            None => JObject::null(),
-        };
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "setAudioOutput",
-            "(Landroid/content/Context;Ljava/lang/String;)V",
-            &[JValue::Object(classes.app.as_obj()), JValue::Object(&jdev)],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jdev = match device_id {
+                Some(id) => env
+                    .new_string(id)
+                    .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?
+                    .into(),
+                None => JObject::null(),
+            };
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setAudioOutput",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[JValue::Object(classes.app.as_obj()), JValue::Object(&jdev)],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn set_playout_volumes(
@@ -735,57 +687,57 @@ impl CallMediaBridge for JniCallMediaBridge {
         call_session_id: u64,
         volumes: &PlayoutVolumes,
     ) -> Result<(), MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
         let json = serde_json::to_string(&volumes_to_json(volumes))
             .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let jjson = env
-            .new_string(json)
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        env.call_static_method(
-            cls,
-            "setPlayoutVolumes",
-            "(Landroid/content/Context;JLjava/lang/String;)V",
-            &[
-                JValue::Object(classes.app.as_obj()),
-                JValue::Long(call_session_id as jlong),
-                JValue::Object(&jjson),
-            ],
-        )
-        .map_err(|err| Self::map_err(&mut env, err))?;
-        Ok(())
+        with_attached_local_frame(8, |env, classes| {
+            let jjson = env
+                .new_string(&json)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setPlayoutVolumes",
+                "(Landroid/content/Context;JLjava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&jjson),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 
     fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
-        let classes = cached_classes().map_err(MediaEngineError::OperationFailed)?;
-        let vm = get_jvm().map_err(MediaEngineError::OperationFailed)?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        let cls = <&JClass>::from(classes.call_media.as_obj());
-        let val = env
-            .call_static_method(
-                cls,
-                "listAudioOutputsJson",
-                "(Landroid/content/Context;)Ljava/lang/String;",
-                &[JValue::Object(classes.app.as_obj())],
-            )
-            .map_err(|err| Self::map_err(&mut env, err))?;
-        let obj = val
-            .l()
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
-        if obj.is_null() {
+        let json = with_attached_local_frame(8, |env, classes| {
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            let val = env
+                .call_static_method(
+                    cls,
+                    "listAudioOutputsJson",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(classes.app.as_obj())],
+                )
+                .map_err(|err| Self::map_err(env, err))?;
+            let obj = val
+                .l()
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            if obj.is_null() {
+                return Ok(None);
+            }
+            let json = env
+                .get_string(&JString::from(obj))
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?
+                .to_string_lossy()
+                .into_owned();
+            Ok(Some(json))
+        })
+        .map_err(MediaEngineError::OperationFailed)??;
+        let Some(json) = json else {
             return Ok(Vec::new());
-        }
-        let json = env
-            .get_string(&JString::from(obj))
-            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?
-            .to_string_lossy()
-            .into_owned();
+        };
         serde_json::from_str(&json).map_err(|e| MediaEngineError::OperationFailed(e.to_string()))
     }
 }
@@ -974,11 +926,14 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeAttachActivity(
             let Ok(mut env) = vm.attach_current_thread() else {
                 return;
             };
-            if let Err(jni::errors::Error::JavaException) =
-                env.call_method(activity_ref.as_obj(), "requestRender", "()V", &[])
-            {
-                let _ = take_java_exception(&mut env);
-            }
+            let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                if let Err(jni::errors::Error::JavaException) =
+                    env.call_method(activity_ref.as_obj(), "requestRender", "()V", &[])
+                {
+                    let _ = take_java_exception(env);
+                }
+                Ok(())
+            });
         });
         UI_SESSION.with(|cell| {
             let mut slot = cell.borrow_mut();
