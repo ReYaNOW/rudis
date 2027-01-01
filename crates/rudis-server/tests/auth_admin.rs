@@ -49,13 +49,14 @@ async fn wait_for_lock_waiter(pool: &PgPool, query_substring: &str) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let active: Vec<(
+    type PgActivityRow = (
         i32,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-    )> = sqlx::query_as(
+    );
+    let active: Vec<PgActivityRow> = sqlx::query_as(
         "SELECT pid, state, wait_event_type, wait_event, query \
              FROM pg_stat_activity \
              WHERE datname = current_database() AND pid <> pg_backend_pid()",
