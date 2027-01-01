@@ -1777,6 +1777,12 @@ async fn e2e_auto_update_core_to_server(pool: PgPool) {
         )
         .await;
 
+    let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !installer.restart_notified.load(Ordering::SeqCst)
+        && tokio::time::Instant::now() < notify_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(installer.restart_notified.load(Ordering::SeqCst));
     assert_eq!(
         installer

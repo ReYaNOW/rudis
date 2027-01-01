@@ -121,49 +121,93 @@ fn make_macho_fat64_be(cputypes: &[u32]) -> Vec<u8> {
 
 #[cfg(any(unix, windows))]
 #[test]
+#[ignore]
+fn detached_stdin_eof_helper() {
+    use std::io::{BufRead, Read};
+
+    let Some(ready_path) = std::env::var_os("RUDIS_TEST_UPDATER_DETACHED_READY_PATH") else {
+        return;
+    };
+    let Some(out_path) = std::env::var_os("RUDIS_TEST_UPDATER_DETACHED_OUT_PATH") else {
+        return;
+    };
+    let ready_path = PathBuf::from(ready_path);
+    let out_path = PathBuf::from(out_path);
+
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .expect("read marker line from detached child stdin");
+
+    let ready_tmp = ready_path.with_extension("txt.tmp");
+    fs::write(&ready_tmp, b"ready").expect("write ready tmp file");
+    fs::rename(&ready_tmp, &ready_path).expect("publish ready file");
+
+    let mut rest = String::new();
+    reader
+        .read_to_string(&mut rest)
+        .expect("read detached child stdin until EOF");
+
+    let out_tmp = out_path.with_extension("txt.tmp");
+    fs::write(&out_tmp, format!("{first_line}{rest}")).expect("write out tmp file");
+    fs::rename(&out_tmp, &out_path).expect("publish out file");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn spawn_detached_with_stdin_receives_pipe_eof() {
     let tmp = TempDirGuard::new("rudis-detached-eof");
-    let marker = tmp.path().join("eof-received");
-    let (read_end, write_end) = std::io::pipe().expect("create anonymous pipe");
+    let ready_file = tmp.path().join("ready.txt");
+    let out_file = tmp.path().join("out.txt");
+    let out_tmp_file = tmp.path().join("out.txt.tmp");
+    let (read_end, mut write_end) = std::io::pipe().expect("create anonymous pipe");
 
-    #[cfg(unix)]
-    let mut command = {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(r#"cat >/dev/null && printf done > "$1""#)
-            .arg("rudis-detached-test")
-            .arg(&marker);
-        command
-    };
-
-    #[cfg(windows)]
-    let mut command = {
-        let script = concat!(
-            "@echo off\r\n",
-            "findstr \".\" > nul\r\n",
-            "echo done> eof-received.tmp\r\n",
-            "move /Y eof-received.tmp eof-received >nul\r\n",
-        );
-        fs::write(tmp.path().join("helper.cmd"), script).expect("write helper.cmd");
-        let mut command = Command::new("cmd.exe");
-        command.current_dir(tmp.path()).args(["/C", "helper.cmd"]);
-        command
-    };
+    let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+    command
+        .args(["--exact", "detached_stdin_eof_helper", "--ignored"])
+        .env("RUDIS_TEST_UPDATER_DETACHED_READY_PATH", &ready_file)
+        .env("RUDIS_TEST_UPDATER_DETACHED_OUT_PATH", &out_file);
 
     let pid =
         spawn_detached_with_stdin(&mut command, Stdio::from(read_end)).expect("spawn detached");
     assert_ne!(pid, 0);
 
+    write_end
+        .write_all(b"done\n")
+        .expect("write marker to detached child stdin");
+    write_end.flush().expect("flush pipe write end");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        ready_file.exists(),
+        "detached child did not signal readiness after reading stdin marker"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !out_file.exists(),
+        "detached child should keep waiting until stdin pipe reaches EOF"
+    );
+
     // Closing the write end delivers EOF to the detached child's stdin.
     drop(write_end);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(15));
+    let out_deadline = Instant::now() + Duration::from_secs(20);
+    while !out_file.exists() && Instant::now() < out_deadline {
+        std::thread::sleep(Duration::from_millis(25));
     }
+    assert!(
+        out_file.exists(),
+        "detached child did not finish after stdin EOF (tmp exists: {})",
+        out_tmp_file.exists()
+    );
     assert_eq!(
-        fs::read_to_string(&marker)
+        fs::read_to_string(&out_file)
             .expect("marker written after EOF")
             .trim(),
         "done"
