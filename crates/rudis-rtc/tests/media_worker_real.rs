@@ -587,12 +587,29 @@ fn device_enumeration_graceful_and_dormant_without_hardware() {
 
 #[tokio::test]
 async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device() {
+    use tokio::io::AsyncWriteExt;
+
+    // Bind a local listener that immediately rejects the HTTP/WS upgrade with 503 so LiveKit
+    // fails fast (<10ms) on Windows/macOS/Linux instead of waiting for OS TCP SYN retries on :1.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local rejecting listener");
+    let reject_addr = listener.local_addr().expect("listener local_addr");
+    let reject_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
     let engine = LiveKitMediaEngine::with_worker_binary(PathBuf::from(WORKER_BIN));
     let mut rx = engine.subscribe_events();
 
     engine
         .join_room(JoinParams {
-            url: "ws://127.0.0.1:1".to_string(),
+            url: format!("ws://{reject_addr}"),
             token: "test-token".to_string(),
             local_user_id: Uuid::new_v4(),
             with_video: false,
@@ -659,4 +676,5 @@ async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device
         .await
         .expect("leave_room shuts down real worker");
     assert!(!engine.is_worker_running());
+    reject_task.abort();
 }
