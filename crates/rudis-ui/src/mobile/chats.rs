@@ -187,6 +187,7 @@ pub struct ChatsRenderArgs<'a> {
     pub stack: &'a ScreenStack,
     pub ime_texts: &'a HashMap<ImeFieldId, String>,
     pub focused_field: Option<ImeFieldId>,
+    pub native_ime_overlay: bool,
     pub insets: MobileInsets,
     pub viewport_px: (u32, u32),
     pub scale: f32,
@@ -198,6 +199,7 @@ struct DrawEnv<'a> {
     icons: &'a mut IconRasterizer,
     avatars: &'a mut AvatarTextureCache,
     snapshot: &'a AppStateSnapshot,
+    native_ime_overlay: bool,
     s: f32,
 }
 
@@ -269,6 +271,9 @@ impl DrawEnv<'_> {
             palette::BORDER
         };
         self.outlined(r, 10.0, fill, border);
+        if self.native_ime_overlay {
+            return;
+        }
         let (shown, col) = if val.is_empty() {
             (ph, palette::TEXT_MUTED)
         } else {
@@ -551,6 +556,7 @@ impl MobileChatsScreen {
             icons: args.icons,
             avatars: args.avatars,
             snapshot: args.snapshot,
+            native_ime_overlay: args.native_ime_overlay,
             s,
         };
         env.fill(Rect::new(0.0, 0.0, vw, vh), 0.0, palette::BG);

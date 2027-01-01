@@ -34,6 +34,7 @@ pub(super) struct SheetDrawArgs<'a> {
     pub(super) chat_id: Uuid,
     pub(super) ime_texts: &'a HashMap<ImeFieldId, String>,
     pub(super) focused: Option<ImeFieldId>,
+    pub(super) native_ime_overlay: bool,
     pub(super) insets: MobileInsets,
     pub(super) vp: (f32, f32),
     pub(super) drag_dp: f32,
@@ -167,11 +168,14 @@ impl MobileChatScreen {
                 draw_input_box(
                     args.list,
                     args.text,
-                    sq,
-                    query,
-                    "Поиск по чату...",
-                    args.focused == Some(ImeFieldId::SheetChatSearch),
-                    s,
+                    ChatSheetInputArgs {
+                        rect: sq,
+                        value: query,
+                        placeholder: "Поиск по чату...",
+                        focused: args.focused == Some(ImeFieldId::SheetChatSearch),
+                        native_ime_overlay: args.native_ime_overlay,
+                        scale: s,
+                    },
                 );
                 self.layout.sheet_search_rect = Some(sq);
                 self.sheet_hits
@@ -316,26 +320,31 @@ impl MobileChatScreen {
     }
 }
 
-fn draw_input_box(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
+struct ChatSheetInputArgs<'a> {
     rect: Rect,
-    value: &str,
-    placeholder: &str,
+    value: &'a str,
+    placeholder: &'a str,
     focused: bool,
-    s: f32,
-) {
+    native_ime_overlay: bool,
+    scale: f32,
+}
+
+fn draw_input_box(list: &mut DrawList, ts: &mut TextSystem, args: ChatSheetInputArgs<'_>) {
+    let rect = args.rect;
     list.rounded_rect(rect, [10.0; 4], palette::BG);
-    let border = if focused {
+    let border = if args.focused {
         palette::ACCENT_FOCUS
     } else {
         palette::BORDER
     };
     list.rounded_rect_border(rect, [10.0; 4], 1.0, border);
-    let (shown, color) = if value.is_empty() {
-        (placeholder, palette::TEXT_MUTED)
+    if args.native_ime_overlay {
+        return;
+    }
+    let (shown, color) = if args.value.is_empty() {
+        (args.placeholder, palette::TEXT_MUTED)
     } else {
-        (value, palette::TEXT)
+        (args.value, palette::TEXT)
     };
     draw_left_text(
         list,
@@ -344,7 +353,7 @@ fn draw_input_box(
         shown,
         14.0,
         color,
-        s,
+        args.scale,
     );
 }
 

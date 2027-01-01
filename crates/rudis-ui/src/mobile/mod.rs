@@ -329,6 +329,7 @@ pub struct MobileUi {
     last_frame_time_nanos: u64,
     fullscreen_live: bool,
     had_active_call: bool,
+    native_ime_overlay: bool,
     pending_commands: Vec<CoreCommand>,
     pending_shell_effects: Vec<ShellEffect>,
     ime_texts: HashMap<ImeFieldId, String>,
@@ -368,6 +369,7 @@ impl MobileUi {
             last_frame_time_nanos: 0,
             fullscreen_live: false,
             had_active_call: false,
+            native_ime_overlay: false,
             pending_commands: Vec::new(),
             pending_shell_effects: Vec::new(),
             ime_texts: HashMap::new(),
@@ -407,6 +409,15 @@ impl MobileUi {
     #[must_use]
     pub fn insets(&self) -> MobileInsets {
         self.insets
+    }
+
+    #[must_use]
+    pub const fn native_ime_overlay(&self) -> bool {
+        self.native_ime_overlay
+    }
+
+    pub fn set_native_ime_overlay(&mut self, enabled: bool) {
+        self.native_ime_overlay = enabled;
     }
 
     #[must_use]
@@ -1281,6 +1292,7 @@ impl MobileUi {
                     snapshot: ctx.snapshot,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
+                    native_ime_overlay: self.native_ime_overlay,
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,
@@ -1296,6 +1308,7 @@ impl MobileUi {
                     stack: &self.stack,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
+                    native_ime_overlay: self.native_ime_overlay,
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,
@@ -1330,6 +1343,7 @@ impl MobileUi {
                     chat_id,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
+                    native_ime_overlay: self.native_ime_overlay,
                     bottom_reserved_px,
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
@@ -1352,6 +1366,7 @@ impl MobileUi {
                         panel_rect_px: pr,
                         search_text: &q,
                         focused_field: self.ime.focused_field(),
+                        native_ime_overlay: self.native_ime_overlay,
                         scale,
                     });
                     self.pending_commands.extend(picker_cmds);
@@ -1382,6 +1397,7 @@ impl MobileUi {
                     snapshot: ctx.snapshot,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
+                    native_ime_overlay: self.native_ime_overlay,
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,

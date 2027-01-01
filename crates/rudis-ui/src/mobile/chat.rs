@@ -178,6 +178,7 @@ pub(crate) struct ChatRenderArgs<'a> {
     pub chat_id: Uuid,
     pub ime_texts: &'a HashMap<ImeFieldId, String>,
     pub focused_field: Option<ImeFieldId>,
+    pub native_ime_overlay: bool,
     pub bottom_reserved_px: i32,
     pub insets: MobileInsets,
     pub viewport_px: (u32, u32),
@@ -767,6 +768,7 @@ impl MobileChatScreen {
                 chat_id: args.chat_id,
                 ime_texts: args.ime_texts,
                 focused: args.focused_field,
+                native_ime_overlay: args.native_ime_overlay,
                 insets: args.insets,
                 vp: (vw, vh),
                 drag_dp: (drag_offset_px / s).round(),
@@ -1051,18 +1053,20 @@ impl MobileChatScreen {
         self.hits
             .push((NODE_PICKER_TOGGLE, picker_r, ChatHitAction::TogglePicker));
 
-        let text_r = Rect::new(
-            input_r.x + 12.0,
-            input_r.y,
-            (picker_r.x - input_r.x - 16.0).max(40.0),
-            input_r.h,
-        );
-        let (shown, color) = if text.is_empty() {
-            ("Сообщение...", palette::TEXT_MUTED)
-        } else {
-            (text, palette::TEXT)
-        };
-        draw_left_text(list, ts, text_r, shown, 14.5, color, s);
+        if !args.native_ime_overlay {
+            let text_r = Rect::new(
+                input_r.x + 12.0,
+                input_r.y,
+                (picker_r.x - input_r.x - 16.0).max(40.0),
+                input_r.h,
+            );
+            let (shown, color) = if text.is_empty() {
+                ("Сообщение...", palette::TEXT_MUTED)
+            } else {
+                (text, palette::TEXT)
+            };
+            draw_left_text(list, ts, text_r, shown, 14.5, color, s);
+        }
         let input_tap_r = Rect::new(
             input_r.x,
             input_r.y,

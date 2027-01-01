@@ -143,7 +143,12 @@ internal class Fields(
         val inputTypeKey = spec.optString("input_type", "text")
         if (slot.lastInputTypeKey != inputTypeKey) {
             slot.lastInputTypeKey = inputTypeKey
-            applyInputType(view, inputTypeKey, multiline)
+            slot.setting = true
+            try {
+                applyInputType(view, inputTypeKey, multiline)
+            } finally {
+                slot.setting = false
+            }
         }
 
         val autofillKey = spec.optString("autofill_hint", "none")
@@ -253,7 +258,7 @@ internal class Fields(
             setTextSize(TypedValue.COMPLEX_UNIT_PX, DEFAULT_TEXT_SIZE_SP * density)
             setTextColor(TEXT_COLOR)
             setHintTextColor(HINT_COLOR)
-            val padX = (10f * density).roundToInt()
+            val padX = (12f * density).roundToInt()
             val padY = (8f * density).roundToInt()
             setPadding(padX, padY, padX, padY)
             isFocusableInTouchMode = true
@@ -318,9 +323,15 @@ internal class Fields(
             }
         }
         if (view.inputType != type) {
+            val selStart = view.selectionStart
+            val selEnd = view.selectionEnd
             view.inputType = type
             // Changing inputType to password can reset typeface to monospace; restore Inter.
             view.typeface = regularFont
+            val len = view.text?.length ?: 0
+            if (selStart in 0..len && selEnd in 0..len) {
+                view.setSelection(selStart, selEnd)
+            }
         }
         view.gravity = (if (multiline) Gravity.TOP else Gravity.CENTER_VERTICAL) or Gravity.START
         if (multiline) {

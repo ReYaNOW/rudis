@@ -350,13 +350,15 @@ impl<E: Executor> UiSession<E> {
         surface_backend: Box<dyn SurfaceBackend>,
         text: TextSystem,
     ) -> Self {
+        let mut mobile_ui = MobileUi::new();
+        mobile_ui.set_native_ime_overlay(true);
         Self {
             activity_gen: 0,
             waker,
             surface_backend,
             executor: None,
             text,
-            mobile_ui: MobileUi::new(),
+            mobile_ui,
             avatars: AvatarTextureCache::new(),
             videos: VideoTexturePool::new(),
             draw_list: DrawList::new(),

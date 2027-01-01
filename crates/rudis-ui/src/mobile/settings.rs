@@ -125,6 +125,7 @@ pub(crate) struct SettingsRenderArgs<'a> {
     pub snapshot: &'a AppStateSnapshot,
     pub ime_texts: &'a HashMap<ImeFieldId, String>,
     pub focused_field: Option<ImeFieldId>,
+    pub native_ime_overlay: bool,
     pub insets: MobileInsets,
     pub viewport_px: (u32, u32),
     pub scale: f32,
@@ -247,7 +248,7 @@ impl MobileSettingsScreen {
                     .get(&ImeFieldId::SettingsUpgradePassword)
                     .cloned()
                     .unwrap_or_default(),
-                placeholder: "Пароль".to_owned(),
+                placeholder: "Пароль (от 8 символов)".to_owned(),
                 input_type: ImeInputType::Password,
                 autofill_hint: AutofillHint::NewPassword,
                 focused: focused == Some(ImeFieldId::SettingsUpgradePassword),
@@ -748,11 +749,14 @@ impl MobileSettingsScreen {
         draw_upgrade_input(
             args.list,
             args.text,
-            user_r,
-            user_val,
-            "Логин",
-            user_focused,
-            s,
+            UpgradeInputArgs {
+                rect: user_r,
+                value: user_val,
+                placeholder: "Логин",
+                focused: user_focused,
+                native_ime_overlay: args.native_ime_overlay,
+                scale: s,
+            },
         );
         self.layout.guest_upgrade_username_rect = Some(user_r);
         self.hits.push((
@@ -777,11 +781,14 @@ impl MobileSettingsScreen {
         draw_upgrade_input(
             args.list,
             args.text,
-            pass_r,
-            &pass_masked,
-            "Пароль (от 8 символов)",
-            pass_focused,
-            s,
+            UpgradeInputArgs {
+                rect: pass_r,
+                value: &pass_masked,
+                placeholder: "Пароль (от 8 символов)",
+                focused: pass_focused,
+                native_ime_overlay: args.native_ime_overlay,
+                scale: s,
+            },
         );
         self.layout.guest_upgrade_password_rect = Some(pass_r);
         self.hits.push((
@@ -1281,26 +1288,31 @@ fn draw_toggle_row(
     list.rounded_rect(knob, [10.0; 4], palette::TEXT);
 }
 
-fn draw_upgrade_input(
-    list: &mut DrawList,
-    text: &mut TextSystem,
+struct UpgradeInputArgs<'a> {
     rect: Rect,
-    value: &str,
-    placeholder: &str,
+    value: &'a str,
+    placeholder: &'a str,
     focused: bool,
-    s: f32,
-) {
+    native_ime_overlay: bool,
+    scale: f32,
+}
+
+fn draw_upgrade_input(list: &mut DrawList, text: &mut TextSystem, args: UpgradeInputArgs<'_>) {
+    let rect = args.rect;
     list.rounded_rect(rect, [10.0; 4], palette::BG);
-    let border = if focused {
+    let border = if args.focused {
         palette::ACCENT
     } else {
         palette::BORDER
     };
     list.rounded_rect_border(rect, [10.0; 4], 1.0, border);
-    let (display, color) = if value.is_empty() {
-        (placeholder, palette::TEXT_MUTED)
+    if args.native_ime_overlay {
+        return;
+    }
+    let (display, color) = if args.value.is_empty() {
+        (args.placeholder, palette::TEXT_MUTED)
     } else {
-        (value, palette::TEXT)
+        (args.value, palette::TEXT)
     };
     draw_left_text(
         list,
@@ -1308,7 +1320,7 @@ fn draw_upgrade_input(
         Rect::new(rect.x + 12.0, rect.y, (rect.w - 24.0).max(40.0), rect.h),
         display,
         TextStyle::sans(14.0, color),
-        s,
+        args.scale,
     );
 }
 

@@ -145,6 +145,7 @@ pub(crate) struct PickerRenderArgs<'a> {
     pub panel_rect_px: Rect,
     pub search_text: &'a str,
     pub focused_field: Option<ImeFieldId>,
+    pub native_ime_overlay: bool,
     pub scale: f32,
 }
 
@@ -530,11 +531,14 @@ impl MobilePicker {
         draw_search_box(
             draw_ctx.list,
             draw_ctx.text,
-            search_rect,
-            args.search_text,
-            search_placeholder,
-            args.focused_field == Some(ImeFieldId::PickerSearch),
-            s,
+            SearchBoxArgs {
+                rect: search_rect,
+                value: args.search_text,
+                placeholder: search_placeholder,
+                focused: args.focused_field == Some(ImeFieldId::PickerSearch),
+                native_ime_overlay: args.native_ime_overlay,
+                scale: s,
+            },
         );
         self.hits
             .push((NODE_SEARCH_FIELD, search_rect, PickerHitAction::FocusSearch));
@@ -1104,29 +1108,34 @@ fn draw_gif_card(
     draw_centered_text(ctx.list, ctx.text, star_r, glyph, 13.0, color, s);
 }
 
-fn draw_search_box(
-    list: &mut DrawList,
-    ts: &mut TextSystem,
+struct SearchBoxArgs<'a> {
     rect: Rect,
-    value: &str,
-    placeholder: &str,
+    value: &'a str,
+    placeholder: &'a str,
     focused: bool,
-    s: f32,
-) {
+    native_ime_overlay: bool,
+    scale: f32,
+}
+
+fn draw_search_box(list: &mut DrawList, ts: &mut TextSystem, args: SearchBoxArgs<'_>) {
+    let rect = args.rect;
     list.rounded_rect(rect, [10.0; 4], palette::BG);
-    let border = if focused {
+    let border = if args.focused {
         palette::ACCENT_FOCUS
     } else {
         palette::BORDER
     };
     list.rounded_rect_border(rect, [10.0; 4], 1.0, border);
-    let (shown, color) = if value.is_empty() {
-        (placeholder, palette::TEXT_MUTED)
+    if args.native_ime_overlay {
+        return;
+    }
+    let (shown, color) = if args.value.is_empty() {
+        (args.placeholder, palette::TEXT_MUTED)
     } else {
-        (value, palette::TEXT)
+        (args.value, palette::TEXT)
     };
     let text_r = Rect::new(rect.x + 12.0, rect.y, (rect.w - 24.0).max(20.0), rect.h);
-    draw_left_text(list, ts, text_r, shown, 13.5, color, s);
+    draw_left_text(list, ts, text_r, shown, 13.5, color, args.scale);
 }
 
 fn draw_centered_text(

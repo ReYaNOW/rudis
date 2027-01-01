@@ -96,6 +96,7 @@ pub struct AuthRenderArgs<'a> {
     pub snapshot: &'a AppStateSnapshot,
     pub ime_texts: &'a HashMap<ImeFieldId, String>,
     pub focused_field: Option<ImeFieldId>,
+    pub native_ime_overlay: bool,
     pub insets: MobileInsets,
     pub viewport_px: (u32, u32),
     pub scale: f32,
@@ -105,6 +106,7 @@ struct AuthBlockCtx<'a> {
     snapshot: &'a AppStateSnapshot,
     ime_texts: &'a HashMap<ImeFieldId, String>,
     focused_field: Option<ImeFieldId>,
+    native_ime_overlay: bool,
     x: f32,
     w: f32,
     s: f32,
@@ -118,6 +120,7 @@ pub struct MobileAuthScreen {
     probe_in_flight: bool,
     last_probed_url: Option<String>,
     user_edited_server_url: bool,
+    submit_attempted: bool,
     password_visible: bool,
     scroll_y_px: f32,
     content_height_px: f32,
@@ -144,6 +147,7 @@ impl MobileAuthScreen {
             probe_in_flight: false,
             last_probed_url: None,
             user_edited_server_url: false,
+            submit_attempted: false,
             password_visible: false,
             scroll_y_px: 0.0,
             content_height_px: 0.0,
@@ -165,6 +169,7 @@ impl MobileAuthScreen {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.local_error = None;
+            self.submit_attempted = false;
             self.scroll_y_px = 0.0;
         }
     }
@@ -196,21 +201,31 @@ impl MobileAuthScreen {
     }
 
     /// Computes live `/server/info` probe status from the current server URL and snapshot.
+    ///
+    /// Returns `None` when the URL field is empty and the user has not attempted to submit
+    /// yet, so an empty start screen does not show a red `Неверный URL` error.
     #[must_use]
-    pub fn probe_status(&self, server_url: &str, snapshot: &AppStateSnapshot) -> ServerProbeStatus {
+    pub fn probe_status(
+        &self,
+        server_url: &str,
+        snapshot: &AppStateSnapshot,
+    ) -> Option<ServerProbeStatus> {
+        if server_url.trim().is_empty() && !self.submit_attempted {
+            return None;
+        }
         if normalize_server_url(server_url).is_none() {
-            return ServerProbeStatus::InvalidUrl;
+            return Some(ServerProbeStatus::InvalidUrl);
         }
         if self.probe_in_flight {
-            return ServerProbeStatus::Checking;
+            return Some(ServerProbeStatus::Checking);
         }
         if snapshot.server_info.is_some() {
-            return ServerProbeStatus::Available;
+            return Some(ServerProbeStatus::Available);
         }
         if snapshot.auth_error.is_some() {
-            return ServerProbeStatus::Unavailable;
+            return Some(ServerProbeStatus::Unavailable);
         }
-        ServerProbeStatus::Checking
+        Some(ServerProbeStatus::Checking)
     }
 
     /// Synchronizes cached server/update metadata from the latest snapshot and
@@ -264,6 +279,7 @@ impl MobileAuthScreen {
     /// when the normalized URL changes.
     pub fn on_server_url_edited(&mut self, raw_url: &str) -> Option<CoreCommand> {
         self.user_edited_server_url = true;
+        self.submit_attempted = false;
         self.local_error = None;
         if let Some(norm) = normalize_server_url(raw_url) {
             if self.last_probed_url.as_deref() != Some(norm.as_str()) {
@@ -280,6 +296,7 @@ impl MobileAuthScreen {
 
     pub fn clear_sensitive_fields(&mut self) {
         self.local_error = None;
+        self.submit_attempted = false;
         self.password_visible = false;
         self.probe_in_flight = false;
     }
@@ -410,6 +427,7 @@ impl MobileAuthScreen {
             self.local_error = Some("Требуется обновление приложения".to_owned());
             return None;
         }
+        self.submit_attempted = true;
         let get = |id: ImeFieldId| -> &str { ime_texts.get(&id).map(String::as_str).unwrap_or("") };
         let Some(server_url) = normalize_server_url(get(ImeFieldId::AuthServerUrl)) else {
             self.local_error =
@@ -512,6 +530,7 @@ impl MobileAuthScreen {
             snapshot: args.snapshot,
             ime_texts: args.ime_texts,
             focused_field: args.focused_field,
+            native_ime_overlay: args.native_ime_overlay,
             x: pad,
             w: content_w,
             s,
@@ -680,6 +699,7 @@ impl MobileAuthScreen {
                 placeholder: "https://rudis.example.com",
                 masked: false,
                 focused: bctx.focused_field == Some(ImeFieldId::AuthServerUrl),
+                native_ime_overlay: bctx.native_ime_overlay,
                 right_inset: 0.0,
                 scale: bctx.s,
             },
@@ -688,24 +708,28 @@ impl MobileAuthScreen {
         self.hits.push((NODE_FIELD_SERVER, rect));
 
         let status = self.probe_status(server_url, bctx.snapshot);
-        self.layout.probe_status = Some(status);
-        let status_color = match status {
-            ServerProbeStatus::Available => palette::SUCCESS,
-            ServerProbeStatus::Checking => palette::TEXT_MUTED,
-            ServerProbeStatus::Unavailable | ServerProbeStatus::InvalidUrl => palette::ERROR,
-        };
-        let status_y = rect.bottom() + 8.0;
-        let mut st = Paragraph::new(Wrap::Words);
-        st.push(status.label(), TextStyle::sans(12.5, status_color));
-        st.layout(text, bctx.w, bctx.s);
-        text.draw_paragraph(
-            list,
-            &st,
-            round_px(bctx.x, bctx.s) / bctx.s,
-            round_px(status_y, bctx.s) / bctx.s,
-        );
+        self.layout.probe_status = status;
+        if let Some(status) = status {
+            let status_color = match status {
+                ServerProbeStatus::Available => palette::SUCCESS,
+                ServerProbeStatus::Checking => palette::TEXT_MUTED,
+                ServerProbeStatus::Unavailable | ServerProbeStatus::InvalidUrl => palette::ERROR,
+            };
+            let status_y = rect.bottom() + 8.0;
+            let mut st = Paragraph::new(Wrap::Words);
+            st.push(status.label(), TextStyle::sans(12.5, status_color));
+            st.layout(text, bctx.w, bctx.s);
+            text.draw_paragraph(
+                list,
+                &st,
+                round_px(bctx.x, bctx.s) / bctx.s,
+                round_px(status_y, bctx.s) / bctx.s,
+            );
 
-        (status_y + st.height_dp().ceil() + 16.0).round()
+            (status_y + st.height_dp().ceil() + 16.0).round()
+        } else {
+            (rect.bottom() + 16.0).round()
+        }
     }
 
     fn draw_tabs(
@@ -790,6 +814,7 @@ impl MobileAuthScreen {
                     placeholder: "Как к вам обращаться",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthDisplayName),
+                    native_ime_overlay: bctx.native_ime_overlay,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -812,6 +837,7 @@ impl MobileAuthScreen {
                     placeholder: "Ваш логин",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthUsername),
+                    native_ime_overlay: bctx.native_ime_overlay,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -832,6 +858,7 @@ impl MobileAuthScreen {
                     placeholder: "Пароль",
                     masked: !self.password_visible,
                     focused: focused_field == Some(ImeFieldId::AuthPassword),
+                    native_ime_overlay: bctx.native_ime_overlay,
                     right_inset: 78.0,
                     scale: s,
                 },
@@ -886,6 +913,7 @@ impl MobileAuthScreen {
                     placeholder: "Например, HOME-2026",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthInviteCode),
+                    native_ime_overlay: bctx.native_ime_overlay,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -1010,7 +1038,7 @@ impl MobileAuthScreen {
                 layer: ImeLayer::Screen(ScreenId::Auth),
                 rect_px: to_px(self.layout.server_url_rect),
                 text: get(ImeFieldId::AuthServerUrl).to_owned(),
-                placeholder: "Адрес сервера".to_owned(),
+                placeholder: "https://rudis.example.com".to_owned(),
                 input_type: ImeInputType::Url,
                 autofill_hint: AutofillHint::None,
                 focused: focused == Some(ImeFieldId::AuthServerUrl),
@@ -1026,7 +1054,7 @@ impl MobileAuthScreen {
                 layer: ImeLayer::Screen(ScreenId::Auth),
                 rect_px: to_px(name_rect),
                 text: get(ImeFieldId::AuthDisplayName).to_owned(),
-                placeholder: "Имя".to_owned(),
+                placeholder: "Как к вам обращаться".to_owned(),
                 input_type: ImeInputType::Text,
                 autofill_hint: AutofillHint::None,
                 focused: focused == Some(ImeFieldId::AuthDisplayName),
@@ -1044,7 +1072,7 @@ impl MobileAuthScreen {
                 layer: ImeLayer::Screen(ScreenId::Auth),
                 rect_px: to_px(invite_rect),
                 text: get(ImeFieldId::AuthInviteCode).to_owned(),
-                placeholder: "Код-приглашение".to_owned(),
+                placeholder: "Например, HOME-2026".to_owned(),
                 input_type: ImeInputType::Text,
                 autofill_hint: AutofillHint::None,
                 focused: focused == Some(ImeFieldId::AuthInviteCode),
@@ -1067,6 +1095,7 @@ struct FieldDrawArgs<'a> {
     placeholder: &'a str,
     masked: bool,
     focused: bool,
+    native_ime_overlay: bool,
     right_inset: f32,
     scale: f32,
 }
@@ -1090,6 +1119,10 @@ fn draw_labeled_field(list: &mut DrawList, text: &mut TextSystem, args: FieldDra
         palette::BORDER
     };
     list.rounded_rect_border(box_rect, [10.0; 4], 1.0, border);
+
+    if args.native_ime_overlay {
+        return box_rect;
+    }
 
     let display_text = if args.value.is_empty() {
         args.placeholder.to_owned()
@@ -1332,18 +1365,19 @@ mod tests {
             ..AppStateSnapshot::default()
         };
 
-        // Empty / whitespace server URL -> InvalidUrl & no command.
+        // Empty / whitespace server URL -> no red error before submit, then InvalidUrl & no command on submit.
         ui.on_ime_text(ImeFieldId::AuthServerUrl, "   ".to_owned());
         let _ = run_frame(&mut ui, &snapshot);
-        assert_eq!(
-            ui.auth().layout().probe_status,
-            Some(ServerProbeStatus::InvalidUrl)
-        );
+        assert_eq!(ui.auth().layout().probe_status, None);
         let submit_rect = ui.auth().layout().submit_button_rect;
         tap_dp_center(&mut ui, submit_rect, 2.0, 20_000_000);
         let out = run_frame(&mut ui, &snapshot);
         assert!(out.commands.is_empty());
         assert!(ui.auth().local_error().is_some());
+        assert_eq!(
+            ui.auth().layout().probe_status,
+            Some(ServerProbeStatus::InvalidUrl)
+        );
 
         // Valid URL, whitespace username -> rejected.
         ui.on_ime_text(
@@ -1441,5 +1475,197 @@ mod tests {
             .find(|f| f.id == ImeFieldId::AuthPassword)
             .expect("AuthPassword IME field must remain exported");
         assert_eq!(pass_masked.input_type, ImeInputType::Password);
+    }
+
+    fn count_glyph_quads_inside(list: &DrawList, rect_px: Rect) -> usize {
+        let glyph_kind = rudis_draw::QuadKind::Glyph as u32 as f32;
+        list.quads()
+            .iter()
+            .filter(|q| {
+                (q.params[0] - glyph_kind).abs() < 0.5 && {
+                    let cx = q.rect[0] + q.rect[2] * 0.5;
+                    let cy = q.rect[1] + q.rect[3] * 0.5;
+                    cx >= rect_px.x
+                        && cx <= rect_px.x + rect_px.w
+                        && cy >= rect_px.y
+                        && cy <= rect_px.y + rect_px.h
+                }
+            })
+            .count()
+    }
+
+    fn run_frame_with_list(
+        ui: &mut MobileUi,
+        snapshot: &AppStateSnapshot,
+    ) -> (crate::mobile::MobileOutput, DrawList) {
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+        let out = ui.frame(MobileFrameCtx {
+            snapshot,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (824, 1830),
+            scale: 2.0,
+            frame_time_nanos: 10_000_000,
+        });
+        (out, list)
+    }
+
+    #[test]
+    fn test_auth_no_invalid_url_error_on_empty_start() {
+        let mut screen = MobileAuthScreen::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            ..AppStateSnapshot::default()
+        };
+        let mut ime_texts = HashMap::new();
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+
+        // Clean empty start: no red "Неверный URL" probe status.
+        list.begin(824, 1830, 2.0, None);
+        screen.render(AuthRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            snapshot: &snapshot,
+            ime_texts: &ime_texts,
+            focused_field: None,
+            native_ime_overlay: false,
+            insets: MobileInsets::default(),
+            viewport_px: (824, 1830),
+            scale: 2.0,
+        });
+        assert_eq!(screen.layout().probe_status, None);
+
+        // Non-empty invalid URL -> InvalidUrl immediately.
+        ime_texts.insert(ImeFieldId::AuthServerUrl, "not-a-url".to_owned());
+        let _ = screen.on_server_url_edited("not-a-url");
+        list.begin(824, 1830, 2.0, None);
+        screen.render(AuthRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            snapshot: &snapshot,
+            ime_texts: &ime_texts,
+            focused_field: None,
+            native_ime_overlay: false,
+            insets: MobileInsets::default(),
+            viewport_px: (824, 1830),
+            scale: 2.0,
+        });
+        assert_eq!(
+            screen.layout().probe_status,
+            Some(ServerProbeStatus::InvalidUrl)
+        );
+
+        // Cleared back to empty -> no red error until submit.
+        ime_texts.insert(ImeFieldId::AuthServerUrl, String::new());
+        let _ = screen.on_server_url_edited("");
+        list.begin(824, 1830, 2.0, None);
+        screen.render(AuthRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            snapshot: &snapshot,
+            ime_texts: &ime_texts,
+            focused_field: None,
+            native_ime_overlay: false,
+            insets: MobileInsets::default(),
+            viewport_px: (824, 1830),
+            scale: 2.0,
+        });
+        assert_eq!(screen.layout().probe_status, None);
+
+        // Tapping submit with empty URL -> InvalidUrl + local_error.
+        assert!(screen.validate_and_build_submit(&ime_texts).is_none());
+        assert!(screen.local_error().is_some());
+        list.begin(824, 1830, 2.0, None);
+        screen.render(AuthRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            snapshot: &snapshot,
+            ime_texts: &ime_texts,
+            focused_field: None,
+            native_ime_overlay: false,
+            insets: MobileInsets::default(),
+            viewport_px: (824, 1830),
+            scale: 2.0,
+        });
+        assert_eq!(
+            screen.layout().probe_status,
+            Some(ServerProbeStatus::InvalidUrl)
+        );
+    }
+
+    #[test]
+    fn test_native_ime_overlay_skips_field_text_draw() {
+        let mut ui = MobileUi::new();
+        assert!(!ui.native_ime_overlay(), "default must be false");
+
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            server_info: Some(server_info(false)),
+            ..AppStateSnapshot::default()
+        };
+        ui.auth_mut().set_tab(AuthTab::Login);
+        ui.on_ime_text(ImeFieldId::AuthUsername, "alice".to_owned());
+
+        // Default (native_ime_overlay = false): Rust draws field text & placeholders.
+        let (out_gl, list_gl) = run_frame_with_list(&mut ui, &snapshot);
+        assert_eq!(out_gl.ime_fields.len(), 3);
+        for field in &out_gl.ime_fields {
+            assert!(
+                count_glyph_quads_inside(&list_gl, field.rect_px) > 0,
+                "field {:?} must draw glyphs when native_ime_overlay=false",
+                field.id
+            );
+        }
+        assert_eq!(
+            out_gl
+                .ime_fields
+                .iter()
+                .find(|f| f.id == ImeFieldId::AuthServerUrl)
+                .map(|f| f.placeholder.as_str()),
+            Some("https://rudis.example.com")
+        );
+        assert_eq!(
+            out_gl
+                .ime_fields
+                .iter()
+                .find(|f| f.id == ImeFieldId::AuthUsername)
+                .map(|f| f.placeholder.as_str()),
+            Some("Ваш логин")
+        );
+
+        // With native_ime_overlay = true: Rust skips field value/placeholder glyphs,
+        // but still draws the "Показать" toggle button.
+        ui.set_native_ime_overlay(true);
+        let (out_native, list_native) = run_frame_with_list(&mut ui, &snapshot);
+        for field in &out_native.ime_fields {
+            assert_eq!(
+                count_glyph_quads_inside(&list_native, field.rect_px),
+                0,
+                "field {:?} must not draw glyphs when native_ime_overlay=true",
+                field.id
+            );
+        }
+        let eye_rect = ui
+            .auth()
+            .layout()
+            .password_toggle_rect
+            .expect("password toggle button rect must exist");
+        let eye_rect_px = Rect::new(
+            (eye_rect.x * 2.0).round(),
+            (eye_rect.y * 2.0).round(),
+            (eye_rect.w * 2.0).round(),
+            (eye_rect.h * 2.0).round(),
+        );
+        assert!(
+            count_glyph_quads_inside(&list_native, eye_rect_px) > 0,
+            "\"Показать\" toggle must still be drawn in Rust when native_ime_overlay=true"
+        );
     }
 }
