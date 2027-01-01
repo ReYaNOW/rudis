@@ -554,7 +554,13 @@ pub fn transcode_to_webp(
     target_max_dim: u32,
 ) -> Result<ProcessedImage, MediaError> {
     let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
-    let decoded = decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?;
+    let decoded = if fmt == ImageFormat::Gif {
+        let (frame, _) =
+            decode_gif_first_frame_straight(bytes, max_upload_dim, max_upload_pixels, false)?;
+        frame
+    } else {
+        decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?
+    };
 
     let (width, height, rgba) =
         if target_max_dim > 0 && (decoded.w > target_max_dim || decoded.h > target_max_dim) {

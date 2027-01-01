@@ -1,17 +1,18 @@
 #![cfg(feature = "worker")]
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rudis_core::traits::{
-    ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
-    ScreenSourceKind, VoiceMode,
+    MediaEngine, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
+    ScreenShareConfig, ScreenSourceKind, VoiceMode,
 };
 use rudis_platform::ManagedChild;
+use rudis_rtc::LiveKitMediaEngine;
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_SCREEN_ID, WorkerCommand, WorkerEvent, decode_json_line,
     encode_json_line,
@@ -28,12 +29,17 @@ struct RealWorkerHarness {
     lines_rx: mpsc::Receiver<String>,
     stdout_thread: Option<JoinHandle<()>>,
     app_root: PathBuf,
+    cleanup_app_root: bool,
 }
 
 impl RealWorkerHarness {
     fn spawn() -> Self {
         let app_root =
             std::env::temp_dir().join(format!("rudis-real-worker-root-{}", Uuid::new_v4()));
+        Self::spawn_with_app_root(app_root, true)
+    }
+
+    fn spawn_with_app_root(app_root: PathBuf, cleanup_app_root: bool) -> Self {
         std::fs::create_dir_all(&app_root).expect("create isolated RUDIS_APP_ROOT");
 
         let mut cmd = Command::new(WORKER_BIN);
@@ -68,6 +74,7 @@ impl RealWorkerHarness {
             lines_rx: rx,
             stdout_thread: Some(stdout_thread),
             app_root,
+            cleanup_app_root,
         }
     }
 
@@ -104,6 +111,23 @@ impl RealWorkerHarness {
         );
     }
 
+    fn terminate(&mut self, grace_period: Duration) {
+        self.child
+            .terminate(grace_period)
+            .expect("terminate rudis-media-worker");
+        let _ = self.stdin.take();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn assert_exited(&mut self) -> ExitStatus {
+        self.child
+            .try_wait()
+            .expect("try_wait on terminated rudis-media-worker")
+            .expect("expected rudis-media-worker to have exited")
+    }
+
     fn close_stdin(&mut self) {
         let _ = self.stdin.take();
     }
@@ -128,7 +152,28 @@ impl Drop for RealWorkerHarness {
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_dir_all(&self.app_root);
+        if self.cleanup_app_root {
+            let _ = std::fs::remove_dir_all(&self.app_root);
+        }
+    }
+}
+
+fn join_cmd_for_shm(shm_path: &Path) -> WorkerCommand {
+    WorkerCommand::Join {
+        url: "ws://127.0.0.1:1".to_string(),
+        token: "test-token".to_string(),
+        local_user_id: Uuid::new_v4(),
+        with_video: false,
+        audio_in: None,
+        audio_out: None,
+        camera: None,
+        shm_path: shm_path.to_string_lossy().into_owned(),
+        voice_mode: VoiceMode::default(),
+        mic_muted: false,
+        deafened: false,
+        input_gain: 1.0,
+        master_output_volume: 1.0,
+        ai_noise_suppression: true,
     }
 }
 
@@ -279,4 +324,263 @@ fn real_media_worker_stdin_eof_exits_cleanly() {
         status.success(),
         "expected clean exit code 0 on stdin EOF, got {status:?}"
     );
+}
+
+#[test]
+fn real_media_worker_kill_and_respawn_in_same_app_root() {
+    let app_root =
+        std::env::temp_dir().join(format!("rudis-real-worker-respawn-{}", Uuid::new_v4()));
+
+    let mut first = RealWorkerHarness::spawn_with_app_root(app_root.clone(), false);
+    assert_eq!(first.recv_event(EVENT_TIMEOUT), WorkerEvent::Ready);
+    first.assert_running();
+
+    // Terminate the live worker while stdin is still open to exercise process-tree kill.
+    first.terminate(Duration::from_secs(2));
+    let killed_status = first.assert_exited();
+    assert!(
+        !killed_status.success(),
+        "expected non-zero/signal exit status after terminate(), got {killed_status:?}"
+    );
+    drop(first);
+
+    // Respawning in the same RUDIS_APP_ROOT must emit Ready, handle commands, and exit cleanly.
+    let mut second = RealWorkerHarness::spawn_with_app_root(app_root, true);
+    assert_eq!(second.recv_event(EVENT_TIMEOUT), WorkerEvent::Ready);
+    second.assert_running();
+
+    let missing_shm =
+        std::env::temp_dir().join(format!("rudis-real-worker-respawn-{}.shm", Uuid::new_v4()));
+    second.send_cmd(&join_cmd_for_shm(&missing_shm));
+    match second.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("failed to open shm video ring"),
+                "unexpected respawned Join error: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error from respawned worker, got {other:?}"),
+    }
+    second.assert_running();
+
+    second.send_cmd(&WorkerCommand::Leave);
+    second.close_stdin();
+    let status = second.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "expected clean exit code 0 from respawned worker on Leave, got {status:?}"
+    );
+}
+
+#[test]
+fn real_media_worker_unknown_tag_burst_and_non_utf8_ipc_then_leave() {
+    let mut worker = RealWorkerHarness::spawn();
+    assert_eq!(worker.recv_event(EVENT_TIMEOUT), WorkerEvent::Ready);
+
+    // Valid JSON with wrong tag field (`type` instead of `cmd`).
+    worker.send_raw(b"{\"type\":\"UnknownFutureCmd\"}\n");
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("invalid IPC command"),
+                "unexpected unknown-tag error message: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error for unknown tag, got {other:?}"),
+    }
+    worker.assert_running();
+
+    // Valid JSON with unknown `cmd` variant.
+    worker.send_raw(b"{\"cmd\":\"unknown_future_cmd\"}\n");
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("invalid IPC command"),
+                "unexpected unknown-cmd error message: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error for unknown cmd variant, got {other:?}"),
+    }
+    worker.assert_running();
+
+    // Non-UTF-8 IPC line must emit WorkerEvent::Error without crashing.
+    worker.send_raw(b"\xff\xfe\n");
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("invalid IPC command"),
+                "unexpected non-utf8 error message: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error for non-utf8 line, got {other:?}"),
+    }
+    worker.assert_running();
+
+    // Burst IPC: two invalid lines written in a single write_all must emit two Error events.
+    worker.send_raw(b"{\"type\":\"UnknownFutureCmd\"}\n{\"cmd\":\"burst_second_unknown\"}\n");
+    for idx in 0..2 {
+        match worker.recv_event(EVENT_TIMEOUT) {
+            WorkerEvent::Error { message } => {
+                assert!(
+                    message.contains("invalid IPC command"),
+                    "unexpected burst error #{idx}: {message}"
+                );
+            }
+            other => panic!("expected burst WorkerEvent::Error #{idx}, got {other:?}"),
+        }
+    }
+    worker.assert_running();
+
+    // Burst IPC: valid pre-join command + invalid probe in one write_all.
+    let mut mixed_burst = encode_json_line(&WorkerCommand::SetMicMuted { muted: true })
+        .expect("encode SetMicMuted")
+        .into_bytes();
+    mixed_burst.extend_from_slice(b"{\"cmd\":\"post_burst_probe\"}\n");
+    worker.send_raw(&mixed_burst);
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("invalid IPC command"),
+                "unexpected mixed-burst probe error: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error for mixed-burst probe, got {other:?}"),
+    }
+    worker.assert_running();
+
+    // Burst IPC: two valid commands (SetDeafened + Leave) in one write_all.
+    let mut leave_burst = encode_json_line(&WorkerCommand::SetDeafened { deafened: false })
+        .expect("encode SetDeafened")
+        .into_bytes();
+    leave_burst.extend_from_slice(
+        encode_json_line(&WorkerCommand::Leave)
+            .expect("encode Leave")
+            .as_bytes(),
+    );
+    worker.send_raw(&leave_burst);
+    worker.close_stdin();
+
+    let status = worker.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "expected clean exit code 0 after burst Leave, got {status:?}"
+    );
+}
+
+#[test]
+fn real_media_worker_truncated_line_without_newline_before_eof() {
+    let mut worker = RealWorkerHarness::spawn();
+    assert_eq!(worker.recv_event(EVENT_TIMEOUT), WorkerEvent::Ready);
+
+    // Partial JSON line with no trailing '\n' followed immediately by stdin EOF.
+    worker.send_raw(b"{\"cmd\":\"set_mic_muted\"");
+    worker.close_stdin();
+
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::Error { message } => {
+            assert!(
+                message.contains("invalid IPC command"),
+                "unexpected truncated-line error message: {message}"
+            );
+        }
+        other => panic!("expected WorkerEvent::Error for truncated line before EOF, got {other:?}"),
+    }
+
+    let status = worker.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "expected clean exit code 0 after truncated line + EOF, got {status:?}"
+    );
+}
+
+#[test]
+fn real_media_worker_pre_join_commands_keep_worker_alive_and_responsive() {
+    let mut worker = RealWorkerHarness::spawn();
+    assert_eq!(worker.recv_event(EVENT_TIMEOUT), WorkerEvent::Ready);
+
+    // Before Join, active_call is None in media_worker.rs, so call-scoped runtime commands are
+    // skipped without panicking or emitting spurious events.
+    worker.send_cmd(&WorkerCommand::SetMicMuted { muted: true });
+    worker.send_cmd(&WorkerCommand::SetDeafened { deafened: true });
+    worker.send_cmd(&WorkerCommand::SetAudioInput { device_id: None });
+    worker.send_cmd(&WorkerCommand::ForcePttRelease);
+    worker.send_cmd(&WorkerCommand::RefreshToken {
+        token: "pre-join-token".to_string(),
+    });
+
+    // ListScreenSources does not require an active call and must emit ScreenSourcesUpdated even
+    // before Join (video/audio lists may be empty on headless CI). Receiving ScreenSourcesUpdated
+    // first also proves the preceding call-scoped commands emitted no spurious events.
+    worker.send_cmd(&WorkerCommand::ListScreenSources);
+    match worker.recv_event(EVENT_TIMEOUT) {
+        WorkerEvent::ScreenSourcesUpdated { .. } => {}
+        other => panic!(
+            "expected WorkerEvent::ScreenSourcesUpdated for pre-join ListScreenSources, got {other:?}"
+        ),
+    }
+    worker.assert_running();
+
+    // Follow with a Join sentinel on the same FIFO command channel to confirm the worker stays
+    // responsive. If ListScreenSources also emitted a platform video-enumeration Error (e.g. on
+    // headless macOS without Screen Recording permission), allow that single Error before the
+    // missing-SHM Join Error.
+    let missing_shm =
+        std::env::temp_dir().join(format!("rudis-real-worker-prejoin-{}.shm", Uuid::new_v4()));
+    worker.send_cmd(&join_cmd_for_shm(&missing_shm));
+    let mut saw_join_error = false;
+    for _ in 0..2 {
+        match worker.recv_event(EVENT_TIMEOUT) {
+            WorkerEvent::Error { message } if message.contains("failed to open shm video ring") => {
+                saw_join_error = true;
+                break;
+            }
+            WorkerEvent::Error { .. } => {}
+            other => panic!(
+                "expected Join WorkerEvent::Error after pre-join ListScreenSources, got {other:?}"
+            ),
+        }
+    }
+    assert!(
+        saw_join_error,
+        "did not receive missing-shm Join WorkerEvent::Error after pre-join ListScreenSources"
+    );
+    worker.assert_running();
+
+    worker.send_cmd(&WorkerCommand::Leave);
+    worker.close_stdin();
+    let status = worker.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "expected clean exit code 0 after pre-join commands and Leave, got {status:?}"
+    );
+}
+
+#[test]
+fn device_enumeration_graceful_and_dormant_without_hardware() {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("rudis-device-enum-test".to_string())
+        .spawn(move || {
+            let engine = LiveKitMediaEngine::new();
+            assert!(!engine.is_worker_running());
+
+            let _ = engine.list_audio_inputs();
+            let _ = engine.list_audio_outputs();
+            let _ = engine.list_cameras();
+            assert!(
+                !engine.is_worker_running(),
+                "device enumeration must keep LiveKitMediaEngine dormant"
+            );
+
+            let _ = rudis_rtc::audio::list_audio_inputs();
+            let _ = rudis_rtc::audio::list_audio_outputs();
+            let _ = rudis_rtc::video::list_cameras();
+
+            let _ = tx.send(());
+        })
+        .expect("spawn device enumeration thread");
+
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("device enumeration hung or panicked on this runner");
+    handle.join().expect("device enumeration thread panicked");
 }

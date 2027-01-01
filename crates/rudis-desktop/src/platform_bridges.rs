@@ -997,3 +997,7 @@ mod tests {
         assert!(!pending.contains_key(&att_cached));
     }
 }
+
+#[cfg(test)]
+#[path = "platform_bridges_disk_tests.rs"]
+mod disk_tests;

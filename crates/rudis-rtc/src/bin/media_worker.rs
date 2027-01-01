@@ -331,6 +331,15 @@ async fn run_worker() {
                             }
                         }
                     }
+                    Some(WorkerCommand::ListScreenSources) => {
+                        tokio::task::spawn_blocking(|| {
+                            let (video, audio, video_err) = collect_screen_sources_for_ipc();
+                            emit_event(&WorkerEvent::ScreenSourcesUpdated { video, audio });
+                            if let Some(message) = video_err {
+                                emit_event(&WorkerEvent::Error { message });
+                            }
+                        });
+                    }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
                             handle_runtime_command(
@@ -879,15 +888,6 @@ async fn handle_runtime_command(
         WorkerCommand::SetAudioOutput { device_id } => {
             call.begin_audio_playout_switch(device_id, switch_tx.clone());
         }
-        WorkerCommand::ListScreenSources => {
-            tokio::task::spawn_blocking(|| {
-                let (video, audio, video_err) = collect_screen_sources_for_ipc();
-                emit_event(&WorkerEvent::ScreenSourcesUpdated { video, audio });
-                if let Some(message) = video_err {
-                    emit_event(&WorkerEvent::Error { message });
-                }
-            });
-        }
         WorkerCommand::StartScreenShare { config } => {
             let _ = call.screen_share.stop_active(call.room.as_deref()).await;
             call.screen_bitrate_tracker.reset();
@@ -942,7 +942,7 @@ async fn handle_runtime_command(
                 gate.force_release();
             }
         }
-        WorkerCommand::Join { .. } | WorkerCommand::Leave => {}
+        WorkerCommand::Join { .. } | WorkerCommand::Leave | WorkerCommand::ListScreenSources => {}
     }
 }
 
