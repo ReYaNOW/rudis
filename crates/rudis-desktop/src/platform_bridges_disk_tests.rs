@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rudis_core::traits::{
     CountingUiWaker, InMemorySecretStore, MediaEngine, MockMediaEngine, NoopNotificationSink,
-    StateStorage, VoiceMode,
+    StateStorage, StorageError, VoiceMode,
 };
 use rudis_core::ui_contract::CoreCommand;
 use rudis_core::{
@@ -430,4 +430,230 @@ fn platform_state_storage_concurrent_writes_from_two_instances() {
             .all(|e| !e.rel_path.contains(".rudis-save-") && !e.rel_path.ends_with(".tmp")),
         "atomic_write must not leave temporary sibling files behind"
     );
+}
+
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create file symlink");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege denies
+                // symlink creation; skip only the symlink assertion in that environment.
+                eprintln!("skipping file symlink assertion on Windows without privilege: {err}");
+                false
+            }
+            Err(err) => panic!("create file symlink failed: {err}"),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege denies
+                // symlink creation; skip only the symlink assertion in that environment.
+                eprintln!(
+                    "skipping directory symlink assertion on Windows without privilege: {err}"
+                );
+                false
+            }
+            Err(err) => panic!("create directory symlink failed: {err}"),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+#[test]
+fn platform_state_storage_rejects_symlink_file_and_dir_escape() {
+    let dir = TempDirGuard::new("symlink-storage");
+    let root = dir.path().join("storage");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).expect("create storage root");
+    fs::create_dir_all(&outside).expect("create outside dir");
+
+    let victim = outside.join("victim.txt");
+    let original = b"outside-storage-secret";
+    fs::write(&victim, original).expect("seed outside victim file");
+
+    let storage = PlatformStateStorage::new(root.clone());
+
+    // 1. Symlink file inside storage root pointing outside.
+    let file_link = root.join("escape.txt");
+    if try_symlink_file(&victim, &file_link) {
+        assert!(matches!(
+            storage.read_file("escape.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.write_file("escape.txt", b"overwritten"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.delete_file("escape.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.remove_dir_all("escape.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("outside victim must remain intact"),
+            original
+        );
+        assert!(
+            fs::symlink_metadata(&file_link).is_ok(),
+            "rejected symlink entry must not be deleted"
+        );
+    }
+
+    // 2. Symlink directory inside storage root pointing outside.
+    let dir_link = root.join("linked_dir");
+    if try_symlink_dir(&outside, &dir_link) {
+        assert!(matches!(
+            storage.read_file("linked_dir/victim.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.write_file("linked_dir/victim.txt", b"pwned"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.write_file("linked_dir/new_file.txt", b"pwned"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.delete_file("linked_dir/victim.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.list_files("linked_dir"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.remove_dir_all("linked_dir"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            storage.remove_dir_all("linked_dir/nested"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("outside victim must remain intact after dir symlink"),
+            original
+        );
+        assert!(
+            !outside.join("new_file.txt").exists(),
+            "file must not be created inside outside dir via symlink"
+        );
+    }
+
+    // 3. Symlinked storage root directory itself.
+    let root_link = dir.path().join("storage_link");
+    if try_symlink_dir(&outside, &root_link) {
+        let linked_storage = PlatformStateStorage::new(root_link);
+        assert!(matches!(
+            linked_storage.read_file("victim.txt"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            linked_storage.write_file("victim.txt", b"pwned"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            linked_storage.list_files(""),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("outside victim must remain intact after root symlink"),
+            original
+        );
+    }
+}
+
+#[test]
+fn attachment_cache_rejects_symlink_file_and_dir_escape() {
+    let dir = TempDirGuard::new("symlink-att-cache");
+    let root = dir.path().join("storage");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).expect("create storage root");
+    fs::create_dir_all(&outside).expect("create outside dir");
+
+    let victim = outside.join("victim.gif");
+    let original = b"outside-cache-victim";
+    fs::write(&victim, original).expect("seed outside victim file");
+
+    let storage = Arc::new(PlatformStateStorage::new(root.clone()));
+    let cache = AttachmentCache::new(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        "https://rudis.example.test",
+        Uuid::new_v4(),
+    );
+
+    // 1. Replace a cached attachment file with a symlink pointing outside.
+    let att_file = Uuid::new_v4();
+    let rel_path = cache.rel_path_for(att_file);
+    let disk_path = join_rel_path(&root, &rel_path);
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent).expect("create attachment cache parent dir");
+    }
+    if try_symlink_file(&victim, &disk_path) {
+        assert!(matches!(
+            cache.get(att_file),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            cache.put(att_file, MINIMAL_GIF89A),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("outside victim must remain intact after cache file symlink"),
+            original
+        );
+    }
+
+    // 2. Replace the entire cache scope directory with a symlink pointing outside.
+    let scope_disk = join_rel_path(&root, cache.scope_dir());
+    let _ = fs::remove_dir_all(&scope_disk);
+    if let Some(parent) = scope_disk.parent() {
+        fs::create_dir_all(parent).expect("create cache scope parent dir");
+    }
+    if try_symlink_dir(&outside, &scope_disk) {
+        let att_dir = Uuid::new_v4();
+        assert!(matches!(
+            cache.get(att_dir),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            cache.put(att_dir, MINIMAL_GIF89A),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(cache.clear(), Err(StorageError::InvalidPath(_))));
+        assert_eq!(
+            fs::read(&victim).expect("outside victim must remain intact after cache dir symlink"),
+            original
+        );
+    }
 }

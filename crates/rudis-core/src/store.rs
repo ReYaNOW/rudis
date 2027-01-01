@@ -558,6 +558,14 @@ impl DecodedImageLru {
     }
 }
 
+const MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+struct PendingMessageMutation {
+    edited: Option<(String, DateTime<Utc>)>,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
 /// Core client state store shared between network sync, outbox, cache, and UI snapshots.
 #[derive(Debug)]
 pub struct AppState {
@@ -576,6 +584,8 @@ pub struct AppState {
     pub chats: HashMap<Uuid, ChatSummaryView>,
     pub chat_order: Vec<Uuid>,
     pub chat_cursors: BTreeMap<Uuid, i64>,
+    unread_snapshot_event_seq: HashMap<Uuid, i64>,
+    pending_message_mutations: HashMap<Uuid, HashMap<Uuid, PendingMessageMutation>>,
     pub selected_chat_id: Option<Uuid>,
     pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
     pub messages_by_chat: HashMap<Uuid, Vec<MessageDto>>,
@@ -673,6 +683,8 @@ impl AppState {
             chats: HashMap::new(),
             chat_order: Vec::new(),
             chat_cursors: BTreeMap::new(),
+            unread_snapshot_event_seq: HashMap::new(),
+            pending_message_mutations: HashMap::new(),
             selected_chat_id: None,
             chat_members: HashMap::new(),
             messages_by_chat: HashMap::new(),
@@ -851,6 +863,8 @@ impl AppState {
         self.chats.clear();
         self.chat_order.clear();
         self.chat_cursors.clear();
+        self.unread_snapshot_event_seq.clear();
+        self.pending_message_mutations.clear();
         self.selected_chat_id = None;
         self.chat_members.clear();
         self.messages_by_chat.clear();
@@ -921,6 +935,10 @@ impl AppState {
 
         self.chats.retain(|id, _| server_ids.contains(id));
         self.chat_cursors.retain(|id, _| server_ids.contains(id));
+        self.unread_snapshot_event_seq
+            .retain(|id, _| server_ids.contains(id));
+        self.pending_message_mutations
+            .retain(|id, _| server_ids.contains(id));
         self.chat_members.retain(|id, _| server_ids.contains(id));
         self.messages_by_chat
             .retain(|id, _| server_ids.contains(id));
@@ -942,6 +960,8 @@ impl AppState {
             self.chat_cursors
                 .entry(chat_id)
                 .or_insert(chat.last_event_seq);
+            self.unread_snapshot_event_seq
+                .insert(chat_id, chat.last_event_seq);
             self.chat_members.insert(chat_id, chat.members.clone());
             if let Some(call) = chat.active_call.clone() {
                 self.active_calls_by_chat.insert(chat_id, call);
@@ -960,6 +980,8 @@ impl AppState {
         self.chats.remove(&chat_id);
         self.chat_order.retain(|&id| id != chat_id);
         self.chat_cursors.remove(&chat_id);
+        self.unread_snapshot_event_seq.remove(&chat_id);
+        self.pending_message_mutations.remove(&chat_id);
         self.chat_members.remove(&chat_id);
         self.messages_by_chat.remove(&chat_id);
         self.history_loaded_chats.remove(&chat_id);
@@ -985,6 +1007,17 @@ impl AppState {
                     && a.chat_id == b.chat_id)
         });
 
+        if let Some(chat_pending) = self.pending_message_mutations.get_mut(&chat_id) {
+            for msg in &mut msgs {
+                if let Some(pending) = chat_pending.remove(&msg.id) {
+                    apply_pending_mutation_to_message(msg, pending);
+                }
+            }
+            if chat_pending.is_empty() {
+                self.pending_message_mutations.remove(&chat_id);
+            }
+        }
+
         let my_id = self.me.as_ref().map(|u| u.id);
         let delivered_client_ids: HashSet<Uuid> = msgs
             .iter()
@@ -994,6 +1027,45 @@ impl AppState {
         self.outbox.retain(|entry| {
             !(entry.chat_id == chat_id && delivered_client_ids.contains(&entry.client_msg_id))
         });
+
+        let head_update = self.chats.get(&chat_id).and_then(|chat| {
+            let max_seq = msgs.last()?.seq;
+            if max_seq <= chat.last_msg_seq {
+                return None;
+            }
+            let added_unread = msgs
+                .iter()
+                .filter(|m| {
+                    m.seq > chat.last_msg_seq
+                        && m.seq > chat.last_read_seq
+                        && m.deleted_at.is_none()
+                        && my_id != Some(m.sender_id)
+                })
+                .count() as u64;
+            let latest_non_deleted = if page.has_more_after {
+                None
+            } else {
+                msgs.iter().rev().find(|m| m.deleted_at.is_none()).cloned()
+            };
+            Some((max_seq, added_unread, latest_non_deleted))
+        });
+
+        let head_preview = head_update.as_ref().and_then(|(_, _, latest)| {
+            latest
+                .as_ref()
+                .map(|m| (self.format_chat_message_preview(chat_id, m), m.created_at))
+        });
+
+        if let Some((max_seq, added_unread, _)) = head_update
+            && let Some(chat) = self.chats.get_mut(&chat_id)
+        {
+            chat.last_msg_seq = max_seq;
+            chat.unread_count = chat.unread_count.saturating_add(added_unread);
+            if let Some((preview, created_at)) = head_preview {
+                chat.last_message_preview = Some(preview);
+                chat.last_message_at = Some(created_at);
+            }
+        }
 
         self.messages_by_chat.insert(chat_id, msgs);
         self.history_loaded_chats.insert(chat_id);
@@ -1217,9 +1289,14 @@ impl AppState {
                 }
 
                 for summary in chats {
+                    self.unread_snapshot_event_seq
+                        .insert(summary.chat_id, summary.last_event_seq);
                     if let Some(chat) = self.chats.get_mut(&summary.chat_id) {
                         chat.last_msg_seq = summary.last_msg_seq;
                         chat.unread_count = summary.unread_count;
+                        if summary.unread_count == 0 {
+                            chat.last_read_seq = chat.last_read_seq.max(summary.last_msg_seq);
+                        }
                         chat.active_call_id = self
                             .active_calls_by_chat
                             .get(&summary.chat_id)
@@ -1278,25 +1355,36 @@ impl AppState {
             } => {
                 self.advance_cursor(chat_id, event_seq);
                 let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let mut found = false;
                 let updated_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
                     && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
                 {
-                    msg.body = body;
-                    msg.edited_at = Some(edited_at);
-                    if at_chat_head
-                        && msgs
-                            .iter()
-                            .rev()
-                            .find(|m| m.deleted_at.is_none())
-                            .is_some_and(|m| m.id == message_id)
+                    found = true;
+                    if msg.deleted_at.is_none()
+                        && msg.edited_at.is_none_or(|prev| edited_at >= prev)
                     {
-                        msgs.iter().find(|m| m.id == message_id).cloned()
+                        msg.body = body.clone();
+                        msg.edited_at = Some(edited_at);
+                        if at_chat_head
+                            && msgs
+                                .iter()
+                                .rev()
+                                .find(|m| m.deleted_at.is_none())
+                                .is_some_and(|m| m.id == message_id)
+                        {
+                            msgs.iter().find(|m| m.id == message_id).cloned()
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
                 };
+                if !found {
+                    self.record_pending_message_edit(chat_id, message_id, body, edited_at);
+                }
                 if let Some(latest_msg) = updated_latest {
                     let preview = self.format_chat_message_preview(chat_id, &latest_msg);
                     if let Some(chat) = self.chats.get_mut(&chat_id) {
@@ -1314,6 +1402,12 @@ impl AppState {
                 self.advance_cursor(chat_id, event_seq);
                 let at_chat_head = self.is_loaded_at_chat_head(chat_id);
                 let my_id = self.me.as_ref().map(|u| u.id);
+                let snapshot_event_seq = self
+                    .unread_snapshot_event_seq
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(0);
+                let mut found = false;
                 let mut deleted_unread_candidate: Option<i64> = None;
                 let new_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) {
                     let was_latest_non_deleted = msgs
@@ -1322,15 +1416,18 @@ impl AppState {
                         .find(|m| m.deleted_at.is_none())
                         .is_some_and(|m| m.id == message_id);
                     if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                        found = true;
                         let was_deleted = msg.deleted_at.is_some();
                         let is_own = my_id == Some(msg.sender_id);
-                        if !was_deleted && !is_own {
+                        if !was_deleted && !is_own && event_seq > snapshot_event_seq {
                             deleted_unread_candidate = Some(msg.seq);
                         }
                         msg.body.clear();
                         msg.attachments.clear();
                         msg.reactions.clear();
-                        msg.deleted_at = Some(deleted_at);
+                        if msg.deleted_at.is_none() {
+                            msg.deleted_at = Some(deleted_at);
+                        }
                         if at_chat_head && was_latest_non_deleted {
                             Some(msgs.iter().rev().find(|m| m.deleted_at.is_none()).cloned())
                         } else {
@@ -1342,6 +1439,9 @@ impl AppState {
                 } else {
                     None
                 };
+                if !found {
+                    self.record_pending_message_delete(chat_id, message_id, deleted_at);
+                }
                 if let Some(msg_seq) = deleted_unread_candidate
                     && let Some(chat) = self.chats.get_mut(&chat_id)
                     && msg_seq > chat.last_read_seq
@@ -1469,6 +1569,8 @@ impl AppState {
                 self.chat_cursors
                     .entry(chat_id)
                     .or_insert(chat.last_event_seq);
+                self.unread_snapshot_event_seq
+                    .insert(chat_id, chat.last_event_seq);
                 self.chat_members.insert(chat_id, chat.members.clone());
                 let summary = chat_dto_to_summary(&chat, my_id, &self.online_user_ids);
                 self.chats.insert(chat_id, summary);
@@ -2001,9 +2103,63 @@ impl AppState {
             .is_some_and(|last| last.seq >= chat.last_msg_seq)
     }
 
-    fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, message: MessageDto) {
+    fn record_pending_message_edit(
+        &mut self,
+        chat_id: Uuid,
+        message_id: Uuid,
+        body: String,
+        edited_at: DateTime<Utc>,
+    ) {
+        let map = self.pending_message_mutations.entry(chat_id).or_default();
+        if !map.contains_key(&message_id) && map.len() >= MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT {
+            let evict_id = map.keys().next().copied();
+            if let Some(evict_id) = evict_id {
+                map.remove(&evict_id);
+            }
+        }
+        let entry = map.entry(message_id).or_default();
+        if entry.deleted_at.is_none()
+            && entry
+                .edited
+                .as_ref()
+                .is_none_or(|(_, prev_at)| edited_at >= *prev_at)
+        {
+            entry.edited = Some((body, edited_at));
+        }
+    }
+
+    fn record_pending_message_delete(
+        &mut self,
+        chat_id: Uuid,
+        message_id: Uuid,
+        deleted_at: DateTime<Utc>,
+    ) {
+        let map = self.pending_message_mutations.entry(chat_id).or_default();
+        if !map.contains_key(&message_id) && map.len() >= MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT {
+            let evict_id = map.keys().next().copied();
+            if let Some(evict_id) = evict_id {
+                map.remove(&evict_id);
+            }
+        }
+        let entry = map.entry(message_id).or_default();
+        if entry.deleted_at.is_none() {
+            entry.deleted_at = Some(deleted_at);
+        }
+        entry.edited = None;
+    }
+
+    fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, mut message: MessageDto) {
         if let Some(seq) = event_seq {
             self.advance_cursor(chat_id, seq);
+        }
+
+        if let Some(chat_pending) = self.pending_message_mutations.get_mut(&chat_id)
+            && let Some(pending) = chat_pending.remove(&message.id)
+        {
+            apply_pending_mutation_to_message(&mut message, pending);
+            if chat_pending.is_empty() {
+                self.pending_message_mutations.remove(&chat_id);
+            }
         }
 
         if self.me.as_ref().is_none_or(|u| u.id == message.sender_id) {
@@ -2012,45 +2168,74 @@ impl AppState {
             });
         }
 
+        let current_last_msg_seq = self.chats.get(&chat_id).map_or(0, |c| c.last_msg_seq);
         let msg_seq = message.seq;
         let msg_sender = message.sender_id;
         let my_id = self.me.as_ref().map(|u| u.id);
         let is_own = my_id == Some(msg_sender);
-        let msg_preview = self.format_chat_message_preview(chat_id, &message);
-        let msg_created_at = message.created_at;
-
         let has_newer = self
             .has_newer_by_chat
             .get(&chat_id)
             .copied()
             .unwrap_or(false);
-        let msgs = self.messages_by_chat.entry(chat_id).or_default();
-        let existing_idx = msgs.iter().position(|m| {
-            m.id == message.id
-                || (m.client_msg_id == message.client_msg_id
-                    && m.sender_id == message.sender_id
-                    && m.chat_id == message.chat_id)
+
+        let (is_new, effective_deleted, preview_source) = {
+            let msgs = self.messages_by_chat.entry(chat_id).or_default();
+            let existing_idx = msgs.iter().position(|m| {
+                m.id == message.id
+                    || (m.client_msg_id == message.client_msg_id
+                        && m.sender_id == message.sender_id
+                        && m.chat_id == message.chat_id)
+            });
+
+            if let Some(idx) = existing_idx {
+                merge_message_monotonic(&mut msgs[idx], message);
+                let deleted = msgs[idx].deleted_at.is_some();
+                let preview_msg = if !deleted && msg_seq >= current_last_msg_seq {
+                    Some(msgs[idx].clone())
+                } else {
+                    None
+                };
+                (false, deleted, preview_msg)
+            } else {
+                let deleted = message.deleted_at.is_some();
+                let preview_msg = if !deleted && msg_seq >= current_last_msg_seq {
+                    Some(message.clone())
+                } else {
+                    None
+                };
+                if !has_newer || msgs.last().is_some_and(|last| msg_seq <= last.seq) {
+                    let insert_pos = msgs
+                        .binary_search_by_key(&msg_seq, |m| m.seq)
+                        .unwrap_or_else(|pos| pos);
+                    msgs.insert(insert_pos, message);
+                }
+                (true, deleted, preview_msg)
+            }
+        };
+
+        let msg_preview = preview_source.as_ref().map(|msg| {
+            (
+                self.format_chat_message_preview(chat_id, msg),
+                msg.created_at,
+            )
         });
-
-        let is_new = existing_idx.is_none();
-
-        if let Some(idx) = existing_idx {
-            msgs[idx] = message;
-        } else if !has_newer || msgs.last().is_some_and(|last| msg_seq <= last.seq) {
-            let insert_pos = msgs
-                .binary_search_by_key(&msg_seq, |m| m.seq)
-                .unwrap_or_else(|pos| pos);
-            msgs.insert(insert_pos, message);
-        }
 
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             let advances_head = msg_seq > chat.last_msg_seq;
-            if msg_seq >= chat.last_msg_seq {
+            if msg_seq > chat.last_msg_seq {
                 chat.last_msg_seq = msg_seq;
-                chat.last_message_preview = Some(msg_preview);
-                chat.last_message_at = Some(msg_created_at);
             }
-            if is_new && !is_own && advances_head && msg_seq > chat.last_read_seq {
+            if let Some((preview, created_at)) = msg_preview {
+                chat.last_message_preview = Some(preview);
+                chat.last_message_at = Some(created_at);
+            }
+            if is_new
+                && !is_own
+                && advances_head
+                && msg_seq > chat.last_read_seq
+                && !effective_deleted
+            {
                 chat.unread_count = chat.unread_count.saturating_add(1);
             }
         }
@@ -2063,6 +2248,62 @@ impl AppState {
                 chat.peer_online = self.online_user_ids.contains(&peer_id);
             }
         }
+    }
+}
+
+fn apply_pending_mutation_to_message(message: &mut MessageDto, pending: PendingMessageMutation) {
+    if let Some(deleted_at) = pending.deleted_at {
+        message.body.clear();
+        message.attachments.clear();
+        message.reactions.clear();
+        if message.deleted_at.is_none() {
+            message.deleted_at = Some(deleted_at);
+        }
+        return;
+    }
+    if message.deleted_at.is_some() {
+        return;
+    }
+    if let Some((body, edited_at)) = pending.edited
+        && message.edited_at.is_none_or(|cur| edited_at >= cur)
+    {
+        message.body = body;
+        message.edited_at = Some(edited_at);
+    }
+}
+
+fn merge_message_monotonic(existing: &mut MessageDto, incoming: MessageDto) {
+    if existing.deleted_at.is_some() {
+        existing.body.clear();
+        existing.attachments.clear();
+        existing.reactions.clear();
+        return;
+    }
+    if let Some(deleted_at) = incoming.deleted_at {
+        existing.body.clear();
+        existing.attachments.clear();
+        existing.reactions.clear();
+        existing.deleted_at = Some(deleted_at);
+        return;
+    }
+
+    let incoming_has_newer_or_equal_edit = match (existing.edited_at, incoming.edited_at) {
+        (None, _) => true,
+        (Some(cur), Some(inc)) => inc >= cur,
+        (Some(_), None) => false,
+    };
+    if incoming_has_newer_or_equal_edit {
+        existing.body = incoming.body;
+        existing.edited_at = incoming.edited_at;
+    }
+    if existing.attachments.is_empty() && !incoming.attachments.is_empty() {
+        existing.attachments = incoming.attachments;
+    }
+    if !incoming.reactions.is_empty() {
+        existing.reactions = incoming.reactions;
+    }
+    if existing.reply_to_id.is_none() {
+        existing.reply_to_id = incoming.reply_to_id;
     }
 }
 

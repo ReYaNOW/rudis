@@ -190,6 +190,20 @@ impl PlatformStateStorage {
         &self.root
     }
 
+    fn ensure_no_symlink_at(path: &Path, rel: &str) -> Result<(), StorageError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if rudis_platform::metadata_is_link(&meta) => {
+                Err(StorageError::InvalidPath(format!(
+                    "refusing to access symlink in storage path '{rel}': {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
     fn resolve_rel(&self, rel: &str, allow_empty: bool) -> Result<(String, PathBuf), StorageError> {
         if rel.contains('\\') || rel.contains('\0') {
             return Err(StorageError::InvalidPath(rel.to_string()));
@@ -201,11 +215,13 @@ impl PlatformStateStorage {
         let trimmed = rel.trim_end_matches('/');
         if trimmed.is_empty() {
             if allow_empty {
+                Self::ensure_no_symlink_at(&self.root, rel)?;
                 return Ok((String::new(), self.root.clone()));
             }
             return Err(StorageError::InvalidPath("empty storage path".to_string()));
         }
 
+        Self::ensure_no_symlink_at(&self.root, rel)?;
         let mut normalized_parts = Vec::new();
         let mut full = self.root.clone();
         for segment in trimmed.split('/') {
@@ -219,6 +235,7 @@ impl PlatformStateStorage {
             }
             normalized_parts.push(segment);
             full.push(segment);
+            Self::ensure_no_symlink_at(&full, rel)?;
         }
 
         if !rudis_platform::path_is_within(&full, &self.root) {
@@ -377,6 +394,20 @@ impl PlatformSecretStore {
         }
     }
 
+    fn ensure_no_symlink_at(path: &Path, key: &str) -> Result<(), SecretStoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if rudis_platform::metadata_is_link(&meta) => {
+                Err(SecretStoreError::Io(format!(
+                    "refusing to access symlink for secret '{key}': {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(SecretStoreError::Io(err.to_string())),
+        }
+    }
+
     fn key_purpose_and_path(&self, key: &str) -> Result<(String, PathBuf), SecretStoreError> {
         if key.is_empty()
             || key.len() > 128
@@ -390,6 +421,8 @@ impl PlatformSecretStore {
         }
         let purpose = format!("{SECRET_PURPOSE_PREFIX}{key}");
         let path = self.secrets_dir.join(format!("{key}.sealed"));
+        Self::ensure_no_symlink_at(&self.secrets_dir, key)?;
+        Self::ensure_no_symlink_at(&path, key)?;
         Ok((purpose, path))
     }
 }

@@ -951,12 +951,38 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_impl(path, bytes, true)
 }
 
+fn ensure_no_symlink_for_secret(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if metadata_is_link(&meta) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write secret through symlink: {}",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn atomic_write_impl(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
-    let resolved_path = fs::symlink_metadata(path)
-        .ok()
-        .filter(metadata_is_link)
-        .map(|_| fs::canonicalize(path))
-        .transpose()?;
+    let resolved_path = if secret {
+        ensure_no_symlink_for_secret(path)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_no_symlink_for_secret(parent)?;
+        }
+        None
+    } else {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(metadata_is_link)
+            .map(|_| fs::canonicalize(path))
+            .transpose()?
+    };
     let path = resolved_path.as_deref().unwrap_or(path);
     let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
     if let Some(parent) = parent {
