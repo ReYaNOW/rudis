@@ -341,8 +341,47 @@ fn assert_non_blocking_notify_result(result: io::Result<()>, index: usize) {
     }
 }
 
+#[cfg(target_os = "linux")]
+const ISOLATED_NOTIFY_CHILD_ENV: &str = "RUDIS_NOTIFY_ISOLATED_CHILD";
+
+#[cfg(target_os = "linux")]
+fn run_in_isolated_notify_child_if_parent(test_name: &str) -> bool {
+    if std::env::var(ISOLATED_NOTIFY_CHILD_ENV).as_deref() == Ok("1") {
+        return false;
+    }
+
+    let current_exe = std::env::current_exe().expect("resolve current test binary path");
+    let mut command = Command::new(current_exe);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(ISOLATED_NOTIFY_CHILD_ENV, "1")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent-rudis-test-dbus",
+        )
+        .env("XDG_RUNTIME_DIR", "/nonexistent-rudis-test-xdg");
+
+    let output = rudis_platform::run_command_output(&mut command, Duration::from_secs(30))
+        .expect("spawn isolated notify test child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated notify child for `{test_name}` failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    true
+}
+
 #[test]
 fn desktop_notifier_burst_over_queue_capacity_never_panics_or_blocks() {
+    #[cfg(target_os = "linux")]
+    if run_in_isolated_notify_child_if_parent(
+        "desktop_notifier_burst_over_queue_capacity_never_panics_or_blocks",
+    ) {
+        return;
+    }
+
     let burst = build_notification_burst();
     assert!(
         burst.len() > 20,
@@ -369,8 +408,15 @@ fn desktop_notifier_burst_over_queue_capacity_never_panics_or_blocks() {
         );
     }
 
-    // Verify real non-intercepted DesktopNotifier under a >20 burst never panics or blocks caller.
+    // On Linux, the isolated child process has an unreachable D-Bus/XDG env so we can
+    // safely exercise the real non-intercepted DesktopNotifier under a >20 burst.
+    // On non-Linux (Windows/macOS), use a headless notifier so tests never pop up
+    // real desktop Toast / Notification Center windows.
+    #[cfg(target_os = "linux")]
     let notifier = DesktopNotifier::new("RudisEvoReal");
+    #[cfg(not(target_os = "linux"))]
+    let notifier = DesktopNotifier::headless("RudisEvoHeadlessBurst");
+
     let started = Instant::now();
     for (idx, (title, body)) in burst.iter().enumerate() {
         assert_non_blocking_notify_result(notifier.notify(title, body), idx);
@@ -386,6 +432,12 @@ fn desktop_notifier_burst_over_queue_capacity_never_panics_or_blocks() {
 #[cfg(all(target_os = "linux", feature = "window"))]
 #[test]
 fn desktop_notifier_burst_inside_tokio_current_and_multi_thread_runtimes() {
+    if run_in_isolated_notify_child_if_parent(
+        "desktop_notifier_burst_inside_tokio_current_and_multi_thread_runtimes",
+    ) {
+        return;
+    }
+
     let burst = build_notification_burst();
 
     let current_rt = tokio::runtime::Builder::new_current_thread()

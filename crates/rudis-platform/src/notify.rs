@@ -374,8 +374,46 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", feature = "window"))]
+    const ISOLATED_NOTIFY_CHILD_ENV: &str = "RUDIS_NOTIFY_ISOLATED_CHILD";
+
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    fn run_in_isolated_notify_child_if_parent(test_name: &str) -> bool {
+        if std::env::var(ISOLATED_NOTIFY_CHILD_ENV).as_deref() == Ok("1") {
+            return false;
+        }
+
+        let current_exe = std::env::current_exe().expect("resolve current test binary path");
+        let mut command = std::process::Command::new(current_exe);
+        command
+            .args(["--exact", test_name, "--nocapture"])
+            .env(ISOLATED_NOTIFY_CHILD_ENV, "1")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent-rudis-test-dbus",
+            )
+            .env("XDG_RUNTIME_DIR", "/nonexistent-rudis-test-xdg");
+
+        let output = crate::process::run_command_output(&mut command, Duration::from_secs(30))
+            .expect("spawn isolated notify test child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated notify child for `{test_name}` failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        true
+    }
+
+    #[cfg(all(target_os = "linux", feature = "window"))]
     #[test]
     fn notify_from_tokio_runtimes_does_not_panic() {
+        if run_in_isolated_notify_child_if_parent(
+            "notify::tests::notify_from_tokio_runtimes_does_not_panic",
+        ) {
+            return;
+        }
+
         let current_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

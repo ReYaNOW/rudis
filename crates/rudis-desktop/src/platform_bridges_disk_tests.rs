@@ -229,14 +229,20 @@ fn attachment_cache_real_disk_restart_corrupted_empty_and_lru_eviction() {
         Some(MINIMAL_GIF89A)
     );
 
-    // 2. Externally deleted file returns Ok(None); externally truncated/empty file does not panic.
+    // 2. Externally deleted file returns Ok(None); externally truncated/0-byte file is treated
+    // as corrupt, removed from disk, and reported as a cache miss (self-healing).
     fs::remove_file(&disk_path).expect("remove cached file externally");
     assert_eq!(cache2.get(att_a).expect("get deleted file"), None);
 
     storage
         .write_file(&rel_path, &[])
         .expect("write empty file to cache path");
-    assert_eq!(cache2.get(att_a).expect("get empty file"), Some(Vec::new()));
+    assert!(disk_path.is_file());
+    assert_eq!(cache2.get(att_a).expect("get empty file"), None);
+    assert!(
+        !disk_path.exists(),
+        "corrupt 0-byte cache file should be removed on get"
+    );
 
     cache2.clear().expect("clear cache");
     assert_eq!(cache2.total_bytes().expect("total bytes after clear"), 0);
