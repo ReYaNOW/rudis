@@ -904,7 +904,7 @@ mod tests {
 
             let mut direct_rgba = vec![0_u8; rgba_len];
             assert!(rgb24_to_premul_rgba(&rgb, w, h, &mut direct_rgba));
-            for px in direct_rgba.chunks_exact(4) {
+            for &px in direct_rgba.as_chunks::<4>().0 {
                 assert_eq!(px, [255, 0, 0, 255], "rgb24_to_premul_rgba at {w}x{h}");
             }
 
@@ -927,7 +927,7 @@ mod tests {
             };
             let mut roundtrip_rgba = vec![0_u8; rgba_len];
             assert!(i420_to_premul_rgba(&planes, &mut roundtrip_rgba));
-            for px in roundtrip_rgba.chunks_exact(4) {
+            for &px in roundtrip_rgba.as_chunks::<4>().0 {
                 assert!(px[0].abs_diff(255) <= 2, "R mismatch at {w}x{h}: {px:?}");
                 assert!(px[1].abs_diff(0) <= 2, "G mismatch at {w}x{h}: {px:?}");
                 assert!(px[2].abs_diff(0) <= 2, "B mismatch at {w}x{h}: {px:?}");
@@ -1000,7 +1000,7 @@ mod tests {
                 i420_to_premul_rgba(&planes, &mut rgba),
                 "strided conversion must succeed for {w}x{h}"
             );
-            for px in rgba.chunks_exact(4) {
+            for &px in rgba.as_chunks::<4>().0 {
                 assert_eq!(
                     px,
                     [255, 255, 255, 255],
@@ -1223,7 +1223,7 @@ mod tests {
                 rgb24_to_premul_rgba(&rgb, w, h, &mut rgba),
                 "rgb24_to_premul_rgba({name})"
             );
-            for px in rgba.chunks_exact(4) {
+            for &px in rgba.as_chunks::<4>().0 {
                 assert_eq!(
                     px,
                     [rgb_px[0], rgb_px[1], rgb_px[2], 255],
@@ -1263,7 +1263,7 @@ mod tests {
                 i420_to_premul_rgba(&planes, &mut rgba),
                 "i420_to_premul_rgba({name})"
             );
-            for px in rgba.chunks_exact(4) {
+            for &px in rgba.as_chunks::<4>().0 {
                 assert!(
                     px[0].abs_diff(rgb_px[0]) <= tol
                         && px[1].abs_diff(rgb_px[1]) <= tol

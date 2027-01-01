@@ -682,12 +682,15 @@ impl SettingsModalState {
             .admin_create_invite_rect
             .is_some_and(|r| rect_contains(r, x, y))
         {
-            actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
-                CreateInviteRequest {
-                    max_uses: Some(1),
-                    expires_in_hours: Some(24),
-                },
-            )));
+            if !self.is_admin_create_invite_pending() {
+                self.mark_admin_create_invite_pending(snapshot);
+                actions.push(UiAction::Core(CoreCommand::AdminCreateInvite(
+                    CreateInviteRequest {
+                        max_uses: Some(1),
+                        expires_in_hours: Some(24),
+                    },
+                )));
+            }
         } else if let Some((act, _)) = self
             .layout
             .admin_user_actions
@@ -967,7 +970,7 @@ impl SettingsModalState {
             s,
         );
         if let Some(r) = self.layout.admin_create_invite_rect {
-            let st = self.button_state(r, false);
+            let st = self.button_state(r, self.is_admin_create_invite_pending());
             apply_button_cursor(st, cursor);
             draw_button(
                 list,

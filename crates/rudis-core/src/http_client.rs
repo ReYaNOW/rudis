@@ -12,13 +12,14 @@ use rudis_proto::{
     EditMessageRequest, ErrorCode, FavoriteGifDto, GifCategoriesResponse, GifSearchResponse,
     GuestLoginRequest, HealthResponse, ImportGifRequest, ImportStickerRequest, InviteDto,
     LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
-    MarkReadRequest, MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery,
-    MuteChatRequest, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
-    SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
-    StartCallRequest, StartCallResponse, StickerSearchResponse, TelemetryBatchRequest,
-    TelemetryBatchResponse, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
-    UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest,
-    UpdateRemoteAudioResponse, UpgradeGuestRequest, UserDto, UserSummaryDto, WsTicketResponse,
+    MAX_ATTACHMENT_BYTES_SETTING, MarkReadRequest, MarkReadResponse, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest,
+    RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse,
+    SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse, StickerSearchResponse,
+    TelemetryBatchRequest, TelemetryBatchResponse, UpdateAdminSettingsRequest,
+    UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest,
+    UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest, UserDto,
+    UserSummaryDto, WsTicketResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +30,7 @@ use uuid::Uuid;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = MAX_ATTACHMENT_BYTES_SETTING as usize;
 const MAX_AVATAR_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PICKER_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -647,6 +649,15 @@ impl HttpClient {
     }
 
     pub async fn download_attachment(&self, attachment_id: Uuid) -> Result<Vec<u8>, HttpError> {
+        self.download_attachment_with_limit(attachment_id, MAX_ATTACHMENT_DOWNLOAD_BYTES)
+            .await
+    }
+
+    async fn download_attachment_with_limit(
+        &self,
+        attachment_id: Uuid,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HttpError> {
         let att_seg = attachment_id.to_string();
         let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
         let resp = self
@@ -657,7 +668,7 @@ impl HttpClient {
                     .bearer_auth(token)
             })
             .await?;
-        parse_bytes_response(resp).await
+        parse_bytes_response_capped(resp, max_bytes).await
     }
 
     pub async fn fetch_link_previews(
@@ -1280,18 +1291,6 @@ async fn parse_empty_response(resp: Response) -> Result<(), HttpError> {
     Err(decode_error_body(status, &bytes))
 }
 
-async fn parse_bytes_response(resp: Response) -> Result<Vec<u8>, HttpError> {
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| HttpError::Transport(err.to_string()))?;
-    if !status.is_success() {
-        return Err(decode_error_body(status, &bytes));
-    }
-    Ok(bytes.to_vec())
-}
-
 async fn parse_bytes_response_capped(
     mut resp: Response,
     max_bytes: usize,
@@ -1497,6 +1496,56 @@ mod tests {
             .download_avatar(Uuid::new_v4())
             .await
             .expect_err("avatar > 2 MiB must be rejected");
+        assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn download_attachment_rejects_oversized_chunked_stream() {
+        let ok_id = Uuid::new_v4();
+        let over_id = Uuid::new_v4();
+        let ok_route = format!("/api/v1/attachments/{ok_id}");
+        let over_route = format!("/api/v1/attachments/{over_id}");
+        let app = Router::new()
+            .route(
+                &ok_route,
+                get(|| async {
+                    let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                        vec![Ok(vec![0x11u8; 64]), Ok(vec![0x22u8; 64])];
+                    Body::from_stream(stream::iter(chunks))
+                }),
+            )
+            .route(
+                &over_route,
+                get(|| async {
+                    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+                        Ok(vec![0x11u8; 64]),
+                        Ok(vec![0x22u8; 64]),
+                        Ok(vec![0x33u8; 1]),
+                    ];
+                    Body::from_stream(stream::iter(chunks))
+                }),
+            );
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).expect("valid client");
+        client
+            .set_tokens(Some(SessionTokens {
+                access_token: "tok".to_string(),
+                refresh_token: "ref".to_string(),
+                session_id: Uuid::new_v4(),
+                expires_in_secs: 3600,
+            }))
+            .await;
+
+        let bytes = client
+            .download_attachment_with_limit(ok_id, 128)
+            .await
+            .expect("streamed attachment within limit must succeed");
+        assert_eq!(bytes.len(), 128);
+
+        let err = client
+            .download_attachment_with_limit(over_id, 128)
+            .await
+            .expect_err("chunked attachment exceeding limit must be rejected");
         assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
     }
 }

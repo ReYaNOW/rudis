@@ -676,3 +676,110 @@ fn tray_restore_recreates_dropped_window_or_reveals_existing() {
         TrayRestoreAction::RevealExisting
     );
 }
+
+#[test]
+fn copy_attachment_to_dest_saves_cached_file_to_destination() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-ok-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let dest_path = dir.join("exported").join("photo.bin");
+    let storage = PlatformStateStorage::new(storage_root);
+
+    storage
+        .write_file("attachments/att-1.bin", b"payload-bytes")
+        .unwrap();
+    copy_attachment_to_dest(&storage, "attachments/att-1.bin", &dest_path).unwrap();
+
+    assert_eq!(std::fs::read(&dest_path).unwrap(), b"payload-bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_attachment_to_dest_errors_when_source_missing_or_unreadable() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-src-err-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let storage = PlatformStateStorage::new(storage_root.clone());
+
+    let dest_missing = dir.join("missing.bin");
+    let missing_err =
+        copy_attachment_to_dest(&storage, "attachments/does-not-exist.bin", &dest_missing)
+            .expect_err("missing cached file must return Err");
+    assert!(
+        missing_err.contains("отсутствует"),
+        "unexpected missing source error: {missing_err}"
+    );
+    assert!(
+        !dest_missing.exists(),
+        "destination must not be created when source is missing"
+    );
+
+    let dir_entry = storage_root.join("attachments").join("is-dir");
+    std::fs::create_dir_all(&dir_entry).unwrap();
+    let dest_read_err = dir.join("read-err.bin");
+    let read_err = copy_attachment_to_dest(&storage, "attachments/is-dir", &dest_read_err)
+        .expect_err("reading a directory from storage must return Err");
+    assert!(
+        read_err.contains("Не удалось прочитать вложение"),
+        "unexpected storage read error: {read_err}"
+    );
+    assert!(
+        !dest_read_err.exists(),
+        "destination must not be created on storage read error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_attachment_to_dest_errors_when_destination_is_not_writable_file() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-dst-err-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let storage = PlatformStateStorage::new(storage_root);
+    storage
+        .write_file("attachments/att-2.bin", b"data")
+        .unwrap();
+
+    let dest_dir = dir.join("existing-dir");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let dir_err = copy_attachment_to_dest(&storage, "attachments/att-2.bin", &dest_dir)
+        .expect_err("writing onto an existing directory must return Err");
+    assert!(
+        dir_err.contains("Не удалось сохранить вложение"),
+        "unexpected directory destination error: {dir_err}"
+    );
+    assert!(dest_dir.is_dir(), "existing directory must remain intact");
+
+    let blocker_file = dir.join("not-a-dir");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let invalid_dest = blocker_file.join("out.bin");
+    let parent_err = copy_attachment_to_dest(&storage, "attachments/att-2.bin", &invalid_dest)
+        .expect_err("writing under a regular file parent must return Err");
+    assert!(
+        parent_err.contains("Не удалось сохранить вложение"),
+        "unexpected invalid parent destination error: {parent_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn classify_file_drop_covers_all_acceptance_and_chat_combinations() {
+    let chat_id = Uuid::new_v4();
+    let cases = [
+        (false, None, FileDropDecision::Ignore),
+        (false, Some(chat_id), FileDropDecision::Ignore),
+        (
+            true,
+            None,
+            FileDropDecision::RejectNoActiveChat(DROP_NO_ACTIVE_CHAT_ERROR),
+        ),
+        (true, Some(chat_id), FileDropDecision::Accept(chat_id)),
+    ];
+
+    for (can_accept, active_chat_id, expected) in cases {
+        assert_eq!(
+            classify_file_drop(can_accept, active_chat_id),
+            expected,
+            "unexpected decision for can_accept={can_accept}, active_chat_id={active_chat_id:?}"
+        );
+    }
+}

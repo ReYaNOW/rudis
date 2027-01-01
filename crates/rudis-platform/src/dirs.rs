@@ -111,22 +111,17 @@ pub(crate) fn user_cache_root_with(
     platform: PlatformKind,
     mut env_value: impl FnMut(&str) -> Option<OsString>,
 ) -> PathBuf {
-    let home = env_value("HOME")
-        .or_else(|| env_value("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = non_empty_path(env_value("HOME"))
+        .or_else(|| non_empty_path(env_value("USERPROFILE")))
+        .unwrap_or_else(fallback_home_dir);
 
     match platform {
-        PlatformKind::Windows => env_value("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
+        PlatformKind::Windows => non_empty_path(env_value("LOCALAPPDATA"))
             .unwrap_or_else(|| home.join("AppData").join("Local")),
         PlatformKind::Macos => home.join("Library").join("Caches"),
-        PlatformKind::Linux | PlatformKind::Other => env_value("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| home.join(".cache")),
+        PlatformKind::Linux | PlatformKind::Other => {
+            non_empty_xdg_path(env_value("XDG_CACHE_HOME")).unwrap_or_else(|| home.join(".cache"))
+        }
     }
 }
 
@@ -136,13 +131,25 @@ fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+fn non_empty_xdg_path(value: Option<OsString>) -> Option<PathBuf> {
+    // Per XDG Base Directory Specification, relative paths in XDG_* variables
+    // must be ignored. Check leading `/` as well so cross-OS tests running on
+    // Windows treat Unix-style `/cfg` paths as absolute for PlatformKind::Linux.
+    non_empty_path(value)
+        .filter(|path| path.is_absolute() || path.as_os_str().as_encoded_bytes().starts_with(b"/"))
+}
+
+fn fallback_home_dir() -> PathBuf {
+    std::env::temp_dir().join("rudis-fallback")
+}
+
 pub(crate) fn app_paths_with(
     platform: PlatformKind,
     mut env_value: impl FnMut(&str) -> Option<OsString>,
 ) -> AppPaths {
     let home = non_empty_path(env_value("HOME"))
         .or_else(|| non_empty_path(env_value("USERPROFILE")))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(fallback_home_dir);
 
     let mut paths = match platform {
         PlatformKind::Windows => {
@@ -168,13 +175,13 @@ pub(crate) fn app_paths_with(
             }
         }
         PlatformKind::Linux | PlatformKind::Other => {
-            let config_root = non_empty_path(env_value("XDG_CONFIG_HOME"))
+            let config_root = non_empty_xdg_path(env_value("XDG_CONFIG_HOME"))
                 .unwrap_or_else(|| home.join(".config"));
-            let data_root = non_empty_path(env_value("XDG_DATA_HOME"))
+            let data_root = non_empty_xdg_path(env_value("XDG_DATA_HOME"))
                 .unwrap_or_else(|| home.join(".local").join("share"));
-            let cache_root =
-                non_empty_path(env_value("XDG_CACHE_HOME")).unwrap_or_else(|| home.join(".cache"));
-            let state_root = non_empty_path(env_value("XDG_STATE_HOME"))
+            let cache_root = non_empty_xdg_path(env_value("XDG_CACHE_HOME"))
+                .unwrap_or_else(|| home.join(".cache"));
+            let state_root = non_empty_xdg_path(env_value("XDG_STATE_HOME"))
                 .unwrap_or_else(|| home.join(".local").join("state"));
             AppPaths {
                 config: config_root.join(APP_DIR_NAME),
@@ -424,6 +431,73 @@ mod tests {
         assert_eq!(
             user_cache_root_with(PlatformKind::Macos, |name| values.get(name).cloned()),
             PathBuf::from("/home/linux/Library/Caches")
+        );
+    }
+
+    #[test]
+    fn empty_env_produces_absolute_paths_for_all_platforms() {
+        for platform in [
+            PlatformKind::Linux,
+            PlatformKind::Macos,
+            PlatformKind::Windows,
+        ] {
+            let paths = paths_for(platform, &[]);
+            assert!(
+                paths.config.is_absolute(),
+                "{platform:?} config should be absolute: {:?}",
+                paths.config
+            );
+            assert!(
+                paths.data.is_absolute(),
+                "{platform:?} data should be absolute: {:?}",
+                paths.data
+            );
+            assert!(
+                paths.cache.is_absolute(),
+                "{platform:?} cache should be absolute: {:?}",
+                paths.cache
+            );
+            assert!(
+                paths.state.is_absolute(),
+                "{platform:?} state should be absolute: {:?}",
+                paths.state
+            );
+
+            let cache_root = user_cache_root_with(platform, |_| None);
+            assert!(
+                cache_root.is_absolute(),
+                "{platform:?} cache_root should be absolute: {cache_root:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_xdg_vars_are_ignored_in_favor_of_home() {
+        let linux = paths_for(
+            PlatformKind::Linux,
+            &[
+                ("HOME", "/home/user"),
+                ("XDG_CONFIG_HOME", "relative/dir"),
+                ("XDG_DATA_HOME", "./relative/data"),
+                ("XDG_CACHE_HOME", "relative/cache"),
+                ("XDG_STATE_HOME", "../relative/state"),
+            ],
+        );
+        assert_eq!(linux.config, PathBuf::from("/home/user/.config/Rudis"));
+        assert_eq!(linux.data, PathBuf::from("/home/user/.local/share/Rudis"));
+        assert_eq!(linux.cache, PathBuf::from("/home/user/.cache/Rudis"));
+        assert_eq!(linux.state, PathBuf::from("/home/user/.local/state/Rudis"));
+
+        let values = HashMap::from([
+            ("HOME".to_string(), OsString::from("/home/user")),
+            (
+                "XDG_CACHE_HOME".to_string(),
+                OsString::from("relative/cache"),
+            ),
+        ]);
+        assert_eq!(
+            user_cache_root_with(PlatformKind::Linux, |name| values.get(name).cloned()),
+            PathBuf::from("/home/user/.cache")
         );
     }
 }

@@ -159,6 +159,15 @@ pub fn synced_settings_with_vad(
     next
 }
 
+/// Snapshot baseline captured when `AdminCreateInvite` is dispatched, used to
+/// prevent duplicate clicks while the request is in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdminCreateInvitePending {
+    invite_count: usize,
+    last_code: Option<String>,
+    status_banner_seq: u64,
+}
+
 /// Local UI state for the Settings modal.
 #[derive(Clone, Debug)]
 pub struct SettingsModalState {
@@ -182,6 +191,7 @@ pub struct SettingsModalState {
     pub audio_scroll: ScrollArea,
     pub admin_users_scroll: ScrollArea,
     pub metrics_scroll: ScrollArea,
+    admin_create_invite_pending: Option<AdminCreateInvitePending>,
     synced_user_id: Option<Uuid>,
     synced_user_kind: Option<UserKind>,
     synced_avatar_hash: Option<String>,
@@ -229,6 +239,7 @@ impl SettingsModalState {
             audio_scroll: ScrollArea::new(),
             admin_users_scroll: ScrollArea::new(),
             metrics_scroll: ScrollArea::new(),
+            admin_create_invite_pending: None,
             synced_user_id: None,
             synced_user_kind: None,
             synced_avatar_hash: None,
@@ -361,6 +372,18 @@ impl SettingsModalState {
             .or(snapshot.avatar_error.as_deref())
     }
 
+    pub(crate) fn is_admin_create_invite_pending(&self) -> bool {
+        self.admin_create_invite_pending.is_some()
+    }
+
+    pub(crate) fn mark_admin_create_invite_pending(&mut self, snapshot: &AppStateSnapshot) {
+        self.admin_create_invite_pending = Some(AdminCreateInvitePending {
+            invite_count: snapshot.admin_invites.len(),
+            last_code: snapshot.last_created_invite_plaintext.clone(),
+            status_banner_seq: snapshot.status_banner_seq,
+        });
+    }
+
     /// Opens the modal on `tab` immediately settled (refusing `Admin` for non-admin users).
     pub fn open_on_tab(&mut self, tab: SettingsTab, snapshot: &AppStateSnapshot) -> Vec<UiAction> {
         self.open = true;
@@ -376,6 +399,7 @@ impl SettingsModalState {
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.local_avatar_error = None;
+        self.admin_create_invite_pending = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.audio_scroll.set_offset_dp(0.0, 1.0);
         self.metrics_scroll.set_offset_dp(0.0, 1.0);
@@ -407,6 +431,7 @@ impl SettingsModalState {
         self.upgrade_error = None;
         self.upgrade_success = None;
         self.local_avatar_error = None;
+        self.admin_create_invite_pending = None;
         self.profile_scroll.set_offset_dp(0.0, 1.0);
         self.audio_scroll.set_offset_dp(0.0, 1.0);
         self.metrics_scroll.set_offset_dp(0.0, 1.0);
@@ -431,6 +456,7 @@ impl SettingsModalState {
             self.capturing_hotkey = None;
             self.hotkey_duplicate_warning = None;
             self.local_avatar_error = None;
+            self.admin_create_invite_pending = None;
             self.unfocus_all_inputs();
             if snapshot.mic_test_active {
                 actions.push(UiAction::Core(CoreCommand::SetMicTest(false)));
@@ -453,6 +479,7 @@ impl SettingsModalState {
 
         if self.active_tab != target {
             self.local_avatar_error = None;
+            self.admin_create_invite_pending = None;
         }
 
         if self.active_tab == SettingsTab::AudioVideo && target != SettingsTab::AudioVideo {
@@ -500,6 +527,7 @@ impl SettingsModalState {
         self.clear_upgrade_fields();
         self.upgrade_success = None;
         self.local_avatar_error = None;
+        self.admin_create_invite_pending = None;
         self.open_dropdown = None;
         self.dragging_vad = false;
         self.dragging_mic_gain = false;
@@ -524,6 +552,13 @@ impl SettingsModalState {
         }
         if snapshot.avatar_uploading {
             self.local_avatar_error = None;
+        }
+        if let Some(pending) = self.admin_create_invite_pending.as_ref()
+            && (snapshot.admin_invites.len() != pending.invite_count
+                || snapshot.last_created_invite_plaintext != pending.last_code
+                || snapshot.status_banner_seq != pending.status_banner_seq)
+        {
+            self.admin_create_invite_pending = None;
         }
         if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;

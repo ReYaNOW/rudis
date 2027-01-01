@@ -28,7 +28,7 @@ use platform_bridges::{
     collect_completed_attachment_saves, create_media_engine, poll_video_frames_timed,
     register_pending_save,
 };
-use rudis_core::ui_contract::CoreCommand;
+use rudis_core::ui_contract::{AuthPhase, CoreCommand};
 use rudis_core::{CoreRuntime, CoreRuntimeConfig, StateStorage};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_platform::tray::{TrayCommand, TrayHandle};
@@ -38,7 +38,7 @@ use rudis_text::{BitmapEmojiRaster, IconRasterizer, SystemFallbackFonts, TextSys
 use rudis_ui::settings_hotkeys_tab::effective_hotkeys;
 use rudis_ui::{
     ElementState as UiElementState, FilePickMode, Modifiers, MouseButtonKind, UiAction, UiApp,
-    UiCursor, UiInputEvent, Viewport,
+    UiCursor, UiInputEvent, UpdateModalState, Viewport,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -64,6 +64,41 @@ const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CALL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const DROP_NO_ACTIVE_CHAT_ERROR: &str = "Выберите чат, чтобы отправить файл";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileDropDecision {
+    Accept(Uuid),
+    RejectNoActiveChat(&'static str),
+    Ignore,
+}
+
+fn classify_file_drop(can_accept: bool, active_chat_id: Option<Uuid>) -> FileDropDecision {
+    match (can_accept, active_chat_id) {
+        (true, Some(chat_id)) => FileDropDecision::Accept(chat_id),
+        (true, None) => FileDropDecision::RejectNoActiveChat(DROP_NO_ACTIVE_CHAT_ERROR),
+        (false, _) => FileDropDecision::Ignore,
+    }
+}
+
+fn copy_attachment_to_dest(
+    storage: &impl StateStorage,
+    rel_path: &str,
+    dest_path: &Path,
+) -> Result<(), String> {
+    let bytes = storage
+        .read_file(rel_path)
+        .map_err(|err| format!("Не удалось прочитать вложение из локального кэша: {err}"))?
+        .ok_or_else(|| {
+            "Не удалось сохранить вложение: файл отсутствует в локальном кэше".to_string()
+        })?;
+    rudis_platform::atomic_write(dest_path, &bytes).map_err(|err| {
+        format!(
+            "Не удалось сохранить вложение в {}: {err}",
+            dest_path.display()
+        )
+    })
+}
 
 /// Inputs driving the `winit` event loop [`ControlFlow`] policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -556,13 +591,23 @@ impl RudisDesktopApp {
 
     fn spawn_copy_attachment_to_dest(&self, rel_path: String, dest_path: PathBuf) {
         let storage = PlatformStateStorage::new(self.storage_root.clone());
-        let _ = thread::Builder::new()
+        let error_tx = self.file_pick_error_tx.clone();
+        let proxy = self.proxy.clone();
+        let spawn_result = thread::Builder::new()
             .name("rudis-save-copy".to_string())
             .spawn(move || {
-                if let Ok(Some(bytes)) = storage.read_file(&rel_path) {
-                    let _ = rudis_platform::atomic_write(&dest_path, &bytes);
+                if let Err(message) = copy_attachment_to_dest(&storage, &rel_path, &dest_path) {
+                    tracing::warn!(error = %message, "attachment save copy failed");
+                    let _ = error_tx.send(message);
+                    let _ = proxy.send_event(DesktopUserEvent::CoreWake);
                 }
             });
+        if let Err(err) = spawn_result {
+            let message = format!("Не удалось запустить сохранение вложения: {err}");
+            tracing::warn!(error = %message, "attachment save copy thread spawn failed");
+            let _ = self.file_pick_error_tx.send(message);
+            let _ = self.proxy.send_event(DesktopUserEvent::CoreWake);
+        }
     }
 
     fn dispatch_ui_event(&mut self, event_loop: &ActiveEventLoop, event: UiInputEvent) {
@@ -663,6 +708,17 @@ impl RudisDesktopApp {
 
     fn persist_window_state(&self) {
         let _ = rudis_platform::save_window_state(&self.storage_root, &self.window_state);
+    }
+
+    fn can_accept_file_drop_surface(&self) -> bool {
+        let snapshot = self.ui.snapshot();
+        !UpdateModalState::is_visible(&snapshot.update)
+            && snapshot.auth_phase == AuthPhase::Authenticated
+            && !self.ui.settings_modal().is_open()
+            && !self.ui.screen_share_picker().is_open()
+            && !self.ui.members_search().has_open_modal()
+            && !self.ui.chat_feed().has_blocking_overlay()
+            && !self.ui.is_call_fullscreen()
     }
 
     fn enqueue_dropped_file(&mut self, path: PathBuf, target_chat_id: Uuid) {
@@ -1161,10 +1217,30 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.dispatch_ui_event(event_loop, UiInputEvent::FileDragCancel);
-                if self.ui.can_accept_file_drop()
-                    && let Some(target_chat_id) = self.ui.snapshot().selected_chat_id
-                {
-                    self.enqueue_dropped_file(path, target_chat_id);
+                let active_chat_id = self.ui.snapshot().selected_chat_id;
+                match classify_file_drop(self.can_accept_file_drop_surface(), active_chat_id) {
+                    FileDropDecision::Accept(target_chat_id) => {
+                        self.enqueue_dropped_file(path, target_chat_id);
+                    }
+                    FileDropDecision::RejectNoActiveChat(message) => {
+                        tracing::info!(
+                            path = %path.display(),
+                            "file drop rejected: no active chat selected"
+                        );
+                        self.ui.set_local_error(message);
+                        self.redraw_needed = true;
+                        if !self.hidden_to_tray
+                            && let Some(runtime) = self.runtime.as_ref()
+                        {
+                            runtime.window.request_redraw();
+                        }
+                    }
+                    FileDropDecision::Ignore => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "file drop ignored: UI cannot accept drops right now"
+                        );
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {

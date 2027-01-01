@@ -28,8 +28,8 @@ use crate::AppState;
 use crate::auth::{ApiJson, AppError, AuthUser, UserRateScope};
 use crate::config::ConfigError;
 use crate::routes_attachments::{
-    MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS, TempFileGuard, hex_encode, map_media_error,
-    storage_relative_path,
+    IMAGE_TRANSCODE_ACQUIRE_TIMEOUT, MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS, TempFileGuard,
+    acquire_transcode_permit, hex_encode, map_media_error, storage_relative_path,
 };
 use crate::routes_chats::require_active_member;
 use crate::routes_stickers::{
@@ -43,6 +43,7 @@ const KLIPY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const TRENDING_CACHE_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
 const VERIFIED_GIF_KEY_TTL: Duration = Duration::from_secs(3600);
+const GIF_PROXY_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_CATEGORIES_CACHE_ENTRIES: usize = 64;
 const MAX_PROXY_CACHE_ENTRIES: usize = 512;
@@ -190,9 +191,25 @@ impl GifState {
     }
 
     pub(crate) fn get_cached_proxy(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        let guard = self.proxy_cache.read().ok()?;
-        let entry = guard.get(url)?;
-        Some((entry.bytes.clone(), entry.content_type.clone()))
+        self.get_cached_proxy_with_ttl(url, GIF_PROXY_CACHE_TTL)
+    }
+
+    fn get_cached_proxy_with_ttl(&self, url: &str, ttl: Duration) -> Option<(Vec<u8>, String)> {
+        {
+            let guard = self.proxy_cache.read().ok()?;
+            let entry = guard.get(url)?;
+            if entry.inserted_at.elapsed() <= ttl {
+                return Some((entry.bytes.clone(), entry.content_type.clone()));
+            }
+        }
+        if let Ok(mut guard) = self.proxy_cache.write()
+            && guard
+                .get(url)
+                .is_some_and(|entry| entry.inserted_at.elapsed() > ttl)
+        {
+            guard.remove(url);
+        }
+        None
     }
 
     pub(crate) fn put_cached_proxy(&self, url: String, bytes: Vec<u8>, content_type: String) {
@@ -1220,17 +1237,9 @@ pub async fn import_gif(
     let sha256_bytes: Vec<u8> = Sha256::digest(&raw_bytes).to_vec();
     let sha256_hex = hex_encode(&sha256_bytes);
 
-    let permit = state
-        .image_transcode_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorCode::ServiceUnavailable,
-                "image transcoder unavailable",
-            )
-        })?;
+    let permit =
+        acquire_transcode_permit(&state.image_transcode_sem, IMAGE_TRANSCODE_ACQUIRE_TIMEOUT)
+            .await?;
 
     let validated = match tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1541,5 +1550,70 @@ mod tests {
         let parsed105 = parse_klipy_gif_response(&p105, MAX_KLIPY_PAGE);
         assert!(!parsed105.has_next);
         assert_eq!(parsed105.next_page, 105);
+    }
+
+    #[test]
+    fn proxy_cache_evicts_expired_entries_and_serves_fresh_entries() {
+        let state = GifState::new().expect("create gif state");
+        let fresh_url = "https://static.klipy.com/fresh.gif";
+        let expired_url = "https://static.klipy.com/expired.gif";
+
+        state.put_cached_proxy(
+            fresh_url.to_owned(),
+            b"GIF89a-fresh".to_vec(),
+            "image/gif".to_owned(),
+        );
+        assert_eq!(
+            state.get_cached_proxy(fresh_url),
+            Some((b"GIF89a-fresh".to_vec(), "image/gif".to_owned()))
+        );
+
+        if let Some(expired_at) =
+            Instant::now().checked_sub(GIF_PROXY_CACHE_TTL + Duration::from_secs(1))
+        {
+            state
+                .proxy_cache
+                .write()
+                .expect("write proxy cache")
+                .insert(
+                    expired_url.to_owned(),
+                    CachedProxyBytes {
+                        bytes: b"GIF89a-old".to_vec(),
+                        content_type: "image/gif".to_owned(),
+                        inserted_at: expired_at,
+                    },
+                );
+            assert!(state.get_cached_proxy(expired_url).is_none());
+            assert!(
+                !state
+                    .proxy_cache
+                    .read()
+                    .expect("read proxy cache")
+                    .contains_key(expired_url),
+                "expired proxy entry should be evicted from cache"
+            );
+        } else {
+            // Fallback for freshly booted hosts where monotonic uptime < GIF_PROXY_CACHE_TTL.
+            let short_ttl = Duration::from_millis(5);
+            state.put_cached_proxy(
+                expired_url.to_owned(),
+                b"GIF89a-old".to_vec(),
+                "image/gif".to_owned(),
+            );
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(
+                state
+                    .get_cached_proxy_with_ttl(expired_url, short_ttl)
+                    .is_none()
+            );
+            assert!(
+                !state
+                    .proxy_cache
+                    .read()
+                    .expect("read proxy cache")
+                    .contains_key(expired_url),
+                "expired proxy entry should be evicted from cache"
+            );
+        }
     }
 }

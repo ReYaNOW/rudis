@@ -88,3 +88,65 @@ fn notifications_send_diag_log_button_emits_command_and_blocks_while_sending() {
         })]
     );
 }
+
+#[test]
+fn admin_create_invite_double_click_emits_single_command_until_snapshot_updates() {
+    use chrono::Utc;
+    use rudis_core::ui_contract::AuthPhase;
+
+    let mut modal = SettingsModalState::new();
+    let btn = Rect::new(120.0, 260.0, 204.0, 32.0);
+    modal.layout.admin_create_invite_rect = Some(btn);
+    let click_x = btn.x + btn.w * 0.5;
+    let click_y = btn.y + btn.h * 0.5;
+
+    let mut snapshot = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        me: Some(UserDto {
+            id: Uuid::new_v4(),
+            username: Some("admin".to_string()),
+            display_name: "Admin".to_string(),
+            kind: UserKind::Registered,
+            is_admin: true,
+            disabled_at: None,
+            created_at: Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        }),
+        ..AppStateSnapshot::default()
+    };
+
+    let expected_cmd = UiAction::Core(CoreCommand::AdminCreateInvite(CreateInviteRequest {
+        max_uses: Some(1),
+        expires_in_hours: Some(24),
+    }));
+
+    // Two consecutive clicks emit exactly one AdminCreateInvite.
+    let mut actions = Vec::new();
+    modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
+    modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
+    assert_eq!(actions, vec![expected_cmd.clone()]);
+    assert!(modal.is_admin_create_invite_pending());
+
+    // Unchanged snapshot keeps the button guarded.
+    modal.sync_from_snapshot(&snapshot);
+    actions.clear();
+    modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
+    assert!(actions.is_empty());
+
+    // Once the created invite lands in the snapshot, a new click is allowed.
+    snapshot.last_created_invite_plaintext = Some("INVITE-1234".to_string());
+    modal.sync_from_snapshot(&snapshot);
+    assert!(!modal.is_admin_create_invite_pending());
+    modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
+    assert_eq!(actions, vec![expected_cmd.clone()]);
+
+    // A failure status banner also clears the pending guard so the admin can retry.
+    snapshot.status_banner = Some("Failed to create invite: timeout".to_string());
+    snapshot.status_banner_seq = 1;
+    modal.sync_from_snapshot(&snapshot);
+    assert!(!modal.is_admin_create_invite_pending());
+    actions.clear();
+    modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
+    assert_eq!(actions, vec![expected_cmd]);
+}
