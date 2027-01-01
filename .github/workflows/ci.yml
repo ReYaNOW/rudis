@@ -13,6 +13,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   linux:
@@ -25,40 +27,40 @@ jobs:
           POSTGRES_USER: rudis
           POSTGRES_PASSWORD: rudis_ci_password
           POSTGRES_DB: rudis_test
+          POSTGRES_INITDB_ARGS: "--nosync"
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd="pg_isready -U rudis -d rudis_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
     env:
-      CC: clang-21
-      CXX: clang++-21
-      LIBCLANG_PATH: /usr/lib/llvm-21/lib
+      CC: clang
+      CXX: clang++
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       DATABASE_URL: postgres://rudis:rudis_ci_password@127.0.0.1:5432/rudis_test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux system dependencies and LLVM 21
+      - name: Install Linux system dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl gnupg lsb-release software-properties-common \
-            pkg-config cmake ninja-build \
+            ca-certificates curl pkg-config cmake ninja-build \
+            clang libclang-dev llvm-dev mold \
             libv4l-dev libasound2-dev libglib2.0-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
             libpipewire-0.3-dev libspa-0.2-dev \
             libssl-dev libdbus-1-dev xvfb xauth
-          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21
-          sudo apt-get install -y --no-install-recommends libclang-21-dev
-          clang-21 --version
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+          clang --version
+          mold --version
 
       - name: Install Rust toolchain (>= 1.92)
         uses: dtolnay/rust-toolchain@stable
@@ -82,34 +84,39 @@ jobs:
       - name: Check formatting
         run: make fmt-check
 
-      - name: Check workspace
-        run: make check
-
-      - name: Run Clippy
+      - name: Run Clippy (checks all targets)
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
-      - name: Run workspace tests
-        run: make test
-
-      - name: Linux X11 screen capture test under Xvfb
-        run: xvfb-run -a -s "-screen 0 1280x720x24" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 cargo test -p rudis-rtc --lib screen_capture::linux_x11
-
-      - name: Run rudis-media progressive JXL TOC tests
-        run: cargo test -p rudis-media --features toc
+      - name: Run workspace tests (with Xvfb X11 screen capture)
+        run: xvfb-run -a -s "-screen 0 1280x720x24" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 make test
 
       - name: Run server DB integration tests
-        run: make test-server-db
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          cargo test --workspace -- --ignored --skip detached_stdin_eof_helper --skip windows_detached_stdin_eof_helper
 
       - name: Run headless smoke render (software Mesa)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: make headless-smoke
+        run: |
+          set -euo pipefail
+          if [ -x target/debug/rudis-headless ]; then
+            ./target/debug/rudis-headless /tmp/rudis-stage0-smoke.png
+          else
+            make headless-smoke
+          fi
 
-      - name: Self-test packaging scripts
+      - name: Run rudis-media progressive JXL TOC tests
+        run: cargo test -p rudis-media --features toc
+
+      - name: Self-test packaging and ops scripts
         run: |
           python3 scripts/build_macos.py --self-test
           python3 scripts/build_windows.py --self-test
           python3 scripts/build_manifest.py --self-test
+          python3 scripts/homesrv_deploy.py --self-test
+          python3 -m unittest discover -s scripts -p "test_homesrv_ops.py"
 
   desktop-os:
     name: ${{ matrix.name }} (${{ matrix.os }})
@@ -145,10 +152,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-webrtc-sys-
 
-      - name: Check workspace
-        run: cargo check --workspace --all-targets
-
-      - name: Run Clippy
+      - name: Run Clippy (checks all targets)
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Setup temporary unlocked macOS keychain
