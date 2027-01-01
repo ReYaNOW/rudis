@@ -12,7 +12,7 @@ mkdir -p acme-webroot certs/chat certs/turn
 ```
 
 Replace `<chat-domain>` and `turn.<domain>` in:
-- `openresty/rudis.conf`
+- `openresty/rudis.conf` (copied from `openresty/rudis.conf.example`)
 - `livekit.yaml` (copied from `livekit.yaml.example`)
 - host HAProxy config (from `haproxy-snippet.cfg`)
 

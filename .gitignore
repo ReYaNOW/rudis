@@ -11,3 +11,8 @@ android/.cache/
 *.tmp
 __pycache__/
 *.pyc
+deploy/homesrv/.env
+deploy/homesrv/livekit.yaml
+deploy/homesrv/openresty/rudis.conf
+deploy/homesrv/certs/
+deploy/homesrv/releases/
