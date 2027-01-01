@@ -78,6 +78,7 @@ pub struct MobileMediaViewer {
     item: Option<MediaViewerItem>,
     dismiss_drag_px: f32,
     pending_save_after_download: bool,
+    last_fitted_size_px: (f32, f32),
     layout: MobileMediaViewerLayout,
 }
 
@@ -91,13 +92,40 @@ impl MobileMediaViewer {
         self.item = Some(item);
         self.dismiss_drag_px = 0.0;
         self.pending_save_after_download = false;
+        self.last_fitted_size_px = (0.0, 0.0);
     }
 
     pub fn reset(&mut self) {
         self.item = None;
         self.dismiss_drag_px = 0.0;
         self.pending_save_after_download = false;
+        self.last_fitted_size_px = (0.0, 0.0);
         self.layout = MobileMediaViewerLayout::default();
+    }
+
+    /// Returns the fitted media size in physical pixels for pan clamping.
+    #[must_use]
+    pub fn fitted_size_px(
+        &self,
+        viewport_px: (u32, u32),
+        insets: MobileInsets,
+        scale: f32,
+    ) -> (f32, f32) {
+        if self.last_fitted_size_px.0 > 0.0 && self.last_fitted_size_px.1 > 0.0 {
+            return self.last_fitted_size_px;
+        }
+        let s = safe_mobile_scale(scale);
+        let vw = (viewport_px.0 as f32 / s).round();
+        let vh = (viewport_px.1 as f32 / s).round();
+        let top_dp = (insets.top_px.max(0) as f32 / s).round();
+        let bot_dp = (insets.bottom_px.max(0) as f32 / s).round();
+        let header_y = (top_dp + 8.0).round();
+        let save_y = (vh - bot_dp - 44.0 - 16.0).round();
+        let area_top = (header_y + 52.0).round();
+        let area_bot = (save_y - 12.0).round();
+        let area_h = (area_bot - area_top).max(80.0);
+        let (bw, bh) = self.compute_fitted_size((vw - 16.0).max(80.0), area_h);
+        ((bw * s).round(), (bh * s).round())
     }
 
     #[must_use]
@@ -149,17 +177,13 @@ impl MobileMediaViewer {
                 ..GestureTarget::default()
             };
         }
-        let (drag, scroll_x) = if pinch_scale > 1.01 {
-            (
-                GestureDrag::Scroll(NODE_VIEWER_DRAG_SCROLL),
-                Some(NODE_VIEWER_DRAG_SCROLL),
-            )
+        let drag = if pinch_scale > 1.01 {
+            GestureDrag::Pan2D(NODE_VIEWER_DRAG_SCROLL)
         } else {
-            (GestureDrag::Sheet(NODE_VIEWER_DRAG_SHEET), None)
+            GestureDrag::Sheet(NODE_VIEWER_DRAG_SHEET)
         };
         GestureTarget {
             drag,
-            scroll_x,
             ..GestureTarget::default()
         }
     }
@@ -280,11 +304,18 @@ impl MobileMediaViewer {
         let area_bot = (save_y - 12.0).round();
         let area_h = (area_bot - area_top).max(80.0);
         let (base_w, base_h) = self.compute_fitted_size((vw - 16.0).max(80.0), area_h);
-        let zoom = args.pinch_zoom.scale.clamp(1.0, 5.0);
+        self.last_fitted_size_px = ((base_w * s).round(), (base_h * s).round());
+        let zoom = args.pinch_zoom.scale.clamp(1.0, 4.0);
         let scaled_w = (base_w * zoom).round();
         let scaled_h = (base_h * zoom).round();
-        let pan_x_dp = (args.pinch_zoom.pan_x_px / s).round();
-        let pan_y_dp = (args.pinch_zoom.pan_y_px / s).round();
+        let max_pan_x_dp = ((base_w * (zoom - 1.0)) * 0.5).max(0.0);
+        let max_pan_y_dp = ((base_h * (zoom - 1.0)) * 0.5).max(0.0);
+        let pan_x_dp = (args.pinch_zoom.pan_x_px / s)
+            .clamp(-max_pan_x_dp, max_pan_x_dp)
+            .round();
+        let pan_y_dp = (args.pinch_zoom.pan_y_px / s)
+            .clamp(-max_pan_y_dp, max_pan_y_dp)
+            .round();
         let media_x = ((vw - scaled_w) * 0.5 + pan_x_dp).round();
         let media_y = (area_top + (area_h - scaled_h) * 0.5 + pan_y_dp + drag_dp).round();
         let media_rect = snap_rect(Rect::new(media_x, media_y, scaled_w, scaled_h), s);

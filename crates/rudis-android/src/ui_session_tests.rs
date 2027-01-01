@@ -2,15 +2,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rudis_core::{
-    CoreCommand, MediaDevice, MediaEngineError, SecretStoreError, UiVideoFrame, UiWaker, VideoSlot,
+    ActiveCallState, AppStateSnapshot, AuthPhase, CoreCommand, MediaDevice, MediaEngineError,
+    SecretStoreError, UiVideoFrame, UiWaker, VideoSlot,
 };
-use rudis_draw::{Color, DrawCmd, DrawList, Executor, Rect, TextureIds};
+use rudis_draw::{Color, DrawCmd, DrawList, Executor, Rect, TextureId, TextureIds};
+use rudis_proto::{CallKind, CallStatus, CallSummaryDto};
 use rudis_text::{
     EmojiBitmap, EmojiRaster, Paragraph, SystemFallbackFonts, TextStyle, TextSystem, Wrap,
 };
 use rudis_ui::mobile::{
-    AutofillHint, BottomSheetKind, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer, MobileInsets,
-    MobileOutput, ScreenId, ShellEffect, TouchAction,
+    AutofillHint, BottomSheetKind, ImeAction, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+    MobileInsets, MobileOutput, ScreenId, ShellEffect, TouchAction,
 };
 use uuid::Uuid;
 
@@ -513,19 +515,12 @@ fn test_attach_activity_new_gen_tears_down_old_surface_and_blocks_stale_render()
 #[test]
 fn test_call_join_approved_and_camera_enable_activity_events() {
     let waker = Arc::new(ActivityUiWaker::new());
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
     let destroys = Arc::new(AtomicUsize::new(0));
     let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
         Arc::clone(&waker),
         Box::new(CountingBackend::new(Arc::clone(&destroys))),
     );
-    assert!(session.attach_activity(
-        1,
-        Some(Arc::new(move || {
-            wakes_cb.fetch_add(1, Ordering::SeqCst);
-        })),
-    ));
+    assert!(session.attach_activity(1, None));
 
     let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-call-join");
 
@@ -544,7 +539,6 @@ fn test_call_join_approved_and_camera_enable_activity_events() {
         .on_activity_event(1, &host, cam_payload)
         .expect("set_camera_enabled must parse and dispatch");
     assert!(cam_handled);
-    assert!(wakes.load(Ordering::SeqCst) >= 2);
 
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
@@ -610,9 +604,6 @@ fn test_back_pressed_on_root_screen_emits_one_shot_exit_app_effect() {
 
 #[test]
 fn test_resolve_call_join_command_accept_join_and_start() {
-    use rudis_core::AppStateSnapshot;
-    use rudis_proto::{CallKind, CallStatus, CallSummaryDto};
-
     let chat_id = Uuid::new_v4();
     let incoming_call_id = Uuid::new_v4();
     let group_call_id = Uuid::new_v4();
@@ -873,6 +864,7 @@ fn test_ime_field_to_json_serializes_username_and_visible_password() {
                 text: "alice".to_string(),
                 placeholder: "Username".to_string(),
                 input_type: ImeInputType::Username,
+                ime_action: ImeAction::Next,
                 autofill_hint: AutofillHint::Username,
                 focused: true,
                 multiline: false,
@@ -886,6 +878,7 @@ fn test_ime_field_to_json_serializes_username_and_visible_password() {
                 text: "secret".to_string(),
                 placeholder: "Password".to_string(),
                 input_type: ImeInputType::VisiblePassword,
+                ime_action: ImeAction::Done,
                 autofill_hint: AutofillHint::Password,
                 focused: false,
                 multiline: false,
@@ -901,5 +894,398 @@ fn test_ime_field_to_json_serializes_username_and_visible_password() {
     assert_eq!(json["back_intercept"], serde_json::Value::Bool(true));
     let fields = json["ime_fields"].as_array().expect("ime_fields array");
     assert_eq!(fields[0]["input_type"], "username");
+    assert_eq!(fields[0]["ime_action"], "next");
     assert_eq!(fields[1]["input_type"], "visible_password");
+    assert_eq!(fields[1]["ime_action"], "done");
+}
+
+type RecordedBatch = (Vec<DrawCmd>, Vec<u8>);
+
+struct RecordingPixelsExecutor {
+    batches: Arc<Mutex<Vec<RecordedBatch>>>,
+}
+
+impl Executor for RecordingPixelsExecutor {
+    fn execute(&mut self, list: &DrawList) {
+        self.batches
+            .lock()
+            .expect("batches lock")
+            .push((list.cmds().to_vec(), list.texture_pixels().to_vec()));
+    }
+
+    fn read_rgba(&mut self, _w: u32, _h: u32) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn test_render_frame_atlas_overflow_preserves_pass1_texture_ops() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let mut session = UiSession::<RecordingPixelsExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        RecordingPixelsExecutor {
+            batches: Arc::clone(&batches),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+    let rgba_tex = TextureId(101);
+    let yuv_tex = TextureId(102);
+    let free_tex = TextureId(103);
+    let rgba_pixels = [7u8; 16];
+    let y_plane = [16u8; 4];
+    let u_plane = [128u8; 1];
+    let v_plane = [129u8; 1];
+
+    let mut pass = 0usize;
+    let _ = session.execute_frame_passes(|ctx| {
+        pass += 1;
+        ctx.list
+            .begin(ctx.viewport_px.0, ctx.viewport_px.1, ctx.scale, None);
+        if pass == 1 {
+            ctx.list.upload_texture(rgba_tex, 2, 2, &rgba_pixels);
+            ctx.list
+                .upload_yuv_i420(yuv_tex, 2, 2, &y_plane, &u_plane, &v_plane);
+            ctx.list.free_texture(free_tex);
+
+            let mut para = Paragraph::new(Wrap::Words);
+            para.push(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                TextStyle::sans(
+                    220.0,
+                    Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                ),
+            );
+            para.layout(ctx.text, 4000.0, ctx.scale);
+            ctx.text.draw_paragraph(ctx.list, &para, 0.0, 0.0);
+            assert!(
+                ctx.text.atlas_overflowed(),
+                "pass 1 must overflow the glyph atlas"
+            );
+        }
+        // Pass 2 calls `ctx.list.begin(...)` and does not re-emit the Pass 1 texture ops.
+        MobileOutput::default()
+    });
+
+    assert_eq!(pass, 2);
+    let recorded = batches.lock().expect("batches lock");
+    assert_eq!(
+        recorded.len(),
+        2,
+        "prep_draw_list (Pass 1 texture ops) and Pass 2 draw_list must both execute"
+    );
+    let (prep_cmds, prep_pixels) = &recorded[0];
+    let rgba_upload = prep_cmds.iter().find_map(|c| match *c {
+        DrawCmd::UploadTexture(u) if u.tex == rgba_tex => Some(u),
+        _ => None,
+    });
+    let rgba_upload =
+        rgba_upload.expect("Pass 1 UploadTexture must be preserved in prep_draw_list");
+    assert_eq!(rgba_upload.w, 2);
+    assert_eq!(rgba_upload.h, 2);
+    assert_eq!(
+        &prep_pixels[rgba_upload.offset..rgba_upload.offset + rgba_pixels.len()],
+        &rgba_pixels
+    );
+
+    let yuv_upload = prep_cmds.iter().find_map(|c| match *c {
+        DrawCmd::UploadYuvI420(u) if u.tex == yuv_tex => Some(u),
+        _ => None,
+    });
+    let yuv_upload = yuv_upload.expect("Pass 1 UploadYuvI420 must be preserved in prep_draw_list");
+    assert_eq!(yuv_upload.w, 2);
+    assert_eq!(yuv_upload.h, 2);
+    assert_eq!(
+        &prep_pixels[yuv_upload.offset..yuv_upload.offset + 6],
+        &[16u8, 16, 16, 16, 128, 129]
+    );
+
+    assert!(
+        prep_cmds.contains(&DrawCmd::FreeTexture(free_tex)),
+        "Pass 1 FreeTexture must be preserved in prep_draw_list"
+    );
+}
+
+#[test]
+fn test_open_from_notification_cold_start_and_same_chat_overlay_dismiss() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-notif-cold");
+    let chat_id = Uuid::new_v4();
+    let payload = format!(r#"{{"type":"open_from_notification","chat_id":"{chat_id}"}}"#);
+
+    // Cold start: notification arrives before authentication completes.
+    assert!(
+        session
+            .on_activity_event(1, &host, payload.as_bytes())
+            .expect("open_from_notification must parse")
+    );
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Auth);
+    assert_eq!(
+        session.pending_notification_target,
+        Some(super::PendingNotificationTarget::Chat(chat_id))
+    );
+
+    // Frame while still Authenticating must keep the pending target intact.
+    let mut auth_cmds = Vec::new();
+    let authenticating = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticating,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&authenticating, None, 1_000_000, |cmd| {
+        auth_cmds.push(cmd);
+    });
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Auth);
+    assert!(
+        !auth_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+    assert_eq!(
+        session.pending_notification_target,
+        Some(super::PendingNotificationTarget::Chat(chat_id))
+    );
+
+    // First Authenticated frame navigates to Chat(chat_id), emits SelectChat, and clears target.
+    let mut authed_cmds = Vec::new();
+    let authenticated = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 2_000_000, |cmd| {
+        authed_cmds.push(cmd);
+    });
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(chat_id)
+    );
+    assert_eq!(session.pending_notification_target, None);
+    assert!(authed_cmds.iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_id
+    )));
+
+    // Same chat already open with BottomSheet + Picker + IME focus -> notification dismisses all.
+    session
+        .mobile_ui
+        .stack_mut()
+        .open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 3_000_000);
+    session.mobile_ui.ime_mut().set_picker_open(true);
+    session
+        .mobile_ui
+        .ime_mut()
+        .set_focused_field(Some(ImeFieldId::SheetChatSearch));
+
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_id));
+    let mut overlay_cmds = Vec::new();
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 4_000_000, |cmd| {
+        overlay_cmds.push(cmd);
+    });
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(chat_id)
+    );
+    assert!(!session.mobile_ui.stack().has_interactive_overlay());
+    assert!(!session.mobile_ui.ime().is_picker_open());
+    assert_eq!(session.mobile_ui.ime().focused_field(), None);
+    assert_eq!(session.pending_notification_target, None);
+    assert!(overlay_cmds.iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_id
+    )));
+
+    // MediaViewer open on top of the same chat -> notification pops MediaViewer back to the chat.
+    session
+        .mobile_ui
+        .stack_mut()
+        .push_screen(ScreenId::MediaViewer);
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_id));
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 5_000_000, |_| {});
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(chat_id)
+    );
+    assert_eq!(session.pending_notification_target, None);
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_open_from_notification_call_cold_start_and_stale_call_clears() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let call_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let starter_id = Uuid::new_v4();
+    let summary: CallSummaryDto = serde_json::from_value(serde_json::json!({
+        "id": call_id,
+        "chat_id": chat_id,
+        "kind": CallKind::Dm,
+        "status": CallStatus::Active,
+        "started_by": starter_id,
+        "started_at": "2027-01-01T00:00:00Z",
+        "participants": [],
+    }))
+    .expect("call summary");
+
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Call);
+    let with_call = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        active_call: Some(ActiveCallState {
+            call_id,
+            chat_id,
+            kind: CallKind::Dm,
+            status: CallStatus::Active,
+            started_at: summary.started_at,
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        }),
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&with_call, None, 1_000_000, |_| {});
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Call);
+    assert_eq!(
+        session.mobile_ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Call]
+    );
+    assert_eq!(session.pending_notification_target, None);
+
+    // If the call has already ended by the time authentication finishes, target clears without hanging.
+    session.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Call);
+    let no_call = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        active_call: None,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&no_call, None, 2_000_000, |_| {});
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Chats);
+    assert_eq!(session.pending_notification_target, None);
+}
+
+#[test]
+fn test_logout_transition_and_no_duplicate_wake_on_regular_activity_events() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(
+        1,
+        Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    ));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-m2-logout");
+
+    // Regular activity events handled alongside Kotlin's requestFrameOnMain() must not duplicate wake().
+    assert!(
+        session
+            .on_activity_event(
+                1,
+                &host,
+                br#"{"type":"text_input","field_id":"auth_username","text":"alice","selection_start":5,"selection_end":5}"#,
+            )
+            .expect("text_input")
+    );
+    assert!(
+        session
+            .on_activity_event(1, &host, br#"{"type":"back_pressed"}"#)
+            .expect("back_pressed")
+    );
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "regular activity events must not issue duplicate waker.wake()"
+    );
+
+    // trim_memory is not followed by requestFrameOnMain() on Kotlin, so it wakes to flush GPU frees.
+    assert!(
+        session
+            .on_activity_event(1, &host, br#"{"type":"trim_memory","level":"critical"}"#)
+            .expect("trim_memory")
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "trim_memory must wake UI thread to flush pending GPU texture frees"
+    );
+
+    // Authenticated -> LoggedOut transition clears was_authenticated and pending notification target.
+    let authenticated = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 1_000_000, |_| {});
+    assert!(session.was_authenticated);
+
+    session.pending_notification_target =
+        Some(super::PendingNotificationTarget::Chat(Uuid::new_v4()));
+    let logged_out = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&logged_out, None, 2_000_000, |_| {});
+    assert!(!session.was_authenticated);
+    assert_eq!(session.pending_notification_target, None);
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
 }

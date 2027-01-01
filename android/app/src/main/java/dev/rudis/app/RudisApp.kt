@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -129,11 +130,14 @@ interface PickersDelegate {
         maxAttachmentBytes: Long = PickersBridge.DEFAULT_MAX_AVATAR_BYTES,
     ) {}
     fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean = false
+    fun saveInstanceState(outState: Bundle) {}
+    fun restoreInstanceState(savedInstanceState: Bundle?) {}
 }
 
-/** Delegate for saving downloads and clipboard operations (extended in Task 15: `MediaBridge`). */
+/** Delegate for saving downloads, opening files, and clipboard operations (extended in Task 15: `MediaBridge`). */
 interface MediaDelegate {
     fun saveToDownloads(context: Context, localPath: String, filename: String, mime: String) {}
+    fun openFile(context: Context, path: String, mime: String) {}
     fun copyToClipboard(context: Context, text: String) {
         if (text.isEmpty()) return
         val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return

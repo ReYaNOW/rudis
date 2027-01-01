@@ -895,7 +895,6 @@ fn test_chat_revision_bump_without_message_changes_preserves_window_cache() {
     ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
     let _ = run_frame(&mut ui, &snap, 2_000_000);
 
-    let initial_key = ui.chat().sync_key;
     let initial_layouts = ui.chat().window.layouts;
     assert!(initial_layouts > 0, "initial render must lay out messages");
     assert_eq!(ui.chat().layout().rendered_rows.len(), 6);
@@ -906,19 +905,23 @@ fn test_chat_revision_bump_without_message_changes_preserves_window_cache() {
     snap.online_user_ids.insert(peer_id);
     let _ = run_frame(&mut ui, &snap, 3_000_000);
 
-    assert_eq!(ui.chat().sync_key, initial_key);
     assert_eq!(
         ui.chat().window.layouts,
         initial_layouts,
         "global revision bump without message changes must not recreate Window"
     );
 
-    // Mutating an actual message in the active chat updates sync_key and rebuilds Window.
+    // Mutating an actual message in the active chat updates only that item incrementally.
     snap.revision = 3;
     snap.messages[5].body = "Отредактированное сообщение".to_owned();
     let _ = run_frame(&mut ui, &snap, 4_000_000);
 
-    assert_ne!(ui.chat().sync_key, initial_key);
+    assert_eq!(ui.chat().sync_meta.revision, 3);
+    assert_eq!(
+        ui.chat().window.layouts,
+        initial_layouts + 1,
+        "single-message edit must replace only one item incrementally"
+    );
     assert_eq!(ui.chat().layout().rendered_rows.len(), 6);
 }
 

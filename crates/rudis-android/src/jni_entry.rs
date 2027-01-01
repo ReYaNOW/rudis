@@ -29,7 +29,7 @@ use crate::media::{
     CallMediaBridge, JoinRoomCommand, PlayoutVolumes, RoomConnectionState, VideoFrameMeta,
 };
 use crate::protocol::{MAX_AUDIO_BANDS, MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES};
-use crate::storage::KeystoreBridge;
+use crate::storage::{KeystoreBridge, classify_keystore_exception};
 use crate::ui_session::{ActivityUiWaker, UiSession};
 use crate::{HostBridges, HostInitConfig, HostShellBridge, NotificationBridge, RudisCoreHost};
 
@@ -126,16 +126,7 @@ fn classify_keystore_error(env: &mut JNIEnv<'_>, err: jni::errors::Error) -> Sec
         jni::errors::Error::JavaException => take_java_exception(env),
         other => other.to_string(),
     };
-    if detail.contains("AEADBadTagException")
-        || detail.contains("KeyPermanentlyInvalidatedException")
-        || detail.contains("Corrupted")
-    {
-        SecretStoreError::Corrupted(detail)
-    } else if detail.contains("KeyStoreException") || detail.contains("Unavailable") {
-        SecretStoreError::Unavailable(detail)
-    } else {
-        SecretStoreError::Io(detail)
-    }
+    classify_keystore_exception(detail)
 }
 
 fn cache_class(env: &mut JNIEnv<'_>, name: &str) -> Result<GlobalRef, String> {

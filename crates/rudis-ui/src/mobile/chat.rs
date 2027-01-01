@@ -11,14 +11,12 @@
 //! - Pinned visible attachment & avatar IDs reported to `MobileUi` for
 //!   `CoreCommand::TrimMemory`.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
-use rudis_proto::ChatKind;
+use rudis_proto::{ChatKind, MessageDto};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -30,8 +28,8 @@ use crate::widgets::{rect_contains, round_px, snap_rect};
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
 use super::icons::draw_icon;
 use super::ime::{
-    AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec,
-    ImeInputType, ImeLayer,
+    AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP, ImeAction, ImeFieldId,
+    ImeFieldSpec, ImeInputType, ImeLayer,
 };
 use super::media_viewer::MediaViewerItem;
 use super::stack::{BottomSheetKind, OverlayKind, ScreenId, ScreenStack};
@@ -78,6 +76,7 @@ pub(super) const NODE_SHEET_DYNAMIC_BASE: u64 = 11_100;
 const NODE_FEED_DYNAMIC_BASE: u64 = 12_000;
 
 const JUMP_TO_BOTTOM_THRESHOLD_DP: f32 = 120.0;
+const LOAD_OLDER_THRESHOLD_DP: f32 = 120.0;
 
 /// Active tab inside the «Участники и поиск по чату» bottom sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,21 +184,21 @@ pub(crate) struct ChatRenderArgs<'a> {
     pub scale: f32,
 }
 
+type SavedFeedAnchor = (usize, [Option<Uuid>; 3], f32);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FeedSyncKey {
+struct FeedSyncMeta {
     chat_id: Option<Uuid>,
     me_id: Option<Uuid>,
-    count: usize,
-    first_id: Option<Uuid>,
-    last_id: Option<Uuid>,
-    content_hash: u64,
     scale_bits: u32,
+    revision: u64,
 }
 
 /// Stateful controller for the mobile `Chat` screen.
 pub struct MobileChatScreen {
     window: Window<MobileMessageItem>,
-    sync_key: FeedSyncKey,
+    sync_meta: FeedSyncMeta,
+    older_load_requested_oldest_seq: Option<i64>,
     scroll_y_px: f32,
     max_scroll_px: i32,
     pending_top_shift_px: i64,
@@ -229,7 +228,8 @@ impl MobileChatScreen {
     pub fn new() -> Self {
         Self {
             window: Window::new(Vec::new()),
-            sync_key: FeedSyncKey::default(),
+            sync_meta: FeedSyncMeta::default(),
+            older_load_requested_oldest_seq: None,
             scroll_y_px: 0.0,
             max_scroll_px: 0,
             pending_top_shift_px: 0,
@@ -251,7 +251,8 @@ impl MobileChatScreen {
 
     pub fn reset(&mut self) {
         self.window = Window::new(Vec::new());
-        self.sync_key = FeedSyncKey::default();
+        self.sync_meta = FeedSyncMeta::default();
+        self.older_load_requested_oldest_seq = None;
         self.scroll_y_px = 0.0;
         self.max_scroll_px = 0;
         self.pending_top_shift_px = 0;
@@ -327,6 +328,15 @@ impl MobileChatScreen {
 
     pub(crate) fn take_scroll_origin_shift_px(&mut self) -> i64 {
         std::mem::take(&mut self.pending_top_shift_px)
+    }
+
+    pub(crate) fn needs_background_frame(&self) -> bool {
+        !self.window.is_empty() && (!self.window.complete() || self.window.prefetch_pending())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_layouts(&self) -> u64 {
+        self.window.layouts
     }
 
     #[must_use]
@@ -406,7 +416,8 @@ impl MobileChatScreen {
                 };
             }
         }
-        let long_node = if rect_contains(self.layout.feed_rect, x, y) {
+        let in_feed = rect_contains(self.layout.feed_rect, x, y);
+        let long_node = if in_feed {
             self.feed_long_hits
                 .iter()
                 .rev()
@@ -415,17 +426,17 @@ impl MobileChatScreen {
         } else {
             None
         };
-        for (id, rect, _) in self.feed_hits.iter().rev() {
-            if rect_contains(*rect, x, y) {
-                return GestureTarget {
-                    tap: Some(*id),
-                    long: long_node,
-                    drag: GestureDrag::Scroll(CHAT_FEED_SCROLL_DRAG),
-                    ..GestureTarget::default()
-                };
+        if in_feed {
+            for (id, rect, _) in self.feed_hits.iter().rev() {
+                if rect_contains(*rect, x, y) {
+                    return GestureTarget {
+                        tap: Some(*id),
+                        long: long_node,
+                        drag: GestureDrag::Scroll(CHAT_FEED_SCROLL_DRAG),
+                        ..GestureTarget::default()
+                    };
+                }
             }
-        }
-        if rect_contains(self.layout.feed_rect, x, y) {
             return GestureTarget {
                 long: long_node,
                 drag: GestureDrag::Scroll(CHAT_FEED_SCROLL_DRAG),
@@ -639,6 +650,7 @@ impl MobileChatScreen {
                     .unwrap_or_default(),
                 placeholder: "Сообщение...".to_owned(),
                 input_type: ImeInputType::MultilineMessage,
+                ime_action: ImeAction::None,
                 autofill_hint: AutofillHint::None,
                 focused: focused == Some(ImeFieldId::ChatComposer),
                 multiline: true,
@@ -658,6 +670,7 @@ impl MobileChatScreen {
                     .unwrap_or_default(),
                 placeholder: "Поиск по чату...".to_owned(),
                 input_type: ImeInputType::Search,
+                ime_action: ImeAction::Search,
                 autofill_hint: AutofillHint::None,
                 focused: focused == Some(ImeFieldId::SheetChatSearch),
                 multiline: false,
@@ -725,46 +738,39 @@ impl MobileChatScreen {
             .max(header_rect.bottom())
             .round();
         let composer_rect = snap_rect(Rect::new(0.0, composer_y, vw, composer_h), s);
-        self.render_composer(&mut args, composer_rect, input_h, s);
 
         let mut feed_bottom = composer_rect.y;
-        if let Some(reply_id) = self.reply_to_id {
+        let reply_bar_rect = self.reply_to_id.map(|_| {
             let reply_h = 44.0;
             let rr = snap_rect(
                 Rect::new(0.0, (feed_bottom - reply_h).round(), vw, reply_h),
                 s,
             );
-            self.render_reply_bar(&mut args, reply_id, rr, s);
             feed_bottom = rr.y;
-        }
-
-        if let Some(typing_line) = format_typing_indicator(args.snapshot, args.chat_id) {
+            rr
+        });
+        let typing_line = format_typing_indicator(args.snapshot, args.chat_id);
+        let typing_rect = typing_line.as_ref().map(|_| {
             let th = 22.0;
             let tr = snap_rect(
                 Rect::new(16.0, (feed_bottom - th).round(), vw - 32.0, th),
                 s,
             );
-            draw_left_text(
-                args.list,
-                args.text,
-                tr,
-                &typing_line,
-                12.0,
-                palette::TEXT_MUTED,
-                s,
-            );
-            self.layout.typing_text = Some(typing_line);
             feed_bottom = tr.y;
-        }
+            tr
+        });
 
-        let feed_h = (feed_bottom - header_rect.bottom()).max(40.0).round();
+        let feed_h = (feed_bottom - header_rect.bottom()).max(0.0).round();
         let feed_rect = snap_rect(Rect::new(0.0, header_rect.bottom(), vw, feed_h), s);
         self.layout.feed_rect = feed_rect;
         self.render_feed(&mut args, feed_rect, s, &mut commands);
 
         let dist_from_bottom_dp =
             ((self.max_scroll_px as f32 - self.scroll_y_px).max(0.0) / s).round();
-        if dist_from_bottom_dp > JUMP_TO_BOTTOM_THRESHOLD_DP || args.snapshot.has_newer_messages {
+        if feed_h >= 46.0
+            && (dist_from_bottom_dp > JUMP_TO_BOTTOM_THRESHOLD_DP
+                || args.snapshot.has_newer_messages)
+        {
             let btn_w = 88.0;
             let btn_h = 34.0;
             let br = snap_rect(
@@ -786,6 +792,23 @@ impl MobileChatScreen {
             self.hits
                 .push((NODE_JUMP_BOTTOM, br, ChatHitAction::JumpToBottom));
         }
+
+        if let (Some(line), Some(tr)) = (typing_line, typing_rect) {
+            draw_left_text(
+                args.list,
+                args.text,
+                tr,
+                &line,
+                12.0,
+                palette::TEXT_MUTED,
+                s,
+            );
+            self.layout.typing_text = Some(line);
+        }
+        if let (Some(reply_id), Some(rr)) = (self.reply_to_id, reply_bar_rect) {
+            self.render_reply_bar(&mut args, reply_id, rr, s);
+        }
+        self.render_composer(&mut args, composer_rect, input_h, s);
 
         if let Some(overlay) = args.stack.top_interactive_overlay()
             && let OverlayKind::BottomSheet {
@@ -1087,7 +1110,9 @@ impl MobileChatScreen {
         self.hits
             .push((NODE_PICKER_TOGGLE, picker_r, ChatHitAction::TogglePicker));
 
-        if !args.native_ime_overlay {
+        let suppress_composer_text =
+            args.native_ime_overlay && !args.stack.has_interactive_overlay();
+        if !suppress_composer_text {
             let text_r = Rect::new(
                 input_r.x + 12.0,
                 input_r.y,
@@ -1120,6 +1145,173 @@ impl MobileChatScreen {
         self.layout.send_rect = send_r;
     }
 
+    fn sync_feed_window(
+        &mut self,
+        ts: &mut TextSystem,
+        chat_id: Uuid,
+        snapshot: &AppStateSnapshot,
+        s: f32,
+    ) -> (bool, Option<SavedFeedAnchor>) {
+        let me_id = snapshot.me.as_ref().map(|m| m.id);
+        let scale_bits = s.to_bits();
+        let same_context = self.sync_meta.chat_id == Some(chat_id)
+            && self.sync_meta.me_id == me_id
+            && self.sync_meta.scale_bits == scale_bits;
+
+        if same_context && snapshot.revision != 0 && self.sync_meta.revision == snapshot.revision {
+            return (false, None);
+        }
+
+        if self.sync_meta.chat_id != Some(chat_id) {
+            self.older_load_requested_oldest_seq = None;
+        }
+
+        let msgs: Vec<&MessageDto> = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.chat_id == chat_id)
+            .collect();
+        let old_len = self.window.len();
+        let new_len = msgs.len();
+
+        let save_anchor = |win: &Window<MobileMessageItem>,
+                           pinned: bool,
+                           scroll_y_px: f32|
+         -> Option<SavedFeedAnchor> {
+            if pinned || win.is_empty() || win.width() <= 0 {
+                return None;
+            }
+            let y = win.content_top() + scroll_y_px.round() as i64;
+            let (anchor_idx, frac) = win.anchor(y);
+            let anchor_ids = [
+                win.items().get(anchor_idx).map(|m| m.id),
+                win.items().get(anchor_idx + 1).map(|m| m.id),
+                anchor_idx
+                    .checked_sub(1)
+                    .and_then(|i| win.items().get(i))
+                    .map(|m| m.id),
+            ];
+            Some((anchor_idx, anchor_ids, frac))
+        };
+
+        self.sync_meta = FeedSyncMeta {
+            chat_id: Some(chat_id),
+            me_id,
+            scale_bits,
+            revision: snapshot.revision,
+        };
+
+        if !same_context || old_len == 0 || new_len == 0 {
+            let anchor = if same_context {
+                save_anchor(&self.window, self.pinned_to_bottom, self.scroll_y_px)
+            } else {
+                None
+            };
+            self.window = build_feed_window(chat_id, snapshot, s);
+            return (true, anchor);
+        }
+
+        let reply_lookup: HashMap<Uuid, &MessageDto> = msgs.iter().map(|m| (m.id, *m)).collect();
+
+        // Case 1: same prefix, zero or more messages appended at the end.
+        if new_len >= old_len
+            && self.window.item(0).id == msgs[0].id
+            && self.window.item(old_len - 1).id == msgs[old_len - 1].id
+        {
+            for i in 0..old_len {
+                let prev = i.checked_sub(1).map(|p| msgs[p]);
+                if !self
+                    .window
+                    .item(i)
+                    .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
+                {
+                    let item =
+                        MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                    self.window.replace_item(ts, i, item);
+                }
+            }
+            for i in old_len..new_len {
+                let prev = i.checked_sub(1).map(|p| msgs[p]);
+                let item = MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                self.window.push(ts, item);
+            }
+            return (false, None);
+        }
+
+        // Case 2: older messages prepended to the front.
+        if new_len > old_len {
+            let prepended = new_len - old_len;
+            if self.window.item(0).id == msgs[prepended].id
+                && self.window.item(old_len - 1).id == msgs[new_len - 1].id
+            {
+                let mut front = Vec::with_capacity(prepended);
+                for i in 0..prepended {
+                    let prev = i.checked_sub(1).map(|p| msgs[p]);
+                    front.push(MobileMessageItem::from_dto(
+                        msgs[i],
+                        prev,
+                        snapshot,
+                        &reply_lookup,
+                        s,
+                    ));
+                }
+                self.window.insert_front(front);
+                for i in prepended..new_len {
+                    let prev = i.checked_sub(1).map(|p| msgs[p]);
+                    if !self
+                        .window
+                        .item(i)
+                        .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
+                    {
+                        let item =
+                            MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                        self.window.replace_item(ts, i, item);
+                    }
+                }
+                return (false, None);
+            }
+        }
+
+        // Case 3: shared prefix with replaced tail (e.g. optimistic message confirmed/removed).
+        let common = old_len.min(new_len);
+        let mut diff_idx = 0usize;
+        while diff_idx < common && self.window.item(diff_idx).id == msgs[diff_idx].id {
+            diff_idx += 1;
+        }
+        if diff_idx > 0 {
+            for i in 0..diff_idx {
+                let prev = i.checked_sub(1).map(|p| msgs[p]);
+                if !self
+                    .window
+                    .item(i)
+                    .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
+                {
+                    let item =
+                        MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                    self.window.replace_item(ts, i, item);
+                }
+            }
+            let mut tail = Vec::with_capacity(new_len - diff_idx);
+            for i in diff_idx..new_len {
+                let prev = i.checked_sub(1).map(|p| msgs[p]);
+                tail.push(MobileMessageItem::from_dto(
+                    msgs[i],
+                    prev,
+                    snapshot,
+                    &reply_lookup,
+                    s,
+                ));
+            }
+            self.window.replace_tail(ts, diff_idx, tail);
+            return (false, None);
+        }
+
+        // Case 4: disjoint list (e.g. JumpAroundSeq) -> full rebuild with anchor preservation.
+        let anchor = save_anchor(&self.window, self.pinned_to_bottom, self.scroll_y_px);
+        self.window = build_feed_window(chat_id, snapshot, s);
+        (true, anchor)
+    }
+
     fn render_feed(
         &mut self,
         args: &mut ChatRenderArgs<'_>,
@@ -1133,46 +1325,35 @@ impl MobileChatScreen {
         let images = &mut *args.images;
         let snapshot = args.snapshot;
         let chat_id = args.chat_id;
-        let key = compute_feed_sync_key(chat_id, snapshot, s);
-        let rebuilt = key != self.sync_key;
-        let saved_anchor = if rebuilt
-            && self.sync_key.chat_id == Some(chat_id)
-            && !self.pinned_to_bottom
-            && !self.window.is_empty()
-        {
-            let y = self.window.content_top() + self.scroll_y_px.round() as i64;
-            let (anchor_idx, frac) = self.window.anchor(y);
-            let anchor_ids = [
-                self.window.items().get(anchor_idx).map(|m| m.id),
-                self.window.items().get(anchor_idx + 1).map(|m| m.id),
-                anchor_idx
-                    .checked_sub(1)
-                    .and_then(|i| self.window.items().get(i))
-                    .map(|m| m.id),
-            ];
-            Some((anchor_idx, anchor_ids, frac))
-        } else {
-            None
-        };
-        if rebuilt {
-            self.window = build_feed_window(chat_id, snapshot, s);
-            self.sync_key = key;
-        }
+        let (rebuilt, saved_anchor) = self.sync_feed_window(ts, chat_id, snapshot, s);
 
         if self.window.is_empty() {
             self.max_scroll_px = 0;
             self.scroll_y_px = 0.0;
             self.pending_top_shift_px = 0;
-            draw_centered_text(
-                list,
-                ts,
-                feed_rect,
-                "Сообщений пока нет",
-                14.5,
-                palette::TEXT_MUTED,
-                s,
-            );
+            self.older_load_requested_oldest_seq = None;
+            if feed_rect.h >= 24.0 {
+                draw_centered_text(
+                    list,
+                    ts,
+                    feed_rect,
+                    "Сообщений пока нет",
+                    14.5,
+                    palette::TEXT_MUTED,
+                    s,
+                );
+            }
             return;
+        }
+
+        if !snapshot.has_older_messages {
+            self.older_load_requested_oldest_seq = None;
+        } else if let (Some(req_seq), Some(first)) = (
+            self.older_load_requested_oldest_seq,
+            self.window.items().first(),
+        ) && first.seq < req_seq
+        {
+            self.older_load_requested_oldest_seq = None;
         }
 
         let feed_w_px = (feed_rect.w * s).round().max(1.0) as i64;
@@ -1255,6 +1436,23 @@ impl MobileChatScreen {
                 .round();
         }
 
+        // Request older message page when scrolled near the top of loaded history.
+        let load_older_threshold_px = (LOAD_OLDER_THRESHOLD_DP * s).round();
+        if self.window.at_start()
+            && !self.pinned_to_bottom
+            && self.scroll_y_px <= load_older_threshold_px
+            && snapshot.has_older_messages
+            && let Some(oldest_seq) = self.window.items().first().map(|m| m.seq)
+            && self.older_load_requested_oldest_seq != Some(oldest_seq)
+        {
+            self.older_load_requested_oldest_seq = Some(oldest_seq);
+            commands.push(CoreCommand::LoadOlderMessages { chat_id });
+        }
+
+        if feed_rect.h <= 0.0 {
+            return;
+        }
+
         let view_y0 = new_top + self.scroll_y_px.round() as i64;
         let view_y1 = view_y0 + feed_h_px;
         self.window.set_viewport_window(view_y0, view_y1);
@@ -1296,76 +1494,6 @@ impl MobileChatScreen {
             &mut overlay_out,
         );
         list.pop_clip();
-    }
-}
-
-fn compute_feed_sync_key(chat_id: Uuid, snapshot: &AppStateSnapshot, scale: f32) -> FeedSyncKey {
-    let me_id = snapshot.me.as_ref().map(|m| m.id);
-    let mut hasher = DefaultHasher::new();
-    chat_id.hash(&mut hasher);
-    me_id.hash(&mut hasher);
-    if let Some(me) = &snapshot.me {
-        me.display_name.hash(&mut hasher);
-    }
-
-    let mut count = 0usize;
-    let mut first_id = None;
-    let mut last_id = None;
-    for m in &snapshot.messages {
-        if m.chat_id != chat_id {
-            continue;
-        }
-        if first_id.is_none() {
-            first_id = Some(m.id);
-        }
-        last_id = Some(m.id);
-        count += 1;
-
-        m.id.hash(&mut hasher);
-        m.seq.hash(&mut hasher);
-        m.sender_id.hash(&mut hasher);
-        m.created_at.timestamp().hash(&mut hasher);
-        m.created_at.timestamp_subsec_nanos().hash(&mut hasher);
-        m.reply_to_id.hash(&mut hasher);
-        m.deleted_at.is_some().hash(&mut hasher);
-        m.body.hash(&mut hasher);
-        m.attachments.len().hash(&mut hasher);
-        for att in &m.attachments {
-            att.id.hash(&mut hasher);
-            std::mem::discriminant(&att.kind).hash(&mut hasher);
-            att.width.hash(&mut hasher);
-            att.height.hash(&mut hasher);
-            att.original_filename.hash(&mut hasher);
-            att.source_gif_key.hash(&mut hasher);
-        }
-        m.reactions.len().hash(&mut hasher);
-        for r in &m.reactions {
-            r.emoji.hash(&mut hasher);
-            r.user_ids.hash(&mut hasher);
-        }
-    }
-
-    if let Some(members) = snapshot.chat_members.get(&chat_id) {
-        members.len().hash(&mut hasher);
-        for member in members {
-            member.user_id.hash(&mut hasher);
-            member.display_name.hash(&mut hasher);
-        }
-    }
-    snapshot.directory_users.len().hash(&mut hasher);
-    for user in &snapshot.directory_users {
-        user.id.hash(&mut hasher);
-        user.display_name.hash(&mut hasher);
-    }
-
-    FeedSyncKey {
-        chat_id: Some(chat_id),
-        me_id,
-        count,
-        first_id,
-        last_id,
-        content_hash: hasher.finish(),
-        scale_bits: scale.to_bits(),
     }
 }
 

@@ -8,8 +8,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.UnrecoverableEntryException
+import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -100,10 +103,14 @@ internal class KeystoreEngine(
         val alias = aliasForKey(key)
         val (iv, ciphertext) = try {
             backend.encrypt(alias, bytes)
-        } catch (e: KeyPermanentlyInvalidatedException) {
-            cleanupCorrupted(secretFile(key), alias)
-            // Retry once with a fresh key on save after invalidation.
-            backend.encrypt(alias, bytes)
+        } catch (e: Throwable) {
+            if (isKeyCorruptedOrInvalidated(e)) {
+                cleanupCorrupted(secretFile(key), alias)
+                // Retry once with a fresh key on save after invalidation or corruption.
+                backend.encrypt(alias, bytes)
+            } else {
+                throw e
+            }
         }
         if (iv.size != IV_LEN) {
             throw IllegalStateException("Unexpected GCM IV length: ${iv.size}")
@@ -174,10 +181,10 @@ internal class KeystoreEngine(
             cleanupCorrupted(file, alias)
             throw e
         } catch (e: Throwable) {
-            if (isKeyPermanentlyInvalidated(e)) {
+            if (isKeyCorruptedOrInvalidated(e)) {
                 cleanupCorrupted(file, alias)
                 throw KeystoreCorruptedException(
-                    "Corrupted keystore key (KeyPermanentlyInvalidatedException) for '$key'",
+                    "Corrupted keystore key (${e.javaClass.simpleName}) for '$key'",
                     e,
                 )
             }
@@ -185,8 +192,11 @@ internal class KeystoreEngine(
         }
     }
 
-    private fun isKeyPermanentlyInvalidated(e: Throwable): Boolean =
+    private fun isKeyCorruptedOrInvalidated(e: Throwable): Boolean =
         e is KeyPermanentlyInvalidatedException ||
+            e is UnrecoverableKeyException ||
+            e is UnrecoverableEntryException ||
+            e is InvalidKeyException ||
             e.javaClass.simpleName == "KeyPermanentlyInvalidatedException"
 
     @Synchronized

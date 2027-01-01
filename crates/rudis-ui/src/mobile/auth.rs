@@ -24,8 +24,8 @@ use crate::widgets::{rect_contains, round_px, snap_rect};
 use super::MobileInsets;
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
 use super::ime::{
-    AuthImeLayout, AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeController, ImeFieldId, ImeFieldSpec,
-    ImeInputType, ImeLayer,
+    AuthImeLayout, AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeAction, ImeController, ImeFieldId,
+    ImeFieldSpec, ImeInputType, ImeLayer,
 };
 use super::stack::ScreenId;
 
@@ -107,6 +107,9 @@ struct AuthBlockCtx<'a> {
     ime_texts: &'a HashMap<ImeFieldId, String>,
     focused_field: Option<ImeFieldId>,
     native_ime_overlay: bool,
+    clip_top_px: f32,
+    clip_bottom_px: f32,
+    has_viewport: bool,
     x: f32,
     w: f32,
     s: f32,
@@ -433,12 +436,17 @@ impl MobileAuthScreen {
         let s = safe_mobile_scale(scale);
         let x_dp = x_px / s;
         let y_dp = y_px / s;
-        let tap = self
-            .hits
-            .iter()
-            .rev()
-            .find(|(_, r)| rect_contains(*r, x_dp, y_dp))
-            .map(|(id, _)| *id);
+        let in_clip = self.viewport_height_px <= 0.0
+            || (y_px >= self.last_clip_top_px - 0.5 && y_px <= self.last_clip_bottom_px + 0.5);
+        let tap = if in_clip {
+            self.hits
+                .iter()
+                .rev()
+                .find(|(_, r)| rect_contains(*r, x_dp, y_dp))
+                .map(|(id, _)| *id)
+        } else {
+            None
+        };
         GestureTarget {
             tap,
             drag: GestureDrag::Scroll(GestureNodeId(AUTH_NODE_MIN)),
@@ -508,6 +516,50 @@ impl MobileAuthScreen {
         }
     }
 
+    fn set_validation_error(&mut self, msg: &str) -> Option<CoreCommand> {
+        self.local_error = Some(msg.to_owned());
+        self.scroll_y_px = 0.0;
+        self.pending_scroll_field = None;
+        self.needs_scroll_redraw = true;
+        None
+    }
+
+    fn shift_layout_y(&mut self, dy_dp: f32) {
+        let shift = |r: &mut Rect| r.y += dy_dp;
+        if let Some(r) = &mut self.layout.corrupted_secret_banner_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.mandatory_update_banner_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.error_banner_rect {
+            shift(r);
+        }
+        shift(&mut self.layout.server_url_rect);
+        for (_, r) in &mut self.layout.tab_rects {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.display_name_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.username_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.password_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.password_toggle_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.invite_code_rect {
+            shift(r);
+        }
+        shift(&mut self.layout.submit_button_rect);
+        for (_, r) in &mut self.hits {
+            shift(r);
+        }
+    }
+
     /// Validates current form fields and returns a [`CoreCommand`] when valid.
     pub fn validate_and_build_submit(
         &mut self,
@@ -517,15 +569,13 @@ impl MobileAuthScreen {
             return None;
         }
         if self.last_mandatory_unsupported {
-            self.local_error = Some("Требуется обновление приложения".to_owned());
-            return None;
+            return self.set_validation_error("Требуется обновление приложения");
         }
         self.submit_attempted = true;
         let get = |id: ImeFieldId| -> &str { ime_texts.get(&id).map(String::as_str).unwrap_or("") };
         let Some(server_url) = normalize_server_url(get(ImeFieldId::AuthServerUrl)) else {
-            self.local_error =
-                Some("Введите корректный адрес сервера (http:// или https://)".to_owned());
-            return None;
+            return self
+                .set_validation_error("Введите корректный адрес сервера (http:// или https://)");
         };
 
         let invite_required = self.last_require_invite_code.unwrap_or(false);
@@ -537,12 +587,10 @@ impl MobileAuthScreen {
             AuthTab::Guest => {
                 let nick = get(ImeFieldId::AuthDisplayName).trim();
                 if invite_visible && invite_required && invite_trimmed.is_empty() {
-                    self.local_error = Some("Введите код-приглашение сервера".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите код-приглашение сервера");
                 }
                 if nick.is_empty() {
-                    self.local_error = Some("Введите ваше имя".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите ваше имя");
                 }
                 self.local_error = None;
                 Some(CoreCommand::GuestLogin {
@@ -555,12 +603,10 @@ impl MobileAuthScreen {
                 let user = get(ImeFieldId::AuthUsername).trim();
                 let pass = get(ImeFieldId::AuthPassword);
                 if user.is_empty() {
-                    self.local_error = Some("Введите логин".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите логин");
                 }
                 if pass.trim().is_empty() {
-                    self.local_error = Some("Введите пароль".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите пароль");
                 }
                 self.local_error = None;
                 Some(CoreCommand::Login {
@@ -574,20 +620,16 @@ impl MobileAuthScreen {
                 let user = get(ImeFieldId::AuthUsername).trim();
                 let pass = get(ImeFieldId::AuthPassword);
                 if invite_visible && invite_required && invite_trimmed.is_empty() {
-                    self.local_error = Some("Введите код-приглашение сервера".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите код-приглашение сервера");
                 }
                 if nick.is_empty() {
-                    self.local_error = Some("Введите отображаемое имя".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите отображаемое имя");
                 }
                 if user.is_empty() {
-                    self.local_error = Some("Введите логин".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите логин");
                 }
                 if pass.trim().is_empty() {
-                    self.local_error = Some("Введите пароль".to_owned());
-                    return None;
+                    return self.set_validation_error("Введите пароль");
                 }
                 self.local_error = None;
                 Some(CoreCommand::Register {
@@ -630,16 +672,23 @@ impl MobileAuthScreen {
             - args.insets.ime_px.max(args.insets.bottom_px).max(0) as f32)
             .max(self.last_clip_top_px)
             .round();
+        let clip_top_dp = self.last_clip_top_px / s;
+        let clip_h_dp = ((self.last_clip_bottom_px - self.last_clip_top_px).max(0.0)) / s;
         let bctx = AuthBlockCtx {
             snapshot: args.snapshot,
             ime_texts: args.ime_texts,
             focused_field: args.focused_field,
             native_ime_overlay: args.native_ime_overlay,
+            clip_top_px: self.last_clip_top_px,
+            clip_bottom_px: self.last_clip_bottom_px,
+            has_viewport: self.viewport_height_px > 0.0,
             x: pad,
             w: content_w,
             s,
         };
 
+        args.list
+            .push_clip(Rect::new(0.0, clip_top_dp, vw_dp, clip_h_dp));
         let mut cy = (top_inset_dp + 32.0 - scroll_dp).round();
         cy = self.draw_brand_header(args.list, args.text, pad, content_w, cy, s);
         cy = self.draw_banners(args.list, args.text, &bctx, cy);
@@ -647,17 +696,23 @@ impl MobileAuthScreen {
         cy = self.draw_tabs(args.list, args.text, pad, content_w, cy, s);
         cy = self.draw_tab_fields(args.list, args.text, &bctx, cy);
         cy = self.draw_submit_and_footer(args.list, args.text, &bctx, cy);
+        args.list.pop_clip();
 
         self.content_base_height_px = (((cy + scroll_dp) + 16.0) * s).round();
         let total_dp = (cy + scroll_dp) + bottom_inset_dp + 16.0;
         self.content_height_px = (total_dp * s).round();
         let max_scroll = (self.content_height_px - self.viewport_height_px).max(0.0);
+        let old_scroll = self.last_render_scroll_y_px;
         if self.scroll_y_px > max_scroll {
             self.scroll_y_px = max_scroll.round();
         }
-        if let Some(field) = self.pending_scroll_field.take()
-            && self.scroll_into_view(field, args.insets, s)
-        {
+        if let Some(field) = self.pending_scroll_field.take() {
+            let _ = self.scroll_into_view(field, args.insets, s);
+        }
+        let delta_scroll_px = self.scroll_y_px - old_scroll;
+        if delta_scroll_px.abs() > 0.5 {
+            self.shift_layout_y(-delta_scroll_px / s);
+            self.last_render_scroll_y_px = self.scroll_y_px.round();
             self.needs_scroll_redraw = true;
         }
     }
@@ -810,6 +865,9 @@ impl MobileAuthScreen {
                 masked: false,
                 focused: bctx.focused_field == Some(ImeFieldId::AuthServerUrl),
                 native_ime_overlay: bctx.native_ime_overlay,
+                clip_top_px: bctx.clip_top_px,
+                clip_bottom_px: bctx.clip_bottom_px,
+                has_viewport: bctx.has_viewport,
                 right_inset: 0.0,
                 scale: bctx.s,
             },
@@ -925,6 +983,9 @@ impl MobileAuthScreen {
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthDisplayName),
                     native_ime_overlay: bctx.native_ime_overlay,
+                    clip_top_px: bctx.clip_top_px,
+                    clip_bottom_px: bctx.clip_bottom_px,
+                    has_viewport: bctx.has_viewport,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -948,6 +1009,9 @@ impl MobileAuthScreen {
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthUsername),
                     native_ime_overlay: bctx.native_ime_overlay,
+                    clip_top_px: bctx.clip_top_px,
+                    clip_bottom_px: bctx.clip_bottom_px,
+                    has_viewport: bctx.has_viewport,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -969,6 +1033,9 @@ impl MobileAuthScreen {
                     masked: !self.password_visible,
                     focused: focused_field == Some(ImeFieldId::AuthPassword),
                     native_ime_overlay: bctx.native_ime_overlay,
+                    clip_top_px: bctx.clip_top_px,
+                    clip_bottom_px: bctx.clip_bottom_px,
+                    has_viewport: bctx.has_viewport,
                     right_inset: 78.0,
                     scale: s,
                 },
@@ -1024,6 +1091,9 @@ impl MobileAuthScreen {
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthInviteCode),
                     native_ime_overlay: bctx.native_ime_overlay,
+                    clip_top_px: bctx.clip_top_px,
+                    clip_bottom_px: bctx.clip_bottom_px,
+                    has_viewport: bctx.has_viewport,
                     right_inset: 0.0,
                     scale: s,
                 },
@@ -1134,11 +1204,19 @@ impl MobileAuthScreen {
                 focused,
                 scale: s,
             });
-            if self.password_visible {
-                for field in &mut auth_fields {
-                    if field.id == ImeFieldId::AuthPassword {
+            let password_next = self.active_tab == AuthTab::Register
+                && self.invite_field_visible(snapshot)
+                && get(ImeFieldId::AuthInviteCode).trim().is_empty();
+            for field in &mut auth_fields {
+                if field.id == ImeFieldId::AuthPassword {
+                    if self.password_visible {
                         field.input_type = ImeInputType::VisiblePassword;
                     }
+                    field.ime_action = if password_next {
+                        ImeAction::Next
+                    } else {
+                        ImeAction::Done
+                    };
                 }
             }
             auth_fields
@@ -1152,6 +1230,7 @@ impl MobileAuthScreen {
                     text: get(ImeFieldId::AuthServerUrl).to_owned(),
                     placeholder: "https://rudis.example.com".to_owned(),
                     input_type: ImeInputType::Url,
+                    ime_action: ImeAction::Next,
                     autofill_hint: AutofillHint::None,
                     focused: focused == Some(ImeFieldId::AuthServerUrl),
                     multiline: false,
@@ -1166,6 +1245,11 @@ impl MobileAuthScreen {
         if let Some(name_rect) = self.layout.display_name_rect {
             let rect_px = to_px(name_rect);
             if rect_px.w > 0.0 && rect_px.h > 0.0 {
+                let name_action = if self.active_tab == AuthTab::Register {
+                    ImeAction::Next
+                } else {
+                    ImeAction::Done
+                };
                 fields.push(ImeFieldSpec {
                     id: ImeFieldId::AuthDisplayName,
                     layer: ImeLayer::Screen(ScreenId::Auth),
@@ -1173,6 +1257,7 @@ impl MobileAuthScreen {
                     text: get(ImeFieldId::AuthDisplayName).to_owned(),
                     placeholder: "Как к вам обращаться".to_owned(),
                     input_type: ImeInputType::Text,
+                    ime_action: name_action,
                     autofill_hint: AutofillHint::None,
                     focused: focused == Some(ImeFieldId::AuthDisplayName),
                     multiline: false,
@@ -1194,6 +1279,7 @@ impl MobileAuthScreen {
                     text: get(ImeFieldId::AuthInviteCode).to_owned(),
                     placeholder: "Например, HOME-2026".to_owned(),
                     input_type: ImeInputType::Text,
+                    ime_action: ImeAction::Done,
                     autofill_hint: AutofillHint::None,
                     focused: focused == Some(ImeFieldId::AuthInviteCode),
                     multiline: false,
@@ -1237,6 +1323,9 @@ struct FieldDrawArgs<'a> {
     masked: bool,
     focused: bool,
     native_ime_overlay: bool,
+    clip_top_px: f32,
+    clip_bottom_px: f32,
+    has_viewport: bool,
     right_inset: f32,
     scale: f32,
 }
@@ -1261,7 +1350,10 @@ fn draw_labeled_field(list: &mut DrawList, text: &mut TextSystem, args: FieldDra
     };
     list.rounded_rect_border(box_rect, [10.0; 4], 1.0, border);
 
-    if args.native_ime_overlay {
+    let r_px = box_rect.scaled(s).snapped();
+    let in_ime_clip = !args.has_viewport
+        || (r_px.y >= args.clip_top_px - 0.5 && r_px.y + r_px.h <= args.clip_bottom_px + 0.5);
+    if args.native_ime_overlay && in_ime_clip {
         return box_rect;
     }
 

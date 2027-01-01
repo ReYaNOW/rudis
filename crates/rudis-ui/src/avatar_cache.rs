@@ -1,6 +1,6 @@
 //! Shared GPU texture cache and circular renderer for user avatars.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,39 @@ impl AvatarTextureCache {
         for key in evicted_keys {
             self.requested.remove(&key);
         }
+    }
+
+    /// Reclaims GL textures whose `user_id` is not in `pinned_user_ids`
+    /// (used under critical memory pressure).
+    pub fn prune_unpinned(&mut self, pinned_user_ids: &HashSet<Uuid>) {
+        let mut evicted_keys = Vec::new();
+        self.textures.retain(|key, tid| {
+            if pinned_user_ids.contains(&key.0) {
+                true
+            } else {
+                self.pending_frees.push(*tid);
+                evicted_keys.push(key.clone());
+                false
+            }
+        });
+        for key in evicted_keys {
+            self.requested.remove(&key);
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
+    }
+
+    #[must_use]
+    pub fn pending_free_count(&self) -> usize {
+        self.pending_frees.len()
     }
 
     /// Clears session-bound avatar state and queues all uploaded textures for GPU

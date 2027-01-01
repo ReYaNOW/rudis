@@ -53,7 +53,8 @@ pub use image_cache::{
 };
 pub use ime::{
     AuthImeLayout, AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP,
-    DEFAULT_IME_HEIGHT_DP, ImeController, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+    DEFAULT_IME_HEIGHT_DP, ImeAction, ImeController, ImeFieldId, ImeFieldSpec, ImeInputType,
+    ImeLayer,
 };
 pub use media_viewer::{MediaViewerItem, MobileMediaViewer, MobileMediaViewerLayout};
 pub use picker::{
@@ -414,12 +415,14 @@ impl MobileUi {
         }
     }
 
-    /// Resets in-flight touch gestures and active scroll flings when the app
-    /// moves to the background.
+    /// Resets in-flight touch gestures, active scroll flings, and partial sheet
+    /// / viewer dismiss drags when the app moves to the background.
     pub fn on_app_background(&mut self) {
         self.recognizer.reset();
         self.scroller.abort();
         self.fling_in_picker = false;
+        self.stack.reset_sheet_drag();
+        self.media_viewer.set_dismiss_drag_px(0.0);
     }
 
     /// Returns `true` when Android predictive/system `Back` should be
@@ -512,12 +515,32 @@ impl MobileUi {
         text.reset_atlas();
     }
 
+    /// Evicts invisible GPU textures under Android memory pressure, queuing
+    /// freed texture IDs into `pending_frees` for the next frame.
+    pub fn on_trim_memory(
+        &mut self,
+        critical: bool,
+        avatars: &mut AvatarTextureCache,
+        snapshot: &AppStateSnapshot,
+    ) {
+        self.images.trim_unpinned(&self.pinned_images, critical);
+        avatars.prune_unused(snapshot);
+        if critical {
+            avatars.prune_unpinned(&self.pinned_avatars);
+        }
+    }
+
+    /// Releases all session-bound GPU image and avatar textures on logout,
+    /// queuing freed texture IDs into `pending_frees`.
+    pub fn on_logout(&mut self, avatars: &mut AvatarTextureCache) {
+        avatars.reset_session();
+        self.images.clear_all();
+    }
+
     /// Attachment IDs currently pinned on screen (protected during `TrimMemory`).
     #[must_use]
     pub fn pinned_image_ids(&self) -> HashSet<Uuid> {
-        let mut ids = self.images.pinned_attachment_ids();
-        ids.extend(self.pinned_images.iter().copied());
-        ids
+        self.pinned_images.clone()
     }
 
     /// User avatar IDs currently pinned on screen (protected during `TrimMemory`).
@@ -537,7 +560,7 @@ impl MobileUi {
         self.scroller.set_scale(scale);
         self.icons.set_scale(scale);
 
-        self.sync_auth_root(ctx.snapshot.auth_phase);
+        self.sync_auth_root(ctx.snapshot.auth_phase, ctx.avatars);
         self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
         if ctx
             .snapshot
@@ -563,6 +586,7 @@ impl MobileUi {
         {
             self.pending_commands.push(cmd);
         }
+        ctx.avatars.prune_unused(ctx.snapshot);
         self.images.flush_pending_frees(ctx.list);
         ctx.avatars.flush_pending_frees(ctx.list);
 
@@ -583,8 +607,9 @@ impl MobileUi {
         self.render_active_screen(&mut ctx);
         self.pending_commands
             .extend(ctx.avatars.drain_pending_commands());
-        let scroll_redraw =
-            self.auth.take_scroll_redraw_needed() | self.settings.take_scroll_redraw_needed();
+        let scroll_redraw = self.auth.take_scroll_redraw_needed()
+            | self.settings.take_scroll_redraw_needed()
+            | self.chats.take_scroll_redraw_needed();
 
         let orientation =
             if self.is_call_fullscreen() && self.stack.current_screen() == ScreenId::Call {
@@ -614,7 +639,7 @@ impl MobileUi {
         }
     }
 
-    fn sync_auth_root(&mut self, phase: AuthPhase) {
+    fn sync_auth_root(&mut self, phase: AuthPhase, avatars: &mut AvatarTextureCache) {
         match phase {
             AuthPhase::LoggedOut | AuthPhase::Authenticating => {
                 if self.stack.current_screen() != ScreenId::Auth {
@@ -630,6 +655,7 @@ impl MobileUi {
                     self.fling_in_picker = false;
                     self.recognizer.reset();
                     self.pinch_zoom.reset();
+                    self.on_logout(avatars);
                     self.auth.on_logout();
                     self.chats.on_logout();
                     self.chat.reset();
@@ -814,14 +840,19 @@ impl MobileUi {
                 );
             }
             ScreenId::MediaViewer if self.pinch_zoom.scale > 1.01 => {
-                self.pinch_zoom.apply_pan(
-                    0.0,
-                    -dy_px,
-                    self.viewport_px.0 as f32,
-                    self.viewport_px.1 as f32,
-                );
+                let (bw, bh) = self.pinch_pan_bounds_px();
+                self.pinch_zoom.apply_pan(0.0, -dy_px, bw, bh);
             }
             _ => {}
+        }
+    }
+
+    fn pinch_pan_bounds_px(&self) -> (f32, f32) {
+        if self.stack.current_screen() == ScreenId::MediaViewer {
+            self.media_viewer
+                .fitted_size_px(self.viewport_px, self.insets, self.scale)
+        } else {
+            (self.viewport_px.0 as f32, self.viewport_px.1 as f32)
         }
     }
 
@@ -889,6 +920,10 @@ impl MobileUi {
                             self.viewport_px.0 as f32,
                             self.viewport_px.1 as f32,
                         );
+                        if screen == ScreenId::MediaViewer {
+                            let (bw, bh) = self.pinch_pan_bounds_px();
+                            self.pinch_zoom.clamp_pan(bw, bh);
+                        }
                     }
                 }
                 Gesture::Tap(node_id) => {
@@ -944,18 +979,25 @@ impl MobileUi {
                     }
                     self.handle_long_press(node_id);
                 }
+                Gesture::Pan { dx_px, dy_px, .. } => {
+                    if !self.stack.has_interactive_overlay() && self.pinch_zoom.scale > 1.01 {
+                        let screen = self.stack.current_screen();
+                        if screen == ScreenId::MediaViewer
+                            || (screen == ScreenId::Call && self.is_call_fullscreen())
+                        {
+                            let (bw, bh) = self.pinch_pan_bounds_px();
+                            self.pinch_zoom.apply_pan(dx_px, dy_px, bw, bh);
+                        }
+                    }
+                }
                 Gesture::ScrollX { dx_px, .. } => {
                     if !self.stack.has_interactive_overlay() && self.pinch_zoom.scale > 1.01 {
                         let screen = self.stack.current_screen();
                         if screen == ScreenId::MediaViewer
                             || (screen == ScreenId::Call && self.is_call_fullscreen())
                         {
-                            self.pinch_zoom.apply_pan(
-                                dx_px,
-                                0.0,
-                                self.viewport_px.0 as f32,
-                                self.viewport_px.1 as f32,
-                            );
+                            let (bw, bh) = self.pinch_pan_bounds_px();
+                            self.pinch_zoom.apply_pan(dx_px, 0.0, bw, bh);
                         }
                     }
                 }
@@ -1181,11 +1223,14 @@ impl MobileUi {
                     snapshot: ctx.snapshot,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
-                    native_ime_overlay: self.native_ime_overlay,
+                    native_ime_overlay: self.native_ime_overlay
+                        && !self.stack.has_interactive_overlay(),
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,
                 });
+                self.pinned_images.clear();
+                self.pinned_avatars.clear();
             }
             ScreenId::Chats => {
                 self.chats.render(chats::ChatsRenderArgs {
@@ -1202,6 +1247,8 @@ impl MobileUi {
                     viewport_px: ctx.viewport_px,
                     scale,
                 });
+                self.pinned_images.clear();
+                self.pinned_avatars.clear();
                 self.pinned_avatars
                     .extend(self.chats.rendered_avatar_ids().iter().copied());
             }
@@ -1276,6 +1323,7 @@ impl MobileUi {
                     viewport_px: ctx.viewport_px,
                     scale,
                 });
+                self.pinned_images.clear();
             }
             ScreenId::Settings => {
                 self.settings.render(settings::SettingsRenderArgs {
@@ -1286,11 +1334,13 @@ impl MobileUi {
                     snapshot: ctx.snapshot,
                     ime_texts: &self.ime_texts,
                     focused_field: self.ime.focused_field(),
-                    native_ime_overlay: self.native_ime_overlay,
+                    native_ime_overlay: self.native_ime_overlay
+                        && !self.stack.has_interactive_overlay(),
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,
                 });
+                self.pinned_images.clear();
             }
             ScreenId::MediaViewer => {
                 self.media_viewer
@@ -1304,6 +1354,10 @@ impl MobileUi {
                         viewport_px: ctx.viewport_px,
                         scale,
                     });
+                self.pinned_images.clear();
+                if let Some(att_id) = self.media_viewer.item().and_then(|i| i.attachment_id) {
+                    self.pinned_images.insert(att_id);
+                }
             }
         }
     }
@@ -1315,7 +1369,10 @@ impl MobileUi {
         fling_active: bool,
         now_ns: u64,
     ) -> Option<u32> {
+        let chat_window_busy = matches!(self.stack.current_screen(), ScreenId::Chat(_))
+            && self.chat.needs_background_frame();
         if fling_active
+            || chat_window_busy
             || (self.stack.current_screen() == ScreenId::Call && !video_frames.is_empty())
         {
             return Some(0);
@@ -1329,6 +1386,15 @@ impl MobileUi {
             return Some(33);
         }
         let mut soonest_ms: Option<u32> = None;
+        if snapshot.active_call.is_some()
+            && matches!(
+                self.stack.current_screen(),
+                ScreenId::Call | ScreenId::Chats
+            )
+        {
+            let rem_ms = 1_000_u32.saturating_sub(((now_ns / 1_000_000) % 1_000) as u32);
+            soonest_ms = Some(rem_ms.clamp(1, 1_000));
+        }
         for deadline in [
             self.recognizer.deadline(),
             self.stack.next_toast_expiry_ns(),

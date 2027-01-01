@@ -8,6 +8,7 @@ import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
@@ -29,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
@@ -253,9 +255,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         private const val TAG = "RudisMainActivity"
         private val NEXT_GENERATION = AtomicLong(0L)
         private const val IMMEDIATE_FRAME_THRESHOLD_MS = 16
+        private const val PALETTE_BG_COLOR = 0xFF282A36.toInt()
+        private const val PREFS_NAME = "rudis_prefs"
+        private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
+        private const val REQ_POST_NOTIFICATIONS = 0x4103
 
         const val EXTRA_CHAT_ID = "dev.rudis.app.extra.CHAT_ID"
         const val EXTRA_OPEN_CALL = "dev.rudis.app.extra.OPEN_CALL"
+
+        @Volatile
+        private var currentInstance: MainActivity? = null
+
+        internal fun currentActive(): MainActivity? = currentInstance
 
         init {
             try {
@@ -296,6 +307,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     private var backCallback: OnBackInvokedCallback? = null
     private var backInterceptActive: Boolean = false
     private var backRegistered: Boolean = false
+    private var notificationsPromptChecked: Boolean = false
 
     private val delayedFrameRunnable = Runnable {
         if (started && surfaceReady && activityGen > 0L) {
@@ -307,6 +319,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        currentInstance = this
+        RudisApp.pickersDelegate.restoreInstanceState(savedInstanceState)
         activityGen = NEXT_GENERATION.incrementAndGet()
         density = resources.displayMetrics.density
         choreographer = Choreographer.getInstance()
@@ -330,7 +344,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(PALETTE_BG_COLOR)
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
 
         surfaceView = SurfaceView(this).apply {
@@ -393,6 +409,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         handleLaunchIntent(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        RudisApp.pickersDelegate.saveInstanceState(outState)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyDarkSystemBarsAppearance()
+        val newDensity = resources.displayMetrics.density
+        val densityChanged = newDensity > 0f && newDensity.isFinite() && newDensity != density
+        if (densityChanged) {
+            density = newDensity
+            fields.updateDensity(newDensity)
+        }
+        if (surfaceReady && activityGen > 0L) {
+            val w = surfaceView.width
+            val h = surfaceView.height
+            if (densityChanged && w > 0 && h > 0) {
+                NativeBridge.nativeSurfaceChanged(activityGen, w, h, density)
+            }
+            requestFrameOnMain()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -445,6 +485,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         val gen = activityGen
         activityGen = 0L
         surfaceReady = false
+        if (currentInstance === this) {
+            currentInstance = null
+        }
         if (gen > 0L) {
             NativeBridge.nativeDetachActivity(gen)
         }
@@ -604,8 +647,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         updateBackIntercept(json.optBoolean("back_intercept", false))
 
         // Layer-scoped native EditText sync (only when changed on the Rust side).
+        val imeFields = if (json.has("ime_fields")) json.optJSONArray("ime_fields") else null
         if (json.has("ime_fields")) {
-            fields.sync(json.optJSONArray("ime_fields"))
+            fields.sync(imeFields)
+        }
+
+        // Request POST_NOTIFICATIONS (API 33+) once upon entering an authorized session outside Auth.
+        if (!notificationsPromptChecked) {
+            val inAuthorizedSession = json.optBoolean("authenticated", false) ||
+                hasNonAuthImeField(imeFields)
+            if (inAuthorizedSession) {
+                maybeRequestNotificationsPermissionOnce()
+            }
         }
 
         // Dispatch shell effects (call join pre-flight, camera enable, pickers, downloads, clipboard).
@@ -686,6 +739,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 val mime = effect.optString("mime", "application/octet-stream")
                 if (localPath.isNotEmpty() && filename.isNotEmpty()) {
                     RudisApp.mediaDelegate.saveToDownloads(this, localPath, filename, mime)
+                }
+            }
+            "open_file" -> {
+                val path = effect.optString("local_path", "").ifEmpty {
+                    effect.optString("path", "")
+                }
+                val mime = effect.optString("mime", "application/octet-stream")
+                if (path.isNotEmpty()) {
+                    RudisApp.mediaDelegate.openFile(this, path, mime)
                 }
             }
             "copy_to_clipboard" -> {
@@ -987,6 +1049,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     }
 
     private fun isActivityVisible(): Boolean = started && !isFinishing && !isDestroyed
+
+    private fun hasNonAuthImeField(imeFields: JSONArray?): Boolean {
+        if (imeFields == null) return false
+        for (i in 0 until imeFields.length()) {
+            val id = imeFields.optJSONObject(i)?.optString("id", "").orEmpty()
+            if (id.isNotEmpty() && !id.startsWith("auth_")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun maybeRequestNotificationsPermissionOnce() {
+        if (notificationsPromptChecked || !isActivityVisible()) return
+        notificationsPromptChecked = true
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)) {
+            return
+        }
+        prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, true).apply()
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+    }
 
     private fun sendAppForeground(foreground: Boolean) {
         val payload = JSONObject()

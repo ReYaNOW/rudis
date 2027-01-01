@@ -1,11 +1,13 @@
 package dev.rudis.app
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -16,11 +18,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 internal sealed class StreamCopyResult {
     data class Success(val file: File, val bytesWritten: Long) : StreamCopyResult()
@@ -255,14 +258,53 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
         const val UPLOADS_DIR = "uploads"
         const val DEFAULT_MAX_ATTACHMENT_BYTES = 100L * 1024L * 1024L
         const val DEFAULT_MAX_AVATAR_BYTES = 16L * 1024L * 1024L
+        const val MAX_PICK_PHOTOS = 10
 
         const val REQUEST_PICK_PHOTOS = 0x4201
         const val REQUEST_PICK_FILES = 0x4202
         const val REQUEST_PICK_AVATAR = 0x4203
 
+        private const val COMPRESS_MIN_BYTES = 120L * 1024L
+        private const val COMPRESS_MAX_PX = 1600
+        private const val COMPRESS_WEBP_QUALITY = 82
+
+        private const val STATE_PICK_KIND = "rudis.pick.kind"
+        private const val STATE_PICK_EPOCH = "rudis.pick.epoch"
+        private const val STATE_PICK_CHAT_ID = "rudis.pick.chat_id"
+        private const val STATE_PICK_MAX_BYTES = "rudis.pick.max_bytes"
+
         private const val MSG_NO_PICKER_APP = "На устройстве не найдено приложение для выбора файла"
         private const val MSG_READ_FAILED = "Не удалось открыть выбранный файл"
+
+        internal fun isCompressibleRaster(mime: String?, name: String?): Boolean {
+            if (mime != null) {
+                val norm = mime.trim().lowercase(Locale.ROOT)
+                if (norm.isNotEmpty()) {
+                    return norm.startsWith("image/") &&
+                        norm != "image/gif" &&
+                        norm != "image/svg+xml"
+                }
+            }
+            if (name == null) return false
+            val lower = name.lowercase(Locale.ROOT)
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                lower.endsWith(".webp") || lower.endsWith(".heic") || lower.endsWith(".heif") ||
+                lower.endsWith(".bmp")
+        }
+
+        internal fun replaceFileExtension(name: String, newExt: String): String {
+            if (name.isEmpty()) return "image$newExt"
+            val dot = name.lastIndexOf('.')
+            val slash = maxOf(name.lastIndexOf('/'), name.lastIndexOf('\\'))
+            return if (dot > slash + 1) {
+                name.substring(0, dot) + newExt
+            } else {
+                name + newExt
+            }
+        }
     }
+
+    private class AnimatedImageException : RuntimeException()
 
     private enum class PickKind {
         PHOTO,
@@ -286,6 +328,39 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
     @Volatile
     private var pendingPick: PendingPick? = null
 
+    override fun saveInstanceState(outState: Bundle) {
+        val pending = pendingPick ?: return
+        outState.putString(STATE_PICK_KIND, pending.kind.name)
+        outState.putLong(STATE_PICK_EPOCH, pending.epoch)
+        outState.putString(STATE_PICK_CHAT_ID, pending.chatId)
+        outState.putLong(STATE_PICK_MAX_BYTES, pending.maxAttachmentBytes)
+    }
+
+    override fun restoreInstanceState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null || pendingPick != null) return
+        val kindName = savedInstanceState.getString(STATE_PICK_KIND) ?: return
+        val kind = try {
+            PickKind.valueOf(kindName)
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        val epoch = savedInstanceState.getLong(STATE_PICK_EPOCH, -1L)
+        if (epoch <= 0L || !cacheManager.isEpochValid(epoch)) return
+        val chatId = savedInstanceState.getString(STATE_PICK_CHAT_ID) ?: ""
+        val defaultMax = if (kind == PickKind.AVATAR) {
+            DEFAULT_MAX_AVATAR_BYTES
+        } else {
+            DEFAULT_MAX_ATTACHMENT_BYTES
+        }
+        val maxBytes = savedInstanceState.getLong(STATE_PICK_MAX_BYTES, defaultMax)
+        pendingPick = PendingPick(
+            kind = kind,
+            epoch = epoch,
+            chatId = chatId,
+            maxAttachmentBytes = maxBytes,
+        )
+    }
+
     override fun openPhotoPicker(activity: Activity, chatId: String, maxAttachmentBytes: Long) {
         pendingPick = PendingPick(
             kind = PickKind.PHOTO,
@@ -294,16 +369,20 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
             maxAttachmentBytes = maxAttachmentBytes,
         )
         val intent = if (Build.VERSION.SDK_INT >= 33) {
+            val maxLimit = MediaStore.getPickImagesMaxLimit().coerceAtLeast(2)
+            val limit = MAX_PICK_PHOTOS.coerceIn(2, maxLimit)
             Intent(MediaStore.ACTION_PICK_IMAGES).apply {
                 type = "image/*"
+                putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, limit)
             }
         } else {
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
         }
-        launchPicker(activity, intent, REQUEST_PICK_PHOTOS)
+        launchPicker(activity, intent, REQUEST_PICK_PHOTOS, allowMultipleOnFallback = true)
     }
 
     override fun openFilePicker(activity: Activity, chatId: String, maxAttachmentBytes: Long) {
@@ -316,8 +395,9 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-        launchPicker(activity, intent, REQUEST_PICK_FILES)
+        launchPicker(activity, intent, REQUEST_PICK_FILES, allowMultipleOnFallback = true)
     }
 
     override fun openAvatarPicker(activity: Activity, maxAttachmentBytes: Long) {
@@ -337,7 +417,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                 type = "image/*"
             }
         }
-        launchPicker(activity, intent, REQUEST_PICK_AVATAR)
+        launchPicker(activity, intent, REQUEST_PICK_AVATAR, allowMultipleOnFallback = false)
     }
 
     override fun onActivityResult(
@@ -368,12 +448,11 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
         }
 
         val appContext = activity.applicationContext
-        val activityRef = WeakReference(activity)
         val selectedUris = if (pending.kind == PickKind.AVATAR) listOf(uris.first()) else uris
 
         for (uri in selectedUris) {
             worker.execute {
-                processPickedUri(appContext, activityRef, pending, uri)
+                processPickedUri(appContext, pending, uri)
             }
         }
         return true
@@ -385,20 +464,44 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
     }
 
     @Suppress("DEPRECATION")
-    private fun launchPicker(activity: Activity, intent: Intent, requestCode: Int) {
+    private fun launchPicker(
+        activity: Activity,
+        intent: Intent,
+        requestCode: Int,
+        allowMultipleOnFallback: Boolean = false,
+    ) {
         try {
             activity.startActivityForResult(intent, requestCode)
-        } catch (e: ActivityNotFoundException) {
-            pendingPick = null
-            Log.w(TAG, "No activity found for picker requestCode=$requestCode: $e")
-            Toast.makeText(activity, MSG_NO_PICKER_APP, Toast.LENGTH_SHORT).show()
+            return
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Picker ${intent.action} failed for requestCode=$requestCode: $e")
+            if (Build.VERSION.SDK_INT >= 33 && intent.action == MediaStore.ACTION_PICK_IMAGES) {
+                val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    if (allowMultipleOnFallback) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                }
+                try {
+                    activity.startActivityForResult(fallback, requestCode)
+                    return
+                } catch (fallbackErr: RuntimeException) {
+                    Log.w(
+                        TAG,
+                        "Fallback ACTION_OPEN_DOCUMENT failed for requestCode=$requestCode: $fallbackErr",
+                    )
+                }
+            }
         }
+        pendingPick = null
+        Toast.makeText(activity, MSG_NO_PICKER_APP, Toast.LENGTH_SHORT).show()
     }
 
     private fun extractUris(data: Intent): List<Uri> {
         val result = ArrayList<Uri>()
         val clip = data.clipData
-        if (clip != null) {
+        if (clip != null && clip.itemCount > 0) {
             for (i in 0 until clip.itemCount) {
                 clip.getItemAt(i)?.uri?.let { result.add(it) }
             }
@@ -410,7 +513,6 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
 
     private fun processPickedUri(
         appContext: Context,
-        activityRef: WeakReference<Activity>,
         pending: PendingPick,
         uri: Uri,
     ) {
@@ -450,39 +552,60 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
 
         when (copyResult) {
             is StreamCopyResult.Success -> {
+                var finalFile = copyResult.file
+                var finalName = safeName
+                var finalMime = mime
+
+                if (pending.kind == PickKind.PHOTO &&
+                    copyResult.bytesWritten > COMPRESS_MIN_BYTES &&
+                    isCompressibleRaster(mime, safeName)
+                ) {
+                    val compressed = tryCompressToWebp(copyResult.file, uploadsDir, copyResult.bytesWritten)
+                    if (compressed != null) {
+                        copyResult.file.delete()
+                        finalFile = compressed
+                        finalName = replaceFileExtension(safeName, ".webp")
+                        finalMime = "image/webp"
+                    }
+                }
+
+                if (!cacheManager.acceptOrDiscardFile(pending.epoch, finalFile)) {
+                    return
+                }
+
                 mainHandler.post {
-                    if (!cacheManager.acceptOrDiscardFile(pending.epoch, copyResult.file)) {
+                    if (!cacheManager.acceptOrDiscardFile(pending.epoch, finalFile)) {
                         return@post
                     }
                     val payloadJson = when (pending.kind) {
                         PickKind.AVATAR -> serializeAvatarPickedFileEvent(
                             sessionEpoch = pending.epoch,
-                            path = copyResult.file.absolutePath,
-                            filename = safeName,
+                            path = finalFile.absolutePath,
+                            filename = finalName,
                         )
                         PickKind.PHOTO -> serializeUploadPickedFileEvent(
                             sessionEpoch = pending.epoch,
                             chatId = pending.chatId,
-                            path = copyResult.file.absolutePath,
-                            filename = safeName,
-                            mimeType = mime,
+                            path = finalFile.absolutePath,
+                            filename = finalName,
+                            mimeType = finalMime,
                             mode = "image",
                         )
                         PickKind.FILE -> serializeUploadPickedFileEvent(
                             sessionEpoch = pending.epoch,
                             chatId = pending.chatId,
-                            path = copyResult.file.absolutePath,
-                            filename = safeName,
-                            mimeType = mime,
+                            path = finalFile.absolutePath,
+                            filename = finalName,
+                            mimeType = finalMime,
                             mode = "file",
                         )
                     }
-                    val mainActivity = activityRef.get() as? MainActivity
+                    val mainActivity = MainActivity.currentActive()
                     val dispatched = mainActivity?.sendPickedEventUtf8(
                         payloadJson.toByteArray(Charsets.UTF_8),
                     ) ?: false
                     if (!dispatched) {
-                        copyResult.file.delete()
+                        finalFile.delete()
                     }
                 }
             }
@@ -497,6 +620,62 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                 Log.w(TAG, "Failed to copy picked URI $uri: ${copyResult.message}")
                 showToastOnMain(appContext, MSG_READ_FAILED)
             }
+        }
+    }
+
+    /**
+     * Decodes [rawFile], skips animated images, fits long side to [COMPRESS_MAX_PX] without
+     * upscaling, and writes lossy WebP q=[COMPRESS_WEBP_QUALITY]. Returns the compressed file
+     * only when strictly smaller than [rawBytes], or `null` to fall back to the original.
+     */
+    private fun tryCompressToWebp(rawFile: File, uploadsDir: File, rawBytes: Long): File? {
+        var bitmap: Bitmap? = null
+        val webpFile = File(uploadsDir, "upload-${UUID.randomUUID()}.webp")
+        return try {
+            val source = ImageDecoder.createSource(rawFile)
+            val decoded = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                if (info.isAnimated) {
+                    throw AnimatedImageException()
+                }
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val dim = info.size
+                val longSide = maxOf(dim.width, dim.height)
+                if (longSide > COMPRESS_MAX_PX) {
+                    val scale = COMPRESS_MAX_PX.toDouble() / longSide.toDouble()
+                    decoder.setTargetSize(
+                        (dim.width * scale).roundToInt().coerceAtLeast(1),
+                        (dim.height * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
+            }
+            bitmap = decoded
+            val compressed = FileOutputStream(webpFile).use { out ->
+                decoded.compress(Bitmap.CompressFormat.WEBP_LOSSY, COMPRESS_WEBP_QUALITY, out)
+            }
+            if (!compressed) {
+                webpFile.delete()
+                return null
+            }
+            val webpBytes = webpFile.length()
+            if (webpBytes in 1 until rawBytes) {
+                webpFile
+            } else {
+                webpFile.delete()
+                null
+            }
+        } catch (_: AnimatedImageException) {
+            webpFile.delete()
+            null
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "Image compression OOM, falling back to original: $e")
+            webpFile.delete()
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Image compression failed, falling back to original: $e")
+            webpFile.delete()
+            null
+        } finally {
+            bitmap?.recycle()
         }
     }
 

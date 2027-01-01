@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.text.method.PasswordTransformationMethod
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -96,6 +97,11 @@ internal class Fields(
     private val regularFont: Typeface = loadBundledFont(context)
     private var syncingFocus: Boolean = false
 
+    init {
+        overlay.isFocusable = true
+        overlay.isFocusableInTouchMode = true
+    }
+
     fun updateDensity(newDensity: Float) {
         if (newDensity <= 0f || !newDensity.isFinite() || newDensity == density) return
         density = newDensity
@@ -167,11 +173,13 @@ internal class Fields(
         slot.multiline = multiline
 
         val inputTypeKey = spec.optString("input_type", "text")
-        if (slot.lastInputTypeKey != inputTypeKey) {
-            slot.lastInputTypeKey = inputTypeKey
+        val imeActionKey = spec.optString("ime_action", "")
+        val inputConfigKey = "$inputTypeKey|$multiline|$imeActionKey"
+        if (slot.lastInputTypeKey != inputConfigKey) {
+            slot.lastInputTypeKey = inputConfigKey
             slot.setting = true
             try {
-                applyInputType(view, inputTypeKey, multiline)
+                applyInputType(view, inputTypeKey, multiline, imeActionKey)
             } finally {
                 slot.setting = false
             }
@@ -385,6 +393,7 @@ internal class Fields(
 
         view.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_NEXT ||
                 actionId == EditorInfo.IME_ACTION_SEND ||
                 actionId == EditorInfo.IME_ACTION_SEARCH ||
                 actionId == EditorInfo.IME_ACTION_GO
@@ -399,7 +408,25 @@ internal class Fields(
         return slot
     }
 
-    private fun applyInputType(view: EditText, inputTypeKey: String, multiline: Boolean) {
+    private fun applyInputType(
+        view: EditText,
+        inputTypeKey: String,
+        multiline: Boolean,
+        imeActionKey: String,
+    ) {
+        val selStart = view.selectionStart
+        val selEnd = view.selectionEnd
+
+        // Set isSingleLine BEFORE inputType so Android's applySingleLine does not strip
+        // PasswordTransformationMethod on password fields.
+        view.isSingleLine = !multiline
+        view.gravity = (if (multiline) Gravity.TOP else Gravity.CENTER_VERTICAL) or Gravity.START
+        if (multiline) {
+            view.setHorizontallyScrolling(false)
+            view.isVerticalScrollBarEnabled = true
+            view.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        }
+
         val type = when (inputTypeKey) {
             "username" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             "url" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -417,30 +444,39 @@ internal class Fields(
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             }
         }
-        if (view.inputType != type) {
-            val selStart = view.selectionStart
-            val selEnd = view.selectionEnd
-            view.inputType = type
-            // Changing inputType to password can reset typeface to monospace; restore Inter.
-            view.typeface = regularFont
-            val len = view.text?.length ?: 0
-            if (selStart in 0..len && selEnd in 0..len) {
-                view.setSelection(selStart, selEnd)
-            }
-        }
-        view.gravity = (if (multiline) Gravity.TOP else Gravity.CENTER_VERTICAL) or Gravity.START
-        if (multiline) {
-            view.isSingleLine = false
-            view.setHorizontallyScrolling(false)
-            view.isVerticalScrollBarEnabled = true
-            view.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            view.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION
+        view.inputType = type
+        view.transformationMethod = if (inputTypeKey == "password") {
+            PasswordTransformationMethod.getInstance()
         } else {
-            view.isSingleLine = true
-            view.imeOptions = if (inputTypeKey == "search") {
-                EditorInfo.IME_ACTION_SEARCH
-            } else {
-                EditorInfo.IME_ACTION_DONE
+            null
+        }
+        // Changing inputType to password can reset typeface to monospace; restore Inter.
+        view.typeface = regularFont
+        val len = view.text?.length ?: 0
+        if (selStart in 0..len && selEnd in 0..len) {
+            view.setSelection(selStart, selEnd)
+        }
+
+        view.imeOptions = if (multiline) {
+            when (imeActionKey) {
+                "done" -> EditorInfo.IME_ACTION_DONE
+                "next" -> EditorInfo.IME_ACTION_NEXT
+                "search" -> EditorInfo.IME_ACTION_SEARCH
+                "send" -> EditorInfo.IME_ACTION_SEND
+                else -> EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION
+            }
+        } else {
+            when (imeActionKey) {
+                "next" -> EditorInfo.IME_ACTION_NEXT
+                "done" -> EditorInfo.IME_ACTION_DONE
+                "search" -> EditorInfo.IME_ACTION_SEARCH
+                "send" -> EditorInfo.IME_ACTION_SEND
+                "none" -> EditorInfo.IME_ACTION_NONE
+                else -> if (inputTypeKey == "search") {
+                    EditorInfo.IME_ACTION_SEARCH
+                } else {
+                    EditorInfo.IME_ACTION_DONE
+                }
             }
         }
     }
@@ -500,7 +536,10 @@ internal class Fields(
         if (view.hasFocus()) {
             syncingFocus = true
             try {
-                view.clearFocus()
+                overlay.requestFocus()
+                if (view.hasFocus()) {
+                    view.clearFocus()
+                }
             } finally {
                 syncingFocus = false
             }
@@ -511,19 +550,23 @@ internal class Fields(
 
     private fun detachSlot(slot: Slot, hideIme: Boolean) {
         val view = slot.view
-        if (view.hasFocus()) {
-            syncingFocus = true
-            try {
-                view.clearFocus()
-            } finally {
-                syncingFocus = false
+        val hadFocus = view.hasFocus()
+        syncingFocus = true
+        try {
+            if (hadFocus) {
+                overlay.requestFocus()
+                if (view.hasFocus()) {
+                    view.clearFocus()
+                }
+                if (hideIme) {
+                    val imm = context.getSystemService(InputMethodManager::class.java)
+                    imm?.hideSoftInputFromWindow(view.windowToken, 0)
+                }
             }
-            if (hideIme) {
-                val imm = context.getSystemService(InputMethodManager::class.java)
-                imm?.hideSoftInputFromWindow(view.windowToken, 0)
-            }
+            (view.parent as? ViewGroup)?.removeView(view)
+        } finally {
+            syncingFocus = false
         }
-        (view.parent as? ViewGroup)?.removeView(view)
         slot.lastFocusedByRust = false
         slot.lastReportedHeightPx = 0
     }

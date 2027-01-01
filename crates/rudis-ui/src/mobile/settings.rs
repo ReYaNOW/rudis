@@ -26,7 +26,8 @@ use crate::widgets::{rect_contains, round_px, snap_rect};
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
 use super::icons::{draw_icon, draw_logout_icon};
 use super::ime::{
-    AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+    AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeAction, ImeFieldId, ImeFieldSpec, ImeInputType,
+    ImeLayer,
 };
 use super::stack::ScreenId;
 use super::{MobileInsets, ShellEffect};
@@ -349,6 +350,7 @@ impl MobileSettingsScreen {
                     .unwrap_or_default(),
                 placeholder: "Логин".to_owned(),
                 input_type: ImeInputType::Username,
+                ime_action: ImeAction::Next,
                 autofill_hint: AutofillHint::NewUsername,
                 focused: focused == Some(ImeFieldId::SettingsUpgradeUsername),
                 multiline: false,
@@ -367,6 +369,7 @@ impl MobileSettingsScreen {
                     .unwrap_or_default(),
                 placeholder: "Пароль (от 8 символов)".to_owned(),
                 input_type: ImeInputType::Password,
+                ime_action: ImeAction::Done,
                 autofill_hint: AutofillHint::NewPassword,
                 focused: focused == Some(ImeFieldId::SettingsUpgradePassword),
                 multiline: false,
@@ -556,16 +559,17 @@ impl MobileSettingsScreen {
         let pad = 16.0;
         let iw = (vw - pad * 2.0).max(120.0);
 
-        let scroll_dp = (self.scroll_y_px / s).round();
+        let scroll_dp = self.scroll_y_px.round() / s;
         self.viewport_height_px = args.viewport_px.1 as f32;
         self.last_render_scroll_y_px = self.scroll_y_px.round();
         let body_top = header_bottom;
         let body_h = (vh - body_top - bot_dp).max(0.0);
+        let body_clip = Rect::new(0.0, body_top, vw, body_h);
         self.last_clip_top_px = (body_top * s).round();
         self.last_clip_bottom_px = ((body_top + body_h) * s).round();
-        args.list.push_clip(Rect::new(0.0, body_top, vw, body_h));
+        args.list.push_clip(body_clip);
 
-        let mut cy = (body_top + 12.0 - scroll_dp).round();
+        let mut cy = body_top + 12.0 - scroll_dp;
         cy = self.render_profile_card(&mut args, pad, iw, cy, s);
         let is_guest = args
             .snapshot
@@ -583,7 +587,7 @@ impl MobileSettingsScreen {
         cy = self.render_storage_account_section(&mut args, pad, iw, cy, s);
 
         let version = format!("Rudis · v{}", env!("CARGO_PKG_VERSION"));
-        let ver_rect = Rect::new(pad, (cy + 14.0).round(), iw, 24.0);
+        let ver_rect = Rect::new(pad, cy + 14.0, iw, 24.0);
         draw_centered_text(
             args.list,
             args.text,
@@ -594,7 +598,7 @@ impl MobileSettingsScreen {
             s,
         );
         self.layout.version_label = version;
-        cy = (ver_rect.bottom() + 20.0).round();
+        cy = ver_rect.bottom() + 20.0;
 
         args.list.pop_clip();
 
@@ -602,16 +606,65 @@ impl MobileSettingsScreen {
         self.content_height_px = (content_h * s).round();
         let max_scroll_dp = (content_h - body_h).max(0.0);
         self.max_scroll_px = (max_scroll_dp * s).round() as i32;
+        let old_scroll = self.last_render_scroll_y_px;
         self.scroll_y_px = self
             .scroll_y_px
-            .clamp(0.0, self.max_scroll_px.max(0) as f32);
-        if let Some(field) = self.pending_scroll_field.take()
-            && self.scroll_into_view(field, args.insets, s)
-        {
+            .clamp(0.0, self.max_scroll_px.max(0) as f32)
+            .round();
+        if let Some(field) = self.pending_scroll_field.take() {
+            let _ = self.scroll_into_view(field, args.insets, s);
+        }
+        let delta_scroll_px = self.scroll_y_px - old_scroll;
+        if delta_scroll_px.abs() > 0.5 {
+            self.shift_body_layout_y(-delta_scroll_px / s);
+            self.last_render_scroll_y_px = self.scroll_y_px.round();
             self.needs_scroll_redraw = true;
         }
 
+        // Clip scrolled body hit-targets to the visible body viewport before adding header hits.
+        self.hits.retain_mut(|(_, r, _)| {
+            if let Some(clipped) = intersect_rect(*r, body_clip) {
+                *r = clipped;
+                true
+            } else {
+                false
+            }
+        });
+
         self.render_header(args.list, args.text, vw, top_dp, header_h, s);
+    }
+
+    fn shift_body_layout_y(&mut self, dy_dp: f32) {
+        let shift = |r: &mut Rect| r.y += dy_dp;
+        shift(&mut self.layout.avatar_rect);
+        if let Some(r) = &mut self.layout.guest_upgrade_card_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.guest_upgrade_username_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.guest_upgrade_password_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.guest_upgrade_submit_rect {
+            shift(r);
+        }
+        if let Some(r) = &mut self.layout.guest_upgrade_cancel_rect {
+            shift(r);
+        }
+        shift(&mut self.layout.voice_mode_row_rect);
+        shift(&mut self.layout.ai_noise_row_rect);
+        shift(&mut self.layout.audio_output_row_rect);
+        shift(&mut self.layout.devices_row_rect);
+        shift(&mut self.layout.notifications_row_rect);
+        shift(&mut self.layout.sounds_row_rect);
+        shift(&mut self.layout.autoscroll_row_rect);
+        shift(&mut self.layout.gif_meta_row_rect);
+        shift(&mut self.layout.clear_cache_button_rect);
+        shift(&mut self.layout.logout_row_rect);
+        for (_, r, _) in &mut self.hits {
+            shift(r);
+        }
     }
 
     fn render_header(
@@ -865,6 +918,7 @@ impl MobileSettingsScreen {
             .map(String::as_str)
             .unwrap_or("");
         let user_focused = args.focused_field == Some(ImeFieldId::SettingsUpgradeUsername);
+        let user_in_clip = self.is_rect_in_ime_clip(user_r, s);
         draw_upgrade_input(
             args.list,
             args.text,
@@ -873,7 +927,7 @@ impl MobileSettingsScreen {
                 value: user_val,
                 placeholder: "Логин",
                 focused: user_focused,
-                native_ime_overlay: args.native_ime_overlay,
+                native_ime_overlay: args.native_ime_overlay && user_in_clip,
                 scale: s,
             },
         );
@@ -897,6 +951,7 @@ impl MobileSettingsScreen {
             "•".repeat(pass_raw.chars().count())
         };
         let pass_focused = args.focused_field == Some(ImeFieldId::SettingsUpgradePassword);
+        let pass_in_clip = self.is_rect_in_ime_clip(pass_r, s);
         draw_upgrade_input(
             args.list,
             args.text,
@@ -905,7 +960,7 @@ impl MobileSettingsScreen {
                 value: &pass_masked,
                 placeholder: "Пароль (от 8 символов)",
                 focused: pass_focused,
-                native_ime_overlay: args.native_ime_overlay,
+                native_ime_overlay: args.native_ime_overlay && pass_in_clip,
                 scale: s,
             },
         );
@@ -1225,6 +1280,15 @@ impl MobileSettingsScreen {
 
         (card.bottom() + 14.0).round()
     }
+
+    fn is_rect_in_ime_clip(&self, r_dp: Rect, s: f32) -> bool {
+        if self.viewport_height_px <= 0.0 {
+            return true;
+        }
+        let y_px = (r_dp.y * s).round();
+        let h_px = (r_dp.h * s).round();
+        y_px >= self.last_clip_top_px - 0.5 && y_px + h_px <= self.last_clip_bottom_px + 0.5
+    }
 }
 
 fn format_cache_bytes(bytes: u64) -> String {
@@ -1405,6 +1469,14 @@ fn draw_toggle_row(
     };
     let knob = snap_rect(Rect::new(knob_x, track.y + 3.0, 20.0, 20.0), s);
     list.rounded_rect(knob, [10.0; 4], palette::TEXT);
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 struct UpgradeInputArgs<'a> {

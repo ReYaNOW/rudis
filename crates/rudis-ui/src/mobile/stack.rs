@@ -214,6 +214,16 @@ impl ScreenStack {
         }
     }
 
+    /// Resets any in-flight `drag_offset_px` on active `BottomSheet` overlays
+    /// (e.g. when the application moves to the background).
+    pub fn reset_sheet_drag(&mut self) {
+        for layer in &mut self.overlays {
+            if let OverlayKind::BottomSheet { drag_offset_px, .. } = &mut layer.kind {
+                *drag_offset_px = 0.0;
+            }
+        }
+    }
+
     /// Completes a `BottomSheet` drag gesture. Respects the 400 ms deadzone
     /// when `close == true`, snapping back to `0.0` if blocked or `close == false`.
     pub fn release_sheet_drag(&mut self, close: bool, now_ns: u64) -> bool {

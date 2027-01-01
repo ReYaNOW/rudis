@@ -19,6 +19,24 @@ pub trait KeystoreBridge: Send + Sync + 'static {
     fn delete_secret(&self, key: &str) -> Result<(), SecretStoreError>;
 }
 
+/// Classifies a Java/JNI Android Keystore error string into a [`SecretStoreError`].
+#[must_use]
+pub fn classify_keystore_exception(detail: String) -> SecretStoreError {
+    if detail.contains("AEADBadTagException")
+        || detail.contains("KeyPermanentlyInvalidatedException")
+        || detail.contains("UnrecoverableKeyException")
+        || detail.contains("UnrecoverableEntryException")
+        || detail.contains("InvalidKeyException")
+        || detail.contains("Corrupted")
+    {
+        SecretStoreError::Corrupted(detail)
+    } else if detail.contains("KeyStoreException") || detail.contains("Unavailable") {
+        SecretStoreError::Unavailable(detail)
+    } else {
+        SecretStoreError::Io(detail)
+    }
+}
+
 /// Atomic filesystem-backed [`StateStorage`] rooted in Android's private `filesDir`.
 #[derive(Clone, Debug)]
 pub struct AndroidStateStorage {
@@ -414,5 +432,43 @@ mod tests {
             mock_ks.deleted_keys.lock().expect("lock").as_slice(),
             &["session".to_string()]
         );
+    }
+
+    #[test]
+    fn test_classify_keystore_exception_maps_corrupted_unavailable_and_io() {
+        for detail in [
+            "javax.crypto.AEADBadTagException: bad tag",
+            "android.security.keystore.KeyPermanentlyInvalidatedException: key invalidated",
+            "java.security.UnrecoverableKeyException: key unrecoverable",
+            "java.security.UnrecoverableEntryException: entry unrecoverable",
+            "java.security.InvalidKeyException: invalid key",
+            "Corrupted ciphertext",
+        ] {
+            assert!(
+                matches!(
+                    classify_keystore_exception(detail.to_string()),
+                    SecretStoreError::Corrupted(_)
+                ),
+                "expected Corrupted for: {detail}"
+            );
+        }
+
+        for detail in [
+            "java.security.KeyStoreException: keystore unavailable",
+            "Unavailable",
+        ] {
+            assert!(
+                matches!(
+                    classify_keystore_exception(detail.to_string()),
+                    SecretStoreError::Unavailable(_)
+                ),
+                "expected Unavailable for: {detail}"
+            );
+        }
+
+        assert!(matches!(
+            classify_keystore_exception("java.io.IOException: disk full".to_string()),
+            SecretStoreError::Io(_)
+        ));
     }
 }

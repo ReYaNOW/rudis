@@ -53,6 +53,11 @@
     public void requestRender();
 }
 
+# Unexported ContentProvider referenced from AndroidManifest.xml
+-keep class dev.rudis.app.FilesProvider {
+    public <init>();
+}
+
 # LiveKit Android SDK and WebRTC JNI / reflection classes
 -keep class livekit.org.webrtc.** { *; }
 -keep class io.livekit.android.** { *; }

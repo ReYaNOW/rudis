@@ -416,6 +416,8 @@ pub enum GestureDrag {
     None,
     Scroll(GestureNodeId),
     ScrollX(GestureNodeId),
+    /// Free 2D pan without single-axis lock (used for zoomed media/video).
+    Pan2D(GestureNodeId),
     /// Bottom sheet at this overlay layer index.
     Sheet(u8),
 }
@@ -448,6 +450,12 @@ pub enum Gesture {
     ScrollXEnd {
         node: GestureNodeId,
     },
+    /// Free 2D pan delta in physical pixels (positive `dx_px` = right, `dy_px` = down).
+    Pan {
+        node: GestureNodeId,
+        dx_px: f32,
+        dy_px: f32,
+    },
     /// Release velocity in px/s (positive = finger moved down).
     Fling {
         node: GestureNodeId,
@@ -475,6 +483,7 @@ enum Mode {
     Pending,
     Scroll(GestureNodeId),
     ScrollX(GestureNodeId),
+    Pan2D(GestureNodeId),
     Sheet(u8),
     Pinch,
     Dead,
@@ -575,7 +584,10 @@ impl GestureRecognizer {
                 }
                 p.second = Some((pointer, x, y));
                 p.pinch_d = dist(p.pos, (x, y));
-                p.mode = if matches!(p.mode, Mode::Pending | Mode::Scroll(_) | Mode::ScrollX(_)) {
+                p.mode = if matches!(
+                    p.mode,
+                    Mode::Pending | Mode::Scroll(_) | Mode::ScrollX(_) | Mode::Pan2D(_)
+                ) {
                     Mode::Pinch
                 } else {
                     Mode::Dead
@@ -636,28 +648,40 @@ impl GestureRecognizer {
             let slop = TOUCH_SLOP_LP * scale;
             let dx = x - p.x0;
             let dy = y - p.y0;
-            if dist((p.x0, p.y0), (x, y)) <= slop {
+            let d = dist((p.x0, p.y0), (x, y));
+            if d <= slop {
                 return;
             }
-            let horizontal = dx.abs() >= dy.abs();
-            let scroll_x = p.target.scroll_x.or(match p.target.drag {
-                GestureDrag::ScrollX(node) => Some(node),
-                GestureDrag::None | GestureDrag::Scroll(_) | GestureDrag::Sheet(_) => None,
-            });
-            p.mode = match (horizontal, scroll_x) {
-                (true, Some(node)) => {
-                    p.last_x = p.x0 + slop.min(dx.abs()) * dx.signum();
-                    Mode::ScrollX(node)
-                }
-                _ => match p.target.drag {
-                    GestureDrag::None | GestureDrag::ScrollX(_) => Mode::Dead,
-                    GestureDrag::Scroll(node) => {
-                        p.last_y = p.y0 + slop.min(dy.abs()) * dy.signum();
-                        Mode::Scroll(node)
+            if let GestureDrag::Pan2D(node) = p.target.drag {
+                let step = slop.min(d);
+                p.last_x = p.x0 + dx * (step / d);
+                p.last_y = p.y0 + dy * (step / d);
+                p.mode = Mode::Pan2D(node);
+            } else {
+                let horizontal = dx.abs() >= dy.abs();
+                let scroll_x = p.target.scroll_x.or(match p.target.drag {
+                    GestureDrag::ScrollX(node) => Some(node),
+                    GestureDrag::None
+                    | GestureDrag::Scroll(_)
+                    | GestureDrag::Pan2D(_)
+                    | GestureDrag::Sheet(_) => None,
+                });
+                p.mode = match (horizontal, scroll_x) {
+                    (true, Some(node)) => {
+                        p.last_x = p.x0 + slop.min(dx.abs()) * dx.signum();
+                        Mode::ScrollX(node)
                     }
-                    GestureDrag::Sheet(layer) => Mode::Sheet(layer),
-                },
-            };
+                    _ => match p.target.drag {
+                        GestureDrag::None | GestureDrag::ScrollX(_) => Mode::Dead,
+                        GestureDrag::Scroll(node) => {
+                            p.last_y = p.y0 + slop.min(dy.abs()) * dy.signum();
+                            Mode::Scroll(node)
+                        }
+                        GestureDrag::Pan2D(node) => Mode::Pan2D(node),
+                        GestureDrag::Sheet(layer) => Mode::Sheet(layer),
+                    },
+                };
+            }
         }
         match p.mode {
             Mode::Scroll(node) => {
@@ -672,6 +696,19 @@ impl GestureRecognizer {
                 p.last_x = x;
                 if dx != 0.0 {
                     out.push(Gesture::ScrollX { node, dx_px: dx });
+                }
+            }
+            Mode::Pan2D(node) => {
+                let dx = x - p.last_x;
+                let dy = y - p.last_y;
+                p.last_x = x;
+                p.last_y = y;
+                if dx != 0.0 || dy != 0.0 {
+                    out.push(Gesture::Pan {
+                        node,
+                        dx_px: dx,
+                        dy_px: dy,
+                    });
                 }
             }
             Mode::Sheet(layer) => out.push(Gesture::SheetDrag {
@@ -727,7 +764,7 @@ impl GestureRecognizer {
             Mode::ScrollX(node) => {
                 out.push(Gesture::ScrollXEnd { node });
             }
-            Mode::Pinch | Mode::Dead => {}
+            Mode::Pan2D(_) | Mode::Pinch | Mode::Dead => {}
         }
         self.tracker.clear();
     }
@@ -780,7 +817,7 @@ pub struct PinchZoomState {
 
 impl Default for PinchZoomState {
     fn default() -> Self {
-        Self::new(1.0, 5.0)
+        Self::new(1.0, 4.0)
     }
 }
 
@@ -795,7 +832,7 @@ impl PinchZoomState {
         let max_s = if max_scale.is_finite() && max_scale >= min_s {
             max_scale
         } else {
-            min_s.max(5.0)
+            min_s.max(4.0)
         };
         Self {
             scale: min_s,

@@ -126,6 +126,28 @@ impl ImeInputType {
     }
 }
 
+/// Keyboard IME action button hint for native `EditText`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImeAction {
+    Next,
+    Done,
+    Search,
+    #[default]
+    None,
+}
+
+impl ImeAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Done => "done",
+            Self::Search => "search",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Owning UI layer for an [`ImeFieldSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImeLayer {
@@ -143,6 +165,7 @@ pub struct ImeFieldSpec {
     pub text: String,
     pub placeholder: String,
     pub input_type: ImeInputType,
+    pub ime_action: ImeAction,
     pub autofill_hint: AutofillHint,
     pub focused: bool,
     pub multiline: bool,
@@ -310,6 +333,7 @@ impl ImeController {
                 text: layout.server_url.to_owned(),
                 placeholder: "https://rudis.example.com".to_owned(),
                 input_type: ImeInputType::Url,
+                ime_action: ImeAction::Next,
                 autofill_hint: AutofillHint::None,
                 focused: layout.focused == Some(ImeFieldId::AuthServerUrl),
                 multiline: false,
@@ -326,6 +350,7 @@ impl ImeController {
                 text: layout.username.to_owned(),
                 placeholder: "Ваш логин".to_owned(),
                 input_type: ImeInputType::Username,
+                ime_action: ImeAction::Next,
                 autofill_hint: user_hint,
                 focused: layout.focused == Some(ImeFieldId::AuthUsername),
                 multiline: false,
@@ -342,6 +367,11 @@ impl ImeController {
                 text: layout.password.to_owned(),
                 placeholder: "Пароль".to_owned(),
                 input_type: ImeInputType::Password,
+                ime_action: if layout.is_register {
+                    ImeAction::Next
+                } else {
+                    ImeAction::Done
+                },
                 autofill_hint: pass_hint,
                 focused: layout.focused == Some(ImeFieldId::AuthPassword),
                 multiline: false,
@@ -382,6 +412,7 @@ mod tests {
             text: String::new(),
             placeholder: String::new(),
             input_type: ImeInputType::Text,
+            ime_action: ImeAction::None,
             autofill_hint: AutofillHint::None,
             focused: false,
             multiline: false,

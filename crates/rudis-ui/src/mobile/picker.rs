@@ -24,7 +24,7 @@ use crate::emoji_catalog::build_emoji_sections;
 use crate::widgets::{rect_contains, round_px, snap_rect};
 
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
-use super::ime::{AutofillHint, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer};
+use super::ime::{AutofillHint, ImeAction, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer};
 use super::{ImageCacheKey, ImageTextureCache};
 
 /// Reserved `GestureNodeId` range for `MobilePicker`.
@@ -478,6 +478,7 @@ impl MobilePicker {
                 .unwrap_or_default(),
             placeholder: self.layout.search_placeholder.clone(),
             input_type: ImeInputType::Search,
+            ime_action: ImeAction::Search,
             autofill_hint: AutofillHint::None,
             focused: focused == Some(ImeFieldId::PickerSearch),
             multiline: false,
@@ -566,6 +567,7 @@ impl MobilePicker {
             s,
         );
 
+        let chrome_hits_len = self.hits.len();
         draw_ctx.list.push_clip(content_vp);
         match active_tab {
             PickerTab::Gifs => {
@@ -579,6 +581,18 @@ impl MobilePicker {
             }
         }
         draw_ctx.list.pop_clip();
+
+        // Clip scrolled content hits to content_vp and place header/search/subtabs hits last
+        // so scrolled grid cells never intercept taps on header/search/subtabs.
+        let mut clipped_body = Vec::with_capacity(self.hits.len());
+        for (id, rect, action) in self.hits.drain(chrome_hits_len..) {
+            if let Some(clipped) = intersect_rect(rect, content_vp) {
+                clipped_body.push((id, clipped, action));
+            }
+        }
+        let chrome_hits: Vec<_> = self.hits.drain(..).collect();
+        self.hits = clipped_body;
+        self.hits.extend(chrome_hits);
 
         if active_tab != PickerTab::Emoji {
             let footer_text = "Powered by KLIPY".to_owned();
@@ -739,7 +753,7 @@ impl MobilePicker {
         commands: &mut Vec<CoreCommand>,
     ) {
         let s = ctx.s;
-        let scroll_dp = (self.scroll_y_px / s).round();
+        let scroll_dp = self.scroll_y_px.round() / s;
         let grid = GridMetrics::new(vp, 3, 8.0, 92.0, scroll_dp, s);
         let mut next_node = NODE_DYNAMIC_BASE;
 
@@ -893,7 +907,7 @@ impl MobilePicker {
         commands: &mut Vec<CoreCommand>,
     ) {
         let s = ctx.s;
-        let scroll_dp = (self.scroll_y_px / s).round();
+        let scroll_dp = self.scroll_y_px.round() / s;
         let grid = GridMetrics::new(vp, 3, 8.0, 92.0, scroll_dp, s);
         let rows = ctx.snapshot.sticker_items.len().div_ceil(grid.cols);
         self.max_scroll_px =
@@ -970,12 +984,12 @@ impl MobilePicker {
         let s = ctx.s;
         let query_lower = search_text.trim().to_lowercase();
         let sections = build_emoji_sections(&ctx.snapshot.settings.recent_emojis, &query_lower);
-        let scroll_dp = (self.scroll_y_px / s).round();
+        let scroll_dp = self.scroll_y_px.round() / s;
         let cols = 7usize;
         let cell_w = (vp.w / cols as f32).max(32.0).round();
         let cell_h = 38.0;
         let header_h = 22.0;
-        let mut cy = (vp.y - scroll_dp).round();
+        let mut cy = vp.y - scroll_dp;
         let mut next_node = NODE_DYNAMIC_BASE;
 
         for (title, emojis) in sections {
@@ -983,7 +997,7 @@ impl MobilePicker {
             if hr.bottom() >= vp.y && hr.y <= vp.bottom() {
                 draw_left_text(ctx.list, ctx.text, hr, title, 12.0, palette::TEXT_MUTED, s);
             }
-            cy = (cy + header_h).round();
+            cy += header_h;
             for (idx, emoji) in emojis.iter().enumerate() {
                 let col = idx % cols;
                 let row = idx / cols;
@@ -1008,11 +1022,19 @@ impl MobilePicker {
                 }
             }
             let rows = emojis.len().div_ceil(cols);
-            cy = (cy + rows as f32 * cell_h + 6.0).round();
+            cy += rows as f32 * cell_h + 6.0;
         }
         let total_h = (cy + scroll_dp - vp.y).max(0.0);
         self.max_scroll_px = ((total_h - vp.h).max(0.0) * s).round() as i32;
     }
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 struct PickerDrawCtx<'a> {

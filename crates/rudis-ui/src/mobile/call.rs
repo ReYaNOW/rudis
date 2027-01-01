@@ -246,8 +246,7 @@ impl MobileCallScreen {
         }
         if self.fullscreen.is_some() {
             return GestureTarget {
-                drag: GestureDrag::Scroll(NODE_CALL_FULLSCREEN_PAN),
-                scroll_x: Some(NODE_CALL_FULLSCREEN_PAN),
+                drag: GestureDrag::Pan2D(NODE_CALL_FULLSCREEN_PAN),
                 ..GestureTarget::default()
             };
         }

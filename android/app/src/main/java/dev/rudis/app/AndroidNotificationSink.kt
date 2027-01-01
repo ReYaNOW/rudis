@@ -14,6 +14,10 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.SoundPool
 import android.os.Build
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -179,6 +183,20 @@ internal fun isNotificationSoundAllowed(ringerMode: Int, interruptionFilter: Int
 }
 
 /**
+ * Pure JVM-testable vibration gate for incoming call ringtone.
+ * Vibrates in `RINGER_MODE_VIBRATE` and `RINGER_MODE_NORMAL` when not in Do Not Disturb.
+ */
+internal fun isRingtoneVibrationAllowed(ringerMode: Int, interruptionFilter: Int): Boolean {
+    val dndAllows = interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL ||
+        interruptionFilter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+    if (!dndAllows) {
+        return false
+    }
+    return ringerMode == AudioManager.RINGER_MODE_VIBRATE ||
+        ringerMode == AudioManager.RINGER_MODE_NORMAL
+}
+
+/**
  * In-process Android notification, sound effects (`SoundPool` with generated PCM/WAV clips
  * cached in `cacheDir/sfx/`), and incoming call ringtone sink.
  *
@@ -193,6 +211,14 @@ class AndroidNotificationSink : NotificationDelegate {
         private const val CHANNEL_MESSAGES = "rudis_messages"
         private const val CHANNEL_MESSAGES_NAME = "Сообщения"
         private const val SFX_VOLUME = 0.85f
+
+        internal const val MSG_TAG = "msg"
+        private const val MSG_REQUEST_CODE_BASE = 0x20000
+        private const val MSG_REQUEST_CODE_MASK = 0x0FFFF
+        private val RINGTONE_VIBRATION_PATTERN = longArrayOf(0L, 600L, 1000L)
+
+        internal fun messageRequestCode(chatId: String): Int =
+            MSG_REQUEST_CODE_BASE or (chatId.hashCode() and MSG_REQUEST_CODE_MASK)
     }
 
     private val sfxLock = Any()
@@ -207,6 +233,7 @@ class AndroidNotificationSink : NotificationDelegate {
     private val pendingPlayIds = ConcurrentHashMap.newKeySet<Int>()
 
     private var activeRingtone: Ringtone? = null
+    private var activeVibrator: Vibrator? = null
     private var messageChannelCreated = false
 
     override fun notifyMessage(context: Context, chatId: String, title: String, body: String) {
@@ -226,7 +253,7 @@ class AndroidNotificationSink : NotificationDelegate {
         }
         val pendingIntent = PendingIntent.getActivity(
             appContext,
-            chatId.hashCode(),
+            messageRequestCode(chatId),
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -238,7 +265,7 @@ class AndroidNotificationSink : NotificationDelegate {
             .setContentIntent(pendingIntent)
             .build()
         try {
-            nm.notify(chatId.hashCode(), notification)
+            nm.notify(MSG_TAG, chatId.hashCode(), notification)
         } catch (e: SecurityException) {
             Log.w(TAG, "notifyMessage SecurityException: $e")
         }
@@ -248,7 +275,17 @@ class AndroidNotificationSink : NotificationDelegate {
         val appContext = context.applicationContext
         synchronized(ringtoneLock) {
             stopRingtoneLocked()
-            if (!isSoundAllowed(appContext)) {
+            val audioManager = appContext.getSystemService(AudioManager::class.java)
+            val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+            val notificationManager = appContext.getSystemService(NotificationManager::class.java)
+            val interruptionFilter = notificationManager?.currentInterruptionFilter
+                ?: NotificationManager.INTERRUPTION_FILTER_ALL
+
+            if (isRingtoneVibrationAllowed(ringerMode, interruptionFilter)) {
+                startRingtoneVibrationLocked(appContext)
+            }
+
+            if (!isNotificationSoundAllowed(ringerMode, interruptionFilter)) {
                 return
             }
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -280,7 +317,16 @@ class AndroidNotificationSink : NotificationDelegate {
     override fun setUnreadBadge(context: Context, count: Int) {
         if (count == 0) {
             val nm = context.applicationContext.getSystemService(NotificationManager::class.java)
-            nm?.cancelAll()
+                ?: return
+            try {
+                for (active in nm.activeNotifications.orEmpty()) {
+                    if (active.tag == MSG_TAG) {
+                        nm.cancel(MSG_TAG, active.id)
+                    }
+                }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "setUnreadBadge cancel failed: $e")
+            }
         }
     }
 
@@ -297,14 +343,54 @@ class AndroidNotificationSink : NotificationDelegate {
     override fun playCallLeaveSound(context: Context) = playSfx(context, SfxKind.CALL_LEAVE)
 
     private fun stopRingtoneLocked() {
-        val current = activeRingtone ?: return
+        val current = activeRingtone
         activeRingtone = null
-        try {
-            if (current.isPlaying) {
-                current.stop()
+        if (current != null) {
+            try {
+                if (current.isPlaying) {
+                    current.stop()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "stopRingtone failed: $e")
             }
+        }
+        val vibrator = activeVibrator
+        activeVibrator = null
+        if (vibrator != null) {
+            try {
+                vibrator.cancel()
+            } catch (e: Exception) {
+                Log.w(TAG, "stopRingtone vibration cancel failed: $e")
+            }
+        }
+    }
+
+    private fun startRingtoneVibrationLocked(appContext: Context) {
+        val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+            appContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            appContext.getSystemService(Vibrator::class.java)
+        } ?: return
+        if (!vibrator.hasVibrator()) return
+        try {
+            val effect = VibrationEffect.createWaveform(RINGTONE_VIBRATION_PATTERN, 0)
+            if (Build.VERSION.SDK_INT >= 33) {
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_RINGTONE)
+                    .build()
+                vibrator.vibrate(effect, attrs)
+            } else {
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect, audioAttrs)
+            }
+            activeVibrator = vibrator
         } catch (e: Exception) {
-            Log.w(TAG, "stopRingtone failed: $e")
+            Log.w(TAG, "startRingtone vibration failed: $e")
         }
     }
 

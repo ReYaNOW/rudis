@@ -260,6 +260,7 @@ class CallForegroundService : Service() {
             ACTION_LEAVE_CALL -> {
                 val payload = JSONObject().put("type", "leave_call")
                 NativeBridge.sendHostEventJson(payload)
+                stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
             ACTION_UPGRADE_CAMERA -> {

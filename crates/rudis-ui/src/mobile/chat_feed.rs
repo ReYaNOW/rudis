@@ -8,7 +8,9 @@
 //! - Collecting `pinned_image_ids` and `pinned_avatar_ids` of the visible window
 //!   for `CoreCommand::TrimMemory`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
@@ -95,6 +97,7 @@ pub(super) struct MobileMessageItem {
     pub(super) attachments: Vec<AttachmentDto>,
     pub(super) reactions: Vec<ReactionDto>,
     pub(super) me_id: Option<Uuid>,
+    pub(super) fingerprint: u64,
     scale: f32,
     cached_height_px: u32,
     paragraphs: Vec<DrawnParagraph>,
@@ -145,6 +148,8 @@ impl MobileMessageItem {
             parse_message_blocks(&msg.body)
         };
 
+        let fingerprint = message_item_fingerprint(msg, is_grouped, &sender_name, &reply_quote);
+
         Self {
             id: msg.id,
             seq: msg.seq,
@@ -159,6 +164,7 @@ impl MobileMessageItem {
             attachments: msg.attachments.clone(),
             reactions: msg.reactions.clone(),
             me_id,
+            fingerprint,
             scale,
             cached_height_px: 0,
             paragraphs: Vec::new(),
@@ -167,6 +173,39 @@ impl MobileMessageItem {
             attachment_rects_rel: Vec::new(),
             reaction_rects_rel: Vec::new(),
         }
+    }
+
+    pub(super) fn matches_dto(
+        &self,
+        msg: &MessageDto,
+        prev: Option<&MessageDto>,
+        snapshot: &AppStateSnapshot,
+        reply_lookup: &HashMap<Uuid, &MessageDto>,
+    ) -> bool {
+        let is_grouped = is_message_grouped(prev, msg);
+        if self.id != msg.id || self.seq != msg.seq || self.is_grouped != is_grouped {
+            return false;
+        }
+        let me_id = snapshot.me.as_ref().map(|m| m.id);
+        let sender_name = if me_id == Some(msg.sender_id) {
+            "Вы".to_owned()
+        } else {
+            resolve_sender_name(snapshot, msg.chat_id, msg.sender_id)
+        };
+        let reply_quote = msg.reply_to_id.map(|rid| {
+            if let Some(target) = reply_lookup.get(&rid) {
+                let author = if me_id == Some(target.sender_id) {
+                    "Вы".to_owned()
+                } else {
+                    resolve_sender_name(snapshot, target.chat_id, target.sender_id)
+                };
+                let snippet = truncate_single_line(&target.body, 72);
+                (target.seq, author, snippet)
+            } else {
+                (0, "Сообщение".to_owned(), "…".to_owned())
+            }
+        });
+        self.fingerprint == message_item_fingerprint(msg, is_grouped, &sender_name, &reply_quote)
     }
 
     pub(super) fn can_react(&self) -> bool {
@@ -343,7 +382,7 @@ impl WindowItem for MobileMessageItem {
 
     fn draw(&self, ts: &mut TextSystem, list: &mut DrawList, _width: i64, y: i64) {
         let s = self.scale.max(0.5);
-        let y_dp = (y as f32 / s).round();
+        let y_dp = y as f32 / s;
 
         if let Some(rr) = self.reply_rect_rel {
             let r = snap_rect(Rect::new(rr.x, y_dp + rr.y, rr.w, rr.h), s);
@@ -452,8 +491,8 @@ pub(super) fn render_feed_overlays(
     for i in vis_a.max(lo)..vis_b.min(hi) {
         let item = window.item(i);
         let row_top_px = ctx.y0_px + window.top(i);
-        let row_y = (row_top_px as f32 / s).round();
-        let row_h = (item.height_px() as f32 / s).round();
+        let row_y = row_top_px as f32 / s;
+        let row_h = item.height_px() as f32 / s;
         let row_rect = snap_rect(Rect::new(ctx.feed_vp.x, row_y, ctx.feed_vp.w, row_h), s);
 
         out.pinned_avatars.insert(item.sender_id);
@@ -462,7 +501,7 @@ pub(super) fn render_feed_overlays(
             let av_rect = snap_rect(
                 Rect::new(
                     FEED_AVATAR_X_DP,
-                    (row_y + 10.0).round(),
+                    row_y + 10.0,
                     FEED_AVATAR_SIZE_DP,
                     FEED_AVATAR_SIZE_DP,
                 ),
@@ -614,6 +653,40 @@ pub(super) fn render_feed_overlays(
             reaction_rects: react_rects,
         });
     }
+}
+
+fn message_item_fingerprint(
+    msg: &MessageDto,
+    is_grouped: bool,
+    sender_name: &str,
+    reply_quote: &Option<(i64, String, String)>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    msg.id.hash(&mut h);
+    msg.seq.hash(&mut h);
+    msg.sender_id.hash(&mut h);
+    is_grouped.hash(&mut h);
+    sender_name.hash(&mut h);
+    msg.created_at.timestamp().hash(&mut h);
+    msg.created_at.timestamp_subsec_nanos().hash(&mut h);
+    msg.deleted_at.is_some().hash(&mut h);
+    msg.body.hash(&mut h);
+    reply_quote.hash(&mut h);
+    msg.attachments.len().hash(&mut h);
+    for att in &msg.attachments {
+        att.id.hash(&mut h);
+        std::mem::discriminant(&att.kind).hash(&mut h);
+        att.width.hash(&mut h);
+        att.height.hash(&mut h);
+        att.original_filename.hash(&mut h);
+        att.source_gif_key.hash(&mut h);
+    }
+    msg.reactions.len().hash(&mut h);
+    for r in &msg.reactions {
+        r.emoji.hash(&mut h);
+        r.user_ids.hash(&mut h);
+    }
+    h.finish()
 }
 
 pub(super) fn resolve_sender_name(

@@ -7,7 +7,7 @@ use crate::auth_screen::AuthTab;
 
 use super::MobileUi;
 use super::ime::{ImeFieldId, ImeFieldSpec};
-use super::stack::ScreenId;
+use super::stack::{BottomSheetKind, OverlayKind, ScreenId};
 
 impl MobileUi {
     /// Applies edited text coming back from a native Android `EditText`.
@@ -155,12 +155,60 @@ impl MobileUi {
     /// focus that already moved to field B).
     pub fn on_field_focus(&mut self, field_id: ImeFieldId, focused: bool) {
         if focused {
+            if !self.is_field_in_active_layer(field_id) {
+                return;
+            }
+            if field_id == ImeFieldId::ChatComposer && self.ime.is_picker_open() {
+                self.close_picker();
+            }
             self.ime.set_focused_field(Some(field_id));
             self.scroller.abort();
             self.fling_in_picker = false;
             self.scroll_focused_field_into_view();
         } else if self.ime.focused_field() == Some(field_id) {
             self.ime.set_focused_field(None);
+        }
+    }
+
+    fn is_field_in_active_layer(&self, field_id: ImeFieldId) -> bool {
+        if let Some(overlay) = self.stack.top_interactive_overlay() {
+            return match &overlay.kind {
+                OverlayKind::BottomSheet { kind, .. } => match kind {
+                    BottomSheetKind::NewChatOrGroup => matches!(
+                        field_id,
+                        ImeFieldId::SheetNewChatSearch | ImeFieldId::SheetNewGroupTitle
+                    ),
+                    BottomSheetKind::ChatMembersAndSearch => {
+                        field_id == ImeFieldId::SheetChatSearch
+                    }
+                    _ => false,
+                },
+                OverlayKind::ContextMenu { .. }
+                | OverlayKind::Scrim { .. }
+                | OverlayKind::Toast { .. } => false,
+            };
+        }
+        match self.stack.current_screen() {
+            ScreenId::Auth => matches!(
+                field_id,
+                ImeFieldId::AuthServerUrl
+                    | ImeFieldId::AuthDisplayName
+                    | ImeFieldId::AuthUsername
+                    | ImeFieldId::AuthPassword
+                    | ImeFieldId::AuthInviteCode
+            ),
+            ScreenId::Chats => field_id == ImeFieldId::ChatsSearch,
+            ScreenId::Chat(_) => {
+                field_id == ImeFieldId::ChatComposer
+                    || (self.ime.is_picker_open() && field_id == ImeFieldId::PickerSearch)
+            }
+            ScreenId::Settings => matches!(
+                field_id,
+                ImeFieldId::SettingsDisplayName
+                    | ImeFieldId::SettingsUpgradeUsername
+                    | ImeFieldId::SettingsUpgradePassword
+            ),
+            ScreenId::Call | ScreenId::MediaViewer => false,
         }
     }
 

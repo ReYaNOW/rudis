@@ -98,6 +98,52 @@ impl ImageTextureCache {
         self.total_bytes = 0;
     }
 
+    /// Evicts all cached textures and queues their `TextureId`s for GPU
+    /// reclamation on the next frame (used on session logout).
+    pub fn clear_all(&mut self) {
+        for (_, entry) in self.entries.drain() {
+            self.pending_frees.push(entry.tex_id);
+        }
+        self.total_bytes = 0;
+    }
+
+    /// Evicts cached textures that are not pinned on screen, queuing freed
+    /// `TextureId`s in `pending_frees`. When `critical == true`, evicts all
+    /// non-pinned attachments and all GIF textures.
+    pub fn trim_unpinned(&mut self, pinned_attachments: &HashSet<Uuid>, critical: bool) {
+        let mut freed_bytes = 0usize;
+        self.entries.retain(|key, entry| {
+            let keep = match key {
+                ImageCacheKey::Attachment { id, .. } => pinned_attachments.contains(id),
+                ImageCacheKey::Gif { .. } => !critical,
+            };
+            if !keep {
+                freed_bytes = freed_bytes.saturating_add(entry.bytes);
+                self.pending_frees.push(entry.tex_id);
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
+        if !critical {
+            let soft_budget = self.max_bytes / 2;
+            while self.total_bytes > soft_budget {
+                let victim = self
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| matches!(k, ImageCacheKey::Gif { .. }))
+                    .min_by_key(|(_, e)| e.last_used_tick)
+                    .map(|(k, _)| k.clone());
+                let Some(victim_key) = victim else {
+                    break;
+                };
+                if let Some(entry) = self.entries.remove(&victim_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                    self.pending_frees.push(entry.tex_id);
+                }
+            }
+        }
+    }
+
     /// Returns cached `TextureId` if present, otherwise uploads premultiplied
     /// RGBA pixels after evicting LRU entries to stay within `max_bytes`.
     pub fn get_or_upload(

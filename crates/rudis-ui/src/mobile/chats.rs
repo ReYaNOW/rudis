@@ -35,7 +35,8 @@ use crate::widgets::{rect_contains, round_px, snap_rect};
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
 use super::icons::draw_icon;
 use super::ime::{
-    AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+    AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeAction, ImeFieldId, ImeFieldSpec, ImeInputType,
+    ImeLayer,
 };
 use super::stack::{BottomSheetKind, OverlayKind, ScreenId, ScreenStack};
 use super::{MobileInsets, ShellEffect};
@@ -340,6 +341,7 @@ pub struct MobileChatsScreen {
     scroll_y_px: f32,
     content_height_px: f32,
     viewport_height_px: f32,
+    needs_scroll_redraw: bool,
     sheet: NewChatSheetState,
     layout: MobileChatsLayout,
     hits: Vec<(GestureNodeId, Rect, ChatsHitAction)>,
@@ -361,6 +363,7 @@ impl MobileChatsScreen {
             scroll_y_px: 0.0,
             content_height_px: 0.0,
             viewport_height_px: 0.0,
+            needs_scroll_redraw: false,
             sheet: NewChatSheetState::default(),
             layout: MobileChatsLayout::default(),
             hits: Vec::with_capacity(32),
@@ -400,10 +403,15 @@ impl MobileChatsScreen {
     pub fn on_logout(&mut self) {
         self.search_open = false;
         self.scroll_y_px = 0.0;
+        self.needs_scroll_redraw = false;
         self.sheet.reset();
         self.hits.clear();
         self.sheet_hits.clear();
         self.rendered_avatar_ids.clear();
+    }
+
+    pub fn take_scroll_redraw_needed(&mut self) -> bool {
+        std::mem::take(&mut self.needs_scroll_redraw)
     }
 
     pub fn scroll_by_px(&mut self, dy_px: f32) {
@@ -572,9 +580,14 @@ impl MobileChatsScreen {
             cy = self.draw_active_call_banner(&mut env, ac, vw, cy);
         }
         if self.search_open {
+            let prev_overlay = env.native_ime_overlay;
+            env.native_ime_overlay =
+                args.native_ime_overlay && !args.stack.has_interactive_overlay();
             cy = self.draw_search_bar(&mut env, args.ime_texts, args.focused_field, vw, cy);
+            env.native_ime_overlay = prev_overlay;
         }
 
+        let chrome_hits_len = self.hits.len();
         let list_top = cy;
         let list_h = (vh - list_top).max(0.0);
         let clip = env.r(0.0, list_top, vw, list_h);
@@ -590,15 +603,37 @@ impl MobileChatsScreen {
             String::new()
         };
         let scroll_dp = self.scroll_y_px.round() / s;
-        let end_y =
-            self.draw_chat_sections(&mut env, &query, vw, (list_top + 10.0 - scroll_dp).round());
+        let end_y = self.draw_chat_sections(
+            &mut env,
+            &query,
+            vw,
+            list_top,
+            vh,
+            (list_top + 10.0 - scroll_dp).round(),
+        );
         env.list.pop_clip();
+
+        // Clip scrolled list hit-targets to the list viewport and place header/banner/search hits
+        // after body hits so scrolled cards can never intercept header taps.
+        let mut clipped_hits = Vec::with_capacity(self.hits.len());
+        for (id, rect, action) in self.hits.drain(chrome_hits_len..) {
+            if let Some(clipped) = intersect_rect(rect, clip) {
+                clipped_hits.push((id, clipped, action));
+            }
+        }
+        let chrome_hits: Vec<_> = self.hits.drain(..).collect();
+        self.hits = clipped_hits;
+        self.hits.extend(chrome_hits);
 
         self.content_height_px = ((end_y + scroll_dp - list_top + bottom_dp + 20.0) * s).round();
         self.viewport_height_px = (list_h * s).round();
         let max_s = (self.content_height_px - self.viewport_height_px).max(0.0);
         if self.scroll_y_px > max_s {
+            let prev = self.scroll_y_px;
             self.scroll_y_px = max_s.round();
+            if (self.scroll_y_px - prev).abs() > 0.5 {
+                self.needs_scroll_redraw = true;
+            }
         }
 
         if let Some(drag_px) = active_new_chat_sheet_drag(args.stack) {
@@ -785,6 +820,8 @@ impl MobileChatsScreen {
         env: &mut DrawEnv<'_>,
         query: &str,
         vw: f32,
+        list_top: f32,
+        vh: f32,
         mut cy: f32,
     ) -> f32 {
         let (pad, card_w) = (16.0, (vw - 32.0).max(160.0));
@@ -824,8 +861,17 @@ impl MobileChatsScreen {
 
         let mut next = NODE_DYNAMIC_BASE;
         if !groups.is_empty() {
-            cy = env.section_header("ГРУППЫ", groups.len(), pad, cy, card_w);
+            if cy + 22.0 >= list_top && cy <= vh {
+                cy = env.section_header("ГРУППЫ", groups.len(), pad, cy, card_w);
+            } else {
+                cy = (cy + 22.0).round();
+            }
             for chat in groups {
+                let est_h = estimate_group_card_height(env.snapshot, chat.id);
+                if cy + est_h < list_top || cy > vh {
+                    cy = (cy + est_h + 8.0).round();
+                    continue;
+                }
                 cy = (self.draw_group_card(env, chat, Rect::new(pad, cy, card_w, 68.0), &mut next)
                     + 8.0)
                     .round();
@@ -833,8 +879,16 @@ impl MobileChatsScreen {
             cy = (cy + 8.0).round();
         }
         if !dms.is_empty() {
-            cy = env.section_header("ЛИЧНЫЕ СООБЩЕНИЯ", dms.len(), pad, cy, card_w);
+            if cy + 22.0 >= list_top && cy <= vh {
+                cy = env.section_header("ЛИЧНЫЕ СООБЩЕНИЯ", dms.len(), pad, cy, card_w);
+            } else {
+                cy = (cy + 22.0).round();
+            }
             for chat in dms {
+                if cy + 66.0 < list_top || cy > vh {
+                    cy = (cy + 66.0 + 6.0).round();
+                    continue;
+                }
                 cy = (self.draw_dm_row(env, chat, Rect::new(pad, cy, card_w, 66.0), &mut next)
                     + 6.0)
                     .round();
@@ -1192,13 +1246,14 @@ impl MobileChatsScreen {
     ) -> Vec<ImeFieldSpec> {
         let s = safe_mobile_scale(scale);
         let h_px = (COMPOSER_MIN_HEIGHT_DP * s).round() as i32;
-        let make = |id, layer, r: Rect, ph: &str, ty| ImeFieldSpec {
+        let make = |id, layer, r: Rect, ph: &str, ty, action| ImeFieldSpec {
             id,
             layer,
             rect_px: r.scaled(s).snapped(),
             text: ime_texts.get(&id).cloned().unwrap_or_default(),
             placeholder: ph.to_owned(),
             input_type: ty,
+            ime_action: action,
             autofill_hint: AutofillHint::None,
             focused: focused == Some(id),
             multiline: false,
@@ -1215,6 +1270,7 @@ impl MobileChatsScreen {
                 r,
                 "Поиск чатов...",
                 ImeInputType::Search,
+                ImeAction::Search,
             ));
         }
         if let Some(r) = self.layout.sheet_search_rect {
@@ -1224,6 +1280,7 @@ impl MobileChatsScreen {
                 r,
                 "Поиск людей...",
                 ImeInputType::Search,
+                ImeAction::Search,
             ));
         }
         if self.sheet.mode == NewChatSheetMode::Group
@@ -1235,10 +1292,46 @@ impl MobileChatsScreen {
                 r,
                 "Название группы",
                 ImeInputType::Text,
+                ImeAction::Done,
             ));
         }
         fields
     }
+}
+
+fn estimate_group_card_height(snapshot: &AppStateSnapshot, chat_id: Uuid) -> f32 {
+    let mut h = 68.0_f32;
+    let Some(call) = resolve_group_call_summary(snapshot, chat_id) else {
+        return h;
+    };
+    let joined_count = joined_participant_count(call);
+    if joined_count == 0 {
+        return h;
+    }
+    let in_call = snapshot
+        .active_call
+        .as_ref()
+        .is_some_and(|ac| ac.chat_id == chat_id)
+        || is_self_in_call(snapshot, call);
+    let visible = joined_count.min(MAX_VISIBLE_PARTICIPANTS);
+    let overflow = joined_count.saturating_sub(MAX_VISIBLE_PARTICIPANTS);
+    h += 6.0;
+    if !in_call {
+        h += 36.0;
+    }
+    h += visible as f32 * 32.0;
+    if overflow > 0 {
+        h += 22.0;
+    }
+    h
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 fn active_new_chat_sheet_drag(stack: &ScreenStack) -> Option<f32> {

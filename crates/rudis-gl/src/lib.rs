@@ -613,15 +613,21 @@ impl Executor for GlExecutor {
                 quads.as_ptr().cast::<u8>(),
                 std::mem::size_of_val(quads),
             );
+            if data.is_empty() {
+                return;
+            }
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             if data.len() > self.vbo_capacity {
                 self.vbo_capacity = data.len().next_power_of_two();
-                gl.buffer_data_size(
-                    glow::ARRAY_BUFFER,
-                    self.vbo_capacity as i32,
-                    glow::STREAM_DRAW,
-                );
             }
+            // Orphan the previous VBO backing store before uploading so GLES 3.0
+            // and desktop OpenGL drivers do not stall waiting for in-flight draws
+            // from the previous frame to finish reading it.
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                self.vbo_capacity as i32,
+                glow::STREAM_DRAW,
+            );
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, data);
 
             gl.uniform_2_f32(self.u_viewport.as_ref(), w as f32, h as f32);

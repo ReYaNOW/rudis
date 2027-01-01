@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rudis_core::{
-    AppStateSnapshot, CoreCommand, FrameSink, MemoryTrimLevel, StateStorage, UiVideoFrame, UiWaker,
+    AppStateSnapshot, AuthPhase, CoreCommand, FrameSink, MemoryTrimLevel, StateStorage,
+    UiVideoFrame, UiWaker,
 };
-use rudis_draw::{DrawList, Executor, TextureIds};
+use rudis_draw::{DrawCmd, DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
 use rudis_proto::{AttachmentUploadMode, CallKind, CallStatus};
 use rudis_text::{BitmapEmojiRaster, SystemFallbackFonts, TextSystem};
@@ -134,6 +135,7 @@ struct ImeFieldJson<'a> {
     text: &'a str,
     placeholder: &'a str,
     input_type: &'static str,
+    ime_action: &'static str,
     autofill_hint: &'static str,
     focused: bool,
     multiline: bool,
@@ -223,6 +225,7 @@ pub(crate) fn serialize_frame_output(
 
 fn ime_field_to_json(field: &ImeFieldSpec) -> ImeFieldJson<'_> {
     let input_type = field.input_type.as_str();
+    let ime_action = field.ime_action.as_str();
     let autofill_hint = match field.autofill_hint {
         AutofillHint::None => "none",
         AutofillHint::Username => "username",
@@ -239,6 +242,7 @@ fn ime_field_to_json(field: &ImeFieldSpec) -> ImeFieldJson<'_> {
         text: &field.text,
         placeholder: &field.placeholder,
         input_type,
+        ime_action,
         autofill_hint,
         focused: field.focused,
         multiline: field.multiline,
@@ -303,6 +307,66 @@ impl FrameSink for VecFrameSink<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingNotificationTarget {
+    Chat(Uuid),
+    Call,
+}
+
+/// Copies all texture lifecycle commands (`UploadTexture`, `UploadYuvI420`, `FreeTexture`)
+/// and their backing pixel slices from `src` into `dst` in call order.
+fn copy_texture_cmds(src: &DrawList, dst: &mut DrawList) {
+    let pixels = src.texture_pixels();
+    for cmd in src.cmds() {
+        match *cmd {
+            DrawCmd::UploadTexture(u) => {
+                let Some(len) = (u.w as usize)
+                    .checked_mul(u.h as usize)
+                    .and_then(|px| px.checked_mul(4))
+                else {
+                    continue;
+                };
+                let Some(end) = u.offset.checked_add(len) else {
+                    continue;
+                };
+                if let Some(slice) = pixels.get(u.offset..end) {
+                    dst.upload_texture(u.tex, u.w, u.h, slice);
+                }
+            }
+            DrawCmd::UploadYuvI420(u) => {
+                let cw = u.w.div_ceil(2);
+                let ch = u.h.div_ceil(2);
+                let Some(y_len) = (u.w as usize).checked_mul(u.h as usize) else {
+                    continue;
+                };
+                let Some(c_len) = (cw as usize).checked_mul(ch as usize) else {
+                    continue;
+                };
+                let Some(u_off) = u.offset.checked_add(y_len) else {
+                    continue;
+                };
+                let Some(v_off) = u_off.checked_add(c_len) else {
+                    continue;
+                };
+                let Some(end) = v_off.checked_add(c_len) else {
+                    continue;
+                };
+                if let (Some(y_plane), Some(u_plane), Some(v_plane)) = (
+                    pixels.get(u.offset..u_off),
+                    pixels.get(u_off..v_off),
+                    pixels.get(v_off..end),
+                ) {
+                    dst.upload_yuv_i420(u.tex, u.w, u.h, y_plane, u_plane, v_plane);
+                }
+            }
+            DrawCmd::FreeTexture(tex) => {
+                dst.free_texture(tex);
+            }
+            DrawCmd::Quads { .. } | DrawCmd::Clip(_) => {}
+        }
+    }
+}
+
 /// `MainActivity`-lifetime UI session owning EGL surface state, executor, and GPU caches.
 pub struct UiSession<E: Executor = GlExecutor> {
     activity_gen: u64,
@@ -319,6 +383,8 @@ pub struct UiSession<E: Executor = GlExecutor> {
     viewport_px: (u32, u32),
     density: f32,
     pending_exit_app: bool,
+    pending_notification_target: Option<PendingNotificationTarget>,
+    was_authenticated: bool,
     last_sent_ime_fields: Option<Vec<ImeFieldSpec>>,
 }
 
@@ -373,6 +439,8 @@ impl<E: Executor> UiSession<E> {
             viewport_px: (0, 0),
             density: 2.0,
             pending_exit_app: false,
+            pending_notification_target: None,
+            was_authenticated: false,
             last_sent_ime_fields: None,
         }
     }
@@ -439,6 +507,7 @@ impl<E: Executor> UiSession<E> {
         let _ = self.waker.detach(activity_gen);
         self.activity_gen = 0;
         self.pending_exit_app = false;
+        self.pending_notification_target = None;
         self.last_sent_ime_fields = None;
         true
     }
@@ -562,7 +631,6 @@ impl<E: Executor> UiSession<E> {
         }
         let event = parse_activity_event(bytes)?;
         self.dispatch_activity_event(host, event);
-        self.waker.wake();
         Ok(true)
     }
 
@@ -656,13 +724,14 @@ impl<E: Executor> UiSession<E> {
                     .send_command(CoreCommand::SetCameraEnabled(enabled));
             }
             ActivityEvent::TrimMemory { level } => {
-                let core_level = match level {
-                    TrimLevel::Moderate => MemoryTrimLevel::Moderate,
-                    TrimLevel::Critical => MemoryTrimLevel::Critical,
+                let (core_level, critical) = match level {
+                    TrimLevel::Moderate => (MemoryTrimLevel::Moderate, false),
+                    TrimLevel::Critical => (MemoryTrimLevel::Critical, true),
                 };
-                if core_level == MemoryTrimLevel::Critical
-                    && host.media().current_call_session_id() == 0
-                {
+                let snapshot = host.runtime().snapshot();
+                self.mobile_ui
+                    .on_trim_memory(critical, &mut self.avatars, &snapshot);
+                if critical && host.media().current_call_session_id() == 0 {
                     rudis_denoise::FE_SLOT.free_if_idle();
                 }
                 let _ = host.runtime().send_command(CoreCommand::TrimMemory {
@@ -670,38 +739,78 @@ impl<E: Executor> UiSession<E> {
                     pinned_image_ids: self.mobile_ui.pinned_image_ids(),
                     pinned_avatar_ids: self.mobile_ui.pinned_avatar_ids(),
                 });
+                self.waker.wake();
             }
             ActivityEvent::OpenFromNotification { chat_id, open_call } => {
-                let snapshot = host.runtime().snapshot();
                 if open_call {
-                    if snapshot.active_call.is_some()
-                        && self.mobile_ui.stack().current_screen() != ScreenId::Auth
-                        && self.mobile_ui.stack().current_screen() != ScreenId::Call
-                    {
-                        while self.mobile_ui.stack().has_interactive_overlay() {
-                            let _ = self.mobile_ui.on_back();
-                        }
-                        if self.mobile_ui.ime().is_picker_open() {
-                            let _ = self.mobile_ui.on_back();
-                        }
-                        self.mobile_ui.ime_mut().set_focused_field(None);
+                    self.pending_notification_target = Some(PendingNotificationTarget::Call);
+                } else if let Some(target_chat_id) = chat_id {
+                    self.pending_notification_target =
+                        Some(PendingNotificationTarget::Chat(target_chat_id));
+                } else {
+                    return;
+                }
+                let snapshot = host.runtime().snapshot();
+                self.apply_pending_notification_target(&snapshot, |cmd| {
+                    let _ = host.runtime().send_command(cmd);
+                });
+            }
+        }
+    }
+
+    fn dismiss_overlays_and_picker(&mut self) {
+        while self.mobile_ui.stack().has_interactive_overlay() {
+            let _ = self.mobile_ui.on_back();
+        }
+        if self.mobile_ui.ime().is_picker_open() {
+            let _ = self.mobile_ui.on_back();
+        }
+        self.mobile_ui.ime_mut().set_picker_open(false);
+        self.mobile_ui.ime_mut().set_focused_field(None);
+    }
+
+    fn apply_pending_notification_target(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        mut send_cmd: impl FnMut(CoreCommand),
+    ) {
+        let Some(target) = self.pending_notification_target else {
+            return;
+        };
+        if snapshot.auth_phase != AuthPhase::Authenticated {
+            return;
+        }
+        match target {
+            PendingNotificationTarget::Chat(target_chat_id) => {
+                self.dismiss_overlays_and_picker();
+                if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
+                    let _ = self.mobile_ui.on_back();
+                }
+                if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
+                    self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+                    self.mobile_ui
+                        .stack_mut()
+                        .push_screen(ScreenId::Chat(target_chat_id));
+                }
+                send_cmd(CoreCommand::SelectChat {
+                    chat_id: Some(target_chat_id),
+                });
+                self.pending_notification_target = None;
+            }
+            PendingNotificationTarget::Call => {
+                if snapshot.active_call.is_some() {
+                    self.dismiss_overlays_and_picker();
+                    if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
+                        let _ = self.mobile_ui.on_back();
+                    }
+                    if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
+                        self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+                    }
+                    if self.mobile_ui.stack().current_screen() != ScreenId::Call {
                         self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
                     }
-                } else if let Some(target_chat_id) = chat_id
-                    && snapshot.auth_phase == rudis_core::AuthPhase::Authenticated
-                {
-                    if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
-                        self.mobile_ui.ime_mut().set_picker_open(false);
-                        self.mobile_ui.ime_mut().set_focused_field(None);
-                        self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
-                        self.mobile_ui
-                            .stack_mut()
-                            .push_screen(ScreenId::Chat(target_chat_id));
-                    }
-                    let _ = host.runtime().send_command(CoreCommand::SelectChat {
-                        chat_id: Some(target_chat_id),
-                    });
                 }
+                self.pending_notification_target = None;
             }
         }
     }
@@ -728,6 +837,7 @@ impl<E: Executor> UiSession<E> {
         if self.text.atlas_overflowed() {
             self.prep_draw_list
                 .begin(self.viewport_px.0, self.viewport_px.1, self.density, None);
+            copy_texture_cmds(&self.draw_list, &mut self.prep_draw_list);
             let _ = self.text.begin_frame(&mut self.prep_draw_list);
             let retry = render_pass(FramePassCtx {
                 mobile_ui: &mut self.mobile_ui,
@@ -755,6 +865,59 @@ impl<E: Executor> UiSession<E> {
         }
 
         output
+    }
+
+    fn render_frame_with_snapshot(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        storage: Option<&AndroidStateStorage>,
+        frame_time_nanos: u64,
+        mut send_cmd: impl FnMut(CoreCommand),
+    ) -> Vec<u8> {
+        let is_authenticated = snapshot.auth_phase == AuthPhase::Authenticated;
+        if self.was_authenticated && !is_authenticated {
+            self.mobile_ui.on_logout(&mut self.avatars);
+            self.pending_notification_target = None;
+        }
+        self.was_authenticated = is_authenticated;
+        self.apply_pending_notification_target(snapshot, &mut send_cmd);
+
+        let output = self.execute_frame_passes(|ctx| {
+            ctx.mobile_ui.frame(MobileFrameCtx {
+                snapshot,
+                video_frames: ctx.video_frames,
+                list: ctx.list,
+                text: ctx.text,
+                avatars: ctx.avatars,
+                videos: ctx.videos,
+                viewport_px: ctx.viewport_px,
+                scale: ctx.scale,
+                frame_time_nanos,
+            })
+        });
+
+        for cmd in &output.commands {
+            send_cmd(cmd.clone());
+        }
+
+        let active_chat_id = match self.mobile_ui.stack().current_screen() {
+            ScreenId::Chat(chat_id) => Some(chat_id),
+            _ => snapshot.selected_chat_id,
+        };
+        let exit_app = std::mem::take(&mut self.pending_exit_app);
+        let include_ime_fields = self.last_sent_ime_fields.as_ref() != Some(&output.ime_fields);
+        if include_ime_fields {
+            self.last_sent_ime_fields = Some(output.ime_fields.clone());
+        }
+        serialize_frame_output(
+            &output,
+            Some(snapshot),
+            active_chat_id,
+            storage,
+            exit_app,
+            self.mobile_ui.back_intercept(),
+            include_ime_fields,
+        )
     }
 
     /// Renders one frame for `activity_gen`, executes GPU commands, presents, dispatches core commands,
@@ -788,41 +951,13 @@ impl<E: Executor> UiSession<E> {
             host.runtime().poll_video_frames(&mut sink);
         }
 
-        let output = self.execute_frame_passes(|ctx| {
-            ctx.mobile_ui.frame(MobileFrameCtx {
-                snapshot: &snapshot,
-                video_frames: ctx.video_frames,
-                list: ctx.list,
-                text: ctx.text,
-                avatars: ctx.avatars,
-                videos: ctx.videos,
-                viewport_px: ctx.viewport_px,
-                scale: ctx.scale,
-                frame_time_nanos,
-            })
-        });
-
-        for cmd in &output.commands {
-            let _ = host.runtime().send_command(cmd.clone());
-        }
-
-        let active_chat_id = match self.mobile_ui.stack().current_screen() {
-            ScreenId::Chat(chat_id) => Some(chat_id),
-            _ => snapshot.selected_chat_id,
-        };
-        let exit_app = std::mem::take(&mut self.pending_exit_app);
-        let include_ime_fields = self.last_sent_ime_fields.as_ref() != Some(&output.ime_fields);
-        if include_ime_fields {
-            self.last_sent_ime_fields = Some(output.ime_fields.clone());
-        }
-        Some(serialize_frame_output(
-            &output,
-            Some(&snapshot),
-            active_chat_id,
+        Some(self.render_frame_with_snapshot(
+            &snapshot,
             Some(host.storage().as_ref()),
-            exit_app,
-            self.mobile_ui.back_intercept(),
-            include_ime_fields,
+            frame_time_nanos,
+            |cmd| {
+                let _ = host.runtime().send_command(cmd);
+            },
         ))
     }
 }

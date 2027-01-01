@@ -1,9 +1,12 @@
 package dev.rudis.app
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -29,6 +32,7 @@ class MediaBridge : MediaDelegate {
 
         private const val MSG_SAVED_TO_DOWNLOADS = "Файл сохранён в Загрузки"
         private const val MSG_SAVE_FAILED = "Не удалось сохранить файл"
+        private const val MSG_NO_VIEWER_APP = "На устройстве не найдено приложение для открытия файла"
         private const val MSG_COPIED = "Скопировано"
     }
 
@@ -56,6 +60,39 @@ class MediaBridge : MediaDelegate {
             mainHandler.post {
                 Toast.makeText(appContext, toast, Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    override fun openFile(context: Context, path: String, mime: String) {
+        if (path.isBlank()) return
+        val resolved = FilesProvider.resolveReadableFile(context, path)
+        if (resolved == null || !resolved.isFile) {
+            Log.w(TAG, "openFile: no readable file for $path")
+            return
+        }
+        val uri = FilesProvider.uriForFile(context, resolved)
+        if (uri == null) {
+            Log.w(TAG, "openFile: file outside allowed provider roots: ${resolved.path}")
+            return
+        }
+        val resolvedMime = mime.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: FilesProvider.mimeFor(resolved)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "openFile: no viewer app for $path ($resolvedMime)")
+            mainHandler.post {
+                Toast.makeText(context.applicationContext, MSG_NO_VIEWER_APP, Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "openFile failed for $path: $e")
         }
     }
 
