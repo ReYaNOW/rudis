@@ -86,34 +86,6 @@ jobs:
       - name: Check formatting
         run: make fmt-check
 
-      - name: Configure lld-link on Windows
-        if: matrix.os == 'windows-latest'
-        shell: bash
-        run: |
-          set -euo pipefail
-          LLD_LINK=""
-          if command -v lld-link.exe >/dev/null 2>&1; then
-            LLD_LINK="$(command -v lld-link.exe)"
-          else
-            for candidate in \
-              "/c/Program Files/LLVM/bin/lld-link.exe" \
-              "/c/Program Files/Microsoft Visual Studio/2026/Enterprise/VC/Tools/Llvm/x64/bin/lld-link.exe" \
-              "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin/lld-link.exe"; do
-              if [ -x "$candidate" ]; then
-                LLD_LINK="$candidate"
-                break
-              fi
-            done
-          fi
-          if [ -n "$LLD_LINK" ]; then
-            WIN_LLD="$(cygpath -w "$LLD_LINK")"
-            echo "Using lld-link: $WIN_LLD"
-            "$LLD_LINK" --version || true
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$WIN_LLD" >> "$GITHUB_ENV"
-          else
-            echo "lld-link not found; falling back to MSVC link.exe"
-          fi
-
       - name: Run Clippy (checks all targets)
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 

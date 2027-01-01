@@ -979,6 +979,17 @@ mod tests {
 
         // Replace with valid file A -> must succeed and return rewound file with full payload A.
         atomic_replace(&dir, filename, payload_a);
+        #[cfg(windows)]
+        {
+            // NTFS mtime granularity (~15.6ms) can collide on back-to-back same-size writes
+            // within the same tick, and Windows lacks Unix (dev, ino) in ArtifactCacheKey.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(filename))
+                .expect("open replaced artifact for mtime bump")
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+                .expect("bump mtime on Windows NTFS");
+        }
         let mut file = cache
             .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
             .await
