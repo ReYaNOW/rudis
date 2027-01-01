@@ -452,7 +452,8 @@ impl GifEmojiPickerState {
         vp: Rect,
         s: f32,
     ) {
-        let query_lower = self.search_input.value().trim().to_lowercase();
+        let search_trimmed = self.search_input.value().trim();
+        let query_lower = search_trimmed.to_lowercase();
         let is_favorites = self.gif_sub_tab == GifSubTab::Favorites;
         let entries: Vec<GifGridItem> = if !is_favorites {
             if !snapshot.gif_configured {
@@ -467,7 +468,10 @@ impl GifEmojiPickerState {
                 self.gif_scroll.set_bounds(vp.h, vp.h, s);
                 return;
             }
-            if snapshot.gif_loading && snapshot.gif_items.is_empty() {
+            let query_mismatch = snapshot.gif_query != search_trimmed;
+            if (snapshot.gif_loading && (snapshot.gif_items.is_empty() || query_mismatch))
+                || (query_mismatch && self.pending_gif_search_at.is_none())
+            {
                 draw_centered_message(list, ts, vp, "Загрузка GIF…", palette::TEXT_SECONDARY, s);
                 self.gif_scroll.set_bounds(vp.h, vp.h, s);
                 return;

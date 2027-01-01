@@ -557,62 +557,71 @@ pub fn scale_rgba_fit(
     dst: &mut Vec<u8>,
 ) -> Option<(u32, u32)> {
     let expected_src = checked_capture_rgba_len(src_w, src_h)?;
-    if src.len() < expected_src {
-        return None;
-    }
+    let src_bytes = src.get(..expected_src)?;
     let (dst_w, dst_h) = fit_even_dimensions(src_w, src_h, max_w, max_h)?;
     let dst_len = checked_capture_rgba_len(dst_w, dst_h)?;
-    dst.resize(dst_len, 0);
 
     if dst_w == src_w && dst_h == src_h {
-        dst.copy_from_slice(&src[..expected_src]);
+        dst.clear();
+        dst.extend_from_slice(src_bytes);
         return Some((dst_w, dst_h));
     }
+
+    dst.resize(dst_len, 0);
 
     let sw = src_w as usize;
     let sh = src_h as usize;
     let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let scale_x = f64::from(src_w) / f64::from(dst_w);
-    let scale_y = f64::from(src_h) / f64::from(dst_h);
-    let max_sx = (src_w - 1) as f64;
-    let max_sy = (src_h - 1) as f64;
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
 
-    for dy in 0..dh {
-        let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
-        let y0 = sy_f.floor() as usize;
+    // Precompute 16.16 fixed-point X coordinates and 8-bit bilinear weights (0..=256).
+    let max_sx_fp = i64::from(src_w - 1) << 16;
+    let sw_u64 = u64::from(src_w);
+    let dw_u64 = u64::from(dst_w);
+    let mut x_table = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let num = (2 * (dx as u64) + 1) * sw_u64 * 32_768;
+        let sx_fp = ((num / dw_u64) as i64 - 32_768).clamp(0, max_sx_fp) as u32;
+        let x0 = (sx_fp >> 16) as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let wx = ((sx_fp & 0xFFFF) + 128) >> 8;
+        x_table.push((x0 * 4, x1 * 4, wx));
+    }
+
+    let max_sy_fp = i64::from(src_h - 1) << 16;
+    let sh_u64 = u64::from(src_h);
+    let dh_u64 = u64::from(dst_h);
+
+    for (dy, dst_row) in dst.chunks_exact_mut(dst_stride).enumerate() {
+        let num = (2 * (dy as u64) + 1) * sh_u64 * 32_768;
+        let sy_fp = ((num / dh_u64) as i64 - 32_768).clamp(0, max_sy_fp) as u32;
+        let y0 = (sy_fp >> 16) as usize;
         let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy_f - (y0 as f64);
-        let inv_fy = 1.0 - fy;
+        let wy = ((sy_fp & 0xFFFF) + 128) >> 8;
+        let inv_wy = 256 - wy;
 
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
-        let dst_row = dy * dw;
+        let (Some(row0), Some(row1)) = (
+            src_bytes.get(y0 * src_stride..(y0 + 1) * src_stride),
+            src_bytes.get(y1 * src_stride..(y1 + 1) * src_stride),
+        ) else {
+            return None;
+        };
 
-        for dx in 0..dw {
-            let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
-            let x0 = sx_f.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx_f - (x0 as f64);
-            let inv_fx = 1.0 - fx;
-
-            let w00 = inv_fx * inv_fy;
-            let w10 = fx * inv_fy;
-            let w01 = inv_fx * fy;
-            let w11 = fx * fy;
-
-            let p00 = (row0 + x0) * 4;
-            let p10 = (row0 + x1) * 4;
-            let p01 = (row1 + x0) * 4;
-            let p11 = (row1 + x1) * 4;
-            let dp = (dst_row + dx) * 4;
-
+        for (dst_px, &(x0, x1, wx)) in dst_row.chunks_exact_mut(4).zip(&x_table) {
+            let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
+                row0.get(x0..x0 + 4),
+                row0.get(x1..x1 + 4),
+                row1.get(x0..x0 + 4),
+                row1.get(x1..x1 + 4),
+            ) else {
+                return None;
+            };
+            let inv_wx = 256 - wx;
             for c in 0..4 {
-                let v = f64::from(src[p00 + c]) * w00
-                    + f64::from(src[p10 + c]) * w10
-                    + f64::from(src[p01 + c]) * w01
-                    + f64::from(src[p11 + c]) * w11;
-                dst[dp + c] = v.round().clamp(0.0, 255.0) as u8;
+                let top = u32::from(p00[c]) * inv_wx + u32::from(p10[c]) * wx;
+                let bot = u32::from(p01[c]) * inv_wx + u32::from(p11[c]) * wx;
+                dst_px[c] = ((top * inv_wy + bot * wy + 32_768) >> 16) as u8;
             }
         }
     }
@@ -798,6 +807,59 @@ mod tests {
         assert_eq!(scale_rgba_fit(&[], 1280, 0, 1280, 720, &mut dst), None);
         assert_eq!(scale_rgba_fit(&[0; 16], 2, 2, 1, 720, &mut dst), None);
         assert_eq!(scale_rgba_fit(&[0; 8], 2, 2, 1280, 720, &mut dst), None);
+    }
+
+    #[test]
+    fn scale_rgba_fit_fixed_point_fast_path_downscale_and_edges() {
+        let mut dst = Vec::new();
+
+        // 1. Fast-path: equal dimensions copy verbatim.
+        let src_eq: Vec<u8> = (0..(8 * 6 * 4)).map(|i| (i % 251) as u8).collect();
+        assert_eq!(scale_rgba_fit(&src_eq, 8, 6, 8, 6, &mut dst), Some((8, 6)));
+        assert_eq!(dst, src_eq);
+
+        // 2. Uniform 4x4 -> 2x2 stays exact.
+        let uniform = [12_u8, 34, 56, 255].repeat(16);
+        assert_eq!(scale_rgba_fit(&uniform, 4, 4, 2, 2, &mut dst), Some((2, 2)));
+        assert_eq!(dst, [12_u8, 34, 56, 255].repeat(4));
+
+        // 3. Gradient 4x4 -> 2x2 produces exact bilinear averages.
+        let mut grad = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4_u8 {
+            for x in 0..4_u8 {
+                grad.extend_from_slice(&[x * 80, y * 80, 128, 255]);
+            }
+        }
+        assert_eq!(scale_rgba_fit(&grad, 4, 4, 2, 2, &mut dst), Some((2, 2)));
+        assert_eq!(
+            dst,
+            vec![
+                40, 40, 128, 255, // (0, 0)
+                200, 40, 128, 255, // (1, 0)
+                40, 200, 128, 255, // (0, 1)
+                200, 200, 128, 255, // (1, 1)
+            ]
+        );
+
+        // 4. 2560x1440 -> 1920x1080 uniform downscale.
+        let src_1440 = [21_u8, 42, 84, 255].repeat(2560 * 1440);
+        assert_eq!(
+            scale_rgba_fit(&src_1440, 2560, 1440, 1920, 1080, &mut dst),
+            Some((1920, 1080))
+        );
+        assert_eq!(dst.len(), 1920 * 1080 * 4);
+        assert_eq!(&dst[..4], &[21, 42, 84, 255]);
+        let mid = (540 * 1920 + 960) * 4;
+        assert_eq!(&dst[mid..mid + 4], &[21, 42, 84, 255]);
+        assert_eq!(&dst[dst.len() - 4..], &[21, 42, 84, 255]);
+
+        // 5. Edge dimensions: 0x0 rejected, 1x1 clamps to even 2x2 preserving pixel.
+        assert_eq!(scale_rgba_fit(&[], 0, 0, 1920, 1080, &mut dst), None);
+        assert_eq!(
+            scale_rgba_fit(&[10, 20, 30, 255], 1, 1, 1920, 1080, &mut dst),
+            Some((2, 2))
+        );
+        assert_eq!(dst, [10_u8, 20, 30, 255].repeat(4));
     }
 
     #[cfg(feature = "worker")]

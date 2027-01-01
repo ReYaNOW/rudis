@@ -23,7 +23,7 @@ pub use crate::ipc::{
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -51,6 +51,7 @@ use crate::video::VideoFrameDoubleBuffer;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const WORKER_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const WORKER_EXIT_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 const SHM_POLL_INTERVAL_DEFAULT: Duration = Duration::from_millis(8);
 const SHM_POLL_INTERVAL_HIGH_FPS: Duration = Duration::from_millis(4);
 const HIGH_FPS_THRESHOLD: u32 = 50;
@@ -97,7 +98,7 @@ struct EngineConfig {
 }
 
 struct WorkerSession {
-    child: ManagedChild,
+    child: Arc<Mutex<ManagedChild>>,
     stdin: Option<ChildStdin>,
     stop_flag: Arc<AtomicBool>,
     stdout_thread: Option<JoinHandle<()>>,
@@ -111,7 +112,10 @@ impl WorkerSession {
         if self.shutdown_done || self.stop_flag.load(Ordering::Acquire) {
             return false;
         }
-        matches!(self.child.try_wait(), Ok(None))
+        self.child
+            .lock()
+            .ok()
+            .is_some_and(|mut child| matches!(child.try_wait(), Ok(None)))
     }
 
     fn send_command(&mut self, cmd: &WorkerCommand) -> Result<(), MediaEngineError> {
@@ -135,8 +139,10 @@ impl WorkerSession {
         let _ = self.send_command(&WorkerCommand::Leave);
         // Dropping stdin signals EOF to the worker's command loop.
         let _ = self.stdin.take();
-        if !matches!(self.child.wait_timeout(WORKER_GRACE_PERIOD), Ok(Some(_))) {
-            let _ = self.child.terminate(WORKER_GRACE_PERIOD);
+        if let Ok(mut child) = self.child.lock()
+            && !matches!(child.wait_timeout(WORKER_GRACE_PERIOD), Ok(Some(_)))
+        {
+            let _ = child.terminate(WORKER_GRACE_PERIOD);
         }
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
@@ -491,9 +497,10 @@ impl LiveKitMediaEngine {
             MediaEngineError::OperationFailed("worker stdout unavailable".to_string())
         })?;
 
+        let child = Arc::new(Mutex::new(child));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut session = WorkerSession {
-            child,
+            child: Arc::clone(&child),
             stdin: Some(stdin),
             stop_flag: Arc::clone(&stop_flag),
             stdout_thread: None,
@@ -504,6 +511,7 @@ impl LiveKitMediaEngine {
 
         session.stdout_thread = Some(spawn_stdout_reader(
             stdout,
+            child,
             self.event_tx.clone(),
             Arc::clone(&self.config),
             Arc::clone(&self.shm_high_fps),
@@ -1293,8 +1301,57 @@ fn reset_shm_poll(config: &Arc<Mutex<EngineConfig>>, shm_high_fps: &Arc<AtomicBo
     shm_high_fps.store(false, Ordering::Release);
 }
 
+#[cfg(unix)]
+fn unix_signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        4 => Some("SIGILL"),
+        6 => Some("SIGABRT"),
+        7 => Some("SIGBUS"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        15 => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+fn format_worker_exit_reason(status: Option<ExitStatus>) -> String {
+    let Some(status) = status else {
+        return "worker_exited".to_string();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return match unix_signal_name(sig) {
+                Some(name) => format!("worker_exited:signal={sig}({name})"),
+                None => format!("worker_exited:signal={sig}"),
+            };
+        }
+    }
+    if let Some(code) = status.code() {
+        return format!("worker_exited:code={code}");
+    }
+    "worker_exited".to_string()
+}
+
+fn collect_worker_exit_status(child: &Arc<Mutex<ManagedChild>>) -> Option<ExitStatus> {
+    let Ok(mut guard) = child.lock() else {
+        return None;
+    };
+    match guard.try_wait() {
+        Ok(Some(status)) => Some(status),
+        Ok(None) => guard
+            .wait_timeout(WORKER_EXIT_STATUS_TIMEOUT)
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    }
+}
+
 fn spawn_stdout_reader(
     stdout: std::process::ChildStdout,
+    child: Arc<Mutex<ManagedChild>>,
     event_tx: broadcast::Sender<MediaEvent>,
     config: Arc<Mutex<EngineConfig>>,
     shm_high_fps: Arc<AtomicBool>,
@@ -1310,9 +1367,9 @@ fn spawn_stdout_reader(
                     Ok(IpcLineRead::Eof) => {
                         reset_shm_poll(&config, &shm_high_fps);
                         if !stop_flag.swap(true, Ordering::AcqRel) {
-                            let _ = event_tx.send(MediaEvent::Disconnected {
-                                reason: "worker_exited".to_string(),
-                            });
+                            let reason =
+                                format_worker_exit_reason(collect_worker_exit_status(&child));
+                            let _ = event_tx.send(MediaEvent::Disconnected { reason });
                         }
                         break;
                     }
@@ -1345,9 +1402,9 @@ fn spawn_stdout_reader(
                     Err(_) => {
                         reset_shm_poll(&config, &shm_high_fps);
                         if !stop_flag.swap(true, Ordering::AcqRel) {
-                            let _ = event_tx.send(MediaEvent::Disconnected {
-                                reason: "worker_exited".to_string(),
-                            });
+                            let reason =
+                                format_worker_exit_reason(collect_worker_exit_status(&child));
+                            let _ = event_tx.send(MediaEvent::Disconnected { reason });
                         }
                         break;
                     }
@@ -2168,7 +2225,7 @@ fn main() {
         let _ = child.wait_timeout(Duration::from_secs(5));
 
         let session = WorkerSession {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin,
             stop_flag: Arc::new(AtomicBool::new(false)),
             stdout_thread: None,
@@ -2498,5 +2555,80 @@ fn main() {
             }
             other => panic!("expected Join command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_worker_exit_reason_handles_none_and_exit_codes() {
+        assert_eq!(format_worker_exit_reason(None), "worker_exited");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                format_worker_exit_reason(Some(ExitStatus::from_raw(0))),
+                "worker_exited:code=0"
+            );
+            assert_eq!(
+                format_worker_exit_reason(Some(ExitStatus::from_raw(1 << 8))),
+                "worker_exited:code=1"
+            );
+            assert_eq!(
+                format_worker_exit_reason(Some(ExitStatus::from_raw(42 << 8))),
+                "worker_exited:code=42"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            assert_eq!(
+                format_worker_exit_reason(Some(ExitStatus::from_raw(0))),
+                "worker_exited:code=0"
+            );
+            assert_eq!(
+                format_worker_exit_reason(Some(ExitStatus::from_raw(1))),
+                "worker_exited:code=1"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_worker_exit_reason_handles_unix_signals() {
+        use std::os::unix::process::ExitStatusExt;
+
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(4))),
+            "worker_exited:signal=4(SIGILL)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(6))),
+            "worker_exited:signal=6(SIGABRT)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(7))),
+            "worker_exited:signal=7(SIGBUS)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(8))),
+            "worker_exited:signal=8(SIGFPE)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(9))),
+            "worker_exited:signal=9(SIGKILL)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(11))),
+            "worker_exited:signal=11(SIGSEGV)"
+        );
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(15))),
+            "worker_exited:signal=15(SIGTERM)"
+        );
+        // Unknown/unmapped signal number falls back to numeric signal without name.
+        assert_eq!(
+            format_worker_exit_reason(Some(ExitStatus::from_raw(31))),
+            "worker_exited:signal=31"
+        );
     }
 }

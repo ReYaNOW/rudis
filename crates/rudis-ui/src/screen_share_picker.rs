@@ -119,6 +119,8 @@ pub struct ScreenSharePickerModal {
     pub(crate) fps: ScreenFrameRate,
     pub(crate) content_type: ScreenContentType,
     pub(crate) audio_mode: ScreenAudioMode,
+    audio_touched_by_user: bool,
+    audio_selection_is_window_app: bool,
     pub(crate) audio_dropdown_open: bool,
     pub(crate) system_audio_excludes_self: bool,
     source_scroll: ScrollState,
@@ -146,6 +148,8 @@ impl ScreenSharePickerModal {
             fps: ScreenFrameRate::default(),
             content_type: ScreenContentType::default(),
             audio_mode: ScreenAudioMode::None,
+            audio_touched_by_user: false,
+            audio_selection_is_window_app: false,
             audio_dropdown_open: false,
             system_audio_excludes_self: default_system_audio_excludes_self(),
             source_scroll: ScrollState::default(),
@@ -248,6 +252,8 @@ impl ScreenSharePickerModal {
             } else {
                 ScreenAudioMode::None
             };
+        self.audio_touched_by_user = false;
+        self.audio_selection_is_window_app = false;
         self.audio_dropdown_open = false;
         self.reset_scroll();
         self.hovered = None;
@@ -270,6 +276,8 @@ impl ScreenSharePickerModal {
         self.fps = local.config.fps;
         self.content_type = local.config.content_type;
         self.audio_mode = local.config.audio_mode.clone();
+        self.audio_touched_by_user = false;
+        self.audio_selection_is_window_app = false;
         self.audio_dropdown_open = false;
         self.hovered = None;
         self.pressed = None;
@@ -277,6 +285,8 @@ impl ScreenSharePickerModal {
 
     pub fn close(&mut self) {
         self.mode = None;
+        self.audio_touched_by_user = false;
+        self.audio_selection_is_window_app = false;
         self.audio_dropdown_open = false;
         self.hovered = None;
         self.pressed = None;
@@ -527,7 +537,16 @@ impl ScreenSharePickerModal {
                     self.selected_source_id = Some(source.id.clone());
                     self.selected_source_kind = Some(source.kind);
                     if changed {
-                        self.apply_default_audio_for_source(source, snapshot);
+                        if !self.audio_touched_by_user {
+                            self.apply_default_audio_for_source(source, snapshot);
+                        } else if self.audio_selection_is_window_app {
+                            if source.kind == ScreenSourceKind::Window {
+                                self.audio_mode = build_window_app_audio(source, snapshot);
+                            } else {
+                                self.audio_mode = ScreenAudioMode::None;
+                                self.audio_selection_is_window_app = false;
+                            }
+                        }
                     }
                     self.audio_dropdown_open = false;
                 }
@@ -560,11 +579,21 @@ impl ScreenSharePickerModal {
             return;
         }
         match item.kind {
-            AudioMenuOption::None => self.audio_mode = ScreenAudioMode::None,
-            AudioMenuOption::System => self.audio_mode = ScreenAudioMode::System,
+            AudioMenuOption::None => {
+                self.audio_mode = ScreenAudioMode::None;
+                self.audio_touched_by_user = true;
+                self.audio_selection_is_window_app = false;
+            }
+            AudioMenuOption::System => {
+                self.audio_mode = ScreenAudioMode::System;
+                self.audio_touched_by_user = true;
+                self.audio_selection_is_window_app = false;
+            }
             AudioMenuOption::WindowApp => {
                 if let Some(win) = self.selected_window_source(snapshot) {
                     self.audio_mode = build_window_app_audio(win, snapshot);
+                    self.audio_touched_by_user = true;
+                    self.audio_selection_is_window_app = true;
                 } else if self.mode == Some(ScreenSharePickerMode::Update)
                     && let Some(local) = snapshot
                         .active_call
@@ -580,6 +609,8 @@ impl ScreenSharePickerModal {
                             label: None,
                         },
                     };
+                    self.audio_touched_by_user = true;
+                    self.audio_selection_is_window_app = true;
                 }
             }
             AudioMenuOption::AppStream(stream_idx) => {
@@ -589,6 +620,8 @@ impl ScreenSharePickerModal {
                         stream_id: stream.stream_id.clone().or_else(|| Some(stream.id.clone())),
                         label: Some(stream.label.clone()),
                     };
+                    self.audio_touched_by_user = true;
+                    self.audio_selection_is_window_app = false;
                 }
             }
         }
@@ -953,7 +986,208 @@ pub(crate) fn srect(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, default_system_audio_excludes_self_for};
+    use rudis_core::traits::{
+        AudioAppSourceInfo, ScreenAudioMode, ScreenSourceInfo, ScreenSourceKind,
+    };
+    use rudis_core::ui_contract::AppStateSnapshot;
+
+    use crate::Viewport;
+
+    use super::{
+        AudioMenuOption, PickerTarget, ScreenSharePickerModal, WINDOWS_PROCESS_LOOPBACK_MIN_BUILD,
+        default_system_audio_excludes_self_for,
+    };
+
+    fn test_snapshot() -> AppStateSnapshot {
+        AppStateSnapshot {
+            screen_sources: vec![
+                ScreenSourceInfo {
+                    id: "window:1".to_string(),
+                    kind: ScreenSourceKind::Window,
+                    title: "Game".to_string(),
+                    app_name: Some("Game".to_string()),
+                    pid: Some(1001),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: false,
+                },
+                ScreenSourceInfo {
+                    id: "window:2".to_string(),
+                    kind: ScreenSourceKind::Window,
+                    title: "Browser".to_string(),
+                    app_name: Some("Browser".to_string()),
+                    pid: Some(2002),
+                    width: 1280,
+                    height: 720,
+                    is_primary: false,
+                },
+                ScreenSourceInfo {
+                    id: "monitor:1".to_string(),
+                    kind: ScreenSourceKind::Monitor,
+                    title: "Primary Monitor".to_string(),
+                    app_name: None,
+                    pid: None,
+                    width: 2560,
+                    height: 1440,
+                    is_primary: true,
+                },
+            ],
+            screen_audio_sources: vec![AudioAppSourceInfo {
+                id: "stream:music".to_string(),
+                pid: Some(3003),
+                stream_id: Some("pa:music".to_string()),
+                label: "Music Player".to_string(),
+            }],
+            ..AppStateSnapshot::default()
+        }
+    }
+
+    fn pick_audio_option(
+        picker: &mut ScreenSharePickerModal,
+        snapshot: &AppStateSnapshot,
+        option: AudioMenuOption,
+    ) {
+        let mut actions = Vec::new();
+        let vp = Viewport::new(1280, 800, 1.0);
+        if !picker.audio_dropdown_open {
+            picker.activate_target(PickerTarget::AudioDropdown, snapshot, &mut actions);
+        }
+        picker.compute_layout(snapshot, vp);
+        let idx = picker
+            .layout()
+            .audio_menu_items
+            .iter()
+            .position(|item| item.kind == option && !item.disabled)
+            .expect("expected enabled audio menu option");
+        picker.activate_target(PickerTarget::AudioMenuItem(idx), snapshot, &mut actions);
+    }
+
+    #[test]
+    fn manual_none_audio_preserved_across_window_and_monitor_clicks() {
+        let snapshot = test_snapshot();
+        let mut picker = ScreenSharePickerModal::new();
+        picker.set_system_audio_excludes_self(true);
+        picker.open_start(&snapshot);
+
+        pick_audio_option(&mut picker, &snapshot, AudioMenuOption::None);
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+
+        let mut actions = Vec::new();
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.selected_source_id(), Some("window:1"));
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+
+        picker.activate_target(PickerTarget::SourceRow(1), &snapshot, &mut actions);
+        assert_eq!(picker.selected_source_id(), Some("window:2"));
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+
+        picker.activate_target(PickerTarget::TabMonitors, &snapshot, &mut actions);
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.selected_source_id(), Some("monitor:1"));
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+    }
+
+    #[test]
+    fn manual_system_audio_preserved_across_source_clicks() {
+        let snapshot = test_snapshot();
+        let mut picker = ScreenSharePickerModal::new();
+        picker.set_system_audio_excludes_self(false);
+        picker.open_start(&snapshot);
+
+        pick_audio_option(&mut picker, &snapshot, AudioMenuOption::System);
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::System);
+
+        let mut actions = Vec::new();
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::System);
+
+        picker.activate_target(PickerTarget::TabMonitors, &snapshot, &mut actions);
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::System);
+    }
+
+    #[test]
+    fn manual_window_app_falls_back_to_none_on_monitor_and_updates_on_window() {
+        let snapshot = test_snapshot();
+        let mut picker = ScreenSharePickerModal::new();
+        picker.set_system_audio_excludes_self(true);
+        picker.open_start(&snapshot);
+
+        let mut actions = Vec::new();
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        pick_audio_option(&mut picker, &snapshot, AudioMenuOption::WindowApp);
+        assert_eq!(
+            picker.audio_mode(),
+            &ScreenAudioMode::Application {
+                pid: Some(1001),
+                stream_id: None,
+                label: Some("Game".to_string()),
+            }
+        );
+
+        picker.activate_target(PickerTarget::SourceRow(1), &snapshot, &mut actions);
+        assert_eq!(
+            picker.audio_mode(),
+            &ScreenAudioMode::Application {
+                pid: Some(2002),
+                stream_id: None,
+                label: Some("Browser".to_string()),
+            }
+        );
+
+        picker.activate_target(PickerTarget::TabMonitors, &snapshot, &mut actions);
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.selected_source_id(), Some("monitor:1"));
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+    }
+
+    #[test]
+    fn manual_app_stream_preserved_when_switching_to_monitor() {
+        let snapshot = test_snapshot();
+        let mut picker = ScreenSharePickerModal::new();
+        picker.set_system_audio_excludes_self(true);
+        picker.open_start(&snapshot);
+
+        pick_audio_option(&mut picker, &snapshot, AudioMenuOption::AppStream(0));
+        let expected = ScreenAudioMode::Application {
+            pid: Some(3003),
+            stream_id: Some("pa:music".to_string()),
+            label: Some("Music Player".to_string()),
+        };
+        assert_eq!(picker.audio_mode(), &expected);
+
+        let mut actions = Vec::new();
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.audio_mode(), &expected);
+
+        picker.activate_target(PickerTarget::TabMonitors, &snapshot, &mut actions);
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.audio_mode(), &expected);
+    }
+
+    #[test]
+    fn reopening_picker_resets_audio_touched_by_user() {
+        let snapshot = test_snapshot();
+        let mut picker = ScreenSharePickerModal::new();
+        picker.set_system_audio_excludes_self(true);
+        picker.open_start(&snapshot);
+
+        pick_audio_option(&mut picker, &snapshot, AudioMenuOption::None);
+        let mut actions = Vec::new();
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(picker.audio_mode(), &ScreenAudioMode::None);
+
+        picker.open_start(&snapshot);
+        picker.activate_target(PickerTarget::SourceRow(0), &snapshot, &mut actions);
+        assert_eq!(
+            picker.audio_mode(),
+            &ScreenAudioMode::Application {
+                pid: Some(1001),
+                stream_id: None,
+                label: Some("Game".to_string()),
+            }
+        );
+    }
 
     #[test]
     fn default_system_audio_excludes_self_policy() {

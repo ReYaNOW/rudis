@@ -5,7 +5,7 @@
 //! state changes or a media event / video frame arrives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1527,6 +1527,7 @@ impl CoreWorker {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .map(PathBuf::from);
+        let reason_owned = reason.to_owned();
         let summary = format!("Media worker crash: {reason}");
         let storage = Arc::clone(&self.storage);
         let authed_http = (self.state.auth_phase == AuthPhase::Authenticated)
@@ -1539,7 +1540,14 @@ impl CoreWorker {
 
         tokio::spawn(async move {
             let mut marker = tokio::task::spawn_blocking(move || {
-                build_pending_crash_marker(&summary, log_path.as_deref(), call_id, None)
+                let extra_context =
+                    build_media_worker_crash_extra_context(&reason_owned, log_path.as_deref());
+                build_pending_crash_marker(
+                    &summary,
+                    log_path.as_deref(),
+                    call_id,
+                    Some(&extra_context),
+                )
             })
             .await
             .unwrap_or_else(|_| {
@@ -4115,6 +4123,10 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
     }
 }
 
+const MEDIA_WORKER_LOG_FILENAME: &str = "rudis-media-worker.log";
+const MEDIA_WORKER_CRASH_LOG_LINES: usize = 120;
+const MEDIA_WORKER_CRASH_LOG_BYTES: usize = 12 * 1024;
+
 fn is_media_worker_crash_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("worker_exited")
@@ -4122,6 +4134,34 @@ fn is_media_worker_crash_reason(reason: &str) -> bool {
         || lower.contains("worker_crashed")
         || lower.contains("worker crash")
         || (lower.contains("worker") && lower.contains("crash"))
+}
+
+fn read_media_worker_log_tail(client_log_path: Option<&Path>) -> Option<String> {
+    let dir = client_log_path?.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let worker_log_path = dir.join(MEDIA_WORKER_LOG_FILENAME);
+    let tail = read_tail_sanitized_log(
+        &worker_log_path,
+        MEDIA_WORKER_CRASH_LOG_LINES,
+        MEDIA_WORKER_CRASH_LOG_BYTES,
+    );
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn build_media_worker_crash_extra_context(reason: &str, client_log_path: Option<&Path>) -> String {
+    match read_media_worker_log_tail(client_log_path) {
+        Some(worker_tail) => format!(
+            "worker_reason: {reason}\n--- {MEDIA_WORKER_LOG_FILENAME} (tail) ---\n{worker_tail}"
+        ),
+        None => format!("worker_reason: {reason}"),
+    }
 }
 
 fn device_backend_label(device_id: Option<&str>) -> String {
@@ -5494,5 +5534,70 @@ mod tests {
             snapshot_rx.borrow().diagnostic_report_status,
             DiagnosticReportStatus::Failed(_)
         ));
+    }
+
+    #[test]
+    fn is_media_worker_crash_reason_matches_exit_status_suffixes_and_rejects_normal_leave() {
+        assert!(is_media_worker_crash_reason("worker_exited"));
+        assert!(is_media_worker_crash_reason(
+            "worker_exited:signal=11(SIGSEGV)"
+        ));
+        assert!(is_media_worker_crash_reason("worker_exited:code=1"));
+        assert!(is_media_worker_crash_reason("worker_crashed"));
+        assert!(!is_media_worker_crash_reason("user_left"));
+        assert!(!is_media_worker_crash_reason("normal_disconnect"));
+    }
+
+    #[test]
+    fn read_media_worker_log_tail_reads_truncates_and_handles_missing_file() {
+        assert_eq!(read_media_worker_log_tail(None), None);
+
+        let dir = std::env::temp_dir().join(format!("rudis-worker-log-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp log dir");
+        let desktop_log = dir.join("rudis-desktop.log");
+        let worker_log = dir.join(MEDIA_WORKER_LOG_FILENAME);
+
+        // Missing worker log returns None gracefully.
+        assert_eq!(read_media_worker_log_tail(Some(&desktop_log)), None);
+        assert_eq!(
+            build_media_worker_crash_extra_context(
+                "worker_exited:signal=11(SIGSEGV)",
+                Some(&desktop_log)
+            ),
+            "worker_reason: worker_exited:signal=11(SIGSEGV)"
+        );
+
+        // Existing small worker log is returned and embedded in extra_context.
+        std::fs::write(&worker_log, "line1: started\nline2: crash near audio\n")
+            .expect("write small worker log");
+        let small_tail =
+            read_media_worker_log_tail(Some(&desktop_log)).expect("expected small worker tail");
+        assert!(small_tail.contains("line1: started"));
+        assert!(small_tail.contains("line2: crash near audio"));
+        let extra = build_media_worker_crash_extra_context(
+            "worker_exited:signal=11(SIGSEGV)",
+            Some(&desktop_log),
+        );
+        assert!(extra.contains("worker_reason: worker_exited:signal=11(SIGSEGV)"));
+        assert!(extra.contains("--- rudis-media-worker.log (tail) ---"));
+        assert!(extra.contains("line2: crash near audio"));
+
+        // Oversized worker log (> 12 KiB) is truncated from the head, preserving the tail.
+        let mut big = String::new();
+        for idx in 0..400 {
+            big.push_str(&format!(
+                "worker-entry-{idx:04}: payload-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+            ));
+        }
+        assert!(big.len() > MEDIA_WORKER_CRASH_LOG_BYTES);
+        std::fs::write(&worker_log, &big).expect("write oversized worker log");
+
+        let big_tail =
+            read_media_worker_log_tail(Some(&desktop_log)).expect("expected truncated worker tail");
+        assert!(big_tail.len() <= MEDIA_WORKER_CRASH_LOG_BYTES);
+        assert!(big_tail.contains("worker-entry-0399"));
+        assert!(!big_tail.contains("worker-entry-0000"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

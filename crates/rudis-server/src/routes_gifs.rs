@@ -45,9 +45,10 @@ pub(crate) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
 const VERIFIED_GIF_KEY_TTL: Duration = Duration::from_secs(3600);
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_CATEGORIES_CACHE_ENTRIES: usize = 64;
-const MAX_PROXY_CACHE_ENTRIES: usize = 64;
+const MAX_PROXY_CACHE_ENTRIES: usize = 512;
 const MAX_VERIFIED_GIF_KEY_ENTRIES: usize = 4096;
-const MAX_PROXY_CACHE_ITEM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PROXY_CACHE_ITEM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROXY_CACHE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FAVORITE_GIFS_PER_USER: i64 = 200;
 const MAX_GIF_KEY_LEN: usize = 128;
 const MAX_TITLE_LEN: usize = 256;
@@ -195,20 +196,33 @@ impl GifState {
     }
 
     pub(crate) fn put_cached_proxy(&self, url: String, bytes: Vec<u8>, content_type: String) {
-        if bytes.len() > MAX_PROXY_CACHE_ITEM_BYTES {
+        let incoming_len = bytes.len();
+        if incoming_len > MAX_PROXY_CACHE_ITEM_BYTES || incoming_len > MAX_PROXY_CACHE_TOTAL_BYTES {
             return;
         }
         let Ok(mut guard) = self.proxy_cache.write() else {
             return;
         };
-        if guard.len() >= MAX_PROXY_CACHE_ENTRIES
-            && !guard.contains_key(&url)
-            && let Some(oldest_key) = guard
+        let existing_len = guard.get(&url).map_or(0, |e| e.bytes.len());
+        let mut total_bytes: usize = guard
+            .values()
+            .map(|e| e.bytes.len())
+            .sum::<usize>()
+            .saturating_sub(existing_len);
+        while (guard.len() >= MAX_PROXY_CACHE_ENTRIES && !guard.contains_key(&url))
+            || total_bytes.saturating_add(incoming_len) > MAX_PROXY_CACHE_TOTAL_BYTES
+        {
+            let Some(oldest_key) = guard
                 .iter()
+                .filter(|(k, _)| k.as_str() != url.as_str())
                 .min_by_key(|(_, v)| v.inserted_at)
                 .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
+            else {
+                break;
+            };
+            if let Some(removed) = guard.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(removed.bytes.len());
+            }
         }
         guard.insert(
             url,
@@ -359,7 +373,7 @@ pub fn parse_klipy_gif_response(value: &serde_json::Value, page: u32) -> GifSear
             let nested_gif = ["md", "hd", "sm", "xs"]
                 .iter()
                 .find_map(|preset| extract_preset_gif(file, preset));
-            let nested_preview = ["sm", "xs", "md", "hd"]
+            let nested_preview = ["xs", "sm", "md", "hd"]
                 .iter()
                 .find_map(|preset| extract_preset_gif(file, preset));
 
@@ -1379,9 +1393,37 @@ mod tests {
         assert_eq!(item.id, "101");
         assert_eq!(item.title, "Happy Cat");
         assert_eq!(item.gif_url, "https://static.klipy.com/md.gif");
-        assert_eq!(item.preview_url, "https://static.klipy.com/sm.gif");
+        assert_eq!(item.preview_url, "https://static.klipy.com/xs.gif");
         assert_eq!(item.width, 400);
         assert_eq!(item.height, 320);
+    }
+
+    #[test]
+    fn parse_klipy_preview_falls_back_to_sm_when_xs_missing() {
+        let payload = json!({
+            "data": {
+                "current_page": 1,
+                "has_next": false,
+                "data": [
+                    {
+                        "id": "no-xs",
+                        "title": "Fallback",
+                        "file": {
+                            "sm": { "gif": { "url": "https://static.klipy.com/sm.gif", "width": 200, "height": 160 } },
+                            "md": { "gif": { "url": "https://static.klipy.com/md.gif", "width": 400, "height": 320 } }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_klipy_gif_response(&payload, 1);
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].gif_url, "https://static.klipy.com/md.gif");
+        assert_eq!(
+            parsed.items[0].preview_url,
+            "https://static.klipy.com/sm.gif"
+        );
     }
 
     #[test]

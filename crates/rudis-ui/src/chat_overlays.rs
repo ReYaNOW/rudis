@@ -1008,6 +1008,7 @@ pub(crate) struct ComposerRenderState<'a> {
     pub layout: &'a mut ChatFeedLayout,
     pub composer: &'a mut TextInput,
     pub local_error: Option<&'a str>,
+    pub status_banner: Option<&'a str>,
     pub reply_to: Option<Uuid>,
     pub editing_message_id: Option<Uuid>,
     pub attach_menu_open: bool,
@@ -1016,32 +1017,25 @@ pub(crate) struct ComposerRenderState<'a> {
     pub hovered_btn: Option<ChatButton>,
 }
 
-pub(crate) fn render_composer_bar(
-    state: ComposerRenderState<'_>,
-    list: &mut DrawList,
-    ts: &mut TextSystem,
-    icons: &mut IconRasterizer,
+pub(crate) fn composer_banner_info(
+    local_error: Option<&str>,
+    status_banner: Option<&str>,
+    editing_message_id: Option<Uuid>,
+    reply_to: Option<Uuid>,
     snapshot: &AppStateSnapshot,
     chat_id: Uuid,
-    rect: Rect,
-) {
-    let s = safe_scale(list.scale());
-    list.rect(rect, palette::BG);
-    list.rect(
-        snap_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), s),
-        palette::BORDER,
-    );
-
-    let banner_y = rect.y + 8.0;
-    let banner_info = if let Some(err) = state.local_error {
+) -> Option<(Option<Icon>, String, Color)> {
+    if let Some(err) = local_error {
         Some((None, err.to_string(), palette::ERROR))
-    } else if state.editing_message_id.is_some() {
+    } else if let Some(banner) = status_banner.map(str::trim).filter(|s| !s.is_empty()) {
+        Some((None, banner.to_string(), palette::ERROR))
+    } else if editing_message_id.is_some() {
         Some((
             None,
             "Редактирование сообщения".to_string(),
             palette::TEXT_SECONDARY,
         ))
-    } else if let Some(reply_id) = state.reply_to {
+    } else if let Some(reply_id) = reply_to {
         let (icon, text) = snapshot
             .messages
             .iter()
@@ -1068,7 +1062,34 @@ pub(crate) fn render_composer_bar(
         } else {
             None
         }
-    };
+    }
+}
+
+pub(crate) fn render_composer_bar(
+    state: ComposerRenderState<'_>,
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    snapshot: &AppStateSnapshot,
+    chat_id: Uuid,
+    rect: Rect,
+) {
+    let s = safe_scale(list.scale());
+    list.rect(rect, palette::BG);
+    list.rect(
+        snap_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), s),
+        palette::BORDER,
+    );
+
+    let banner_y = rect.y + 8.0;
+    let banner_info = composer_banner_info(
+        state.local_error,
+        state.status_banner,
+        state.editing_message_id,
+        state.reply_to,
+        snapshot,
+        chat_id,
+    );
 
     let has_banner = banner_info.is_some();
     if let Some((icon_opt, txt, txt_color)) = banner_info {

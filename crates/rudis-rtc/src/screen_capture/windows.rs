@@ -86,12 +86,17 @@ pub fn screen_frame_rate_fps(fps: ScreenFrameRate) -> u32 {
     }
 }
 
+/// Jitter tolerance subtracted from the nominal frame interval so 60 Hz / 30 Hz capture callbacks
+/// arriving slightly early due to OS timer granularity are not dropped.
+const PACING_JITTER_TOLERANCE_US: i64 = 2_000;
+
 /// Decide whether a captured frame at `now_us` should be accepted for `target_fps` given the
 /// previously emitted frame timestamp `last_emitted_us`.
 ///
-/// Frames arriving earlier than `1_000_000 / target_fps` microseconds after `last_emitted_us` are
-/// dropped so WGC can stay at a low capture interval while supporting dynamic `30 <-> 60 FPS`
-/// pacing. The first frame (`last_emitted_us == None`) is always accepted.
+/// Frames arriving earlier than `(1_000_000 / target_fps) - PACING_JITTER_TOLERANCE_US`
+/// microseconds after `last_emitted_us` are dropped so WGC can stay at native cadence while
+/// supporting dynamic `30 <-> 60 FPS` pacing without double-pacing 60 Hz displays. The first frame
+/// (`last_emitted_us == None`) is always accepted.
 #[must_use]
 pub fn should_accept_paced_frame(
     last_emitted_us: Option<i64>,
@@ -101,8 +106,9 @@ pub fn should_accept_paced_frame(
     let Some(prev_us) = last_emitted_us else {
         return true;
     };
-    let min_interval_us = 1_000_000_i64 / i64::from(target_fps.max(1));
-    now_us.saturating_sub(prev_us) >= min_interval_us
+    let min_interval_us =
+        (1_000_000_i64 / i64::from(target_fps.max(1))).saturating_sub(PACING_JITTER_TOLERANCE_US);
+    now_us.saturating_sub(prev_us) >= min_interval_us.max(0)
 }
 
 #[cfg(target_os = "windows")]
@@ -150,7 +156,8 @@ mod imp {
     use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
     use crate::screen_capture::{
         CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
-        downmix_stereo_to_mono_i16, scale_rgba_fit, target_bounding_box,
+        checked_capture_rgba_len, downmix_stereo_to_mono_i16, fit_even_dimensions, scale_rgba_fit,
+        target_bounding_box,
     };
 
     const WIN_MONITOR_PREFIX: &str = "win:monitor:";
@@ -353,11 +360,13 @@ mod imp {
             }
         }
 
-        fn push_frame(&self, frame: CapturedVideoFrame) {
+        fn push_frame(&self, frame: CapturedVideoFrame) -> Option<Vec<u8>> {
             if let Ok(mut guard) = self.slot.lock() {
-                guard.latest = Some(frame);
+                let prev = guard.latest.replace(frame).map(|old| old.rgba);
                 self.cond.notify_one();
+                return prev;
             }
+            None
         }
 
         fn mark_closed(&self, reason: String) {
@@ -431,16 +440,33 @@ mod imp {
             let raw = buf.as_nopadding_buffer(&mut self.nopadding_scratch);
             let max_w = self.video_state.max_w.load(Ordering::Acquire);
             let max_h = self.video_state.max_h.load(Ordering::Acquire);
-            if let Some((out_w, out_h)) =
-                scale_rgba_fit(raw, width, height, max_w, max_h, &mut self.scaled_scratch)
+            let Some((out_w, out_h)) = fit_even_dimensions(width, height, max_w, max_h) else {
+                return Ok(());
+            };
+            let rgba = if out_w == width && out_h == height {
+                let Some(src_bytes) =
+                    checked_capture_rgba_len(width, height).and_then(|len| raw.get(..len))
+                else {
+                    return Ok(());
+                };
+                self.scaled_scratch.clear();
+                self.scaled_scratch.extend_from_slice(src_bytes);
+                std::mem::take(&mut self.scaled_scratch)
+            } else if scale_rgba_fit(raw, width, height, max_w, max_h, &mut self.scaled_scratch)
+                .is_some()
             {
-                self.last_emitted_us = Some(timestamp_us);
-                self.video_state.push_frame(CapturedVideoFrame {
-                    width: out_w,
-                    height: out_h,
-                    rgba: self.scaled_scratch.clone(),
-                    timestamp_us,
-                });
+                std::mem::take(&mut self.scaled_scratch)
+            } else {
+                return Ok(());
+            };
+            self.last_emitted_us = Some(timestamp_us);
+            if let Some(recycled) = self.video_state.push_frame(CapturedVideoFrame {
+                width: out_w,
+                height: out_h,
+                rgba,
+                timestamp_us,
+            }) {
+                self.scaled_scratch = recycled;
             }
             Ok(())
         }
@@ -819,9 +845,10 @@ mod imp {
             let (max_w, max_h) = target_bounding_box(config.resolution);
             let target_fps = screen_frame_rate_fps(config.fps);
             let video_state = Arc::new(SharedVideoState::new(max_w, max_h, target_fps));
-            // Keep WGC at 16 ms (~60 FPS) so `update_video_params` can switch `30 <-> 60 FPS`
-            // dynamically via `SharedVideoState::target_fps` without restarting the session.
-            let min_interval = MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16));
+            // Use WGC's default update interval so 60 Hz / 144 Hz displays are not double-paced
+            // against `should_accept_paced_frame`, while `update_video_params` can switch
+            // `30 <-> 60 FPS` dynamically without restarting the session.
+            let min_interval = MinimumUpdateIntervalSettings::Default;
 
             let vs_clone = Arc::clone(&video_state);
             let source_id = config.source_id.clone();
@@ -1205,5 +1232,45 @@ mod tests {
         assert_eq!(target_fps, 30);
         assert!(!accept(83_334, target_fps));
         assert!(accept(100_000, target_fps));
+    }
+
+    #[test]
+    fn paced_frame_accepts_60hz_and_30hz_jitter_and_drops_duplicates() {
+        // 60 FPS with 16_000 us step (typical Windows WGC / 60 Hz timer jitter): all accepted.
+        let mut last = None;
+        for i in 0..10 {
+            let ts = i * 16_000;
+            assert!(
+                should_accept_paced_frame(last, ts, 60),
+                "60 FPS frame at {ts} us (step 16_000 us) must be accepted"
+            );
+            last = Some(ts);
+        }
+
+        // 60 FPS with 16_600 us step: all accepted.
+        let mut last = None;
+        for i in 0..10 {
+            let ts = i * 16_600;
+            assert!(
+                should_accept_paced_frame(last, ts, 60),
+                "60 FPS frame at {ts} us (step 16_600 us) must be accepted"
+            );
+            last = Some(ts);
+        }
+
+        // Near-duplicate frames arriving 2_000 us later are dropped for both 60 and 30 FPS.
+        assert!(!should_accept_paced_frame(Some(100_000), 102_000, 60));
+        assert!(!should_accept_paced_frame(Some(100_000), 102_000, 30));
+
+        // 30 FPS with 33_000 us step: all accepted.
+        let mut last = None;
+        for i in 0..10 {
+            let ts = i * 33_000;
+            assert!(
+                should_accept_paced_frame(last, ts, 30),
+                "30 FPS frame at {ts} us (step 33_000 us) must be accepted"
+            );
+            last = Some(ts);
+        }
     }
 }

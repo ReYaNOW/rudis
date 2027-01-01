@@ -862,7 +862,7 @@ async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
     assert_eq!(
         event,
         MediaEvent::Disconnected {
-            reason: "worker_exited".to_string(),
+            reason: "worker_exited:code=1".to_string(),
         }
     );
 
@@ -1161,7 +1161,7 @@ async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
     assert_eq!(
         event,
         MediaEvent::Disconnected {
-            reason: "worker_exited".to_string(),
+            reason: "worker_exited:code=1".to_string(),
         }
     );
 
@@ -1238,7 +1238,7 @@ async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
     assert_eq!(
         event,
         MediaEvent::Disconnected {
-            reason: "worker_exited".to_string(),
+            reason: "worker_exited:code=1".to_string(),
         }
     );
 
@@ -1322,7 +1322,7 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
     assert_eq!(
         event,
         MediaEvent::Disconnected {
-            reason: "worker_exited".to_string(),
+            reason: "worker_exited:code=1".to_string(),
         }
     );
 
@@ -1451,7 +1451,7 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
     assert_eq!(
         event,
         MediaEvent::Disconnected {
-            reason: "worker_exited".to_string(),
+            reason: "worker_exited:code=1".to_string(),
         }
     );
 

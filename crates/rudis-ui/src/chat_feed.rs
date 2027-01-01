@@ -287,6 +287,7 @@ pub struct ChatFeedState {
     last_seen_pending_uploads: usize,
     last_status_banner: Option<String>,
     last_status_banner_seq: u64,
+    dismissed_status_banner_seq: Option<u64>,
     pending_commands: Vec<CoreCommand>,
     last_rendered_messages: usize,
     layout: ChatFeedLayout,
@@ -362,9 +363,26 @@ impl ChatFeedState {
             last_seen_pending_uploads: 0,
             last_status_banner: None,
             last_status_banner_seq: 0,
+            dismissed_status_banner_seq: None,
             pending_commands: Vec::new(),
             last_rendered_messages: 0,
             layout: ChatFeedLayout::default(),
+        }
+    }
+
+    pub(crate) fn active_status_banner<'a>(
+        &self,
+        snapshot: &'a AppStateSnapshot,
+    ) -> Option<&'a str> {
+        let text = snapshot
+            .status_banner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if self.dismissed_status_banner_seq == Some(snapshot.status_banner_seq) {
+            None
+        } else {
+            Some(text)
         }
     }
 
@@ -848,6 +866,11 @@ impl ChatFeedState {
         self.last_window_first_id = snapshot.messages.first().map(|m| m.id);
         self.last_window_last_id = snapshot.messages.last().map(|m| m.id);
         self.last_seen_pending_uploads = pending_len;
+        if snapshot.status_banner != self.last_status_banner
+            || snapshot.status_banner_seq != self.last_status_banner_seq
+        {
+            self.dismissed_status_banner_seq = None;
+        }
         self.last_status_banner = snapshot.status_banner.clone();
         self.last_status_banner_seq = snapshot.status_banner_seq;
         let Some(chat_id) = snapshot.selected_chat_id else {
@@ -979,6 +1002,7 @@ impl ChatFeedState {
         self.last_seen_pending_uploads = 0;
         self.last_status_banner = None;
         self.last_status_banner_seq = 0;
+        self.dismissed_status_banner_seq = None;
         self.cached_heights.clear();
         self.y_offsets.clear();
         self.msg_heights.clear();
@@ -2045,7 +2069,7 @@ impl ChatFeedState {
                     }
                 }
 
-                // Banner close (local error / reply / edit).
+                // Banner close (local error / status banner / reply / edit).
                 if self
                     .layout
                     .banner_close_rect
@@ -2053,6 +2077,8 @@ impl ChatFeedState {
                 {
                     if self.local_error.is_some() {
                         self.local_error = None;
+                    } else if self.active_status_banner(snapshot).is_some() {
+                        self.dismissed_status_banner_seq = Some(snapshot.status_banner_seq);
                     } else {
                         self.reply_to = None;
                         self.editing_message_id = None;
@@ -2376,7 +2402,9 @@ impl ChatFeedState {
             area,
         );
 
+        let status_banner = self.active_status_banner(snapshot);
         let has_banner = self.local_error.is_some()
+            || status_banner.is_some()
             || self.reply_to.is_some()
             || self.editing_message_id.is_some()
             || snapshot
@@ -2432,6 +2460,7 @@ impl ChatFeedState {
                 layout: &mut self.layout,
                 composer: &mut self.composer,
                 local_error: self.local_error.as_deref(),
+                status_banner,
                 reply_to: self.reply_to,
                 editing_message_id: self.editing_message_id,
                 attach_menu_open: self.attach_menu_open,
@@ -4036,5 +4065,62 @@ mod tests {
         );
         let anim = feed.gif_anims.get(&att_id).expect("gif anim must exist");
         assert_eq!(anim.frame_idx, 1);
+    }
+
+    #[test]
+    fn status_banner_displays_when_local_error_is_none_and_can_be_dismissed() {
+        let chat_id = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            status_banner: Some("Failed to import GIF: payload too large".to_string()),
+            status_banner_seq: 1,
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snapshot);
+
+        assert!(feed.local_error.is_none());
+        let active = feed.active_status_banner(&snapshot);
+        assert_eq!(active, Some("Failed to import GIF: payload too large"));
+
+        let banner = crate::chat_overlays::composer_banner_info(
+            feed.local_error.as_deref(),
+            active,
+            feed.editing_message_id,
+            feed.reply_to,
+            &snapshot,
+            chat_id,
+        );
+        let (_, text, color) = banner.expect("status banner must be returned");
+        assert_eq!(text, "Failed to import GIF: payload too large");
+        assert_eq!(color, palette::ERROR);
+
+        // Dismissing via BannerClose hides the current status_banner_seq.
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        feed.layout.banner_close_rect = Some(Rect::new(600.0, 400.0, 20.0, 20.0));
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: 610.0,
+                y_dp: 410.0,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert_eq!(feed.active_status_banner(&snapshot), None);
+
+        // A new status banner with an incremented seq reappears.
+        snapshot.status_banner_seq = 2;
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(
+            feed.active_status_banner(&snapshot),
+            Some("Failed to import GIF: payload too large")
+        );
     }
 }

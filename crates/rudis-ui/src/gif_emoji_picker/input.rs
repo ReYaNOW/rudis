@@ -185,8 +185,14 @@ impl GifEmojiPickerState {
                 y_dp,
                 ..
             } => {
-                // Allow clicking composer GIF / Emoji buttons directly to toggle or switch tabs.
-                if target == EmojiPickerTarget::Composer {
+                // Allow clicking composer GIF / Emoji buttons directly to toggle or switch tabs,
+                // but only when the click is outside the open picker card (which may overlap the
+                // composer buttons on short viewports).
+                let outside_card = self
+                    .layout
+                    .card_rect
+                    .is_none_or(|r| !rect_contains(r, *x_dp, *y_dp));
+                if target == EmojiPickerTarget::Composer && outside_card {
                     if rect_contains(gif_btn_rect, *x_dp, *y_dp) {
                         return PickerEventOutcome::ToggleComposerTab(PickerTab::Gifs);
                     }
@@ -385,11 +391,7 @@ impl GifEmojiPickerState {
                 }
 
                 // Click outside card closes picker.
-                if self
-                    .layout
-                    .card_rect
-                    .is_none_or(|r| !rect_contains(r, *x_dp, *y_dp))
-                {
+                if outside_card {
                     return PickerEventOutcome::Close;
                 }
                 PickerEventOutcome::Consumed
