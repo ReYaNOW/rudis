@@ -5404,6 +5404,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rudis-denoise"
+version = "0.2.1"
+dependencies = [
+ "cc",
+ "tracing",
+]
+
+[[package]]
 name = "rudis-desktop"
 version = "0.2.1"
 dependencies = [
@@ -5512,7 +5520,6 @@ version = "0.2.1"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
- "cc",
  "cpal",
  "dispatch2",
  "futures-util",
@@ -5527,6 +5534,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "pipewire",
  "rudis-core",
+ "rudis-denoise",
  "rudis-platform",
  "rudis-proto",
  "serde",

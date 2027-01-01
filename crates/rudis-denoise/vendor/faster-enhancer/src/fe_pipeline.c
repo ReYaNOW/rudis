@@ -7,7 +7,7 @@
 #include <string.h>
 #if defined(_WIN32)
 #  include <windows.h>   /* VirtualLock -- Windows page-pin equivalent */
-#else
+#elif !defined(__ANDROID__)
 #  include <sys/mman.h>  /* mlock -- best-effort page lock to reduce peak jitter */
 #endif
 
@@ -52,8 +52,11 @@ static void try_mlock(const void *p, size_t n) {
     if (!p || !n) return;
 #if defined(_WIN32)
     (void)VirtualLock((LPVOID)p, n);
-#else
+#elif !defined(__ANDROID__)
     (void)mlock(p, n);
+#else
+    (void)p;
+    (void)n;
 #endif
 }
 
