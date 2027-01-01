@@ -1,15 +1,28 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
-val copyBundledFonts by tasks.registering(Copy::class) {
-    from(rootProject.file("../crates/rudis-text/fonts/Inter-Regular.otf")) {
-        into("fonts")
+abstract class CopyBundledFontsTask : DefaultTask() {
+    @get:InputFile
+    abstract val sourceFont: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copyFont() {
+        val dest = outputDir.get().file("fonts/Inter-Regular.otf").asFile
+        dest.parentFile.mkdirs()
+        sourceFont.get().asFile.copyTo(dest, overwrite = true)
     }
-    into(layout.buildDirectory.dir("generated/rudisAssets"))
 }
 
 android {
@@ -25,12 +38,6 @@ android {
 
         ndk {
             abiFilters += "arm64-v8a"
-        }
-    }
-
-    sourceSets {
-        getByName("main") {
-            assets.srcDir(copyBundledFonts)
         }
     }
 
@@ -56,6 +63,19 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val capName = variant.name.replaceFirstChar { it.uppercase() }
+        val copyTask = tasks.register<CopyBundledFontsTask>("copyBundledFonts$capName") {
+            sourceFont.set(rootProject.file("../crates/rudis-text/fonts/Inter-Regular.otf"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            copyTask,
+            CopyBundledFontsTask::outputDir,
+        )
     }
 }
 

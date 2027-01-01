@@ -1,0 +1,358 @@
+package dev.rudis.app
+
+import android.content.pm.ActivityInfo
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+class CoreShellLogicTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    // ---- 1. Call pre-flight permission gate ----
+
+    @Test
+    fun callJoinBlockedWhenRecordAudioDenied() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(first is CallJoinDecision.RequestPermissions)
+        val perms = (first as CallJoinDecision.RequestPermissions).permissions
+        assertTrue(CallPermissionGate.PERM_RECORD_AUDIO in perms)
+        assertTrue(CallPermissionGate.PERM_BLUETOOTH_CONNECT in perms)
+        assertTrue(CallPermissionGate.PERM_POST_NOTIFICATIONS in perms)
+        assertFalse(CallPermissionGate.PERM_CAMERA in perms)
+
+        val result = gate.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to false,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to true,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to true,
+            ),
+        )
+        assertTrue(result is CallJoinDecision.Blocked)
+        assertEquals(CallPermissionGate.MSG_MIC_REQUIRED, (result as CallJoinDecision.Blocked).toastMessage)
+    }
+
+    @Test
+    fun callJoinDowngradesToAudioOnlyWhenCameraDenied() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-2", withVideo = true, acceptCallId = "call-99"),
+        )
+        assertTrue(first is CallJoinDecision.RequestPermissions)
+        val perms = (first as CallJoinDecision.RequestPermissions).permissions
+        assertTrue(CallPermissionGate.PERM_RECORD_AUDIO in perms)
+        assertTrue(CallPermissionGate.PERM_CAMERA in perms)
+
+        val result = gate.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to true,
+                CallPermissionGate.PERM_CAMERA to false,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to false,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to false,
+            ),
+        )
+        assertTrue(result is CallJoinDecision.Proceed)
+        val proceed = result as CallJoinDecision.Proceed
+        assertEquals("chat-2", proceed.chatId)
+        assertEquals("call-99", proceed.acceptCallId)
+        assertFalse(proceed.withVideo)
+        assertEquals(CallPermissionGate.MSG_CAMERA_DOWNGRADED, proceed.toastMessage)
+    }
+
+    @Test
+    fun bluetoothAndNotificationsRequestedOnlyOnce() {
+        val granted = mutableSetOf(CallPermissionGate.PERM_RECORD_AUDIO)
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-3", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(first is CallJoinDecision.RequestPermissions)
+        val firstPerms = (first as CallJoinDecision.RequestPermissions).permissions
+        assertEquals(
+            listOf(
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS,
+            ),
+            firstPerms,
+        )
+        gate.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to false,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to false,
+            ),
+        )
+
+        // Second call join must NOT ask BLUETOOTH_CONNECT or POST_NOTIFICATIONS again.
+        val second = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-3", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(second is CallJoinDecision.Proceed)
+        assertEquals(false, (second as CallJoinDecision.Proceed).withVideo)
+    }
+
+    @Test
+    fun api30SkipsBluetoothAndNotificationsRequests() {
+        val granted = mutableSetOf(CallPermissionGate.PERM_RECORD_AUDIO)
+        val gate = CallPermissionGate(sdkInt = 30) { it in granted }
+
+        val decision = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-4", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(decision is CallJoinDecision.Proceed)
+    }
+
+    @Test
+    fun cameraEnableRequiresVisibleActivityAndPermission() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        // Background activity -> denied immediately without prompt.
+        val bg = gate.onCameraEnableRequested(isActivityVisible = false)
+        assertTrue(bg is CameraEnableDecision.Denied)
+        assertNull((bg as CameraEnableDecision.Denied).toastMessage)
+
+        // Foreground activity without CAMERA -> requests permission.
+        val ask = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(ask is CameraEnableDecision.RequestPermission)
+        assertEquals(listOf(CallPermissionGate.PERM_CAMERA), (ask as CameraEnableDecision.RequestPermission).permissions)
+
+        // Denied by user -> Denied with Russian toast.
+        val denied = gate.onCameraPermissionResult(granted = false, isActivityVisible = true)
+        assertTrue(denied is CameraEnableDecision.Denied)
+        assertNotNull((denied as CameraEnableDecision.Denied).toastMessage)
+
+        // Granted + visible -> ReadyToUpgradeFgs.
+        gate.onCameraEnableRequested(isActivityVisible = true)
+        val ready = gate.onCameraPermissionResult(granted = true, isActivityVisible = true)
+        assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, ready)
+    }
+
+    // ---- 2. NetworkCallback filtering ----
+
+    @Test
+    fun networkCallbackIgnoresInitialAndEmitsOnSwitchOrReconnect() {
+        val monitor = NetworkMonitorLogic()
+
+        // Inactive: ignores everything.
+        assertFalse(monitor.onAvailable(100L))
+        monitor.onLost(100L)
+
+        // Activate: first onAvailable is baseline -> ignored.
+        assertTrue(monitor.setActive(true))
+        assertFalse(monitor.onAvailable(100L))
+
+        // Same handle again -> ignored.
+        assertFalse(monitor.onAvailable(100L))
+
+        // Switch to a different network handle -> triggers NetworkChanged(force_reconnect=true).
+        assertTrue(monitor.onAvailable(200L))
+        assertFalse(monitor.onAvailable(200L))
+
+        // Lose current network, then regain same handle -> triggers NetworkChanged.
+        monitor.onLost(200L)
+        assertTrue(monitor.onAvailable(200L))
+
+        // Deactivate -> ignores subsequent callbacks.
+        assertTrue(monitor.setActive(false))
+        assertFalse(monitor.onAvailable(300L))
+        monitor.onLost(300L)
+        assertFalse(monitor.onAvailable(400L))
+    }
+
+    // ---- 3. O2 Orientation controller ----
+
+    @Test
+    fun orientationControllerMapsAndDeduplicates() {
+        val applied = mutableListOf<Int>()
+        val controller = OrientationController { applied.add(it) }
+
+        controller.update("portrait")
+        controller.update("portrait")
+        controller.update("landscape_allowed")
+        controller.update("landscape_allowed")
+        controller.update("portrait")
+
+        assertEquals(
+            listOf(
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                ActivityInfo.SCREEN_ORIENTATION_USER,
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            ),
+            applied,
+        )
+    }
+
+    // ---- 4. KeystoreBridge (KeystoreEngine) corruption & recovery ----
+
+    private class FakeJvmKeystoreBackend(
+        private val failDecryptWith: (() -> Throwable)? = null,
+    ) : KeystoreBackend {
+        val keys = HashMap<String, SecretKey>()
+        val deletedAliases = mutableListOf<String>()
+        private val rng = SecureRandom()
+
+        override fun hasAlias(alias: String): Boolean = alias in keys
+
+        override fun deleteAlias(alias: String) {
+            deletedAliases.add(alias)
+            keys.remove(alias)
+        }
+
+        override fun encrypt(alias: String, plaintext: ByteArray): Pair<ByteArray, ByteArray> {
+            val key = keys.getOrPut(alias) {
+                KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            }
+            val iv = ByteArray(KeystoreEngine.IV_LEN).also { rng.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(KeystoreEngine.GCM_TAG_BITS, iv))
+            return Pair(iv, cipher.doFinal(plaintext))
+        }
+
+        override fun decrypt(alias: String, iv: ByteArray, ciphertext: ByteArray): ByteArray {
+            failDecryptWith?.let { throw it() }
+            val key = keys[alias] ?: throw KeystoreCorruptedException("Corrupted: missing key")
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(KeystoreEngine.GCM_TAG_BITS, iv))
+            return cipher.doFinal(ciphertext)
+        }
+    }
+
+    @Test
+    fun keystoreSaveLoadDeleteRoundtrip() {
+        val dir = tempFolder.newFolder("ks-roundtrip")
+        val backend = FakeJvmKeystoreBackend()
+        val engine = KeystoreEngine(dir, backend)
+
+        assertNull(engine.loadSecret("session_token"))
+        val secret = "super-secret-refresh-token".toByteArray(Charsets.UTF_8)
+        engine.saveSecret("session_token", secret)
+
+        val loaded = engine.loadSecret("session_token")
+        assertArrayEquals(secret, loaded)
+
+        engine.deleteSecret("session_token")
+        assertNull(engine.loadSecret("session_token"))
+        assertTrue(KeystoreEngine.aliasForKey("session_token") in backend.deletedAliases)
+    }
+
+    @Test
+    fun keystoreAeadBadTagDeletesFileAndAliasAndThrowsCorrupted() {
+        val dir = tempFolder.newFolder("ks-aead")
+        val backend = FakeJvmKeystoreBackend()
+        val engine = KeystoreEngine(dir, backend)
+
+        engine.saveSecret("auth_secret", "token-123".toByteArray())
+        val file = File(dir, KeystoreEngine.fileNameForKey("auth_secret"))
+        val alias = KeystoreEngine.aliasForKey("auth_secret")
+        assertTrue(file.exists())
+        assertTrue(backend.hasAlias(alias))
+
+        // Corrupt ciphertext byte so real AES/GCM throws AEADBadTagException.
+        val bytes = file.readBytes()
+        bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
+        file.writeBytes(bytes)
+
+        try {
+            engine.loadSecret("auth_secret")
+            fail("Expected KeystoreCorruptedException on AEADBadTagException")
+        } catch (e: KeystoreCorruptedException) {
+            assertTrue(e.javaClass.name.contains("Corrupted"))
+            assertTrue(e.cause is AEADBadTagException)
+        }
+
+        // Both the file AND the keystore alias must be removed.
+        assertFalse("Corrupted secret file must be deleted", file.exists())
+        assertFalse("Corrupted keystore alias must be deleted", backend.hasAlias(alias))
+        assertTrue(alias in backend.deletedAliases)
+    }
+
+    @Test
+    fun keystoreKeyPermanentlyInvalidatedDeletesFileAndAliasAndThrowsCorrupted() {
+        val dir = tempFolder.newFolder("ks-invalidated")
+        // First save with a working backend.
+        val setupBackend = FakeJvmKeystoreBackend()
+        val setupEngine = KeystoreEngine(dir, setupBackend)
+        setupEngine.saveSecret("auth_secret", "token-456".toByteArray())
+
+        val alias = KeystoreEngine.aliasForKey("auth_secret")
+        val file = File(dir, KeystoreEngine.fileNameForKey("auth_secret"))
+        assertTrue(file.exists())
+
+        // Simulate KeyPermanentlyInvalidatedException on decrypt.
+        class KeyPermanentlyInvalidatedException : RuntimeException("Simulated key invalidation")
+        val failingBackend = FakeJvmKeystoreBackend(
+            failDecryptWith = { KeyPermanentlyInvalidatedException() },
+        )
+        failingBackend.keys[alias] = setupBackend.keys[alias]!!
+        val engine = KeystoreEngine(dir, failingBackend)
+
+        try {
+            engine.loadSecret("auth_secret")
+            fail("Expected KeystoreCorruptedException on KeyPermanentlyInvalidatedException")
+        } catch (e: KeystoreCorruptedException) {
+            assertTrue(e.javaClass.name.contains("Corrupted"))
+        }
+
+        assertFalse("Secret file must be deleted after key invalidation", file.exists())
+        assertFalse("Keystore alias must be deleted after key invalidation", failingBackend.hasAlias(alias))
+        assertTrue(alias in failingBackend.deletedAliases)
+    }
+
+    @Test
+    fun keystoreTruncatedFileBelowIvLenDeletesFileAndAliasAndThrowsCorrupted() {
+        val dir = tempFolder.newFolder("ks-truncated")
+        val backend = FakeJvmKeystoreBackend()
+        val engine = KeystoreEngine(dir, backend)
+
+        engine.saveSecret("auth_secret", "token-789".toByteArray())
+        val file = File(dir, KeystoreEngine.fileNameForKey("auth_secret"))
+        val alias = KeystoreEngine.aliasForKey("auth_secret")
+        assertTrue(backend.hasAlias(alias))
+
+        // Overwrite with truncated payload (< IV_LEN = 12 bytes).
+        file.writeBytes(byteArrayOf(1, 2, 3, 4, 5))
+
+        try {
+            engine.loadSecret("auth_secret")
+            fail("Expected KeystoreCorruptedException on truncated payload")
+        } catch (e: KeystoreCorruptedException) {
+            assertTrue(e.javaClass.name.contains("Corrupted"))
+        }
+
+        assertFalse("Truncated secret file must be deleted", file.exists())
+        assertFalse("Keystore alias must be deleted on truncated file", backend.hasAlias(alias))
+        assertTrue(alias in backend.deletedAliases)
+    }
+
+    @Test
+    fun systemFontsBridgeFiltersLargeTtcFiles() {
+        val smallTtf = tempFolder.newFile("Roboto-Regular.ttf").apply { writeBytes(ByteArray(1024)) }
+        val smallTtc = tempFolder.newFile("NotoSans.ttc").apply { writeBytes(ByteArray(1024)) }
+        assertTrue(SystemFontsBridge.shouldIncludeFontFile(smallTtf))
+        assertTrue(SystemFontsBridge.shouldIncludeFontFile(smallTtc))
+        assertFalse(SystemFontsBridge.shouldIncludeFontFile(File(tempFolder.root, "missing.ttf")))
+    }
+}
