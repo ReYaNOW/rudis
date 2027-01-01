@@ -251,6 +251,7 @@ pub fn extract_zip_safely_with_limits(
     let mut created_files = Vec::new();
 
     let outcome = (|| -> Result<Vec<PathBuf>, UpdateError> {
+        ensure_no_symlink_at(dest_dir)?;
         create_dir_all_tracked(dest_dir, &mut created_dirs)?;
 
         let mut seen_paths = HashSet::with_capacity(archive.len());
@@ -329,6 +330,7 @@ pub fn extract_zip_safely_with_limits(
             validate_zip_unix_mode(unix_mode, is_dir, &raw_name)?;
 
             let out_path = dest_dir.join(&enclosed);
+            ensure_no_symlinks_under_dest(dest_dir, &enclosed)?;
             if is_dir {
                 create_dir_all_tracked(&out_path, &mut created_dirs)?;
                 continue;
@@ -378,6 +380,30 @@ pub fn extract_zip_safely_with_limits(
     outcome
 }
 
+fn ensure_no_symlink_at(path: &Path) -> Result<(), UpdateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if crate::metadata_is_link(&meta) => Err(UpdateError::InvalidArchive(format!(
+            "refusing to extract through symlink: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(UpdateError::Io(error.to_string())),
+    }
+}
+
+fn ensure_no_symlinks_under_dest(dest_dir: &Path, relative: &Path) -> Result<(), UpdateError> {
+    ensure_no_symlink_at(dest_dir)?;
+    let mut current = dest_dir.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(segment) = component {
+            current.push(segment);
+            ensure_no_symlink_at(&current)?;
+        }
+    }
+    Ok(())
+}
+
 fn create_dir_all_tracked(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), UpdateError> {
     let mut missing = Vec::new();
     let mut current = Some(path);
@@ -391,7 +417,10 @@ fn create_dir_all_tracked(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Resul
     for dir in missing.into_iter().rev() {
         match fs::create_dir(&dir) {
             Ok(()) => created_dirs.push(dir),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&dir)
+                        .is_ok_and(|meta| !crate::metadata_is_link(&meta) && meta.is_dir()) => {}
             Err(error) => return Err(UpdateError::Io(error.to_string())),
         }
     }

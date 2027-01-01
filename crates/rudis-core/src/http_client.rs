@@ -31,6 +31,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_AVATAR_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PICKER_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Error returned by [`HttpClient`] operations.
@@ -159,7 +160,8 @@ impl HttpClient {
         let base_url = normalize_base_url(server_url)?;
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT);
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
         if is_loopback_url(&base_url) {
             builder = builder.no_proxy();
         }
@@ -1259,13 +1261,7 @@ fn normalize_base_url(server_url: &str) -> Result<Url, HttpError> {
 
 async fn parse_json_response<T: DeserializeOwned>(resp: Response) -> Result<T, HttpError> {
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| HttpError::Transport(err.to_string()))?;
-    if !status.is_success() {
-        return Err(decode_error_body(status, &bytes));
-    }
+    let bytes = parse_bytes_response_capped(resp, MAX_JSON_RESPONSE_BYTES).await?;
     serde_json::from_slice::<T>(&bytes).map_err(|err| HttpError::InvalidJson {
         status: status.as_u16(),
         detail: err.to_string(),

@@ -428,6 +428,8 @@ pub fn prepare_macos_update_in(
         let outcome = (|| {
             extract_zip_safely(staged_archive, &stage_dir)?;
             let staged = validate_staged_payload(&stage_dir, target)?;
+            ensure_unix_executable(&staged.main_binary)?;
+            ensure_unix_executable(&staged.media_worker)?;
             let extracted_app = staged.app_bundle.ok_or_else(|| {
                 UpdateError::InvalidArchive(
                     "expected macOS .app bundle inside update archive".to_string(),
@@ -468,6 +470,26 @@ pub fn prepare_macos_update_in(
         current_exe,
         cache_dir,
     )
+}
+
+#[cfg(unix)]
+fn ensure_unix_executable(path: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::symlink_metadata(path)
+        .map_err(|error| UpdateError::Io(error.to_string()))?
+        .permissions()
+        .mode();
+    if mode & 0o100 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o755))
+            .map_err(|error| UpdateError::Io(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_unix_executable(_path: &Path) -> Result<(), UpdateError> {
+    Ok(())
 }
 
 fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), UpdateError> {
