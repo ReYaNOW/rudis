@@ -92,6 +92,7 @@ ci-local: fmt-check check clippy clippy-windows test headless-smoke
 	fi
 	python3 $(DIR)/scripts/build_macos.py --self-test
 	python3 $(DIR)/scripts/build_windows.py --self-test
+	python3 $(DIR)/scripts/build_manifest.py --self-test
 	python3 $(DIR)/scripts/homesrv_deploy.py --self-test
 	@if [ -f "$(DIR)/scripts/test_homesrv_ops.py" ]; then \
 		python3 -m unittest discover -s "$(DIR)/scripts" -p "test_homesrv_ops.py"; \

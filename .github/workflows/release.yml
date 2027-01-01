@@ -97,21 +97,63 @@ jobs:
           PKG_NAME="Rudis-${VERSION}-linux-x86_64"
           STAGE_DIR="dist/linux/${PKG_NAME}"
           ARCHIVE="dist/linux/${PKG_NAME}.tar.gz"
+          ZIP_ARCHIVE="dist/linux/${PKG_NAME}.zip"
 
-          rm -rf "${STAGE_DIR}" "${ARCHIVE}"
+          rm -rf "${STAGE_DIR}" "${ARCHIVE}" "${ZIP_ARCHIVE}"
           mkdir -p "${STAGE_DIR}"
           install -m 0755 target/release/rudis-desktop "${STAGE_DIR}/rudis-desktop"
           install -m 0755 target/release/rudis-media-worker "${STAGE_DIR}/rudis-media-worker"
 
           tar -czf "${ARCHIVE}" -C dist/linux "${PKG_NAME}"
           test -s "${ARCHIVE}"
-          ls -lh "${ARCHIVE}"
+
+          python3 - "${STAGE_DIR}" "${ZIP_ARCHIVE}" "${PKG_NAME}" <<'PY'
+          import os
+          import pathlib
+          import stat
+          import sys
+          import zipfile
+
+          stage_dir = pathlib.Path(sys.argv[1])
+          zip_path = pathlib.Path(sys.argv[2])
+          pkg_name = sys.argv[3]
+          bins = ("rudis-desktop", "rudis-media-worker")
+
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for name in bins:
+                  src = stage_dir / name
+                  zi = zipfile.ZipInfo(f"{pkg_name}/{name}")
+                  zi.create_system = 3
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.external_attr = (stat.S_IFREG | 0o755) << 16
+                  zf.writestr(zi, src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+          os.chmod(zip_path, 0o644)
+          assert zip_path.stat().st_size > 0, "Linux zip archive is empty"
+
+          expected = {f"{pkg_name}/{name}" for name in bins}
+          seen = {}
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  mode = info.external_attr >> 16
+                  assert not stat.S_ISLNK(mode), f"Unexpected symlink in zip: {info.filename}"
+                  seen[info.filename] = stat.S_IMODE(mode)
+
+          assert set(seen.keys()) == expected, f"Unexpected zip entries: {sorted(seen.keys())}"
+          for entry in expected:
+              assert seen[entry] == 0o755, f"Expected 0o755 for {entry}, got {oct(seen[entry])}"
+          PY
+
+          test -s "${ZIP_ARCHIVE}"
+          ls -lh "${ARCHIVE}" "${ZIP_ARCHIVE}"
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
         with:
           name: rudis-linux-x86_64
-          path: dist/linux/Rudis-*-linux-x86_64.tar.gz
+          path: |
+            dist/linux/Rudis-*-linux-x86_64.tar.gz
+            dist/linux/Rudis-*-linux-x86_64.zip
           if-no-files-found: error
 
   build-windows:
@@ -216,13 +258,52 @@ jobs:
           for dmg in "${dmgs[@]}"; do
             test -s "${dmg}"
           done
-          ls -lh "${dmgs[@]}"
+
+          SRC_ZIP="dist/macos/Rudis-${VERSION}-aarch64-apple-darwin.zip"
+          MAC_ZIP="dist/macos/Rudis-${VERSION}-macos-aarch64.zip"
+          if [[ ! -s "${SRC_ZIP}" ]]; then
+            echo "Expected macOS zip not found or empty: ${SRC_ZIP}" >&2
+            exit 1
+          fi
+          mv -f "${SRC_ZIP}" "${MAC_ZIP}"
+          test -s "${MAC_ZIP}"
+
+          python3 - "${MAC_ZIP}" <<'PY'
+          import pathlib
+          import stat
+          import sys
+          import zipfile
+
+          zip_path = pathlib.Path(sys.argv[1])
+          assert zip_path.stat().st_size > 0, "macOS zip archive is empty"
+
+          required = {
+              "Rudis.app/Contents/Info.plist",
+              "Rudis.app/Contents/MacOS/Rudis",
+              "Rudis.app/Contents/MacOS/rudis-media-worker",
+          }
+          names = set()
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  assert name.startswith("Rudis.app/"), f"Unexpected entry outside Rudis.app/: {name}"
+                  assert "__MACOSX" not in name.split("/"), f"Unexpected __MACOSX entry: {name}"
+                  assert not stat.S_ISLNK(info.external_attr >> 16), f"Unexpected symlink in zip: {name}"
+                  names.add(name)
+
+          missing = required - names
+          assert not missing, f"Missing required entries in macOS zip: {sorted(missing)}"
+          PY
+
+          ls -lh "${dmgs[@]}" "${MAC_ZIP}"
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@v4
         with:
           name: rudis-macos
-          path: dist/macos/Rudis-*.dmg
+          path: |
+            dist/macos/Rudis-*.dmg
+            dist/macos/Rudis-*-macos-*.zip
           if-no-files-found: error
 
   publish:

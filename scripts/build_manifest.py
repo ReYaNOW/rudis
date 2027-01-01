@@ -156,6 +156,11 @@ def has_exe_extension(path: str) -> bool:
     return len(segment) > 4 and segment[-4:].lower() == ".exe"
 
 
+def has_zip_extension(path: str) -> bool:
+    segment = path.rsplit("/", 1)[-1]
+    return len(segment) > 4 and segment[-4:].lower() == ".zip"
+
+
 def is_valid_sha256(digest: str) -> bool:
     return bool(_SHA256_RE.fullmatch(digest))
 
@@ -165,6 +170,7 @@ def validate_target_url(
     target: str,
     field: str,
     *,
+    require_zip: bool = False,
     require_exe: bool = False,
 ) -> str | None:
     """Validate target/installer URL. Returns local filename if local artifact, else None."""
@@ -182,6 +188,8 @@ def validate_target_url(
     if raw_url.startswith(LOCAL_ARTIFACT_PREFIX):
         filename = raw_url[len(LOCAL_ARTIFACT_PREFIX) :]
         validate_artifact_filename(filename)
+        if require_zip and not has_zip_extension(filename):
+            raise ManifestError(f"url for target '{target}' must end with .zip")
         if require_exe and not has_exe_extension(filename):
             raise ManifestError(f"installer_url for target '{target}' must end with .exe")
         return filename
@@ -240,6 +248,8 @@ def validate_target_url(
             "URL scheme must be https or loopback http"
         )
 
+    if require_zip and not has_zip_extension(parsed.path):
+        raise ManifestError(f"url for target '{target}' must end with .zip")
     if require_exe and not has_exe_extension(parsed.path):
         raise ManifestError(f"installer_url for target '{target}' must end with .exe")
 
@@ -358,7 +368,9 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         if not isinstance(url, str):
             raise ManifestError(f"invalid URL for target '{target_key}' field 'url'")
 
-        local_name = validate_target_url(url, target_key, "url", require_exe=False)
+        local_name = validate_target_url(
+            url, target_key, "url", require_zip=True, require_exe=False
+        )
         if local_name is not None:
             meta = (sha256, size_bytes)
             existing = local_artifacts.get(local_name)
@@ -451,6 +463,8 @@ def build_manifest(
             raise ManifestError(f"unknown update target key: {key!r}")
         if key in target_paths:
             raise ManifestError(f"duplicate --target key: {key!r}")
+        if not has_zip_extension(path.name):
+            raise ManifestError(f"target artifact for '{key}' must end with .zip: {path}")
         target_paths[key] = path
 
     installer_paths: dict[str, Path] = {}
@@ -899,7 +913,59 @@ def self_test() -> None:
         )
         assert offset_manifest["published_at"] == "2026-12-30T12:00:00Z"
 
-    print("[build_manifest] self-test passed (9/9 checks)")
+        # 10. Require .zip extension for target artifacts and target URLs
+        linux_targz = root / "Rudis-0.2.0-linux-x86_64.tar.gz"
+        linux_targz.write_bytes(b"linux-tarball")
+        _expect_error(
+            lambda: build_manifest(
+                version="0.2.0",
+                targets=[("linux-x86_64", linux_targz)],
+            ),
+            "build_manifest non-.zip .tar.gz for linux-x86_64",
+        )
+        mac_dmg = root / "Rudis-0.2.0-macos-aarch64.dmg"
+        mac_dmg.write_bytes(b"macos-dmg")
+        _expect_error(
+            lambda: build_manifest(
+                version="0.2.0",
+                targets=[("macos-aarch64", mac_dmg)],
+            ),
+            "build_manifest non-.zip .dmg for macos-aarch64",
+        )
+        for bad_target_url in (
+            "/api/v1/updates/artifacts/Rudis-0.2.0-linux-x86_64.tar.gz",
+            "/api/v1/updates/artifacts/Rudis-0.2.0-macos-aarch64.dmg",
+            "/api/v1/updates/artifacts/Rudis-0.2.0-setup.exe",
+            "/api/v1/updates/artifacts/.zip",
+            "https://example.com/Rudis-0.2.0-linux-x86_64.tar.gz",
+            "https://example.com/Rudis-0.2.0-macos-aarch64.dmg",
+            "https://example.com/Rudis-0.2.0-setup.exe",
+            "https://example.com/.zip",
+        ):
+            _expect_error(
+                lambda u=bad_target_url: validate_target_url(
+                    u, "linux-x86_64", "url", require_zip=True
+                ),
+                f"validate_target_url require_zip rejects {bad_target_url!r}",
+            )
+            bad_manifest = {
+                "schema_version": SCHEMA_VERSION,
+                "version": "0.2.0",
+                "published_at": "2026-12-30T12:00:00Z",
+                "targets": {
+                    "linux-x86_64": {
+                        "url": bad_target_url,
+                        "sha256": hashlib.sha256(linux_bytes).hexdigest(),
+                        "size_bytes": len(linux_bytes),
+                    }
+                },
+            }
+            _expect_error(
+                lambda m=bad_manifest: validate_manifest(m),
+                f"validate_manifest rejects non-.zip url {bad_target_url!r}",
+            )
+
+    print("[build_manifest] self-test passed (10/10 checks)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
