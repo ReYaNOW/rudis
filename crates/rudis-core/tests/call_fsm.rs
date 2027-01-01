@@ -985,23 +985,34 @@ async fn group_call_banner_join_leave_and_token_refresh() {
     .await;
 
     // Wait for periodic JWT refresh
-    tokio::time::sleep(Duration::from_millis(140)).await;
-    let tokens_after_timer = media.snapshot().refreshed_tokens;
-    assert!(
-        !tokens_after_timer.is_empty(),
-        "expected periodic POST /calls/{{id}}/token -> refresh_token"
-    );
+    let refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !media.snapshot().refreshed_tokens.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < refresh_deadline,
+            "expected periodic POST /calls/{{id}}/token -> refresh_token"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // MediaEvent::Disconnected (non-local) triggers immediate token refresh
     let count_before_disconnect = media.snapshot().refreshed_tokens.len();
     media.emit_event(MediaEvent::Disconnected {
         reason: "network_drop".to_string(),
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        media.snapshot().refreshed_tokens.len() > count_before_disconnect,
-        "expected token refresh on MediaEvent::Disconnected"
-    );
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if media.snapshot().refreshed_tokens.len() > count_before_disconnect {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < disconnect_deadline,
+            "expected token refresh on MediaEvent::Disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // Negative case 1: POST /calls/{id}/token returns 503 LIVEKIT_UNAVAILABLE
     *server.token_mode.lock().unwrap() = TokenEndpointMode::LivekitUnavailable;

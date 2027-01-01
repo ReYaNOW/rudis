@@ -768,8 +768,13 @@ async fn patch_me_broadcasts_user_updated_and_lists_users(pool: PgPool) {
     let mut saw_pong = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        let Some(frame) = ws_recv_timeout(&mut carol_ws, Duration::from_millis(300)).await else {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             break;
+        }
+        let slice = remaining.min(Duration::from_millis(300));
+        let Some(frame) = ws_recv_timeout(&mut carol_ws, slice).await else {
+            continue;
         };
         match frame {
             ServerWsFrame::UserUpdated { .. } => saw_user_updated = true,

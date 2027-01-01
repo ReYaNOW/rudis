@@ -819,7 +819,7 @@ mod tests {
         let mut child = ManagedChild::spawn(&mut command).unwrap();
         assert!(
             child
-                .wait_timeout(Duration::from_secs(1))
+                .wait_timeout(Duration::from_secs(5))
                 .unwrap()
                 .is_some()
         );

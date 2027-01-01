@@ -998,8 +998,11 @@ async fn startup_check_fail_open_probes_default_server_and_shutdown_cancels_prom
     )
     .unwrap();
 
-    // Give worker a moment to enter the hanging manifest request.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Wait until worker enters the hanging manifest request before measuring drop.
+    wait_for_condition(Duration::from_secs(5), || {
+        hang_server.manifest_hits.load(Ordering::SeqCst) >= 1
+    })
+    .await;
     let started_drop = Instant::now();
     drop(runtime_hang);
     assert!(
@@ -1091,11 +1094,10 @@ async fn manual_login_cancels_startup_check_and_sets_can_switch_server_on_custom
         username: "alice".to_string(),
         password: "pw".to_string(),
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(
-        server_b.manifest_hits.load(Ordering::SeqCst) > hits_before,
-        "mandatory server must not be cached in checked_server_url"
-    );
+    wait_for_condition(Duration::from_secs(5), || {
+        server_b.manifest_hits.load(Ordering::SeqCst) > hits_before
+    })
+    .await;
     assert_eq!(server_b.login_hits.load(Ordering::SeqCst), 0);
 }
 

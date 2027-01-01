@@ -1380,19 +1380,25 @@ mod tests {
             let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<u64>();
             let mut tracker = AudioSwitchTracker::default();
 
-            // Simulate a slow blocking audio switch (300 ms) spawned onto tokio's blocking pool.
+            // Simulate a slow blocking audio switch gated on a channel so the test does not
+            // depend on wall-clock timing on loaded CI runners.
+            let (switch_started_tx, switch_started_rx) = std::sync::mpsc::channel::<()>();
+            let (switch_release_tx, switch_release_rx) = std::sync::mpsc::channel::<()>();
             let (switch_gen, stop_flag, _activate_flag, wake) =
                 tracker.start(Some("slow-dev".to_string()));
             let sw_tx = switch_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                thread::sleep(Duration::from_millis(300));
+            let switch_task = tokio::task::spawn_blocking(move || {
+                let _ = switch_started_tx.send(());
+                let _ = switch_release_rx.recv_timeout(Duration::from_secs(5));
                 let _ = sw_tx.send(switch_gen);
             });
+            switch_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocking audio switch task started");
 
             cmd_tx.send("SetMicMuted").expect("send mute");
             cmd_tx.send("Leave").expect("send leave");
 
-            let started = Instant::now();
             let mut handled = Vec::new();
             loop {
                 tokio::select! {
@@ -1411,14 +1417,15 @@ mod tests {
             }
             assert_eq!(handled, vec!["SetMicMuted", "Leave"]);
             assert!(
-                started.elapsed() < Duration::from_millis(100),
-                "SetMicMuted/Leave must not be blocked by slow switch open (elapsed {:?})",
-                started.elapsed()
+                switch_rx.try_recv().is_err(),
+                "SetMicMuted/Leave must complete before the slow blocking audio switch finishes"
             );
             assert!(
                 stop_flag.load(Ordering::Acquire),
                 "Leave must cancel in-flight audio switch"
             );
+            let _ = switch_release_tx.send(());
+            let _ = switch_task.await;
         });
     }
 

@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
 use rudis_proto::{
@@ -89,6 +89,47 @@ async fn seed_registered_user(pool: &PgPool, username: &str, password: &str) -> 
     id
 }
 
+async fn wait_for_lock_waiter(pool: &PgPool, query_substring: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pattern = format!("%{query_substring}%");
+    while Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE $1 \
+             )",
+        )
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let active: Vec<(
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT pid, state, wait_event_type, wait_event, query \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    panic!(
+        "timed out waiting for lock waiter matching {query_substring:?}; pg_stat_activity={active:?}"
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn login_rechecks_disabled_at_under_for_share_after_password_verify(pool: PgPool) {
@@ -120,8 +161,8 @@ async fn login_rechecks_disabled_at_under_for_share_after_password_verify(pool: 
             .expect("send login")
     });
 
-    // Give `login` time to finish initial SELECT + Argon2id and reach `FOR SHARE`.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait until `login` finishes initial SELECT + Argon2id and blocks on `FOR SHARE`.
+    wait_for_lock_waiter(&pool, "FROM users WHERE id = $1 FOR SHARE").await;
     admin_tx.commit().await.expect("commit admin disable");
 
     let resp = login_task.await.expect("join login");
@@ -165,7 +206,7 @@ async fn login_rechecks_deleted_at_under_for_share_after_password_verify(pool: P
             .expect("send login")
     });
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_lock_waiter(&pool, "FROM users WHERE id = $1 FOR SHARE").await;
     admin_tx.commit().await.expect("commit admin delete");
 
     let resp = login_task.await.expect("join login");
@@ -224,7 +265,11 @@ async fn upgrade_me_rejects_user_disabled_during_password_hash(pool: PgPool) {
             .expect("send upgrade")
     });
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_lock_waiter(
+        &pool,
+        "FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .await;
     admin_tx.commit().await.expect("commit admin disable");
 
     let resp = upgrade_task.await.expect("join upgrade");
@@ -309,6 +354,15 @@ async fn upgrade_me_rejects_session_revoked_during_password_hash(pool: PgPool) {
     assert_eq!(guest_resp.status(), StatusCode::CREATED);
     let guest: AuthResponse = guest_resp.json().await.expect("parse guest");
 
+    // Mark the session token generation as already used so `AuthUser` does not block on
+    // `UPDATE sessions SET new_token_used = TRUE` before `upgrade_me` reaches Argon2id and
+    // `SELECT ... FROM users ... FOR UPDATE`.
+    sqlx::query("UPDATE sessions SET new_token_used = TRUE WHERE id = $1")
+        .bind(guest.tokens.session_id)
+        .execute(&pool)
+        .await
+        .expect("mark session token used");
+
     // Hold FOR UPDATE on the user row and revoke the session in the same transaction.
     let mut admin_tx = pool.begin().await.expect("begin admin tx");
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
@@ -339,7 +393,11 @@ async fn upgrade_me_rejects_session_revoked_during_password_hash(pool: PgPool) {
             .expect("send upgrade")
     });
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_lock_waiter(
+        &pool,
+        "FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .await;
     admin_tx.commit().await.expect("commit session revoke");
 
     let resp = upgrade_task.await.expect("join upgrade");

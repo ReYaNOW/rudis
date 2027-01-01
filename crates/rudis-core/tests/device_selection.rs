@@ -135,6 +135,33 @@ impl MediaEngine for RecordingMediaEngine {
     }
 }
 
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_until(desc: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {desc}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Wait until all previously emitted `MediaEvent`s on `media`'s broadcast channel
+/// have been processed by `CoreRuntime`, using a FIFO sentinel `LocalMicLevel` event.
+async fn flush_media_events(
+    media: &RecordingMediaEngine,
+    handle: &CoreRuntime,
+    sentinel_level: f32,
+) {
+    media.emit_event(MediaEvent::LocalMicLevel(sentinel_level));
+    wait_until("media event FIFO flush", || {
+        (handle.snapshot().local_mic_level - sentinel_level).abs() < 1e-4
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn select_devices_switches_input_and_output_independently_and_keeps_system_none() {
     let calls = Arc::new(Mutex::new(AudioSwitchCalls::default()));
@@ -160,7 +187,13 @@ async fn select_devices_switches_input_and_output_independently_and_keeps_system
         audio_out: None,
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("audio_in switched to usb_mic", || {
+        let c = calls.lock().unwrap();
+        c.input_calls == vec![Some("pulse:source:usb_mic".to_string())]
+            && handle.snapshot().settings.selected_audio_input.as_deref()
+                == Some("pulse:source:usb_mic")
+    })
+    .await;
     {
         let c = calls.lock().unwrap();
         assert_eq!(
@@ -179,7 +212,13 @@ async fn select_devices_switches_input_and_output_independently_and_keeps_system
         audio_out: Some("pulse:sink:hdmi_monitor".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("audio_out switched to hdmi_monitor", || {
+        let c = calls.lock().unwrap();
+        c.output_calls == vec![Some("pulse:sink:hdmi_monitor".to_string())]
+            && handle.snapshot().settings.selected_audio_output.as_deref()
+                == Some("pulse:sink:hdmi_monitor")
+    })
+    .await;
     {
         let c = calls.lock().unwrap();
         assert_eq!(c.input_calls.len(), 1);
@@ -195,7 +234,12 @@ async fn select_devices_switches_input_and_output_independently_and_keeps_system
         audio_out: Some("pulse:sink:hdmi_monitor".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("audio_in switched back to None", || {
+        let c = calls.lock().unwrap();
+        c.input_calls == vec![Some("pulse:source:usb_mic".to_string()), None]
+            && handle.snapshot().settings.selected_audio_input.is_none()
+    })
+    .await;
     {
         let c = calls.lock().unwrap();
         assert_eq!(
@@ -216,12 +260,13 @@ async fn select_devices_switches_input_and_output_independently_and_keeps_system
 async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
     let calls = Arc::new(Mutex::new(AudioSwitchCalls::default()));
     let media = Arc::new(RecordingMediaEngine::new(Arc::clone(&calls)));
+    let waker = Arc::new(CountingUiWaker::new());
     let handle = CoreRuntime::with_config(
         Arc::new(InMemoryStorage::new()),
         Arc::new(InMemorySecretStore::new()),
         Arc::clone(&media) as Arc<dyn MediaEngine>,
         Arc::new(NoopNotificationSink),
-        Arc::new(CountingUiWaker::new()),
+        waker.clone(),
         CoreRuntimeConfig::default(),
     )
     .expect("spawn CoreRuntime");
@@ -232,14 +277,22 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
         audio_out: Some("pulse:sink:working_spk".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("working devices selected", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls == vec![Some("pulse:source:working_mic".to_string())]
+            && c.output_calls == vec![Some("pulse:sink:working_spk".to_string())]
+            && snap.settings.selected_audio_input.as_deref() == Some("pulse:source:working_mic")
+            && snap.settings.selected_audio_output.as_deref() == Some("pulse:sink:working_spk")
+    })
+    .await;
     media.emit_event(MediaEvent::AudioInputSwitched(Some(
         "pulse:source:working_mic".to_string(),
     )));
     media.emit_event(MediaEvent::AudioOutputSwitched(Some(
         "pulse:sink:working_spk".to_string(),
     )));
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    flush_media_events(&media, &handle, 0.11).await;
 
     // 1. Synchronous error in SelectDevices preserves previous devices and sets status_banner.
     {
@@ -252,7 +305,17 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
         audio_out: Some("pulse:sink:dead_spk".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("failed SelectDevices status banner", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls.last() == Some(&Some("pulse:source:dead_mic".to_string()))
+            && c.output_calls.last() == Some(&Some("pulse:sink:dead_spk".to_string()))
+            && snap
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Failed to switch audio"))
+    })
+    .await;
     let snap = handle.snapshot();
     assert_eq!(
         snap.settings.selected_audio_input.as_deref(),
@@ -271,11 +334,28 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
     );
 
     // 2. Synchronous error in UpdateClientSettings also preserves previous devices and sets banner.
+    {
+        let mut c = calls.lock().unwrap();
+        c.fail_input = Some(MediaEngineError::DeviceNotFound("dead_mic_2".to_string()));
+        c.fail_output = Some(MediaEngineError::DeviceNotFound("dead_spk_2".to_string()));
+    }
+    let wakes_before = waker.wake_count();
     let mut updated = snap.settings.clone();
     updated.selected_audio_input = Some("pulse:source:dead_mic_2".to_string());
     updated.selected_audio_output = Some("pulse:sink:dead_spk_2".to_string());
     assert!(handle.send_command(CoreCommand::UpdateClientSettings(Box::new(updated))));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("failed UpdateClientSettings processed", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls.last() == Some(&Some("pulse:source:dead_mic_2".to_string()))
+            && c.output_calls.last() == Some(&Some("pulse:sink:dead_spk_2".to_string()))
+            && waker.wake_count() > wakes_before
+            && snap
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("dead_spk_2"))
+    })
+    .await;
     let snap = handle.snapshot();
     assert_eq!(
         snap.settings.selected_audio_input.as_deref(),
@@ -298,11 +378,22 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
         audio_out: Some("pulse:sink:working_spk".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("flaky_mic selected before async error", || {
+        let c = calls.lock().unwrap();
+        c.input_calls == vec![Some("pulse:source:flaky_mic".to_string())]
+            && handle.snapshot().settings.selected_audio_input.as_deref()
+                == Some("pulse:source:flaky_mic")
+    })
+    .await;
     media.emit_event(MediaEvent::Error(
         "failed to switch audio input: device busy".to_string(),
     ));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("flaky_mic rolled back to working_mic", || {
+        let snap = handle.snapshot();
+        snap.settings.selected_audio_input.as_deref() == Some("pulse:source:working_mic")
+            && snap.status_banner.as_deref() == Some("failed to switch audio input: device busy")
+    })
+    .await;
     let snap = handle.snapshot();
     assert_eq!(
         snap.settings.selected_audio_input.as_deref(),
@@ -319,7 +410,10 @@ async fn failed_audio_switch_preserves_settings_and_sets_status_banner() {
         audio_out: Some("pulse:sink:working_spk".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("retry flaky_mic invoked set_audio_input", || {
+        calls.lock().unwrap().input_calls.len() == 2
+    })
+    .await;
     let c = calls.lock().unwrap();
     assert_eq!(c.input_calls.len(), 2);
 }
@@ -344,10 +438,18 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
         audio_out: Some("spk-A".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until("initial devices A selected", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls == vec![Some("mic-A".to_string())]
+            && c.output_calls == vec![Some("spk-A".to_string())]
+            && snap.settings.selected_audio_input.as_deref() == Some("mic-A")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-A")
+    })
+    .await;
     media.emit_event(MediaEvent::AudioInputSwitched(Some("mic-A".to_string())));
     media.emit_event(MediaEvent::AudioOutputSwitched(Some("spk-A".to_string())));
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    flush_media_events(&media, &handle, 0.21).await;
 
     // 1. SelectDevices chain: A -> B -> C before B is ready, then C fails -> rollback to A (not B).
     calls.lock().unwrap().input_calls.clear();
@@ -362,14 +464,27 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
         audio_out: Some("spk-C".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("SelectDevices chain B and C recorded", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls == vec![Some("mic-B".to_string()), Some("mic-C".to_string())]
+            && c.output_calls == vec![Some("spk-B".to_string()), Some("spk-C".to_string())]
+            && snap.settings.selected_audio_input.as_deref() == Some("mic-C")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-C")
+    })
+    .await;
     media.emit_event(MediaEvent::Error(
         "failed to switch audio input: busy".to_string(),
     ));
     media.emit_event(MediaEvent::Error(
         "failed to switch audio output: busy".to_string(),
     ));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("chained SelectDevices rolled back to A", || {
+        let snap = handle.snapshot();
+        snap.settings.selected_audio_input.as_deref() == Some("mic-A")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-A")
+    })
+    .await;
 
     let snap = handle.snapshot();
     assert_eq!(snap.settings.selected_audio_input.as_deref(), Some("mic-A"));
@@ -386,7 +501,15 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
         audio_out: Some("spk-B".to_string()),
         camera: None,
     }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until("re-selecting B recorded", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls == vec![Some("mic-B".to_string())]
+            && c.output_calls == vec![Some("spk-B".to_string())]
+            && snap.settings.selected_audio_input.as_deref() == Some("mic-B")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-B")
+    })
+    .await;
     {
         let c = calls.lock().unwrap();
         assert_eq!(c.input_calls, vec![Some("mic-B".to_string())]);
@@ -396,8 +519,10 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
     // Confirm B succeeded; subsequent UpdateClientSettings chain B -> C -> D failing rolls back to B.
     media.emit_event(MediaEvent::AudioInputSwitched(Some("mic-B".to_string())));
     media.emit_event(MediaEvent::AudioOutputSwitched(Some("spk-B".to_string())));
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    flush_media_events(&media, &handle, 0.31).await;
 
+    calls.lock().unwrap().input_calls.clear();
+    calls.lock().unwrap().output_calls.clear();
     let mut s_c = handle.snapshot().settings;
     s_c.selected_audio_input = Some("mic-C".to_string());
     s_c.selected_audio_output = Some("spk-C".to_string());
@@ -407,7 +532,15 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
     s_d.selected_audio_input = Some("mic-D".to_string());
     s_d.selected_audio_output = Some("spk-D".to_string());
     assert!(handle.send_command(CoreCommand::UpdateClientSettings(Box::new(s_d))));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("UpdateClientSettings chain C and D recorded", || {
+        let c = calls.lock().unwrap();
+        let snap = handle.snapshot();
+        c.input_calls == vec![Some("mic-C".to_string()), Some("mic-D".to_string())]
+            && c.output_calls == vec![Some("spk-C".to_string()), Some("spk-D".to_string())]
+            && snap.settings.selected_audio_input.as_deref() == Some("mic-D")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-D")
+    })
+    .await;
 
     media.emit_event(MediaEvent::Error(
         "failed to switch audio input: missing".to_string(),
@@ -415,7 +548,12 @@ async fn chained_audio_switch_rollback_restores_original_confirmed_device() {
     media.emit_event(MediaEvent::Error(
         "failed to switch audio output: missing".to_string(),
     ));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until("chained UpdateClientSettings rolled back to B", || {
+        let snap = handle.snapshot();
+        snap.settings.selected_audio_input.as_deref() == Some("mic-B")
+            && snap.settings.selected_audio_output.as_deref() == Some("spk-B")
+    })
+    .await;
 
     let snap = handle.snapshot();
     assert_eq!(snap.settings.selected_audio_input.as_deref(), Some("mic-B"));

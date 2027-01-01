@@ -434,7 +434,7 @@ async fn ws_i5_presence_grace_does_not_emit_offline_after_reconnect(pool: PgPool
     let srv = TestServer::start(
         pool,
         WsHubConfig {
-            presence_grace: Duration::from_millis(120),
+            presence_grace: Duration::from_millis(500),
             ..WsHubConfig::default()
         },
     )
@@ -466,7 +466,7 @@ async fn ws_i5_presence_grace_does_not_emit_offline_after_reconnect(pool: PgPool
         .ws_connect_hello(&alice.tokens.access_token, BTreeMap::new())
         .await;
 
-    let stale_offline = ws_wait_for(&mut bob_ws, Duration::from_millis(300), |f| {
+    let stale_offline = ws_wait_for(&mut bob_ws, Duration::from_millis(700), |f| {
         matches!(
             f,
             ServerWsFrame::PresenceChanged { user_id, online: false, .. }

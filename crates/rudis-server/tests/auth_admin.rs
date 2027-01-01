@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::future::BoxFuture;
@@ -25,6 +26,47 @@ use rudis_server::{AppState, bootstrap_db, build_router};
 use sqlx::{PgPool, Row};
 use tokio::net::TcpListener;
 use uuid::Uuid;
+
+async fn wait_for_lock_waiter(pool: &PgPool, query_substring: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pattern = format!("%{query_substring}%");
+    while Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE $1 \
+             )",
+        )
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let active: Vec<(
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT pid, state, wait_event_type, wait_event, query \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    panic!(
+        "timed out waiting for lock waiter matching {query_substring:?}; pg_stat_activity={active:?}"
+    );
+}
 
 struct TestServer {
     base_url: String,
@@ -1390,7 +1432,7 @@ async fn cleanup_group_memberships_skips_already_left_and_uses_fresh_role(pool: 
             .expect("ban left")
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_for_lock_waiter(&pool, "FROM chat_sequences").await;
     sqlx::query("UPDATE chat_members SET left_at = now() WHERE chat_id = $1 AND user_id = $2")
         .bind(group_left)
         .bind(target_left.user.id)
@@ -1471,7 +1513,7 @@ async fn cleanup_group_memberships_skips_already_left_and_uses_fresh_role(pool: 
             .expect("ban promoted")
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_for_lock_waiter(&pool, "FROM chat_sequences").await;
     sqlx::query("UPDATE chat_members SET role = 'member' WHERE chat_id = $1 AND user_id = $2")
         .bind(group_owner)
         .bind(admin_id)

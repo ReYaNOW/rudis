@@ -1583,9 +1583,23 @@ async fn e2e_stage2_remote_audio_avatars_reliable_telemetry_and_diagnostics(pool
     };
     assert!(persisted_queue.contains("rtc_error"));
 
-    // Restore `/api/v1/telemetry`, wait past short test backoff, and leave call.
+    // Restore `/api/v1/telemetry`, wait for backoff retry to flush persisted queue, and leave call.
     server.fail_telemetry.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending_rtc_error = bob_storage
+            .read_file(&bob_queue_path)
+            .expect("read telemetry queue during recovery")
+            .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("rtc_error"));
+        if !pending_rtc_error {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < retry_deadline,
+            "timed out waiting for telemetry backoff retry to flush {bob_queue_path}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     bob.send(CoreCommand::LeaveCall);
     bob.wait_for("bob left call", |s| s.active_call.is_none())
         .await;
