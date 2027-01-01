@@ -646,3 +646,33 @@ fn encode_clipboard_image_event_formats_size_limit_error_in_human_units() {
     assert!(err.contains("10 Б"), "expected human limit: {err}");
     assert!(!err.contains("байт"), "unexpected raw bytes suffix: {err}");
 }
+
+#[test]
+fn tray_hide_strategy_drops_window_on_wayland_and_hides_elsewhere() {
+    assert_eq!(tray_hide_strategy(true), TrayHideStrategy::DropWindow);
+    assert_eq!(tray_hide_strategy(false), TrayHideStrategy::HideWindow);
+}
+
+#[test]
+fn resumed_does_not_recreate_window_while_hidden_to_tray() {
+    // Cold start: no runtime and not hidden -> create window.
+    assert!(should_create_window_on_resume(false, false));
+    // Already running with a live window -> do not recreate.
+    assert!(!should_create_window_on_resume(true, false));
+    // Wayland hidden to tray (window dropped) -> stay hidden on resumed.
+    assert!(!should_create_window_on_resume(false, true));
+    // X11/Windows/macOS hidden to tray (window invisible) -> do not recreate.
+    assert!(!should_create_window_on_resume(true, true));
+}
+
+#[test]
+fn tray_restore_recreates_dropped_window_or_reveals_existing() {
+    assert_eq!(
+        decide_tray_restore_action(false),
+        TrayRestoreAction::RecreateWindow
+    );
+    assert_eq!(
+        decide_tray_restore_action(true),
+        TrayRestoreAction::RevealExisting
+    );
+}

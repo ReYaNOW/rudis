@@ -810,6 +810,21 @@ impl MicTestSession {
         self.emit_zero_on_stop.store(false, Ordering::Release);
         self.stop();
     }
+
+    #[cfg(test)]
+    pub(crate) fn dormant_for_test() -> Self {
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            emit_zero_on_stop: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(AudioWakeSignal::new()),
+            join_handle: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stopped_for_test(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(feature = "local-media")]

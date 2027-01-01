@@ -1017,3 +1017,572 @@ impl SettingsModalState {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use rudis_core::ui_contract::ActiveCallState;
+    use rudis_proto::{CallKind, CallStatus};
+    use uuid::Uuid;
+
+    const NO_MODS: Modifiers = Modifiers {
+        shift: false,
+        ctrl: false,
+        alt: false,
+        meta: false,
+    };
+
+    fn mods(ctrl: bool, alt: bool, shift: bool, meta: bool) -> Modifiers {
+        Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        }
+    }
+
+    fn hk(key: HotkeyKey, ctrl: bool, alt: bool, shift: bool, super_key: bool) -> HotkeyBinding {
+        HotkeyBinding {
+            key,
+            modifiers: ModifierSet {
+                ctrl,
+                alt,
+                shift,
+                super_key,
+            },
+        }
+    }
+
+    fn kd(key: KeyCode, physical_key: Option<HotkeyKey>, modifiers: Modifiers) -> UiInputEvent {
+        UiInputEvent::KeyDown {
+            key,
+            modifiers,
+            physical_key,
+        }
+    }
+
+    fn ku(key: KeyCode, physical_key: Option<HotkeyKey>, modifiers: Modifiers) -> UiInputEvent {
+        UiInputEvent::KeyUp {
+            key,
+            modifiers,
+            physical_key,
+        }
+    }
+
+    fn mb(button: MouseButtonKind, state: ElementState, modifiers: Modifiers) -> UiInputEvent {
+        UiInputEvent::MouseButton {
+            button,
+            state,
+            x_dp: 0.0,
+            y_dp: 0.0,
+            modifiers,
+        }
+    }
+
+    fn snap_with(
+        cfg: Option<GlobalHotkeysConfig>,
+        voice_mode: VoiceMode,
+        in_call: bool,
+    ) -> AppStateSnapshot {
+        let mut snap = AppStateSnapshot::default();
+        snap.settings.hotkeys = cfg;
+        snap.settings.voice_mode = voice_mode;
+        if in_call {
+            snap.active_call = Some(ActiveCallState {
+                call_id: Uuid::new_v4(),
+                chat_id: Uuid::new_v4(),
+                kind: CallKind::Dm,
+                status: CallStatus::Active,
+                started_at: Utc::now(),
+                connected: true,
+                reconnecting: false,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                local_screen_share: None,
+                participants: Vec::new(),
+            });
+        }
+        snap
+    }
+
+    fn run_dispatch(
+        state: &mut InFocusHotkeysState,
+        event: &UiInputEvent,
+        snap: &AppStateSnapshot,
+        win_focused: bool,
+        text_focused: bool,
+        modal_open: bool,
+    ) -> (bool, Vec<UiAction>) {
+        let mut actions = Vec::new();
+        let consumed = dispatch_in_focus_hotkeys(
+            state,
+            event,
+            snap,
+            win_focused,
+            text_focused,
+            modal_open,
+            &mut actions,
+        );
+        (consumed, actions)
+    }
+
+    fn run_release(state: &mut InFocusHotkeysState, event: &UiInputEvent) -> (bool, Vec<UiAction>) {
+        let mut actions = Vec::new();
+        let consumed = dispatch_in_focus_hotkey_release(state, event, &mut actions);
+        (consumed, actions)
+    }
+
+    #[test]
+    fn text_input_focus_suppresses_only_unmodified_printable_and_space_keys() {
+        let cases = [
+            (
+                "unmodified V suppressed in text input",
+                hk(HotkeyKey::KeyV, false, false, false, false),
+                kd(KeyCode::V, Some(HotkeyKey::KeyV), NO_MODS),
+                true,
+                false,
+            ),
+            (
+                "unmodified Space suppressed in text input",
+                hk(HotkeyKey::Space, false, false, false, false),
+                kd(KeyCode::Space, Some(HotkeyKey::Space), NO_MODS),
+                true,
+                false,
+            ),
+            (
+                "unmodified V fires outside text input",
+                hk(HotkeyKey::KeyV, false, false, false, false),
+                kd(KeyCode::V, Some(HotkeyKey::KeyV), NO_MODS),
+                false,
+                true,
+            ),
+            (
+                "modified Ctrl+V fires in text input",
+                hk(HotkeyKey::KeyV, true, false, false, false),
+                kd(
+                    KeyCode::V,
+                    Some(HotkeyKey::KeyV),
+                    mods(true, false, false, false),
+                ),
+                true,
+                true,
+            ),
+            (
+                "non-printable F1 fires in text input",
+                hk(HotkeyKey::F1, false, false, false, false),
+                kd(KeyCode::F1, Some(HotkeyKey::F1), NO_MODS),
+                true,
+                true,
+            ),
+            (
+                "side Mouse4 fires in text input",
+                hk(HotkeyKey::Mouse4, false, false, false, false),
+                mb(MouseButtonKind::Back, ElementState::Pressed, NO_MODS),
+                true,
+                true,
+            ),
+        ];
+
+        for (name, ptt_binding, event, text_focused, expected_consumed) in cases {
+            let snap = snap_with(
+                Some(GlobalHotkeysConfig {
+                    push_to_talk: Some(ptt_binding),
+                    toggle_mute: None,
+                    toggle_deafen: None,
+                }),
+                VoiceMode::PushToTalk { active: false },
+                true,
+            );
+            let mut state = InFocusHotkeysState::default();
+            let (consumed, actions) =
+                run_dispatch(&mut state, &event, &snap, true, text_focused, false);
+            assert_eq!(consumed, expected_consumed, "case: {name}");
+            let expected = if expected_consumed {
+                vec![UiAction::Core(CoreCommand::SetPttActive(true))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(actions, expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn ptt_release_works_via_key_up_modifier_drop_mouse_release_and_focus_loss() {
+        let ctrl_v = hk(HotkeyKey::KeyV, true, false, false, false);
+        let snap = snap_with(
+            Some(GlobalHotkeysConfig {
+                push_to_talk: Some(ctrl_v),
+                toggle_mute: None,
+                toggle_deafen: None,
+            }),
+            VoiceMode::PushToTalk { active: false },
+            true,
+        );
+        let press = kd(
+            KeyCode::V,
+            Some(HotkeyKey::KeyV),
+            mods(true, false, false, false),
+        );
+
+        // 1. Key repeat does not re-emit; KeyUp releases and consumes.
+        let mut state = InFocusHotkeysState::default();
+        assert_eq!(
+            run_dispatch(&mut state, &press, &snap, true, false, false),
+            (true, vec![UiAction::Core(CoreCommand::SetPttActive(true))])
+        );
+        assert_eq!(
+            run_dispatch(&mut state, &press, &snap, true, false, false),
+            (true, Vec::new())
+        );
+        let rel = ku(
+            KeyCode::V,
+            Some(HotkeyKey::KeyV),
+            mods(true, false, false, false),
+        );
+        assert_eq!(
+            run_release(&mut state, &rel),
+            (true, vec![UiAction::Core(CoreCommand::SetPttActive(false))])
+        );
+
+        // 2. ModifiersChanged dropping Ctrl releases PTT without consuming.
+        assert!(run_dispatch(&mut state, &press, &snap, true, false, false).0);
+        assert_eq!(
+            run_release(&mut state, &UiInputEvent::ModifiersChanged(NO_MODS)),
+            (
+                false,
+                vec![UiAction::Core(CoreCommand::SetPttActive(false))]
+            )
+        );
+
+        // 3. Unrelated KeyUp with dropped Ctrl releases PTT without consuming.
+        assert!(run_dispatch(&mut state, &press, &snap, true, false, false).0);
+        assert_eq!(
+            run_release(&mut state, &ku(KeyCode::A, Some(HotkeyKey::KeyA), NO_MODS)),
+            (
+                false,
+                vec![UiAction::Core(CoreCommand::SetPttActive(false))]
+            )
+        );
+
+        // 4. Focus loss releases PTT.
+        assert!(run_dispatch(&mut state, &press, &snap, true, false, false).0);
+        let mut actions = Vec::new();
+        state.on_focus_lost(&mut actions);
+        assert_eq!(
+            actions,
+            vec![UiAction::Core(CoreCommand::SetPttActive(false))]
+        );
+
+        // 5. Mouse5 press (even in text input) + release lifecycle.
+        let mouse_snap = snap_with(
+            Some(GlobalHotkeysConfig {
+                push_to_talk: Some(hk(HotkeyKey::Mouse5, false, false, false, false)),
+                toggle_mute: None,
+                toggle_deafen: None,
+            }),
+            VoiceMode::PushToTalk { active: false },
+            true,
+        );
+        assert_eq!(
+            run_dispatch(
+                &mut state,
+                &mb(MouseButtonKind::Forward, ElementState::Pressed, NO_MODS),
+                &mouse_snap,
+                true,
+                true,
+                false,
+            ),
+            (true, vec![UiAction::Core(CoreCommand::SetPttActive(true))])
+        );
+        assert_eq!(
+            run_release(
+                &mut state,
+                &mb(MouseButtonKind::Forward, ElementState::Released, NO_MODS)
+            ),
+            (true, vec![UiAction::Core(CoreCommand::SetPttActive(false))])
+        );
+    }
+
+    #[test]
+    fn modifiers_matching_priority_global_anti_double_and_guards() {
+        let cfg = GlobalHotkeysConfig {
+            push_to_talk: Some(hk(HotkeyKey::KeyV, false, false, false, false)),
+            toggle_mute: Some(hk(HotkeyKey::KeyV, true, false, false, false)),
+            toggle_deafen: Some(hk(HotkeyKey::KeyC, true, false, true, false)),
+        };
+        let mut snap = snap_with(Some(cfg), VoiceMode::PushToTalk { active: false }, true);
+        let mut state = InFocusHotkeysState::default();
+
+        // Exact ToggleMute (Ctrl+V) wins over subset PushToTalk (V).
+        assert_eq!(
+            run_dispatch(
+                &mut state,
+                &kd(
+                    KeyCode::V,
+                    Some(HotkeyKey::KeyV),
+                    mods(true, false, false, false)
+                ),
+                &snap,
+                true,
+                false,
+                false,
+            ),
+            (true, vec![UiAction::Core(CoreCommand::SetMuted(true))])
+        );
+
+        // Subset match for PTT: Shift+V activates PTT (V).
+        assert_eq!(
+            run_dispatch(
+                &mut state,
+                &kd(
+                    KeyCode::V,
+                    Some(HotkeyKey::KeyV),
+                    mods(false, false, true, false)
+                ),
+                &snap,
+                true,
+                false,
+                false,
+            ),
+            (true, vec![UiAction::Core(CoreCommand::SetPttActive(true))])
+        );
+        state.clear_all();
+
+        // Exact match for ToggleDeafen: Ctrl+C misses, Ctrl+Shift+C fires.
+        assert_eq!(
+            run_dispatch(
+                &mut state,
+                &kd(
+                    KeyCode::C,
+                    Some(HotkeyKey::KeyC),
+                    mods(true, false, false, false)
+                ),
+                &snap,
+                true,
+                false,
+                false,
+            ),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            run_dispatch(
+                &mut state,
+                &kd(
+                    KeyCode::C,
+                    Some(HotkeyKey::KeyC),
+                    mods(true, false, true, false)
+                ),
+                &snap,
+                true,
+                false,
+                false,
+            ),
+            (true, vec![UiAction::Core(CoreCommand::SetDeafened(true))])
+        );
+        state.clear_all();
+
+        // Global backend anti-double suppresses bound actions only.
+        snap.global_hotkey_status = GlobalHotkeyBackendStatus::Active {
+            backend: "test".to_string(),
+            bound_actions: vec![GlobalHotkeyAction::PushToTalk],
+        };
+        let bare_v = kd(KeyCode::V, Some(HotkeyKey::KeyV), NO_MODS);
+        assert_eq!(
+            run_dispatch(&mut state, &bare_v, &snap, true, false, false),
+            (false, Vec::new())
+        );
+
+        // Unfocused window, open modal, VAD mode, or no active call suppress PTT.
+        snap.global_hotkey_status = GlobalHotkeyBackendStatus::Unavailable;
+        assert_eq!(
+            run_dispatch(&mut state, &bare_v, &snap, false, false, false),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            run_dispatch(&mut state, &bare_v, &snap, true, false, true),
+            (false, Vec::new())
+        );
+        snap.settings.voice_mode = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        assert_eq!(
+            run_dispatch(&mut state, &bare_v, &snap, true, false, false),
+            (false, Vec::new())
+        );
+        snap.settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        snap.active_call = None;
+        assert_eq!(
+            run_dispatch(&mut state, &bare_v, &snap, true, false, false),
+            (false, Vec::new())
+        );
+    }
+
+    #[test]
+    fn legacy_m_fallback_respects_conflicts_and_empty_or_invalid_bindings() {
+        for raw in ["", "NotARealKeyName"] {
+            let settings = ClientSettingsView {
+                hotkeys: None,
+                ptt_key: raw.to_string(),
+                ..ClientSettingsView::default()
+            };
+            assert_eq!(effective_hotkeys(&settings).push_to_talk, None);
+            assert_eq!(ptt_binding_label(&settings), "Не назначено");
+        }
+
+        let bare_m = kd(KeyCode::M, Some(HotkeyKey::KeyM), NO_MODS);
+        let snap = snap_with(
+            Some(GlobalHotkeysConfig {
+                push_to_talk: None,
+                toggle_mute: None,
+                toggle_deafen: None,
+            }),
+            VoiceMode::PushToTalk { active: false },
+            false,
+        );
+        let mut state = InFocusHotkeysState::default();
+        assert_eq!(
+            run_dispatch(&mut state, &bare_m, &snap, true, false, false),
+            (true, vec![UiAction::Core(CoreCommand::SetMuted(true))])
+        );
+
+        // When bare M is bound to ToggleDeafen, legacy M fallback must NOT shadow it.
+        let snap_conflict = snap_with(
+            Some(GlobalHotkeysConfig {
+                push_to_talk: None,
+                toggle_mute: None,
+                toggle_deafen: Some(hk(HotkeyKey::KeyM, false, false, false, false)),
+            }),
+            VoiceMode::PushToTalk { active: false },
+            false,
+        );
+        state.clear_all();
+        assert_eq!(
+            run_dispatch(&mut state, &bare_m, &snap_conflict, true, false, false),
+            (true, vec![UiAction::Core(CoreCommand::SetDeafened(true))])
+        );
+    }
+
+    #[test]
+    fn capture_validation_duplicate_detection_and_ptt_key_sync() {
+        assert_eq!(
+            binding_from_capture_event(&kd(KeyCode::Escape, None, NO_MODS)),
+            None
+        );
+        assert_eq!(
+            binding_from_capture_event(&kd(KeyCode::Other(999), None, NO_MODS)),
+            None
+        );
+        assert_eq!(
+            binding_from_capture_event(&mb(MouseButtonKind::Left, ElementState::Pressed, NO_MODS)),
+            None
+        );
+        assert_eq!(
+            binding_from_capture_event(&kd(
+                KeyCode::Other(42),
+                Some(HotkeyKey::F2),
+                mods(true, false, false, false),
+            )),
+            Some(hk(HotkeyKey::F2, true, false, false, false))
+        );
+        assert_eq!(
+            binding_from_capture_event(&mb(
+                MouseButtonKind::Back,
+                ElementState::Pressed,
+                mods(false, true, false, false),
+            )),
+            Some(hk(HotkeyKey::Mouse4, false, true, false, false))
+        );
+
+        let v_binding = hk(HotkeyKey::KeyV, false, false, false, false);
+        let cfg = GlobalHotkeysConfig {
+            push_to_talk: Some(v_binding.clone()),
+            toggle_mute: Some(hk(HotkeyKey::KeyM, true, false, false, false)),
+            toggle_deafen: None,
+        };
+        assert_eq!(
+            find_duplicate_action(&cfg, GlobalHotkeyAction::ToggleDeafen, &v_binding),
+            Some(GlobalHotkeyAction::PushToTalk)
+        );
+        assert_eq!(
+            find_duplicate_action(&cfg, GlobalHotkeyAction::PushToTalk, &v_binding),
+            None
+        );
+
+        let snap = snap_with(Some(cfg), VoiceMode::PushToTalk { active: false }, false);
+        let mut modal = SettingsModalState::new();
+        let mut actions = Vec::new();
+        modal.start_hotkey_capture(GlobalHotkeyAction::ToggleDeafen, &mut actions);
+        modal.start_hotkey_capture(GlobalHotkeyAction::ToggleDeafen, &mut actions);
+        assert_eq!(actions, vec![UiAction::Core(CoreCommand::ForcePttRelease)]);
+
+        // Duplicate binding warns without emitting settings update.
+        actions.clear();
+        assert!(modal.handle_hotkey_capture_event(
+            &kd(KeyCode::V, Some(HotkeyKey::KeyV), NO_MODS),
+            &snap,
+            &mut actions
+        ));
+        assert!(actions.is_empty());
+        assert!(modal.hotkey_duplicate_warning.is_some());
+        assert_eq!(modal.capturing_hotkey, None);
+
+        // Escape cancels capture and clears warning.
+        modal.start_hotkey_capture(GlobalHotkeyAction::PushToTalk, &mut actions);
+        actions.clear();
+        assert!(modal.handle_hotkey_capture_event(
+            &kd(KeyCode::Escape, None, NO_MODS),
+            &snap,
+            &mut actions
+        ));
+        assert_eq!(modal.capturing_hotkey, None);
+        assert!(modal.hotkey_duplicate_warning.is_none());
+
+        // Unknown key is consumed without ending capture or updating settings.
+        modal.start_hotkey_capture(GlobalHotkeyAction::PushToTalk, &mut actions);
+        actions.clear();
+        assert!(modal.handle_hotkey_capture_event(
+            &kd(KeyCode::Other(777), None, NO_MODS),
+            &snap,
+            &mut actions
+        ));
+        assert_eq!(modal.capturing_hotkey, Some(GlobalHotkeyAction::PushToTalk));
+        assert!(actions.is_empty());
+
+        // Valid binding commits and syncs legacy ptt_key; clearing resets ptt_key to "".
+        assert!(modal.handle_hotkey_capture_event(
+            &kd(
+                KeyCode::F1,
+                Some(HotkeyKey::F1),
+                mods(true, false, false, false)
+            ),
+            &snap,
+            &mut actions,
+        ));
+        assert_eq!(modal.capturing_hotkey, None);
+        assert_eq!(actions.len(), 1);
+        let updated = match &actions[0] {
+            UiAction::Core(CoreCommand::UpdateClientSettings(next)) => next.as_ref().clone(),
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        };
+        assert_eq!(updated.ptt_key, "Ctrl+F1");
+        assert_eq!(
+            updated
+                .hotkeys
+                .as_ref()
+                .and_then(|h| h.push_to_talk.clone()),
+            Some(hk(HotkeyKey::F1, true, false, false, false))
+        );
+
+        let cleared = apply_hotkey_change(&updated, GlobalHotkeyAction::PushToTalk, None);
+        assert_eq!(cleared.ptt_key, "");
+        assert_eq!(
+            cleared
+                .hotkeys
+                .as_ref()
+                .and_then(|h| h.push_to_talk.clone()),
+            None
+        );
+    }
+}

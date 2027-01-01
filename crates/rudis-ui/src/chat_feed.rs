@@ -2782,6 +2782,7 @@ impl ChatFeedState {
 
         let mut cursor_y_content = self.y_offsets.get(first_idx).copied().unwrap_or(16.0);
         let mut height_delta = 0.0f32;
+        let mut above_viewport_delta = 0.0f32;
         let mut last_rendered_idx: Option<usize> = None;
         for (idx, msg) in snapshot.messages.iter().enumerate().skip(first_idx) {
             let prev = idx.checked_sub(1).and_then(|i| snapshot.messages.get(i));
@@ -2822,7 +2823,11 @@ impl ChatFeedState {
                         s,
                     )
                 });
-            height_delta += measured_h - prev_h;
+            let msg_delta = measured_h - prev_h;
+            height_delta += msg_delta;
+            if self.y_offsets.get(idx).copied().unwrap_or(cursor_y_content) < scroll_off {
+                above_viewport_delta += msg_delta;
+            }
             cursor_y_content += measured_h;
             self.last_rendered_messages += 1;
             last_rendered_idx = Some(idx);
@@ -2830,9 +2835,21 @@ impl ChatFeedState {
         if let (Some(chat_id), Some(last_idx)) = (snapshot.selected_chat_id, last_rendered_idx) {
             self.enqueue_visible_image_previews(snapshot, chat_id, Some(first_idx..=last_idx));
         }
-        if height_delta.abs() > 0.01 {
-            self.scroll
-                .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
+        let compensate_above = !self.stick_to_bottom && above_viewport_delta.abs() > 0.01;
+        if height_delta.abs() > 0.01 || compensate_above {
+            if compensate_above && above_viewport_delta < 0.0 {
+                self.scroll.shift_offset_dp(above_viewport_delta, s);
+            }
+            if height_delta.abs() > 0.01 {
+                self.scroll
+                    .set_bounds(vp.h, (total_h + height_delta).max(0.0), s);
+            }
+            if compensate_above && above_viewport_delta > 0.0 {
+                self.scroll.shift_offset_dp(above_viewport_delta, s);
+            }
+            if compensate_above {
+                self.needs_extra_frame = true;
+            }
             if self.stick_to_bottom && !snapshot.has_newer_messages && height_delta > 0.01 {
                 let new_max = self.scroll.max_scroll_dp();
                 if !self.scroll.is_animating() && (new_max - scroll_off).abs() > 0.5 {
@@ -4121,6 +4138,178 @@ mod tests {
         assert_eq!(
             feed.active_status_banner(&snapshot),
             Some("Failed to import GIF: payload too large")
+        );
+    }
+
+    #[test]
+    fn prepend_anchor_compensates_measured_height_delta_when_scrolled_up() {
+        let chat_id = Uuid::new_v4();
+        let sender_a = Uuid::new_v4();
+        let sender_b = Uuid::new_v4();
+        let base_time = chrono::Utc::now();
+
+        let make_msg = |seq: i64, sender_id: Uuid, attachments: Vec<AttachmentDto>| MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("message {seq}"),
+            attachments,
+            reactions: Vec::new(),
+            created_at: base_time + chrono::Duration::minutes(seq * 10),
+            edited_at: None,
+            deleted_at: None,
+        };
+        let make_file_att = |idx: usize| AttachmentDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            uploader_id: sender_a,
+            kind: AttachmentKind::File,
+            original_filename: format!("doc_{idx}.pdf"),
+            mime_type: "application/pdf".to_string(),
+            size_bytes: 2048,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: base_time,
+        };
+
+        let initial_messages: Vec<MessageDto> = (10..22)
+            .map(|seq| {
+                let sender = if seq % 2 == 0 { sender_a } else { sender_b };
+                make_msg(seq, sender, Vec::new())
+            })
+            .collect();
+        let anchor_id = initial_messages[0].id;
+
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: initial_messages,
+            ..AppStateSnapshot::default()
+        };
+
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        let mut list = DrawList::new();
+        let mut feed = ChatFeedState::new();
+
+        let render_frame =
+            |feed: &mut ChatFeedState,
+             snapshot: &AppStateSnapshot,
+             list: &mut DrawList,
+             ts: &mut TextSystem,
+             icons: &mut IconRasterizer,
+             avatars: &mut crate::avatar_cache::AvatarTextureCache| {
+                list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+                ts.begin_frame(list);
+                let mut ctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars,
+                };
+                feed.render(&mut ctx, snapshot, area, viewport);
+            };
+
+        // Initial render + scroll near the top of the feed (disengaging stick_to_bottom).
+        feed.sync_from_snapshot(&snapshot);
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        assert!(
+            feed.scroll.max_scroll_dp() > 40.0,
+            "initial feed must be scrollable"
+        );
+
+        feed.stick_to_bottom = false;
+        feed.pending_scroll_to_bottom = false;
+        feed.scroll.jump_to(20.0);
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+
+        let anchor_screen_before = feed.y_offsets[0] - feed.scroll.offset_dp(1.0);
+
+        // Prepend 3 older messages whose actual rendered height (4 file cards each)
+        // significantly exceeds estimate_message_height (which adds file card height once).
+        let mut prepended: Vec<MessageDto> = (7..10)
+            .map(|seq| {
+                let sender = if seq % 2 == 0 { sender_a } else { sender_b };
+                let atts = (0..4).map(make_file_att).collect();
+                make_msg(seq, sender, atts)
+            })
+            .collect();
+        let last_prepended = prepended[2].clone();
+        prepended.extend(snapshot.messages.iter().cloned());
+        snapshot.messages = prepended;
+
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.pending_prepend_anchor, Some(anchor_id));
+
+        // Frame after prepend: estimates shift scroll, then overscan renders and measures
+        // prepended messages above the viewport, triggering above_viewport_delta compensation.
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        assert!(
+            feed.needs_extra_frame,
+            "measuring prepended messages with non-zero height delta must request an extra frame"
+        );
+
+        let width_bucket = (feed.layout.feed_viewport_rect.w / 16.0).round().max(1.0) as u32;
+        let sig = message_height_sig(&last_prepended, false);
+        let measured = feed
+            .cached_heights
+            .get(&(last_prepended.id, width_bucket, false, sig))
+            .copied()
+            .expect("last prepended message must be measured and cached");
+        let estimated = estimate_message_height(&last_prepended, false);
+        assert!(
+            (measured - estimated).abs() > 40.0,
+            "test precondition: measured ({measured}) must diverge from estimate ({estimated})"
+        );
+
+        // Settlement frame: anchor screen position must match pre-prepend position with no jump.
+        feed.needs_extra_frame = false;
+        render_frame(
+            &mut feed,
+            &snapshot,
+            &mut list,
+            &mut ts,
+            &mut icons,
+            &mut avatars,
+        );
+        let anchor_idx = snapshot
+            .messages
+            .iter()
+            .position(|m| m.id == anchor_id)
+            .expect("anchor message must remain in snapshot");
+        let anchor_screen_after = feed.y_offsets[anchor_idx] - feed.scroll.offset_dp(1.0);
+        assert!(
+            (anchor_screen_after - anchor_screen_before).abs() < 1.0,
+            "anchor jumped after prepend height measurement: before={anchor_screen_before}, after={anchor_screen_after}"
         );
     }
 }

@@ -684,6 +684,9 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioInput {
+            device_id: device_id.clone(),
+        })?;
         #[cfg(feature = "local-media")]
         if let Ok(mut guard) = self.mic_test.lock() {
             replace_active_mic_test(
@@ -705,9 +708,6 @@ impl MediaEngine for LiveKitMediaEngine {
                 },
             )?;
         }
-        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioInput {
-            device_id: device_id.clone(),
-        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_in = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
@@ -723,6 +723,9 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioOutput {
+            device_id: device_id.clone(),
+        })?;
         #[cfg(feature = "local-media")]
         if let Ok(mut guard) = self.mic_test.lock() {
             replace_active_mic_test(
@@ -748,9 +751,6 @@ impl MediaEngine for LiveKitMediaEngine {
                 },
             )?;
         }
-        let forwarded = self.forward_to_worker_if_active(&WorkerCommand::SetAudioOutput {
-            device_id: device_id.clone(),
-        })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio_out = device_id.clone();
             if let Some(active) = cfg.active_join.as_mut() {
@@ -969,63 +969,70 @@ impl MediaEngine for LiveKitMediaEngine {
     }
 
     fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
+        self.forward_to_worker(&WorkerCommand::SetMicMuted { muted })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.mic_muted = muted;
         }
-        self.forward_to_worker(&WorkerCommand::SetMicMuted { muted })
+        Ok(())
     }
 
     fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
+        self.forward_to_worker(&WorkerCommand::SetDeafened { deafened })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.deafened = deafened;
             if deafened {
                 cfg.mic_muted = true;
             }
         }
-        self.forward_to_worker(&WorkerCommand::SetDeafened { deafened })
+        Ok(())
     }
 
     fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
         let mode = sanitize_voice_mode(mode);
+        self.forward_to_worker(&WorkerCommand::SetVoiceMode { mode })?;
         if let Ok(mut cfg) = self.config.lock() {
             cfg.voice_mode = mode;
         }
-        self.forward_to_worker(&WorkerCommand::SetVoiceMode { mode })
+        Ok(())
     }
 
     fn set_input_gain(&self, gain: f32) -> Result<(), MediaEngineError> {
         let validated = validate_audio_gain(gain, "input gain")?;
+        self.forward_to_worker(&WorkerCommand::SetInputGain { gain: validated })?;
         self.input_gain
             .store(validated.to_bits(), Ordering::Relaxed);
-        self.forward_to_worker(&WorkerCommand::SetInputGain { gain: validated })
+        Ok(())
     }
 
     fn set_master_output_volume(&self, gain: f32) -> Result<(), MediaEngineError> {
         let validated = validate_audio_gain(gain, "master output volume")?;
+        self.forward_to_worker(&WorkerCommand::SetMasterOutputVolume { gain: validated })?;
         self.master_output_volume
             .store(validated.to_bits(), Ordering::Relaxed);
-        self.forward_to_worker(&WorkerCommand::SetMasterOutputVolume { gain: validated })
+        Ok(())
     }
 
     fn set_ai_noise_suppression(&self, enabled: bool) -> Result<(), MediaEngineError> {
+        self.forward_to_worker(&WorkerCommand::SetAiNoiseSuppression { enabled })?;
         self.ai_noise_suppression.store(enabled, Ordering::Relaxed);
         if let Ok(mut cfg) = self.config.lock()
             && let Some(active) = cfg.active_join.as_mut()
         {
             active.ai_noise_suppression = enabled;
         }
-        self.forward_to_worker(&WorkerCommand::SetAiNoiseSuppression { enabled })
+        Ok(())
     }
 
     fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
         let clamped = clamp_peer_gain(gain);
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.peer_volumes.insert(user_id, clamped);
-        }
         self.forward_to_worker(&WorkerCommand::SetPeerVolume {
             user_id,
             gain: clamped,
-        })
+        })?;
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.peer_volumes.insert(user_id, clamped);
+        }
+        Ok(())
     }
 
     fn set_camera_enabled(
@@ -1153,13 +1160,14 @@ impl MediaEngine for LiveKitMediaEngine {
 
     fn set_screen_share_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
         let clamped = clamp_peer_gain(gain);
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.screen_volumes.insert(user_id, clamped);
-        }
         self.forward_to_worker(&WorkerCommand::SetScreenShareVolume {
             user_id,
             gain: clamped,
-        })
+        })?;
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.screen_volumes.insert(user_id, clamped);
+        }
+        Ok(())
     }
 
     fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
@@ -2242,6 +2250,143 @@ fn main() {
             matches!(err, MediaEngineError::OperationFailed(ref msg) if msg.contains("not alive")),
             "expected OperationFailed(not alive), got {err:?}"
         );
+    }
+
+    #[test]
+    fn dead_worker_setters_preserve_config_and_mic_test_state() {
+        let engine = LiveKitMediaEngine::new();
+        let mut rx = engine.subscribe_events();
+        let peer_id = Uuid::new_v4();
+
+        {
+            let mut cfg = engine.config.lock().expect("config lock");
+            cfg.audio_in = Some("mic-old".to_string());
+            cfg.audio_out = Some("spk-old".to_string());
+            cfg.voice_mode = VoiceMode::Vad {
+                threshold_db: -42.0,
+            };
+            cfg.active_join = Some(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "test-token".to_string(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: Some("mic-old".to_string()),
+                audio_out: Some("spk-old".to_string()),
+                camera: None,
+                ai_noise_suppression: true,
+            });
+        }
+        #[cfg(feature = "local-media")]
+        {
+            *engine.mic_test.lock().expect("mic_test lock") = Some(ActiveMicTest {
+                session: MicTestSession::dormant_for_test(),
+                input_device_id: Some("mic-old".to_string()),
+                output_device_id: Some("spk-old".to_string()),
+                loopback: true,
+            });
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.arg("--list")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut cmd).expect("spawn short-lived child");
+        let stdin = child.take_stdin();
+        let _ = child.wait_timeout(Duration::from_secs(5));
+
+        let session = WorkerSession {
+            child: Arc::new(Mutex::new(child)),
+            stdin,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            stdout_thread: None,
+            shm_thread: None,
+            shm_path: std::env::temp_dir()
+                .join(format!("rudis-rtc-dead-setters-{}.shm", Uuid::new_v4())),
+            shutdown_done: false,
+        };
+        *engine.worker.lock().expect("worker lock") = Some(session);
+
+        let assert_not_alive = |res: Result<(), MediaEngineError>, label: &str| {
+            let err = res.expect_err(label);
+            assert!(
+                matches!(err, MediaEngineError::OperationFailed(ref msg) if msg.contains("not alive")),
+                "{label}: expected OperationFailed(not alive), got {err:?}"
+            );
+        };
+
+        assert_not_alive(
+            engine.set_audio_input(Some("mic-new".to_string())),
+            "set_audio_input on dead worker",
+        );
+        assert_not_alive(
+            engine.set_audio_output(Some("spk-new".to_string())),
+            "set_audio_output on dead worker",
+        );
+        assert_not_alive(engine.set_mic_muted(true), "set_mic_muted on dead worker");
+        assert_not_alive(engine.set_deafened(true), "set_deafened on dead worker");
+        assert_not_alive(
+            engine.set_voice_mode(VoiceMode::PushToTalk { active: true }),
+            "set_voice_mode on dead worker",
+        );
+        assert_not_alive(engine.set_input_gain(1.5), "set_input_gain on dead worker");
+        assert_not_alive(
+            engine.set_master_output_volume(0.5),
+            "set_master_output_volume on dead worker",
+        );
+        assert_not_alive(
+            engine.set_ai_noise_suppression(false),
+            "set_ai_noise_suppression on dead worker",
+        );
+        assert_not_alive(
+            engine.set_peer_volume(peer_id, 0.25),
+            "set_peer_volume on dead worker",
+        );
+        assert_not_alive(
+            engine.set_screen_share_volume(peer_id, 0.25),
+            "set_screen_share_volume on dead worker",
+        );
+
+        {
+            let cfg = engine.config.lock().expect("config lock");
+            assert_eq!(cfg.audio_in.as_deref(), Some("mic-old"));
+            assert_eq!(cfg.audio_out.as_deref(), Some("spk-old"));
+            assert_eq!(
+                cfg.voice_mode,
+                VoiceMode::Vad {
+                    threshold_db: -42.0,
+                }
+            );
+            let active = cfg.active_join.as_ref().expect("active_join intact");
+            assert_eq!(active.audio_in.as_deref(), Some("mic-old"));
+            assert_eq!(active.audio_out.as_deref(), Some("spk-old"));
+            assert!(active.ai_noise_suppression);
+        }
+        assert!(!engine.is_mic_muted());
+        assert!(!engine.is_deafened());
+        assert_eq!(engine.input_gain(), 1.0);
+        assert_eq!(engine.master_output_volume(), 1.0);
+        assert!(engine.ai_noise_suppression.load(Ordering::Relaxed));
+        assert_eq!(engine.peer_volume(peer_id), 1.0);
+        assert_eq!(engine.screen_volume(peer_id), 1.0);
+        assert!(
+            rx.try_recv().is_err(),
+            "dead worker errors must not emit switched or zero-level events"
+        );
+
+        #[cfg(feature = "local-media")]
+        {
+            let guard = engine.mic_test.lock().expect("mic_test lock");
+            let active = guard.as_ref().expect("mic_test must remain active");
+            assert_eq!(active.input_device_id.as_deref(), Some("mic-old"));
+            assert_eq!(active.output_device_id.as_deref(), Some("spk-old"));
+            assert!(active.loopback);
+            assert!(
+                !active.session.is_stopped_for_test(),
+                "dead worker error must not stop or restart active mic test"
+            );
+        }
     }
 
     #[tokio::test]
