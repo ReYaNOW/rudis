@@ -5478,6 +5478,7 @@ dependencies = [
 name = "rudis-headless"
 version = "0.2.1"
 dependencies = [
+ "axum",
  "chrono",
  "libc",
  "png",
@@ -5488,6 +5489,9 @@ dependencies = [
  "rudis-proto",
  "rudis-text",
  "rudis-ui",
+ "serde_json",
+ "sha2",
+ "tokio",
  "uuid",
 ]
 
