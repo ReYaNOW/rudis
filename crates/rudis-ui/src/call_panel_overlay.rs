@@ -3,11 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rudis_core::traits::{UiVideoFrame, VideoSlot, VoiceMode};
+use rudis_core::traits::{UiVideoFrame, VideoColorSpace, VideoSlot, VoiceMode};
 use rudis_core::ui_contract::{
     ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, IncomingCallState,
 };
-use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
+use rudis_draw::{Color, DrawList, Rect, TextureId, YuvColorSpace, YuvImageParams, palette};
 use rudis_proto::CallSummaryDto;
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
@@ -37,7 +37,7 @@ const CALL_VIDEO_TEX_BASE: u32 = 0x5000_0000;
 #[derive(Clone, Debug)]
 pub struct VideoTexturePool {
     next_tex_id: u32,
-    entries: HashMap<VideoSlot, (TextureId, u64)>,
+    entries: HashMap<VideoSlot, (TextureId, u64, bool)>,
 }
 
 impl Default for VideoTexturePool {
@@ -54,31 +54,127 @@ impl VideoTexturePool {
         }
     }
 
-    /// Returns the stable [`TextureId`] for `frame.slot`, uploading pixels only
-    /// when `frame.version` changes.
-    pub fn bind_frame(&mut self, list: &mut DrawList, frame: &UiVideoFrame) -> TextureId {
-        if let Some((tex_id, uploaded_ver)) = self.entries.get_mut(&frame.slot) {
-            if *uploaded_ver != frame.version {
-                list.upload_texture(*tex_id, frame.width, frame.height, &frame.premul_rgba);
-                *uploaded_ver = frame.version;
+    fn slot_texture(&mut self, slot: VideoSlot, version: u64, is_yuv: bool) -> (TextureId, bool) {
+        if let Some((tex_id, uploaded_ver, uploaded_yuv)) = self.entries.get_mut(&slot) {
+            let needs_upload = *uploaded_ver != version || *uploaded_yuv != is_yuv;
+            if needs_upload {
+                *uploaded_ver = version;
+                *uploaded_yuv = is_yuv;
             }
-            return *tex_id;
+            return (*tex_id, needs_upload);
         }
         let tex_id = TextureId(self.next_tex_id);
         self.next_tex_id = self.next_tex_id.saturating_add(1);
-        list.upload_texture(tex_id, frame.width, frame.height, &frame.premul_rgba);
-        self.entries.insert(frame.slot, (tex_id, frame.version));
+        self.entries.insert(slot, (tex_id, version, is_yuv));
+        (tex_id, true)
+    }
+
+    /// Returns the stable [`TextureId`] for `frame.slot`, uploading RGBA pixels
+    /// only when `frame.version` (or format) changes.
+    pub fn bind_frame(&mut self, list: &mut DrawList, frame: &UiVideoFrame) -> TextureId {
+        let (tex_id, upload) = self.slot_texture(frame.slot, frame.version, false);
+        if upload {
+            list.upload_texture(tex_id, frame.width, frame.height, &frame.premul_rgba);
+        }
         tex_id
+    }
+
+    /// Uploads (when version changed) and draws `frame` into `rect`, supporting
+    /// both planar YUV I420 and premultiplied RGBA frames, `cover` cropping,
+    /// `rotation_deg` (`0 | 90 | 180 | 270`), and horizontal `mirror`.
+    pub fn draw_frame(
+        &mut self,
+        list: &mut DrawList,
+        rect: Rect,
+        frame: &UiVideoFrame,
+        cover: bool,
+        radius: f32,
+        alpha: f32,
+    ) {
+        if frame.width == 0 || frame.height == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let rot = match frame.rotation_deg % 360 {
+            90 | 180 | 270 => frame.rotation_deg % 360,
+            _ => 0,
+        };
+        let quarter = matches!(rot, 90 | 270);
+        let angle_rad = (rot as f32).to_radians();
+        let (draw_rect, dst_w, dst_h) = if quarter {
+            let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+            (
+                Rect::new(cx - rect.h * 0.5, cy - rect.w * 0.5, rect.h, rect.w),
+                rect.h,
+                rect.w,
+            )
+        } else {
+            (rect, rect.w, rect.h)
+        };
+        let mut uv = if cover {
+            cover_uv(dst_w, dst_h, frame.width as f32, frame.height as f32)
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        if frame.mirror {
+            uv.swap(usize::from(quarter), if quarter { 3 } else { 2 });
+        }
+
+        if let Some(yuv) = frame.yuv_i420.as_ref() {
+            let (w, h) = (yuv.width as usize, yuv.height as usize);
+            let (cw, ch) = (
+                yuv.width.div_ceil(2) as usize,
+                yuv.height.div_ceil(2) as usize,
+            );
+            let ok = w.checked_mul(h).is_some_and(|n| n > 0 && yuv.y.len() == n)
+                && cw
+                    .checked_mul(ch)
+                    .is_some_and(|n| yuv.u.len() == n && yuv.v.len() == n);
+            if !ok {
+                return;
+            }
+            let (tex_id, upload) = self.slot_texture(frame.slot, frame.version, true);
+            if upload {
+                list.upload_yuv_i420(tex_id, yuv.width, yuv.height, &yuv.y, &yuv.u, &yuv.v);
+            }
+            let color_space = match yuv.color_space {
+                VideoColorSpace::Bt601Limited => YuvColorSpace::Bt601Limited,
+                VideoColorSpace::Bt709Limited => YuvColorSpace::Bt709Limited,
+                VideoColorSpace::Bt601Full => YuvColorSpace::Bt601Full,
+                VideoColorSpace::Bt709Full => YuvColorSpace::Bt709Full,
+            };
+            let params = YuvImageParams {
+                uv,
+                radius,
+                alpha,
+                color_space,
+                angle_rad,
+            };
+            list.yuv_image(draw_rect, tex_id, params);
+        } else {
+            let ok = (frame.width as usize)
+                .checked_mul(frame.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .is_some_and(|n| frame.premul_rgba.len() == n);
+            if !ok {
+                return;
+            }
+            let tex_id = self.bind_frame(list, frame);
+            if rot == 0 {
+                list.image(draw_rect, tex_id, uv, radius, alpha);
+            } else {
+                list.image_rotated(draw_rect, tex_id, uv, radius, alpha, angle_rad);
+            }
+        }
     }
 
     /// Returns the assigned [`TextureId`] for `slot`, if any.
     pub fn texture_id(&self, slot: VideoSlot) -> Option<TextureId> {
-        self.entries.get(&slot).map(|(tid, _)| *tid)
+        self.entries.get(&slot).map(|(tid, _, _)| *tid)
     }
 
     /// Frees GPU textures for any slots not present in `active_slots`.
     pub fn reclaim_inactive(&mut self, list: &mut DrawList, active_slots: &HashSet<VideoSlot>) {
-        self.entries.retain(|slot, (tex_id, _)| {
+        self.entries.retain(|slot, (tex_id, _, _)| {
             if active_slots.contains(slot) {
                 true
             } else {
@@ -90,9 +186,15 @@ impl VideoTexturePool {
 
     /// Frees all GPU textures currently held by the pool.
     pub fn clear_all(&mut self, list: &mut DrawList) {
-        for (_, (tex_id, _)) in self.entries.drain() {
+        for (_, (tex_id, _, _)) in self.entries.drain() {
             list.free_texture(tex_id);
         }
+    }
+
+    /// Drops tracked GPU texture handles without emitting `FreeTexture`
+    /// (for EGL/GL context loss), forcing re-upload even on the same `version`.
+    pub fn reset_gpu(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -129,9 +231,7 @@ pub(super) fn render_participant_tile(
         && frame.width > 0
         && frame.height > 0
     {
-        let tex_id = video_textures.bind_frame(list, frame);
-        let uv = cover_uv(tile.w, tile.h, frame.width as f32, frame.height as f32);
-        list.image(tile, tex_id, uv, 10.0, 1.0);
+        video_textures.draw_frame(list, tile, frame, true, 10.0, 1.0);
         let tag_r = srect(tile.x + 8.0, tile.y + 8.0, 96.0, 20.0, s);
         list.rounded_rect(tag_r, [6.0; 4], Color::hex(0x161820).with_alpha(0.75));
         let res = format!("{}x{}", frame.width, frame.height);
@@ -364,7 +464,7 @@ pub(super) fn render_volume_popover(
     }
 }
 
-fn cover_uv(dst_w: f32, dst_h: f32, src_w: f32, src_h: f32) -> [f32; 4] {
+pub(crate) fn cover_uv(dst_w: f32, dst_h: f32, src_w: f32, src_h: f32) -> [f32; 4] {
     if dst_w <= 0.0 || dst_h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
         return [0.0, 0.0, 1.0, 1.0];
     }
@@ -1256,4 +1356,145 @@ pub(crate) fn call_panel_overlay_cursor(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rudis_core::traits::YuvI420Frame;
+    use rudis_draw::{DrawCmd, QuadKind};
+    use std::f32::consts::{FRAC_PI_2, PI};
+    use std::sync::Arc;
+
+    fn mk_yuv(w: u32, h: u32, rot: u16, mirror: bool) -> UiVideoFrame {
+        let c = w.div_ceil(2) as usize * h.div_ceil(2) as usize;
+        let yuv = YuvI420Frame {
+            width: w,
+            height: h,
+            y: Arc::from(vec![128u8; (w * h) as usize]),
+            u: Arc::from(vec![128u8; c]),
+            v: Arc::from(vec![128u8; c]),
+            color_space: VideoColorSpace::Bt709Full,
+        };
+        UiVideoFrame {
+            yuv_i420: Some(Arc::new(yuv)),
+            premul_rgba: Arc::from([]),
+            ..mk_rgba(1, w, h, rot, mirror)
+        }
+    }
+
+    fn mk_rgba(ver: u64, w: u32, h: u32, rot: u16, mirror: bool) -> UiVideoFrame {
+        UiVideoFrame {
+            slot: VideoSlot::LocalPreview,
+            version: ver,
+            width: w,
+            height: h,
+            premul_rgba: Arc::from(vec![255u8; (w * h * 4) as usize]),
+            yuv_i420: None,
+            rotation_deg: rot,
+            mirror,
+        }
+    }
+
+    fn draw_one(pool: &mut VideoTexturePool, r: Rect, f: &UiVideoFrame, cover: bool) -> DrawList {
+        let mut list = DrawList::new();
+        list.begin(600, 600, 1.0, None);
+        pool.draw_frame(&mut list, r, f, cover, 6.0, 1.0);
+        list
+    }
+
+    #[test]
+    fn test_video_pool_reset_gpu_forces_reupload_on_same_version() {
+        let (mut pool, mut list) = (VideoTexturePool::new(), DrawList::new());
+        let (rgba, mut yuv) = (mk_rgba(7, 4, 4, 0, false), mk_yuv(5, 3, 0, false));
+        (yuv.slot, yuv.version) = (VideoSlot::Remote(Uuid::from_u128(1)), 11);
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (i, reset) in [(0, false), (1, false), (2, true)] {
+            if reset {
+                pool.reset_gpu();
+            }
+            list.begin(200, 200, 1.0, None);
+            pool.draw_frame(&mut list, r, &rgba, true, 0.0, 1.0);
+            pool.draw_frame(&mut list, r, &yuv, true, 0.0, 1.0);
+            let up_r = list
+                .cmds()
+                .iter()
+                .any(|c| matches!(c, DrawCmd::UploadTexture(_)));
+            let up_y = list
+                .cmds()
+                .iter()
+                .any(|c| matches!(c, DrawCmd::UploadYuvI420(_)));
+            let free = list
+                .cmds()
+                .iter()
+                .any(|c| matches!(c, DrawCmd::FreeTexture(_)));
+            assert!(up_r == (i != 1) && up_y == (i != 1) && !free);
+        }
+    }
+
+    #[test]
+    fn test_video_pool_draw_frame_yuv_and_mirror() {
+        let (r, f) = (Rect::new(10.0, 20.0, 100.0, 100.0), mk_yuv(15, 9, 0, true));
+        let list = draw_one(&mut VideoTexturePool::new(), r, &f, true);
+        assert!(
+            list.cmds()
+                .iter()
+                .any(|c| matches!(c, DrawCmd::UploadYuvI420(_)))
+        );
+        let (q, exp) = (list.quads()[0], cover_uv(100.0, 100.0, 15.0, 9.0));
+        assert_eq!(q.kind(), QuadKind::YuvI420);
+        assert_eq!(q.params[7] as u32, YuvColorSpace::Bt709Full as u32);
+        assert!((q.uv[0] - exp[2]).abs() < 1e-5 && (q.uv[2] - exp[0]).abs() < 1e-5);
+        assert!((q.uv[1] - exp[1]).abs() < 1e-5 && (q.uv[3] - exp[3]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_video_pool_draw_frame_rotation_90_270_with_mirror() {
+        let r = Rect::new(20.0, 40.0, 200.0, 100.0);
+        let exp = cover_uv(100.0, 200.0, 640.0, 480.0);
+        for (deg, angle) in [(90u16, FRAC_PI_2), (270u16, 3.0 * FRAC_PI_2)] {
+            let f = mk_yuv(640, 480, deg, true);
+            let q = draw_one(&mut VideoTexturePool::new(), r, &f, true).quads()[0];
+            assert_eq!(q.kind(), QuadKind::YuvI420);
+            assert!((q.rect[0] - 70.0).abs() < 1e-3 && (q.rect[1] + 10.0).abs() < 1e-3);
+            assert!((q.rect[2] - 100.0).abs() < 1e-3 && (q.rect[3] - 200.0).abs() < 1e-3);
+            assert!((q.params[6] - angle).abs() < 1e-5);
+            assert!((q.uv[0] - exp[0]).abs() < 1e-5 && (q.uv[2] - exp[2]).abs() < 1e-5);
+            assert!((q.uv[1] - exp[3]).abs() < 1e-5 && (q.uv[3] - exp[1]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_video_pool_draw_frame_rgba_fallback() {
+        let (mut pool, r) = (VideoTexturePool::new(), Rect::new(0.0, 0.0, 120.0, 80.0));
+        for (f, angle, uv) in [
+            (mk_rgba(1, 16, 16, 0, false), 0.0, [0.0, 0.0, 1.0, 1.0]),
+            (mk_rgba(2, 16, 16, 180, true), PI, [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            let q = draw_one(&mut pool, r, &f, false).quads()[0];
+            assert!(q.kind() == QuadKind::Image && (q.params[6] - angle).abs() < 1e-5);
+            assert_eq!(q.uv, uv);
+        }
+    }
+
+    #[test]
+    fn test_video_pool_draw_frame_invalid_dims_or_buffers_no_panic() {
+        let (mut pool, mut list) = (VideoTexturePool::new(), DrawList::new());
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        list.begin(200, 200, 1.0, None);
+        let mut bad = [
+            mk_rgba(1, 0, 10, 0, false),
+            mk_rgba(2, 4, 4, 0, false),
+            mk_yuv(4, 4, 90, true),
+        ];
+        bad[1].premul_rgba = Arc::from([1u8, 2, 3]);
+        if let Some(y) = bad[2].yuv_i420.as_mut() {
+            Arc::make_mut(y).y = Arc::from(vec![0u8; 8]);
+        }
+        for f in &bad {
+            pool.draw_frame(&mut list, r, f, true, 0.0, 1.0);
+        }
+        assert!(list.quads().is_empty() && list.cmds().is_empty());
+        assert!(pool.texture_id(VideoSlot::LocalPreview).is_none());
+    }
 }
