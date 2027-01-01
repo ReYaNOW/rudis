@@ -46,6 +46,9 @@ pub const MIN_PEER_GAIN: f32 = 0.0;
 pub const MAX_PEER_GAIN: f32 = 2.0;
 
 const SILENCE_DB: f32 = -100.0;
+const DEFAULT_VAD_THRESHOLD_DB: f32 = -42.0;
+const MIN_VAD_THRESHOLD_DB: f32 = -96.0;
+const MAX_VAD_THRESHOLD_DB: f32 = 0.0;
 const SOFT_CLIP_KNEE: f32 = 0.85;
 #[cfg(feature = "local-media")]
 const MIC_TEST_LEVEL_INTERVAL: Duration = Duration::from_millis(45);
@@ -413,6 +416,24 @@ pub struct VoiceGateOutput {
     pub db: f32,
 }
 
+/// Sanitize a [`VoiceMode`] so VAD `threshold_db` is always finite and within
+/// `[-96.0, 0.0]` dBFS (falling back to `-42.0` dBFS for `NaN`/`±Inf`).
+pub(crate) fn sanitize_voice_mode(mode: VoiceMode) -> VoiceMode {
+    match mode {
+        VoiceMode::Vad { threshold_db } => {
+            let sanitized = if threshold_db.is_finite() {
+                threshold_db.clamp(MIN_VAD_THRESHOLD_DB, MAX_VAD_THRESHOLD_DB)
+            } else {
+                DEFAULT_VAD_THRESHOLD_DB
+            };
+            VoiceMode::Vad {
+                threshold_db: sanitized,
+            }
+        }
+        VoiceMode::PushToTalk { active } => VoiceMode::PushToTalk { active },
+    }
+}
+
 /// Local voice activity detection (VAD) and Push-to-Talk (PTT) transmission gate.
 ///
 /// - VAD: opens when RMS dBFS >= `threshold_db`, holds open for [`VAD_HOLD_MS`] (250 ms) after
@@ -431,7 +452,7 @@ impl VoiceGate {
     #[must_use]
     pub fn new(mode: VoiceMode) -> Self {
         Self {
-            mode,
+            mode: sanitize_voice_mode(mode),
             origin: Instant::now(),
             last_active_ms: None,
             was_transmitting: false,
@@ -440,6 +461,7 @@ impl VoiceGate {
     }
 
     pub fn set_mode(&mut self, mode: VoiceMode) {
+        let mode = sanitize_voice_mode(mode);
         if matches!(self.mode, VoiceMode::Vad { .. })
             && matches!(mode, VoiceMode::PushToTalk { .. })
         {
@@ -934,5 +956,90 @@ mod tests {
         assert_eq!(vad.last_active_ms, Some(100));
         assert!(vad.evaluate_at_ms(&silence, 110).transmitting);
         assert!(!vad.take_force_cut());
+    }
+
+    #[test]
+    fn voice_gate_sanitizes_non_finite_and_out_of_range_thresholds() {
+        let silence = vec![0_i16; FRAME_SAMPLES_10MS];
+        let loud = vec![10_000_i16; FRAME_SAMPLES_10MS];
+        let full_scale = vec![i16::MIN; FRAME_SAMPLES_10MS];
+
+        let cases: &[(f32, f32, &[i16])] = &[
+            (f32::NAN, DEFAULT_VAD_THRESHOLD_DB, &loud),
+            (f32::INFINITY, DEFAULT_VAD_THRESHOLD_DB, &loud),
+            (f32::NEG_INFINITY, DEFAULT_VAD_THRESHOLD_DB, &loud),
+            (-200.0, MIN_VAD_THRESHOLD_DB, &loud),
+            (50.0, MAX_VAD_THRESHOLD_DB, &full_scale),
+        ];
+
+        for &(raw_db, expected_db, open_signal) in cases {
+            let mut gate = VoiceGate::new(VoiceMode::Vad {
+                threshold_db: raw_db,
+            });
+            assert_eq!(
+                gate.mode(),
+                VoiceMode::Vad {
+                    threshold_db: expected_db,
+                }
+            );
+            assert!(
+                !gate.evaluate_at_ms(&silence, 0).transmitting,
+                "silence must not open gate for raw threshold {raw_db}"
+            );
+            assert!(
+                gate.evaluate_at_ms(open_signal, 10).transmitting,
+                "loud signal must open gate for raw threshold {raw_db}"
+            );
+            assert!(
+                !gate.evaluate_at_ms(&silence, 10 + VAD_HOLD_MS).transmitting,
+                "gate must close after VAD hold for raw threshold {raw_db}"
+            );
+
+            // Verify set_mode applies the same sanitization after switching from PTT.
+            gate.set_mode(VoiceMode::PushToTalk { active: false });
+            gate.set_mode(VoiceMode::Vad {
+                threshold_db: raw_db,
+            });
+            assert_eq!(
+                gate.mode(),
+                VoiceMode::Vad {
+                    threshold_db: expected_db,
+                }
+            );
+            assert!(!gate.evaluate_at_ms(&silence, 1_000).transmitting);
+            assert!(gate.evaluate_at_ms(open_signal, 1_010).transmitting);
+        }
+    }
+
+    #[test]
+    fn sanitized_voice_mode_serializes_as_valid_ipc_json() {
+        let cases = [
+            (f32::NAN, DEFAULT_VAD_THRESHOLD_DB),
+            (f32::INFINITY, DEFAULT_VAD_THRESHOLD_DB),
+            (f32::NEG_INFINITY, DEFAULT_VAD_THRESHOLD_DB),
+            (-200.0, MIN_VAD_THRESHOLD_DB),
+            (50.0, MAX_VAD_THRESHOLD_DB),
+        ];
+
+        for (raw_db, expected_db) in cases {
+            let mode = sanitize_voice_mode(VoiceMode::Vad {
+                threshold_db: raw_db,
+            });
+            assert_eq!(
+                mode,
+                VoiceMode::Vad {
+                    threshold_db: expected_db,
+                }
+            );
+            let cmd = crate::ipc::WorkerCommand::SetVoiceMode { mode };
+            let encoded = crate::ipc::encode_json_line(&cmd).expect("encode SetVoiceMode");
+            assert!(
+                !encoded.contains("null"),
+                "sanitized SetVoiceMode IPC JSON must not contain null: {encoded}"
+            );
+            let decoded = crate::ipc::decode_json_line::<crate::ipc::WorkerCommand>(&encoded)
+                .expect("decode sanitized SetVoiceMode");
+            assert_eq!(decoded, cmd);
+        }
     }
 }

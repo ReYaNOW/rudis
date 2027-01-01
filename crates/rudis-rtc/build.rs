@@ -82,6 +82,11 @@ fn main() {
         return;
     }
 
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" && std::env::var_os("CARGO_FEATURE_SCREEN_CAPTURE").is_some() {
+        build_linux_pipewire_wrap_shim();
+    }
+
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_arch != "x86_64" && target_arch != "aarch64" {
         println!("cargo:warning=faster-enhancer skipped: unsupported target arch '{target_arch}'");
@@ -89,7 +94,6 @@ fn main() {
     }
 
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target = std::env::var("TARGET").unwrap_or_default();
 
     let msvc_clang = if target_env == "msvc" {
@@ -240,6 +244,38 @@ fn find_gnu_clang() -> Option<PathBuf> {
         return Some(default_llvm);
     }
     None
+}
+
+fn build_linux_pipewire_wrap_shim() {
+    const SHIM_SRC: &str = "src/screen_capture/pipewire_wrap_shim.c";
+    const SHADOWED_PW_SYMBOLS: &[&str] = &[
+        "pw_init",
+        "pw_context_new",
+        "pw_context_destroy",
+        "pw_context_connect_fd",
+        "pw_core_disconnect",
+        "pw_stream_new",
+        "pw_stream_destroy",
+        "pw_stream_connect",
+        "pw_stream_add_listener",
+        "pw_stream_update_params",
+        "pw_stream_dequeue_buffer",
+        "pw_stream_queue_buffer",
+    ];
+
+    println!("cargo:rerun-if-changed={SHIM_SRC}");
+    cc::Build::new()
+        .file(SHIM_SRC)
+        .flag("-std=c11")
+        .flag("-Wall")
+        .flag("-Wextra")
+        .warnings(true)
+        .compile("rudis_pw_wrap_shim");
+
+    println!("cargo:rustc-link-lib=dl");
+    for sym in SHADOWED_PW_SYMBOLS {
+        println!("cargo:rustc-link-arg=-Wl,--wrap={sym}");
+    }
 }
 
 fn emit_rerun_if_changed(vendor: &Path) {

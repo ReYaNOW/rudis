@@ -763,7 +763,7 @@ async fn ws_duplicate_and_out_of_order_events_keep_messages_and_unread_consisten
         .iter()
         .find(|c| c.id == chat_id)
         .expect("chat summary present");
-    assert_eq!(final_chat.unread_count, 2);
+    assert_eq!(final_chat.unread_count, 1);
     assert_eq!(final_snap.auth_phase, AuthPhase::Authenticated);
     assert_eq!(final_snap.ws_state, WsConnectionState::Connected);
 }

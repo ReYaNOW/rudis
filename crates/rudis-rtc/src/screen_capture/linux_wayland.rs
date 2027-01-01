@@ -294,6 +294,7 @@ mod imp {
                     let proxy = match Screencast::new().await {
                         Ok(p) => p,
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast portal unavailable");
                             let _ = init_tx.send(Err(MediaEngineError::Unavailable(format!(
                                 "Wayland ScreenCast portal unavailable: {err}"
                             ))));
@@ -320,12 +321,18 @@ mod imp {
                     {
                         Ok(s) => s,
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast CreateSession failed");
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "ScreenCast CreateSession failed: {err}"
                             ))));
                             return;
                         }
                     };
+                    tracing::info!(
+                        ?avail_sources,
+                        ?avail_cursors,
+                        "Wayland ScreenCast portal session created"
+                    );
 
                     let closed_stream = session.receive_closed().await.ok();
 
@@ -349,11 +356,20 @@ mod imp {
                         let _ = session.close().await;
                         let mapped = match err {
                             ashpd::Error::Response(ResponseError::Cancelled) => {
+                                tracing::info!(
+                                    "Wayland ScreenCast SelectSources cancelled by user"
+                                );
                                 MediaEngineError::OperationFailed(PORTAL_CANCELLED_ERR.to_string())
                             }
-                            other => MediaEngineError::OperationFailed(format!(
-                                "ScreenCast SelectSources failed: {other}"
-                            )),
+                            other => {
+                                tracing::warn!(
+                                    error = %other,
+                                    "Wayland ScreenCast SelectSources failed"
+                                );
+                                MediaEngineError::OperationFailed(format!(
+                                    "ScreenCast SelectSources failed: {other}"
+                                ))
+                            }
                         };
                         let _ = init_tx.send(Err(mapped));
                         return;
@@ -369,6 +385,7 @@ mod imp {
                     let streams = match start_res {
                         Ok(s) => s,
                         Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+                            tracing::info!("Wayland ScreenCast Start cancelled by user");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
                                 PORTAL_CANCELLED_ERR.to_string(),
@@ -376,6 +393,7 @@ mod imp {
                             return;
                         }
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast Start failed");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "ScreenCast Start failed: {err}"
@@ -385,6 +403,7 @@ mod imp {
                     };
 
                     let Some(first_stream) = streams.streams().first() else {
+                        tracing::warn!("Wayland ScreenCast portal returned no PipeWire streams");
                         let _ = session.close().await;
                         let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
                             "ScreenCast portal returned no PipeWire streams".to_string(),
@@ -400,6 +419,7 @@ mod imp {
                     {
                         Ok(fd) => fd,
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland OpenPipeWireRemote failed");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "OpenPipeWireRemote failed: {err}"
@@ -407,6 +427,11 @@ mod imp {
                             return;
                         }
                     };
+                    tracing::info!(
+                        node_id,
+                        pipewire_serial = ?pipewire_serial,
+                        "Wayland ScreenCast portal opened PipeWire remote"
+                    );
 
                     let (close_tx, close_rx) = oneshot::channel::<()>();
                     if init_tx
@@ -423,6 +448,7 @@ mod imp {
                         tokio::select! {
                             _ = close_rx => {}
                             _ = closed_stream.next() => {
+                                tracing::info!("Wayland ScreenCast portal session closed by compositor");
                                 video_state.mark_closed("Демонстрация экрана остановлена порталом".to_string());
                                 if let Ok(guard) = pw_quit_tx.lock()
                                     && let Some(tx) = guard.as_ref()
@@ -638,11 +664,17 @@ mod imp {
         let handle = thread::Builder::new()
             .name("rudis-wayland-pipewire".to_string())
             .spawn(move || {
+                tracing::info!(
+                    node_id,
+                    pipewire_serial = ?pipewire_serial,
+                    "initializing PipeWire capture thread"
+                );
                 pw::init();
 
                 let mainloop = match pw::main_loop::MainLoopBox::new(None) {
                     Ok(ml) => ml,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire MainLoopBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire MainLoopBox::new failed: {err}"
                         ))));
@@ -652,6 +684,7 @@ mod imp {
                 let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
                     Ok(ctx) => ctx,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire ContextBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire ContextBox::new failed: {err}"
                         ))));
@@ -661,6 +694,7 @@ mod imp {
                 let core = match context.connect_fd(pw_fd, None) {
                     Ok(core) => core,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire Context::connect_fd failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire Context::connect_fd failed: {err}"
                         ))));
@@ -682,6 +716,7 @@ mod imp {
                 {
                     Ok(s) => s,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire StreamBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire StreamBox::new failed: {err}"
                         ))));
@@ -724,7 +759,11 @@ mod imp {
                     .add_local_listener_with_user_data(process_state)
                     .state_changed(move |_stream, _data, old, new| {
                         match new {
+                            pw::stream::StreamState::Streaming => {
+                                tracing::info!("PipeWire screen capture stream is streaming");
+                            }
                             pw::stream::StreamState::Error(msg) => {
+                                tracing::warn!(error = %msg, "PipeWire stream entered error state");
                                 vs_state.mark_closed(format!("PipeWire stream error: {msg}"));
                                 // SAFETY: `ml_ptr_state` is alive on this thread.
                                 unsafe {
@@ -738,6 +777,7 @@ mod imp {
                                         | pw::stream::StreamState::Paused
                                 ) =>
                             {
+                                tracing::info!(?old, "PipeWire screen capture stream disconnected");
                                 vs_state
                                     .mark_closed("Поток демонстрации экрана закрыт".to_string());
                                 // SAFETY: `ml_ptr_state` is alive on this thread.
@@ -917,12 +957,18 @@ mod imp {
                     pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
                     &mut params,
                 ) {
+                    tracing::warn!(error = %err, "PipeWire stream.connect failed");
                     let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                         "PipeWire stream.connect failed: {err}"
                     ))));
                     return;
                 }
 
+                tracing::info!(
+                    node_id,
+                    pipewire_serial = ?pipewire_serial,
+                    "PipeWire screen capture stream connected"
+                );
                 let _ = ready_tx.send(Ok(()));
                 if !video_state.stopped.load(Ordering::Acquire) {
                     mainloop.run();
@@ -962,6 +1008,11 @@ mod imp {
                     config.source_id
                 )));
             }
+            tracing::info!(
+                source_kind = ?config.source_kind,
+                resolution = ?config.resolution,
+                "opening Wayland screen capture session"
+            );
             let (max_w, max_h) = target_bounding_box(config.resolution);
             let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
             let pw_quit_tx = Arc::new(Mutex::new(None));
@@ -981,6 +1032,7 @@ mod imp {
             ) {
                 Ok(h) => h,
                 Err(err) => {
+                    tracing::warn!(error = %err, "Wayland PipeWire thread failed to start");
                     let _ = portal.close_tx.send(());
                     let _ = portal.portal_thread.join();
                     return Err(err);
