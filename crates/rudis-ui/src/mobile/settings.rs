@@ -16,7 +16,7 @@ use rudis_core::ui_contract::{
 };
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::UserKind;
-use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 
 use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
 use crate::call_context_menu::local_rtt_ms;
@@ -24,6 +24,7 @@ use crate::settings_modal::validate_guest_upgrade;
 use crate::widgets::{rect_contains, round_px, snap_rect};
 
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
+use super::icons::{draw_icon, draw_logout_icon};
 use super::ime::{
     AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
 };
@@ -119,6 +120,7 @@ enum SettingsHitAction {
 pub(crate) struct SettingsRenderArgs<'a> {
     pub list: &'a mut DrawList,
     pub text: &'a mut TextSystem,
+    pub icons: &'a mut IconRasterizer,
     pub avatars: &'a mut AvatarTextureCache,
     pub snapshot: &'a AppStateSnapshot,
     pub ime_texts: &'a HashMap<ImeFieldId, String>,
@@ -571,14 +573,14 @@ impl MobileSettingsScreen {
         );
         args.list
             .rounded_rect(edit_badge, [10.0; 4], palette::ACCENT);
-        draw_centered_text(
+        draw_icon(
             args.list,
             args.text,
+            args.icons,
+            Icon::Edit,
             edit_badge,
-            "✎",
-            10.5,
+            12.0,
             palette::TEXT,
-            s,
         );
         self.layout.avatar_rect = av;
         self.hits
@@ -1084,12 +1086,10 @@ impl MobileSettingsScreen {
             TextStyle::sans_bold(14.5, palette::ERROR),
             s,
         );
-        draw_centered_text(
+        draw_logout_icon(
             args.list,
-            args.text,
             Rect::new(r1.right() - 40.0, r1.y, 28.0, r1.h),
-            "→]",
-            14.0,
+            16.0,
             palette::ERROR,
             s,
         );

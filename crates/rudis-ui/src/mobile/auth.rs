@@ -680,6 +680,7 @@ impl MobileAuthScreen {
                 placeholder: "https://rudis.example.com",
                 masked: false,
                 focused: bctx.focused_field == Some(ImeFieldId::AuthServerUrl),
+                right_inset: 0.0,
                 scale: bctx.s,
             },
         );
@@ -789,6 +790,7 @@ impl MobileAuthScreen {
                     placeholder: "Как к вам обращаться",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthDisplayName),
+                    right_inset: 0.0,
                     scale: s,
                 },
             );
@@ -810,6 +812,7 @@ impl MobileAuthScreen {
                     placeholder: "Ваш логин",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthUsername),
+                    right_inset: 0.0,
                     scale: s,
                 },
             );
@@ -829,16 +832,17 @@ impl MobileAuthScreen {
                     placeholder: "Пароль",
                     masked: !self.password_visible,
                     focused: focused_field == Some(ImeFieldId::AuthPassword),
+                    right_inset: 78.0,
                     scale: s,
                 },
             );
             self.layout.password_rect = Some(pass_rect);
             self.hits.push((NODE_FIELD_PASSWORD, pass_rect));
 
-            let eye_w = 40.0;
+            let eye_w = 76.0;
             let eye_rect = snap_rect(
                 Rect::new(
-                    (pass_rect.right() - eye_w).max(pass_rect.x),
+                    (pass_rect.right() - eye_w - 4.0).max(pass_rect.x),
                     pass_rect.y,
                     eye_w,
                     pass_rect.h,
@@ -854,7 +858,7 @@ impl MobileAuthScreen {
                 } else {
                     "Показать"
                 },
-                TextStyle::sans(10.0, palette::TEXT_MUTED),
+                TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
             );
             eye.layout(text, eye_rect.w, s);
             let ex = round_px(
@@ -882,6 +886,7 @@ impl MobileAuthScreen {
                     placeholder: "Например, HOME-2026",
                     masked: false,
                     focused: focused_field == Some(ImeFieldId::AuthInviteCode),
+                    right_inset: 0.0,
                     scale: s,
                 },
             );
@@ -1044,6 +1049,7 @@ struct FieldDrawArgs<'a> {
     placeholder: &'a str,
     masked: bool,
     focused: bool,
+    right_inset: f32,
     scale: f32,
 }
 
@@ -1080,8 +1086,8 @@ fn draw_labeled_field(list: &mut DrawList, text: &mut TextSystem, args: FieldDra
         palette::TEXT
     };
     let mut val = Paragraph::new(Wrap::Words);
-    val.push(&display_text, TextStyle::sans(14.5, text_color));
-    val.layout(text, (box_rect.w - 24.0).max(40.0), s);
+    val.push(&display_text, TextStyle::sans(14.5, text_color).ellipsis());
+    val.layout(text, (box_rect.w - 24.0 - args.right_inset).max(40.0), s);
     let vx = round_px(box_rect.x + 12.0, s) / s;
     let vy = round_px(
         box_rect.y + ((box_rect.h - val.height_dp()) * 0.5).max(0.0),

@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, ChatSummaryView, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
 use rudis_proto::{CallKind, CallParticipantDto, CallStatus, CallSummaryDto, ChatKind};
-use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::avatar_cache::{
@@ -33,6 +33,7 @@ use crate::sidebar_voice::{
 use crate::widgets::{rect_contains, round_px, snap_rect};
 
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
+use super::icons::draw_icon;
 use super::ime::{
     AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
 };
@@ -180,6 +181,7 @@ impl NewChatSheetState {
 pub struct ChatsRenderArgs<'a> {
     pub list: &'a mut DrawList,
     pub text: &'a mut TextSystem,
+    pub icons: &'a mut IconRasterizer,
     pub avatars: &'a mut AvatarTextureCache,
     pub snapshot: &'a AppStateSnapshot,
     pub stack: &'a ScreenStack,
@@ -193,6 +195,7 @@ pub struct ChatsRenderArgs<'a> {
 struct DrawEnv<'a> {
     list: &'a mut DrawList,
     text: &'a mut TextSystem,
+    icons: &'a mut IconRasterizer,
     avatars: &'a mut AvatarTextureCache,
     snapshot: &'a AppStateSnapshot,
     s: f32,
@@ -214,10 +217,14 @@ impl DrawEnv<'_> {
 
     fn line(&mut self, x: f32, y: f32, w: f32, msg: &str, style: TextStyle) {
         let mut p = Paragraph::new(Wrap::Words);
-        p.push(msg, style);
+        p.push(msg, style.ellipsis());
         p.layout(self.text, w.max(1.0), self.s);
         let (rx, ry) = (round_px(x, self.s) / self.s, round_px(y, self.s) / self.s);
         self.text.draw_paragraph(self.list, &p, rx, ry);
+    }
+
+    fn icon(&mut self, r: Rect, icon: Icon, size_dp: f32, color: Color) {
+        draw_icon(self.list, self.text, self.icons, icon, r, size_dp, color);
     }
 
     fn vline(&mut self, r: Rect, msg: &str, style: TextStyle) -> f32 {
@@ -541,6 +548,7 @@ impl MobileChatsScreen {
         let mut env = DrawEnv {
             list: args.list,
             text: args.text,
+            icons: args.icons,
             avatars: args.avatars,
             snapshot: args.snapshot,
             s,
@@ -623,12 +631,21 @@ impl MobileChatsScreen {
         if self.search_open {
             env.fill(srch_r, 10.0, palette::ACCENT);
         }
-        env.centered(srch_r, "⌕", TextStyle::sans(17.0, palette::TEXT_SECONDARY));
+        env.icon(
+            srch_r,
+            Icon::Search,
+            18.0,
+            if self.search_open {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        );
         self.hits
             .push((NODE_HEADER_SEARCH, srch_r, ChatsHitAction::ToggleSearch));
 
         env.fill(add_r, 10.0, palette::BTN_NEUTRAL);
-        env.centered(add_r, "+", TextStyle::sans_bold(20.0, palette::TEXT));
+        env.icon(add_r, Icon::Plus, 18.0, palette::TEXT);
         self.hits
             .push((NODE_HEADER_ADD, add_r, ChatsHitAction::OpenNewChatSheet));
 
@@ -697,13 +714,14 @@ impl MobileChatsScreen {
                 palette::BTN_NEUTRAL
             },
         );
-        env.centered(
+        env.icon(
             mute_r,
-            if muted { "×" } else { "●" },
-            TextStyle::sans_bold(13.0, if muted { palette::ERROR } else { palette::TEXT }),
+            if muted { Icon::MicOff } else { Icon::Mic },
+            15.0,
+            if muted { palette::ERROR } else { palette::TEXT },
         );
         env.fill(leave_r, 8.0, palette::ERROR);
-        env.centered(leave_r, "✕", TextStyle::sans_bold(14.0, palette::TEXT));
+        env.icon(leave_r, Icon::PhoneOff, 15.0, palette::TEXT);
 
         self.layout.active_call_banner_rect = Some(rect);
         self.layout.active_call_banner_text = Some(label);
@@ -878,7 +896,7 @@ impl MobileChatsScreen {
                     chat.last_message_preview
                         .as_deref()
                         .unwrap_or("Нет сообщений"),
-                    36,
+                    64,
                 ),
                 palette::TEXT_MUTED,
             )
@@ -1044,15 +1062,15 @@ impl MobileChatsScreen {
         } else {
             palette::TEXT_MUTED
         };
-        let glyph = if part.muted {
-            "×"
+        let icon = if part.muted {
+            Icon::MicOff
         } else if part.camera_on {
-            "◉"
+            Icon::Video
         } else {
-            "●"
+            Icon::Mic
         };
         let ir = env.r(row.right() - 24.0, row.y + 4.0, 20.0, 22.0);
-        env.centered(ir, glyph, TextStyle::sans_bold(11.0, col));
+        env.icon(ir, icon, 14.0, col);
         sharing
     }
 
@@ -1146,7 +1164,7 @@ impl MobileChatsScreen {
                 tx,
                 b.y + 36.0,
                 tw,
-                &truncate_chars(prev, 36),
+                &truncate_chars(prev, 64),
                 TextStyle::sans(13.0, palette::TEXT_MUTED),
             );
             env.time_and_unread(chat, row);

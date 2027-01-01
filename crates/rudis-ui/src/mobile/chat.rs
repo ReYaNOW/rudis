@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_proto::ChatKind;
-use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::avatar_cache::{
@@ -25,6 +25,7 @@ use crate::avatar_cache::{
 use crate::widgets::{rect_contains, round_px, snap_rect};
 
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
+use super::icons::draw_icon;
 use super::ime::{
     AutofillHint, COMPOSER_MAX_HEIGHT_DP, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec,
     ImeInputType, ImeLayer,
@@ -166,6 +167,7 @@ pub struct ChatTapOutcome {
 pub(crate) struct ChatRenderArgs<'a> {
     pub list: &'a mut DrawList,
     pub text: &'a mut TextSystem,
+    pub icons: &'a mut IconRasterizer,
     pub avatars: &'a mut AvatarTextureCache,
     pub images: &'a mut ImageTextureCache,
     pub snapshot: &'a AppStateSnapshot,
@@ -759,16 +761,40 @@ impl MobileChatScreen {
         );
 
         let back_r = snap_rect(Rect::new(8.0, rect.y + 6.0, 44.0, 44.0), s);
-        draw_centered_text(list, ts, back_r, "←", 20.0, palette::TEXT, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Back,
+            back_r,
+            20.0,
+            palette::TEXT,
+        );
         self.hits.push((NODE_BACK, back_r, ChatHitAction::Back));
 
         let menu_r = snap_rect(Rect::new(rect.w - 48.0, rect.y + 6.0, 44.0, 44.0), s);
-        draw_centered_text(list, ts, menu_r, "⋮", 20.0, palette::TEXT, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::More,
+            menu_r,
+            20.0,
+            palette::TEXT,
+        );
         self.hits
             .push((NODE_MENU, menu_r, ChatHitAction::OpenMenuSheet));
 
         let call_r = snap_rect(Rect::new(menu_r.x - 46.0, rect.y + 6.0, 44.0, 44.0), s);
-        draw_centered_text(list, ts, call_r, "☎", 17.0, palette::TEXT, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Phone,
+            call_r,
+            19.0,
+            palette::TEXT,
+        );
         self.hits
             .push((NODE_CALL, call_r, ChatHitAction::StartCall));
 
@@ -870,7 +896,15 @@ impl MobileChatScreen {
         list.rounded_rect(bar, [1.5; 4], palette::ACCENT);
 
         let close_r = snap_rect(Rect::new(rect.w - 44.0, rect.y, 44.0, rect.h), s);
-        draw_centered_text(list, ts, close_r, "×", 18.0, palette::TEXT_SECONDARY, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Close,
+            close_r,
+            16.0,
+            palette::TEXT_SECONDARY,
+        );
         self.hits
             .push((NODE_REPLY_CLOSE, close_r, ChatHitAction::DismissReply));
 
@@ -923,7 +957,15 @@ impl MobileChatScreen {
         let btn_y = (rect.bottom() - 8.0 - COMPOSER_MIN_HEIGHT_DP).round();
         let attach_r = snap_rect(Rect::new(10.0, btn_y, 44.0, COMPOSER_MIN_HEIGHT_DP), s);
         list.rounded_rect(attach_r, [12.0; 4], palette::BTN_NEUTRAL);
-        draw_centered_text(list, ts, attach_r, "+", 20.0, palette::TEXT, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Plus,
+            attach_r,
+            20.0,
+            palette::TEXT,
+        );
         self.hits
             .push((NODE_ATTACH, attach_r, ChatHitAction::OpenAttach));
 
@@ -937,7 +979,15 @@ impl MobileChatScreen {
             palette::ACCENT
         };
         list.rounded_rect(send_r, [12.0; 4], send_bg);
-        draw_centered_text(list, ts, send_r, "➤", 16.0, palette::TEXT, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Send,
+            send_r,
+            19.0,
+            palette::TEXT,
+        );
         self.hits
             .push((NODE_SEND, send_r, ChatHitAction::SendMessage));
 
@@ -959,7 +1009,15 @@ impl MobileChatScreen {
             Rect::new(input_r.right() - 40.0, btn_y + 4.0, 36.0, 36.0),
             s,
         );
-        draw_centered_text(list, ts, picker_r, "☺", 18.0, palette::TEXT_SECONDARY, s);
+        draw_icon(
+            list,
+            ts,
+            args.icons,
+            Icon::Smile,
+            picker_r,
+            19.0,
+            palette::TEXT_SECONDARY,
+        );
         self.hits
             .push((NODE_PICKER_TOGGLE, picker_r, ChatHitAction::TogglePicker));
 

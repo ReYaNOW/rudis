@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{TimeZone, Utc};
+use chrono::{Duration, Utc};
 use rudis_core::traits::{UiVideoFrame, VideoSlot};
 use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, CallParticipantView};
 use rudis_draw::{DrawList, TextureIds};
@@ -84,10 +84,9 @@ fn new_headless_text_system() -> TextSystem {
 
 fn attach_live_call_state(base: &AppStateSnapshot) -> AppStateSnapshot {
     let mut snap = base.clone();
-    let started_at = Utc
-        .with_ymd_and_hms(2027, 1, 1, 18, 30, 0)
-        .single()
-        .unwrap_or_else(Utc::now);
+    let started_at = Utc::now() - Duration::seconds(42);
+    snap.connection_quality.rtt_ms = Some(24);
+    snap.call_pipeline_telemetry.network_rtt_ms = Some(24);
     snap.active_call = Some(ActiveCallState {
         call_id: GROUP_CALL_ID,
         chat_id: GROUP_CHAT_ID,
@@ -335,14 +334,23 @@ fn render_scene_call_landscape(
         bottom_px: 24,
         ime_px: 0,
     });
-    let _ = env.render_frame(&mut ui, &snaps.live_call, &[], 90_000_000)?;
+    let mut landscape_snap = snaps.live_call.clone();
+    if let Some(call) = landscape_snap.active_call.as_mut()
+        && let Some(oleg) = call
+            .participants
+            .iter_mut()
+            .find(|p| p.user_id == OLEG_USER_ID)
+    {
+        oleg.screen_sharing = true;
+    }
+    let _ = env.render_frame(&mut ui, &landscape_snap, &[], 90_000_000)?;
     ui.stack_mut().push_screen(ScreenId::Call);
     ui.set_fullscreen_live(true);
     let frames = vec![
-        sample_i420_video_frame(VideoSlot::Remote(OLEG_USER_ID), 9, 1280, 720),
+        sample_i420_video_frame(VideoSlot::RemoteScreen(OLEG_USER_ID), 9, 1280, 720),
         sample_i420_video_frame(VideoSlot::LocalPreview, 9, 320, 180),
     ];
-    let (rgba, out) = env.render_frame(&mut ui, &snaps.live_call, &frames, 100_000_000)?;
+    let (rgba, out) = env.render_frame(&mut ui, &landscape_snap, &frames, 100_000_000)?;
     if out.orientation != MobileOrientation::LandscapeAllowed {
         return Err(format!(
             "expected LandscapeAllowed in mobile-call-landscape, got {:?}",
@@ -381,60 +389,73 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
     const FIXED_VIDEO_VERSION: u64 = 42;
     let frames = live_call_video_frames(FIXED_VIDEO_VERSION);
 
-    let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
-    let mut ui = MobileUi::new();
-    ui.on_insets(DEFAULT_INSETS);
+    // Retry once if the wall clock crossed a 1-second boundary between before_call and after_call
+    // so the elapsed call timer (`MM:SS`) stays identical across the GpuLost pixel comparison.
+    let mut last_err = None;
+    for _ in 0..2 {
+        let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
+        let mut ui = MobileUi::new();
+        ui.on_insets(DEFAULT_INSETS);
 
-    // Phase 1: Render Chat (text + emoji + avatar + photo attachment) and Call
-    // (text + emoji + avatar + I420 video slot) on the first EGL context.
-    let _ = env.render_frame(&mut ui, &snaps.chat_media, &[], 130_000_000)?;
-    ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
-    let (before_chat, _) = env.render_frame(&mut ui, &snaps.chat_media, &[], 140_000_000)?;
-    if ui.images().is_empty() {
-        return Err(
-            "expected photo attachment uploaded to ImageTextureCache before GpuLost".to_owned(),
-        );
+        let sec_before = Utc::now().timestamp();
+        // Phase 1: Render Chat (text + emoji + avatar + photo attachment) and Call
+        // (text + emoji + avatar + I420 video slot) on the first EGL context.
+        let _ = env.render_frame(&mut ui, &snaps.chat_media, &[], 130_000_000)?;
+        ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
+        let (before_chat, _) = env.render_frame(&mut ui, &snaps.chat_media, &[], 140_000_000)?;
+        if ui.images().is_empty() {
+            return Err(
+                "expected photo attachment uploaded to ImageTextureCache before GpuLost".to_owned(),
+            );
+        }
+        ui.stack_mut().push_screen(ScreenId::Call);
+        let (before_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
+
+        // Phase 2: Destroy HeadlessGl + GlExecutor (via resize), then reset all GPU caches cleanly.
+        env.renderer
+            .resize(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
+        ui.on_gpu_lost(&mut env.text, &mut env.avatars, &mut env.videos);
+        if !ui.images().is_empty() || ui.images().pending_free_count() != 0 {
+            return Err(format!(
+                "ImageTextureCache not cleanly reset on GpuLost: len={} pending_frees={}",
+                ui.images().len(),
+                ui.images().pending_free_count()
+            ));
+        }
+
+        // Phase 3: Re-render the exact same Call (unchanged frame.version == 42) and Chat screens.
+        let (after_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
+        let sec_after = Utc::now().timestamp();
+        if before_call != after_call {
+            if sec_before != sec_after {
+                last_err =
+                    Some("wall clock crossed second boundary during GpuLost check".to_owned());
+                continue;
+            }
+            let diff_px = count_differing_pixels(&before_call, &after_call);
+            return Err(format!(
+                "GpuLost call recovery mismatch: {diff_px} differing pixels with unchanged frame.version={FIXED_VIDEO_VERSION}"
+            ));
+        }
+
+        let _ = ui.stack_mut().pop_screen();
+        let (after_chat, _) = env.render_frame(&mut ui, &snaps.chat_media, &[], 140_000_000)?;
+        if before_chat != after_chat {
+            let diff_px = count_differing_pixels(&before_chat, &after_chat);
+            return Err(format!(
+                "GpuLost chat recovery mismatch (text/emoji/avatar/photo): {diff_px} differing pixels"
+            ));
+        }
+
+        return Ok(RenderedMobileScene {
+            scene_name: "mobile-gpu-lost",
+            filename: "mobile_gpu_lost.png",
+            width: MOBILE_PORTRAIT_WIDTH,
+            height: MOBILE_PORTRAIT_HEIGHT,
+            rgba: after_call,
+        });
     }
-    ui.stack_mut().push_screen(ScreenId::Call);
-    let (before_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
-
-    // Phase 2: Destroy HeadlessGl + GlExecutor (via resize), then reset all GPU caches cleanly.
-    env.renderer
-        .resize(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
-    ui.on_gpu_lost(&mut env.text, &mut env.avatars, &mut env.videos);
-    if !ui.images().is_empty() || ui.images().pending_free_count() != 0 {
-        return Err(format!(
-            "ImageTextureCache not cleanly reset on GpuLost: len={} pending_frees={}",
-            ui.images().len(),
-            ui.images().pending_free_count()
-        ));
-    }
-
-    // Phase 3: Re-render the exact same Call (unchanged frame.version == 42) and Chat screens.
-    let (after_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
-    if before_call != after_call {
-        let diff_px = count_differing_pixels(&before_call, &after_call);
-        return Err(format!(
-            "GpuLost call recovery mismatch: {diff_px} differing pixels with unchanged frame.version={FIXED_VIDEO_VERSION}"
-        ));
-    }
-
-    let _ = ui.stack_mut().pop_screen();
-    let (after_chat, _) = env.render_frame(&mut ui, &snaps.chat_media, &[], 140_000_000)?;
-    if before_chat != after_chat {
-        let diff_px = count_differing_pixels(&before_chat, &after_chat);
-        return Err(format!(
-            "GpuLost chat recovery mismatch (text/emoji/avatar/photo): {diff_px} differing pixels"
-        ));
-    }
-
-    Ok(RenderedMobileScene {
-        scene_name: "mobile-gpu-lost",
-        filename: "mobile_gpu_lost.png",
-        width: MOBILE_PORTRAIT_WIDTH,
-        height: MOBILE_PORTRAIT_HEIGHT,
-        rgba: after_call,
-    })
+    Err(last_err.unwrap_or_else(|| "GpuLost recovery failed".to_owned()))
 }
 
 fn count_differing_pixels(a: &[u8], b: &[u8]) -> usize {

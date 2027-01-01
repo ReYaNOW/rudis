@@ -14,6 +14,7 @@ pub mod call;
 pub mod chat;
 pub mod chats;
 pub mod gesture;
+pub(crate) mod icons;
 pub mod ime;
 pub mod media_viewer;
 pub mod picker;
@@ -26,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use rudis_core::traits::UiVideoFrame;
 use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase, CoreCommand};
 use rudis_draw::{DrawList, TextureId};
-use rudis_text::TextSystem;
+use rudis_text::{IconRasterizer, TextSystem};
 use uuid::Uuid;
 
 use crate::avatar_cache::AvatarTextureCache;
@@ -313,6 +314,7 @@ pub struct MobileUi {
     scroller: OverScroller,
     pinch_zoom: PinchZoomState,
     images: ImageTextureCache,
+    icons: IconRasterizer,
     auth: MobileAuthScreen,
     chats: MobileChatsScreen,
     chat: MobileChatScreen,
@@ -350,6 +352,7 @@ impl MobileUi {
             scroller: OverScroller::new(2.0),
             pinch_zoom: PinchZoomState::default(),
             images: ImageTextureCache::new(),
+            icons: IconRasterizer::new(2.0),
             auth: MobileAuthScreen::new(),
             chats: MobileChatsScreen::new(),
             chat: MobileChatScreen::new(),
@@ -655,6 +658,7 @@ impl MobileUi {
         self.last_frame_time_nanos = ctx.frame_time_nanos;
         self.recognizer.set_scale(scale);
         self.scroller.set_scale(scale);
+        self.icons.set_scale(scale);
 
         self.sync_auth_root(ctx.snapshot.auth_phase);
         self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
@@ -1243,6 +1247,7 @@ impl MobileUi {
                 self.chats.render(chats::ChatsRenderArgs {
                     list: ctx.list,
                     text: ctx.text,
+                    icons: &mut self.icons,
                     avatars: ctx.avatars,
                     snapshot: ctx.snapshot,
                     stack: &self.stack,
@@ -1274,6 +1279,7 @@ impl MobileUi {
                 let chat_cmds = self.chat.render(chat::ChatRenderArgs {
                     list: ctx.list,
                     text: ctx.text,
+                    icons: &mut self.icons,
                     avatars: ctx.avatars,
                     images: &mut self.images,
                     snapshot: ctx.snapshot,
@@ -1308,6 +1314,7 @@ impl MobileUi {
                 self.call.render(call::CallRenderArgs {
                     list: ctx.list,
                     text: ctx.text,
+                    icons: &mut self.icons,
                     avatars: ctx.avatars,
                     videos: ctx.videos,
                     snapshot: ctx.snapshot,
@@ -1323,6 +1330,7 @@ impl MobileUi {
                 self.settings.render(settings::SettingsRenderArgs {
                     list: ctx.list,
                     text: ctx.text,
+                    icons: &mut self.icons,
                     avatars: ctx.avatars,
                     snapshot: ctx.snapshot,
                     ime_texts: &self.ime_texts,

@@ -17,7 +17,7 @@ use chrono::Utc;
 use rudis_core::traits::{DeviceId, MediaDevice, UiVideoFrame, VideoSlot};
 use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, CoreCommand};
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
+use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
 use crate::avatar_cache::{
@@ -30,6 +30,7 @@ use crate::widgets::{rect_contains, round_px, snap_rect};
 use super::gesture::{
     GestureDrag, GestureNodeId, GestureTarget, PinchZoomState, safe_mobile_scale,
 };
+use super::icons::{draw_chat_bubble_icon, draw_expand_icon, draw_icon, draw_more_horiz_icon};
 use super::stack::{BottomSheetKind, OverlayKind, ScreenId, ScreenStack};
 use super::{MobileInsets, ShellEffect};
 
@@ -149,6 +150,7 @@ struct CachedCallContext {
 pub(crate) struct CallRenderArgs<'a> {
     pub list: &'a mut DrawList,
     pub text: &'a mut TextSystem,
+    pub icons: &'a mut IconRasterizer,
     pub avatars: &'a mut AvatarTextureCache,
     pub videos: &'a mut VideoTexturePool,
     pub snapshot: &'a AppStateSnapshot,
@@ -466,27 +468,35 @@ impl MobileCallScreen {
         }
 
         let bar_y = (top_dp + 10.0).round();
-        let pill_rect = snap_rect(Rect::new(16.0, bar_y, (vw - 80.0).max(120.0), 36.0), s);
+        let max_pill_w = (vw - 80.0).max(88.0);
+        let mut pill_para = Paragraph::new(Wrap::Words);
+        pill_para.push(&title, TextStyle::sans_bold(13.5, palette::TEXT).ellipsis());
+        pill_para.layout(args.text, (max_pill_w - 28.0).max(40.0), s);
+        let pill_w = (pill_para.max_line_width_px() / s + 28.0)
+            .clamp(88.0, max_pill_w)
+            .round();
+        let pill_rect = snap_rect(Rect::new(16.0, bar_y, pill_w, 36.0), s);
         args.list
             .rounded_rect(pill_rect, [18.0; 4], palette::BG_PANEL.with_alpha(0.88));
-        draw_left_text(
-            args.list,
-            args.text,
-            Rect::new(
-                pill_rect.x + 12.0,
-                pill_rect.y,
-                (pill_rect.w - 24.0).max(40.0),
-                pill_rect.h,
-            ),
-            &title,
-            TextStyle::sans_bold(13.5, palette::TEXT),
+        let ptx = round_px(pill_rect.x + 14.0, s) / s;
+        let pty = round_px(
+            pill_rect.y + ((pill_rect.h - pill_para.height_px() as f32 / s) * 0.5).max(0.0),
             s,
-        );
+        ) / s;
+        args.text.draw_paragraph(args.list, &pill_para, ptx, pty);
 
         let exit_rect = snap_rect(Rect::new((vw - 56.0).max(16.0), bar_y, 40.0, 40.0), s);
         args.list
             .rounded_rect(exit_rect, [20.0; 4], palette::BTN_NEUTRAL);
-        draw_centered_text(args.list, args.text, exit_rect, "×", 20.0, palette::TEXT, s);
+        draw_icon(
+            args.list,
+            args.text,
+            args.icons,
+            Icon::Close,
+            exit_rect,
+            18.0,
+            palette::TEXT,
+        );
         self.layout.fullscreen_exit_rect = Some(exit_rect);
         self.hits.push((
             NODE_CALL_FULLSCREEN_EXIT,
@@ -551,7 +561,15 @@ impl MobileCallScreen {
         let y = (top_dp + 8.0).round();
         let h = 48.0;
         let back_rect = snap_rect(Rect::new(12.0, y + 4.0, 40.0, 40.0), s);
-        draw_centered_text(args.list, args.text, back_rect, "↓", 18.0, palette::TEXT, s);
+        draw_icon(
+            args.list,
+            args.text,
+            args.icons,
+            Icon::Chevd,
+            back_rect,
+            20.0,
+            palette::TEXT,
+        );
         self.layout.back_rect = back_rect;
         self.hits
             .push((NODE_CALL_BACK, back_rect, CallHitAction::Back));
@@ -563,18 +581,18 @@ impl MobileCallScreen {
             palette::BG_PANEL
         };
         args.list.rounded_rect(cam_rect, [12.0; 4], cam_bg);
-        draw_centered_text(
+        draw_icon(
             args.list,
             args.text,
+            args.icons,
+            Icon::Refresh,
             cam_rect,
-            "↻",
-            17.0,
+            18.0,
             if self.cached.camera_on {
                 palette::TEXT
             } else {
                 palette::TEXT_MUTED
             },
-            s,
         );
         self.layout.camera_switch_rect = cam_rect;
         self.hits
@@ -586,14 +604,14 @@ impl MobileCallScreen {
         );
         args.list
             .rounded_rect(audio_rect, [12.0; 4], palette::BTN_NEUTRAL);
-        draw_centered_text(
+        draw_icon(
             args.list,
             args.text,
+            args.icons,
+            Icon::Volume,
             audio_rect,
-            "🔊",
-            15.0,
+            18.0,
             palette::TEXT,
-            s,
         );
         self.layout.audio_output_rect = audio_rect;
         self.hits.push((
@@ -684,7 +702,7 @@ impl MobileCallScreen {
         let expand = snap_rect(Rect::new(rect.right() - 42.0, rect.y + 10.0, 32.0, 32.0), s);
         args.list
             .rounded_rect(expand, [8.0; 4], palette::CODE_BG.with_alpha(0.82));
-        draw_centered_text(args.list, args.text, expand, "⛶", 14.0, palette::TEXT, s);
+        draw_expand_icon(args.list, expand, 15.0, palette::TEXT, s);
 
         self.layout.live_label = Some(label);
         self.layout.live_card_rect = Some(rect);
@@ -809,6 +827,7 @@ impl MobileCallScreen {
             draw_tile_footer(
                 args.list,
                 args.text,
+                args.icons,
                 TileFooterSpec {
                     tile: rect,
                     name,
@@ -851,33 +870,59 @@ impl MobileCallScreen {
             .and_then(|cid| args.snapshot.chats.iter().find(|c| c.id == cid))
             .map_or(0, |c| c.unread_count);
 
+        enum DockIcon {
+            Shared(Icon),
+            ChatBubble,
+            MoreHoriz,
+        }
+
         let has_chat = self.cached.chat_id.is_some();
         let buttons = [
             (
                 NODE_CALL_DOCK_MIC,
-                if self.cached.muted { "🔇" } else { "🎙" },
+                DockIcon::Shared(if self.cached.muted {
+                    Icon::MicOff
+                } else {
+                    Icon::Mic
+                }),
                 if self.cached.muted {
                     palette::ERROR.with_alpha(0.25)
                 } else {
                     palette::BTN_NEUTRAL
                 },
-                palette::TEXT,
+                if self.cached.muted {
+                    palette::ERROR
+                } else {
+                    palette::TEXT
+                },
                 Some(CallHitAction::ToggleMic),
             ),
             (
                 NODE_CALL_DOCK_DEAFEN,
-                "🎧",
+                DockIcon::Shared(if self.cached.deafened {
+                    Icon::HeadphonesOff
+                } else {
+                    Icon::Headphones
+                }),
                 if self.cached.deafened {
                     palette::ERROR.with_alpha(0.25)
                 } else {
                     palette::BTN_NEUTRAL
                 },
-                palette::TEXT,
+                if self.cached.deafened {
+                    palette::ERROR
+                } else {
+                    palette::TEXT
+                },
                 Some(CallHitAction::ToggleDeafen),
             ),
             (
                 NODE_CALL_DOCK_CAMERA,
-                "📷",
+                DockIcon::Shared(if self.cached.camera_on {
+                    Icon::Video
+                } else {
+                    Icon::VideoOff
+                }),
                 if self.cached.camera_on {
                     palette::ACCENT
                 } else {
@@ -888,7 +933,7 @@ impl MobileCallScreen {
             ),
             (
                 NODE_CALL_DOCK_CHAT,
-                "💬",
+                DockIcon::ChatBubble,
                 if has_chat {
                     palette::BTN_NEUTRAL
                 } else {
@@ -903,21 +948,21 @@ impl MobileCallScreen {
             ),
             (
                 NODE_CALL_DOCK_MORE,
-                "⋯",
+                DockIcon::MoreHoriz,
                 palette::BTN_NEUTRAL,
                 palette::TEXT,
                 Some(CallHitAction::OpenMoreSheet),
             ),
             (
                 NODE_CALL_DOCK_HANGUP,
-                "✕",
+                DockIcon::Shared(Icon::PhoneOff),
                 palette::ERROR,
                 palette::TEXT,
                 Some(CallHitAction::Hangup),
             ),
         ];
 
-        for (i, (node, glyph, bg, fg, action)) in buttons.into_iter().enumerate() {
+        for (i, (node, icon, bg, fg, action)) in buttons.into_iter().enumerate() {
             let r = snap_rect(
                 Rect::new(
                     (start_x + i as f32 * (btn_w + gap)).round(),
@@ -928,7 +973,13 @@ impl MobileCallScreen {
                 s,
             );
             args.list.rounded_rect(r, [14.0; 4], bg);
-            draw_centered_text(args.list, args.text, r, glyph, 17.0, fg, s);
+            match icon {
+                DockIcon::Shared(ic) => {
+                    draw_icon(args.list, args.text, args.icons, ic, r, 20.0, fg)
+                }
+                DockIcon::ChatBubble => draw_chat_bubble_icon(args.list, r, 20.0, fg, s),
+                DockIcon::MoreHoriz => draw_more_horiz_icon(args.list, r, 20.0, fg, s),
+            }
 
             if i == 3 && unread > 0 {
                 let badge = snap_rect(Rect::new(r.right() - 16.0, r.y - 4.0, 20.0, 20.0), s);
@@ -1054,7 +1105,12 @@ struct TileFooterSpec<'a> {
     s: f32,
 }
 
-fn draw_tile_footer(list: &mut DrawList, text: &mut TextSystem, spec: TileFooterSpec<'_>) {
+fn draw_tile_footer(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    icons: &mut IconRasterizer,
+    spec: TileFooterSpec<'_>,
+) {
     let TileFooterSpec {
         tile,
         name,
@@ -1071,18 +1127,18 @@ fn draw_tile_footer(list: &mut DrawList, text: &mut TextSystem, spec: TileFooter
         palette::CODE_BG.with_alpha(0.75)
     };
     list.rounded_rect(mic_r, [6.0; 4], mic_bg);
-    draw_centered_text(
+    draw_icon(
         list,
         text,
+        icons,
+        if muted { Icon::MicOff } else { Icon::Mic },
         mic_r,
-        if muted { "🔇" } else { "🎙" },
-        11.0,
+        13.0,
         if muted {
             palette::ERROR
         } else {
             palette::TEXT_SECONDARY
         },
-        s,
     );
 
     let mut right_edge = mic_r.x - 4.0;
