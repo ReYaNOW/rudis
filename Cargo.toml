@@ -14,6 +14,7 @@ members = [
     "crates/rudis-server",
     "crates/rudis-desktop",
     "crates/rudis-headless",
+    "crates/rudis-android",
 ]
 
 [workspace.package]
@@ -72,6 +73,7 @@ objc2-core-media = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2-screen-capture-kit = "0.3"
+jni = "0.21"
 
 [profile.release]
 opt-level = 3
