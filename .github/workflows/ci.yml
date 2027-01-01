@@ -71,6 +71,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
 
       - name: Cache webrtc-sys-build / LiveKit prebuilt
         uses: actions/cache@v4
@@ -90,7 +92,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Run workspace tests (with Xvfb X11 screen capture)
-        run: xvfb-run -a -s "-screen 0 1280x720x24" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 make test
+        run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 make test
 
       - name: Run server DB integration tests
         run: |
@@ -146,6 +148,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
 
       - name: Cache webrtc-sys-build / LiveKit prebuilt
         uses: actions/cache@v4
