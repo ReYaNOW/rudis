@@ -542,17 +542,12 @@ impl LiveKitMediaEngine {
                 params.audio_in = cfg.audio_in.clone();
                 params.audio_out = cfg.audio_out.clone();
                 params.camera = cfg.camera.clone();
-            }
-            cfg.latest_token = Some(params.token.clone());
-            if params.audio_in.is_some() {
+            } else {
                 cfg.audio_in = params.audio_in.clone();
-            }
-            if params.audio_out.is_some() {
                 cfg.audio_out = params.audio_out.clone();
-            }
-            if params.camera.is_some() {
                 cfg.camera = params.camera.clone();
             }
+            cfg.latest_token = Some(params.token.clone());
             cfg.voice_mode = sanitize_voice_mode(cfg.voice_mode);
             self.ai_noise_suppression
                 .store(params.ai_noise_suppression, Ordering::Relaxed);
@@ -3062,28 +3057,39 @@ fn main() {
         let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
         let user_id = Uuid::new_v4();
 
+        // First call with concrete devices, then leave.
         engine
             .join_room(JoinParams {
                 url: "wss://example.invalid".to_string(),
-                token: "initial-token".to_string(),
+                token: "first-call-token".to_string(),
                 local_user_id: user_id,
                 with_video: false,
-                audio_in: Some("mic-initial".to_string()),
-                audio_out: Some("spk-initial".to_string()),
-                camera: Some("cam-initial".to_string()),
+                audio_in: Some("usb-mic".to_string()),
+                audio_out: Some("usb-spk".to_string()),
+                camera: Some("usb-cam".to_string()),
                 ai_noise_suppression: true,
             })
             .await
-            .expect("join mock worker");
+            .expect("first join mock worker");
+        engine.leave_room().await.expect("leave first call");
 
-        // Switch cached devices to system default (`None`) while `active_join` still holds the
-        // previous concrete device IDs, then force a worker restart via `refresh_token`.
-        {
-            let mut cfg = engine.config.lock().expect("config lock");
-            cfg.audio_in = None;
-            cfg.audio_out = None;
-            cfg.camera = None;
-        }
+        // Second call joins with system default (`None`) devices without manually clearing `cfg`.
+        // `join_room` must clear the stale concrete devices from `cfg` so a subsequent restart
+        // does not resurrect them.
+        engine
+            .join_room(JoinParams {
+                url: "wss://example.invalid".to_string(),
+                token: "second-call-token".to_string(),
+                local_user_id: user_id,
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+                ai_noise_suppression: true,
+            })
+            .await
+            .expect("second join with system default devices");
+
         if let Some(mut session) = engine.worker.lock().expect("worker lock").take() {
             session.shutdown();
         }

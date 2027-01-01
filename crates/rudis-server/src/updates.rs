@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
@@ -23,7 +23,9 @@ use rudis_proto::{
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+#[cfg(test)]
+use tokio::sync::Notify;
+use tokio::sync::{RwLock, watch};
 use tokio_util::io::ReaderStream;
 
 use crate::AppState;
@@ -72,16 +74,109 @@ struct ArtifactCacheKey {
     meta: ManifestMeta,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HashFlightError {
+    Io,
+    TaskFailed,
+}
+
+impl HashFlightError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::Io => AppError::new(
+                ErrorCode::UpdateManifestInvalid,
+                "update artifact is unreadable",
+            ),
+            Self::TaskFailed => AppError::new(
+                ErrorCode::UpdateManifestInvalid,
+                "update artifact integrity check failed",
+            ),
+        }
+    }
+}
+
+type HashFlightResult = Result<String, HashFlightError>;
+type HashFlightRx = watch::Receiver<Option<HashFlightResult>>;
+
+#[derive(Debug, Default)]
+struct ArtifactHashState {
+    hashes: HashMap<ArtifactCacheKey, String>,
+    in_flight: HashMap<ArtifactCacheKey, HashFlightRx>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct HashPauseHook {
+    started_tx: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+impl HashPauseHook {
+    fn notify_started_and_wait(&self) {
+        if let Some(tx) = lock_unpoisoned(&self.started_tx).take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = lock_unpoisoned(&self.release_rx).take() {
+            let _ = rx.recv();
+        }
+    }
+}
+
+struct InFlightGuard {
+    state: Arc<StdMutex<ArtifactHashState>>,
+    key: Option<ArtifactCacheKey>,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.in_flight.remove(&key);
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+async fn wait_for_hash_flight(mut rx: HashFlightRx) -> Result<String, AppError> {
+    loop {
+        if let Some(result) = rx.borrow_and_update().clone() {
+            return result.map_err(HashFlightError::into_app_error);
+        }
+        if rx.changed().await.is_err() {
+            if let Some(result) = rx.borrow().clone() {
+                return result.map_err(HashFlightError::into_app_error);
+            }
+            return Err(HashFlightError::TaskFailed.into_app_error());
+        }
+    }
+}
+
 /// In-memory cache of `manifest.json` keyed by file metadata (`mtime`, `len`, and `(dev, ino)` on Unix),
 /// plus a bounded cache of verified artifact SHA-256 digests keyed by `(path, metadata)` with
-/// per-artifact single-flight deduplication so cold-cache requests hash each file once.
+/// cancel-safe per-artifact single-flight deduplication so cold-cache requests hash each file once.
 #[derive(Debug, Default)]
 pub struct ManifestCache {
     inner: RwLock<Option<Arc<CachedManifest>>>,
-    artifact_hashes: RwLock<HashMap<ArtifactCacheKey, String>>,
-    artifact_hash_locks: StdMutex<HashMap<ArtifactCacheKey, Weak<AsyncMutex<()>>>>,
+    artifact_hashes: Arc<StdMutex<ArtifactHashState>>,
     #[cfg(test)]
-    hash_compute_count: AtomicUsize,
+    hash_compute_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    in_flight_joined: Arc<Notify>,
+    #[cfg(test)]
+    hash_pause_hook: StdMutex<Option<Arc<HashPauseHook>>>,
 }
 
 impl ManifestCache {
@@ -91,32 +186,164 @@ impl ManifestCache {
         Self::default()
     }
 
+    #[cfg(test)]
+    fn set_test_hash_pause(
+        &self,
+        started_tx: tokio::sync::oneshot::Sender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        *lock_unpoisoned(&self.hash_pause_hook) = Some(Arc::new(HashPauseHook {
+            started_tx: StdMutex::new(Some(started_tx)),
+            release_rx: StdMutex::new(Some(release_rx)),
+        }));
+    }
+
     async fn clear(&self) {
         let mut guard = self.inner.write().await;
         *guard = None;
-        let mut hash_guard = self.artifact_hashes.write().await;
-        hash_guard.clear();
+        let mut hash_guard = lock_unpoisoned(&self.artifact_hashes);
+        hash_guard.hashes.clear();
     }
 
-    async fn cached_artifact_hash(&self, key: &ArtifactCacheKey) -> Option<String> {
-        let guard = self.artifact_hashes.read().await;
-        guard.get(key).cloned()
-    }
+    async fn resolve_artifact_hash(
+        &self,
+        file: &File,
+        full_path: &Path,
+        cache_key: ArtifactCacheKey,
+    ) -> Result<String, AppError> {
+        enum FirstLookup {
+            Cached(String),
+            InFlight(HashFlightRx),
+            Miss,
+        }
 
-    fn artifact_hash_lock(&self, key: &ArtifactCacheKey) -> Arc<AsyncMutex<()>> {
-        let mut locks = match self.artifact_hash_locks.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let first = {
+            let state = lock_unpoisoned(&self.artifact_hashes);
+            if let Some(sha) = state.hashes.get(&cache_key) {
+                FirstLookup::Cached(sha.clone())
+            } else if let Some(rx) = state.in_flight.get(&cache_key) {
+                FirstLookup::InFlight(rx.clone())
+            } else {
+                FirstLookup::Miss
+            }
         };
-        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
-            return existing;
+
+        match first {
+            FirstLookup::Cached(sha) => return Ok(sha),
+            FirstLookup::InFlight(rx) => {
+                #[cfg(test)]
+                self.in_flight_joined.notify_one();
+                return wait_for_hash_flight(rx).await;
+            }
+            FirstLookup::Miss => {}
         }
-        if locks.len() >= MAX_CACHED_ARTIFACT_HASHES {
-            locks.retain(|_, weak| weak.strong_count() > 0);
+
+        let hash_file = match file.try_clone().await {
+            Ok(cloned) => cloned,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %full_path.display(),
+                    "failed to clone update artifact file handle"
+                );
+                return Err(HashFlightError::Io.into_app_error());
+            }
+        };
+
+        enum SecondLookup {
+            Cached(String),
+            Joined(HashFlightRx),
+            Started(HashFlightRx),
         }
-        let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(key.clone(), Arc::downgrade(&lock));
-        lock
+
+        let second = {
+            let mut state = lock_unpoisoned(&self.artifact_hashes);
+            if let Some(sha) = state.hashes.get(&cache_key) {
+                SecondLookup::Cached(sha.clone())
+            } else if let Some(existing_rx) = state.in_flight.get(&cache_key) {
+                SecondLookup::Joined(existing_rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.in_flight.insert(cache_key.clone(), rx.clone());
+                drop(state);
+
+                let shared_state = Arc::clone(&self.artifact_hashes);
+                let log_path = full_path.to_path_buf();
+                #[cfg(test)]
+                let hash_compute_count = Arc::clone(&self.hash_compute_count);
+                #[cfg(test)]
+                let pause_hook = lock_unpoisoned(&self.hash_pause_hook).take();
+
+                // Run hashing and cache publication inside a detached background task so
+                // cancelling the initiating HTTP request cannot orphan the blocking work or
+                // force waiting requests to recompute SHA-256.
+                tokio::spawn(async move {
+                    let mut cleanup = InFlightGuard {
+                        state: Arc::clone(&shared_state),
+                        key: Some(cache_key.clone()),
+                    };
+
+                    #[cfg(test)]
+                    hash_compute_count.fetch_add(1, Ordering::SeqCst);
+
+                    let std_file = hash_file.into_std().await;
+                    let hashed = tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if let Some(hook) = pause_hook {
+                            hook.notify_started_and_wait();
+                        }
+                        compute_file_sha256_and_rewind(std_file)
+                    })
+                    .await;
+
+                    let result = match hashed {
+                        Ok(Ok((_rewound_std_file, computed_sha))) => Ok(computed_sha),
+                        Ok(Err(err)) => {
+                            tracing::error!(
+                                error = %err,
+                                path = %log_path.display(),
+                                "failed to hash update artifact"
+                            );
+                            Err(HashFlightError::Io)
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                error = %err,
+                                path = %log_path.display(),
+                                "update artifact hash task failed"
+                            );
+                            Err(HashFlightError::TaskFailed)
+                        }
+                    };
+
+                    {
+                        let mut guard = lock_unpoisoned(&shared_state);
+                        guard.in_flight.remove(&cache_key);
+                        if let Ok(ref computed_sha) = result {
+                            if guard.hashes.len() >= MAX_CACHED_ARTIFACT_HASHES {
+                                guard.hashes.clear();
+                            }
+                            guard.hashes.insert(cache_key, computed_sha.clone());
+                        }
+                        cleanup.disarm();
+                    }
+
+                    tx.send_replace(Some(result));
+                });
+
+                SecondLookup::Started(rx)
+            }
+        };
+
+        match second {
+            SecondLookup::Cached(sha) => Ok(sha),
+            SecondLookup::Joined(rx) => {
+                #[cfg(test)]
+                self.in_flight_joined.notify_one();
+                wait_for_hash_flight(rx).await
+            }
+            SecondLookup::Started(rx) => wait_for_hash_flight(rx).await,
+        }
     }
 
     async fn open_verified_artifact(
@@ -196,59 +423,9 @@ impl ManifestCache {
             path: full_path.clone(),
             meta: file_meta,
         };
-        let (file, actual_sha256) = if let Some(sha) = self.cached_artifact_hash(&cache_key).await {
-            (file, sha)
-        } else {
-            let flight_lock = self.artifact_hash_lock(&cache_key);
-            let _flight_guard = flight_lock.lock().await;
-
-            if let Some(sha) = self.cached_artifact_hash(&cache_key).await {
-                (file, sha)
-            } else {
-                #[cfg(test)]
-                self.hash_compute_count.fetch_add(1, Ordering::SeqCst);
-
-                let std_file = file.into_std().await;
-                let hashed =
-                    tokio::task::spawn_blocking(move || compute_file_sha256_and_rewind(std_file))
-                        .await;
-                let (rewound_std_file, computed_sha) = match hashed {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(err)) => {
-                        tracing::error!(
-                            error = %err,
-                            path = %full_path.display(),
-                            "failed to hash update artifact"
-                        );
-                        return Err(AppError::new(
-                            ErrorCode::UpdateManifestInvalid,
-                            "update artifact is unreadable",
-                        ));
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            error = %err,
-                            path = %full_path.display(),
-                            "update artifact hash task failed"
-                        );
-                        return Err(AppError::new(
-                            ErrorCode::UpdateManifestInvalid,
-                            "update artifact integrity check failed",
-                        ));
-                    }
-                };
-
-                {
-                    let mut guard = self.artifact_hashes.write().await;
-                    if guard.len() >= MAX_CACHED_ARTIFACT_HASHES {
-                        guard.clear();
-                    }
-                    guard.insert(cache_key, computed_sha.clone());
-                }
-
-                (File::from_std(rewound_std_file), computed_sha)
-            }
-        };
+        let actual_sha256 = self
+            .resolve_artifact_hash(&file, &full_path, cache_key)
+            .await?;
 
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
             tracing::error!(
@@ -882,5 +1059,93 @@ mod tests {
             1,
             "cold artifact must be hashed exactly once across parallel requests"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_first_request_completes_single_flight_for_waiting_request() {
+        let dir = std::env::temp_dir().join(format!(
+            "rudis-updates-singleflight-cancel-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp releases dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let filename = "rudis-cancel.zip";
+        let payload = vec![0xA5u8; 512 * 1024];
+        let expected_sha = sha256_hex(&payload);
+        let expected_size = payload.len() as u64;
+        atomic_replace(&dir, filename, &payload);
+
+        let cache = Arc::new(ManifestCache::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        cache.set_test_hash_pause(started_tx, release_rx);
+
+        let req1 = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let dir = dir.clone();
+            let expected_sha = expected_sha.clone();
+            async move {
+                cache
+                    .open_verified_artifact(&dir, filename, &expected_sha, expected_size)
+                    .await
+            }
+        });
+
+        started_rx
+            .await
+            .expect("first request must start cold hash computation");
+
+        let req2 = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let dir = dir.clone();
+            let expected_sha = expected_sha.clone();
+            async move {
+                let mut file = cache
+                    .open_verified_artifact(&dir, filename, &expected_sha, expected_size)
+                    .await
+                    .expect("waiting request must succeed after first request cancels");
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .await
+                    .expect("read verified artifact");
+                bytes
+            }
+        });
+
+        cache.in_flight_joined.notified().await;
+
+        // Cancel the initiating request while hashing is still in progress.
+        req1.abort();
+        let join_err = req1
+            .await
+            .expect_err("first request must finish as cancelled");
+        assert!(join_err.is_cancelled());
+
+        // Allow the single background hash computation to complete.
+        release_tx
+            .send(())
+            .expect("release paused hash computation");
+
+        let bytes = req2.await.expect("join second request");
+        assert_eq!(bytes, payload);
+        assert_eq!(
+            cache.hash_compute_count.load(Ordering::SeqCst),
+            1,
+            "cancelled first request must not trigger a second SHA-256 computation"
+        );
+
+        // Subsequent request must hit the populated digest cache without recomputing.
+        let mut req3_file = cache
+            .open_verified_artifact(&dir, filename, &expected_sha, expected_size)
+            .await
+            .expect("cached request must succeed");
+        let mut req3_bytes = Vec::new();
+        req3_file
+            .read_to_end(&mut req3_bytes)
+            .await
+            .expect("read cached artifact");
+        assert_eq!(req3_bytes, payload);
+        assert_eq!(cache.hash_compute_count.load(Ordering::SeqCst), 1);
     }
 }

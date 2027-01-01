@@ -591,12 +591,12 @@ fn macos_app_bundle_detection_rename_access_quarantine_and_swap() {
     let valid_exe = app_bundle.join("Contents/MacOS/Rudis");
     assert_eq!(
         detect_macos_app_bundle(&valid_exe),
-        Some(app_bundle.clone())
+        Ok(Some(app_bundle.clone()))
     );
 
     let bare_exe = apps_dir.join("Rudis");
     fs::write(&bare_exe, b"bare").expect("write bare exe");
-    assert_eq!(detect_macos_app_bundle(&bare_exe), None);
+    assert_eq!(detect_macos_app_bundle(&bare_exe), Ok(None));
 
     let symlink_plist_app = apps_dir.join("SymlinkPlist.app");
     fs::create_dir_all(symlink_plist_app.join("Contents/MacOS")).expect("create symlink plist app");
@@ -606,10 +606,10 @@ fn macos_app_bundle_detection_rename_access_quarantine_and_swap() {
     )
     .expect("symlink Info.plist");
     fs::write(symlink_plist_app.join("Contents/MacOS/Rudis"), b"bin").expect("write exe");
-    assert_eq!(
+    assert!(matches!(
         detect_macos_app_bundle(&symlink_plist_app.join("Contents/MacOS/Rudis")),
-        None
-    );
+        Err(UpdateError::PermissionDenied(_))
+    ));
 
     // 2. Rename & writability access checks: normal writable, sticky bit (owned), missing/read-only.
     assert_eq!(
@@ -1344,5 +1344,162 @@ fn linux_failed_rollback_preserves_emergency_backup_across_startup_cleanup() {
         fs::read(&emergency_backup)
             .expect("emergency rollback backup must survive run_cleanup_update_in"),
         old_worker
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_updates_fail_closed_on_symlinked_app_bundle_and_executable_paths() {
+    use super::{detect_macos_app_bundle, prepare_linux_update_in, prepare_macos_update_in};
+    use crate::updater::MACHO_CPU_TYPE_ARM64;
+
+    let mut macho_arm64 = vec![0u8; 32];
+    macho_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    macho_arm64[4..8].copy_from_slice(&MACHO_CPU_TYPE_ARM64.to_le_bytes());
+    let mut new_main = macho_arm64.clone();
+    new_main.extend_from_slice(b"new-macos-main");
+    let mut new_worker = macho_arm64;
+    new_worker.extend_from_slice(b"new-macos-worker");
+
+    let dir = TempDir::new();
+    let cache_dir = dir.path().join("cache");
+    let other_dir = dir.path().join("other-dir");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    fs::create_dir_all(&other_dir).expect("create other dir");
+
+    let orig_main = b"other-dir-original-main";
+    let orig_worker = b"other-dir-original-worker";
+    fs::write(other_dir.join("Rudis"), orig_main).expect("write original Rudis");
+    fs::write(other_dir.join("rudis-media-worker"), orig_worker).expect("write original worker");
+
+    let macos_zip = dir.path().join("rudis-macos.zip");
+    write_test_zip(
+        &macos_zip,
+        &[
+            ("Rudis.app/Contents/Info.plist", b"<plist/>"),
+            ("Rudis.app/Contents/MacOS/Rudis", &new_main),
+            ("Rudis.app/Contents/MacOS/rudis-media-worker", &new_worker),
+        ],
+    );
+
+    // 1. Rudis.app/Contents/MacOS -> <other_dir> must fail closed instead of falling back to prepare_linux_update_in.
+    let app_with_linked_macos = dir.path().join("Rudis.app");
+    fs::create_dir_all(app_with_linked_macos.join("Contents")).expect("create Contents dir");
+    fs::write(
+        app_with_linked_macos.join("Contents/Info.plist"),
+        b"<plist/>",
+    )
+    .expect("write Info.plist");
+    std::os::unix::fs::symlink(&other_dir, app_with_linked_macos.join("Contents/MacOS"))
+        .expect("symlink Contents/MacOS to other_dir");
+    let linked_macos_exe = app_with_linked_macos.join("Contents/MacOS/Rudis");
+
+    assert!(matches!(
+        detect_macos_app_bundle(&linked_macos_exe),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+    let err = prepare_macos_update_in(
+        &macos_zip,
+        StagedArtifactKind::ZipArchive,
+        "1.0.0",
+        TargetPlatformOs::MacOsAarch64,
+        &linked_macos_exe,
+        &cache_dir,
+    )
+    .expect_err("symlinked Contents/MacOS must fail closed");
+    assert!(
+        matches!(err, UpdateError::PermissionDenied(_)),
+        "expected PermissionDenied for symlinked Contents/MacOS, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(other_dir.join("Rudis")).expect("read untouched Rudis"),
+        orig_main,
+        "symlink target directory must not be modified by fallback"
+    );
+    assert_eq!(
+        fs::read(other_dir.join("rudis-media-worker")).expect("read untouched worker"),
+        orig_worker,
+        "symlink target worker must not be modified by fallback"
+    );
+
+    // 2. Rudis.app/Contents -> <other_contents> and Linked.app -> <real_app> must also fail closed.
+    let real_contents = dir.path().join("real-contents");
+    fs::create_dir_all(real_contents.join("MacOS")).expect("create real-contents/MacOS");
+    fs::write(real_contents.join("Info.plist"), b"<plist/>").expect("write real Info.plist");
+    fs::write(real_contents.join("MacOS/Rudis"), orig_main).expect("write real Rudis");
+    let app_with_linked_contents = dir.path().join("LinkedContents.app");
+    fs::create_dir_all(&app_with_linked_contents).expect("create LinkedContents.app");
+    std::os::unix::fs::symlink(&real_contents, app_with_linked_contents.join("Contents"))
+        .expect("symlink Contents");
+    assert!(matches!(
+        detect_macos_app_bundle(&app_with_linked_contents.join("Contents/MacOS/Rudis")),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+
+    let real_app = dir.path().join("Real.app");
+    populate_test_macos_bundle(&real_app, orig_main, orig_worker);
+    let linked_app = dir.path().join("Linked.app");
+    std::os::unix::fs::symlink(&real_app, &linked_app).expect("symlink .app");
+    assert!(matches!(
+        detect_macos_app_bundle(&linked_app.join("Contents/MacOS/Rudis")),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+
+    // 3. prepare_linux_update_in and prepare_windows_update_in reject symlinked exe and symlinked parent dir.
+    let linked_parent = dir.path().join("linked-install");
+    std::os::unix::fs::symlink(&other_dir, &linked_parent).expect("symlink parent dir");
+    let exe_via_linked_parent = linked_parent.join("Rudis");
+    assert!(matches!(
+        prepare_linux_update_in(
+            &macos_zip,
+            StagedArtifactKind::ZipArchive,
+            "1.0.0",
+            TargetPlatformOs::LinuxX86_64,
+            &exe_via_linked_parent,
+            &cache_dir,
+        ),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        prepare_windows_update_in(
+            &macos_zip,
+            StagedArtifactKind::ZipArchive,
+            "1.0.0",
+            TargetPlatformOs::WindowsX86_64,
+            &exe_via_linked_parent,
+            &cache_dir,
+        ),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+
+    let real_install = dir.path().join("real-install");
+    fs::create_dir_all(&real_install).expect("create real-install");
+    let linked_exe = real_install.join("rudis-desktop");
+    std::os::unix::fs::symlink(other_dir.join("Rudis"), &linked_exe).expect("symlink exe");
+    assert!(matches!(
+        prepare_linux_update_in(
+            &macos_zip,
+            StagedArtifactKind::ZipArchive,
+            "1.0.0",
+            TargetPlatformOs::LinuxX86_64,
+            &linked_exe,
+            &cache_dir,
+        ),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        prepare_windows_update_in(
+            &macos_zip,
+            StagedArtifactKind::ZipArchive,
+            "1.0.0",
+            TargetPlatformOs::WindowsX86_64,
+            &linked_exe,
+            &cache_dir,
+        ),
+        Err(UpdateError::PermissionDenied(_))
+    ));
+    assert_eq!(
+        fs::read(other_dir.join("Rudis")).expect("read untouched Rudis after direct checks"),
+        orig_main
     );
 }

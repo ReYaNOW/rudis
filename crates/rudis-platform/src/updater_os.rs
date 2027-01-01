@@ -56,18 +56,39 @@ pub fn check_current_install_target() -> UpdateTargetAccess {
                 reason: "Приложение запущено из AppTranslocation. Переместите Rudis.app в папку Программы и запустите снова.".to_string(),
             };
         }
-        if let Some(app_bundle) = detect_macos_app_bundle(&exe) {
-            let Some(parent_dir) = app_bundle.parent() else {
-                return UpdateTargetAccess::Unsupported {
-                    reason: "app bundle has no parent directory".to_string(),
+        match detect_macos_app_bundle(&exe) {
+            Ok(Some(app_bundle)) => {
+                let Some(parent_dir) = app_bundle.parent() else {
+                    return UpdateTargetAccess::Unsupported {
+                        reason: "app bundle has no parent directory".to_string(),
+                    };
                 };
-            };
-            let parent_access = check_install_target_for_dir(parent_dir);
-            if parent_access != UpdateTargetAccess::Writable {
-                return parent_access;
+                if let Err(error) =
+                    ensure_non_symlink_dir(parent_dir, "app bundle parent directory")
+                {
+                    return UpdateTargetAccess::Unsupported {
+                        reason: error.to_string(),
+                    };
+                }
+                let parent_access = check_install_target_for_dir(parent_dir);
+                if parent_access != UpdateTargetAccess::Writable {
+                    return parent_access;
+                }
+                return check_macos_bundle_rename_access(&app_bundle, parent_dir);
             }
-            return check_macos_bundle_rename_access(&app_bundle, parent_dir);
+            Ok(None) => {}
+            Err(error) => {
+                return UpdateTargetAccess::Unsupported {
+                    reason: error.to_string(),
+                };
+            }
         }
+    }
+
+    if let Err(error) = ensure_non_symlink_executable_and_parent(&exe) {
+        return UpdateTargetAccess::Unsupported {
+            reason: error.to_string(),
+        };
     }
 
     let resolved = fs::canonicalize(&exe).unwrap_or(exe);
@@ -79,42 +100,109 @@ pub fn check_current_install_target() -> UpdateTargetAccess {
     check_install_target_for_dir(install_dir)
 }
 
-fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    let macos_dir = exe.parent()?;
+fn detect_macos_app_bundle(exe: &Path) -> Result<Option<PathBuf>, UpdateError> {
+    let Some(macos_dir) = exe.parent() else {
+        return Ok(None);
+    };
     if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
-        return None;
+        return Ok(None);
     }
-    let macos_meta = fs::symlink_metadata(macos_dir).ok()?;
-    if crate::metadata_is_link(&macos_meta) || !macos_meta.is_dir() {
-        return None;
-    }
-    let contents_dir = macos_dir.parent()?;
+    let Some(contents_dir) = macos_dir.parent() else {
+        return Ok(None);
+    };
     if contents_dir.file_name() != Some(OsStr::new("Contents")) {
-        return None;
+        return Ok(None);
     }
-    let contents_meta = fs::symlink_metadata(contents_dir).ok()?;
-    if crate::metadata_is_link(&contents_meta) || !contents_meta.is_dir() {
-        return None;
-    }
-    let info_plist = contents_dir.join("Info.plist");
-    let meta = fs::symlink_metadata(&info_plist).ok()?;
-    if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
-        return None;
-    }
-    let app_bundle = contents_dir.parent()?;
-    let bundle_meta = fs::symlink_metadata(app_bundle).ok()?;
-    if crate::metadata_is_link(&bundle_meta) || !bundle_meta.is_dir() {
-        return None;
-    }
+    let Some(app_bundle) = contents_dir.parent() else {
+        return Ok(None);
+    };
     let is_app = app_bundle
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(".app"));
-    if is_app {
-        Some(app_bundle.to_path_buf())
-    } else {
-        None
+    if !is_app {
+        return Ok(None);
     }
+
+    let check_bundle_dir = |path: &Path, label: &str| -> Result<bool, UpdateError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if crate::metadata_is_link(&meta) {
+                    return Err(UpdateError::PermissionDenied(format!(
+                        "{label} must not be a symlink: {}",
+                        path.display()
+                    )));
+                }
+                Ok(meta.is_dir())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(UpdateError::Io(format!(
+                "failed to inspect {label} {}: {error}",
+                path.display()
+            ))),
+        }
+    };
+
+    if !check_bundle_dir(app_bundle, "app bundle")? {
+        return Ok(None);
+    }
+    if !check_bundle_dir(contents_dir, "app bundle Contents directory")? {
+        return Ok(None);
+    }
+    if !check_bundle_dir(macos_dir, "app bundle Contents/MacOS directory")? {
+        return Ok(None);
+    }
+
+    let info_plist = contents_dir.join("Info.plist");
+    match fs::symlink_metadata(&info_plist) {
+        Ok(meta) => {
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "app bundle Info.plist must not be a symlink: {}",
+                    info_plist.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(UpdateError::Io(format!(
+                "failed to inspect app bundle Info.plist {}: {error}",
+                info_plist.display()
+            )));
+        }
+    }
+
+    match fs::symlink_metadata(exe) {
+        Ok(meta) => {
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "app bundle executable must not be a symlink: {}",
+                    exe.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(UpdateError::Io(format!(
+                "failed to inspect app bundle executable {}: {error}",
+                exe.display()
+            )));
+        }
+    }
+
+    Ok(Some(app_bundle.to_path_buf()))
+}
+
+fn ensure_non_symlink_executable_and_parent(current_exe: &Path) -> Result<&Path, UpdateError> {
+    let parent_dir = current_exe.parent().ok_or_else(|| {
+        UpdateError::UnsupportedInstall("current executable has no parent directory".to_string())
+    })?;
+    ensure_non_symlink_dir(parent_dir, "current executable parent directory")?;
+    ensure_non_symlink_file(current_exe, "current executable")?;
+    Ok(parent_dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -223,6 +311,8 @@ pub fn prepare_linux_update_in(
         ));
     }
 
+    ensure_non_symlink_executable_and_parent(current_exe)?;
+
     // Fix canonical_exe ONCE before any rename (after rename /proc/self/exe becomes "(deleted)").
     let canonical_exe = fs::canonicalize(current_exe)
         .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
@@ -288,14 +378,8 @@ pub fn prepare_windows_update_in(
     current_exe: &Path,
     cache_dir: &Path,
 ) -> Result<PreparedUpdate, UpdateError> {
-    let install_dir = current_exe
-        .parent()
-        .map(crate::canonicalize_or_absolutize)
-        .ok_or_else(|| {
-            UpdateError::UnsupportedInstall(
-                "current executable has no parent directory".to_string(),
-            )
-        })?;
+    let parent_dir = ensure_non_symlink_executable_and_parent(current_exe)?;
+    let install_dir = crate::canonicalize_or_absolutize(parent_dir);
 
     let stage_dir = cache_dir
         .join("updates")
@@ -362,6 +446,7 @@ fn stage_windows_installer(
     install_dir: &Path,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdatePayload, UpdateError> {
+    ensure_non_symlink_executable_and_parent(current_exe)?;
     validate_windows_installer_file(staged_archive, target)?;
     fs::create_dir_all(stage_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let staged_installer = stage_dir.join("rudis-setup.exe");
@@ -418,7 +503,7 @@ pub fn prepare_macos_update_in(
         ));
     }
 
-    if let Some(app_bundle) = detect_macos_app_bundle(current_exe) {
+    if let Some(app_bundle) = detect_macos_app_bundle(current_exe)? {
         if current_exe.to_string_lossy().contains("/AppTranslocation/") {
             return Err(UpdateError::UnsupportedInstall(
                 "Приложение запущено из AppTranslocation. Переместите Rudis.app в папку Программы и запустите снова.".to_string(),
@@ -428,6 +513,7 @@ pub fn prepare_macos_update_in(
         let parent_dir = app_bundle.parent().ok_or_else(|| {
             UpdateError::UnsupportedInstall("app bundle has no parent directory".to_string())
         })?;
+        ensure_non_symlink_dir(parent_dir, "app bundle parent directory")?;
         match check_macos_app_bundle_access(&app_bundle, parent_dir) {
             UpdateTargetAccess::Writable => {}
             UpdateTargetAccess::ReadOnlyRequiresElevation { install_dir } => {

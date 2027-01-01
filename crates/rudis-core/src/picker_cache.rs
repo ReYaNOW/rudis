@@ -40,11 +40,17 @@ impl AccessTick {
     }
 
     fn fetch_next(&self) -> u64 {
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_add(1))
-            })
-            .map_or(u64::MAX, |prev| prev.saturating_add(1))
+        let mut prev = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = prev.saturating_add(1);
+            match self
+                .0
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
 
