@@ -9,6 +9,8 @@ Rudis is a native, cross-platform messenger and voice/video application (Windows
 - **Stage 2 (Screen Share):** screen sharing with game/application audio capture.
 - **Stage 3 (Android):** native Android client sharing the Rust core and OpenGL renderer.
 
+- **End of milestone/goal/release-worthy changes:** when closing a milestone, stage, `Goal-Anchor`, or any user-facing/server change where updating releases or production makes sense, check live GitHub Releases and `homesrv` production state, note if either lags behind `main`, and explicitly offer to deploy `homesrv` and/or cut a new release tag (do not deploy to prod or cut a release without user confirmation).
+
 ## Build, test, and hard gates
 
 - **Never commit red tests or unformatted code to `main`.** Before every commit on `main`, all four hard gates must pass:
