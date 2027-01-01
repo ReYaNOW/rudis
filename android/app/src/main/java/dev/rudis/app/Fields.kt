@@ -8,6 +8,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.text.method.PasswordTransformationMethod
+import android.text.method.SingleLineTransformationMethod
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -445,10 +446,10 @@ internal class Fields(
             }
         }
         view.inputType = type
-        view.transformationMethod = if (inputTypeKey == "password") {
-            PasswordTransformationMethod.getInstance()
-        } else {
-            null
+        view.transformationMethod = when {
+            inputTypeKey == "password" -> PasswordTransformationMethod.getInstance()
+            !multiline -> SingleLineTransformationMethod.getInstance()
+            else -> null
         }
         // Changing inputType to password can reset typeface to monospace; restore Inter.
         view.typeface = regularFont

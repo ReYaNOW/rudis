@@ -892,11 +892,41 @@ fn test_ime_field_to_json_serializes_username_and_visible_password() {
     let bytes = serialize_frame_output(&output, None, None, None, false, true, true);
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
     assert_eq!(json["back_intercept"], serde_json::Value::Bool(true));
+    assert_eq!(json["authenticated"], serde_json::Value::Bool(false));
     let fields = json["ime_fields"].as_array().expect("ime_fields array");
     assert_eq!(fields[0]["input_type"], "username");
     assert_eq!(fields[0]["ime_action"], "next");
     assert_eq!(fields[1]["input_type"], "visible_password");
     assert_eq!(fields[1]["ime_action"], "done");
+
+    let logged_out = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    };
+    let bytes_logged_out =
+        serialize_frame_output(&output, Some(&logged_out), None, None, false, false, false);
+    let json_logged_out: serde_json::Value =
+        serde_json::from_slice(&bytes_logged_out).expect("valid json");
+    assert_eq!(
+        json_logged_out["authenticated"],
+        serde_json::Value::Bool(false)
+    );
+
+    let authenticated = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let bytes_auth = serialize_frame_output(
+        &output,
+        Some(&authenticated),
+        None,
+        None,
+        false,
+        false,
+        false,
+    );
+    let json_auth: serde_json::Value = serde_json::from_slice(&bytes_auth).expect("valid json");
+    assert_eq!(json_auth["authenticated"], serde_json::Value::Bool(true));
 }
 
 type RecordedBatch = (Vec<DrawCmd>, Vec<u8>);

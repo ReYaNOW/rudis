@@ -120,6 +120,7 @@ struct FrameJson<'a> {
     next_frame_ms: Option<u32>,
     orientation: &'static str,
     back_intercept: bool,
+    authenticated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ime_fields: Option<Vec<ImeFieldJson<'a>>>,
     shell_effects: Vec<ShellEffectJson<'a>>,
@@ -213,10 +214,12 @@ pub(crate) fn serialize_frame_output(
     if exit_app {
         shell_effects.push(ShellEffectJson::ExitApp);
     }
+    let authenticated = snapshot.is_some_and(|s| s.auth_phase == AuthPhase::Authenticated);
     let payload = FrameJson {
         next_frame_ms: output.next_frame_ms,
         orientation,
         back_intercept,
+        authenticated,
         ime_fields,
         shell_effects,
     };

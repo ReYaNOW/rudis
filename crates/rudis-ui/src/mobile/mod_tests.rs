@@ -1987,3 +1987,89 @@ fn test_a2_12_compute_next_frame_ms_active_call_tick_on_call_and_chats() {
     let out_settings = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_250_000_000);
     assert_eq!(out_settings.next_frame_ms, None);
 }
+
+#[test]
+fn test_empty_background_tap_clears_ime_focus_on_auth_and_settings() {
+    use crate::auth_screen::AuthTab;
+
+    let mut ui = MobileUi::new();
+    let logged_out = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        ..AppStateSnapshot::default()
+    };
+    ui.auth_mut().set_tab(AuthTab::Login);
+    let _ = render_test_frame(&mut ui, &logged_out, (824, 1830), 2.0, 1_000_000);
+
+    ui.on_field_focus(ImeFieldId::AuthPassword, true);
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthPassword));
+
+    // Tapping the password-visibility toggle must keep focus on AuthPassword.
+    let toggle_rect = ui
+        .auth()
+        .layout()
+        .password_toggle_rect
+        .expect("Login tab must render password toggle");
+    let tx = (toggle_rect.x + toggle_rect.w * 0.5) * 2.0;
+    let ty = (toggle_rect.y + toggle_rect.h * 0.5) * 2.0;
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: tx,
+        y: ty,
+        time_nanos: 10_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: tx,
+        y: ty,
+        time_nanos: 30_000_000,
+    });
+    assert_eq!(ui.ime().focused_field(), Some(ImeFieldId::AuthPassword));
+
+    // Tapping empty background (20.0, 20.0) on Auth clears focus.
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: 20.0,
+        y: 20.0,
+        time_nanos: 50_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: 20.0,
+        y: 20.0,
+        time_nanos: 70_000_000,
+    });
+    assert_eq!(ui.ime().focused_field(), None);
+
+    // Tapping empty background on Settings also clears focus.
+    let authed = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let _ = render_test_frame(&mut ui, &authed, (824, 1830), 2.0, 100_000_000);
+    ui.stack_mut().push_screen(ScreenId::Settings);
+    let _ = render_test_frame(&mut ui, &authed, (824, 1830), 2.0, 110_000_000);
+    ui.on_field_focus(ImeFieldId::SettingsUpgradeUsername, true);
+    assert_eq!(
+        ui.ime().focused_field(),
+        Some(ImeFieldId::SettingsUpgradeUsername)
+    );
+    ui.on_touch(TouchInput {
+        action: TouchAction::Down,
+        pointer_id: 0,
+        x: 780.0,
+        y: 20.0,
+        time_nanos: 120_000_000,
+    });
+    ui.on_touch(TouchInput {
+        action: TouchAction::Up,
+        pointer_id: 0,
+        x: 780.0,
+        y: 20.0,
+        time_nanos: 140_000_000,
+    });
+    assert_eq!(ui.ime().focused_field(), None);
+}

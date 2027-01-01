@@ -67,6 +67,10 @@ pub use stack::{
 };
 pub use window::{WORK_BUDGET_NS, Window, WindowItem};
 
+/// Synthetic tap target for empty-background taps on `Auth` and `Settings`
+/// so `Gesture::Tap` clears active IME focus without disturbing scroll drags.
+const NODE_DISMISS_IME: GestureNodeId = GestureNodeId(90_000);
+
 /// Allowed screen orientation requested from the Android `Activity`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MobileOrientation {
@@ -800,7 +804,13 @@ impl MobileUi {
             };
         }
         match self.stack.current_screen() {
-            ScreenId::Auth => self.auth.hit_test(x, y, self.scale),
+            ScreenId::Auth => {
+                let mut target = self.auth.hit_test(x, y, self.scale);
+                if target.tap.is_none() {
+                    target.tap = Some(NODE_DISMISS_IME);
+                }
+                target
+            }
             ScreenId::Chats => self.chats.hit_test(x, y, self.scale, false),
             ScreenId::Chat(_) => {
                 if self.ime.is_picker_open()
@@ -811,7 +821,13 @@ impl MobileUi {
                 self.chat.hit_test(x, y, self.scale, false)
             }
             ScreenId::Call => self.call.hit_test(x, y, self.scale, false),
-            ScreenId::Settings => self.settings.hit_test(x, y, self.scale),
+            ScreenId::Settings => {
+                let mut target = self.settings.hit_test(x, y, self.scale);
+                if target.tap.is_none() {
+                    target.tap = Some(NODE_DISMISS_IME);
+                }
+                target
+            }
             ScreenId::MediaViewer => {
                 self.media_viewer
                     .hit_test(x, y, self.scale, self.pinch_zoom.scale)
@@ -1023,6 +1039,15 @@ impl MobileUi {
     }
 
     fn handle_tap(&mut self, node_id: GestureNodeId, now_ns: u64) {
+        if node_id == NODE_DISMISS_IME
+            && matches!(
+                self.stack.current_screen(),
+                ScreenId::Auth | ScreenId::Settings
+            )
+        {
+            self.ime.set_focused_field(None);
+            return;
+        }
         if (auth::AUTH_NODE_MIN..=auth::AUTH_NODE_MAX).contains(&node_id.0)
             && self.stack.current_screen() == ScreenId::Auth
         {
