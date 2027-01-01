@@ -1011,7 +1011,7 @@ mod tests {
                 .write(true)
                 .open(dir.join(filename))
                 .expect("open swapped artifact for mtime bump")
-                .set_modified(std::time::SystemTime::now() + Duration::from_secs(2))
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
                 .expect("bump mtime on Windows NTFS");
         }
         let err_after_swap = cache
