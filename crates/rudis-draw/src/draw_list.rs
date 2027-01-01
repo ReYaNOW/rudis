@@ -62,6 +62,16 @@ pub enum YuvColorSpace {
     Bt709Full = 3,
 }
 
+/// Parameters for [`DrawList::yuv_image`].
+#[derive(Debug, Clone, Copy)]
+pub struct YuvImageParams {
+    pub uv: [f32; 4],
+    pub radius: f32,
+    pub alpha: f32,
+    pub color_space: YuvColorSpace,
+    pub angle_rad: f32,
+}
+
 /// Axis of a linear gradient (`Quad::params[7]`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GradientDir {
@@ -392,40 +402,30 @@ impl DrawList {
         self.push(px, uv, color, color, params, tex.0);
     }
 
-    /// Planar YUV/I420 video quad, dp; `uv` in normalized texture coordinates,
-    /// `radius` dp (clamped to half the shorter side), `alpha` multiplies the
-    /// output, `color_space` selects BT.601/BT.709 limited/full, and
-    /// `angle_rad` rotates around the quad centre.
-    #[allow(clippy::too_many_arguments)]
-    pub fn yuv_image(
-        &mut self,
-        rect: Rect,
-        tex: TextureId,
-        uv: [f32; 4],
-        radius: f32,
-        alpha: f32,
-        color_space: YuvColorSpace,
-        angle_rad: f32,
-    ) {
+    /// Planar YUV/I420 video quad, dp; `params.uv` in normalized texture coordinates,
+    /// `params.radius` dp (clamped to half the shorter side), `params.alpha` multiplies
+    /// the output, `params.color_space` selects BT.601/BT.709 limited/full, and
+    /// `params.angle_rad` rotates around the quad centre.
+    pub fn yuv_image(&mut self, rect: Rect, tex: TextureId, params: YuvImageParams) {
         let px = rect.scaled(self.scale).snapped();
-        let radius_px = (radius * self.scale).clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
+        let radius_px = (params.radius * self.scale).clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
         let color = Color {
             r: 1.0,
             g: 1.0,
             b: 1.0,
-            a: alpha.clamp(0.0, 1.0),
+            a: params.alpha.clamp(0.0, 1.0),
         };
-        let params = [
+        let quad_params = [
             QuadKind::YuvI420 as u32 as f32,
             radius_px,
             0.0,
             0.0,
             0.0,
             0.0,
-            angle_rad,
-            color_space as u32 as f32,
+            params.angle_rad,
+            params.color_space as u32 as f32,
         ];
-        self.push(px, uv, color, color, params, tex.0);
+        self.push(px, params.uv, color, color, quad_params, tex.0);
     }
 
     /// Restricts following drawing to `r` (dp) intersected with the current clip.
@@ -1136,11 +1136,13 @@ mod tests {
         l.yuv_image(
             Rect::new(4.0, 5.0, 20.0, 10.0),
             TextureId(2),
-            [0.0, 0.0, 1.0, 1.0],
-            3.0,
-            0.75,
-            YuvColorSpace::Bt709Limited,
-            std::f32::consts::FRAC_PI_2,
+            YuvImageParams {
+                uv: [0.0, 0.0, 1.0, 1.0],
+                radius: 3.0,
+                alpha: 0.75,
+                color_space: YuvColorSpace::Bt709Limited,
+                angle_rad: std::f32::consts::FRAC_PI_2,
+            },
         );
         l.image_rotated(
             Rect::new(4.0, 5.0, 20.0, 10.0),

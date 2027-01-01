@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
-use rudis_draw::{Color, DrawList, Executor, Rect, TextureId, YuvColorSpace};
+use rudis_draw::{Color, DrawList, Executor, Rect, TextureId, YuvColorSpace, YuvImageParams};
 use rudis_headless::egl::HeadlessGl;
 use std::f32::consts::FRAC_PI_2;
 
@@ -95,7 +95,17 @@ fn test_headless_yuv_bt601_and_bt709_colors() {
             let (y, u, v) = solid_i420(16, 16, rgb, cs);
             list.begin(W, H, 1.0, Some(Color::hex(0x202020)));
             list.upload_yuv_i420(tex, 16, 16, &y, &u, &v);
-            list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, 0.0);
+            list.yuv_image(
+                rect,
+                tex,
+                YuvImageParams {
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    radius: 0.0,
+                    alpha: 1.0,
+                    color_space: cs,
+                    angle_rad: 0.0,
+                },
+            );
             exec.execute(&list);
             let frame = exec.read_rgba(W, H);
             let center = pixel_at(&frame, W, 64, 64);
@@ -157,7 +167,17 @@ fn test_headless_yuv_mirror_and_odd_dimensions() {
     // Left and right swap: TL becomes Green, TR becomes Red, BL becomes White, BR becomes Blue.
     list.begin(W, H, 1.0, Some(Color::hex(0x101010)));
     list.upload_yuv_i420(tex, SRC_W, SRC_H, &y_plane, &u_plane, &v_plane);
-    list.yuv_image(rect, tex, [1.0, 0.0, 0.0, 1.0], 0.0, 1.0, cs, 0.0);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [1.0, 0.0, 0.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: 0.0,
+        },
+    );
     exec.execute(&list);
     let frame = exec.read_rgba(W, H);
     assert_rgb_near(pixel_at(&frame, W, 32, 32), [0, 255, 0], 6, "mirror0 TL");
@@ -172,12 +192,32 @@ fn test_headless_yuv_mirror_and_odd_dimensions() {
 
     // 2. Rotated +90° (FRAC_PI_2): first without mirror, then mirrored via [v0, v1] -> [v1, v0].
     list.begin(W, H, 1.0, Some(Color::hex(0x101010)));
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, FRAC_PI_2);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: FRAC_PI_2,
+        },
+    );
     exec.execute(&list);
     let rot90 = exec.read_rgba(W, H);
 
     list.begin(W, H, 1.0, Some(Color::hex(0x101010)));
-    list.yuv_image(rect, tex, [0.0, 1.0, 1.0, 0.0], 0.0, 1.0, cs, FRAC_PI_2);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 1.0, 1.0, 0.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: FRAC_PI_2,
+        },
+    );
     exec.execute(&list);
     let rot90_mirror = exec.read_rgba(W, H);
 
@@ -225,12 +265,32 @@ fn test_headless_yuv_mirror_and_odd_dimensions() {
 
     // 3. Rotated -90° (270°): mirror via [v0, v1] -> [v1, v0] also swaps screen left/right only.
     list.begin(W, H, 1.0, Some(Color::hex(0x101010)));
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, -FRAC_PI_2);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: -FRAC_PI_2,
+        },
+    );
     exec.execute(&list);
     let rot270 = exec.read_rgba(W, H);
 
     list.begin(W, H, 1.0, Some(Color::hex(0x101010)));
-    list.yuv_image(rect, tex, [0.0, 1.0, 1.0, 0.0], 0.0, 1.0, cs, -FRAC_PI_2);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 1.0, 1.0, 0.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: -FRAC_PI_2,
+        },
+    );
     exec.execute(&list);
     let rot270_mirror = exec.read_rgba(W, H);
 
@@ -279,7 +339,17 @@ fn test_headless_yuv_free_and_reupload_same_id() {
     let (y, u, v) = solid_i420(8, 8, [255, 0, 0], cs);
     list.begin(W, H, 1.0, Some(bg));
     list.upload_yuv_i420(tex, 8, 8, &y, &u, &v);
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, 0.0);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: 0.0,
+        },
+    );
     exec.execute(&list);
     let frame = exec.read_rgba(W, H);
     assert_rgb_near(pixel_at(&frame, W, 64, 64), [255, 0, 0], 4, "initial red");
@@ -288,7 +358,17 @@ fn test_headless_yuv_free_and_reupload_same_id() {
     let (y, u, v) = solid_i420(8, 8, [0, 255, 0], cs);
     list.begin(W, H, 1.0, Some(bg));
     list.upload_yuv_i420(tex, 8, 8, &y, &u, &v);
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, 0.0);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: 0.0,
+        },
+    );
     exec.execute(&list);
     let frame = exec.read_rgba(W, H);
     assert_rgb_near(
@@ -301,7 +381,17 @@ fn test_headless_yuv_free_and_reupload_same_id() {
     // 3. Free texture and draw with freed id: must skip draw call (no green artifact).
     list.begin(W, H, 1.0, Some(bg));
     list.free_texture(tex);
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, 0.0);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: 0.0,
+        },
+    );
     exec.execute(&list);
     let frame = exec.read_rgba(W, H);
     assert_eq!(
@@ -314,7 +404,17 @@ fn test_headless_yuv_free_and_reupload_same_id() {
     let (y, u, v) = solid_i420(17, 13, [0, 0, 255], cs);
     list.begin(W, H, 1.0, Some(bg));
     list.upload_yuv_i420(tex, 17, 13, &y, &u, &v);
-    list.yuv_image(rect, tex, [0.0, 0.0, 1.0, 1.0], 0.0, 1.0, cs, 0.0);
+    list.yuv_image(
+        rect,
+        tex,
+        YuvImageParams {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            alpha: 1.0,
+            color_space: cs,
+            angle_rad: 0.0,
+        },
+    );
     exec.execute(&list);
     let frame = exec.read_rgba(W, H);
     assert_rgb_near(pixel_at(&frame, W, 64, 64), [0, 0, 255], 4, "reupload blue");
