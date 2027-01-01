@@ -689,6 +689,9 @@ mod imp {
                     let mut reopen_attempts: u32 = 0;
 
                     loop {
+                        if sf.load(Ordering::Acquire) {
+                            break;
+                        }
                         let Ok(event_handle) = client.set_get_eventhandle() else {
                             act.store(false, Ordering::Release);
                             if let Ok(mut g) = unavail.lock() {
@@ -709,6 +712,9 @@ mod imp {
                             }
                             break;
                         };
+                        if sf.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Err(err) = client.start_stream() {
                             act.store(false, Ordering::Release);
                             if let Ok(mut g) = unavail.lock() {
@@ -720,6 +726,10 @@ mod imp {
                             break;
                         }
 
+                        if sf.load(Ordering::Acquire) {
+                            let _ = client.stop_stream();
+                            break;
+                        }
                         act.store(true, Ordering::Release);
                         if let Some(rtx) = ready_tx.take() {
                             let _ = rtx.send(());
@@ -857,6 +867,7 @@ mod imp {
                 match ready_rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(()) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        stop_flag.store(true, Ordering::Release);
                         active.store(false, Ordering::Release);
                         if let Ok(mut g) = unavailable_reason.lock()
                             && g.is_none()

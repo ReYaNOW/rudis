@@ -110,6 +110,11 @@ pub(crate) fn hit_attach_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Opti
 
 pub(crate) fn hit_empty_button(layout: &ChatFeedLayout, x: f32, y: f32) -> Option<ChatButton> {
     if layout
+        .banner_close_rect
+        .is_some_and(|r| rect_contains(r, x, y))
+    {
+        Some(ChatButton::BannerClose)
+    } else if layout
         .empty_new_dm_rect
         .is_some_and(|r| rect_contains(r, x, y))
     {
@@ -575,6 +580,7 @@ pub(crate) fn render_no_chat_selected(
     ts: &mut TextSystem,
     icons: &mut IconRasterizer,
     area: Rect,
+    local_error: Option<&str>,
 ) {
     let s = safe_scale(list.scale());
     let dm_min = measure_button_width(ts, "Новый диалог", true, true, 140.0, s);
@@ -591,6 +597,41 @@ pub(crate) fn render_no_chat_selected(
         ),
         s,
     );
+
+    if let Some(err) = local_error.map(str::trim).filter(|e| !e.is_empty()) {
+        let br = snap_rect(
+            Rect::new(card.x, (card.y - 36.0).max(area.y + 12.0), card.w, 26.0),
+            s,
+        );
+        draw_card_with_fill(list, br, 6.0, palette::SURFACE, palette::BORDER, s);
+        let tx = snap_dp(br.x + 10.0, s);
+        let tw = (br.w - 38.0).max(40.0);
+        let mut bp = Paragraph::new(Wrap::Words);
+        bp.push(err, TextStyle::sans(12.0, palette::ERROR).ellipsis());
+        bp.layout(ts, tw, s);
+        ts.draw_paragraph(list, &bp, tx, snap_dp(br.y + 5.0, s));
+
+        let close_r = snap_rect(Rect::new(br.right() - 22.0, br.y + 3.0, 20.0, 20.0), s);
+        layout.banner_close_rect = Some(close_r);
+        let close_hovered = hovered_btn == Some(ChatButton::BannerClose);
+        draw_icon_pill(
+            list,
+            ts,
+            icons,
+            close_r,
+            Icon::Close,
+            IconPillStyle {
+                hovered: close_hovered,
+                pressed: false,
+                color: if close_hovered {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_MUTED
+                },
+            },
+        );
+    }
+
     draw_card_with_fill(list, card, 14.0, palette::SURFACE, palette::BORDER, s);
 
     let icon_box = snap_rect(

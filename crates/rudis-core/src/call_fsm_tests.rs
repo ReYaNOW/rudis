@@ -2061,3 +2061,227 @@ async fn local_leave_clears_dm_and_solo_group_banner_but_keeps_active_group_bann
         assert_eq!(state.chats[&chat_id].active_call_id, None);
     }
 }
+
+#[tokio::test]
+async fn unexpected_screen_share_started_without_local_state_stops_media_fail_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingScreenMedia {
+        inner: MockMediaEngine,
+        stop_calls: AtomicUsize,
+    }
+
+    impl RecordingScreenMedia {
+        fn new() -> Self {
+            Self {
+                inner: MockMediaEngine::new(),
+                stop_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn stop_calls(&self) -> usize {
+            self.stop_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MediaEngine for RecordingScreenMedia {
+        fn list_audio_inputs(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_audio_inputs()
+        }
+        fn list_audio_outputs(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_audio_outputs()
+        }
+        fn list_cameras(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_cameras()
+        }
+        fn set_audio_input(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_audio_input(device_id)
+        }
+        fn set_audio_output(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_audio_output(device_id)
+        }
+        fn start_mic_test(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.start_mic_test(device_id)
+        }
+        fn start_mic_test_loopback(
+            &self,
+            input_device_id: Option<crate::traits::DeviceId>,
+            output_device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner
+                .start_mic_test_loopback(input_device_id, output_device_id)
+        }
+        fn stop_mic_test(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.stop_mic_test()
+        }
+        fn start_camera_preview(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.start_camera_preview(device_id)
+        }
+        fn stop_camera_preview(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.stop_camera_preview()
+        }
+        fn join_room<'a>(
+            &'a self,
+            params: crate::traits::JoinParams,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.join_room(params)
+        }
+        fn refresh_token<'a>(
+            &'a self,
+            token: String,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.refresh_token(token)
+        }
+        fn leave_room<'a>(
+            &'a self,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.leave_room()
+        }
+        fn set_mic_muted(&self, muted: bool) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_mic_muted(muted)
+        }
+        fn set_deafened(&self, deafened: bool) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_deafened(deafened)
+        }
+        fn set_voice_mode(
+            &self,
+            mode: crate::traits::VoiceMode,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_voice_mode(mode)
+        }
+        fn set_input_gain(&self, gain: f32) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_input_gain(gain)
+        }
+        fn set_master_output_volume(
+            &self,
+            gain: f32,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_master_output_volume(gain)
+        }
+        fn set_ai_noise_suppression(
+            &self,
+            enabled: bool,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_ai_noise_suppression(enabled)
+        }
+        fn set_peer_volume(
+            &self,
+            user_id: Uuid,
+            gain: f32,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_peer_volume(user_id, gain)
+        }
+        fn set_camera_enabled(
+            &self,
+            enabled: bool,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_camera_enabled(enabled, device_id)
+        }
+        fn stop_screen_share(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MediaEvent> {
+            self.inner.subscribe_events()
+        }
+        fn poll_video_frames(&self, sink: &mut dyn crate::traits::FrameSink) {
+            self.inner.poll_video_frames(sink)
+        }
+    }
+
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+    let media = RecordingScreenMedia::new();
+    let sounds = SoundRecorder::default();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+    let mut state = make_state_with_me(me_id);
+
+    let mut fsm = CallFsm::new();
+    // 1. Even with no active call, unexpected ScreenShareStarted must fail-closed.
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStarted {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio_active: false,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 1);
+
+    // 2. Inside an active call with local_screen_share == None, unexpected ScreenShareStarted
+    //    and ScreenShareUpdated must both fail-closed and invoke media.stop_screen_share().
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStarted {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio_active: true,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 2);
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenShareUpdated {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            audio_active: false,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 3);
+}

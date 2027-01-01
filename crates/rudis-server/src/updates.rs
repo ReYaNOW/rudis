@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
@@ -21,7 +23,7 @@ use rudis_proto::{
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_util::io::ReaderStream;
 
 use crate::AppState;
@@ -71,11 +73,15 @@ struct ArtifactCacheKey {
 }
 
 /// In-memory cache of `manifest.json` keyed by file metadata (`mtime`, `len`, and `(dev, ino)` on Unix),
-/// plus a bounded cache of verified artifact SHA-256 digests keyed by `(path, metadata)`.
+/// plus a bounded cache of verified artifact SHA-256 digests keyed by `(path, metadata)` with
+/// per-artifact single-flight deduplication so cold-cache requests hash each file once.
 #[derive(Debug, Default)]
 pub struct ManifestCache {
     inner: RwLock<Option<Arc<CachedManifest>>>,
     artifact_hashes: RwLock<HashMap<ArtifactCacheKey, String>>,
+    artifact_hash_locks: StdMutex<HashMap<ArtifactCacheKey, Weak<AsyncMutex<()>>>>,
+    #[cfg(test)]
+    hash_compute_count: AtomicUsize,
 }
 
 impl ManifestCache {
@@ -90,6 +96,27 @@ impl ManifestCache {
         *guard = None;
         let mut hash_guard = self.artifact_hashes.write().await;
         hash_guard.clear();
+    }
+
+    async fn cached_artifact_hash(&self, key: &ArtifactCacheKey) -> Option<String> {
+        let guard = self.artifact_hashes.read().await;
+        guard.get(key).cloned()
+    }
+
+    fn artifact_hash_lock(&self, key: &ArtifactCacheKey) -> Arc<AsyncMutex<()>> {
+        let mut locks = match self.artifact_hash_locks.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if locks.len() >= MAX_CACHED_ARTIFACT_HASHES {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     async fn open_verified_artifact(
@@ -169,52 +196,58 @@ impl ManifestCache {
             path: full_path.clone(),
             meta: file_meta,
         };
-        let cached_sha = {
-            let guard = self.artifact_hashes.read().await;
-            guard.get(&cache_key).cloned()
-        };
-
-        let (file, actual_sha256) = if let Some(sha) = cached_sha {
+        let (file, actual_sha256) = if let Some(sha) = self.cached_artifact_hash(&cache_key).await {
             (file, sha)
         } else {
-            let std_file = file.into_std().await;
-            let hashed =
-                tokio::task::spawn_blocking(move || compute_file_sha256_and_rewind(std_file)).await;
-            let (rewound_std_file, computed_sha) = match hashed {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %full_path.display(),
-                        "failed to hash update artifact"
-                    );
-                    return Err(AppError::new(
-                        ErrorCode::UpdateManifestInvalid,
-                        "update artifact is unreadable",
-                    ));
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %full_path.display(),
-                        "update artifact hash task failed"
-                    );
-                    return Err(AppError::new(
-                        ErrorCode::UpdateManifestInvalid,
-                        "update artifact integrity check failed",
-                    ));
-                }
-            };
+            let flight_lock = self.artifact_hash_lock(&cache_key);
+            let _flight_guard = flight_lock.lock().await;
 
-            {
-                let mut guard = self.artifact_hashes.write().await;
-                if guard.len() >= MAX_CACHED_ARTIFACT_HASHES {
-                    guard.clear();
+            if let Some(sha) = self.cached_artifact_hash(&cache_key).await {
+                (file, sha)
+            } else {
+                #[cfg(test)]
+                self.hash_compute_count.fetch_add(1, Ordering::SeqCst);
+
+                let std_file = file.into_std().await;
+                let hashed =
+                    tokio::task::spawn_blocking(move || compute_file_sha256_and_rewind(std_file))
+                        .await;
+                let (rewound_std_file, computed_sha) = match hashed {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        tracing::error!(
+                            error = %err,
+                            path = %full_path.display(),
+                            "failed to hash update artifact"
+                        );
+                        return Err(AppError::new(
+                            ErrorCode::UpdateManifestInvalid,
+                            "update artifact is unreadable",
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            path = %full_path.display(),
+                            "update artifact hash task failed"
+                        );
+                        return Err(AppError::new(
+                            ErrorCode::UpdateManifestInvalid,
+                            "update artifact integrity check failed",
+                        ));
+                    }
+                };
+
+                {
+                    let mut guard = self.artifact_hashes.write().await;
+                    if guard.len() >= MAX_CACHED_ARTIFACT_HASHES {
+                        guard.clear();
+                    }
+                    guard.insert(cache_key, computed_sha.clone());
                 }
-                guard.insert(cache_key, computed_sha.clone());
+
+                (File::from_std(rewound_std_file), computed_sha)
             }
-
-            (File::from_std(rewound_std_file), computed_sha)
         };
 
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
@@ -798,5 +831,56 @@ mod tests {
             .await
             .expect_err("swapped corrupted artifact must invalidate cache and be rejected");
         assert_eq!(err_after_swap.0.code, ErrorCode::UpdateManifestInvalid);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cold_artifact_parallel_requests_hash_once_via_single_flight() {
+        let dir = std::env::temp_dir().join(format!(
+            "rudis-updates-singleflight-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp releases dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let filename = "rudis-large.zip";
+        let payload = vec![0x5Au8; 2 * 1024 * 1024];
+        let expected_sha = sha256_hex(&payload);
+        let expected_size = payload.len() as u64;
+        atomic_replace(&dir, filename, &payload);
+
+        let cache = Arc::new(ManifestCache::new());
+        let concurrency = 16usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(concurrency));
+        let mut handles = Vec::with_capacity(concurrency);
+
+        for _ in 0..concurrency {
+            let cache = Arc::clone(&cache);
+            let dir = dir.clone();
+            let expected_sha = expected_sha.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut file = cache
+                    .open_verified_artifact(&dir, filename, &expected_sha, expected_size)
+                    .await
+                    .expect("parallel open_verified_artifact must succeed");
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .await
+                    .expect("read verified artifact");
+                bytes.len()
+            }));
+        }
+
+        for handle in handles {
+            let len = handle.await.expect("join worker");
+            assert_eq!(len, payload.len());
+        }
+
+        assert_eq!(
+            cache.hash_compute_count.load(Ordering::SeqCst),
+            1,
+            "cold artifact must be hashed exactly once across parallel requests"
+        );
     }
 }

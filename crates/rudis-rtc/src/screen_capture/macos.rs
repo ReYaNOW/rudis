@@ -1568,9 +1568,10 @@ mod imp {
                 ScStreamFilterKind::DesktopIndependentWindow => ScreenSourceKind::Window,
                 _ => ScreenSourceKind::Monitor,
             };
-            let next = plan_scstream_topology(source_kind, &audio_mode, ver, selectors_ok)
+            let mut next = plan_scstream_topology(source_kind, &audio_mode, ver, selectors_ok)
                 .map_err(MediaEngineError::Unavailable)?;
 
+            let prev_audio_active = self.state.audio_active.load(Ordering::Acquire);
             // Stop previous helper audio stream and drop the sender before reconfiguring so no stale samples leak.
             self.state.audio_active.store(false, Ordering::Release);
             if let Some(old_audio) = self.audio_stream.take() {
@@ -1587,8 +1588,10 @@ mod imp {
                 *reason = next.audio_unavailable_reason.clone();
             }
 
-            // Update video stream configuration if its embedded audio capture flag changed.
-            if next.video_stream.captures_audio != self.topology.video_stream.captures_audio
+            // Update video stream configuration if its embedded audio capture flag changed, or if
+            // embedded audio is requested again after previously degrading/stopping to video-only.
+            if (next.video_stream.captures_audio != self.topology.video_stream.captures_audio
+                || (next.video_stream.captures_audio && !prev_audio_active))
                 && let Some(video_stream) = self.video_stream.as_mut()
             {
                 if !next.video_stream.captures_audio {
@@ -1644,6 +1647,7 @@ mod imp {
                     }
                     return Err(err);
                 }
+                self.topology.video_stream.captures_audio = next.video_stream.captures_audio;
                 video_stream
                     .output
                     .ivars()
@@ -1686,6 +1690,9 @@ mod imp {
                     &self.state,
                 );
                 active = self.audio_stream.is_some();
+                if !active {
+                    next.audio_stream = None;
+                }
             }
 
             self.state.audio_active.store(active, Ordering::Release);

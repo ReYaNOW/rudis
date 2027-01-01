@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,8 +54,8 @@ use crate::telemetry::{
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
-    NotificationSink, ScreenSourceInfo, SecretStore, StateStorage, UiWaker, UpdateInstaller,
-    VoiceMode, parse_legacy_ptt_key,
+    NotificationSink, ScreenSourceInfo, SecretStore, StateStorage, StorageError, UiWaker,
+    UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
@@ -573,6 +573,7 @@ struct CoreWorker {
     update: UpdateWorkerState,
     picker: PickerWorkerState,
     session_epoch: u64,
+    session_cancel: Arc<AtomicBool>,
     active_telemetry_scope: Option<(String, Uuid)>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
@@ -661,6 +662,7 @@ impl CoreWorker {
             update: UpdateWorkerState::new(),
             picker: PickerWorkerState::new(),
             session_epoch: 0,
+            session_cancel: Arc::new(AtomicBool::new(false)),
             active_telemetry_scope: None,
             telemetry,
             telemetry_flush_deadline: None,
@@ -696,6 +698,11 @@ impl CoreWorker {
 
     fn bump_session_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.session_cancel.store(true, Ordering::Release);
+        self.session_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(cache) = self.state.attachment_cache.as_ref() {
+            cache.cancel();
+        }
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
         self.in_flight_image_previews.clear();
@@ -707,6 +714,12 @@ impl CoreWorker {
         while self.token_refresh_rx.try_recv().is_ok() {}
         while self.attachment_upload_rx.try_recv().is_ok() {}
         while self.attachment_download_rx.try_recv().is_ok() {}
+    }
+
+    fn drain_pending_token_refreshes(&mut self) {
+        while let Ok(outcome) = self.token_refresh_rx.try_recv() {
+            self.handle_token_refresh_outcome(outcome);
+        }
     }
 
     fn save_telemetry_for_active_scope(&self) {
@@ -729,6 +742,7 @@ impl CoreWorker {
         let mut media_rx_closed = false;
 
         if !self.run_startup_sequence(&mut shutdown_rx).await {
+            self.drain_pending_token_refreshes();
             self.reset_telemetry_for_session_change();
             self.update.shutdown();
             return;
@@ -991,6 +1005,7 @@ impl CoreWorker {
             }
         }
 
+        self.drain_pending_token_refreshes();
         for (_, handle) in self.in_flight_attachment_tasks.drain() {
             handle.abort();
         }
@@ -1035,6 +1050,7 @@ impl CoreWorker {
                 }
             }
         }
+        self.drain_pending_token_refreshes();
         self.reset_telemetry_for_session_change();
         self.remote_audio_queue.clear();
 
@@ -2699,6 +2715,7 @@ impl CoreWorker {
         let task_id = self.next_attachment_task_id;
         self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
         let session_epoch = self.session_epoch;
+        let session_cancel = Arc::clone(&self.session_cancel);
         let tx = self.attachment_download_tx.clone();
         let attachment_cache = self.state.attachment_cache.clone();
         let storage = Arc::clone(&self.storage);
@@ -2740,6 +2757,9 @@ impl CoreWorker {
                     Some(rel_path) => {
                         let path_for_write = rel_path.clone();
                         match tokio::task::spawn_blocking(move || {
+                            if session_cancel.load(Ordering::Acquire) {
+                                return Err(StorageError::Io("session cancelled".to_string()));
+                            }
                             storage.write_file(&path_for_write, &bytes)
                         })
                         .await
@@ -5871,5 +5891,82 @@ mod tests {
         assert_eq!(stored_after_fresh.user_id, user_b);
         assert_eq!(stored_after_fresh.session_id, session_b_rotated);
         assert_eq!(stored_after_fresh.refresh_token, "refresh-b-rotated");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_pending_token_refreshes_for_current_epoch_and_ignores_stale() {
+        use rudis_proto::{UserDto, UserKind};
+
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let user_id = Uuid::new_v4();
+        let initial_session_id = Uuid::new_v4();
+        let stale_epoch = worker.session_epoch;
+        worker.bump_session_epoch();
+        let current_epoch = worker.session_epoch;
+
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        worker.http = Some(http);
+        worker.state.on_authenticated(
+            "http://127.0.0.1:1".to_string(),
+            AuthResponse {
+                user: UserDto {
+                    id: user_id,
+                    username: Some("alice".to_string()),
+                    display_name: "Alice".to_string(),
+                    kind: UserKind::Registered,
+                    is_admin: false,
+                    disabled_at: None,
+                    created_at: Utc::now(),
+                    last_seen_at: None,
+                    avatar_hash: None,
+                },
+                tokens: AuthTokensDto {
+                    access_token: "access-1".to_string(),
+                    refresh_token: "refresh-1".to_string(),
+                    expires_in_secs: 900,
+                    session_id: initial_session_id,
+                },
+            },
+            worker.secret_store.as_ref(),
+            Arc::clone(&worker.storage),
+        );
+
+        let stale_session_id = Uuid::new_v4();
+        let rotated_session_id = Uuid::new_v4();
+        worker
+            .token_refresh_tx
+            .send(TokenRefreshOutcome {
+                session_epoch: stale_epoch,
+                tokens: SessionTokens {
+                    access_token: "access-stale".to_string(),
+                    refresh_token: "refresh-stale".to_string(),
+                    session_id: stale_session_id,
+                    expires_in_secs: 900,
+                },
+            })
+            .expect("queue stale refresh");
+        worker
+            .token_refresh_tx
+            .send(TokenRefreshOutcome {
+                session_epoch: current_epoch,
+                tokens: SessionTokens {
+                    access_token: "access-rotated".to_string(),
+                    refresh_token: "refresh-rotated".to_string(),
+                    session_id: rotated_session_id,
+                    expires_in_secs: 900,
+                },
+            })
+            .expect("queue current refresh");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(true);
+        drop(shutdown_tx);
+        worker.run(shutdown_rx).await;
+
+        assert_eq!(worker.state.session_id, Some(rotated_session_id));
+        let stored = AppState::load_stored_session(worker.secret_store.as_ref())
+            .expect("rotated session must be persisted on shutdown");
+        assert_eq!(stored.user_id, user_id);
+        assert_eq!(stored.session_id, rotated_session_id);
+        assert_eq!(stored.refresh_token, "refresh-rotated");
     }
 }

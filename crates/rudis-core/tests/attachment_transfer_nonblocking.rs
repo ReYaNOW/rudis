@@ -454,3 +454,108 @@ async fn logout_aborts_in_flight_attachment_transfer_and_ignores_stale_outcome()
     assert!(snap.pending_uploads.is_empty());
     assert!(snap.attachment_states.is_empty());
 }
+
+#[tokio::test]
+async fn attachment_cache_clear_serializes_with_background_put_and_blocks_post_logout_writes() {
+    use rudis_core::AttachmentCache;
+    use std::sync::{Barrier, Mutex};
+
+    struct BlockingFirstWriteStorage {
+        inner: InMemoryStorage,
+        gate: Mutex<Option<Arc<Barrier>>>,
+    }
+
+    impl StateStorage for BlockingFirstWriteStorage {
+        fn read_file(&self, rel_path: &str) -> Result<Option<Vec<u8>>, rudis_core::StorageError> {
+            self.inner.read_file(rel_path)
+        }
+
+        fn write_file(&self, rel_path: &str, bytes: &[u8]) -> Result<(), rudis_core::StorageError> {
+            if let Some(barrier) = self.gate.lock().unwrap().take() {
+                barrier.wait();
+                barrier.wait();
+            }
+            self.inner.write_file(rel_path, bytes)
+        }
+
+        fn delete_file(&self, rel_path: &str) -> Result<(), rudis_core::StorageError> {
+            self.inner.delete_file(rel_path)
+        }
+
+        fn remove_dir_all(&self, rel_path: &str) -> Result<(), rudis_core::StorageError> {
+            self.inner.remove_dir_all(rel_path)
+        }
+
+        fn list_files(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Vec<rudis_core::StoredFileEntry>, rudis_core::StorageError> {
+            self.inner.list_files(rel_dir)
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let storage = Arc::new(BlockingFirstWriteStorage {
+        inner: InMemoryStorage::new(),
+        gate: Mutex::new(Some(Arc::clone(&barrier))),
+    });
+    let user_id = Uuid::new_v4();
+    let cache = AttachmentCache::new(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        "http://127.0.0.1:1",
+        user_id,
+    );
+
+    let att_inflight = Uuid::new_v4();
+    let att_after_clear = Uuid::new_v4();
+
+    // 1. Start an in-flight put_background that is inside write_file when clear() starts.
+    let cache_inflight = cache.clone();
+    let put_handle = tokio::spawn(async move {
+        cache_inflight
+            .put_background(att_inflight, b"in-flight-bytes".to_vec())
+            .await
+    });
+
+    // Wait until put_background has entered write_file (holding io_lock).
+    tokio::task::spawn_blocking({
+        let barrier = Arc::clone(&barrier);
+        move || barrier.wait()
+    })
+    .await
+    .expect("enter write gate");
+
+    // 2. Start clear() on a blocking thread: it must wait for the in-flight write to finish,
+    //    then wipe the entire scoped directory so no file survives.
+    let cache_clear = cache.clone();
+    let clear_handle = tokio::task::spawn_blocking(move || cache_clear.clear());
+
+    // Release the in-flight write so it completes, then clear() removes its file.
+    tokio::task::spawn_blocking(move || barrier.wait())
+        .await
+        .expect("release write gate");
+
+    let _ = put_handle.await.expect("in-flight put task");
+    clear_handle
+        .await
+        .expect("clear task")
+        .expect("clear succeeds");
+
+    // 3. Any subsequent put_background (or put_avatar_background) on the cleared cache
+    //    must fail and leave the cleared directory completely empty.
+    let post_put = cache
+        .put_background(att_after_clear, b"post-logout-bytes".to_vec())
+        .await;
+    assert!(
+        post_put.is_err(),
+        "post-clear put_background must be rejected"
+    );
+
+    let remaining = storage
+        .list_files(cache.scope_dir())
+        .expect("list cleared cache dir");
+    assert!(
+        remaining.is_empty(),
+        "cleared cache must not contain any files after racing/post-logout writes: {remaining:?}"
+    );
+}

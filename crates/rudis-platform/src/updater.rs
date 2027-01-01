@@ -342,6 +342,11 @@ pub fn extract_zip_safely_with_limits(
                 }
                 #[cfg(unix)]
                 ZipEntryKind::Symlink => {
+                    if is_disallowed_archive_symlink_path(&normalized_parts) {
+                        return Err(UpdateError::InvalidArchive(format!(
+                            "disallowed symlink path in archive: '{raw_name}'"
+                        )));
+                    }
                     if let Some(parent) = out_path.parent() {
                         create_dir_all_tracked(parent, &mut created_dirs)?;
                     }
@@ -369,8 +374,13 @@ pub fn extract_zip_safely_with_limits(
                             "symlink target is not valid UTF-8 for archive entry '{raw_name}'"
                         ))
                     })?;
-                    let target_steps =
-                        validate_relative_symlink_target(&normalized_parts, target_str, &raw_name)?;
+                    let root_depth = app_bundle_root_depth(&normalized_parts).unwrap_or(0);
+                    let target_steps = validate_relative_symlink_target_with_root_depth(
+                        &normalized_parts,
+                        root_depth,
+                        target_str,
+                        &raw_name,
+                    )?;
                     std::os::unix::fs::symlink(target_str, &out_path)
                         .map_err(|error| UpdateError::Io(error.to_string()))?;
                     created_files.push(out_path.clone());
@@ -410,7 +420,7 @@ pub fn extract_zip_safely_with_limits(
         }
 
         #[cfg(unix)]
-        validate_symlink_chains(&extracted_symlinks)?;
+        validate_symlink_chains(&extracted_symlinks, true)?;
 
         Ok(extracted_files)
     })();
@@ -519,14 +529,72 @@ fn validate_zip_unix_mode(
 
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SymlinkTargetStep {
+pub(crate) enum SymlinkTargetStep {
     Parent,
     Normal(String),
 }
 
 #[cfg(unix)]
-fn validate_relative_symlink_target(
+fn app_bundle_root_depth(entry_parts: &[String]) -> Option<usize> {
+    let parent_len = entry_parts.len().saturating_sub(1);
+    entry_parts[..parent_len]
+        .iter()
+        .rposition(|part| part.ends_with(".app"))
+        .map(|idx| idx + 1)
+}
+
+#[cfg(unix)]
+pub(crate) fn is_disallowed_bundle_relative_symlink(rel_parts: &[String]) -> bool {
+    matches!(rel_parts, [c] if c == "contents")
+        || matches!(rel_parts, [c, p] if c == "contents" && p == "info.plist")
+        || (rel_parts.len() >= 2 && rel_parts[0] == "contents" && rel_parts[1] == "macos")
+}
+
+#[cfg(unix)]
+fn is_disallowed_archive_symlink_path(entry_parts: &[String]) -> bool {
+    if let Some(app_depth) = app_bundle_root_depth(entry_parts)
+        && is_disallowed_bundle_relative_symlink(&entry_parts[app_depth..])
+    {
+        return true;
+    }
+    if entry_parts.len() == 1 && entry_parts[0].ends_with(".app") {
+        return true;
+    }
+    if entry_parts.len() <= 2
+        && entry_parts.last().is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "rudis-desktop"
+                    | "rudis-media-worker"
+                    | "rudis-desktop.exe"
+                    | "rudis-media-worker.exe"
+            )
+        })
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_bundle_symlink_target(
+    rel_parts: &[String],
+    target: &str,
+    raw_name: &str,
+) -> Result<Vec<SymlinkTargetStep>, UpdateError> {
+    if is_disallowed_bundle_relative_symlink(rel_parts) {
+        return Err(UpdateError::InvalidArchive(format!(
+            "disallowed symlink path in app bundle: '{raw_name}'"
+        )));
+    }
+    let root_depth = app_bundle_root_depth(rel_parts).unwrap_or(0);
+    validate_relative_symlink_target_with_root_depth(rel_parts, root_depth, target, raw_name)
+}
+
+#[cfg(unix)]
+fn validate_relative_symlink_target_with_root_depth(
     entry_parts: &[String],
+    root_depth: usize,
     target: &str,
     raw_name: &str,
 ) -> Result<Vec<SymlinkTargetStep>, UpdateError> {
@@ -542,16 +610,22 @@ fn validate_relative_symlink_target(
     }
 
     let mut resolved: Vec<String> = entry_parts[..entry_parts.len().saturating_sub(1)].to_vec();
+    if resolved.len() < root_depth {
+        return Err(UpdateError::InvalidArchive(format!(
+            "symlink entry '{raw_name}' is outside allowed root directory"
+        )));
+    }
     let mut steps = Vec::new();
     for component in Path::new(target).components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if resolved.pop().is_none() {
+                if resolved.len() <= root_depth {
                     return Err(UpdateError::InvalidArchive(format!(
-                        "symlink target '{target}' escapes destination directory for '{raw_name}'"
+                        "symlink target '{target}' escapes allowed root directory for '{raw_name}'"
                     )));
                 }
+                resolved.pop();
                 steps.push(SymlinkTargetStep::Parent);
             }
             Component::Normal(part) => {
@@ -577,9 +651,9 @@ fn validate_relative_symlink_target(
         }
     }
 
-    if resolved.is_empty() {
+    if resolved.len() <= root_depth {
         return Err(UpdateError::InvalidArchive(format!(
-            "symlink target '{target}' resolves to destination root for '{raw_name}'"
+            "symlink target '{target}' resolves to root directory for '{raw_name}'"
         )));
     }
 
@@ -587,25 +661,38 @@ fn validate_relative_symlink_target(
 }
 
 #[cfg(unix)]
-fn validate_symlink_chains(
+pub(crate) fn validate_symlink_chains(
     symlinks: &HashMap<Vec<String>, Vec<SymlinkTargetStep>>,
+    enforce_app_roots: bool,
 ) -> Result<(), UpdateError> {
     const MAX_SYMLINK_HOPS: usize = 16;
 
     for (entry_parts, initial_steps) in symlinks {
+        let root_depth = if enforce_app_roots {
+            app_bundle_root_depth(entry_parts).unwrap_or(0)
+        } else {
+            0
+        };
         let mut current: Vec<String> = entry_parts[..entry_parts.len().saturating_sub(1)].to_vec();
+        if current.len() < root_depth {
+            return Err(UpdateError::InvalidArchive(format!(
+                "symlink chain from '{}' starts outside allowed root directory",
+                entry_parts.join("/")
+            )));
+        }
         let mut queue: VecDeque<SymlinkTargetStep> = initial_steps.iter().cloned().collect();
         let mut hops = 0usize;
 
         while let Some(step) = queue.pop_front() {
             match step {
                 SymlinkTargetStep::Parent => {
-                    if current.pop().is_none() {
+                    if current.len() <= root_depth {
                         return Err(UpdateError::InvalidArchive(format!(
-                            "symlink chain from '{}' escapes destination directory",
+                            "symlink chain from '{}' escapes allowed root directory",
                             entry_parts.join("/")
                         )));
                     }
+                    current.pop();
                 }
                 SymlinkTargetStep::Normal(segment) => {
                     current.push(segment);
@@ -626,14 +713,116 @@ fn validate_symlink_chains(
             }
         }
 
-        if current.is_empty() {
+        if current.len() <= root_depth {
             return Err(UpdateError::InvalidArchive(format!(
-                "symlink chain from '{}' resolves to destination root",
+                "symlink chain from '{}' resolves to root directory",
                 entry_parts.join("/")
             )));
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_macos_app_bundle_symlinks(app_bundle: &Path) -> Result<(), UpdateError> {
+    let bundle_meta = fs::symlink_metadata(app_bundle).map_err(|error| {
+        UpdateError::InvalidArchive(format!(
+            "app bundle {} is inaccessible: {error}",
+            app_bundle.display()
+        ))
+    })?;
+    if crate::metadata_is_link(&bundle_meta) || !bundle_meta.is_dir() {
+        return Err(UpdateError::InvalidArchive(
+            "app bundle must be a non-symlink directory".to_string(),
+        ));
+    }
+
+    let contents_dir = app_bundle.join("Contents");
+    let contents_meta = fs::symlink_metadata(&contents_dir).map_err(|error| {
+        UpdateError::InvalidArchive(format!("missing Contents in app bundle: {error}"))
+    })?;
+    if crate::metadata_is_link(&contents_meta) || !contents_meta.is_dir() {
+        return Err(UpdateError::InvalidArchive(
+            "Contents must be a non-symlink directory".to_string(),
+        ));
+    }
+
+    let info_plist = contents_dir.join("Info.plist");
+    let info_meta = fs::symlink_metadata(&info_plist).map_err(|error| {
+        UpdateError::InvalidArchive(format!("missing Info.plist in app bundle: {error}"))
+    })?;
+    if crate::metadata_is_link(&info_meta) || !info_meta.file_type().is_file() {
+        return Err(UpdateError::InvalidArchive(
+            "Contents/Info.plist must be a regular file".to_string(),
+        ));
+    }
+
+    let macos_dir = contents_dir.join("MacOS");
+    let macos_meta = fs::symlink_metadata(&macos_dir).map_err(|error| {
+        UpdateError::InvalidArchive(format!("missing Contents/MacOS in app bundle: {error}"))
+    })?;
+    if crate::metadata_is_link(&macos_meta) || !macos_meta.is_dir() {
+        return Err(UpdateError::InvalidArchive(
+            "Contents/MacOS must be a non-symlink directory".to_string(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let mut rel_parts = Vec::new();
+        let mut symlinks = HashMap::new();
+        collect_and_validate_bundle_symlinks(app_bundle, &mut rel_parts, &mut symlinks)?;
+        validate_symlink_chains(&symlinks, true)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn collect_and_validate_bundle_symlinks(
+    dir: &Path,
+    rel_parts: &mut Vec<String>,
+    symlinks: &mut HashMap<Vec<String>, Vec<SymlinkTargetStep>>,
+) -> Result<(), UpdateError> {
+    for entry in fs::read_dir(dir).map_err(|error| UpdateError::Io(error.to_string()))? {
+        let entry = entry.map_err(|error| UpdateError::Io(error.to_string()))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|error| UpdateError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "symlink has non-UTF-8 path in app bundle: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                rel_parts.push(name.to_string_lossy().to_ascii_lowercase());
+                let res = collect_and_validate_bundle_symlinks(&path, rel_parts, symlinks);
+                rel_parts.pop();
+                res?;
+            }
+            continue;
+        };
+        rel_parts.push(name_str.to_ascii_lowercase());
+        if crate::metadata_is_link(&meta) {
+            let target =
+                fs::read_link(&path).map_err(|error| UpdateError::Io(error.to_string()))?;
+            let target_str = target.to_str().ok_or_else(|| {
+                UpdateError::InvalidArchive(format!(
+                    "symlink target is not valid UTF-8 in app bundle: {}",
+                    path.display()
+                ))
+            })?;
+            let raw_name = rel_parts.join("/");
+            let steps = validate_bundle_symlink_target(rel_parts, target_str, &raw_name)?;
+            symlinks.insert(rel_parts.clone(), steps);
+        } else if meta.is_dir() {
+            collect_and_validate_bundle_symlinks(&path, rel_parts, symlinks)?;
+        }
+        rel_parts.pop();
+    }
     Ok(())
 }
 
@@ -893,17 +1082,7 @@ pub fn validate_staged_payload(
                 MACHO_CPU_TYPE_X86_64
             };
             if let Some(app_bundle) = find_single_macos_app_bundle(extracted_dir)? {
-                let info_plist = app_bundle.join("Contents").join("Info.plist");
-                let info_meta = fs::symlink_metadata(&info_plist).map_err(|error| {
-                    UpdateError::InvalidArchive(format!(
-                        "missing Info.plist in app bundle: {error}"
-                    ))
-                })?;
-                if crate::metadata_is_link(&info_meta) || !info_meta.file_type().is_file() {
-                    return Err(UpdateError::InvalidArchive(
-                        "Contents/Info.plist must be a regular file".to_string(),
-                    ));
-                }
+                validate_macos_app_bundle_symlinks(&app_bundle)?;
                 let macos_dir = app_bundle.join("Contents").join("MacOS");
                 let main_binary = macos_dir.join("Rudis");
                 let media_worker = macos_dir.join("rudis-media-worker");
@@ -1330,5 +1509,152 @@ mod tests {
         );
         assert_eq!(mode_of("regular-644"), 0o644);
         assert_eq!(mode_of("zero-mode"), 0o600);
+    }
+
+    #[test]
+    fn extract_zip_safely_rejects_app_bundle_escaping_and_executable_path_symlinks() {
+        let dir = TempDir::new("rudis-zip-app-symlink-a2");
+
+        // 1. Symlink inside Rudis.app that escapes Rudis.app/ (even though it stays under staging root).
+        let esc_app_zip = dir.path().join("esc-app.zip");
+        let esc_app_dest = dir.path().join("out-esc-app");
+        write_zip_with_cd_modes(
+            &esc_app_zip,
+            &[(
+                "Rudis.app/Contents/Resources/escape",
+                b"../../../Rudis.app/Real",
+                Some(0o120777),
+            )],
+        );
+        let err = extract_zip_safely(&esc_app_zip, &esc_app_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+        // 2. Contents/MacOS symlink escaping Rudis.app via ../../Rudis.app/Real.
+        let macos_esc_zip = dir.path().join("macos-esc.zip");
+        let macos_esc_dest = dir.path().join("out-macos-esc");
+        write_zip_with_cd_modes(
+            &macos_esc_zip,
+            &[(
+                "Rudis.app/Contents/MacOS",
+                b"../../Rudis.app/Real",
+                Some(0o120777),
+            )],
+        );
+        let err = extract_zip_safely(&macos_esc_zip, &macos_esc_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+        // 3. Contents/MacOS symlink staying inside Rudis.app/ must still be rejected.
+        let macos_int_zip = dir.path().join("macos-int.zip");
+        let macos_int_dest = dir.path().join("out-macos-int");
+        write_zip_with_cd_modes(
+            &macos_int_zip,
+            &[(
+                "Rudis.app/Contents/MacOS",
+                b"Resources/RealMacOS",
+                Some(0o120777),
+            )],
+        );
+        let err = extract_zip_safely(&macos_int_zip, &macos_int_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+        // 4. Contents symlink inside Rudis.app/ must be rejected.
+        let contents_zip = dir.path().join("contents.zip");
+        let contents_dest = dir.path().join("out-contents");
+        write_zip_with_cd_modes(
+            &contents_zip,
+            &[("Rudis.app/Contents", b"RealContents", Some(0o120777))],
+        );
+        let err = extract_zip_safely(&contents_zip, &contents_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+        // 5. Executable symlink inside Contents/MacOS/ must be rejected.
+        let bin_zip = dir.path().join("bin.zip");
+        let bin_dest = dir.path().join("out-bin");
+        write_zip_with_cd_modes(
+            &bin_zip,
+            &[(
+                "Rudis.app/Contents/MacOS/Rudis",
+                b"../Resources/Rudis",
+                Some(0o120777),
+            )],
+        );
+        let err = extract_zip_safely(&bin_zip, &bin_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+
+        // 6. Chained symlink inside Rudis.app/ escaping bundle root.
+        let chain_zip = dir.path().join("app-chain.zip");
+        let chain_dest = dir.path().join("out-app-chain");
+        write_zip_with_cd_modes(
+            &chain_zip,
+            &[
+                (
+                    "Rudis.app/Contents/Resources/a/l1",
+                    b"../..",
+                    Some(0o120777),
+                ),
+                (
+                    "Rudis.app/Contents/Resources/l2",
+                    b"a/l1/../../outside",
+                    Some(0o120777),
+                ),
+            ],
+        );
+        let err = extract_zip_safely(&chain_zip, &chain_dest).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidArchive(_)));
+    }
+
+    #[test]
+    fn validate_staged_payload_rejects_macos_bundle_ancestor_and_escaping_symlinks() {
+        let dir = TempDir::new("rudis-stage-app-symlink-a2");
+        let mut macho_arm64 = vec![0u8; 32];
+        macho_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        macho_arm64[4..8].copy_from_slice(&MACHO_CPU_TYPE_ARM64.to_le_bytes());
+
+        // 1. Contents/MacOS is a symlink to another directory inside the bundle.
+        let stage_macos_link = dir.path().join("stage-macos-link");
+        let app1 = stage_macos_link.join("Rudis.app");
+        let real_bin_dir = app1.join("Contents/Resources/RealMacOS");
+        fs::create_dir_all(&real_bin_dir).expect("create real bin dir");
+        fs::write(app1.join("Contents/Info.plist"), b"<plist/>").expect("write plist");
+        fs::write(real_bin_dir.join("Rudis"), &macho_arm64).expect("write main");
+        fs::write(real_bin_dir.join("rudis-media-worker"), &macho_arm64).expect("write worker");
+        std::os::unix::fs::symlink("Resources/RealMacOS", app1.join("Contents/MacOS"))
+            .expect("symlink MacOS");
+        assert!(matches!(
+            validate_staged_payload(&stage_macos_link, TargetPlatformOs::MacOsAarch64),
+            Err(UpdateError::InvalidArchive(_))
+        ));
+
+        // 2. Contents is a symlink to a sibling directory inside the bundle.
+        let stage_contents_link = dir.path().join("stage-contents-link");
+        let app2 = stage_contents_link.join("Rudis.app");
+        let real_contents = app2.join("RealContents");
+        fs::create_dir_all(real_contents.join("MacOS")).expect("create real contents");
+        fs::write(real_contents.join("Info.plist"), b"<plist/>").expect("write plist");
+        fs::write(real_contents.join("MacOS/Rudis"), &macho_arm64).expect("write main");
+        fs::write(real_contents.join("MacOS/rudis-media-worker"), &macho_arm64)
+            .expect("write worker");
+        std::os::unix::fs::symlink("RealContents", app2.join("Contents"))
+            .expect("symlink Contents");
+        assert!(matches!(
+            validate_staged_payload(&stage_contents_link, TargetPlatformOs::MacOsAarch64),
+            Err(UpdateError::InvalidArchive(_))
+        ));
+
+        // 3. Escaping symlink inside Contents/Resources.
+        let stage_esc = dir.path().join("stage-esc");
+        let app3 = stage_esc.join("Rudis.app");
+        fs::create_dir_all(app3.join("Contents/MacOS")).expect("create MacOS");
+        fs::create_dir_all(app3.join("Contents/Resources")).expect("create Resources");
+        fs::write(app3.join("Contents/Info.plist"), b"<plist/>").expect("write plist");
+        fs::write(app3.join("Contents/MacOS/Rudis"), &macho_arm64).expect("write main");
+        fs::write(app3.join("Contents/MacOS/rudis-media-worker"), &macho_arm64)
+            .expect("write worker");
+        std::os::unix::fs::symlink("../../../outside", app3.join("Contents/Resources/escape"))
+            .expect("symlink escape");
+        assert!(matches!(
+            validate_staged_payload(&stage_esc, TargetPlatformOs::MacOsAarch64),
+            Err(UpdateError::InvalidArchive(_))
+        ));
     }
 }

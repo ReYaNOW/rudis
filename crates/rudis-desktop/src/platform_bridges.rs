@@ -50,6 +50,7 @@ pub enum DesktopUserEvent {
     AvatarPickFailed(String),
     SaveFileChosen {
         attachment_id: Uuid,
+        user_id: Option<Uuid>,
         dest_path: PathBuf,
     },
     RestartForUpdate(rudis_platform::updater::PreparedUpdate),
@@ -88,6 +89,7 @@ pub fn dispatch_dialog_then_background<T, D, F>(
 /// Pending user-initiated attachment save awaiting download completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAttachmentSave {
+    pub user_id: Option<Uuid>,
     pub dest_path: PathBuf,
     pub saw_loading: bool,
 }
@@ -107,6 +109,7 @@ pub enum SaveRegistrationOutcome {
 pub fn register_pending_save(
     pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
     attachment_id: Uuid,
+    user_id: Option<Uuid>,
     dest_path: PathBuf,
     current_state: Option<&AttachmentLoadState>,
 ) -> SaveRegistrationOutcome {
@@ -124,6 +127,7 @@ pub fn register_pending_save(
     pending_saves.insert(
         attachment_id,
         PendingAttachmentSave {
+            user_id,
             dest_path,
             saw_loading: false,
         },
@@ -133,8 +137,14 @@ pub fn register_pending_save(
 
 pub fn collect_completed_attachment_saves(
     pending_saves: &mut HashMap<Uuid, PendingAttachmentSave>,
+    current_user_id: Option<Uuid>,
     attachment_states: &HashMap<Uuid, AttachmentLoadState>,
 ) -> Vec<(Uuid, String, PathBuf)> {
+    if pending_saves.is_empty() {
+        return Vec::new();
+    }
+    pending_saves
+        .retain(|_, pending| current_user_id.is_some() && pending.user_id == current_user_id);
     if pending_saves.is_empty() {
         return Vec::new();
     }
@@ -945,6 +955,7 @@ mod tests {
     #[test]
     fn pending_save_survives_stale_failed_until_loading_and_handles_ready_immediately() {
         let mut pending = HashMap::new();
+        let user_id = Some(Uuid::new_v4());
         let att_retry = Uuid::new_v4();
         let dest_retry = PathBuf::from("/tmp/retry.bin");
 
@@ -954,6 +965,7 @@ mod tests {
             register_pending_save(
                 &mut pending,
                 att_retry,
+                user_id,
                 dest_retry.clone(),
                 Some(&stale_failed)
             ),
@@ -963,7 +975,7 @@ mod tests {
 
         let mut states = HashMap::new();
         states.insert(att_retry, stale_failed);
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert!(
             pending.contains_key(&att_retry),
             "stale Failed before Loading must not discard pending save"
@@ -975,7 +987,7 @@ mod tests {
                 progress_pct: Some(50),
             },
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert_eq!(pending.get(&att_retry).map(|p| p.saw_loading), Some(true));
 
         states.insert(
@@ -984,7 +996,7 @@ mod tests {
                 local_path: Some("attachments/retry.bin".to_string()),
             },
         );
-        let ready = collect_completed_attachment_saves(&mut pending, &states);
+        let ready = collect_completed_attachment_saves(&mut pending, user_id, &states);
         assert_eq!(
             ready,
             vec![(att_retry, "attachments/retry.bin".to_string(), dest_retry)]
@@ -994,19 +1006,25 @@ mod tests {
         // 2. Fresh Failed after Loading clears the pending save.
         let att_fail = Uuid::new_v4();
         assert_eq!(
-            register_pending_save(&mut pending, att_fail, PathBuf::from("/tmp/fail.bin"), None),
+            register_pending_save(
+                &mut pending,
+                att_fail,
+                user_id,
+                PathBuf::from("/tmp/fail.bin"),
+                None
+            ),
             SaveRegistrationOutcome::NeedDownload
         );
         states.insert(
             att_fail,
             AttachmentLoadState::Loading { progress_pct: None },
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         states.insert(
             att_fail,
             AttachmentLoadState::Failed("fresh download error".to_string()),
         );
-        assert!(collect_completed_attachment_saves(&mut pending, &states).is_empty());
+        assert!(collect_completed_attachment_saves(&mut pending, user_id, &states).is_empty());
         assert!(!pending.contains_key(&att_fail));
 
         // 3. Already Ready at SaveFileChosen copies immediately without queueing a download.
@@ -1019,6 +1037,7 @@ mod tests {
             register_pending_save(
                 &mut pending,
                 att_cached,
+                user_id,
                 dest_cached.clone(),
                 Some(&cached_state)
             ),

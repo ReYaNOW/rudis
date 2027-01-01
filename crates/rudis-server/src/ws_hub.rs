@@ -42,6 +42,8 @@ pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
 const CONN_CHANNEL_CAPACITY: usize = 512;
 /// Minimum interval between inbound `CallPeerTelemetry` frames per session.
 const CALL_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum number of per-session call telemetry throttle entries kept in memory.
+const CALL_TELEMETRY_MAX_ENTRIES: usize = 50_000;
 /// Minimum interval between inbound `Typing` frames per `(user_id, chat_id)`.
 const TYPING_MIN_INTERVAL: Duration = Duration::from_millis(1500);
 /// Maximum number of per-`(user_id, chat_id)` typing throttle entries kept in memory.
@@ -139,6 +141,55 @@ struct PresenceEntry {
     grace_gen: u64,
 }
 
+#[derive(Debug)]
+struct ThrottleState<K> {
+    entries: HashMap<K, Instant>,
+    last_prune_at: Option<Instant>,
+}
+
+impl<K> Default for ThrottleState<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_prune_at: None,
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> ThrottleState<K> {
+    fn allow(&mut self, key: K, now: Instant, min_interval: Duration, max_entries: usize) -> bool {
+        if let Some(&prev) = self.entries.get(&key)
+            && now.saturating_duration_since(prev) < min_interval
+        {
+            return false;
+        }
+
+        let max_entries = max_entries.max(1);
+        let should_prune = self.entries.len() >= max_entries
+            || self
+                .last_prune_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= min_interval);
+        if should_prune {
+            self.entries
+                .retain(|_, prev| now.saturating_duration_since(*prev) < min_interval);
+            self.last_prune_at = Some(now);
+        }
+
+        if self.entries.len() >= max_entries {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, prev)| **prev)
+                .map(|(k, _)| *k);
+            if let Some(oldest_key) = oldest_key {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, now);
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 struct HubInner {
     connections: HashMap<u64, ConnEntry>,
@@ -146,8 +197,6 @@ struct HubInner {
     session_conns: HashMap<Uuid, HashSet<u64>>,
     chat_conns: HashMap<Uuid, HashSet<u64>>,
     presence: HashMap<Uuid, PresenceEntry>,
-    call_telemetry_last_at: HashMap<Uuid, Instant>,
-    typing_last_at: HashMap<(Uuid, Uuid), Instant>,
 }
 
 /// Real in-memory WebSocket fan-out hub, ticket store, and presence tracker.
@@ -158,6 +207,8 @@ pub struct WsHub {
     next_conn_id: AtomicU64,
     next_ticket_seq: AtomicU64,
     tickets: Mutex<HashMap<[u8; 32], TicketEntry>>,
+    call_telemetry_throttle: Mutex<ThrottleState<Uuid>>,
+    typing_throttle: Mutex<ThrottleState<(Uuid, Uuid)>>,
     inner: Mutex<HubInner>,
 }
 
@@ -184,6 +235,8 @@ impl WsHub {
             next_conn_id: AtomicU64::new(1),
             next_ticket_seq: AtomicU64::new(1),
             tickets: Mutex::new(HashMap::new()),
+            call_telemetry_throttle: Mutex::new(ThrottleState::default()),
+            typing_throttle: Mutex::new(ThrottleState::default()),
             inner: Mutex::new(HubInner::default()),
         }
     }
@@ -400,21 +453,19 @@ impl WsHub {
     /// belonging to that session.
     #[must_use]
     pub fn allow_call_peer_telemetry(&self, session_id: Uuid, now: Instant) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.call_telemetry_throttle.lock() else {
             return false;
         };
-        guard
-            .call_telemetry_last_at
-            .retain(|_, prev| now.saturating_duration_since(*prev) < CALL_TELEMETRY_MIN_INTERVAL);
-        if guard.call_telemetry_last_at.contains_key(&session_id) {
-            return false;
-        }
-        guard.call_telemetry_last_at.insert(session_id, now);
-        true
+        guard.allow(
+            session_id,
+            now,
+            CALL_TELEMETRY_MIN_INTERVAL,
+            CALL_TELEMETRY_MAX_ENTRIES,
+        )
     }
 
     /// Enforces [`TYPING_MIN_INTERVAL`] per `(user_id, chat_id)` across all WS connections
-    /// belonging to that user, pruning expired entries and bounding map size.
+    /// belonging to that user, pruning expired entries lazily and bounding map size.
     #[must_use]
     pub fn allow_typing(&self, user_id: Uuid, chat_id: Uuid, now: Instant) -> bool {
         self.allow_typing_with_limit(user_id, chat_id, now, TYPING_THROTTLE_MAX_ENTRIES)
@@ -428,29 +479,10 @@ impl WsHub {
         now: Instant,
         max_entries: usize,
     ) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.typing_throttle.lock() else {
             return false;
         };
-        guard
-            .typing_last_at
-            .retain(|_, prev| now.saturating_duration_since(*prev) < TYPING_MIN_INTERVAL);
-        let key = (user_id, chat_id);
-        if guard.typing_last_at.contains_key(&key) {
-            return false;
-        }
-        let max_entries = max_entries.max(1);
-        if guard.typing_last_at.len() >= max_entries {
-            let oldest_key = guard
-                .typing_last_at
-                .iter()
-                .min_by_key(|(_, prev)| **prev)
-                .map(|(k, _)| *k);
-            if let Some(oldest_key) = oldest_key {
-                guard.typing_last_at.remove(&oldest_key);
-            }
-        }
-        guard.typing_last_at.insert(key, now);
-        true
+        guard.allow((user_id, chat_id), now, TYPING_MIN_INTERVAL, max_entries)
     }
 
     /// Sends an ephemeral frame best-effort only to connections belonging to `session_id`
@@ -2080,10 +2112,10 @@ mod tests {
         // Closing one of two connections keeps the throttle entry active for the remaining conn.
         hub.unregister_connection(conn_1);
         assert!(
-            hub.inner
+            hub.call_telemetry_throttle
                 .lock()
                 .unwrap()
-                .call_telemetry_last_at
+                .entries
                 .contains_key(&session_id)
         );
         assert!(!hub.allow_call_peer_telemetry(session_id, t1 + Duration::from_millis(100)));
@@ -2091,10 +2123,10 @@ mod tests {
         // Closing the second (last) connection does NOT reset the throttle window.
         hub.unregister_connection(conn_2);
         assert!(
-            hub.inner
+            hub.call_telemetry_throttle
                 .lock()
                 .unwrap()
-                .call_telemetry_last_at
+                .entries
                 .contains_key(&session_id)
         );
 
@@ -2109,9 +2141,9 @@ mod tests {
         let t2 = t1 + CALL_TELEMETRY_MIN_INTERVAL;
         assert!(hub.allow_call_peer_telemetry(session_id, t2));
         {
-            let guard = hub.inner.lock().unwrap();
-            assert!(guard.call_telemetry_last_at.contains_key(&session_id));
-            assert!(!guard.call_telemetry_last_at.contains_key(&other_session_id));
+            let guard = hub.call_telemetry_throttle.lock().unwrap();
+            assert!(guard.entries.contains_key(&session_id));
+            assert!(!guard.entries.contains_key(&other_session_id));
         }
 
         hub.unregister_connection(conn_reconnected);
@@ -2153,10 +2185,10 @@ mod tests {
         let t1 = t0 + TYPING_MIN_INTERVAL + Duration::from_millis(100);
         assert!(hub.allow_typing(user_a, chat_1, t1));
         {
-            let guard = hub.inner.lock().unwrap();
-            assert!(guard.typing_last_at.contains_key(&(user_a, chat_1)));
-            assert!(!guard.typing_last_at.contains_key(&(user_a, chat_2)));
-            assert!(!guard.typing_last_at.contains_key(&(user_b, chat_1)));
+            let guard = hub.typing_throttle.lock().unwrap();
+            assert!(guard.entries.contains_key(&(user_a, chat_1)));
+            assert!(!guard.entries.contains_key(&(user_a, chat_2)));
+            assert!(!guard.entries.contains_key(&(user_b, chat_1)));
         }
 
         // Memory cap evicts oldest entry so map size never exceeds max_entries.
@@ -2168,7 +2200,52 @@ mod tests {
                 3,
             ));
         }
-        assert_eq!(hub.inner.lock().unwrap().typing_last_at.len(), 3);
+        assert_eq!(hub.typing_throttle.lock().unwrap().entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn typing_and_telemetry_throttle_fast_reject_without_hub_inner_contention() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let chat_1 = Uuid::new_v4();
+        let sess_a = Uuid::new_v4();
+        let sess_b = Uuid::new_v4();
+
+        // Holding HubInner must not block typing or call-telemetry throttling.
+        let _hub_inner_guard = hub.inner.lock().unwrap();
+
+        let t0 = Instant::now();
+        assert!(hub.allow_typing(user_b, chat_1, t0));
+        assert!(hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(1000)));
+
+        // At t0 + 1600ms, user_b is expired while user_a is still within TYPING_MIN_INTERVAL.
+        // A rejected frame for user_a must O(1) fast-reject without scanning/pruning the map.
+        assert!(!hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(1600)));
+        assert!(
+            hub.typing_throttle
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&(user_b, chat_1)),
+            "fast-rejected typing frame must not run O(N) retain prune"
+        );
+
+        // Same invariant for call_telemetry_throttle.
+        assert!(hub.allow_call_peer_telemetry(sess_b, t0));
+        assert!(hub.allow_call_peer_telemetry(sess_a, t0 + Duration::from_millis(1000)));
+        assert!(!hub.allow_call_peer_telemetry(sess_a, t0 + Duration::from_millis(1600)));
+        assert!(
+            hub.call_telemetry_throttle
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&sess_b),
+            "fast-rejected telemetry frame must not run O(N) retain prune"
+        );
     }
 
     #[tokio::test]

@@ -1662,6 +1662,12 @@ impl ChatFeedState {
                 } => {
                     if self
                         .layout
+                        .banner_close_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                    {
+                        self.local_error = None;
+                    } else if self
+                        .layout
                         .empty_new_dm_rect
                         .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
                     {
@@ -2386,6 +2392,7 @@ impl ChatFeedState {
                 render_ctx.ts,
                 render_ctx.icons,
                 area,
+                self.local_error.as_deref(),
             );
             return;
         };
@@ -4397,5 +4404,76 @@ mod tests {
             "My unsent draft",
             "cancelling reply via banner close must preserve user draft"
         );
+    }
+
+    #[test]
+    fn no_chat_selected_renders_local_error_banner_and_allows_dismiss() {
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: None,
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let viewport = Viewport::new(800, 600, 1.0);
+
+        // Baseline render with no local_error: banner_close_rect must be None.
+        let mut baseline_list = DrawList::new();
+        baseline_list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut baseline_list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut baseline_list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snapshot, area, viewport);
+        }
+        assert!(feed.layout.banner_close_rect.is_none());
+
+        // Set local_error (e.g. file drop rejected with no selected chat) and render.
+        feed.local_error = Some("Выберите чат, чтобы отправить файл".to_string());
+        let mut err_list = DrawList::new();
+        err_list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut err_list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut err_list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snapshot, area, viewport);
+        }
+        let close_r = feed
+            .layout
+            .banner_close_rect
+            .expect("no-chat view must render dismissible local_error banner");
+        assert!(
+            close_r.x >= area.x
+                && close_r.y >= area.y
+                && close_r.right() <= area.right()
+                && close_r.bottom() <= area.bottom(),
+            "error banner close button must lie within chat area: {close_r:?}"
+        );
+
+        // Clicking banner close dismisses local_error.
+        let _ = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: close_r.x + close_r.w * 0.5,
+                y_dp: close_r.y + close_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert_eq!(feed.local_error, None);
     }
 }

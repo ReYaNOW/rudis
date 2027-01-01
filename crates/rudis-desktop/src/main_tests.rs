@@ -851,3 +851,55 @@ fn dispatch_hotkey_command_reports_closed_channel_for_ptt_release_and_hotkeys() 
         |cmd| { tx.send(cmd).is_ok() }
     ));
 }
+
+#[test]
+fn pending_saves_are_cleared_on_logout_and_account_switch() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+    let dest_a = PathBuf::from("/tmp/account-a-save.bin");
+
+    // 1. Account A queues a save, then logs out (current_user_id = None): pending save must drop.
+    let mut pending = HashMap::new();
+    assert_eq!(
+        register_pending_save(&mut pending, att_id, Some(user_a), dest_a.clone(), None),
+        SaveRegistrationOutcome::NeedDownload
+    );
+    assert_eq!(pending.len(), 1);
+
+    let mut ready_states = HashMap::new();
+    ready_states.insert(
+        att_id,
+        AttachmentLoadState::Ready {
+            local_path: Some("cache/account-b/file.bin".to_string()),
+        },
+    );
+    assert!(
+        collect_completed_attachment_saves(&mut pending, None, &ready_states).is_empty(),
+        "logout must not complete any pending attachment save"
+    );
+    assert!(
+        pending.is_empty(),
+        "logout must clear all pending attachment saves"
+    );
+
+    // 2. Account A queues a save, then session switches directly to Account B:
+    //    Account B's Ready attachment with the same ID must never copy to Account A's destination.
+    assert_eq!(
+        register_pending_save(&mut pending, att_id, Some(user_a), dest_a, None),
+        SaveRegistrationOutcome::NeedDownload
+    );
+    assert!(
+        collect_completed_attachment_saves(&mut pending, Some(user_b), &ready_states).is_empty(),
+        "account switch must drop previous user's pending save"
+    );
+    assert!(
+        pending.is_empty(),
+        "previous user's pending save must be removed on account switch"
+    );
+}

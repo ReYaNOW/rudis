@@ -439,7 +439,9 @@ impl ScreenShareManager {
             let video_changed = upd.resolution != config.resolution
                 || upd.fps != config.fps
                 || upd.content_type != config.content_type;
-            let audio_changed = upd.audio_mode != config.audio_mode;
+            let want_audio = !matches!(upd.audio_mode, ScreenAudioMode::None);
+            let audio_changed =
+                upd.audio_mode != config.audio_mode || want_audio != session.is_audio_active();
             if video_changed {
                 if let Err(err) =
                     session.update_video_params(upd.resolution, upd.fps, upd.content_type)
@@ -534,6 +536,9 @@ impl ScreenShareManager {
         };
 
         let audio_active = audio_pub.is_some();
+        if !audio_active {
+            config.audio_mode = ScreenAudioMode::None;
+        }
         self.active = Some(ActiveScreenShare {
             generation: outcome.generation,
             config,
@@ -586,9 +591,12 @@ impl ScreenShareManager {
             || fps != active.config.fps
             || content_type != active.config.content_type;
         let audio_torn_down = self.pending_audio_torn_down.load(Ordering::Acquire);
+        let audio_active = active.audio.is_some();
+        let want_audio = !matches!(audio_mode, ScreenAudioMode::None);
         let audio_changed = self.pending_update_audio_dirty
             || audio_torn_down
-            || audio_mode != active.config.audio_mode;
+            || audio_mode != active.config.audio_mode
+            || want_audio != audio_active;
         let ctrl_tx = active.capture.ctrl_sender();
         let video_sink = active.capture.video_sink_handle();
         let audio_tx_slot = active.capture.audio_tx_handle();
@@ -884,7 +892,11 @@ impl ScreenShareManager {
             }
 
             if outcome.audio_changed {
-                active.config.audio_mode = outcome.audio_mode;
+                active.config.audio_mode = if outcome.new_audio.is_some() {
+                    outcome.audio_mode
+                } else {
+                    ScreenAudioMode::None
+                };
                 match outcome.new_audio {
                     Some((audio_pub, audio_src)) => {
                         active.capture.set_audio_sink(Some(audio_src));
@@ -963,6 +975,7 @@ impl ScreenShareManager {
                     return Vec::new();
                 };
                 active.capture.set_audio_sink(None);
+                active.config.audio_mode = ScreenAudioMode::None;
                 if let Some(audio) = active.audio.take()
                     && let Some(room) = room
                 {
@@ -2207,6 +2220,88 @@ mod tests {
             assert_eq!(active.config.content_type, ScreenContentType::Clarity);
             assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
             assert!(active.audio.is_some());
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn retry_system_audio_after_start_degraded_to_video_only_reconfigures_and_publishes() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let room = Arc::new(OrderedRoomOps::new(Arc::clone(&log), None, None));
+            let mut mgr = ScreenShareManager::default();
+            let cfg = test_cfg(
+                "mock-degraded-start",
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            // Simulate start-time audio degradation to video-only (audio_active = false despite
+            // requesting ScreenAudioMode::System).
+            let session = Box::new(OrderedUpdateSession {
+                events: Arc::clone(&log),
+                audio_active: false,
+            });
+            let start_outcome = ScreenStartOutcome {
+                generation: gen_id,
+                config: cfg,
+                result: Ok(session),
+            };
+            let started = mgr
+                .complete_start(start_outcome, Some(room.as_ref()), false, shm, tx, false)
+                .await;
+            assert!(started.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareStarted {
+                    audio_active: false,
+                    ..
+                }
+            )));
+            {
+                let active = mgr.active.as_ref().expect("active screen share");
+                assert!(active.audio.is_none());
+                assert_eq!(active.config.audio_mode, ScreenAudioMode::None);
+            }
+
+            // Even if cached audio_mode remained System while audio track is absent, retrying
+            // System audio must still trigger reconfiguration and publish an audio track.
+            mgr.active.as_mut().expect("active").config.audio_mode = ScreenAudioMode::System;
+
+            let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+            let upd_gen = mgr
+                .begin_update(
+                    Arc::clone(&room),
+                    upd_params(
+                        ScreenResolution::P720,
+                        ScreenFrameRate::Fps30,
+                        ScreenContentType::Smoothness,
+                        ScreenAudioMode::System,
+                    ),
+                    false,
+                    upd_tx,
+                )
+                .expect("begin_update");
+            let outcome = recv_outcome(&mut upd_rx).await;
+            assert_eq!(outcome.generation, upd_gen);
+            assert!(outcome.audio_changed);
+            assert!(outcome.new_audio.is_some());
+
+            let events = mgr.complete_update(outcome, Some(Arc::clone(&room)), false);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: true,
+                    ..
+                }
+            )));
+            let active = mgr.active.as_ref().expect("active screen share");
+            assert!(active.audio.is_some());
+            assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
+            assert!(log.lock().unwrap().contains(&"capture:update_audio_other"));
 
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);

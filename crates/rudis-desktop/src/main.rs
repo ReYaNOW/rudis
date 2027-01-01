@@ -618,8 +618,10 @@ impl RudisDesktopApp {
     }
 
     fn flush_completed_attachment_saves(&mut self, snapshot: &rudis_core::AppStateSnapshot) {
+        let current_user_id = snapshot.me.as_ref().map(|u| u.id);
         let ready_to_copy = collect_completed_attachment_saves(
             &mut self.pending_saves,
+            current_user_id,
             &snapshot.attachment_states,
         );
         for (_, rel_path, dest_path) in ready_to_copy {
@@ -785,12 +787,14 @@ impl RudisDesktopApp {
     fn spawn_save_file(&self, suggested_name: String, attachment_id: Uuid) {
         let sink: ExternalRequestSink = self.requests_log.sink().clone();
         let proxy = self.proxy.clone();
+        let user_id = self.ui.snapshot().me.as_ref().map(|u| u.id);
         if rudis_platform::native_dialog_requires_main_thread() {
             if let Some(dest_path) =
                 rudis_platform::save_file(&sink, "Сохранить вложение", &suggested_name)
             {
                 let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
                     attachment_id,
+                    user_id,
                     dest_path,
                 });
             }
@@ -803,6 +807,7 @@ impl RudisDesktopApp {
                     {
                         let _ = proxy.send_event(DesktopUserEvent::SaveFileChosen {
                             attachment_id,
+                            user_id,
                             dest_path,
                         });
                     }
@@ -1186,12 +1191,25 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
             }
             DesktopUserEvent::SaveFileChosen {
                 attachment_id,
+                user_id,
                 dest_path,
             } => {
-                let current_state = self.ui.snapshot().attachment_states.get(&attachment_id);
+                let snapshot = self.ui.snapshot();
+                let current_user_id = snapshot.me.as_ref().map(|u| u.id);
+                if user_id.is_none() || current_user_id != user_id {
+                    tracing::debug!(
+                        ?attachment_id,
+                        ?user_id,
+                        ?current_user_id,
+                        "ignoring stale SaveFileChosen after logout or account switch"
+                    );
+                    return;
+                }
+                let current_state = snapshot.attachment_states.get(&attachment_id);
                 match register_pending_save(
                     &mut self.pending_saves,
                     attachment_id,
+                    current_user_id,
                     dest_path,
                     current_state,
                 ) {

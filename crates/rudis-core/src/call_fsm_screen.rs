@@ -243,8 +243,19 @@ impl CallFsm {
     }
 
     /// Handles screen-sharing [`MediaEvent`] variants.
-    pub(super) fn on_screen_media_event(&mut self, event: MediaEvent, state: &mut AppState) {
+    pub(super) fn on_screen_media_event(
+        &mut self,
+        event: MediaEvent,
+        media: &dyn MediaEngine,
+        state: &mut AppState,
+    ) {
         if state.active_call.is_none() {
+            if matches!(
+                event,
+                MediaEvent::ScreenShareStarted { .. } | MediaEvent::ScreenShareUpdated { .. }
+            ) {
+                let _ = media.stop_screen_share();
+            }
             return;
         }
         match event {
@@ -263,6 +274,10 @@ impl CallFsm {
                     local.audio_active = audio_active;
                     local.starting = false;
                     state.bump_revision();
+                } else {
+                    // Fail-closed: never allow an unexpected screen-share broadcast
+                    // without a visible local UI indicator and stop button.
+                    let _ = media.stop_screen_share();
                 }
             }
             MediaEvent::ScreenShareUpdated {
@@ -280,6 +295,8 @@ impl CallFsm {
                     local.audio_active = audio_active;
                     local.starting = false;
                     state.bump_revision();
+                } else {
+                    let _ = media.stop_screen_share();
                 }
             }
             MediaEvent::ScreenShareStopped { reason } => {

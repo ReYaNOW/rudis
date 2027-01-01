@@ -5,8 +5,13 @@ use crate::updater::{
     PE_MACHINE_I386, PreparedUpdate, PreparedUpdatePayload, StagedArtifactKind, TargetPlatformOs,
     UpdateError, UpdateTargetAccess, check_install_target_for_dir, extract_zip_safely,
     is_rudis_backup_name, is_within_updates_cache, read_binary_header, unique_staging_token,
-    validate_macho_header, validate_pe_header, validate_staged_payload, write_last_update_error_in,
+    validate_macho_header, validate_macos_app_bundle_symlinks, validate_pe_header,
+    validate_staged_payload, write_last_update_error_in,
 };
+#[cfg(unix)]
+use crate::updater::{SymlinkTargetStep, validate_bundle_symlink_target, validate_symlink_chains};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -79,13 +84,28 @@ fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
         return None;
     }
+    let macos_meta = fs::symlink_metadata(macos_dir).ok()?;
+    if crate::metadata_is_link(&macos_meta) || !macos_meta.is_dir() {
+        return None;
+    }
     let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name() != Some(OsStr::new("Contents")) {
+        return None;
+    }
+    let contents_meta = fs::symlink_metadata(contents_dir).ok()?;
+    if crate::metadata_is_link(&contents_meta) || !contents_meta.is_dir() {
+        return None;
+    }
     let info_plist = contents_dir.join("Info.plist");
     let meta = fs::symlink_metadata(&info_plist).ok()?;
     if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
         return None;
     }
     let app_bundle = contents_dir.parent()?;
+    let bundle_meta = fs::symlink_metadata(app_bundle).ok()?;
+    if crate::metadata_is_link(&bundle_meta) || !bundle_meta.is_dir() {
+        return None;
+    }
     let is_app = app_bundle
         .file_name()
         .and_then(|name| name.to_str())
@@ -476,10 +496,14 @@ pub fn prepare_macos_update_in(
 fn ensure_unix_executable(path: &Path) -> Result<(), UpdateError> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mode = fs::symlink_metadata(path)
-        .map_err(|error| UpdateError::Io(error.to_string()))?
-        .permissions()
-        .mode();
+    let meta = fs::symlink_metadata(path).map_err(|error| UpdateError::Io(error.to_string()))?;
+    if crate::metadata_is_link(&meta) || !meta.file_type().is_file() {
+        return Err(UpdateError::InvalidBinary(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
     if mode & 0o100 == 0 {
         fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o755))
             .map_err(|error| UpdateError::Io(error.to_string()))?;
@@ -505,25 +529,103 @@ fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), Upd
 }
 
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), UpdateError> {
+    #[cfg(unix)]
+    {
+        let mut rel_parts = Vec::new();
+        let mut copied_symlinks = HashMap::new();
+        copy_dir_recursive_unix(source, destination, &mut rel_parts, &mut copied_symlinks)?;
+        validate_symlink_chains(&copied_symlinks, true)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
+        for entry in fs::read_dir(source).map_err(|error| UpdateError::Io(error.to_string()))? {
+            let entry = entry.map_err(|error| UpdateError::Io(error.to_string()))?;
+            let src_path = entry.path();
+            let dst_path = destination.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_path)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            if crate::metadata_is_link(&meta) {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "unexpected symlink during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+            if meta.is_dir() {
+                copy_dir_recursive(&src_path, &dst_path)?;
+            } else if meta.file_type().is_file() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|error| UpdateError::Io(error.to_string()))?;
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            } else {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "unexpected special file during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn copy_dir_recursive_unix(
+    source: &Path,
+    destination: &Path,
+    rel_parts: &mut Vec<String>,
+    copied_symlinks: &mut HashMap<Vec<String>, Vec<SymlinkTargetStep>>,
+) -> Result<(), UpdateError> {
     fs::create_dir_all(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
     for entry in fs::read_dir(source).map_err(|error| UpdateError::Io(error.to_string()))? {
         let entry = entry.map_err(|error| UpdateError::Io(error.to_string()))?;
         let src_path = entry.path();
-        let dst_path = destination.join(entry.file_name());
+        let file_name = entry.file_name();
+        let dst_path = destination.join(&file_name);
         let meta =
             fs::symlink_metadata(&src_path).map_err(|error| UpdateError::Io(error.to_string()))?;
-        if crate::metadata_is_link(&meta) {
-            return Err(UpdateError::InvalidArchive(format!(
-                "unexpected symlink during app bundle staging: {}",
-                src_path.display()
-            )));
-        }
-        if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
+
+        let lower_name = match file_name.to_str() {
+            Some(name) => name.to_ascii_lowercase(),
+            None if crate::metadata_is_link(&meta) => {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "symlink has non-UTF-8 path during app bundle staging: {}",
+                    src_path.display()
+                )));
+            }
+            None => file_name.to_string_lossy().to_ascii_lowercase(),
+        };
+
+        rel_parts.push(lower_name);
+        let step_result = if crate::metadata_is_link(&meta) {
+            let target =
+                fs::read_link(&src_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+            let target_str = target.to_str().ok_or_else(|| {
+                UpdateError::InvalidArchive(format!(
+                    "symlink target is not valid UTF-8 during app bundle staging: {}",
+                    src_path.display()
+                ))
+            })?;
+            let raw_name = rel_parts.join("/");
+            let steps = validate_bundle_symlink_target(rel_parts, target_str, &raw_name)?;
+            std::os::unix::fs::symlink(&target, &dst_path)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            copied_symlinks.insert(rel_parts.clone(), steps);
+            Ok(())
+        } else if meta.is_dir() {
+            copy_dir_recursive_unix(&src_path, &dst_path, rel_parts, copied_symlinks)
+        } else if meta.file_type().is_file() {
             fs::copy(&src_path, &dst_path).map_err(|error| UpdateError::Io(error.to_string()))?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
-        }
+            Ok(())
+        } else {
+            Err(UpdateError::InvalidArchive(format!(
+                "unexpected special file during app bundle staging: {}",
+                src_path.display()
+            )))
+        };
+        rel_parts.pop();
+        step_result?;
     }
     Ok(())
 }
@@ -725,6 +827,25 @@ pub fn swap_linux_binaries_in_dir(
     new_main: &Path,
     new_worker: &Path,
 ) -> Result<(), UpdateError> {
+    swap_linux_binaries_in_dir_with_rename(
+        install_dir,
+        main_name,
+        new_main,
+        new_worker,
+        |src, dst| fs::rename(src, dst),
+    )
+}
+
+fn swap_linux_binaries_in_dir_with_rename<F>(
+    install_dir: &Path,
+    main_name: &OsStr,
+    new_main: &Path,
+    new_worker: &Path,
+    mut rename: F,
+) -> Result<(), UpdateError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
     let pid = std::process::id();
     let target_main = install_dir.join(main_name);
     let target_worker = install_dir.join("rudis-media-worker");
@@ -776,7 +897,7 @@ pub fn swap_linux_binaries_in_dir(
         _ => false,
     };
 
-    if let Err(error) = fs::rename(&staged_worker, &target_worker) {
+    if let Err(error) = rename(&staged_worker, &target_worker) {
         let _ = fs::remove_file(&staged_worker);
         let _ = fs::remove_file(&staged_main);
         let _ = fs::remove_file(&backup_worker);
@@ -788,18 +909,25 @@ pub fn swap_linux_binaries_in_dir(
         )));
     }
 
-    if let Err(error) = fs::rename(&staged_main, &target_main) {
+    if let Err(error) = rename(&staged_main, &target_main) {
         let _ = fs::remove_file(&staged_main);
         if had_main_backup {
             let _ = fs::remove_file(&backup_main);
         }
         // Roll back the first rename immediately. If rollback fails, preserve backup_worker
-        // on disk and surface the rollback error instead of silently deleting the backup.
+        // under an emergency `.rollback-backup.<pid>` name excluded from startup cleanup
+        // and surface the rollback error instead of silently deleting the backup.
         if had_old_worker {
-            if let Err(rollback_error) = fs::rename(&backup_worker, &target_worker) {
+            if let Err(rollback_error) = rename(&backup_worker, &target_worker) {
+                let emergency_backup =
+                    install_dir.join(format!(".rudis-media-worker.rollback-backup.{pid}"));
+                let preserved = match rename(&backup_worker, &emergency_backup) {
+                    Ok(()) => emergency_backup,
+                    Err(_) => backup_worker,
+                };
                 return Err(UpdateError::Io(format!(
                     "failed to replace main executable: {error}; rollback of rudis-media-worker from {} failed: {rollback_error}",
-                    backup_worker.display()
+                    preserved.display()
                 )));
             }
         } else if let Err(rollback_error) = fs::remove_file(&target_worker)
@@ -960,6 +1088,7 @@ pub fn validate_apply_update_paths(
                     "macOS target_dir must be a .app bundle".to_string(),
                 ));
             }
+            ensure_non_symlink_dir(&target_dir.join("Contents"), "target Contents")?;
             ensure_non_symlink_file(
                 &target_dir.join("Contents").join("Info.plist"),
                 "target Contents/Info.plist",
@@ -992,10 +1121,16 @@ pub fn validate_apply_update_paths(
                 ));
             }
 
+            ensure_non_symlink_dir(&source_dir.join("Contents"), "source Contents")?;
             ensure_non_symlink_file(
                 &source_dir.join("Contents").join("Info.plist"),
                 "source Contents/Info.plist",
             )?;
+            ensure_non_symlink_dir(
+                &source_dir.join("Contents").join("MacOS"),
+                "source Contents/MacOS",
+            )?;
+            validate_macos_app_bundle_symlinks(source_dir)?;
             let expected_cputype = if target_os == TargetPlatformOs::MacOsAarch64 {
                 MACHO_CPU_TYPE_ARM64
             } else {
@@ -1320,7 +1455,27 @@ fn apply_windows_portable_update_in(
             }
             Ok(())
         }
-        Err(message) => {
+        Err(mut message) => {
+            if crate::path_entry_exists(&bak_main) {
+                let emergency_main =
+                    target_dir.join(format!(".rudis-desktop.rollback-backup.{pid}"));
+                if fs::rename(&bak_main, &emergency_main).is_ok() {
+                    message.push_str(&format!(
+                        " (main backup preserved at {})",
+                        emergency_main.display()
+                    ));
+                }
+            }
+            if crate::path_entry_exists(&bak_worker) {
+                let emergency_worker =
+                    target_dir.join(format!(".rudis-media-worker.rollback-backup.{pid}"));
+                if fs::rename(&bak_worker, &emergency_worker).is_ok() {
+                    message.push_str(&format!(
+                        " (worker backup preserved at {})",
+                        emergency_worker.display()
+                    ));
+                }
+            }
             record_last_update_error_in(state_dir, &message);
             if relaunch {
                 relaunch_windows_binary(&dst_main, None);
@@ -1515,11 +1670,19 @@ fn apply_macos_bundle_update_in(
             Ok(())
         }
         Err(swap_err) => {
-            record_last_update_error_in(state_dir, &swap_err.message);
+            let mut message = swap_err.message;
+            if swap_err.rollback_failed {
+                let emergency_bak =
+                    parent.join(format!(".Rudis.app.rollback-backup.{}", std::process::id()));
+                if fs::rename(&bak_app, &emergency_bak).is_ok() {
+                    message.push_str(&format!(" (preserved at {})", emergency_bak.display()));
+                }
+            }
+            record_last_update_error_in(state_dir, &message);
             if relaunch && !swap_err.rollback_failed {
                 relaunch_macos_bundle(target_dir);
             }
-            Err(UpdateError::Io(swap_err.message))
+            Err(UpdateError::Io(message))
         }
     }
 }

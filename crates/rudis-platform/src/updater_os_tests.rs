@@ -995,3 +995,354 @@ fn linux_swap_binaries_rolls_back_worker_when_main_is_directory() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn validate_apply_update_paths_rejects_macos_symlink_ancestors_and_escapes() {
+    use crate::updater::MACHO_CPU_TYPE_ARM64;
+
+    let mut macho_arm64 = vec![0u8; 32];
+    macho_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    macho_arm64[4..8].copy_from_slice(&MACHO_CPU_TYPE_ARM64.to_le_bytes());
+
+    let dir = TempDir::new();
+    let cache_dir = dir.path().join("cache");
+    let apps_dir = dir.path().join("Applications");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    fs::create_dir_all(&apps_dir).expect("create apps dir");
+
+    let target_app = apps_dir.join("Rudis.app");
+    let source_app = apps_dir.join(".Rudis.app.new.42");
+    populate_test_macos_bundle(&target_app, &macho_arm64, &macho_arm64);
+    populate_test_macos_bundle(&source_app, &macho_arm64, &macho_arm64);
+
+    // Valid relative framework symlinks inside source_app must be accepted.
+    let fw_ver_a = source_app.join("Contents/Frameworks/Foo.framework/Versions/A");
+    fs::create_dir_all(&fw_ver_a).expect("create framework Versions/A");
+    fs::write(fw_ver_a.join("Foo"), b"framework-binary").expect("write framework binary");
+    std::os::unix::fs::symlink(
+        "A",
+        source_app.join("Contents/Frameworks/Foo.framework/Versions/Current"),
+    )
+    .expect("symlink Current");
+    std::os::unix::fs::symlink(
+        "Versions/Current/Foo",
+        source_app.join("Contents/Frameworks/Foo.framework/Foo"),
+    )
+    .expect("symlink Foo");
+
+    let helper_exe = source_app.join("Contents/MacOS/Rudis");
+    validate_apply_update_paths(
+        TargetPlatformOs::MacOsAarch64,
+        &helper_exe,
+        &cache_dir,
+        &source_app,
+        &target_app,
+    )
+    .expect("valid macOS bundle with internal framework symlinks must pass");
+
+    // 1. Escaping symlink inside source_app/Contents/Resources must be rejected.
+    fs::create_dir_all(source_app.join("Contents/Resources")).expect("create Resources");
+    let escape_link = source_app.join("Contents/Resources/escape");
+    std::os::unix::fs::symlink("../../../outside", &escape_link).expect("symlink escape");
+    assert!(
+        validate_apply_update_paths(
+            TargetPlatformOs::MacOsAarch64,
+            &helper_exe,
+            &cache_dir,
+            &source_app,
+            &target_app,
+        )
+        .is_err(),
+        "escaping symlink inside source_app must be rejected"
+    );
+    fs::remove_file(&escape_link).expect("remove escape link");
+
+    // 2. source_app/Contents/MacOS as symlink (even internal) must be rejected.
+    let linked_macos_src = apps_dir.join(".Rudis.app.new.43");
+    fs::create_dir_all(linked_macos_src.join("Contents/Resources/RealMacOS"))
+        .expect("create RealMacOS");
+    fs::write(linked_macos_src.join("Contents/Info.plist"), b"<plist/>").expect("write plist");
+    fs::write(
+        linked_macos_src.join("Contents/Resources/RealMacOS/Rudis"),
+        &macho_arm64,
+    )
+    .expect("write main");
+    fs::write(
+        linked_macos_src.join("Contents/Resources/RealMacOS/rudis-media-worker"),
+        &macho_arm64,
+    )
+    .expect("write worker");
+    std::os::unix::fs::symlink(
+        "Resources/RealMacOS",
+        linked_macos_src.join("Contents/MacOS"),
+    )
+    .expect("symlink MacOS");
+    assert!(
+        validate_apply_update_paths(
+            TargetPlatformOs::MacOsAarch64,
+            &linked_macos_src.join("Contents/MacOS/Rudis"),
+            &cache_dir,
+            &linked_macos_src,
+            &target_app,
+        )
+        .is_err(),
+        "symlinked source Contents/MacOS must be rejected"
+    );
+
+    // 3. source_app/Contents as symlink must be rejected.
+    let linked_contents_src = apps_dir.join(".Rudis.app.new.44");
+    fs::create_dir_all(linked_contents_src.join("RealContents/MacOS"))
+        .expect("create RealContents");
+    fs::write(
+        linked_contents_src.join("RealContents/Info.plist"),
+        b"<plist/>",
+    )
+    .expect("write plist");
+    fs::write(
+        linked_contents_src.join("RealContents/MacOS/Rudis"),
+        &macho_arm64,
+    )
+    .expect("write main");
+    fs::write(
+        linked_contents_src.join("RealContents/MacOS/rudis-media-worker"),
+        &macho_arm64,
+    )
+    .expect("write worker");
+    std::os::unix::fs::symlink("RealContents", linked_contents_src.join("Contents"))
+        .expect("symlink Contents");
+    assert!(
+        validate_apply_update_paths(
+            TargetPlatformOs::MacOsAarch64,
+            &linked_contents_src.join("Contents/MacOS/Rudis"),
+            &cache_dir,
+            &linked_contents_src,
+            &target_app,
+        )
+        .is_err(),
+        "symlinked source Contents must be rejected"
+    );
+
+    // 4. target_app/Contents as symlink must be rejected.
+    let linked_target_app = apps_dir.join("SymlinkTarget.app");
+    fs::create_dir_all(linked_target_app.join("RealContents/MacOS"))
+        .expect("create target RealContents");
+    fs::write(
+        linked_target_app.join("RealContents/Info.plist"),
+        b"<plist/>",
+    )
+    .expect("write target plist");
+    std::os::unix::fs::symlink("RealContents", linked_target_app.join("Contents"))
+        .expect("symlink target Contents");
+    assert!(
+        validate_apply_update_paths(
+            TargetPlatformOs::MacOsAarch64,
+            &helper_exe,
+            &cache_dir,
+            &source_app,
+            &linked_target_app,
+        )
+        .is_err(),
+        "symlinked target Contents must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_dir_recursive_recreates_valid_symlinks_and_rejects_unsafe_symlinks() {
+    use super::copy_dir_recursive;
+
+    let dir = TempDir::new();
+    let src = dir.path().join("src/Rudis.app");
+    let dst = dir.path().join("dst/.Rudis.app.new");
+    populate_test_macos_bundle(&src, b"main-bin", b"worker-bin");
+
+    let fw_ver_a = src.join("Contents/Frameworks/Foo.framework/Versions/A");
+    fs::create_dir_all(&fw_ver_a).expect("create framework Versions/A");
+    fs::write(fw_ver_a.join("Foo"), b"framework-binary").expect("write framework binary");
+    std::os::unix::fs::symlink(
+        "A",
+        src.join("Contents/Frameworks/Foo.framework/Versions/Current"),
+    )
+    .expect("symlink Current");
+    std::os::unix::fs::symlink(
+        "Versions/Current/Foo",
+        src.join("Contents/Frameworks/Foo.framework/Foo"),
+    )
+    .expect("symlink Foo");
+
+    copy_dir_recursive(&src, &dst).expect("copy_dir_recursive must preserve valid symlinks");
+
+    let dst_current = dst.join("Contents/Frameworks/Foo.framework/Versions/Current");
+    let dst_foo = dst.join("Contents/Frameworks/Foo.framework/Foo");
+    assert!(
+        fs::symlink_metadata(&dst_current)
+            .expect("stat copied Current")
+            .file_type()
+            .is_symlink(),
+        "Current must be recreated as a symlink, not dereferenced"
+    );
+    assert!(
+        fs::symlink_metadata(&dst_foo)
+            .expect("stat copied Foo")
+            .file_type()
+            .is_symlink(),
+        "Foo must be recreated as a symlink, not dereferenced"
+    );
+    assert_eq!(
+        fs::read_link(&dst_current).expect("read copied Current link"),
+        Path::new("A")
+    );
+    assert_eq!(
+        fs::read_link(&dst_foo).expect("read copied Foo link"),
+        Path::new("Versions/Current/Foo")
+    );
+    assert_eq!(
+        fs::read(&dst_foo).expect("read through copied symlink chain"),
+        b"framework-binary"
+    );
+
+    // 1. Escaping relative symlink must be rejected.
+    let esc_src = dir.path().join("esc-src/Rudis.app");
+    let esc_dst = dir.path().join("esc-dst/.Rudis.app.new");
+    fs::create_dir_all(esc_src.join("Contents/Resources")).expect("create esc Resources");
+    std::os::unix::fs::symlink("../../../outside", esc_src.join("Contents/Resources/bad"))
+        .expect("symlink bad");
+    assert!(matches!(
+        copy_dir_recursive(&esc_src, &esc_dst),
+        Err(UpdateError::InvalidArchive(_))
+    ));
+
+    // 2. Absolute symlink must be rejected.
+    let abs_src = dir.path().join("abs-src/Rudis.app");
+    let abs_dst = dir.path().join("abs-dst/.Rudis.app.new");
+    fs::create_dir_all(abs_src.join("Contents/Resources")).expect("create abs Resources");
+    std::os::unix::fs::symlink("/etc/passwd", abs_src.join("Contents/Resources/abs"))
+        .expect("symlink abs");
+    assert!(matches!(
+        copy_dir_recursive(&abs_src, &abs_dst),
+        Err(UpdateError::InvalidArchive(_))
+    ));
+
+    // 3. Disallowed executable path symlink (Contents/MacOS/Rudis) must be rejected.
+    let bin_src = dir.path().join("bin-src/Rudis.app");
+    let bin_dst = dir.path().join("bin-dst/.Rudis.app.new");
+    fs::create_dir_all(bin_src.join("Contents/MacOS")).expect("create bin MacOS");
+    fs::create_dir_all(bin_src.join("Contents/Resources")).expect("create bin Resources");
+    fs::write(bin_src.join("Contents/Resources/Rudis"), b"bin").expect("write target");
+    std::os::unix::fs::symlink("../Resources/Rudis", bin_src.join("Contents/MacOS/Rudis"))
+        .expect("symlink Rudis");
+    assert!(matches!(
+        copy_dir_recursive(&bin_src, &bin_dst),
+        Err(UpdateError::InvalidArchive(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_failed_rollback_preserves_emergency_backup_across_startup_cleanup() {
+    use super::{run_cleanup_update_in, swap_linux_binaries_in_dir_with_rename};
+    use crate::updater::{cleanup_stale_staging_in, is_rudis_backup_name};
+
+    assert!(is_rudis_backup_name(".rudis-media-worker.bak.1234"));
+    assert!(is_rudis_backup_name(".Rudis.app.bak.1234"));
+    assert!(!is_rudis_backup_name(
+        ".rudis-media-worker.rollback-backup.1234"
+    ));
+    assert!(!is_rudis_backup_name(".Rudis.app.rollback-backup.1234"));
+
+    let dir = TempDir::new();
+    let install_dir = dir.path().join("install");
+    let cache_dir = dir.path().join("cache");
+    let stage_dir = cache_dir.join("updates").join("stage-cleanup-test");
+    fs::create_dir_all(&install_dir).expect("create install dir");
+    fs::create_dir_all(&stage_dir).expect("create stage dir");
+
+    let old_main = b"old-linux-desktop-v1";
+    let old_worker = b"old-linux-media-worker-v1";
+    let new_main = b"new-linux-desktop-v2";
+    let new_worker = b"new-linux-media-worker-v2";
+
+    fs::write(install_dir.join("rudis-desktop"), old_main).expect("write old main");
+    fs::write(install_dir.join("rudis-media-worker"), old_worker).expect("write old worker");
+    fs::write(stage_dir.join("rudis-desktop"), new_main).expect("write new main");
+    fs::write(stage_dir.join("rudis-media-worker"), new_worker).expect("write new worker");
+
+    let pid = std::process::id();
+    let staged_main = install_dir.join(format!(".rudis-desktop.new.{pid}"));
+    let target_main = install_dir.join("rudis-desktop");
+    let backup_worker = install_dir.join(format!(".rudis-media-worker.bak.{pid}"));
+    let target_worker = install_dir.join("rudis-media-worker");
+    let emergency_backup = install_dir.join(format!(".rudis-media-worker.rollback-backup.{pid}"));
+
+    let err = swap_linux_binaries_in_dir_with_rename(
+        &install_dir,
+        OsStr::new("rudis-desktop"),
+        &stage_dir.join("rudis-desktop"),
+        &stage_dir.join("rudis-media-worker"),
+        |src, dst| {
+            if src == staged_main && dst == target_main {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated main rename failure",
+                ));
+            }
+            if src == backup_worker && dst == target_worker {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated worker rollback failure",
+                ));
+            }
+            fs::rename(src, dst)
+        },
+    )
+    .expect_err("failed main swap + failed rollback must return Err");
+
+    assert!(
+        matches!(err, UpdateError::Io(ref msg) if msg.contains(".rollback-backup.")),
+        "error must report emergency rollback backup path, got {err:?}"
+    );
+    assert!(
+        !backup_worker.exists(),
+        "temporary .bak.<pid> should be moved to .rollback-backup.<pid>"
+    );
+    assert_eq!(
+        fs::read(&emergency_backup).expect("emergency rollback backup must exist"),
+        old_worker
+    );
+
+    // Plant a normal stale .bak.<pid> file and a stale stage dir, then run both cleanup paths.
+    let stale_bak = install_dir.join(".rudis-desktop.bak.99999");
+    fs::write(&stale_bak, b"stale-bak").expect("write stale bak");
+    let stale_stage = cache_dir.join("updates").join("stage-stale-1");
+    fs::create_dir_all(&stale_stage).expect("create stale stage");
+
+    cleanup_stale_staging_in(&cache_dir, Some(&install_dir));
+    assert!(
+        !stale_bak.exists(),
+        "normal stale .bak.<pid> must still be cleaned up on startup"
+    );
+    assert!(
+        !stale_stage.exists(),
+        "stale stage-* dir must be cleaned up on startup"
+    );
+    assert_eq!(
+        fs::read(&emergency_backup)
+            .expect("emergency rollback backup must survive cleanup_stale_staging_in"),
+        old_worker
+    );
+
+    // Also verify run_cleanup_update_in preserves the emergency backup.
+    let stage_for_cleanup = cache_dir.join("updates").join("stage-cleanup-2");
+    fs::create_dir_all(&stage_for_cleanup).expect("create second stage dir");
+    fs::write(&stale_bak, b"stale-bak-2").expect("write second stale bak");
+    run_cleanup_update_in(&cache_dir, Some(&install_dir), &stage_for_cleanup)
+        .expect("run_cleanup_update_in should succeed");
+    assert!(!stale_bak.exists());
+    assert!(!stage_for_cleanup.exists());
+    assert_eq!(
+        fs::read(&emergency_backup)
+            .expect("emergency rollback backup must survive run_cleanup_update_in"),
+        old_worker
+    );
+}

@@ -1,7 +1,7 @@
 //! Client state store, outbox deduplication, scoped attachment LRU cache, and keyring fallback.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,8 @@ pub struct AttachmentCache {
     budget_bytes: u64,
     access_clock: Arc<AtomicU64>,
     last_access: Arc<Mutex<HashMap<String, u64>>>,
+    cleared: Arc<AtomicBool>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for AttachmentCache {
@@ -160,6 +162,8 @@ impl AttachmentCache {
             budget_bytes,
             access_clock: Arc::new(AtomicU64::new(1)),
             last_access: Arc::new(Mutex::new(HashMap::new())),
+            cleared: Arc::new(AtomicBool::new(false)),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -197,10 +201,19 @@ impl AttachmentCache {
         format!("{}/{attachment_id}.bin", self.scope_dir)
     }
 
+    /// Marks this cache instance as cancelled/cleared so in-flight background writes
+    /// cannot repopulate the cache after logout or session switch.
+    pub(crate) fn cancel(&self) {
+        self.cleared.store(true, Ordering::Release);
+    }
+
     /// Reads an attachment from the scoped cache and updates its LRU recency.
     ///
     /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
     pub fn get(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let rel_path = self.rel_path_for(attachment_id);
         let Some(data) = self.storage.read_file(&rel_path)? else {
             return Ok(None);
@@ -221,6 +234,10 @@ impl AttachmentCache {
         if bytes.is_empty() {
             return Ok(rel_path);
         }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
         self.storage.write_file(&rel_path, bytes)?;
         self.touch(&rel_path);
         self.evict_over_budget(Some(&rel_path))?;
@@ -229,6 +246,10 @@ impl AttachmentCache {
 
     /// Removes a single attachment entry from the scoped cache.
     pub(crate) fn remove(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let rel_path = self.rel_path_for(attachment_id);
         if let Ok(mut map) = self.last_access.lock() {
             map.remove(&rel_path);
@@ -302,6 +323,9 @@ impl AttachmentCache {
         user_id: Uuid,
         avatar_hash: &str,
     ) -> Result<Option<Vec<u8>>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
             return Ok(None);
         };
@@ -322,6 +346,10 @@ impl AttachmentCache {
         let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
             return Ok(None);
         };
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
         self.storage.write_file(&rel_path, bytes)?;
         self.touch(&rel_path);
         self.evict_over_budget(Some(&rel_path))?;
@@ -343,6 +371,9 @@ impl AttachmentCache {
 
     /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
     pub fn clear(&self) -> Result<(), StorageError> {
+        self.cleared.store(true, Ordering::Release);
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cleared.store(true, Ordering::Release);
         if let Ok(mut map) = self.last_access.lock() {
             map.clear();
         }

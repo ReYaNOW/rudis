@@ -1239,7 +1239,7 @@ impl SettingsModalState {
         self.desired_cursor = if self.open { cursor } else { UiCursor::Default };
     }
 
-    fn compute_layout(
+    pub(crate) fn compute_layout(
         &mut self,
         snapshot: &AppStateSnapshot,
         ts: &mut TextSystem,
@@ -1422,27 +1422,26 @@ impl SettingsModalState {
             }
             SettingsTab::NotificationsTray => {
                 let sw_x = cx + cw - 58.0;
-                layout.toggle_tray_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 48.0, 42.0, 22.0), s));
+                layout.toggle_tray_rect = None;
                 layout.toggle_notifications_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 92.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 48.0, 42.0, 22.0), s));
                 layout.toggle_sounds_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 136.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 92.0, 42.0, 22.0), s));
                 layout.toggle_autoscroll_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 180.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 136.0, 42.0, 22.0), s));
                 layout.toggle_telemetry_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 224.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 180.0, 42.0, 22.0), s));
                 layout.toggle_telemetry_row_rect = Some(snap_rect(
-                    Rect::new(cx + 12.0, cy + 220.0, cw - 24.0, 48.0),
+                    Rect::new(cx + 12.0, cy + 176.0, cw - 24.0, 48.0),
                     s,
                 ));
                 layout.toggle_gif_metadata_rect =
-                    Some(snap_rect(Rect::new(sw_x, cy + 276.0, 42.0, 22.0), s));
+                    Some(snap_rect(Rect::new(sw_x, cy + 232.0, 42.0, 22.0), s));
                 layout.toggle_gif_metadata_row_rect = Some(snap_rect(
-                    Rect::new(cx + 12.0, cy + 272.0, cw - 24.0, 48.0),
+                    Rect::new(cx + 12.0, cy + 228.0, cw - 24.0, 48.0),
                     s,
                 ));
-                let diag_card_y = cy + 352.0;
+                let diag_card_y = cy + 308.0;
                 let diag_btn_w = btn_w(
                     ts,
                     "Отправить диагностический лог",

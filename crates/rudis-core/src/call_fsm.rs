@@ -852,7 +852,7 @@ impl CallFsm {
             | MediaEvent::ScreenAudioUnavailable { .. }
             | MediaEvent::RemoteScreenShareChanged { .. }
             | MediaEvent::RemoteScreenAudioChanged { .. }) => {
-                self.on_screen_media_event(event, state);
+                self.on_screen_media_event(event, media, state);
             }
             MediaEvent::Error(err) => {
                 state.set_status_banner(Some(err));

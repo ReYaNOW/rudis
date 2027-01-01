@@ -172,7 +172,7 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
         }
 
         let participants = load_call_participants(&mut tx, call_id).await?;
-        let mut evicted_user_ids = Vec::new();
+        let mut evicted_any = false;
         for p in &participants {
             if p.state == CallParticipantState::Joined
                 && !live_set.contains(&p.user_id.to_string())
@@ -188,7 +188,7 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
                 .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() > 0 {
-                    evicted_user_ids.push(p.user_id);
+                    evicted_any = true;
                 }
             }
         }
@@ -233,25 +233,12 @@ pub async fn reconcile_calls_once(state: &AppState) -> Result<ReconcileReport, A
                 )
                 .await;
             report.ended_active = report.ended_active.saturating_add(1);
-        } else if !evicted_user_ids.is_empty() {
+        } else if evicted_any {
+            // Evicted participants were already absent from LiveKit ListParticipants.
+            // Do not call LiveKit RemoveParticipant after commit: a user who concurrently
+            // rejoined via POST /join shares the same user_id identity and would be kicked.
             let call = load_call_dto(&mut tx, call_id).await?;
             tx.commit().await?;
-
-            for user_id in evicted_user_ids {
-                let identity = user_id.to_string();
-                if let Err(err) = state
-                    .livekit
-                    .remove_participant(&livekit_room, &identity)
-                    .await
-                {
-                    tracing::warn!(
-                        room = %livekit_room,
-                        user_id = %user_id,
-                        error = %err,
-                        "livekit remove_participant failed on reconciler eviction"
-                    );
-                }
-            }
 
             let summary = call_summary_from_dto(&call);
             state

@@ -150,3 +150,27 @@ fn admin_create_invite_double_click_emits_single_command_until_snapshot_updates(
     modal.handle_admin_click(click_x, click_y, &snapshot, &mut actions);
     assert_eq!(actions, vec![expected_cmd]);
 }
+
+#[test]
+fn notifications_tab_hides_minimize_to_tray_toggle_while_keeping_other_toggles() {
+    let snapshot = AppStateSnapshot::default();
+    let mut modal = SettingsModalState::new();
+    let _ = modal.open_on_tab(
+        crate::settings_modal::SettingsTab::NotificationsTray,
+        &snapshot,
+    );
+
+    let mut ts = TextSystem::without_fallback();
+    let vp = crate::Viewport::new(1280, 720, 1.0);
+    modal.compute_layout(&snapshot, &mut ts, vp);
+
+    assert!(
+        modal.layout.toggle_tray_rect.is_none(),
+        "dead minimize-to-tray toggle must not be laid out or rendered"
+    );
+    assert!(modal.layout.toggle_notifications_rect.is_some());
+    assert!(modal.layout.toggle_sounds_rect.is_some());
+    assert!(modal.layout.toggle_autoscroll_rect.is_some());
+    assert!(modal.layout.toggle_telemetry_rect.is_some());
+    assert!(modal.layout.toggle_gif_metadata_rect.is_some());
+}

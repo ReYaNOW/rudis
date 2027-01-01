@@ -650,12 +650,12 @@ async fn admin_disable_and_delete_during_active_calls_cleans_up_db_ws_and_liveki
 }
 
 // ---------------------------------------------------------------------------
-// 3. Reconciler eviction calls RemoveParticipant (partial) and DeleteRoom (end)
+// 3. Reconciler partial eviction skips RemoveParticipant; empty end calls DeleteRoom
 // ---------------------------------------------------------------------------
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn reconciler_eviction_calls_remove_participant_and_end_calls_delete_room(pool: PgPool) {
+async fn reconciler_eviction_skips_remove_participant_and_end_calls_delete_room(pool: PgPool) {
     let srv = TestServer::start(pool.clone()).await;
     let alice = srv.register("alice_rec_evict", "Alice").await;
     let bob = srv.register("bob_rec_evict", "Bob").await;
@@ -685,7 +685,9 @@ async fn reconciler_eviction_calls_remove_participant_and_end_calls_delete_room(
     .await
     .expect("backdate call");
 
-    // Partial eviction: only Alice is reported by LiveKit -> Bob evicted + RemoveParticipant called.
+    // Partial eviction: only Alice is reported by LiveKit -> Bob is marked left in DB,
+    // but RemoveParticipant must NOT be called (Bob is already absent from ListParticipants,
+    // and kicking by user_id after commit would disconnect a concurrent rejoin).
     srv.livekit
         .set_room_participants(&started.call.livekit_room, vec![alice.user.id.to_string()]);
     let rep_partial = reconcile_calls_once(&srv.state)
@@ -704,10 +706,8 @@ async fn reconciler_eviction_calls_remove_participant_and_end_calls_delete_room(
     .expect("bob state");
     assert_eq!(bob_state, "left");
     assert!(
-        srv.livekit
-            .removed_participants()
-            .contains(&(started.call.livekit_room.clone(), bob.user.id.to_string())),
-        "reconciler eviction must call RemoveParticipant in LiveKit"
+        srv.livekit.removed_participants().is_empty(),
+        "reconciler eviction of already-absent participant must not call RemoveParticipant in LiveKit"
     );
     assert!(
         !srv.livekit
@@ -715,6 +715,23 @@ async fn reconciler_eviction_calls_remove_participant_and_end_calls_delete_room(
             .contains(&started.call.livekit_room),
         "partial eviction must not delete the room"
     );
+
+    // Bob can cleanly rejoin after eviction without any stray RemoveParticipant call.
+    assert_eq!(
+        srv.post_call(&bob.tokens.access_token, started.call.id, "join")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    sqlx::query(
+        "UPDATE call_participants SET joined_at = now() - interval '35 seconds' \
+         WHERE call_id = $1 AND user_id = $2",
+    )
+    .bind(started.call.id)
+    .bind(bob.user.id)
+    .execute(&pool)
+    .await
+    .expect("backdate rejoined bob");
 
     // Final eviction: LiveKit reports 0 participants -> call ends + DeleteRoom called.
     srv.livekit
