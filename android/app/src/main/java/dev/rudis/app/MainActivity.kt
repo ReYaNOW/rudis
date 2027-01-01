@@ -89,6 +89,52 @@ internal sealed class CameraEnableDecision {
     ) : CameraEnableDecision()
 }
 
+private fun escapeJsonString(value: String): String {
+    val sb = StringBuilder(value.length + 2)
+    sb.append('"')
+    for (ch in value) {
+        when (ch) {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\b' -> sb.append("\\b")
+            '\u000C' -> sb.append("\\f")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            else -> if (ch.code < 0x20) {
+                sb.append(String.format("\\u%04x", ch.code))
+            } else {
+                sb.append(ch)
+            }
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}
+
+/**
+ * Pure JVM-testable serializer for `ActivityEvent::CallJoinApproved`.
+ */
+internal fun serializeCallJoinApprovedEvent(decision: CallJoinDecision.Proceed): String {
+    val acceptField = if (decision.acceptCallId != null) {
+        ",\"accept_call_id\":${escapeJsonString(decision.acceptCallId)}"
+    } else {
+        ""
+    }
+    return "{\"type\":\"call_join_approved\",\"chat_id\":${escapeJsonString(decision.chatId)},\"with_video\":${decision.withVideo}$acceptField}"
+}
+
+/**
+ * Pure JVM-testable dispatcher for the `exit_app` shell effect (`BackResult::ExitApp`).
+ */
+internal fun dispatchExitAppEffect(effectType: String, onExitApp: () -> Unit): Boolean {
+    if (effectType == "exit_app") {
+        onExitApp()
+        return true
+    }
+    return false
+}
+
 /**
  * Pure JVM-testable pre-flight permission gate for calls and camera.
  *
@@ -529,7 +575,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     // ---- ShellEffect handling ----
 
     private fun handleShellEffect(effect: JSONObject) {
-        when (effect.optString("type", "")) {
+        val effectType = effect.optString("type", "")
+        if (dispatchExitAppEffect(effectType) { moveTaskToBack(true) }) {
+            return
+        }
+        when (effectType) {
             "request_call_join" -> {
                 val chatId = effect.optString("chat_id", "")
                 if (chatId.isEmpty()) return
@@ -578,30 +628,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 if (decision.toastMessage != null) {
                     showToast(decision.toastMessage)
                 }
-                try {
-                    RudisApp.callServiceController.startForCall(
-                        this,
-                        decision.chatId,
-                        decision.withVideo,
-                        decision.acceptCallId,
-                    )
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "startForCall denied by system: $e")
-                    showToast(CallPermissionGate.MSG_MIC_REQUIRED)
-                    return
-                } catch (e: Exception) {
-                    if (Build.VERSION.SDK_INT >= 31 && e is ForegroundServiceStartNotAllowedException) {
-                        Log.w(TAG, "FGS start not allowed: $e")
-                        showToast(CallPermissionGate.MSG_MIC_REQUIRED)
-                        return
-                    }
-                    throw e
+                val payloadUtf8 = serializeCallJoinApprovedEvent(decision).toByteArray(Charsets.UTF_8)
+                if (activityGen > 0L) {
+                    NativeBridge.nativeActivityEvent(activityGen, payloadUtf8)
                 }
-                val payload = JSONObject()
-                    .put("type", "permission_result")
-                    .put("request_id", CallPermissionGate.REQ_CALL_JOIN.toLong())
-                    .put("granted", true)
-                NativeBridge.sendActivityEventJson(activityGen, payload)
                 requestFrameOnMain()
             }
         }

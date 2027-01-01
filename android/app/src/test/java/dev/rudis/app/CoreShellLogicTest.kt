@@ -355,4 +355,43 @@ class CoreShellLogicTest {
         assertTrue(SystemFontsBridge.shouldIncludeFontFile(smallTtc))
         assertFalse(SystemFontsBridge.shouldIncludeFontFile(File(tempFolder.root, "missing.ttf")))
     }
+
+    // ---- 5. CallJoinApproved payload serialization & ExitApp shell effect ----
+
+    @Test
+    fun callJoinApprovedPayloadSerialization() {
+        val startJson = serializeCallJoinApprovedEvent(
+            CallJoinDecision.Proceed(
+                chatId = "11111111-1111-1111-1111-111111111111",
+                withVideo = false,
+                acceptCallId = null,
+            ),
+        )
+        assertEquals(
+            "{\"type\":\"call_join_approved\",\"chat_id\":\"11111111-1111-1111-1111-111111111111\",\"with_video\":false}",
+            startJson,
+        )
+
+        val acceptJson = serializeCallJoinApprovedEvent(
+            CallJoinDecision.Proceed(
+                chatId = "22222222-2222-2222-2222-222222222222",
+                withVideo = true,
+                acceptCallId = "33333333-3333-3333-3333-333333333333",
+            ),
+        )
+        assertEquals(
+            "{\"type\":\"call_join_approved\",\"chat_id\":\"22222222-2222-2222-2222-222222222222\",\"with_video\":true,\"accept_call_id\":\"33333333-3333-3333-3333-333333333333\"}",
+            acceptJson,
+        )
+    }
+
+    @Test
+    fun exitAppShellEffectDispatchesMoveTaskToBack() {
+        var exitCount = 0
+        assertFalse(dispatchExitAppEffect("open_photo_picker") { exitCount++ })
+        assertEquals(0, exitCount)
+
+        assertTrue(dispatchExitAppEffect("exit_app") { exitCount++ })
+        assertEquals(1, exitCount)
+    }
 }

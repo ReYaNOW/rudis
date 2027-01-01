@@ -4,18 +4,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rudis_core::{CoreCommand, FrameSink, MemoryTrimLevel, UiVideoFrame, UiWaker};
+use rudis_core::{
+    AppStateSnapshot, CoreCommand, FrameSink, MemoryTrimLevel, UiVideoFrame, UiWaker,
+};
 use rudis_draw::{DrawList, Executor, TextureIds};
 use rudis_gl::GlExecutor;
-use rudis_proto::AttachmentUploadMode;
+use rudis_proto::{AttachmentUploadMode, CallKind, CallStatus};
 use rudis_text::{BitmapEmojiRaster, SystemFallbackFonts, TextSystem};
 use rudis_ui::mobile::{
-    AutofillHint, ImeFieldId, ImeFieldSpec, ImeInputType, MobileFrameCtx, MobileInsets,
+    AutofillHint, BackResult, ImeFieldId, ImeFieldSpec, ImeInputType, MobileFrameCtx, MobileInsets,
     MobileOrientation, MobileOutput, MobileUi, ShellEffect, TouchAction, TouchInput,
     safe_mobile_scale,
 };
 use rudis_ui::{AvatarTextureCache, VideoTexturePool};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::RudisCoreHost;
 use crate::protocol::{ActivityEvent, ProtocolError, TrimLevel, parse_activity_event};
@@ -154,9 +157,10 @@ enum ShellEffectJson<'a> {
     CopyToClipboard {
         text: &'a str,
     },
+    ExitApp,
 }
 
-fn serialize_frame_output(output: &MobileOutput) -> Vec<u8> {
+fn serialize_frame_output(output: &MobileOutput, exit_app: bool) -> Vec<u8> {
     let orientation = match output.orientation {
         MobileOrientation::Portrait => "portrait",
         MobileOrientation::LandscapeAllowed => "landscape_allowed",
@@ -166,11 +170,14 @@ fn serialize_frame_output(output: &MobileOutput) -> Vec<u8> {
         .iter()
         .map(ime_field_to_json)
         .collect::<Vec<_>>();
-    let shell_effects = output
+    let mut shell_effects = output
         .shell_effects
         .iter()
         .map(shell_effect_to_json)
         .collect::<Vec<_>>();
+    if exit_app {
+        shell_effects.push(ShellEffectJson::ExitApp);
+    }
     let payload = FrameJson {
         next_frame_ms: output.next_frame_ms,
         orientation,
@@ -263,6 +270,34 @@ pub struct UiSession<E: Executor = GlExecutor> {
     video_frames_scratch: Vec<UiVideoFrame>,
     viewport_px: (u32, u32),
     density: f32,
+    pending_exit_app: bool,
+}
+
+fn resolve_call_join_command(
+    snapshot: &AppStateSnapshot,
+    chat_id: Uuid,
+    with_video: bool,
+    accept_call_id: Option<Uuid>,
+) -> CoreCommand {
+    if let Some(call_id) = accept_call_id {
+        return CoreCommand::AcceptCall {
+            call_id,
+            with_video,
+        };
+    }
+    if let Some(summary) = snapshot.active_calls_by_chat.get(&chat_id)
+        && summary.kind == CallKind::Group
+        && summary.status == CallStatus::Active
+    {
+        return CoreCommand::JoinCall {
+            call_id: summary.id,
+            with_video,
+        };
+    }
+    CoreCommand::StartCall {
+        chat_id,
+        with_video,
+    }
 }
 
 impl<E: Executor> UiSession<E> {
@@ -286,6 +321,7 @@ impl<E: Executor> UiSession<E> {
             video_frames_scratch: Vec::with_capacity(8),
             viewport_px: (0, 0),
             density: 2.0,
+            pending_exit_app: false,
         }
     }
 
@@ -333,6 +369,7 @@ impl<E: Executor> UiSession<E> {
                 self.surface_backend.destroy_surface();
             }
             self.viewport_px = (0, 0);
+            self.pending_exit_app = false;
         }
         self.activity_gen = activity_gen;
         let _ = self.waker.attach(activity_gen, wake_cb);
@@ -348,6 +385,7 @@ impl<E: Executor> UiSession<E> {
         }
         let _ = self.waker.detach(activity_gen);
         self.activity_gen = 0;
+        self.pending_exit_app = false;
         true
     }
 
@@ -460,7 +498,9 @@ impl<E: Executor> UiSession<E> {
                     .send_command(CoreCommand::SetAppForeground(foreground));
             }
             ActivityEvent::BackPressed => {
-                let _ = self.mobile_ui.on_back();
+                if self.mobile_ui.on_back() == BackResult::ExitApp {
+                    self.pending_exit_app = true;
+                }
             }
             ActivityEvent::TextInput { field_id, text, .. } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
@@ -521,6 +561,15 @@ impl<E: Executor> UiSession<E> {
                 let _ = std::fs::remove_file(&path);
             }
             ActivityEvent::PermissionResult { .. } => {}
+            ActivityEvent::CallJoinApproved {
+                chat_id,
+                with_video,
+                accept_call_id,
+            } => {
+                let snapshot = host.runtime().snapshot();
+                let cmd = resolve_call_join_command(&snapshot, chat_id, with_video, accept_call_id);
+                let _ = host.runtime().send_command(cmd);
+            }
             ActivityEvent::SetCameraEnabled { enabled } => {
                 let _ = host
                     .runtime()
@@ -608,7 +657,8 @@ impl<E: Executor> UiSession<E> {
             return None;
         }
         if self.viewport_px.0 == 0 || self.viewport_px.1 == 0 {
-            return Some(serialize_frame_output(&MobileOutput::default()));
+            let exit_app = std::mem::take(&mut self.pending_exit_app);
+            return Some(serialize_frame_output(&MobileOutput::default(), exit_app));
         }
 
         let snapshot = host.runtime().snapshot();
@@ -636,7 +686,8 @@ impl<E: Executor> UiSession<E> {
             let _ = host.runtime().send_command(cmd.clone());
         }
 
-        Some(serialize_frame_output(&output))
+        let exit_app = std::mem::take(&mut self.pending_exit_app);
+        Some(serialize_frame_output(&output, exit_app))
     }
 }
 
@@ -1153,5 +1204,211 @@ mod tests {
 
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_call_join_approved_and_camera_enable_activity_events() {
+        let waker = Arc::new(ActivityUiWaker::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let destroys = Arc::new(AtomicUsize::new(0));
+        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+            Arc::clone(&waker),
+            Box::new(CountingBackend::new(Arc::clone(&destroys))),
+        );
+        assert!(session.attach_activity(
+            1,
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        ));
+
+        let dir = std::env::temp_dir().join(format!("rudis-ui-call-join-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let host = RudisCoreHost::new(
+            HostInitConfig {
+                files_dir: dir.clone(),
+                device_label: "Android Test".to_string(),
+                default_server_url: Some("https://rudis.example.test".to_string()),
+                os_version: "Android 15 (API 35)".to_string(),
+            },
+            HostBridges {
+                keystore: Arc::new(NoopKeystore),
+                media: Arc::new(NoopCallBridge),
+                notifications: Arc::new(NoopNotifications),
+                shell: Arc::new(NoopShellBridge),
+                waker: Arc::clone(&waker) as Arc<dyn UiWaker>,
+            },
+        )
+        .expect("host init");
+
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let call_join_payload = format!(
+            r#"{{"type":"call_join_approved","chat_id":"{chat_id}","with_video":true,"accept_call_id":"{call_id}"}}"#
+        );
+        let handled = session
+            .on_activity_event(1, &host, call_join_payload.as_bytes())
+            .expect("call_join_approved must parse and dispatch");
+        assert!(handled);
+
+        let cam_payload = br#"{"type":"set_camera_enabled","enabled":true}"#;
+        let cam_handled = session
+            .on_activity_event(1, &host, cam_payload)
+            .expect("set_camera_enabled must parse and dispatch");
+        assert!(cam_handled);
+        assert!(wakes.load(Ordering::SeqCst) >= 2);
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_back_pressed_on_root_screen_emits_one_shot_exit_app_effect() {
+        let waker = Arc::new(ActivityUiWaker::new());
+        let destroys = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+            Arc::clone(&waker),
+            Box::new(CountingBackend::new(Arc::clone(&destroys))),
+        );
+        assert!(session.attach_activity(1, None));
+        assert!(session.on_surface_created(
+            1,
+            CountingExecutor {
+                execute_calls: Arc::clone(&exec_calls),
+            },
+        ));
+        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+        let dir = std::env::temp_dir().join(format!("rudis-ui-exit-app-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let host = RudisCoreHost::new(
+            HostInitConfig {
+                files_dir: dir.clone(),
+                device_label: "Android Test".to_string(),
+                default_server_url: Some("https://rudis.example.test".to_string()),
+                os_version: "Android 15 (API 35)".to_string(),
+            },
+            HostBridges {
+                keystore: Arc::new(NoopKeystore),
+                media: Arc::new(NoopCallBridge),
+                notifications: Arc::new(NoopNotifications),
+                shell: Arc::new(NoopShellBridge),
+                waker: Arc::clone(&waker) as Arc<dyn UiWaker>,
+            },
+        )
+        .expect("host init");
+
+        let handled = session
+            .on_activity_event(1, &host, br#"{"type":"back_pressed"}"#)
+            .expect("back_pressed must parse");
+        assert!(handled);
+
+        let frame1 = session
+            .render_frame(1, &host, 1_000_000)
+            .expect("frame1 json");
+        let json1: serde_json::Value = serde_json::from_slice(&frame1).expect("valid json1");
+        let effects1 = json1["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert!(
+            effects1
+                .iter()
+                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("exit_app")),
+            "root back_pressed must emit exit_app shell effect, got: {json1}"
+        );
+
+        // Second frame must NOT re-emit exit_app (one-shot).
+        let frame2 = session
+            .render_frame(1, &host, 2_000_000)
+            .expect("frame2 json");
+        let json2: serde_json::Value = serde_json::from_slice(&frame2).expect("valid json2");
+        let effects2 = json2["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert!(
+            !effects2
+                .iter()
+                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("exit_app")),
+            "exit_app must be consumed on first frame, got: {json2}"
+        );
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_call_join_command_accept_join_and_start() {
+        use rudis_core::AppStateSnapshot;
+        use rudis_proto::{CallKind, CallStatus, CallSummaryDto};
+
+        let chat_id = Uuid::new_v4();
+        let incoming_call_id = Uuid::new_v4();
+        let group_call_id = Uuid::new_v4();
+        let starter_id = Uuid::new_v4();
+
+        // 1. accept_call_id present -> AcceptCall.
+        let empty = AppStateSnapshot::default();
+        assert!(matches!(
+            super::resolve_call_join_command(&empty, chat_id, true, Some(incoming_call_id)),
+            CoreCommand::AcceptCall {
+                call_id,
+                with_video: true,
+            } if call_id == incoming_call_id
+        ));
+
+        // 2. No accept_call_id, active group call in chat -> JoinCall.
+        let active_group: CallSummaryDto = serde_json::from_value(serde_json::json!({
+            "id": group_call_id,
+            "chat_id": chat_id,
+            "kind": CallKind::Group,
+            "status": CallStatus::Active,
+            "started_by": starter_id,
+            "started_at": "2027-01-01T00:00:00Z",
+            "participants": [],
+        }))
+        .expect("active group CallSummaryDto");
+        let mut with_group = AppStateSnapshot::default();
+        with_group
+            .active_calls_by_chat
+            .insert(chat_id, active_group);
+        assert!(matches!(
+            super::resolve_call_join_command(&with_group, chat_id, false, None),
+            CoreCommand::JoinCall {
+                call_id,
+                with_video: false,
+            } if call_id == group_call_id
+        ));
+
+        // 3. No active call -> StartCall.
+        assert!(matches!(
+            super::resolve_call_join_command(&empty, chat_id, true, None),
+            CoreCommand::StartCall {
+                chat_id: cid,
+                with_video: true,
+            } if cid == chat_id
+        ));
+
+        // 4. Ended group call -> StartCall (not JoinCall).
+        let ended_group: CallSummaryDto = serde_json::from_value(serde_json::json!({
+            "id": group_call_id,
+            "chat_id": chat_id,
+            "kind": CallKind::Group,
+            "status": CallStatus::Ended,
+            "started_by": starter_id,
+            "started_at": "2027-01-01T00:00:00Z",
+            "participants": [],
+        }))
+        .expect("ended group CallSummaryDto");
+        let mut with_ended = AppStateSnapshot::default();
+        with_ended.active_calls_by_chat.insert(chat_id, ended_group);
+        assert!(matches!(
+            super::resolve_call_join_command(&with_ended, chat_id, false, None),
+            CoreCommand::StartCall {
+                chat_id: cid,
+                with_video: false,
+            } if cid == chat_id
+        ));
     }
 }

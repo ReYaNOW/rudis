@@ -34,6 +34,7 @@ const ACTIVITY_EVENT_TYPES: &[&str] = &[
     "upload_picked_file",
     "avatar_picked_file",
     "permission_result",
+    "call_join_approved",
     "set_camera_enabled",
     "trim_memory",
 ];
@@ -187,6 +188,12 @@ pub enum ActivityEvent {
     PermissionResult {
         request_id: u64,
         granted: bool,
+    },
+    CallJoinApproved {
+        chat_id: Uuid,
+        with_video: bool,
+        #[serde(default)]
+        accept_call_id: Option<Uuid>,
     },
     SetCameraEnabled {
         enabled: bool,
@@ -409,6 +416,33 @@ mod tests {
         assert_eq!(
             parse_shell_event(br#"{"type":"back_pressed"}"#),
             Ok(ShellEvent::Activity(ActivityEvent::BackPressed))
+        );
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let approved_with_accept = format!(
+            r#"{{"type":"call_join_approved","chat_id":"{chat_id}","with_video":true,"accept_call_id":"{call_id}"}}"#
+        );
+        assert_eq!(
+            parse_activity_event(approved_with_accept.as_bytes()),
+            Ok(ActivityEvent::CallJoinApproved {
+                chat_id,
+                with_video: true,
+                accept_call_id: Some(call_id),
+            })
+        );
+        let approved_without_accept =
+            format!(r#"{{"type":"call_join_approved","chat_id":"{chat_id}","with_video":false}}"#);
+        assert_eq!(
+            parse_activity_event(approved_without_accept.as_bytes()),
+            Ok(ActivityEvent::CallJoinApproved {
+                chat_id,
+                with_video: false,
+                accept_call_id: None,
+            })
+        );
+        assert_eq!(
+            parse_activity_event(br#"{"type":"set_camera_enabled","enabled":true}"#),
+            Ok(ActivityEvent::SetCameraEnabled { enabled: true })
         );
 
         // Video dimensions out of bounds: w = 0, h = 0, w = 1921, h = 1921.
