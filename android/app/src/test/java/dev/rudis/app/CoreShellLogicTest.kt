@@ -160,8 +160,8 @@ class CoreShellLogicTest {
         assertFalse(monitor.onAvailable(100L))
         monitor.onLost(100L)
 
-        // Activate: first onAvailable is baseline -> ignored.
-        assertTrue(monitor.setActive(true))
+        // Activate with current active network handle: initial onAvailable for same handle is ignored.
+        assertTrue(monitor.setActive(true, initialHandle = 100L))
         assertFalse(monitor.onAvailable(100L))
 
         // Same handle again -> ignored.
@@ -180,6 +180,24 @@ class CoreShellLogicTest {
         assertFalse(monitor.onAvailable(300L))
         monitor.onLost(300L)
         assertFalse(monitor.onAvailable(400L))
+    }
+
+    @Test
+    fun networkCallbackEmitsOnOfflineToOnlineTransition() {
+        val monitor = NetworkMonitorLogic()
+
+        // Activate while offline (no active network at registration time).
+        assertTrue(monitor.setActive(true, initialHandle = null))
+
+        // First onAvailable (offline -> online) must emit NetworkChanged(force_reconnect=true).
+        assertTrue(monitor.onAvailable(100L))
+        // Duplicate callback for same handle is ignored.
+        assertFalse(monitor.onAvailable(100L))
+
+        // Immediate switch to a different handle before initial callback -> emits.
+        assertTrue(monitor.setActive(false))
+        assertTrue(monitor.setActive(true, initialHandle = 100L))
+        assertTrue(monitor.onAvailable(200L))
     }
 
     // ---- 3. O2 Orientation controller ----
@@ -393,5 +411,79 @@ class CoreShellLogicTest {
 
         assertTrue(dispatchExitAppEffect("exit_app") { exitCount++ })
         assertEquals(1, exitCount)
+    }
+
+    // ---- 6. Keystore exception classifier contract & R8 keep rules ----
+
+    @Test
+    fun keystoreExceptionsCarryClassifierKeywordsAndKeepRules() {
+        val unavailable = KeystoreUnavailableException("AndroidKeyStore unavailable: test")
+        assertTrue(unavailable.javaClass.name.contains("Unavailable"))
+        assertTrue(
+            "KeystoreUnavailableException message must contain 'Unavailable'",
+            unavailable.message?.contains("Unavailable") == true,
+        )
+
+        val corrupted = KeystoreCorruptedException("bad keystore entry")
+        assertTrue(corrupted.javaClass.name.contains("Corrupted"))
+        assertTrue(
+            "KeystoreCorruptedException message must contain 'Corrupted'",
+            corrupted.message?.contains("Corrupted") == true,
+        )
+
+        val proguard = File("proguard-rules.pro")
+        assertTrue("proguard-rules.pro must exist in app module", proguard.exists())
+        val rules = proguard.readText()
+        assertTrue(rules.contains("-keep class dev.rudis.app.KeystoreCorruptedException"))
+        assertTrue(rules.contains("-keep class dev.rudis.app.KeystoreUnavailableException"))
+    }
+
+    // ---- 7. Fields IME text sync decision ----
+
+    @Test
+    fun shouldApplyRustTextHandlesProgrammaticMutationsDuringComposing() {
+        // (a) Composer cleared by Rust after Send while Gboard composing span is active -> apply.
+        assertTrue(
+            shouldApplyRustText(
+                rustText = "",
+                currentText = "привет",
+                lastSentText = "привет",
+                hasComposing = true,
+                hasFocus = true,
+            ),
+        )
+
+        // (b) Emoji inserted by Rust picker while composing span is active -> apply.
+        assertTrue(
+            shouldApplyRustText(
+                rustText = "слово👍",
+                currentText = "слово",
+                lastSentText = "слово",
+                hasComposing = true,
+                hasFocus = true,
+            ),
+        )
+
+        // (c) Echo matching lastSentText during composing -> ignore (do not disrupt IME).
+        assertFalse(
+            shouldApplyRustText(
+                rustText = "слово",
+                currentText = "слово1",
+                lastSentText = "слово",
+                hasComposing = true,
+                hasFocus = true,
+            ),
+        )
+
+        // (d) Identical to currentText -> ignore.
+        assertFalse(
+            shouldApplyRustText(
+                rustText = "слово",
+                currentText = "слово",
+                lastSentText = "пред",
+                hasComposing = true,
+                hasFocus = true,
+            ),
+        )
     }
 }

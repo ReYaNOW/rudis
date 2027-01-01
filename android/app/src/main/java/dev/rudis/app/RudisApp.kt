@@ -20,11 +20,11 @@ import java.io.File
  *
  * Rules:
  * - While inactive, all callbacks are ignored.
- * - Upon activation, the very first `onAvailable` (emitted immediately by Android
- *   for the current default network upon registration) is recorded as baseline and
- *   does NOT trigger `NetworkChanged`.
- * - Subsequent `onAvailable` with a different network handle OR after `onLost` of
- *   the current handle returns `true` -> caller sends `NetworkChanged(force_reconnect=true)`.
+ * - Upon activation with an active default network (`initialHandle != null`), the immediate
+ *   baseline `onAvailable(initialHandle)` emitted by Android upon registration is ignored,
+ *   while a different handle or `onLost -> onAvailable` emits `NetworkChanged`.
+ * - Upon activation while offline (`initialHandle == null`), baseline is already known to be
+ *   offline so the very first `onAvailable` (`offline -> online`) emits `NetworkChanged`.
  */
 internal class NetworkMonitorLogic {
     private var active: Boolean = false
@@ -34,11 +34,16 @@ internal class NetworkMonitorLogic {
     val isActive: Boolean
         get() = active
 
-    fun setActive(enabled: Boolean): Boolean {
+    fun setActive(enabled: Boolean, initialHandle: Long? = null): Boolean {
         if (active == enabled) return false
         active = enabled
-        hasReceivedInitial = false
-        lastNetworkHandle = null
+        if (enabled) {
+            hasReceivedInitial = (initialHandle == null)
+            lastNetworkHandle = initialHandle
+        } else {
+            hasReceivedInitial = false
+            lastNetworkHandle = null
+        }
         return true
     }
 
@@ -47,8 +52,11 @@ internal class NetworkMonitorLogic {
         if (!active) return false
         if (!hasReceivedInitial) {
             hasReceivedInitial = true
+            if (lastNetworkHandle == networkHandle) {
+                return false
+            }
             lastNetworkHandle = networkHandle
-            return false
+            return true
         }
         if (lastNetworkHandle == networkHandle) {
             return false
@@ -61,6 +69,7 @@ internal class NetworkMonitorLogic {
         if (!active) return
         if (lastNetworkHandle == networkHandle) {
             lastNetworkHandle = null
+            hasReceivedInitial = true
         }
     }
 }
@@ -245,7 +254,8 @@ class RudisApp : Application() {
     private fun applyNetworkCallbackOnMain(active: Boolean) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         if (active) {
-            if (!networkLogic.setActive(true) && networkRegistered) {
+            val initialHandle = cm.activeNetwork?.networkHandle
+            if (!networkLogic.setActive(true, initialHandle) && networkRegistered) {
                 return
             }
             if (!networkRegistered) {

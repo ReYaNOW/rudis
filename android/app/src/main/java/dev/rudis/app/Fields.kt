@@ -23,6 +23,29 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
+ * Pure JVM-testable decision for whether Rust-provided text should overwrite an attached
+ * `EditText`.
+ *
+ * - Echoed text (`rustText == lastSentText`) and no-op updates (`rustText == currentText`)
+ *   are ignored so active IME composition and held Backspace are never disrupted.
+ * - Any remaining difference is a genuine programmatic mutation from Rust (e.g. composer
+ *   clear after Send or emoji insertion) and must be applied even during active composing
+ *   (the caller restarts IME input when `hasComposing && hasFocus`).
+ */
+internal fun shouldApplyRustText(
+    rustText: String,
+    currentText: String,
+    lastSentText: String,
+    hasComposing: Boolean,
+    hasFocus: Boolean,
+): Boolean {
+    if (rustText == currentText || rustText == lastSentText) {
+        return false
+    }
+    return true
+}
+
+/**
  * Layer-scoped pool of native Android `EditText` overlays above the OpenGL `SurfaceView`.
  *
  * Syncs with `ime_fields` returned by `NativeBridge.nativeFrame`:
@@ -183,8 +206,10 @@ internal class Fields(
     }
 
     /**
-     * Never overwrite text during active IME composition or when Rust simply echoes
-     * the text we already sent (protects held Backspace and composing spans).
+     * Never overwrite text when Rust simply echoes the text we already sent (protects
+     * active IME composition and held Backspace). Genuine programmatic mutations from Rust
+     * (composer clear after Send, emoji picker insertion) are applied even during active
+     * composing, followed by `InputMethodManager.restartInput` to drop stale composing spans.
      */
     private fun syncTextSafely(slot: Slot, rustText: String, attach: Boolean) {
         val view = slot.view
@@ -197,19 +222,18 @@ internal class Fields(
             slot.lastSentText = rustText
             return
         }
-        if (rustText == currentText || rustText == slot.lastSentText) {
-            return
-        }
-        val composingStart = if (editable != null) {
-            BaseInputConnection.getComposingSpanStart(editable)
-        } else {
-            -1
-        }
-        if (composingStart >= 0 && view.hasFocus()) {
+        val hasComposing = editable != null &&
+            BaseInputConnection.getComposingSpanStart(editable) >= 0
+        val hasFocus = view.hasFocus()
+        if (!shouldApplyRustText(rustText, currentText, slot.lastSentText, hasComposing, hasFocus)) {
             return
         }
         setViewText(slot, rustText)
         slot.lastSentText = rustText
+        if (hasComposing && hasFocus) {
+            val imm = context.getSystemService(InputMethodManager::class.java)
+            imm?.restartInput(view)
+        }
     }
 
     private fun setViewText(slot: Slot, text: String) {

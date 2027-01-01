@@ -24,7 +24,10 @@ import javax.crypto.spec.GCMParameterSpec
 class KeystoreCorruptedException(
     message: String,
     cause: Throwable? = null,
-) : RuntimeException(message, cause)
+) : RuntimeException(
+    if (message.contains("Corrupted")) message else "Corrupted: $message",
+    cause,
+)
 
 /**
  * Thrown when AndroidKeyStore itself is unavailable.
@@ -34,7 +37,10 @@ class KeystoreCorruptedException(
 class KeystoreUnavailableException(
     message: String,
     cause: Throwable? = null,
-) : RuntimeException(message, cause)
+) : RuntimeException(
+    if (message.contains("Unavailable")) message else "Unavailable: $message",
+    cause,
+)
 
 /**
  * Abstract crypto/keystore backend so [KeystoreEngine] can be unit-tested on JVM
@@ -229,7 +235,7 @@ private class AndroidKeystoreBackend : KeystoreBackend {
     private fun loadKeyStore(): KeyStore = try {
         KeyStore.getInstance(PROVIDER).apply { load(null) }
     } catch (e: Exception) {
-        throw KeystoreUnavailableException("AndroidKeyStore unavailable: ${e.message}", e)
+        throw KeystoreUnavailableException("AndroidKeyStore Unavailable: ${e.message}", e)
     }
 
     override fun hasAlias(alias: String): Boolean {

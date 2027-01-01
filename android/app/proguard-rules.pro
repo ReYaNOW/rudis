@@ -10,6 +10,8 @@
     public static byte[] loadSecret(android.content.Context, java.lang.String);
     public static void deleteSecret(android.content.Context, java.lang.String);
 }
+-keep class dev.rudis.app.KeystoreCorruptedException
+-keep class dev.rudis.app.KeystoreUnavailableException
 
 -keep class dev.rudis.app.NotificationBridge {
     public static void notifyMessage(android.content.Context, java.lang.String, java.lang.String, java.lang.String);
