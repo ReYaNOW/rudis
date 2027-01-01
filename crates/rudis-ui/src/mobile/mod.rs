@@ -562,6 +562,11 @@ impl MobileUi {
             && let Some(cmd) = self.chat.on_sheet_search_edited(chat_id, &text)
         {
             self.pending_commands.push(cmd);
+        } else if matches!(
+            field_id,
+            ImeFieldId::SettingsUpgradeUsername | ImeFieldId::SettingsUpgradePassword
+        ) {
+            self.settings.clear_guest_upgrade_error();
         }
         self.ime_texts.insert(field_id, text);
     }
@@ -606,8 +611,7 @@ impl MobileUi {
                 self.pinch_zoom.reset();
             }
             BackResult::PoppedScreen(ScreenId::Settings) => {
-                self.settings.reset();
-                self.ime.set_focused_field(None);
+                self.cleanup_settings_exit();
             }
             _ => {}
         }
@@ -654,6 +658,15 @@ impl MobileUi {
 
         self.sync_auth_root(ctx.snapshot.auth_phase);
         self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
+        if ctx
+            .snapshot
+            .me
+            .as_ref()
+            .is_none_or(|u| u.kind != rudis_proto::UserKind::Guest)
+        {
+            self.settings.clear_guest_upgrade();
+            self.clear_settings_upgrade_ime();
+        }
         if let Some(cmd) = self.picker.tick(ctx.frame_time_nanos) {
             self.pending_commands.push(cmd);
         }
@@ -805,6 +818,23 @@ impl MobileUi {
         self.pinned_images.clear();
         self.ime_texts.remove(&ImeFieldId::ChatComposer);
         self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
+        self.ime.set_focused_field(None);
+    }
+
+    fn clear_settings_upgrade_ime(&mut self) {
+        self.ime_texts.remove(&ImeFieldId::SettingsUpgradeUsername);
+        self.ime_texts.remove(&ImeFieldId::SettingsUpgradePassword);
+        if matches!(
+            self.ime.focused_field(),
+            Some(ImeFieldId::SettingsUpgradeUsername | ImeFieldId::SettingsUpgradePassword)
+        ) {
+            self.ime.set_focused_field(None);
+        }
+    }
+
+    fn cleanup_settings_exit(&mut self) {
+        self.settings.reset();
+        self.clear_settings_upgrade_ime();
         self.ime.set_focused_field(None);
     }
 
@@ -1105,13 +1135,18 @@ impl MobileUi {
         if (settings::SETTINGS_NODE_MIN..=settings::SETTINGS_NODE_MAX).contains(&node_id.0)
             && self.stack.current_screen() == ScreenId::Settings
         {
-            let out = self.settings.handle_tap(node_id);
+            let out = self.settings.handle_tap(node_id, &self.ime_texts);
             self.pending_commands.extend(out.commands);
             self.pending_shell_effects.extend(out.shell_effects);
+            if out.clear_upgrade_fields {
+                self.clear_settings_upgrade_ime();
+            }
+            if let Some(focus) = out.focus_field {
+                self.ime.set_focused_field(focus);
+            }
             if out.pop_settings {
                 let _ = self.stack.pop_screen();
-                self.settings.reset();
-                self.ime.set_focused_field(None);
+                self.cleanup_settings_exit();
             }
         }
     }
@@ -1290,6 +1325,8 @@ impl MobileUi {
                     text: ctx.text,
                     avatars: ctx.avatars,
                     snapshot: ctx.snapshot,
+                    ime_texts: &self.ime_texts,
+                    focused_field: self.ime.focused_field(),
                     insets: self.insets,
                     viewport_px: ctx.viewport_px,
                     scale,
@@ -1338,6 +1375,10 @@ impl MobileUi {
                     ));
                 }
                 fields
+            }
+            ScreenId::Settings => {
+                self.settings
+                    .collect_ime_fields(&self.ime_texts, self.ime.focused_field(), scale)
             }
             _ => Vec::new(),
         }

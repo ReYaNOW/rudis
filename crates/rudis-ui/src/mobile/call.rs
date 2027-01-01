@@ -851,6 +851,7 @@ impl MobileCallScreen {
             .and_then(|cid| args.snapshot.chats.iter().find(|c| c.id == cid))
             .map_or(0, |c| c.unread_count);
 
+        let has_chat = self.cached.chat_id.is_some();
         let buttons = [
             (
                 NODE_CALL_DOCK_MIC,
@@ -860,7 +861,8 @@ impl MobileCallScreen {
                 } else {
                     palette::BTN_NEUTRAL
                 },
-                CallHitAction::ToggleMic,
+                palette::TEXT,
+                Some(CallHitAction::ToggleMic),
             ),
             (
                 NODE_CALL_DOCK_DEAFEN,
@@ -870,7 +872,8 @@ impl MobileCallScreen {
                 } else {
                     palette::BTN_NEUTRAL
                 },
-                CallHitAction::ToggleDeafen,
+                palette::TEXT,
+                Some(CallHitAction::ToggleDeafen),
             ),
             (
                 NODE_CALL_DOCK_CAMERA,
@@ -880,32 +883,41 @@ impl MobileCallScreen {
                 } else {
                     palette::BTN_NEUTRAL
                 },
-                CallHitAction::ToggleCamera,
+                palette::TEXT,
+                Some(CallHitAction::ToggleCamera),
             ),
             (
                 NODE_CALL_DOCK_CHAT,
                 "💬",
-                palette::BTN_NEUTRAL,
-                self.cached
-                    .chat_id
-                    .map(CallHitAction::OpenChat)
-                    .unwrap_or(CallHitAction::Back),
+                if has_chat {
+                    palette::BTN_NEUTRAL
+                } else {
+                    palette::BG_PANEL
+                },
+                if has_chat {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_MUTED
+                },
+                self.cached.chat_id.map(CallHitAction::OpenChat),
             ),
             (
                 NODE_CALL_DOCK_MORE,
                 "⋯",
                 palette::BTN_NEUTRAL,
-                CallHitAction::OpenMoreSheet,
+                palette::TEXT,
+                Some(CallHitAction::OpenMoreSheet),
             ),
             (
                 NODE_CALL_DOCK_HANGUP,
                 "✕",
                 palette::ERROR,
-                CallHitAction::Hangup,
+                palette::TEXT,
+                Some(CallHitAction::Hangup),
             ),
         ];
 
-        for (i, (node, glyph, bg, action)) in buttons.into_iter().enumerate() {
+        for (i, (node, glyph, bg, fg, action)) in buttons.into_iter().enumerate() {
             let r = snap_rect(
                 Rect::new(
                     (start_x + i as f32 * (btn_w + gap)).round(),
@@ -916,7 +928,7 @@ impl MobileCallScreen {
                 s,
             );
             args.list.rounded_rect(r, [14.0; 4], bg);
-            draw_centered_text(args.list, args.text, r, glyph, 17.0, palette::TEXT, s);
+            draw_centered_text(args.list, args.text, r, glyph, 17.0, fg, s);
 
             if i == 3 && unread > 0 {
                 let badge = snap_rect(Rect::new(r.right() - 16.0, r.y - 4.0, 20.0, 20.0), s);
@@ -938,7 +950,9 @@ impl MobileCallScreen {
                 5 => self.layout.dock_hangup_rect = r,
                 _ => {}
             }
-            self.hits.push((node, r, action));
+            if let Some(action) = action {
+                self.hits.push((node, r, action));
+            }
         }
     }
 }

@@ -477,3 +477,48 @@ fn test_call_negative_inputs_empty_call_zero_viewport_no_cameras_and_call_end_re
         "CallMore sheet must be closed when active_call ends"
     );
 }
+
+#[test]
+fn test_call_dock_chat_disabled_without_active_call_does_not_pop_screen() {
+    let empty_snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &empty_snap, &[], (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+    let _ = render_frame(&mut ui, &empty_snap, &[], (824, 1830), 2_000_000);
+
+    let chat_rect = ui.call().layout().dock_chat_rect;
+    assert!(chat_rect.w > 0.0 && chat_rect.h > 0.0);
+    tap_rect(&mut ui, chat_rect, 2.0, 10_000_000);
+    let (out, _) = render_frame(&mut ui, &empty_snap, &[], (824, 1830), 40_000_000);
+    assert_eq!(
+        ui.stack().current_screen(),
+        ScreenId::Call,
+        "dock chat button must be no-op when active_call is None"
+    );
+    assert!(out.commands.is_empty());
+}
+
+#[test]
+fn test_call_sheets_small_viewport_do_not_panic() {
+    let (snap, _me_id, _peer_id, _chat_id) = make_call_snapshot(false, true, true);
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, &[], (640, 400), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+
+    // 320x200 dp at scale 2.0 = 640x400 px (and 320x200 px at scale 2.0 = 160x100 dp).
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::CallMore, 2_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (640, 400), 3_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (320, 200), 4_000_000);
+    assert!(ui.call().layout().sheet_rect.is_some());
+
+    ui.on_back();
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::AudioOutputPicker, 5_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (640, 400), 6_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (320, 200), 7_000_000);
+    assert!(ui.call().layout().sheet_rect.is_some());
+}

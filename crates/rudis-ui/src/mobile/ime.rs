@@ -40,6 +40,8 @@ pub enum ImeFieldId {
     SheetNewChatSearch,
     SheetChatSearch,
     SettingsDisplayName,
+    SettingsUpgradeUsername,
+    SettingsUpgradePassword,
 }
 
 impl ImeFieldId {
@@ -58,6 +60,8 @@ impl ImeFieldId {
             Self::SheetNewChatSearch => "sheet_new_chat_search",
             Self::SheetChatSearch => "sheet_chat_search",
             Self::SettingsDisplayName => "settings_display_name",
+            Self::SettingsUpgradeUsername => "settings_upgrade_username",
+            Self::SettingsUpgradePassword => "settings_upgrade_password",
         }
     }
 
@@ -76,6 +80,8 @@ impl ImeFieldId {
             "sheet_new_chat_search" => Some(Self::SheetNewChatSearch),
             "sheet_chat_search" => Some(Self::SheetChatSearch),
             "settings_display_name" => Some(Self::SettingsDisplayName),
+            "settings_upgrade_username" => Some(Self::SettingsUpgradeUsername),
+            "settings_upgrade_password" => Some(Self::SettingsUpgradePassword),
             _ => None,
         }
     }

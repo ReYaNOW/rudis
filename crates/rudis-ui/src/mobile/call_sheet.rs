@@ -83,7 +83,9 @@ impl MobileCallScreen {
         self.sheet_hits
             .push((NODE_CALL_SHEET_SCRIM, full, CallSheetHitAction::ScrimTap));
 
-        let sheet_h = (vh * 0.58).clamp(280.0, vh - 56.0).round();
+        let max_h = (vh - 56.0).max(0.0);
+        let min_h = 280.0_f32.min(max_h);
+        let sheet_h = (vh * 0.58).clamp(min_h, max_h).round();
         let sy = (vh - sheet_h + drag_dp.max(0.0)).max(40.0).round();
         let sr = snap_rect(Rect::new(0.0, sy, vw, (vh - sy).max(0.0)), s);
         self.layout.sheet_rect = Some(sr);
@@ -259,8 +261,10 @@ impl MobileCallScreen {
             .push((NODE_CALL_SHEET_SCRIM, full, CallSheetHitAction::ScrimTap));
 
         let rows = snapshot.audio_outputs.len().max(1);
+        let max_h = (vh * 0.55).max(0.0);
+        let min_h = 180.0_f32.min(max_h);
         let sheet_h = ((rows as f32 * 52.0) + 90.0 + bot_dp)
-            .clamp(180.0, vh * 0.55)
+            .clamp(min_h, max_h)
             .round();
         let sy = (vh - sheet_h + drag_dp.max(0.0)).max(60.0).round();
         let sr = snap_rect(Rect::new(0.0, sy, vw, (vh - sy).max(0.0)), s);

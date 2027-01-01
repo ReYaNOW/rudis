@@ -8,6 +8,8 @@
 //! - Sections: `АУДИО И ВИДЕО`, `УВЕДОМЛЕНИЯ И ЧАТ`, `ПАМЯТЬ И АККАУНТ`
 //!   (formatted `media_cache_bytes` + «Очистить», «Выйти из аккаунта`), version footer.
 
+use std::collections::HashMap;
+
 use rudis_core::traits::VoiceMode;
 use rudis_core::ui_contract::{
     AppStateSnapshot, ClientSettingsView, CoreCommand, WsConnectionState,
@@ -18,9 +20,14 @@ use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
 
 use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
 use crate::call_context_menu::local_rtt_ms;
+use crate::settings_modal::validate_guest_upgrade;
 use crate::widgets::{rect_contains, round_px, snap_rect};
 
 use super::gesture::{GestureDrag, GestureNodeId, GestureTarget, safe_mobile_scale};
+use super::ime::{
+    AutofillHint, COMPOSER_MIN_HEIGHT_DP, ImeFieldId, ImeFieldSpec, ImeInputType, ImeLayer,
+};
+use super::stack::ScreenId;
 use super::{MobileInsets, ShellEffect};
 
 /// Reserved `GestureNodeId` range for `MobileSettingsScreen`.
@@ -31,6 +38,11 @@ const NODE_SETTINGS_SCROLL: GestureNodeId = GestureNodeId(60_000);
 const NODE_SETTINGS_BACK: GestureNodeId = GestureNodeId(60_001);
 const NODE_SETTINGS_AVATAR: GestureNodeId = GestureNodeId(60_002);
 const NODE_SETTINGS_DELETE_AVATAR: GestureNodeId = GestureNodeId(60_003);
+const NODE_SETTINGS_GUEST_UPGRADE_CARD: GestureNodeId = GestureNodeId(60_004);
+const NODE_SETTINGS_UPGRADE_USERNAME: GestureNodeId = GestureNodeId(60_005);
+const NODE_SETTINGS_UPGRADE_PASSWORD: GestureNodeId = GestureNodeId(60_006);
+const NODE_SETTINGS_UPGRADE_SUBMIT: GestureNodeId = GestureNodeId(60_007);
+const NODE_SETTINGS_UPGRADE_CANCEL: GestureNodeId = GestureNodeId(60_008);
 const NODE_SETTINGS_VOICE_MODE: GestureNodeId = GestureNodeId(60_010);
 const NODE_SETTINGS_AI_NOISE: GestureNodeId = GestureNodeId(60_011);
 const NODE_SETTINGS_AUDIO_OUTPUT: GestureNodeId = GestureNodeId(60_012);
@@ -51,6 +63,12 @@ pub struct MobileSettingsLayout {
     pub avatar_rect: Rect,
     pub guest_upgrade_card_rect: Option<Rect>,
     pub guest_upgrade_title: Option<String>,
+    pub guest_upgrade_form_open: bool,
+    pub guest_upgrade_username_rect: Option<Rect>,
+    pub guest_upgrade_password_rect: Option<Rect>,
+    pub guest_upgrade_submit_rect: Option<Rect>,
+    pub guest_upgrade_cancel_rect: Option<Rect>,
+    pub guest_upgrade_error: Option<String>,
     pub voice_mode_row_rect: Rect,
     pub ai_noise_row_rect: Rect,
     pub audio_output_row_rect: Rect,
@@ -71,6 +89,8 @@ pub struct SettingsTapOutcome {
     pub commands: Vec<CoreCommand>,
     pub shell_effects: Vec<ShellEffect>,
     pub pop_settings: bool,
+    pub focus_field: Option<Option<ImeFieldId>>,
+    pub clear_upgrade_fields: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +98,11 @@ enum SettingsHitAction {
     Back,
     PickAvatar,
     DeleteAvatar,
+    OpenGuestUpgrade,
+    FocusUpgradeUsername,
+    FocusUpgradePassword,
+    SubmitGuestUpgrade,
+    CancelGuestUpgrade,
     ToggleVoiceMode,
     ToggleAiNoise,
     CycleAudioOutput,
@@ -96,6 +121,8 @@ pub(crate) struct SettingsRenderArgs<'a> {
     pub text: &'a mut TextSystem,
     pub avatars: &'a mut AvatarTextureCache,
     pub snapshot: &'a AppStateSnapshot,
+    pub ime_texts: &'a HashMap<ImeFieldId, String>,
+    pub focused_field: Option<ImeFieldId>,
     pub insets: MobileInsets,
     pub viewport_px: (u32, u32),
     pub scale: f32,
@@ -110,6 +137,8 @@ pub struct MobileSettingsScreen {
     hits: Vec<(GestureNodeId, Rect, SettingsHitAction)>,
     cached_settings: ClientSettingsView,
     cached_audio_outputs: Vec<String>,
+    guest_upgrade_open: bool,
+    guest_upgrade_error: Option<String>,
 }
 
 impl MobileSettingsScreen {
@@ -154,6 +183,78 @@ impl MobileSettingsScreen {
         self.max_scroll_px = 0;
         self.hits.clear();
         self.layout = MobileSettingsLayout::default();
+        self.guest_upgrade_open = false;
+        self.guest_upgrade_error = None;
+    }
+
+    pub fn clear_guest_upgrade(&mut self) {
+        self.guest_upgrade_open = false;
+        self.guest_upgrade_error = None;
+    }
+
+    pub fn clear_guest_upgrade_error(&mut self) {
+        self.guest_upgrade_error = None;
+    }
+
+    /// Collects active native Android `EditText` overlays for the guest upgrade form.
+    #[must_use]
+    pub fn collect_ime_fields(
+        &self,
+        ime_texts: &HashMap<ImeFieldId, String>,
+        focused: Option<ImeFieldId>,
+        scale: f32,
+    ) -> Vec<ImeFieldSpec> {
+        if !self.guest_upgrade_open {
+            return Vec::new();
+        }
+        let s = safe_mobile_scale(scale);
+        let h = (COMPOSER_MIN_HEIGHT_DP * s).round() as i32;
+        let to_px = |r: Rect| {
+            Rect::new(
+                (r.x * s).round(),
+                (r.y * s).round(),
+                (r.w * s).round(),
+                (r.h * s).round(),
+            )
+        };
+        let mut fields = Vec::new();
+        if let Some(r) = self.layout.guest_upgrade_username_rect {
+            fields.push(ImeFieldSpec {
+                id: ImeFieldId::SettingsUpgradeUsername,
+                layer: ImeLayer::Screen(ScreenId::Settings),
+                rect_px: to_px(r),
+                text: ime_texts
+                    .get(&ImeFieldId::SettingsUpgradeUsername)
+                    .cloned()
+                    .unwrap_or_default(),
+                placeholder: "Логин".to_owned(),
+                input_type: ImeInputType::Text,
+                autofill_hint: AutofillHint::NewUsername,
+                focused: focused == Some(ImeFieldId::SettingsUpgradeUsername),
+                multiline: false,
+                min_height_px: h,
+                max_height_px: h,
+            });
+        }
+        if let Some(r) = self.layout.guest_upgrade_password_rect {
+            fields.push(ImeFieldSpec {
+                id: ImeFieldId::SettingsUpgradePassword,
+                layer: ImeLayer::Screen(ScreenId::Settings),
+                rect_px: to_px(r),
+                text: ime_texts
+                    .get(&ImeFieldId::SettingsUpgradePassword)
+                    .cloned()
+                    .unwrap_or_default(),
+                placeholder: "Пароль".to_owned(),
+                input_type: ImeInputType::Password,
+                autofill_hint: AutofillHint::NewPassword,
+                focused: focused == Some(ImeFieldId::SettingsUpgradePassword),
+                multiline: false,
+                min_height_px: h,
+                max_height_px: h,
+            });
+        }
+        fields
     }
 
     /// Hit-tests `(x_px, y_px)` against interactive rows and buttons.
@@ -177,7 +278,11 @@ impl MobileSettingsScreen {
     }
 
     /// Dispatches a tap on a settings control.
-    pub fn handle_tap(&mut self, node_id: GestureNodeId) -> SettingsTapOutcome {
+    pub fn handle_tap(
+        &mut self,
+        node_id: GestureNodeId,
+        ime_texts: &HashMap<ImeFieldId, String>,
+    ) -> SettingsTapOutcome {
         let Some(action) = self
             .hits
             .iter()
@@ -193,6 +298,53 @@ impl MobileSettingsScreen {
             SettingsHitAction::Back => out.pop_settings = true,
             SettingsHitAction::PickAvatar => out.shell_effects.push(ShellEffect::OpenAvatarPicker),
             SettingsHitAction::DeleteAvatar => out.commands.push(CoreCommand::DeleteMyAvatar),
+            SettingsHitAction::OpenGuestUpgrade => {
+                self.guest_upgrade_open = true;
+                self.guest_upgrade_error = None;
+                out.focus_field = Some(Some(ImeFieldId::SettingsUpgradeUsername));
+            }
+            SettingsHitAction::FocusUpgradeUsername => {
+                out.focus_field = Some(Some(ImeFieldId::SettingsUpgradeUsername));
+            }
+            SettingsHitAction::FocusUpgradePassword => {
+                out.focus_field = Some(Some(ImeFieldId::SettingsUpgradePassword));
+            }
+            SettingsHitAction::CancelGuestUpgrade => {
+                self.guest_upgrade_open = false;
+                self.guest_upgrade_error = None;
+                out.focus_field = Some(None);
+                out.clear_upgrade_fields = true;
+            }
+            SettingsHitAction::SubmitGuestUpgrade => {
+                let username = ime_texts
+                    .get(&ImeFieldId::SettingsUpgradeUsername)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let password = ime_texts
+                    .get(&ImeFieldId::SettingsUpgradePassword)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if let Err(msg) = validate_guest_upgrade(username, password, password) {
+                    self.guest_upgrade_error = Some(msg.to_owned());
+                    let focus_target = if username.is_empty() || msg.starts_with("Логин") {
+                        ImeFieldId::SettingsUpgradeUsername
+                    } else {
+                        ImeFieldId::SettingsUpgradePassword
+                    };
+                    out.focus_field = Some(Some(focus_target));
+                    return out;
+                }
+                self.guest_upgrade_error = None;
+                self.guest_upgrade_open = false;
+                out.commands.push(CoreCommand::UpgradeGuest {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                    display_name: None,
+                });
+                out.focus_field = Some(None);
+                out.clear_upgrade_fields = true;
+            }
             SettingsHitAction::ToggleVoiceMode => {
                 let next = match self.cached_settings.voice_mode {
                     VoiceMode::Vad { .. } => VoiceMode::PushToTalk { active: false },
@@ -299,13 +451,16 @@ impl MobileSettingsScreen {
 
         let mut cy = (body_top + 12.0 - scroll_dp).round();
         cy = self.render_profile_card(&mut args, pad, iw, cy, s);
-        if args
+        let is_guest = args
             .snapshot
             .me
             .as_ref()
-            .is_some_and(|u| u.kind == UserKind::Guest)
-        {
+            .is_some_and(|u| u.kind == UserKind::Guest);
+        if is_guest {
             cy = self.render_guest_upgrade_card(&mut args, pad, iw, cy, s);
+        } else {
+            self.guest_upgrade_open = false;
+            self.guest_upgrade_error = None;
         }
         cy = self.render_audio_video_section(&mut args, pad, iw, cy, s);
         cy = self.render_notifications_section(&mut args, pad, iw, cy, s);
@@ -330,7 +485,9 @@ impl MobileSettingsScreen {
         let content_h = (cy + scroll_dp - body_top).max(0.0);
         let max_scroll_dp = (content_h - body_h).max(0.0);
         self.max_scroll_px = (max_scroll_dp * s).round() as i32;
-        self.scroll_y_px = self.scroll_y_px.clamp(0.0, self.max_scroll_px as f32);
+        self.scroll_y_px = self
+            .scroll_y_px
+            .clamp(0.0, self.max_scroll_px.max(0) as f32);
 
         self.render_header(args.list, args.text, vw, top_dp, header_h, s);
     }
@@ -512,41 +669,181 @@ impl MobileSettingsScreen {
         cy: f32,
         s: f32,
     ) -> f32 {
-        let card = snap_rect(Rect::new(x, cy, w, 92.0), s);
+        let title = "Перейти на постоянный аккаунт";
+        self.layout.guest_upgrade_title = Some(title.to_owned());
+
+        if !self.guest_upgrade_open {
+            let card = snap_rect(Rect::new(x, cy, w, 92.0), s);
+            args.list
+                .rounded_rect(card, [14.0; 4], palette::ACCENT.with_alpha(0.18));
+            args.list
+                .rounded_rect_border(card, [14.0; 4], 1.0, palette::ACCENT);
+
+            draw_left_text(
+                args.list,
+                args.text,
+                Rect::new(
+                    card.x + 14.0,
+                    card.y + 12.0,
+                    (card.w - 28.0).max(60.0),
+                    22.0,
+                ),
+                title,
+                TextStyle::sans_bold(14.5, palette::TEXT),
+                s,
+            );
+            draw_left_text(
+                args.list,
+                args.text,
+                Rect::new(
+                    card.x + 14.0,
+                    card.y + 36.0,
+                    (card.w - 28.0).max(60.0),
+                    42.0,
+                ),
+                "Задайте логин и пароль, чтобы сохранить чаты и входить с других устройств.",
+                TextStyle::sans(12.0, palette::TEXT_SECONDARY),
+                s,
+            );
+            self.layout.guest_upgrade_card_rect = Some(card);
+            self.hits.push((
+                NODE_SETTINGS_GUEST_UPGRADE_CARD,
+                card,
+                SettingsHitAction::OpenGuestUpgrade,
+            ));
+            return (card.bottom() + 18.0).round();
+        }
+
+        let has_err = self.guest_upgrade_error.is_some();
+        let card_h = if has_err { 236.0 } else { 210.0 };
+        let card = snap_rect(Rect::new(x, cy, w, card_h), s);
         args.list
-            .rounded_rect(card, [14.0; 4], palette::ACCENT.with_alpha(0.18));
+            .rounded_rect(card, [14.0; 4], palette::ACCENT.with_alpha(0.14));
         args.list
             .rounded_rect_border(card, [14.0; 4], 1.0, palette::ACCENT);
 
-        let title = "Перейти на постоянный аккаунт";
+        let inner_x = (card.x + 14.0).round();
+        let inner_w = (card.w - 28.0).max(80.0);
+        let mut y = (card.y + 12.0).round();
+
         draw_left_text(
             args.list,
             args.text,
-            Rect::new(
-                card.x + 14.0,
-                card.y + 12.0,
-                (card.w - 28.0).max(60.0),
-                22.0,
-            ),
+            Rect::new(inner_x, y, inner_w, 22.0),
             title,
             TextStyle::sans_bold(14.5, palette::TEXT),
             s,
         );
-        draw_left_text(
+        y = (y + 30.0).round();
+
+        let user_r = snap_rect(Rect::new(inner_x, y, inner_w, COMPOSER_MIN_HEIGHT_DP), s);
+        let user_val = args
+            .ime_texts
+            .get(&ImeFieldId::SettingsUpgradeUsername)
+            .map(String::as_str)
+            .unwrap_or("");
+        let user_focused = args.focused_field == Some(ImeFieldId::SettingsUpgradeUsername);
+        draw_upgrade_input(
             args.list,
             args.text,
-            Rect::new(
-                card.x + 14.0,
-                card.y + 36.0,
-                (card.w - 28.0).max(60.0),
-                42.0,
-            ),
-            "Задайте логин и пароль, чтобы сохранить чаты и входить с других устройств.",
-            TextStyle::sans(12.0, palette::TEXT_SECONDARY),
+            user_r,
+            user_val,
+            "Логин",
+            user_focused,
             s,
         );
+        self.layout.guest_upgrade_username_rect = Some(user_r);
+        self.hits.push((
+            NODE_SETTINGS_UPGRADE_USERNAME,
+            user_r,
+            SettingsHitAction::FocusUpgradeUsername,
+        ));
+        y = (user_r.bottom() + 10.0).round();
+
+        let pass_r = snap_rect(Rect::new(inner_x, y, inner_w, COMPOSER_MIN_HEIGHT_DP), s);
+        let pass_raw = args
+            .ime_texts
+            .get(&ImeFieldId::SettingsUpgradePassword)
+            .map(String::as_str)
+            .unwrap_or("");
+        let pass_masked = if pass_raw.is_empty() {
+            String::new()
+        } else {
+            "•".repeat(pass_raw.chars().count())
+        };
+        let pass_focused = args.focused_field == Some(ImeFieldId::SettingsUpgradePassword);
+        draw_upgrade_input(
+            args.list,
+            args.text,
+            pass_r,
+            &pass_masked,
+            "Пароль (от 8 символов)",
+            pass_focused,
+            s,
+        );
+        self.layout.guest_upgrade_password_rect = Some(pass_r);
+        self.hits.push((
+            NODE_SETTINGS_UPGRADE_PASSWORD,
+            pass_r,
+            SettingsHitAction::FocusUpgradePassword,
+        ));
+        y = (pass_r.bottom() + 10.0).round();
+
+        if let Some(err) = self.guest_upgrade_error.as_deref() {
+            draw_left_text(
+                args.list,
+                args.text,
+                Rect::new(inner_x, y, inner_w, 20.0),
+                err,
+                TextStyle::sans(11.5, palette::ERROR),
+                s,
+            );
+            self.layout.guest_upgrade_error = Some(err.to_owned());
+            y = (y + 24.0).round();
+        }
+
+        let gap = 10.0;
+        let btn_w = ((inner_w - gap) * 0.5).max(40.0).round();
+        let cancel_r = snap_rect(Rect::new(inner_x, y, btn_w, 40.0), s);
+        let submit_r = snap_rect(Rect::new(cancel_r.right() + gap, y, btn_w, 40.0), s);
+
+        args.list
+            .rounded_rect(cancel_r, [10.0; 4], palette::BTN_NEUTRAL);
+        draw_centered_text(
+            args.list,
+            args.text,
+            cancel_r,
+            "Отмена",
+            13.5,
+            palette::TEXT,
+            s,
+        );
+        args.list.rounded_rect(submit_r, [10.0; 4], palette::ACCENT);
+        draw_centered_text(
+            args.list,
+            args.text,
+            submit_r,
+            "Сохранить",
+            13.5,
+            palette::TEXT,
+            s,
+        );
+
         self.layout.guest_upgrade_card_rect = Some(card);
-        self.layout.guest_upgrade_title = Some(title.to_owned());
+        self.layout.guest_upgrade_form_open = true;
+        self.layout.guest_upgrade_cancel_rect = Some(cancel_r);
+        self.layout.guest_upgrade_submit_rect = Some(submit_r);
+        self.hits.push((
+            NODE_SETTINGS_UPGRADE_CANCEL,
+            cancel_r,
+            SettingsHitAction::CancelGuestUpgrade,
+        ));
+        self.hits.push((
+            NODE_SETTINGS_UPGRADE_SUBMIT,
+            submit_r,
+            SettingsHitAction::SubmitGuestUpgrade,
+        ));
+
         (card.bottom() + 18.0).round()
     }
 
@@ -982,6 +1279,37 @@ fn draw_toggle_row(
     };
     let knob = snap_rect(Rect::new(knob_x, track.y + 3.0, 20.0, 20.0), s);
     list.rounded_rect(knob, [10.0; 4], palette::TEXT);
+}
+
+fn draw_upgrade_input(
+    list: &mut DrawList,
+    text: &mut TextSystem,
+    rect: Rect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    s: f32,
+) {
+    list.rounded_rect(rect, [10.0; 4], palette::BG);
+    let border = if focused {
+        palette::ACCENT
+    } else {
+        palette::BORDER
+    };
+    list.rounded_rect_border(rect, [10.0; 4], 1.0, border);
+    let (display, color) = if value.is_empty() {
+        (placeholder, palette::TEXT_MUTED)
+    } else {
+        (value, palette::TEXT)
+    };
+    draw_left_text(
+        list,
+        text,
+        Rect::new(rect.x + 12.0, rect.y, (rect.w - 24.0).max(40.0), rect.h),
+        display,
+        TextStyle::sans(14.0, color),
+        s,
+    );
 }
 
 fn draw_centered_text(
