@@ -1112,6 +1112,14 @@ mod tests {
     }
 
     #[test]
+    fn linux_wayland_framerate_mapping() {
+        use self::linux_wayland::wayland_framerate_for;
+
+        assert_eq!(wayland_framerate_for(ScreenFrameRate::Fps30), (30, 1));
+        assert_eq!(wayland_framerate_for(ScreenFrameRate::Fps60), (60, 1));
+    }
+
+    #[test]
     fn linux_backend_selector_wayland_vs_x11() {
         assert_eq!(
             select_linux_backend(Some("wayland-0"), Some("x11"), Some(":0")),

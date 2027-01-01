@@ -3,7 +3,7 @@
 //! Pure capability selection helpers are compiled on all platforms so unit tests run
 //! everywhere; the live D-Bus/PipeWire backend is gated behind `#[cfg(target_os = "linux")]`.
 
-use rudis_core::traits::ScreenSourceKind;
+use rudis_core::traits::{ScreenFrameRate, ScreenSourceKind};
 
 /// Cursor modes advertised by `org.freedesktop.portal.ScreenCast.AvailableCursorModes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +45,15 @@ pub const fn select_wayland_cursor_mode(
         Some(WaylandCursorMode::Hidden)
     } else {
         None
+    }
+}
+
+/// PipeWire `SPA_FORMAT_VIDEO_framerate` fraction `(num, denom)` for the requested frame rate.
+#[must_use]
+pub const fn wayland_framerate_for(fps: ScreenFrameRate) -> (u32, u32) {
+    match fps {
+        ScreenFrameRate::Fps30 => (30, 1),
+        ScreenFrameRate::Fps60 => (60, 1),
     }
 }
 
@@ -147,6 +156,7 @@ mod imp {
     use super::{
         WaylandCursorCapabilities, WaylandCursorMode, WaylandSourceCapabilities,
         select_wayland_cursor_mode, select_wayland_source_types, validate_memfd_slice_range,
+        wayland_framerate_for,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, PORTAL_CANCELLED_ERR, ScreenAudioPacket,
@@ -191,16 +201,18 @@ mod imp {
         closed_reason: Option<String>,
     }
 
-    struct SharedVideoState {
+    pub(super) struct SharedVideoState {
         slot: Mutex<VideoSlot>,
         cond: Condvar,
         max_w: AtomicU32,
         max_h: AtomicU32,
+        target_fps: AtomicU32,
         stopped: AtomicBool,
     }
 
     impl SharedVideoState {
-        fn new(max_w: u32, max_h: u32) -> Self {
+        pub(super) fn new(max_w: u32, max_h: u32, fps: ScreenFrameRate) -> Self {
+            let (fps_num, _) = wayland_framerate_for(fps);
             Self {
                 slot: Mutex::new(VideoSlot {
                     latest: None,
@@ -209,8 +221,20 @@ mod imp {
                 cond: Condvar::new(),
                 max_w: AtomicU32::new(max_w),
                 max_h: AtomicU32::new(max_h),
+                target_fps: AtomicU32::new(fps_num),
                 stopped: AtomicBool::new(false),
             }
+        }
+
+        pub(super) fn set_video_params(&self, max_w: u32, max_h: u32, fps: ScreenFrameRate) {
+            let (fps_num, _) = wayland_framerate_for(fps);
+            self.max_w.store(max_w, Ordering::Release);
+            self.max_h.store(max_h, Ordering::Release);
+            self.target_fps.store(fps_num, Ordering::Release);
+        }
+
+        pub(super) fn target_fps(&self) -> u32 {
+            self.target_fps.load(Ordering::Acquire)
         }
 
         fn push_frame(&self, frame: CapturedVideoFrame) {
@@ -575,7 +599,8 @@ mod imp {
         })
     }
 
-    fn build_enum_format_pod() -> Option<Vec<u8>> {
+    fn build_enum_format_pod(fps: ScreenFrameRate) -> Option<Vec<u8>> {
+        let (fps_num, fps_denom) = wayland_framerate_for(fps);
         let obj = Object {
             type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
             id: ParamType::EnumFormat.as_raw(),
@@ -633,9 +658,15 @@ mod imp {
                     value: Value::Choice(ChoiceValue::Fraction(Choice(
                         ChoiceFlags::empty(),
                         ChoiceEnum::Range {
-                            default: Fraction { num: 30, denom: 1 },
+                            default: Fraction {
+                                num: fps_num,
+                                denom: fps_denom,
+                            },
                             min: Fraction { num: 0, denom: 1 },
-                            max: Fraction { num: 60, denom: 1 },
+                            max: Fraction {
+                                num: fps_num.max(60),
+                                denom: fps_denom,
+                            },
                         },
                     ))),
                 },
@@ -746,6 +777,7 @@ mod imp {
         pw_fd: OwnedFd,
         node_id: u32,
         pipewire_serial: Option<u64>,
+        initial_fps: ScreenFrameRate,
         video_state: Arc<SharedVideoState>,
         pw_quit_tx_slot: Arc<Mutex<Option<pw::channel::Sender<PwCommand>>>>,
     ) -> Result<JoinHandle<()>, MediaEngineError> {
@@ -1022,7 +1054,7 @@ mod imp {
                     })
                     .register();
 
-                let Some(fmt_bytes) = build_enum_format_pod() else {
+                let Some(fmt_bytes) = build_enum_format_pod(initial_fps) else {
                     let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(
                         "failed to serialize PipeWire EnumFormat pod".to_string(),
                     )));
@@ -1057,6 +1089,7 @@ mod imp {
                 tracing::info!(
                     node_id,
                     pipewire_serial = ?pipewire_serial,
+                    target_fps = video_state.target_fps(),
                     "PipeWire screen capture stream connected"
                 );
                 let _ = ready_tx.send(Ok(()));
@@ -1104,7 +1137,7 @@ mod imp {
                 "opening Wayland screen capture session"
             );
             let (max_w, max_h) = target_bounding_box(config.resolution);
-            let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
+            let video_state = Arc::new(SharedVideoState::new(max_w, max_h, config.fps));
             let pw_quit_tx = Arc::new(Mutex::new(None));
 
             let portal = start_portal_session(
@@ -1117,6 +1150,7 @@ mod imp {
                 portal.pw_fd,
                 portal.node_id,
                 portal.pipewire_serial,
+                config.fps,
                 Arc::clone(&video_state),
                 Arc::clone(&pw_quit_tx),
             ) {
@@ -1202,12 +1236,11 @@ mod imp {
         fn update_video_params(
             &mut self,
             resolution: ScreenResolution,
-            _fps: ScreenFrameRate,
+            fps: ScreenFrameRate,
             _content_type: ScreenContentType,
         ) -> Result<(), MediaEngineError> {
             let (max_w, max_h) = target_bounding_box(resolution);
-            self.video_state.max_w.store(max_w, Ordering::Release);
-            self.video_state.max_h.store(max_h, Ordering::Release);
+            self.video_state.set_video_params(max_w, max_h, fps);
             Ok(())
         }
 
@@ -1285,6 +1318,23 @@ mod tests {
         assert_eq!(validate_memfd_slice_range(8192, 0, 64, 4096), None);
         // `file_len < map_end` by 1 byte.
         assert_eq!(validate_memfd_slice_range(4096, 128, 512, 4735), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_video_state_updates_target_fps() {
+        use rudis_core::traits::ScreenFrameRate;
+
+        use super::imp::SharedVideoState;
+
+        let state = SharedVideoState::new(1280, 720, ScreenFrameRate::Fps30);
+        assert_eq!(state.target_fps(), 30);
+
+        state.set_video_params(1920, 1080, ScreenFrameRate::Fps60);
+        assert_eq!(state.target_fps(), 60);
+
+        state.set_video_params(1280, 720, ScreenFrameRate::Fps30);
+        assert_eq!(state.target_fps(), 30);
     }
 
     #[cfg(target_os = "linux")]

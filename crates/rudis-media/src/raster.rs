@@ -427,7 +427,15 @@ fn decode_gif_first_frame_straight(
         return Err(MediaError::TooLarge);
     }
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-    let is_animated = check_animated && matches!(frames.next(), Some(Ok(_)));
+    let is_animated = if check_animated {
+        match frames.next() {
+            Some(Ok(_)) => true,
+            Some(Err(err)) => return Err(map_image_err(err)),
+            None => false,
+        }
+    } else {
+        false
+    };
 
     Ok((
         DecodedRgba {
@@ -444,7 +452,10 @@ fn decode_gif_first_frame_straight(
 /// Decodes PNG, JPEG, WebP, JXL, or GIF into premultiplied RGBA with EXIF auto-orientation applied.
 ///
 /// Rejects images exceeding `max_dim` on either side or `max_pixels` total pixels before
-/// allocating full-frame pixel buffers.
+/// allocating full-frame pixel buffers. For animated GIFs, client decoding intentionally soft-caps
+/// at [`MAX_GIF_FRAMES`] frames and [`MAX_GIF_DECODED_BYTES`] total RGBA bytes so oversized valid
+/// GIFs still display their initial frames without OOM, whereas [`validate_gif_and_thumbhash`]
+/// enforces hard server-side rejection.
 pub fn decode_image_premul(
     bytes: &[u8],
     max_dim: u32,
@@ -467,7 +478,8 @@ pub fn decode_image_premul(
 /// [`crate::MAX_IMAGE_DIM`] and [`crate::MAX_IMAGE_PIXELS`] limits.
 ///
 /// For GIF inputs, only the first frame is kept in memory while checking whether a second frame
-/// exists (`is_animated`). For PNG, JPEG, WebP, and JXL inputs, delegates to
+/// exists (`is_animated`); a truncated or corrupt second frame returns an error consistently with
+/// [`decode_image_premul`]. For PNG, JPEG, WebP, and JXL inputs, delegates to
 /// [`decode_image_premul`] with `is_animated = false`.
 pub fn decode_image_first_frame_premul(bytes: &[u8]) -> Result<DecodedFirstFrame, MediaError> {
     decode_image_first_frame_premul_with_limits(

@@ -832,36 +832,41 @@ fn shm_video_ring_rejects_invalid_truncated_and_corrupted_headers_and_payloads()
         0
     );
 
-    // Odd seq_after: CorruptFrame.
+    // Odd seq_after: isolated/skipped with Ok(0) without delivering a frame.
     write_raw_slot0(12, SLOT_KIND_LOCAL, 2, 2, 16, 13);
-    assert!(matches!(
-        reader.read_new_frames(|_, _| {}),
-        Err(IpcError::CorruptFrame(_))
-    ));
+    assert_eq!(
+        reader
+            .read_new_frames(|_, _| panic!("odd seq_after frame must not be delivered"))
+            .expect("odd seq_after skipped"),
+        0
+    );
 
-    // Payload length mismatch vs width*height*4: CorruptFrame.
+    // Payload length mismatch vs width*height*4: isolated/skipped with Ok(0).
     write_raw_slot0(15, SLOT_KIND_LOCAL, 2, 2, 12, 16);
-    assert!(matches!(
-        reader.read_new_frames(|_, _| {}),
-        Err(IpcError::CorruptFrame(_))
-    ));
+    assert_eq!(
+        reader
+            .read_new_frames(|_, _| panic!("mismatched payload_len must not be delivered"))
+            .expect("mismatched payload_len skipped"),
+        0
+    );
 
-    // Valid dimensions whose RGBA length exceeds slot_capacity (64): FrameTooLarge.
+    // Valid dimensions whose RGBA length exceeds slot_capacity (64): isolated/skipped with Ok(0).
     write_raw_slot0(17, SLOT_KIND_LOCAL, 8, 8, 256, 18);
-    assert!(matches!(
-        reader.read_new_frames(|_, _| {}),
-        Err(IpcError::FrameTooLarge {
-            actual: 256,
-            capacity: 64
-        })
-    ));
+    assert_eq!(
+        reader
+            .read_new_frames(|_, _| panic!("oversized slot must not be delivered"))
+            .expect("oversized slot skipped"),
+        0
+    );
 
-    // Unknown slot kind: CorruptFrame.
+    // Unknown slot kind: isolated/skipped with Ok(0).
     write_raw_slot0(19, 99, 2, 2, 16, 20);
-    assert!(matches!(
-        reader.read_new_frames(|_, _| {}),
-        Err(IpcError::CorruptFrame(_))
-    ));
+    assert_eq!(
+        reader
+            .read_new_frames(|_, _| panic!("unknown slot kind must not be delivered"))
+            .expect("unknown slot kind skipped"),
+        0
+    );
 
     // Corrupt global magic while open: read_new_frames returns CorruptHeader.
     {

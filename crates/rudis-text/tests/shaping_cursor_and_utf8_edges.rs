@@ -532,3 +532,207 @@ fn non_finite_and_non_positive_max_width_normalizes_and_hits_cache() {
     assert_eq!(para.laid_width_px(), 200.0);
     assert_layout_invariants(&para, "cache/roundtrip-200");
 }
+
+#[test]
+fn ellipsis_stops_before_newline_and_stays_single_line() {
+    let mut ts = deterministic_text_system();
+    let tail = "x".repeat(100);
+    let lf_text = format!("short\n{tail}");
+    let crlf_text = format!("short\r\n{tail}");
+    let width_lp = 240.0;
+    let scale = 1.0;
+
+    for (label, text) in [("lf", lf_text.as_str()), ("crlf", crlf_text.as_str())] {
+        for wrap in [Wrap::Words, Wrap::Chars] {
+            let mut para = Paragraph::new(wrap);
+            para.push(text, TextStyle::sans(15.0, palette::TEXT).ellipsis());
+            para.layout(&mut ts, width_lp, scale);
+            assert_layout_invariants(&para, &format!("ellipsis/{label}/{wrap:?}"));
+
+            assert_eq!(
+                para.lines().len(),
+                1,
+                "{label}/{wrap:?}: ellipsis must keep a single line"
+            );
+            assert!(
+                para.lines()[0].width <= width_lp * scale + 0.01,
+                "{label}/{wrap:?}: line width {} exceeded {}",
+                para.lines()[0].width,
+                width_lp * scale
+            );
+            assert!(
+                para.clusters().iter().all(|c| !c.is_newline()),
+                "{label}/{wrap:?}: truncated ellipsis line must not contain a newline cluster"
+            );
+
+            let last = para.clusters().last().expect("ellipsis cluster");
+            assert_eq!(
+                last.bytes,
+                5..5,
+                "{label}/{wrap:?}: ellipsis must attach right after \"short\""
+            );
+            assert!(
+                last.glyphs.end > last.glyphs.start,
+                "{label}/{wrap:?}: synthetic ellipsis cluster must have glyphs"
+            );
+            let prefix_end = para.clusters()[..para.clusters().len() - 1]
+                .last()
+                .map_or(0, |c| c.bytes.end);
+            assert_eq!(
+                prefix_end, 5,
+                "{label}/{wrap:?}: clusters before ellipsis must cover \"short\""
+            );
+        }
+
+        // Plain multiline paragraph without ellipsis still wraps normally.
+        let mut plain = Paragraph::new(Wrap::Words);
+        plain.push(text, TextStyle::sans(15.0, palette::TEXT));
+        plain.layout(&mut ts, width_lp, scale);
+        assert_layout_invariants(&plain, &format!("plain/{label}"));
+        assert!(
+            plain.lines().len() >= 2,
+            "{label}: plain multiline text must stay multiline"
+        );
+    }
+}
+
+#[test]
+fn crlf_is_single_atomic_newline_cluster() {
+    let mut ts = deterministic_text_system();
+    let text = "a\r\nb";
+    let style = TextStyle::sans(16.0, palette::TEXT);
+
+    for (wrap, width) in [
+        (Wrap::Words, 200.0),
+        (Wrap::Chars, 200.0),
+        (Wrap::Chars, 8.0),
+    ] {
+        let label = format!("crlf/{wrap:?}/w={width}");
+        let mut para = Paragraph::new(wrap);
+        para.push(text, style);
+        para.layout(&mut ts, width, 1.0);
+        assert_layout_invariants(&para, &label);
+        assert_eq!(
+            para.text(),
+            text,
+            "{label}: original byte offsets preserved"
+        );
+
+        let newlines: Vec<_> = para.clusters().iter().filter(|c| c.is_newline()).collect();
+        assert_eq!(
+            newlines.len(),
+            1,
+            "{label}: CRLF must produce one newline cluster"
+        );
+        assert_eq!(
+            newlines[0].bytes,
+            1..3,
+            "{label}: CRLF cluster must span both bytes 1..3"
+        );
+        assert_eq!(newlines[0].advance, 0.0);
+        assert!(newlines[0].is_whitespace());
+        assert_eq!(newlines[0].glyphs.start, newlines[0].glyphs.end);
+
+        for c in para.clusters() {
+            assert_ne!(
+                c.bytes.start, 2,
+                "{label}: no cluster may start inside CRLF"
+            );
+            assert_ne!(c.bytes.end, 2, "{label}: no cluster may end inside CRLF");
+        }
+
+        assert_eq!(
+            para.lines().len(),
+            2,
+            "{label}: \"a\\r\\nb\" must break into 2 lines without splitting CRLF"
+        );
+
+        let line0 = &para.lines()[0];
+        let line1 = &para.lines()[1];
+        let y0 = line0.top as f32 + line0.height as f32 * 0.5;
+        let y1 = line1.top as f32 + line1.height as f32 * 0.5;
+        let y_below = (line1.top + line1.height + 20) as f32;
+        for y in [-10.0, y0, y1, y_below] {
+            for x in [-10.0, 0.0, 2.0, 6.0, 12.0, 40.0, 500.0] {
+                let off = para.hit_test(x, y);
+                assert_valid_offset(text, off, &format!("{label} hit_test({x}, {y})"));
+                assert_ne!(
+                    off, 2,
+                    "{label}: hit_test({x}, {y}) must never land between \\r and \\n"
+                );
+            }
+        }
+
+        let caret_before_crlf = para.caret_rect(1);
+        let caret_inside_crlf = para.caret_rect(2);
+        let caret_after_crlf = para.caret_rect(3);
+        assert_eq!(
+            caret_inside_crlf, caret_before_crlf,
+            "{label}: caret at byte 2 must not form a distinct stop inside CRLF"
+        );
+        assert!(
+            caret_after_crlf.y > caret_before_crlf.y,
+            "{label}: byte 3 must be on the second line"
+        );
+        assert_eq!(
+            caret_after_crlf.x, 0.0,
+            "{label}: byte 3 must start at x=0 on line 1"
+        );
+    }
+}
+
+#[test]
+fn standalone_cr_and_utf8_crlf_preserve_line_breaks_and_byte_ranges() {
+    let mut ts = deterministic_text_system();
+    let style = TextStyle::sans(16.0, palette::TEXT);
+
+    let mut cr_para = Paragraph::new(Wrap::Words);
+    cr_para.push("a\rb", style);
+    cr_para.layout(&mut ts, 200.0, 1.0);
+    assert_layout_invariants(&cr_para, "standalone_cr");
+    assert_eq!(cr_para.lines().len(), 2, "standalone CR must break lines");
+    let cr_newlines: Vec<_> = cr_para
+        .clusters()
+        .iter()
+        .filter(|c| c.is_newline())
+        .collect();
+    assert_eq!(cr_newlines.len(), 1);
+    assert_eq!(cr_newlines[0].bytes, 1..2);
+
+    let utf8_text = "привет\r\nмир";
+    let crlf_start = "привет".len() as u32;
+    let crlf_end = "привет\r\n".len() as u32;
+    let mut utf8_para = Paragraph::new(Wrap::Words);
+    utf8_para.push(utf8_text, style);
+    utf8_para.layout(&mut ts, 240.0, 1.0);
+    assert_layout_invariants(&utf8_para, "utf8_crlf");
+    assert_eq!(utf8_para.text(), utf8_text);
+    assert_eq!(utf8_para.lines().len(), 2);
+
+    let utf8_newlines: Vec<_> = utf8_para
+        .clusters()
+        .iter()
+        .filter(|c| c.is_newline())
+        .collect();
+    assert_eq!(utf8_newlines.len(), 1);
+    assert_eq!(utf8_newlines[0].bytes, crlf_start..crlf_end);
+
+    let line1 = &utf8_para.lines()[1];
+    let first_line1_cluster = &utf8_para.clusters()[line1.clusters.start as usize];
+    let last_line1_cluster = &utf8_para.clusters()[line1.clusters.end as usize - 1];
+    assert_eq!(first_line1_cluster.bytes.start, crlf_end);
+    assert_eq!(last_line1_cluster.bytes.end, utf8_text.len() as u32);
+
+    let line0 = &utf8_para.lines()[0];
+    let y0 = line0.top as f32 + line0.height as f32 * 0.5;
+    let y1 = line1.top as f32 + line1.height as f32 * 0.5;
+    assert_eq!(utf8_para.hit_test(500.0, y0), crlf_start as usize);
+    assert_eq!(utf8_para.hit_test(0.0, y1), crlf_end as usize);
+    for y in [y0, y1] {
+        for x in [0.0, 10.0, 40.0, 80.0, 500.0] {
+            let off = utf8_para.hit_test(x, y);
+            assert_valid_offset(utf8_text, off, "utf8_crlf hit_test");
+            assert_ne!(off, crlf_start as usize + 1);
+        }
+    }
+}

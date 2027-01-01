@@ -1,7 +1,8 @@
 //! Auto-update manifest caching and artifact download endpoints.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -26,7 +27,9 @@ use tokio_util::io::ReaderStream;
 use crate::AppState;
 use crate::auth::{AppError, ClientIp, IpRateScope};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+const MAX_CACHED_ARTIFACT_HASHES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ManifestMeta {
     modified: SystemTime,
     len: u64,
@@ -61,10 +64,18 @@ struct CachedManifest {
     allowed_artifacts: HashMap<String, (String, u64)>,
 }
 
-/// In-memory cache of `manifest.json` keyed by file metadata (`mtime`, `len`, and `(dev, ino)` on Unix).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ArtifactCacheKey {
+    path: PathBuf,
+    meta: ManifestMeta,
+}
+
+/// In-memory cache of `manifest.json` keyed by file metadata (`mtime`, `len`, and `(dev, ino)` on Unix),
+/// plus a bounded cache of verified artifact SHA-256 digests keyed by `(path, metadata)`.
 #[derive(Debug, Default)]
 pub struct ManifestCache {
     inner: RwLock<Option<Arc<CachedManifest>>>,
+    artifact_hashes: RwLock<HashMap<ArtifactCacheKey, String>>,
 }
 
 impl ManifestCache {
@@ -77,6 +88,149 @@ impl ManifestCache {
     async fn clear(&self) {
         let mut guard = self.inner.write().await;
         *guard = None;
+        let mut hash_guard = self.artifact_hashes.write().await;
+        hash_guard.clear();
+    }
+
+    async fn open_verified_artifact(
+        &self,
+        releases_dir: &Path,
+        filename: &str,
+        expected_sha256: &str,
+        expected_size_bytes: u64,
+    ) -> Result<File, AppError> {
+        let full_path = releases_dir.join(filename);
+        let file = match open_no_follow(&full_path).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    "update artifact not found",
+                ));
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %full_path.display(),
+                    "failed to open update artifact"
+                );
+                return Err(AppError::new(
+                    ErrorCode::UpdateManifestInvalid,
+                    "update artifact is invalid or unreadable",
+                ));
+            }
+        };
+
+        let metadata = match file.metadata().await {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %full_path.display(),
+                    "failed to fstat update artifact"
+                );
+                return Err(AppError::new(
+                    ErrorCode::UpdateManifestInvalid,
+                    "update artifact metadata is unreadable",
+                ));
+            }
+        };
+
+        if !metadata.is_file() || metadata.len() != expected_size_bytes {
+            tracing::error!(
+                path = %full_path.display(),
+                is_file = metadata.is_file(),
+                actual_size = metadata.len(),
+                expected_size = expected_size_bytes,
+                "update artifact failed regular-file or size check"
+            );
+            return Err(AppError::new(
+                ErrorCode::UpdateManifestInvalid,
+                "update artifact does not match manifest metadata",
+            ));
+        }
+
+        let file_meta = match ManifestMeta::from_metadata(&metadata) {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %full_path.display(),
+                    "failed to extract fstat metadata for update artifact"
+                );
+                return Err(AppError::new(
+                    ErrorCode::UpdateManifestInvalid,
+                    "update artifact metadata is unreadable",
+                ));
+            }
+        };
+
+        let cache_key = ArtifactCacheKey {
+            path: full_path.clone(),
+            meta: file_meta,
+        };
+        let cached_sha = {
+            let guard = self.artifact_hashes.read().await;
+            guard.get(&cache_key).cloned()
+        };
+
+        let (file, actual_sha256) = if let Some(sha) = cached_sha {
+            (file, sha)
+        } else {
+            let std_file = file.into_std().await;
+            let hashed =
+                tokio::task::spawn_blocking(move || compute_file_sha256_and_rewind(std_file)).await;
+            let (rewound_std_file, computed_sha) = match hashed {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    tracing::error!(
+                        error = %err,
+                        path = %full_path.display(),
+                        "failed to hash update artifact"
+                    );
+                    return Err(AppError::new(
+                        ErrorCode::UpdateManifestInvalid,
+                        "update artifact is unreadable",
+                    ));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        path = %full_path.display(),
+                        "update artifact hash task failed"
+                    );
+                    return Err(AppError::new(
+                        ErrorCode::UpdateManifestInvalid,
+                        "update artifact integrity check failed",
+                    ));
+                }
+            };
+
+            {
+                let mut guard = self.artifact_hashes.write().await;
+                if guard.len() >= MAX_CACHED_ARTIFACT_HASHES {
+                    guard.clear();
+                }
+                guard.insert(cache_key, computed_sha.clone());
+            }
+
+            (File::from_std(rewound_std_file), computed_sha)
+        };
+
+        if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+            tracing::error!(
+                path = %full_path.display(),
+                expected_sha256 = %expected_sha256,
+                actual_sha256 = %actual_sha256,
+                "update artifact failed SHA-256 integrity check"
+            );
+            return Err(AppError::new(
+                ErrorCode::UpdateManifestInvalid,
+                "update artifact failed integrity check",
+            ));
+        }
+
+        Ok(file)
     }
 
     async fn get_or_reload(
@@ -358,56 +512,15 @@ pub async fn download_artifact(
         ));
     };
 
-    let full_path = releases_dir.join(&filename);
-    let file = match open_no_follow(&full_path).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::new(
-                ErrorCode::NotFound,
-                "update artifact not found",
-            ));
-        }
-        Err(err) => {
-            tracing::error!(
-                error = %err,
-                path = %full_path.display(),
-                "failed to open update artifact"
-            );
-            return Err(AppError::new(
-                ErrorCode::UpdateManifestInvalid,
-                "update artifact is invalid or unreadable",
-            ));
-        }
-    };
-
-    let metadata = match file.metadata().await {
-        Ok(meta) => meta,
-        Err(err) => {
-            tracing::error!(
-                error = %err,
-                path = %full_path.display(),
-                "failed to fstat update artifact"
-            );
-            return Err(AppError::new(
-                ErrorCode::UpdateManifestInvalid,
-                "update artifact metadata is unreadable",
-            ));
-        }
-    };
-
-    if !metadata.is_file() || metadata.len() != *expected_size_bytes {
-        tracing::error!(
-            path = %full_path.display(),
-            is_file = metadata.is_file(),
-            actual_size = metadata.len(),
-            expected_size = *expected_size_bytes,
-            "update artifact failed regular-file or size check"
-        );
-        return Err(AppError::new(
-            ErrorCode::UpdateManifestInvalid,
-            "update artifact does not match manifest metadata",
-        ));
-    }
+    let file = state
+        .manifest_cache
+        .open_verified_artifact(
+            releases_dir,
+            &filename,
+            expected_sha256,
+            *expected_size_bytes,
+        )
+        .await?;
 
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
@@ -481,14 +594,35 @@ async fn open_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(data);
+    format_sha256_hex(&digest)
+}
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
-    for byte in digest {
+    for &byte in digest {
         out.push(HEX[usize::from(byte >> 4)] as char);
         out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     out
+}
+
+fn compute_file_sha256_and_rewind(
+    mut file: std::fs::File,
+) -> std::io::Result<(std::fs::File, String)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, format_sha256_hex(&digest)))
 }
 
 /// Evaluates `If-None-Match` against `current_etag` (unquoted) using RFC 9110 §13.1.2 weak comparison.
@@ -562,4 +696,107 @@ fn header_value_matches_etag(raw: &str, current_etag: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn atomic_replace(dir: &Path, filename: &str, bytes: &[u8]) {
+        let tmp = dir.join(format!(".tmp-{filename}-{}", Uuid::new_v4()));
+        std::fs::write(&tmp, bytes).expect("write temp artifact");
+        std::fs::rename(&tmp, dir.join(filename)).expect("rename artifact into place");
+    }
+
+    #[tokio::test]
+    async fn artifact_integrity_rejects_same_length_mismatch_and_accepts_matching_payload() {
+        let dir =
+            std::env::temp_dir().join(format!("rudis-updates-sha256-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp releases dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let filename = "rudis-test.zip";
+        let payload_a = b"rudis-update-payload-AAAA-123456";
+        let payload_b = b"rudis-update-payload-BBBB-123456";
+        assert_eq!(payload_a.len(), payload_b.len());
+
+        let sha_a = sha256_hex(payload_a);
+        let manifest_json = format!(
+            r#"{{
+                "schema_version": 1,
+                "version": "1.2.3",
+                "targets": {{
+                    "linux-x86_64": {{
+                        "url": "/api/v1/updates/artifacts/{filename}",
+                        "sha256": "{sha_a}",
+                        "size_bytes": {}
+                    }}
+                }}
+            }}"#,
+            payload_a.len()
+        );
+        std::fs::write(dir.join("manifest.json"), manifest_json).expect("write manifest.json");
+
+        let cache = ManifestCache::new();
+        let cached = cache
+            .get_or_reload(Some(&dir))
+            .await
+            .expect("manifest must load and validate");
+        let (expected_sha, expected_size) = cached
+            .allowed_artifacts
+            .get(filename)
+            .expect("artifact in manifest");
+        assert_eq!(expected_sha, &sha_a);
+        assert_eq!(*expected_size, payload_a.len() as u64);
+
+        // File B has identical size to A but wrong SHA-256 -> must fail with 503 integrity error.
+        atomic_replace(&dir, filename, payload_b);
+        let err = cache
+            .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
+            .await
+            .expect_err("corrupted same-length artifact must be rejected");
+        assert_eq!(err.0.code, ErrorCode::UpdateManifestInvalid);
+        assert_eq!(err.0.code.http_status(), 503);
+
+        // Replace with valid file A -> must succeed and return rewound file with full payload A.
+        atomic_replace(&dir, filename, payload_a);
+        let mut file = cache
+            .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
+            .await
+            .expect("valid artifact must pass integrity check");
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back)
+            .await
+            .expect("read verified artifact");
+        assert_eq!(read_back.as_slice(), payload_a);
+
+        // Second open hits the metadata-keyed digest cache and still streams full payload A.
+        let mut cached_file = cache
+            .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
+            .await
+            .expect("cached artifact must pass integrity check");
+        let mut cached_read = Vec::new();
+        cached_file
+            .read_to_end(&mut cached_read)
+            .await
+            .expect("read cached verified artifact");
+        assert_eq!(cached_read.as_slice(), payload_a);
+
+        // Replacing A with B invalidates the cache entry and fails integrity check again.
+        atomic_replace(&dir, filename, payload_b);
+        let err_after_swap = cache
+            .open_verified_artifact(&dir, filename, expected_sha, *expected_size)
+            .await
+            .expect_err("swapped corrupted artifact must invalidate cache and be rejected");
+        assert_eq!(err_after_swap.0.code, ErrorCode::UpdateManifestInvalid);
+    }
 }

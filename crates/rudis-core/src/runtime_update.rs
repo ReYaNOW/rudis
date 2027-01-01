@@ -495,6 +495,7 @@ impl CoreWorker {
                 ) {
                     UpdateEvaluation::Available { mandatory, target } => {
                         if mandatory {
+                            self.drain_queued_auth_duplicates();
                             self.state.auth_phase = AuthPhase::LoggedOut;
                             self.state.restoring_session = false;
                             self.state.server_url = server_url.to_string();
@@ -522,6 +523,7 @@ impl CoreWorker {
                         }
                     }
                     UpdateEvaluation::MandatoryUnsupportedPlatform => {
+                        self.drain_queued_auth_duplicates();
                         self.state.auth_phase = AuthPhase::LoggedOut;
                         self.state.restoring_session = false;
                         self.state.server_url = server_url.to_string();

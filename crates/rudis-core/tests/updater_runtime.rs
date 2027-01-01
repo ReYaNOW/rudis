@@ -728,10 +728,19 @@ async fn wait_for(
             rx.borrow().auth_error,
             rx.borrow().status_banner,
         );
-        tokio::time::timeout(remaining, rx.changed())
-            .await
-            .expect("timed out waiting for snapshot change")
-            .expect("snapshot channel closed");
+        match tokio::time::timeout(remaining, rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("snapshot channel closed: {err}"),
+            Err(_) => panic!(
+                "timed out waiting for snapshot change; last snapshot: auth={:?}, restoring={}, update={:?}, server_info={:?}, auth_error={:?}, status_banner={:?}",
+                rx.borrow().auth_phase,
+                rx.borrow().restoring_session,
+                rx.borrow().update,
+                rx.borrow().server_info,
+                rx.borrow().auth_error,
+                rx.borrow().status_banner,
+            ),
+        }
         let snap = rx.borrow().clone();
         if predicate(&snap) {
             return snap;

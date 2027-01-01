@@ -386,10 +386,10 @@ fn shm_video_ring_roundtrip_and_rejects_corrupt_or_oversized_frames() {
         f.write_all(&bad_hdr).expect("write corrupt slot header");
         f.flush().expect("flush");
     }
-    let err = owner
-        .read_new_frames(|_, _| {})
-        .expect_err("corrupt frame dimensions must be rejected");
-    assert!(matches!(err, IpcError::CorruptFrame(_)));
+    let delivered = owner
+        .read_new_frames(|_, _| panic!("corrupt frame dimensions must not be delivered"))
+        .expect("corrupt slot isolated and skipped");
+    assert_eq!(delivered, 0);
 
     // Corrupt global magic and verify open() rejects it.
     {

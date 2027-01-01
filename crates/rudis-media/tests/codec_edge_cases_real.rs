@@ -109,6 +109,88 @@ fn build_gif89a(screen_w: u16, screen_h: u16, frames: &[GifFrameSpec<'_>]) -> Ve
     out
 }
 
+/// Builds a compact solid-color GIF89a with O(sqrt(w*h)) LZW output so multi-megapixel
+/// multi-frame budget tests run quickly even in debug builds.
+fn encode_solid_zero_gif(w: u16, h: u16, frame_count: usize) -> Vec<u8> {
+    let mut lzw_bytes = Vec::new();
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut push_code = |code: u16, size: u32| {
+        bit_buf |= u32::from(code) << bit_count;
+        bit_count += size;
+        while bit_count >= 8 {
+            lzw_bytes.push((bit_buf & 0xFF) as u8);
+            bit_buf >>= 8;
+            bit_count -= 8;
+        }
+    };
+
+    let mut rem = usize::from(w) * usize::from(h);
+    let mut code_size: u32 = 3;
+    let mut next_code: u16 = 6;
+    let mut cur_len: usize = 1;
+    let mut first_after_clear = true;
+    push_code(4, code_size); // Clear
+
+    while rem > 0 {
+        let take = rem.min(cur_len);
+        let code = if take == 1 { 0 } else { (take + 4) as u16 };
+        push_code(code, code_size);
+        rem -= take;
+        if first_after_clear {
+            first_after_clear = false;
+        } else {
+            next_code += 1;
+            if next_code == (1 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        if rem > 0 {
+            if next_code >= 4096 {
+                push_code(4, code_size); // Clear
+                code_size = 3;
+                next_code = 6;
+                cur_len = 1;
+                first_after_clear = true;
+            } else {
+                cur_len += 1;
+            }
+        }
+    }
+    push_code(5, code_size); // EOI
+    if bit_count > 0 {
+        lzw_bytes.push((bit_buf & 0xFF) as u8);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag, 2 colors
+    out.extend_from_slice(&[0x40, 0x80, 0xC0, 0x00, 0x00, 0x00]); // 2-entry palette
+
+    for _ in 0..frame_count {
+        // Graphic Control Extension (100ms delay)
+        out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+        // Image Descriptor
+        out.push(0x2C);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(0x00);
+        // LZW minimum code size = 2
+        out.push(2);
+        for chunk in lzw_bytes.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00); // Block terminator
+    }
+    out.push(0x3B); // Trailer
+    out
+}
+
 fn encode_png_rgba(w: u32, h: u32, rgba: Vec<u8>) -> Vec<u8> {
     let img = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, rgba).expect("valid rgba buffer");
     let mut out = Cursor::new(Vec::new());
@@ -380,16 +462,30 @@ fn gif_truncated_and_garbage_headers_fail_without_panic() {
     assert!(decode_image_first_frame_premul(&truncated_lzw).is_err());
     assert!(process_avatar_image(&truncated_lzw).is_err());
 
-    // Valid first frame, truncated second frame in the middle of its LZW stream.
+    // Valid first frame, truncated second frame in the middle of its LZW stream:
+    // full decode, validation, and first-frame decode must all reject consistently.
     let cut = valid_two_frame.len() - 6;
     let truncated_second = &valid_two_frame[..cut];
-    assert!(decode_image_premul(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS).is_err());
-    assert!(validate_gif_and_thumbhash(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS).is_err());
-    // First-frame decoder safely returns frame 0 with is_animated = false.
-    let first_only = decode_image_first_frame_premul(truncated_second)
-        .expect("first frame should survive truncated second frame");
-    assert!(!first_only.is_animated);
-    assert_eq!((first_only.first_frame.w, first_only.first_frame.h), (4, 4));
+    assert_eq!(
+        decode_image_premul(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        validate_gif_and_thumbhash(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        decode_image_first_frame_premul(truncated_second),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        decode_image_first_frame_premul_with_limits(
+            truncated_second,
+            MAX_IMAGE_DIM,
+            MAX_IMAGE_PIXELS
+        ),
+        Err(MediaError::DecodeFailed)
+    );
 
     // Garbage / malformed GIF headers must return InvalidInput without panic.
     for bad in [
@@ -509,7 +605,141 @@ fn gif_frame_limit_boundary_caps_decode_and_rejects_validate() {
         assert!(decoded_capped.is_animated());
         assert_eq!(decoded_capped.frames.len(), MAX_GIF_FRAMES);
         assert!(decoded_capped.approx_bytes() <= MAX_GIF_DECODED_BYTES);
+        let first_over = decode_image_first_frame_premul(&over_gif)
+            .expect("first-frame decode should succeed on valid 301+ frame gif");
+        assert!(first_over.is_animated);
+        assert!(first_over.first_frame.frames.is_empty());
     }
+}
+
+#[test]
+fn gif_first_frame_animation_detection_and_truncated_second_frame_consistency() {
+    let red_px = [0u8; 16];
+    let green_px = [1u8; 16];
+
+    // Static 1-frame valid GIF -> is_animated == false.
+    let static_gif = build_gif89a(
+        4,
+        4,
+        &[GifFrameSpec {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+            disposal: 1,
+            transparent_index: None,
+            delay_cs: 10,
+            pixels: &red_px,
+        }],
+    );
+    let first_static =
+        decode_image_first_frame_premul(&static_gif).expect("decode static 1-frame gif");
+    assert!(!first_static.is_animated);
+    assert_eq!(
+        (first_static.first_frame.w, first_static.first_frame.h),
+        (4, 4)
+    );
+    assert!(first_static.first_frame.frames.is_empty());
+    assert_eq!(
+        pixel_at(&first_static.first_frame.rgba, 4, 0, 0),
+        [240, 20, 20, 255]
+    );
+    let full_static =
+        decode_image_premul(&static_gif, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS).expect("full static gif");
+    assert!(!full_static.is_animated());
+
+    // Valid 2-frame GIF -> is_animated == true.
+    let two_frame_gif = build_gif89a(
+        4,
+        4,
+        &[
+            GifFrameSpec {
+                left: 0,
+                top: 0,
+                width: 4,
+                height: 4,
+                disposal: 1,
+                transparent_index: None,
+                delay_cs: 10,
+                pixels: &red_px,
+            },
+            GifFrameSpec {
+                left: 0,
+                top: 0,
+                width: 4,
+                height: 4,
+                disposal: 1,
+                transparent_index: None,
+                delay_cs: 10,
+                pixels: &green_px,
+            },
+        ],
+    );
+    let first_anim =
+        decode_image_first_frame_premul(&two_frame_gif).expect("decode 2-frame gif first frame");
+    assert!(first_anim.is_animated);
+    assert_eq!((first_anim.first_frame.w, first_anim.first_frame.h), (4, 4));
+    assert!(first_anim.first_frame.frames.is_empty());
+    assert_eq!(
+        pixel_at(&first_anim.first_frame.rgba, 4, 0, 0),
+        [240, 20, 20, 255]
+    );
+    let full_anim = decode_image_premul(&two_frame_gif, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS)
+        .expect("full 2-frame gif");
+    assert!(full_anim.is_animated());
+    assert_eq!(full_anim.frames.len(), 2);
+
+    // Truncated 2nd frame of 2-frame GIF -> first-frame and full decode reject consistently.
+    let truncated_second = &two_frame_gif[..two_frame_gif.len() - 6];
+    assert_eq!(
+        decode_image_first_frame_premul(truncated_second),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        decode_image_first_frame_premul_with_limits(
+            truncated_second,
+            MAX_IMAGE_DIM,
+            MAX_IMAGE_PIXELS
+        ),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        decode_image_premul(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
+        Err(MediaError::DecodeFailed)
+    );
+    assert_eq!(
+        validate_gif_and_thumbhash(truncated_second, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
+        Err(MediaError::DecodeFailed)
+    );
+}
+
+#[test]
+fn gif_large_four_frame_budget_contract_validate_vs_decode() {
+    // 2048x2048 = 16 MiB per RGBA frame; 4 frames = 64 MiB cumulative.
+    // Server validation permits up to 256 MiB cumulative RGBA, whereas client full decode
+    // intentionally soft-caps at MAX_GIF_DECODED_BYTES (48 MiB -> 2 frames + frame-0 clone)
+    // without OOM or panic.
+    let large_four_frame = encode_solid_zero_gif(2048, 2048, 4);
+
+    let validated = validate_gif_and_thumbhash(&large_four_frame, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS)
+        .expect("4x 2048x2048 GIF (64 MiB) must pass 256 MiB server validation");
+    assert_eq!((validated.width, validated.height), (2048, 2048));
+    assert_eq!(validated.frame_count, 4);
+    assert!(!validated.thumbhash.is_empty());
+
+    let decoded = decode_image_premul(&large_four_frame, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS)
+        .expect("4x 2048x2048 GIF must soft-cap cleanly within 48 MiB decode budget");
+    assert_eq!((decoded.w, decoded.h), (2048, 2048));
+    assert!(decoded.is_animated());
+    assert_eq!(decoded.frames.len(), 2);
+    assert_eq!(decoded.approx_bytes(), MAX_GIF_DECODED_BYTES);
+
+    let first = decode_image_first_frame_premul(&large_four_frame)
+        .expect("first-frame decode must succeed on large 4-frame GIF");
+    assert!(first.is_animated);
+    assert_eq!((first.first_frame.w, first.first_frame.h), (2048, 2048));
+    assert!(first.first_frame.frames.is_empty());
+    assert_eq!(first.first_frame.approx_bytes(), 2048 * 2048 * 4);
 }
 
 #[test]

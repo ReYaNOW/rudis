@@ -373,7 +373,6 @@ fn gif_truncated_after_first_frame_is_safe_and_predictable() {
 
     let cut_right_after_f0 = &full_gif[..frame_ends[0]];
     let cut_mid_f1 = &full_gif[..(frame_ends[0] + (frame_ends[1] - frame_ends[0]) / 2)];
-    let red = [240, 20, 20, 255];
 
     for truncated in [cut_right_after_f0, cut_mid_f1] {
         assert_eq!(
@@ -384,19 +383,14 @@ fn gif_truncated_after_first_frame_is_safe_and_predictable() {
             validate_gif_and_thumbhash(truncated, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
             Err(MediaError::DecodeFailed)
         );
-
-        let first = decode_image_first_frame_premul(truncated)
-            .expect("first-frame decoder must recover frame 0 from truncated animated gif");
-        assert!(!first.is_animated);
-        assert_eq!((first.first_frame.w, first.first_frame.h), (8, 8));
-        assert!(first.first_frame.frames.is_empty());
-        assert_eq!(pixel_at(&first.first_frame.rgba, 8, 0, 0), red);
-        assert_eq!(pixel_at(&first.first_frame.rgba, 8, 7, 7), red);
-
-        let first_limited =
-            decode_image_first_frame_premul_with_limits(truncated, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS)
-                .expect("limited first-frame decoder must match");
-        assert_eq!(first_limited, first);
+        assert_eq!(
+            decode_image_first_frame_premul(truncated),
+            Err(MediaError::DecodeFailed)
+        );
+        assert_eq!(
+            decode_image_first_frame_premul_with_limits(truncated, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS),
+            Err(MediaError::DecodeFailed)
+        );
     }
 }
 

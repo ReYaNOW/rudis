@@ -673,6 +673,18 @@ impl Paragraph {
             if ch == '\n' {
                 return (if at == start { at + 1 } else { at }, f);
             }
+            if ch == '\r' {
+                if at != start {
+                    return (at, f);
+                }
+                let next = text.as_bytes().get(at + 1);
+                let len = if next == Some(&b'\n') && at + 2 <= style_end {
+                    2
+                } else {
+                    1
+                };
+                return (at + len, f);
+            }
             let ws = ch.is_whitespace();
             if prev_ws && !ws {
                 return (at, f);
@@ -788,7 +800,7 @@ impl Paragraph {
         let style_idx = self.style_at(start);
         let style = self.styles[style_idx as usize];
         let text = &self.text[start..end];
-        if text == "\n" {
+        if matches!(text, "\n" | "\r\n" | "\r") {
             let g = self.glyphs.len() as u32;
             self.clusters.push(Cluster {
                 bytes: start as u32..end as u32,
@@ -1121,10 +1133,11 @@ impl Paragraph {
         let mut x = 0.0f32;
         let mut cut = first.start;
         for i in first.clone() {
-            if x + self.clusters[i as usize].advance > avail {
+            let cluster = &self.clusters[i as usize];
+            if cluster.is_newline() || x + cluster.advance > avail {
                 break;
             }
-            x += self.clusters[i as usize].advance;
+            x += cluster.advance;
             cut = i + 1;
         }
         if cut >= self.clusters.len() as u32 {

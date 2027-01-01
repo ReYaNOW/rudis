@@ -910,18 +910,22 @@ async fn handle_runtime_command(
         } => {
             if let Some(room) = call.room.clone()
                 && !call.disconnected
+                && call
+                    .screen_share
+                    .begin_update(
+                        room,
+                        ScreenUpdateParams {
+                            resolution,
+                            fps,
+                            content_type,
+                            audio_mode,
+                        },
+                        probe_hw_h264_encoder(),
+                        screen_update_tx.clone(),
+                    )
+                    .is_none()
             {
-                let _ = call.screen_share.begin_update(
-                    room,
-                    ScreenUpdateParams {
-                        resolution,
-                        fps,
-                        content_type,
-                        audio_mode,
-                    },
-                    probe_hw_h264_encoder(),
-                    screen_update_tx.clone(),
-                );
+                tracing::warn!("ignoring UpdateScreenShare: no active or pending screen share");
             }
         }
         WorkerCommand::StopScreenShare => {

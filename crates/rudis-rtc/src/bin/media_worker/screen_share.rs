@@ -347,6 +347,8 @@ pub(super) struct ScreenShareManager {
     pub(super) gen_tracker: ScreenGenTracker,
     pub(super) active: Option<ActiveScreenShare>,
     pending_task: Option<tokio::task::JoinHandle<()>>,
+    pending_start_gen: Option<u64>,
+    pending_start_update: Option<ScreenUpdateParams>,
     pending_update_video_dirty: bool,
     pending_update_audio_dirty: bool,
     pending_audio_torn_down: Arc<AtomicBool>,
@@ -386,7 +388,9 @@ impl ScreenShareManager {
     ) -> u64 {
         self.cancel_pending_task();
         self.clear_pending_dirty();
+        self.pending_start_update = None;
         let generation = self.gen_tracker.next_gen();
+        self.pending_start_gen = Some(generation);
         let cfg = config.clone();
         self.pending_task = Some(tokio::task::spawn_blocking(move || {
             let result = open_capture_session(&cfg);
@@ -417,7 +421,9 @@ impl ScreenShareManager {
             return Vec::new();
         };
         self.pending_task = None;
+        self.pending_start_gen = None;
         self.clear_pending_dirty();
+        let queued_update = self.pending_start_update.take();
         let mut session = match outcome.result {
             Ok(session) => session,
             Err(err) => {
@@ -428,7 +434,46 @@ impl ScreenShareManager {
 
         let _ = self.stop_active(Some(room)).await;
         let mut events = Vec::new();
-        let config = outcome.config;
+        let mut config = outcome.config;
+        if let Some(upd) = queued_update {
+            let video_changed = upd.resolution != config.resolution
+                || upd.fps != config.fps
+                || upd.content_type != config.content_type;
+            let audio_changed = upd.audio_mode != config.audio_mode;
+            if video_changed {
+                if let Err(err) =
+                    session.update_video_params(upd.resolution, upd.fps, upd.content_type)
+                {
+                    let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+                    return vec![WorkerEvent::ScreenShareStopped {
+                        reason: Some(err.to_string()),
+                    }];
+                }
+                config.resolution = upd.resolution;
+                config.fps = upd.fps;
+                config.content_type = upd.content_type;
+            }
+            if audio_changed {
+                match session.update_audio_mode(upd.audio_mode.clone()) {
+                    Ok(audio_active) => {
+                        config.audio_mode = if audio_active {
+                            upd.audio_mode
+                        } else {
+                            ScreenAudioMode::None
+                        };
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to apply queued screen capture audio mode during start: {err}"
+                        );
+                        events.push(WorkerEvent::ScreenAudioUnavailable {
+                            reason: err.to_string(),
+                        });
+                        config.audio_mode = ScreenAudioMode::None;
+                    }
+                }
+            }
+        }
         let (width, height) = target_bounding_box(config.resolution);
         let fps = screen_fps_value(config.fps);
         let is_screencast = matches!(config.content_type, ScreenContentType::Clarity);
@@ -514,7 +559,17 @@ impl ScreenShareManager {
         hw_h264_available: bool,
         update_tx: mpsc::UnboundedSender<ScreenUpdateOutcome>,
     ) -> Option<u64> {
-        self.active.as_ref()?;
+        if self.active.is_none() {
+            if let Some(pending_gen) = self.pending_start_gen {
+                tracing::debug!(
+                    generation = pending_gen,
+                    "queuing UpdateScreenShare until pending start completes"
+                );
+                self.pending_start_update = Some(params);
+                return Some(pending_gen);
+            }
+            return None;
+        }
         self.cancel_pending_task();
         let generation = self.gen_tracker.next_gen();
         let gen_atomic = self.gen_tracker.shared();
@@ -875,6 +930,8 @@ impl ScreenShareManager {
         already_unpublished_audio: Option<&TrackSid>,
     ) {
         self.cancel_pending_task();
+        self.pending_start_gen = None;
+        self.pending_start_update = None;
         self.clear_pending_dirty();
         self.gen_tracker.invalidate();
         if let Some(mut active) = self.active.take() {
@@ -938,6 +995,8 @@ impl ScreenShareManager {
 
     pub(super) async fn stop_active<R: ScreenRoomOps>(&mut self, room: Option<&R>) -> bool {
         self.cancel_pending_task();
+        self.pending_start_gen = None;
+        self.pending_start_update = None;
         self.clear_pending_dirty();
         self.gen_tracker.invalidate();
         let Some(mut active) = self.active.take() else {
@@ -2045,6 +2104,109 @@ mod tests {
                 log.lock().unwrap().contains(&"capture:update_audio_none"),
                 "capture thread must receive best-effort UpdateAudio(None) in audio_torn_down safeguard"
             );
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn update_during_pending_start_is_queued_and_applied_on_complete_start() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+            let (start_tx, mut start_rx) = mpsc::unbounded_channel();
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let room = Arc::new(MockRoomOps::new(None));
+            let mut mgr = ScreenShareManager::default();
+
+            // Calling begin_update with neither active share nor pending start returns None.
+            assert!(
+                mgr.begin_update(
+                    Arc::clone(&room),
+                    upd_params(
+                        ScreenResolution::P1080,
+                        ScreenFrameRate::Fps60,
+                        ScreenContentType::Clarity,
+                        ScreenAudioMode::System,
+                    ),
+                    false,
+                    upd_tx.clone(),
+                )
+                .is_none()
+            );
+
+            // Start synthetic screen share asynchronously (720p / 30fps / Smoothness / no audio).
+            let initial_cfg = test_cfg(
+                SYNTHETIC_SCREEN_ID,
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::None,
+            );
+            let start_gen = mgr.begin_start(initial_cfg, start_tx);
+            assert!(mgr.active.is_none());
+
+            // Queue two updates before complete_start runs; the newer one must win.
+            assert_eq!(
+                mgr.begin_update(
+                    Arc::clone(&room),
+                    upd_params(
+                        ScreenResolution::P1080,
+                        ScreenFrameRate::Fps30,
+                        ScreenContentType::Smoothness,
+                        ScreenAudioMode::None,
+                    ),
+                    false,
+                    upd_tx.clone(),
+                ),
+                Some(start_gen)
+            );
+            assert_eq!(
+                mgr.begin_update(
+                    Arc::clone(&room),
+                    upd_params(
+                        ScreenResolution::P1080,
+                        ScreenFrameRate::Fps60,
+                        ScreenContentType::Clarity,
+                        ScreenAudioMode::System,
+                    ),
+                    false,
+                    upd_tx,
+                ),
+                Some(start_gen)
+            );
+
+            let start_outcome = tokio::time::timeout(Duration::from_secs(10), start_rx.recv())
+                .await
+                .expect("start outcome timeout")
+                .expect("start channel closed");
+            assert_eq!(start_outcome.generation, start_gen);
+
+            let events = mgr
+                .complete_start(
+                    start_outcome,
+                    Some(room.as_ref()),
+                    false,
+                    shm,
+                    internal_tx,
+                    false,
+                )
+                .await;
+            assert!(events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareStarted {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    audio_active: true,
+                }
+            )));
+
+            let active = mgr.active.as_ref().expect("active screen share");
+            assert_eq!(active.config.resolution, ScreenResolution::P1080);
+            assert_eq!(active.config.fps, ScreenFrameRate::Fps60);
+            assert_eq!(active.config.content_type, ScreenContentType::Clarity);
+            assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
+            assert!(active.audio.is_some());
 
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);

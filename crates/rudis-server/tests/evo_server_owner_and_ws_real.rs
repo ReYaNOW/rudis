@@ -18,7 +18,7 @@ use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
     AddChatMemberRequest, AuthResponse, ChatDto, ChatMemberRole, ClientWsFrame, CreateDmRequest,
     CreateGroupRequest, ErrorCode, RegisterRequest, ServerWsFrame, UpdateAdminUserRequest,
-    WsTicketResponse,
+    UpdateProfileRequest, UserDto, WsTicketResponse,
 };
 use rudis_server::config::{IpCidr, NoopLiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::ws_hub::{WsHub, WsHubConfig};
@@ -213,7 +213,7 @@ impl TestServer {
             &ClientWsFrame::Hello {
                 ticket: ticket.ticket,
                 cursors,
-                capabilities: Vec::new(),
+                capabilities: vec![rudis_proto::WS_CAP_USER_UPDATED.to_owned()],
             },
         )
         .await;
@@ -594,5 +594,84 @@ async fn ws_typing_flood_is_throttled_and_non_member_is_rejected(pool: PgPool) {
     assert!(
         outsider_typing.is_none(),
         "bob must not receive Typing frames from a non-member"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn patch_me_noop_skips_user_updated_broadcast_and_change_broadcasts_once(pool: PgPool) {
+    let srv = TestServer::start(pool).await;
+
+    let alice = srv.register("patchme_alice", "desktop").await;
+    let bob = srv.register("patchme_bob", "desktop").await;
+
+    let (mut ws_bob, _) = srv
+        .ws_connect_hello(&bob.tokens.access_token, BTreeMap::new())
+        .await;
+
+    // No-op PATCH /api/v1/me with the same display_name must return 200 OK
+    // without broadcasting UserUpdated to connected WebSocket peers.
+    let noop_resp = srv
+        .patch_json(
+            &alice.tokens.access_token,
+            "/api/v1/me",
+            &UpdateProfileRequest {
+                display_name: alice.user.display_name.clone(),
+            },
+        )
+        .await;
+    assert_eq!(noop_resp.status(), StatusCode::OK);
+    let noop_user: UserDto = noop_resp.json().await.expect("noop user dto");
+    assert_eq!(noop_user.display_name, alice.user.display_name);
+
+    let unexpected = ws_wait_for(
+        &mut ws_bob,
+        Duration::from_millis(300),
+        |f| matches!(f, ServerWsFrame::UserUpdated { user } if user.id == alice.user.id),
+    )
+    .await;
+    assert!(
+        unexpected.is_none(),
+        "no-op PATCH /me must not broadcast UserUpdated"
+    );
+
+    // Changing display_name must broadcast UserUpdated exactly once.
+    let new_name = "Alice Renamed".to_owned();
+    let change_resp = srv
+        .patch_json(
+            &alice.tokens.access_token,
+            "/api/v1/me",
+            &UpdateProfileRequest {
+                display_name: new_name.clone(),
+            },
+        )
+        .await;
+    assert_eq!(change_resp.status(), StatusCode::OK);
+    let changed_user: UserDto = change_resp.json().await.expect("changed user dto");
+    assert_eq!(changed_user.display_name, new_name);
+
+    let updated_frame = ws_wait_for(
+        &mut ws_bob,
+        Duration::from_secs(2),
+        |f| matches!(f, ServerWsFrame::UserUpdated { user } if user.id == alice.user.id),
+    )
+    .await
+    .expect("bob must receive UserUpdated on actual display_name change");
+    match updated_frame {
+        ServerWsFrame::UserUpdated { user } => {
+            assert_eq!(user.display_name, new_name);
+        }
+        other => panic!("expected UserUpdated frame, got {other:?}"),
+    }
+
+    let duplicate = ws_wait_for(
+        &mut ws_bob,
+        Duration::from_millis(300),
+        |f| matches!(f, ServerWsFrame::UserUpdated { user } if user.id == alice.user.id),
+    )
+    .await;
+    assert!(
+        duplicate.is_none(),
+        "actual PATCH /me change must broadcast UserUpdated only once"
     );
 }

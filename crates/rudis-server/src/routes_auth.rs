@@ -486,17 +486,44 @@ pub async fn patch_me(
     ApiJson(req): ApiJson<UpdateProfileRequest>,
 ) -> Result<Json<UserDto>, AppError> {
     let display_name = validate_display_name(&req.display_name)?;
-    let row = sqlx::query(
+    let current_row = sqlx::query(
+        "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                last_seen_at, avatar_hash \
+         FROM users WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+
+    let current = row_to_user_dto(&current_row)?;
+    if current.display_name == display_name {
+        return Ok(Json(current));
+    }
+
+    let updated_row = sqlx::query(
         "UPDATE users SET display_name = $2 \
-         WHERE id = $1 AND deleted_at IS NULL \
+         WHERE id = $1 AND deleted_at IS NULL AND display_name IS DISTINCT FROM $2 \
          RETURNING id, username, display_name, kind, is_admin, disabled_at, created_at, \
                    last_seen_at, avatar_hash",
     )
     .bind(auth.user_id)
     .bind(&display_name)
     .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+    .await?;
+
+    let Some(row) = updated_row else {
+        let latest_row = sqlx::query(
+            "SELECT id, username, display_name, kind, is_admin, disabled_at, created_at, \
+                    last_seen_at, avatar_hash \
+             FROM users WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(auth.user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user not found"))?;
+        return Ok(Json(row_to_user_dto(&latest_row)?));
+    };
 
     let user = row_to_user_dto(&row)?;
     broadcast_user_updated(&state, &user).await;

@@ -2210,6 +2210,7 @@ impl CoreWorker {
             != PreLoginCheckResult::Proceed
         {
             if self.state.auth_phase == AuthPhase::Authenticating {
+                self.drain_queued_auth_duplicates();
                 self.state.auth_phase = AuthPhase::LoggedOut;
                 self.commit();
             }
@@ -2232,6 +2233,9 @@ impl CoreWorker {
         match HttpClient::new(server_url) {
             Ok(client) => Some(client),
             Err(err) => {
+                if !self.state.restoring_session {
+                    self.drain_queued_auth_duplicates();
+                }
                 self.fail_auth(err);
                 None
             }
@@ -2464,6 +2468,7 @@ impl CoreWorker {
     }
 
     async fn finish_auth(&mut self, client: HttpClient, res: Result<AuthResponse, HttpError>) {
+        self.drain_queued_auth_duplicates();
         match res {
             Ok(auth) => self.complete_auth(client, auth).await,
             Err(err) => self.fail_auth(err),
@@ -2808,7 +2813,6 @@ impl CoreWorker {
                     let res = client.register(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Login {
                 server_url,
@@ -2824,7 +2828,6 @@ impl CoreWorker {
                     let res = client.login(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::GuestLogin {
                 server_url,
@@ -2840,7 +2843,6 @@ impl CoreWorker {
                     let res = client.guest_login(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Logout => {
                 self.bump_session_epoch();
