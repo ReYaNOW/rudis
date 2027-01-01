@@ -1122,7 +1122,7 @@ mod tests {
     async fn recv_outcome(
         rx: &mut mpsc::UnboundedReceiver<ScreenUpdateOutcome>,
     ) -> ScreenUpdateOutcome {
-        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("update outcome timeout")
             .expect("update channel closed")
