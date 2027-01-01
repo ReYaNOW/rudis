@@ -16,14 +16,20 @@
 pub mod shaders;
 
 use glow::HasContext;
-use rudis_draw::{DrawCmd, DrawList, Executor, Quad, QuadKind};
+use rudis_draw::{
+    DrawCmd, DrawList, Executor, Quad, QuadKind, TextureId, TextureUpload, YuvI420Upload,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
 /// Texture unit of the R8 glyph atlas.
 const ATLAS_UNIT: i32 = 0;
-/// Texture unit of the RGBA texture of the image quads being drawn.
+/// Texture unit of the RGBA texture (or Y plane for `QuadKind::YuvI420`).
 const IMAGE_UNIT: i32 = 1;
+/// Texture unit of the U plane for `QuadKind::YuvI420`.
+const YUV_U_UNIT: i32 = 2;
+/// Texture unit of the V plane for `QuadKind::YuvI420`.
+const YUV_V_UNIT: i32 = 3;
 
 /// Vertex attributes, in instance layout order; each is a `vec4`.
 const ATTRIB_NAMES: [&str; 6] = [
@@ -51,7 +57,12 @@ pub struct GlExecutor {
     /// unknown (or whose upload failed), so such quads draw nothing and raise
     /// no GL error.
     fallback: glow::Texture,
+    /// 1x1 neutral R8 fallback textures bound to `TEXTURE2`/`TEXTURE3` so YUV
+    /// samplers are always complete even before any YUV frame is uploaded.
+    fallback_yuv_u: glow::Texture,
+    fallback_yuv_v: glow::Texture,
     textures: HashMap<u32, (glow::Texture, u32, u32)>,
+    yuv_textures: HashMap<TextureId, (glow::Texture, glow::Texture, glow::Texture, u32, u32)>,
     /// `GL_MAX_TEXTURE_SIZE` of the context; larger uploads are dropped.
     max_texture_size: i32,
     u_viewport: Option<glow::UniformLocation>,
@@ -105,13 +116,22 @@ impl GlExecutor {
             let u_viewport = gl.get_uniform_location(program, "u_viewport");
             let u_atlas = gl.get_uniform_location(program, "u_atlas");
             let u_image = gl.get_uniform_location(program, "u_image");
-            if u_viewport.is_none() || u_atlas.is_none() || u_image.is_none() {
+            let u_yuv_u = gl.get_uniform_location(program, "u_yuv_u");
+            let u_yuv_v = gl.get_uniform_location(program, "u_yuv_v");
+            if u_viewport.is_none()
+                || u_atlas.is_none()
+                || u_image.is_none()
+                || u_yuv_u.is_none()
+                || u_yuv_v.is_none()
+            {
                 gl.delete_program(program);
                 return Err("missing uniform in the drawing program".into());
             }
             gl.use_program(Some(program));
             gl.uniform_1_i32(u_atlas.as_ref(), ATLAS_UNIT);
             gl.uniform_1_i32(u_image.as_ref(), IMAGE_UNIT);
+            gl.uniform_1_i32(u_yuv_u.as_ref(), YUV_U_UNIT);
+            gl.uniform_1_i32(u_yuv_v.as_ref(), YUV_V_UNIT);
 
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
@@ -188,6 +208,10 @@ impl GlExecutor {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0])),
             );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let fallback_yuv_u = create_r8_fallback(&gl, glow::TEXTURE2)?;
+            let fallback_yuv_v = create_r8_fallback(&gl, glow::TEXTURE3)?;
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.active_texture(glow::TEXTURE0);
             let err = gl.get_error();
             if err != glow::NO_ERROR {
@@ -204,7 +228,10 @@ impl GlExecutor {
                 attribs,
                 atlas,
                 fallback,
+                fallback_yuv_u,
+                fallback_yuv_v,
                 textures: HashMap::new(),
+                yuv_textures: HashMap::new(),
                 max_texture_size,
                 u_viewport,
                 gl_version,
@@ -214,133 +241,313 @@ impl GlExecutor {
         }
     }
 
-    /// Uploads or frees the RGBA textures queued by the list, in call order.
-    /// Texture work happens on `TEXTURE1`, so a new texture never takes the
-    /// unit of the glyph atlas; the atlas is rebound to its unit on return.
-    unsafe fn apply_textures(
-        gl: &glow::Context,
-        atlas: glow::Texture,
-        max_texture_size: i32,
-        textures: &mut HashMap<u32, (glow::Texture, u32, u32)>,
-        list: &DrawList,
-    ) {
+    /// Uploads or frees RGBA and planar YUV/I420 textures queued by the list,
+    /// in call order. Texture work happens on `TEXTURE1`, so a new texture
+    /// never takes the unit of the glyph atlas; the atlas and fallback YUV
+    /// units are restored on return.
+    unsafe fn apply_textures(&mut self, list: &DrawList) {
+        let gl = &self.gl;
+        let max_texture_size = self.max_texture_size;
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.active_texture(glow::TEXTURE1);
             for cmd in list.cmds() {
                 match *cmd {
                     DrawCmd::UploadTexture(u) => {
-                        if u.w == 0
-                            || u.h == 0
-                            || u.w > max_texture_size as u32
-                            || u.h > max_texture_size as u32
-                        {
-                            continue;
+                        if let Some((ty, tu, tv, _, _)) = self.yuv_textures.remove(&u.tex) {
+                            delete_yuv_planes(gl, ty, tu, tv);
                         }
-                        let Some(end) = (u.w as usize)
-                            .checked_mul(u.h as usize)
-                            .and_then(|n| n.checked_mul(4))
-                            .and_then(|len| u.offset.checked_add(len))
-                        else {
-                            continue;
-                        };
-                        let pixels = list.texture_pixels();
-                        if end > pixels.len() {
-                            continue;
+                        upload_rgba_texture(gl, max_texture_size, &mut self.textures, list, u);
+                    }
+                    DrawCmd::UploadYuvI420(u) => {
+                        if let Some((tex, _, _)) = self.textures.remove(&u.tex.0) {
+                            gl.delete_texture(tex);
                         }
-                        match textures.get(&u.tex.0).copied() {
-                            Some((tex, prev_w, prev_h)) if prev_w == u.w && prev_h == u.h => {
-                                // Hot path: same dimensions — update in place without
-                                // reallocating storage or stalling on glGetError().
-                                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                                gl.tex_sub_image_2d(
-                                    glow::TEXTURE_2D,
-                                    0,
-                                    0,
-                                    0,
-                                    u.w as i32,
-                                    u.h as i32,
-                                    glow::RGBA,
-                                    glow::UNSIGNED_BYTE,
-                                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
-                                );
-                            }
-                            existing => {
-                                let tex = match existing {
-                                    Some((tex, _, _)) => tex,
-                                    None => match gl.create_texture() {
-                                        Ok(tex) => {
-                                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                                            gl.tex_parameter_i32(
-                                                glow::TEXTURE_2D,
-                                                glow::TEXTURE_MIN_FILTER,
-                                                glow::LINEAR as i32,
-                                            );
-                                            gl.tex_parameter_i32(
-                                                glow::TEXTURE_2D,
-                                                glow::TEXTURE_MAG_FILTER,
-                                                glow::LINEAR as i32,
-                                            );
-                                            gl.tex_parameter_i32(
-                                                glow::TEXTURE_2D,
-                                                glow::TEXTURE_WRAP_S,
-                                                glow::CLAMP_TO_EDGE as i32,
-                                            );
-                                            gl.tex_parameter_i32(
-                                                glow::TEXTURE_2D,
-                                                glow::TEXTURE_WRAP_T,
-                                                glow::CLAMP_TO_EDGE as i32,
-                                            );
-                                            tex
-                                        }
-                                        Err(_) => continue,
-                                    },
-                                };
-                                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                                gl.tex_image_2d(
-                                    glow::TEXTURE_2D,
-                                    0,
-                                    glow::RGBA8 as i32,
-                                    u.w as i32,
-                                    u.h as i32,
-                                    0,
-                                    glow::RGBA,
-                                    glow::UNSIGNED_BYTE,
-                                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
-                                );
-                                // A texture whose upload failed is incomplete and would
-                                // sample as opaque black; drop it so image quads fall
-                                // back to the transparent 1x1 texture.
-                                let err = gl.get_error();
-                                if err != glow::NO_ERROR {
-                                    gl.delete_texture(tex);
-                                    textures.remove(&u.tex.0);
-                                } else {
-                                    textures.insert(u.tex.0, (tex, u.w, u.h));
-                                }
-                            }
-                        }
+                        upload_yuv_texture(gl, max_texture_size, &mut self.yuv_textures, list, u);
                     }
                     DrawCmd::FreeTexture(id) => {
-                        if let Some((tex, _, _)) = textures.remove(&id.0) {
+                        if let Some((tex, _, _)) = self.textures.remove(&id.0) {
                             gl.delete_texture(tex);
+                        }
+                        if let Some((ty, tu, tv, _, _)) = self.yuv_textures.remove(&id) {
+                            delete_yuv_planes(gl, ty, tu, tv);
                         }
                     }
                     DrawCmd::Quads { .. } | DrawCmd::Clip(_) => {}
                 }
             }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fallback_yuv_u));
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fallback_yuv_v));
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(atlas));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas));
         }
     }
 }
 
-/// Texture id of an image quad, `None` for every other kind. Image quads with
-/// the same id form one draw call inside a batch.
-fn image_tex(quad: &Quad) -> Option<u32> {
+unsafe fn create_r8_fallback(gl: &glow::Context, unit: u32) -> Result<glow::Texture, String> {
+    unsafe {
+        let tex = gl.create_texture()?;
+        gl.active_texture(unit);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        configure_linear_clamp(gl);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::R8 as i32,
+            1,
+            1,
+            0,
+            glow::RED,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&[128u8])),
+        );
+        Ok(tex)
+    }
+}
+
+unsafe fn configure_linear_clamp(gl: &glow::Context) {
+    unsafe {
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+    }
+}
+
+unsafe fn delete_yuv_planes(
+    gl: &glow::Context,
+    ty: glow::Texture,
+    tu: glow::Texture,
+    tv: glow::Texture,
+) {
+    unsafe {
+        gl.delete_texture(ty);
+        gl.delete_texture(tu);
+        gl.delete_texture(tv);
+    }
+}
+
+unsafe fn upload_rgba_texture(
+    gl: &glow::Context,
+    max_texture_size: i32,
+    textures: &mut HashMap<u32, (glow::Texture, u32, u32)>,
+    list: &DrawList,
+    u: TextureUpload,
+) {
+    if u.w == 0 || u.h == 0 || u.w > max_texture_size as u32 || u.h > max_texture_size as u32 {
+        return;
+    }
+    let Some(end) = (u.w as usize)
+        .checked_mul(u.h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|len| u.offset.checked_add(len))
+    else {
+        return;
+    };
+    let pixels = list.texture_pixels();
+    if end > pixels.len() {
+        return;
+    }
+    unsafe {
+        match textures.get(&u.tex.0).copied() {
+            Some((tex, prev_w, prev_h)) if prev_w == u.w && prev_h == u.h => {
+                // Hot path: same dimensions — update in place without
+                // reallocating storage or stalling on glGetError().
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    u.w as i32,
+                    u.h as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
+                );
+            }
+            existing => {
+                let tex = match existing {
+                    Some((tex, _, _)) => tex,
+                    None => match gl.create_texture() {
+                        Ok(tex) => {
+                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                            configure_linear_clamp(gl);
+                            tex
+                        }
+                        Err(_) => return,
+                    },
+                };
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    u.w as i32,
+                    u.h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&pixels[u.offset..end])),
+                );
+                // A texture whose upload failed is incomplete and would
+                // sample as opaque black; drop it so image quads fall
+                // back to the transparent 1x1 texture.
+                let err = gl.get_error();
+                if err != glow::NO_ERROR {
+                    gl.delete_texture(tex);
+                    textures.remove(&u.tex.0);
+                } else {
+                    textures.insert(u.tex.0, (tex, u.w, u.h));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn upload_yuv_texture(
+    gl: &glow::Context,
+    max_texture_size: i32,
+    yuv_textures: &mut HashMap<TextureId, (glow::Texture, glow::Texture, glow::Texture, u32, u32)>,
+    list: &DrawList,
+    u: YuvI420Upload,
+) {
+    if u.w == 0 || u.h == 0 || u.w > max_texture_size as u32 || u.h > max_texture_size as u32 {
+        return;
+    }
+    let cw = u.w.div_ceil(2);
+    let ch = u.h.div_ceil(2);
+    let Some(y_len) = (u.w as usize).checked_mul(u.h as usize) else {
+        return;
+    };
+    let Some(c_len) = (cw as usize).checked_mul(ch as usize) else {
+        return;
+    };
+    let Some(u_off) = u.offset.checked_add(y_len) else {
+        return;
+    };
+    let Some(v_off) = u_off.checked_add(c_len) else {
+        return;
+    };
+    let Some(end) = v_off.checked_add(c_len) else {
+        return;
+    };
+    let pixels = list.texture_pixels();
+    if end > pixels.len() {
+        return;
+    }
+    let y_slice = &pixels[u.offset..u_off];
+    let u_slice = &pixels[u_off..v_off];
+    let v_slice = &pixels[v_off..end];
+
+    unsafe {
+        match yuv_textures.get(&u.tex).copied() {
+            Some((ty, tu, tv, prev_w, prev_h)) if prev_w == u.w && prev_h == u.h => {
+                for (tex, pw, ph, data) in [
+                    (ty, u.w, u.h, y_slice),
+                    (tu, cw, ch, u_slice),
+                    (tv, cw, ch, v_slice),
+                ] {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        pw as i32,
+                        ph as i32,
+                        glow::RED,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(data)),
+                    );
+                }
+            }
+            existing => {
+                let (ty, tu, tv) = match existing {
+                    Some((ty, tu, tv, _, _)) => (ty, tu, tv),
+                    None => {
+                        let Ok(ty) = gl.create_texture() else {
+                            return;
+                        };
+                        let Ok(tu) = gl.create_texture() else {
+                            gl.delete_texture(ty);
+                            return;
+                        };
+                        let Ok(tv) = gl.create_texture() else {
+                            gl.delete_texture(ty);
+                            gl.delete_texture(tu);
+                            return;
+                        };
+                        for tex in [ty, tu, tv] {
+                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                            configure_linear_clamp(gl);
+                        }
+                        (ty, tu, tv)
+                    }
+                };
+                for (tex, pw, ph, data) in [
+                    (ty, u.w, u.h, y_slice),
+                    (tu, cw, ch, u_slice),
+                    (tv, cw, ch, v_slice),
+                ] {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::R8 as i32,
+                        pw as i32,
+                        ph as i32,
+                        0,
+                        glow::RED,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(data)),
+                    );
+                }
+                let err = gl.get_error();
+                if err != glow::NO_ERROR {
+                    delete_yuv_planes(gl, ty, tu, tv);
+                    yuv_textures.remove(&u.tex);
+                } else {
+                    yuv_textures.insert(u.tex, (ty, tu, tv, u.w, u.h));
+                }
+            }
+        }
+    }
+}
+
+/// Texture binding key of a quad inside a batch. Contiguous quads with the
+/// same binding form one instanced draw call.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BoundTex {
+    None,
+    Rgba(u32),
+    Yuv(u32),
+}
+
+fn bound_tex(quad: &Quad) -> BoundTex {
     match quad.kind() {
-        QuadKind::Image => Some(quad.tex),
-        _ => None,
+        QuadKind::Image => BoundTex::Rgba(quad.tex),
+        QuadKind::YuvI420 => BoundTex::Yuv(quad.tex),
+        _ => BoundTex::None,
     }
 }
 
@@ -383,14 +590,10 @@ impl Executor for GlExecutor {
                         glow::PixelUnpackData::Slice(Some(&bytes[u.offset..end])),
                     );
                 }
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             }
-            Self::apply_textures(
-                gl,
-                self.atlas,
-                self.max_texture_size,
-                &mut self.textures,
-                list,
-            );
+            self.apply_textures(list);
+            let gl = &self.gl;
 
             if list.quads().is_empty() {
                 return;
@@ -427,19 +630,36 @@ impl Executor for GlExecutor {
                         let (start, end) = (start as usize, end as usize);
                         let mut i = start;
                         while i < end {
-                            let tex = image_tex(&quads[i]);
+                            let bound = bound_tex(&quads[i]);
                             let mut j = i + 1;
-                            while j < end && image_tex(&quads[j]) == tex {
+                            while j < end && bound_tex(&quads[j]) == bound {
                                 j += 1;
                             }
-                            if let Some(id) = tex {
-                                let bound = self
-                                    .textures
-                                    .get(&id)
-                                    .map(|&(tex, _, _)| tex)
-                                    .unwrap_or(self.fallback);
-                                gl.active_texture(glow::TEXTURE1);
-                                gl.bind_texture(glow::TEXTURE_2D, Some(bound));
+                            match bound {
+                                BoundTex::None => {}
+                                BoundTex::Rgba(id) => {
+                                    let tex = self
+                                        .textures
+                                        .get(&id)
+                                        .map(|&(tex, _, _)| tex)
+                                        .unwrap_or(self.fallback);
+                                    gl.active_texture(glow::TEXTURE1);
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                }
+                                BoundTex::Yuv(id) => {
+                                    let Some(&(ty, tu, tv, _, _)) =
+                                        self.yuv_textures.get(&TextureId(id))
+                                    else {
+                                        i = j;
+                                        continue;
+                                    };
+                                    gl.active_texture(glow::TEXTURE1);
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(ty));
+                                    gl.active_texture(glow::TEXTURE2);
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(tu));
+                                    gl.active_texture(glow::TEXTURE3);
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(tv));
+                                }
                             }
                             let base = i * quad_size;
                             for (slot, loc) in self.attribs.iter().enumerate() {
@@ -456,7 +676,9 @@ impl Executor for GlExecutor {
                             i = j;
                         }
                     }
-                    DrawCmd::UploadTexture(_) | DrawCmd::FreeTexture(_) => {}
+                    DrawCmd::UploadTexture(_)
+                    | DrawCmd::UploadYuvI420(_)
+                    | DrawCmd::FreeTexture(_) => {}
                 }
             }
             gl.disable(glow::SCISSOR_TEST);
