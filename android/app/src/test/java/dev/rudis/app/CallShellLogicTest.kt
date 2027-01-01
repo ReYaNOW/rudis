@@ -29,6 +29,35 @@ class CallShellLogicTest {
         assertEquals(micOnly, resolveCallFgsType(withVideo = false, hasCameraPermission = false))
     }
 
+    @Test
+    fun fgsDowngradeBeforeOnStartCommandCancelsPendingCameraPromotion() {
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+
+        // 1. tryStart(withVideo = true) queues ACTION_START(EXTRA_WITH_VIDEO = true) while running == false.
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+        assertTrue(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+
+        // 2. downgradeToMicrophone() arrives before onStartCommand runs (running is still false).
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+
+        // 3. Queued ACTION_START(EXTRA_WITH_VIDEO = true) must NOT promote CAMERA.
+        val effectiveVideo = CallForegroundService.resolveStartWithVideo(intentWithVideo = true)
+        assertFalse(effectiveVideo)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            resolveCallFgsType(withVideo = effectiveVideo, hasCameraPermission = true),
+        )
+
+        // 4. upgradeToCamera sets desiredWithVideo = true, and stop resets it back to false.
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+    }
+
     // ---- 2. AudioOutputObserver canonical mapping ----
 
     @Test

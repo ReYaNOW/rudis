@@ -87,7 +87,40 @@ class CallForegroundService : Service() {
         @Volatile
         private var currentWithVideo: Boolean = false
 
+        @Volatile
+        private var desiredWithVideo: Boolean = false
+
         fun isRunning(): Boolean = running
+
+        internal fun isDesiredWithVideo(): Boolean = desiredWithVideo
+
+        internal fun onStartRequested(effectiveVideo: Boolean) {
+            desiredWithVideo = effectiveVideo
+        }
+
+        internal fun onUpgradeCameraRequested(): Boolean {
+            val prev = desiredWithVideo
+            desiredWithVideo = true
+            return prev
+        }
+
+        internal fun restoreDesiredWithVideo(prev: Boolean) {
+            desiredWithVideo = prev
+        }
+
+        internal fun onDowngradeMicrophoneRequested() {
+            desiredWithVideo = false
+        }
+
+        internal fun onStopRequested() {
+            desiredWithVideo = false
+            running = false
+            currentWithVideo = false
+            currentMuted = false
+        }
+
+        internal fun resolveStartWithVideo(intentWithVideo: Boolean): Boolean =
+            intentWithVideo && desiredWithVideo
 
         fun hasCameraPermission(context: Context): Boolean =
             context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -102,12 +135,17 @@ class CallForegroundService : Service() {
             muted: Boolean = false,
         ): CallFgsStartResult {
             val effectiveVideo = withVideo && hasCameraPermission(context)
+            onStartRequested(effectiveVideo)
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_WITH_VIDEO, effectiveVideo)
                 putExtra(EXTRA_MUTED, muted)
             }
-            return startServiceSafely(context, intent)
+            val result = startServiceSafely(context, intent)
+            if (result is CallFgsStartResult.Unavailable && !running) {
+                desiredWithVideo = false
+            }
+            return result
         }
 
         /**
@@ -119,23 +157,30 @@ class CallForegroundService : Service() {
             if (!hasCameraPermission(context)) {
                 throw SecurityException("CAMERA permission not granted")
             }
+            val prevDesiredVideo = onUpgradeCameraRequested()
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_UPGRADE_CAMERA
                 putExtra(EXTRA_WITH_VIDEO, true)
                 putExtra(EXTRA_MUTED, currentMuted)
             }
-            context.startForegroundService(intent)
+            try {
+                context.startForegroundService(intent)
+            } catch (t: Throwable) {
+                restoreDesiredWithVideo(prevDesiredVideo)
+                throw t
+            }
         }
 
         /** Downgrades the running FGS back to `MICROPHONE`. */
         fun downgradeToMicrophone(context: Context) {
+            onDowngradeMicrophoneRequested()
             if (!running) return
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_DOWNGRADE_MICROPHONE
                 putExtra(EXTRA_WITH_VIDEO, false)
                 putExtra(EXTRA_MUTED, currentMuted)
             }
-            startServiceSafely(context, intent)
+            updateRunningServiceSafely(context, intent)
         }
 
         /** Updates mute state shown in the ongoing call notification. */
@@ -144,21 +189,29 @@ class CallForegroundService : Service() {
             if (!running) return
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_UPDATE_STATE
-                putExtra(EXTRA_WITH_VIDEO, currentWithVideo)
+                putExtra(EXTRA_WITH_VIDEO, currentWithVideo && desiredWithVideo)
                 putExtra(EXTRA_MUTED, muted)
             }
-            startServiceSafely(context, intent)
+            updateRunningServiceSafely(context, intent)
         }
 
         /** Stops the foreground service and removes the call notification. */
         fun stop(context: Context) {
-            running = false
-            currentWithVideo = false
-            currentMuted = false
+            onStopRequested()
             try {
                 context.stopService(Intent(context, CallForegroundService::class.java))
             } catch (e: RuntimeException) {
                 Log.w(TAG, "stopService failed: $e")
+            }
+        }
+
+        private fun updateRunningServiceSafely(context: Context, intent: Intent) {
+            try {
+                context.startService(intent)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "startService SecurityException: $e")
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "startService IllegalStateException: $e")
             }
         }
 
@@ -199,7 +252,7 @@ class CallForegroundService : Service() {
                     .put("type", "set_muted")
                     .put("muted", nextMuted)
                 NativeBridge.sendHostEventJson(payload)
-                promoteForeground(currentWithVideo, currentMuted)
+                promoteForeground(resolveStartWithVideo(currentWithVideo), currentMuted)
                 return START_NOT_STICKY
             }
             ACTION_LEAVE_CALL -> {
@@ -208,24 +261,28 @@ class CallForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_UPGRADE_CAMERA -> {
-                val wantVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, true) ?: true
+                val intentWantVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, true) ?: true
+                val wantVideo = resolveStartWithVideo(intentWantVideo)
                 val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
                 promoteForeground(withVideo = wantVideo, muted = muted)
                 return START_NOT_STICKY
             }
             ACTION_DOWNGRADE_MICROPHONE -> {
+                desiredWithVideo = false
                 val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
                 promoteForeground(withVideo = false, muted = muted)
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_STATE -> {
-                val withVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, currentWithVideo) ?: currentWithVideo
+                val intentWithVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, currentWithVideo) ?: currentWithVideo
+                val withVideo = resolveStartWithVideo(intentWithVideo)
                 val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
                 promoteForeground(withVideo = withVideo, muted = muted)
                 return START_NOT_STICKY
             }
             else -> {
-                val withVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, false) ?: false
+                val intentWithVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, false) ?: false
+                val withVideo = resolveStartWithVideo(intentWithVideo)
                 val muted = intent?.getBooleanExtra(EXTRA_MUTED, false) ?: false
                 promoteForeground(withVideo = withVideo, muted = muted)
                 return START_NOT_STICKY
@@ -236,6 +293,7 @@ class CallForegroundService : Service() {
     override fun onDestroy() {
         running = false
         currentWithVideo = false
+        desiredWithVideo = false
         super.onDestroy()
     }
 
@@ -272,6 +330,7 @@ class CallForegroundService : Service() {
                 )
                 running = true
                 currentWithVideo = false
+                desiredWithVideo = false
                 currentMuted = muted
                 return
             } catch (e: Exception) {
@@ -285,6 +344,7 @@ class CallForegroundService : Service() {
     private fun stopForegroundAndSelf() {
         running = false
         currentWithVideo = false
+        desiredWithVideo = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: RuntimeException) {
