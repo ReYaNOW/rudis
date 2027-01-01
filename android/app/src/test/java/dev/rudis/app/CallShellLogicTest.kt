@@ -2,6 +2,7 @@ package dev.rudis.app
 
 import android.content.pm.ServiceInfo
 import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import com.twilio.audioswitch.AudioDevice
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -341,5 +342,155 @@ class CallShellLogicTest {
         assertEquals(15, parsed.jitterMs)
         assertEquals(2.5f, parsed.lossPct, 0.01f)
         assertEquals("relay", parsed.transport)
+    }
+
+    // ---- 6. I1: synchronous refreshToken reconnect & failure propagation ----
+
+    @Test
+    fun refreshTokenReconnectRunsSynchronouslyAndPropagatesFailureForRetry() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 7L, url = "wss://lk.example", token = "tok-1")
+        assertTrue(sm.onRoomConnected(7L))
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(7L, isLocalLeave = false))
+
+        // Failure path: throws IllegalStateException synchronously and clears in-flight so 10s retry works.
+        val dec1 = sm.onRefreshToken(7L, "wss://lk.example", "tok-2", "disconnected")
+        assertTrue(dec1 is RefreshTokenDecision.ReconnectNow)
+        var reportedError: String? = null
+        var threw = false
+        try {
+            executeRefreshTokenReconnect(
+                refreshMachine = sm,
+                decision = dec1 as RefreshTokenDecision.ReconnectNow,
+                isSessionActive = { it == 7L },
+                hasRoom = true,
+                connectAndRepublish = { throw RuntimeException("network unreachable") },
+                onError = { reportedError = it },
+            )
+        } catch (e: IllegalStateException) {
+            threw = true
+            assertTrue(e.message!!.contains("network unreachable"))
+        }
+        assertTrue(threw)
+        assertEquals("network unreachable", reportedError)
+        assertFalse(sm.isReconnectInFlight)
+
+        // Missing room while active also clears in-flight and throws.
+        val decMissingRoom = sm.onRefreshToken(7L, "wss://lk.example", "tok-3", "disconnected")
+        assertTrue(decMissingRoom is RefreshTokenDecision.ReconnectNow)
+        var missingRoomThrew = false
+        try {
+            executeRefreshTokenReconnect(
+                refreshMachine = sm,
+                decision = decMissingRoom as RefreshTokenDecision.ReconnectNow,
+                isSessionActive = { it == 7L },
+                hasRoom = false,
+                connectAndRepublish = {},
+                onError = {},
+            )
+        } catch (_: IllegalStateException) {
+            missingRoomThrew = true
+        }
+        assertTrue(missingRoomThrew)
+        assertFalse(sm.isReconnectInFlight)
+
+        // Success path: connectAndRepublish completes synchronously before returning.
+        val dec2 = sm.onRefreshToken(7L, "wss://lk.example", "tok-4", "disconnected")
+        assertTrue(dec2 is RefreshTokenDecision.ReconnectNow)
+        var completed = false
+        executeRefreshTokenReconnect(
+            refreshMachine = sm,
+            decision = dec2 as RefreshTokenDecision.ReconnectNow,
+            isSessionActive = { it == 7L },
+            hasRoom = true,
+            connectAndRepublish = { completed = true },
+            onError = { throw AssertionError("unexpected error: $it") },
+        )
+        assertTrue(completed)
+        assertFalse(sm.isReconnectInFlight)
+        assertEquals(
+            RefreshTokenDecision.TokenCachedOnly,
+            sm.onRefreshToken(7L, "wss://lk.example", "tok-5", "connected"),
+        )
+    }
+
+    @Test
+    fun refreshTokenReconnectIgnoresErrorWhenSessionBecameStale() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 1L, url = "wss://lk.example", token = "tok-1")
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(1L, isLocalLeave = false))
+        val dec = sm.onRefreshToken(1L, "wss://lk.example", "tok-2", "disconnected")
+        assertTrue(dec is RefreshTokenDecision.ReconnectNow)
+
+        // Session 1 is replaced by session 2 mid-reconnect.
+        var activeSid = 1L
+        var errorCalled = false
+        executeRefreshTokenReconnect(
+            refreshMachine = sm,
+            decision = dec as RefreshTokenDecision.ReconnectNow,
+            isSessionActive = { it == activeSid },
+            hasRoom = true,
+            connectAndRepublish = {
+                activeSid = 2L
+                sm.onJoinStarted(callSessionId = 2L, url = "wss://lk.example", token = "tok-new")
+                throw RuntimeException("disconnected due to leave")
+            },
+            onError = { errorCalled = true },
+        )
+        assertFalse(errorCalled)
+        assertEquals(2L, sm.sessionId)
+    }
+
+    // ---- 7. I2: session-scoped guards for FGS stop and camera mutations ----
+
+    @Test
+    fun sessionGuardsPreventStaleLeaveAndCameraFromAffectingNewSession() {
+        // leaveRoom FGS stop only allowed when no new session is active (activeSessionId == 0L).
+        assertTrue(shouldStopFgsAfterLeave(activeSessionId = 0L))
+        assertFalse(shouldStopFgsAfterLeave(activeSessionId = 2L))
+
+        // setCameraEnabled mutations/downgrades only allowed for the matching active session.
+        assertTrue(shouldMutateCameraStateForSession(activeSessionId = 2L, callSessionId = 2L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 2L, callSessionId = 1L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 0L, callSessionId = 1L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 0L, callSessionId = 0L))
+    }
+
+    // ---- 8. I3: AudioFocus mapping and reset state on leave/join ----
+
+    @Test
+    fun audioFocusMappingAndResetPayloadClearMutedState() {
+        assertEquals(AUDIO_FOCUS_STATE_GAINED, mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_GAIN))
+        assertEquals(
+            AUDIO_FOCUS_STATE_GAINED,
+            mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT),
+        )
+        assertEquals("lost_transient", mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT))
+        assertEquals(
+            "lost_transient",
+            mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK),
+        )
+        assertEquals("lost", mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS))
+        assertNull(mapAudioFocusChangeToState(9999))
+
+        val resetJson = serializeAudioFocusChangedEventJson(AUDIO_FOCUS_STATE_GAINED)
+        val parsed = MiniJson.parseObject(resetJson)
+        assertNotNull(parsed)
+        assertEquals("audio_focus_changed", parsed!!["type"])
+        assertEquals("gained", parsed["state"])
+
+        val mutedVolumes = ParsedPlayoutVolumes(
+            deafened = true,
+            audioFocusMuted = true,
+            masterVolume = 0.75f,
+            peerVolumes = mapOf("peer-1" to 0.5f),
+            screenVolumes = mapOf("peer-2" to 1.0f),
+        )
+        val cleared = resetPlayoutAudioFocus(mutedVolumes)
+        assertFalse(cleared.audioFocusMuted)
+        assertTrue(cleared.deafened)
+        assertEquals(0.75f, cleared.masterVolume, 0.001f)
+        assertEquals(0.5f, cleared.peerVolumes["peer-1"]!!, 0.001f)
+        assertEquals(1.0f, cleared.screenVolumes["peer-2"]!!, 0.001f)
     }
 }

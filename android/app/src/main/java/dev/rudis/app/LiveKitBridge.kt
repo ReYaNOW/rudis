@@ -31,6 +31,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import livekit.org.webrtc.RTCStatsReport
 import livekit.org.webrtc.VideoFrame
 import livekit.org.webrtc.VideoSink
@@ -471,6 +473,66 @@ internal class RefreshTokenStateMachine {
     }
 }
 
+internal const val AUDIO_FOCUS_STATE_GAINED = "gained"
+
+internal fun mapAudioFocusChangeToState(focusChange: Int): String? = when (focusChange) {
+    AudioManager.AUDIOFOCUS_GAIN,
+    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+    -> AUDIO_FOCUS_STATE_GAINED
+    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
+    -> "lost_transient"
+    AudioManager.AUDIOFOCUS_LOSS -> "lost"
+    else -> null
+}
+
+internal fun serializeAudioFocusChangedEventJson(state: String): String =
+    "{\"type\":\"audio_focus_changed\",\"state\":\"$state\"}"
+
+internal fun resetPlayoutAudioFocus(volumes: ParsedPlayoutVolumes): ParsedPlayoutVolumes =
+    if (volumes.audioFocusMuted) volumes.copy(audioFocusMuted = false) else volumes
+
+internal fun shouldStopFgsAfterLeave(activeSessionId: Long): Boolean = activeSessionId == 0L
+
+internal fun shouldMutateCameraStateForSession(
+    activeSessionId: Long,
+    callSessionId: Long,
+): Boolean = callSessionId > 0L && activeSessionId == callSessionId
+
+internal fun executeRefreshTokenReconnect(
+    refreshMachine: RefreshTokenStateMachine,
+    decision: RefreshTokenDecision.ReconnectNow,
+    isSessionActive: (Long) -> Boolean,
+    hasRoom: Boolean,
+    connectAndRepublish: () -> Unit,
+    onError: (String) -> Unit,
+) {
+    if (!hasRoom) {
+        refreshMachine.onReconnectFinished(decision.callSessionId, false)
+        if (isSessionActive(decision.callSessionId)) {
+            throw IllegalStateException("Active room is unavailable for reconnect")
+        }
+        return
+    }
+    var ok = false
+    try {
+        if (!isSessionActive(decision.callSessionId)) return
+        connectAndRepublish()
+        if (!isSessionActive(decision.callSessionId)) return
+        ok = true
+    } catch (e: Exception) {
+        if (isSessionActive(decision.callSessionId)) {
+            val message = e.message ?: "Reconnect failed"
+            onError(message)
+            throw IllegalStateException(message, e)
+        }
+    } finally {
+        refreshMachine.onReconnectFinished(decision.callSessionId, ok)
+    }
+}
+
 /**
  * Pure JVM-testable YUV I420 frame sizing, validation, and tight-plane packing (`O3`).
  */
@@ -704,6 +766,7 @@ class LiveKitBridge(
         private const val TAG = "LiveKitBridge"
         private const val NS_POLL_INTERVAL_MS = 250L
         private const val RTC_STATS_INTERVAL_MS = 2000L
+        private const val RECONNECT_TIMEOUT_MS = 15_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -795,22 +858,8 @@ class LiveKitBridge(
     }
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        val state = when (focusChange) {
-            AudioManager.AUDIOFOCUS_GAIN,
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
-            -> "gained"
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
-            -> "lost_transient"
-            AudioManager.AUDIOFOCUS_LOSS -> "lost"
-            else -> return@OnAudioFocusChangeListener
-        }
-        val payload = JSONObject()
-            .put("type", "audio_focus_changed")
-            .put("state", state)
-        NativeBridge.sendHostEventJson(payload)
+        val state = mapAudioFocusChangeToState(focusChange) ?: return@OnAudioFocusChangeListener
+        emitAudioFocusChanged(state)
     }
 
     private val audioDeviceChangeListener: (List<AudioDevice>, AudioDevice?) -> Unit =
@@ -906,12 +955,15 @@ class LiveKitBridge(
             activeAudioHandler = null
             cameraActive = false
             currentCameraFacing = if (cmd.camera == "back") CameraPosition.BACK else CameraPosition.FRONT
-            latestVolumes = cmd.playoutVolumes
+            latestVolumes = resetPlayoutAudioFocus(cmd.playoutVolumes)
             desiredAudioOutputId = validateAudioOutputId(cmd.audioOutput)
             lastAppliedWebRtcNs = cmd.desiredWebRtcNs
             activeSessionId.set(cmd.callSessionId)
             refreshMachine.onJoinStarted(cmd.callSessionId, cmd.url, cmd.token)
         }
+
+        // Clear any stale audio_focus_muted state in Rust from a previous call before connecting.
+        emitAudioFocusChanged(AUDIO_FOCUS_STATE_GAINED)
 
         // Release any stale previous room before creating the new one.
         cleanupRoomResources(previousRoom, previousHandler)
@@ -981,28 +1033,36 @@ class LiveKitBridge(
             is RefreshTokenDecision.ReconnectNow -> {
                 val room = synchronized(roomLock) {
                     if (activeSessionId.get() == decision.callSessionId) activeRoom else null
-                } ?: return
-
-                scope.launch {
-                    var ok = false
-                    try {
-                        if (activeSessionId.get() != decision.callSessionId) return@launch
-                        room.connect(decision.url, decision.token, ConnectOptions(autoSubscribe = true))
-                        if (activeSessionId.get() != decision.callSessionId) return@launch
-                        republishAfterReconnect(decision.callSessionId, room)
-                        ok = true
-                    } catch (e: Exception) {
-                        Log.w(TAG, "refreshToken reconnect failed: $e")
+                }
+                executeRefreshTokenReconnect(
+                    refreshMachine = refreshMachine,
+                    decision = decision,
+                    isSessionActive = { sid -> activeSessionId.get() == sid },
+                    hasRoom = room != null,
+                    connectAndRepublish = {
+                        runBlocking(Dispatchers.IO) {
+                            withTimeout(RECONNECT_TIMEOUT_MS) {
+                                if (activeSessionId.get() != decision.callSessionId) return@withTimeout
+                                room!!.connect(
+                                    decision.url,
+                                    decision.token,
+                                    ConnectOptions(autoSubscribe = true),
+                                )
+                                if (activeSessionId.get() != decision.callSessionId) return@withTimeout
+                                republishAfterReconnect(decision.callSessionId, room)
+                            }
+                        }
+                    },
+                    onError = { message ->
+                        Log.w(TAG, "refreshToken reconnect failed: $message")
                         emitRoomEvent(
                             decision.callSessionId,
                             JSONObject()
                                 .put("kind", "error")
-                                .put("message", e.message ?: "Reconnect failed"),
+                                .put("message", message),
                         )
-                    } finally {
-                        refreshMachine.onReconnectFinished(decision.callSessionId, ok)
-                    }
-                }
+                    },
+                )
             }
         }
     }
@@ -1029,9 +1089,16 @@ class LiveKitBridge(
             audioOutputObserver.setLiveCallActive(false)
         }
 
+        // Reset Rust audio_focus_muted so leaving during AUDIOFOCUS_LOSS* never sticks to future calls.
+        emitAudioFocusChanged(AUDIO_FOCUS_STATE_GAINED)
+
         scope.launch {
             cleanupRoomResources(roomToRelease, handlerToStop)
-            CallForegroundService.stop(appContext)
+            synchronized(roomLock) {
+                if (shouldStopFgsAfterLeave(activeSessionId.get())) {
+                    CallForegroundService.stop(appContext)
+                }
+            }
             emitLeaveAck(callSessionId)
         }
     }
@@ -1064,7 +1131,7 @@ class LiveKitBridge(
                     room.localParticipant.videoTrackCaptureDefaults =
                         room.localParticipant.videoTrackCaptureDefaults.copy(position = targetPosition)
                     val ok = room.localParticipant.setCameraEnabled(true)
-                    if (activeSessionId.get() != callSessionId) return@launch
+                    if (!shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) return@launch
                     if (ok) {
                         currentCameraFacing = targetPosition
                         cameraActive = true
@@ -1077,11 +1144,15 @@ class LiveKitBridge(
                     cameraActive = false
                     detachSinkByKey("local_preview")
                     room.localParticipant.setCameraEnabled(false)
-                    CallForegroundService.downgradeToMicrophone(appContext)
+                    if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) {
+                        CallForegroundService.downgradeToMicrophone(appContext)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "setCameraEnabled($enabled) failed: $e")
-                if (!enabled || !cameraActive) {
+                if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId) &&
+                    (!enabled || !cameraActive)
+                ) {
                     cameraActive = false
                     CallForegroundService.downgradeToMicrophone(appContext)
                 }
@@ -1159,6 +1230,7 @@ class LiveKitBridge(
                 autoGainControl = false,
             )
             room.localParticipant.setMicrophoneEnabled(true)
+            if (activeSessionId.get() != cmd.callSessionId) return
 
             desiredAudioOutputId?.let { targetId ->
                 findAudioSwitchDeviceById(audioHandler.availableAudioDevices, targetId)?.let { dev ->
@@ -1207,6 +1279,7 @@ class LiveKitBridge(
             autoGainControl = false,
         )
         room.localParticipant.setMicrophoneEnabled(true)
+        if (activeSessionId.get() != callSessionId) return
         applyPlayoutVolumes(room, latestVolumes)
         if (cameraActive && CallForegroundService.hasCameraPermission(appContext)) {
             val ok = room.localParticipant.setCameraEnabled(true)
@@ -1631,6 +1704,13 @@ class LiveKitBridge(
         val payload = JSONObject()
             .put("type", "leave_ack")
             .put("call_session_id", callSessionId)
+        NativeBridge.sendHostEventJson(payload)
+    }
+
+    private fun emitAudioFocusChanged(state: String) {
+        val payload = JSONObject()
+            .put("type", "audio_focus_changed")
+            .put("state", state)
         NativeBridge.sendHostEventJson(payload)
     }
 }
