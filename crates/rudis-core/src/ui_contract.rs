@@ -3,6 +3,7 @@
 //! This module contains zero dependencies on `rudis-platform`, `winit`, `glow`, or `livekit`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -862,10 +863,11 @@ pub enum CoreCommand {
     },
     UploadAttachmentFromPath {
         chat_id: Uuid,
-        path: String,
+        path: PathBuf,
         filename: String,
         mime_type: String,
         mode: AttachmentUploadMode,
+        delete_source: bool,
     },
     TrimMemory {
         level: MemoryTrimLevel,

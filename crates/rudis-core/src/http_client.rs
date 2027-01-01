@@ -1,5 +1,6 @@
 //! Asynchronous HTTP REST client for `rudis-server` with single-flight token refresh.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +23,9 @@ use rudis_proto::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
 
@@ -644,6 +647,72 @@ impl HttpClient {
         parse_json_response(resp).await
     }
 
+    pub async fn upload_attachment_from_path(
+        &self,
+        chat_id: Uuid,
+        path: &Path,
+        filename: &str,
+        mime_type: &str,
+        mode: AttachmentUploadMode,
+    ) -> Result<AttachmentDto, HttpError> {
+        let chat_seg = chat_id.to_string();
+        let mut url = self.endpoint(&["api", "v1", "chats", &chat_seg, "attachments"])?;
+        let mode_str = match mode {
+            AttachmentUploadMode::Image => "image",
+            AttachmentUploadMode::File => "file",
+        };
+        url.query_pairs_mut().append_pair("mode", mode_str);
+
+        let filename_owned = filename.to_string();
+        let valid_mime = if !mime_type.is_empty()
+            && reqwest::multipart::Part::bytes(Vec::new())
+                .mime_str(mime_type)
+                .is_ok()
+        {
+            Some(mime_type.to_string())
+        } else {
+            None
+        };
+
+        let resp = self
+            .send_authed_raw_async(|token| {
+                let url = url.clone();
+                let filename_owned = filename_owned.clone();
+                let valid_mime = valid_mime.clone();
+                async move {
+                    let file = tokio::fs::File::open(path).await.map_err(|err| {
+                        HttpError::Transport(format!("failed to open attachment file: {err}"))
+                    })?;
+                    let len = file
+                        .metadata()
+                        .await
+                        .map_err(|err| {
+                            HttpError::Transport(format!("failed to stat attachment file: {err}"))
+                        })?
+                        .len();
+                    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+                    let part = reqwest::multipart::Part::stream_with_length(body, len)
+                        .file_name(filename_owned);
+                    let part = if let Some(mime) = valid_mime.as_deref() {
+                        part.mime_str(mime).map_err(|err| {
+                            HttpError::Validation(format!("invalid attachment mime type: {err}"))
+                        })?
+                    } else {
+                        part
+                    };
+                    let form = reqwest::multipart::Form::new().part("file", part);
+                    Ok(self
+                        .client
+                        .post(url)
+                        .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                        .bearer_auth(token)
+                        .multipart(form))
+                }
+            })
+            .await?;
+        parse_json_response(resp).await
+    }
+
     pub async fn download_attachment(&self, attachment_id: Uuid) -> Result<Vec<u8>, HttpError> {
         let att_seg = attachment_id.to_string();
         let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
@@ -656,6 +725,80 @@ impl HttpClient {
             })
             .await?;
         parse_bytes_response(resp).await
+    }
+
+    /// Streams `GET /api/v1/attachments/{id}` directly to `dest_path` without buffering the whole
+    /// payload in memory. Removes `dest_path` if an I/O or transport error occurs mid-transfer.
+    pub async fn download_attachment_to_path(
+        &self,
+        attachment_id: Uuid,
+        dest_path: &Path,
+    ) -> Result<u64, HttpError> {
+        let att_seg = attachment_id.to_string();
+        let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
+        let mut resp = self
+            .send_authed_raw(|token| {
+                self.client
+                    .get(url.clone())
+                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+                    .bearer_auth(token)
+            })
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let mut err_buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| HttpError::Transport(err.to_string()))?
+            {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                err_buf.extend_from_slice(&chunk[..take]);
+            }
+            return Err(decode_error_body(status, &err_buf));
+        }
+
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                HttpError::Transport(format!("failed to create download dir: {err}"))
+            })?;
+        }
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            HttpError::Transport(format!("failed to create download file: {err}"))
+        })?;
+
+        let mut total_bytes = 0u64;
+        let stream_res: Result<(), HttpError> = async {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| HttpError::Transport(err.to_string()))?
+            {
+                file.write_all(&chunk).await.map_err(|err| {
+                    HttpError::Transport(format!("failed to write download file: {err}"))
+                })?;
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            }
+            file.flush().await.map_err(|err| {
+                HttpError::Transport(format!("failed to flush download file: {err}"))
+            })?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = stream_res {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(err);
+        }
+        Ok(total_bytes)
     }
 
     pub async fn fetch_link_previews(
@@ -1154,6 +1297,40 @@ impl HttpClient {
         // a second `POST /api/v1/auth/refresh`.
         let refreshed = self.refresh_single_flight(&attempted_access).await?;
         build_request(&refreshed.access_token)
+            .send()
+            .await
+            .map_err(|err| HttpError::Transport(err.to_string()))
+    }
+
+    async fn send_authed_raw_async<F, Fut>(
+        &self,
+        mut build_request: F,
+    ) -> Result<Response, HttpError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::RequestBuilder, HttpError>>,
+    {
+        let attempted_access = {
+            let guard = self.tokens.read().await;
+            guard.tokens.as_ref().map(|t| t.access_token.clone())
+        };
+        let Some(attempted_access) = attempted_access else {
+            return Err(HttpError::NoSession);
+        };
+
+        let first_req = build_request(attempted_access.clone()).await?;
+        let first_resp = first_req
+            .send()
+            .await
+            .map_err(|err| HttpError::Transport(err.to_string()))?;
+
+        if first_resp.status() != StatusCode::UNAUTHORIZED {
+            return Ok(first_resp);
+        }
+
+        let refreshed = self.refresh_single_flight(&attempted_access).await?;
+        let retry_req = build_request(refreshed.access_token).await?;
+        retry_req
             .send()
             .await
             .map_err(|err| HttpError::Transport(err.to_string()))

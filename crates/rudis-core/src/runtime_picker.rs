@@ -757,7 +757,7 @@ impl CoreWorker {
             };
 
             let result = match bytes_res {
-                Ok(bytes) => AttachmentCache::decode_image_background(bytes)
+                Ok(bytes) => AttachmentCache::decode_image_background(bytes, None, None)
                     .await
                     .map_err(|err| err.to_string()),
                 Err(err) => Err(err),
