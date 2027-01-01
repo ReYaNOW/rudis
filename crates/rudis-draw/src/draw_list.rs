@@ -42,6 +42,24 @@ pub enum QuadKind {
     /// RGBA texture `Quad::tex`, sampled with `uv`, `radius` in `params[1]` px,
     /// alpha in `color.a`.
     Image = 4,
+    /// Planar YUV 4:2:0 (I420) texture `Quad::tex` (Y/U/V R8 planes), sampled
+    /// with `uv`, `radius` in `params[1]` px, rotation angle in `params[6]` rad,
+    /// `YuvColorSpace` in `params[7]`, alpha in `color.a`.
+    YuvI420 = 5,
+}
+
+/// Color matrix and range for `QuadKind::YuvI420` (`Quad::params[7]`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum YuvColorSpace {
+    /// ITU-R BT.601 limited range (`Y: 16..235`, `U/V: 16..240`).
+    Bt601Limited = 0,
+    /// ITU-R BT.709 limited range (`Y: 16..235`, `U/V: 16..240`).
+    Bt709Limited = 1,
+    /// ITU-R BT.601 full range (`0..255`).
+    Bt601Full = 2,
+    /// ITU-R BT.709 full range (`0..255`).
+    Bt709Full = 3,
 }
 
 /// Axis of a linear gradient (`Quad::params[7]`).
@@ -84,6 +102,7 @@ impl Quad {
             2 => QuadKind::Glyph,
             3 => QuadKind::Gradient,
             4 => QuadKind::Image,
+            5 => QuadKind::YuvI420,
             _ => QuadKind::Solid,
         }
     }
@@ -99,6 +118,9 @@ pub enum DrawCmd {
     /// Upload premultiplied RGBA pixels to a texture; applied before any quad
     /// of the list, in call order.
     UploadTexture(TextureUpload),
+    /// Upload planar I420 (Y/U/V R8) planes to a YUV texture; applied before
+    /// any quad of the list, in call order.
+    UploadYuvI420(YuvI420Upload),
     /// Free a texture (unknown ids are ignored); applied before any quad of
     /// the list, in call order.
     FreeTexture(TextureId),
@@ -108,6 +130,17 @@ pub enum DrawCmd {
 /// `DrawList::texture_pixels()[offset..]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TextureUpload {
+    pub tex: TextureId,
+    pub w: u32,
+    pub h: u32,
+    pub offset: usize,
+}
+
+/// "Write these tightly packed I420 planes into this texture": `Y = w*h`,
+/// `U = cw*ch`, `V = cw*ch` (where `cw = w.div_ceil(2)`, `ch = h.div_ceil(2)`)
+/// stored consecutively at `DrawList::texture_pixels()[offset..]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct YuvI420Upload {
     pub tex: TextureId,
     pub w: u32,
     pub h: u32,
@@ -293,6 +326,28 @@ impl DrawList {
         self.image_px(r.scaled(self.scale), tex, uv, radius * self.scale, alpha);
     }
 
+    /// RGBA texture quad rotated by `angle_rad` around its centre, dp; `uv` in
+    /// normalized texture coordinates, `radius` dp (clamped to half the shorter
+    /// side), `alpha` multiplies the texture.
+    pub fn image_rotated(
+        &mut self,
+        rect: Rect,
+        tex: TextureId,
+        uv: [f32; 4],
+        radius: f32,
+        alpha: f32,
+        angle_rad: f32,
+    ) {
+        self.push_image_px(
+            rect.scaled(self.scale),
+            tex,
+            uv,
+            radius * self.scale,
+            alpha,
+            angle_rad,
+        );
+    }
+
     /// RGBA texture quad in physical pixels; `uv` in normalized texture
     /// coordinates, `radius_px` in physical pixels (clamped to half the shorter
     /// side), `alpha` multiplies the texture.
@@ -303,6 +358,18 @@ impl DrawList {
         uv: [f32; 4],
         radius_px: f32,
         alpha: f32,
+    ) {
+        self.push_image_px(rect_px, tex, uv, radius_px, alpha, 0.0);
+    }
+
+    fn push_image_px(
+        &mut self,
+        rect_px: Rect,
+        tex: TextureId,
+        uv: [f32; 4],
+        radius_px: f32,
+        alpha: f32,
+        angle_rad: f32,
     ) {
         let px = rect_px.snapped();
         let radius = radius_px.clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
@@ -319,8 +386,44 @@ impl DrawList {
             0.0,
             0.0,
             0.0,
+            angle_rad,
+            0.0,
+        ];
+        self.push(px, uv, color, color, params, tex.0);
+    }
+
+    /// Planar YUV/I420 video quad, dp; `uv` in normalized texture coordinates,
+    /// `radius` dp (clamped to half the shorter side), `alpha` multiplies the
+    /// output, `color_space` selects BT.601/BT.709 limited/full, and
+    /// `angle_rad` rotates around the quad centre.
+    #[allow(clippy::too_many_arguments)]
+    pub fn yuv_image(
+        &mut self,
+        rect: Rect,
+        tex: TextureId,
+        uv: [f32; 4],
+        radius: f32,
+        alpha: f32,
+        color_space: YuvColorSpace,
+        angle_rad: f32,
+    ) {
+        let px = rect.scaled(self.scale).snapped();
+        let radius_px = (radius * self.scale).clamp(0.0, (px.w * 0.5).min(px.h * 0.5));
+        let color = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: alpha.clamp(0.0, 1.0),
+        };
+        let params = [
+            QuadKind::YuvI420 as u32 as f32,
+            radius_px,
             0.0,
             0.0,
+            0.0,
+            0.0,
+            angle_rad,
+            color_space as u32 as f32,
         ];
         self.push(px, uv, color, color, params, tex.0);
     }
@@ -382,6 +485,45 @@ impl DrawList {
         self.texture_pixels.extend_from_slice(rgba_premul);
         self.cmds
             .push(DrawCmd::UploadTexture(TextureUpload { tex, w, h, offset }));
+    }
+
+    /// Queues tightly packed planar I420 (Y/U/V R8) planes for texture `tex`.
+    /// `Y` must be `w*h` bytes, and `U`/`V` must each be `cw*ch` bytes where
+    /// `cw = w.div_ceil(2)` and `ch = h.div_ceil(2)`. Zero dimensions or
+    /// mismatched plane lengths are silently skipped (no-op without panic).
+    pub fn upload_yuv_i420(
+        &mut self,
+        tex: TextureId,
+        w: u32,
+        h: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let Some(y_len) = (w as usize).checked_mul(h as usize) else {
+            return;
+        };
+        let Some(c_len) = (cw as usize).checked_mul(ch as usize) else {
+            return;
+        };
+        if y.len() != y_len || u.len() != c_len || v.len() != c_len {
+            return;
+        }
+        let Some(total) = c_len.checked_mul(2).and_then(|cc| y_len.checked_add(cc)) else {
+            return;
+        };
+        let offset = self.texture_pixels.len();
+        self.texture_pixels.reserve(total);
+        self.texture_pixels.extend_from_slice(y);
+        self.texture_pixels.extend_from_slice(u);
+        self.texture_pixels.extend_from_slice(v);
+        self.cmds
+            .push(DrawCmd::UploadYuvI420(YuvI420Upload { tex, w, h, offset }));
     }
 
     /// Queues freeing of texture `tex`; the id may be reused afterwards.
@@ -946,5 +1088,82 @@ mod tests {
         assert_eq!(l.texture_pixels.capacity(), 0);
         assert_eq!(l.quads.capacity(), 0);
         assert_eq!(l.cmds.capacity(), 0);
+    }
+
+    #[test]
+    fn test_upload_yuv_i420_rejects_invalid_dims_or_lengths() {
+        let mut l = list();
+        // Zero width / zero height must be no-op without panic.
+        l.upload_yuv_i420(TextureId(1), 0, 4, &[], &[], &[]);
+        l.upload_yuv_i420(TextureId(1), 4, 0, &[], &[], &[]);
+        // Short Y, U, or V planes must be no-op without panic.
+        l.upload_yuv_i420(TextureId(1), 4, 4, &[0u8; 15], &[128u8; 4], &[128u8; 4]);
+        l.upload_yuv_i420(TextureId(1), 4, 4, &[0u8; 16], &[128u8; 3], &[128u8; 4]);
+        l.upload_yuv_i420(TextureId(1), 4, 4, &[0u8; 16], &[128u8; 4], &[128u8; 3]);
+        // Odd dimensions 17x13 require Y=221, U=9*7=63, V=63; 62 must be rejected.
+        l.upload_yuv_i420(
+            TextureId(1),
+            17,
+            13,
+            &[0u8; 221],
+            &[128u8; 62],
+            &[128u8; 63],
+        );
+        assert!(l.cmds().is_empty());
+        assert!(l.texture_pixels().is_empty());
+
+        // Valid odd dimensions succeed and pack Y, U, V consecutively.
+        l.upload_yuv_i420(
+            TextureId(2),
+            17,
+            13,
+            &[16u8; 221],
+            &[128u8; 63],
+            &[200u8; 63],
+        );
+        assert_eq!(
+            l.cmds(),
+            &[DrawCmd::UploadYuvI420(YuvI420Upload {
+                tex: TextureId(2),
+                w: 17,
+                h: 13,
+                offset: 0,
+            })]
+        );
+        assert_eq!(l.texture_pixels().len(), 221 + 63 + 63);
+
+        // yuv_image and image_rotated populate angle_rad, radius, and color_space.
+        l.yuv_image(
+            Rect::new(4.0, 5.0, 20.0, 10.0),
+            TextureId(2),
+            [0.0, 0.0, 1.0, 1.0],
+            3.0,
+            0.75,
+            YuvColorSpace::Bt709Limited,
+            std::f32::consts::FRAC_PI_2,
+        );
+        l.image_rotated(
+            Rect::new(4.0, 5.0, 20.0, 10.0),
+            TextureId(3),
+            [0.0, 0.0, 1.0, 1.0],
+            2.0,
+            0.5,
+            -std::f32::consts::FRAC_PI_2,
+        );
+        assert_eq!(l.quads().len(), 2);
+        let q_yuv = l.quads()[0];
+        assert_eq!(q_yuv.kind(), QuadKind::YuvI420);
+        assert_eq!(q_yuv.tex, 2);
+        assert_eq!(q_yuv.params[1], 3.0 * SCALE);
+        assert_eq!(q_yuv.params[6], std::f32::consts::FRAC_PI_2);
+        assert_eq!(q_yuv.params[7], YuvColorSpace::Bt709Limited as u32 as f32);
+        assert!((q_yuv.color[3] - 0.75).abs() < 1e-6);
+
+        let q_rot = l.quads()[1];
+        assert_eq!(q_rot.kind(), QuadKind::Image);
+        assert_eq!(q_rot.tex, 3);
+        assert_eq!(q_rot.params[1], 2.0 * SCALE);
+        assert_eq!(q_rot.params[6], -std::f32::consts::FRAC_PI_2);
+        assert!((q_rot.color[3] - 0.5).abs() < 1e-6);
     }
 }

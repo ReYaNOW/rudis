@@ -129,6 +129,8 @@ pub mod palette {
     pub const BG: Color = Color::hex(0x282A36);
     pub const SURFACE: Color = Color::hex(0x31333F);
     pub const CODE_BG: Color = Color::hex(0x1F2129);
+    pub const BG_PANEL: Color = Color::hex(0x262933);
+    pub const BTN_NEUTRAL: Color = Color::hex(0x383A47);
     pub const BORDER: Color = Color::hex(0x393B40);
     pub const TEXT: Color = Color::hex(0xF8F8F2);
     pub const TEXT_SECONDARY: Color = Color::hex(0xADB2C7);
@@ -220,5 +222,11 @@ mod tests {
         );
         assert_eq!(Color::TRANSPARENT.to_rgba8(), [0, 0, 0, 0]);
         assert_eq!(palette::BG, Color::hex(0x282A36));
+    }
+
+    #[test]
+    fn test_palette_android_colors() {
+        assert_eq!(palette::BG_PANEL, Color::hex(0x262933));
+        assert_eq!(palette::BTN_NEUTRAL, Color::hex(0x383A47));
     }
 }

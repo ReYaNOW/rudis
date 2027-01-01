@@ -10,7 +10,7 @@ pub mod geometry;
 
 pub use draw_list::{
     ATLAS_SIZE, AtlasUpload, DrawCmd, DrawList, Executor, GradientDir, Quad, QuadKind, TextureId,
-    TextureUpload,
+    TextureUpload, YuvColorSpace, YuvI420Upload,
 };
 pub use geometry::{Color, IRect, Rect, palette};
 

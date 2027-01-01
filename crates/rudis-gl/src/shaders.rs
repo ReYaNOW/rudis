@@ -70,6 +70,8 @@ flat in vec2 v_kind_dir;
 
 uniform sampler2D u_atlas;
 uniform sampler2D u_image;
+uniform sampler2D u_yuv_u;
+uniform sampler2D u_yuv_v;
 
 out vec4 out_color;
 
@@ -102,6 +104,58 @@ void main() {
         if (c.a <= 0.0) discard;
         out_color = c;
         return;
+    } else if (kind == 5.0) {
+        float cover = 1.0;
+        if (v_radii.x > 0.0) {
+            cover = coverage(rounded_box(v_local, v_half, vec4(v_radii.x)));
+        }
+        float y = texture(u_image, v_uv).r;
+        float u = texture(u_yuv_u, v_uv).r;
+        float v = texture(u_yuv_v, v_uv).r;
+        float cs = v_kind_dir.y;
+        float yn;
+        float un;
+        float vn;
+        vec3 yuv_rgb;
+        if (cs < 0.5) {
+            yn = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            un = (u - 128.0 / 255.0) * (255.0 / 224.0);
+            vn = (v - 128.0 / 255.0) * (255.0 / 224.0);
+            yuv_rgb = vec3(
+                yn + 1.402 * vn,
+                yn - 0.344136 * un - 0.714136 * vn,
+                yn + 1.772 * un
+            );
+        } else if (cs < 1.5) {
+            yn = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            un = (u - 128.0 / 255.0) * (255.0 / 224.0);
+            vn = (v - 128.0 / 255.0) * (255.0 / 224.0);
+            yuv_rgb = vec3(
+                yn + 1.5748 * vn,
+                yn - 0.187324 * un - 0.468124 * vn,
+                yn + 1.8556 * un
+            );
+        } else if (cs < 2.5) {
+            yn = y;
+            un = u - 128.0 / 255.0;
+            vn = v - 128.0 / 255.0;
+            yuv_rgb = vec3(
+                yn + 1.402 * vn,
+                yn - 0.344136 * un - 0.714136 * vn,
+                yn + 1.772 * un
+            );
+        } else {
+            yn = y;
+            un = u - 128.0 / 255.0;
+            vn = v - 128.0 / 255.0;
+            yuv_rgb = vec3(
+                yn + 1.5748 * vn,
+                yn - 0.187324 * un - 0.468124 * vn,
+                yn + 1.8556 * un
+            );
+        }
+        rgb = clamp(yuv_rgb, 0.0, 1.0);
+        a = v_color.a * cover;
     } else {
         float cover = 1.0;
         if (kind != 0.0) {
@@ -248,5 +302,15 @@ mod tests {
             gf.strip_prefix(GLES_PREAMBLE),
             df.strip_prefix(DESKTOP_PREAMBLE)
         );
+    }
+
+    #[test]
+    fn test_shader_sources_include_yuv_samplers_both_profiles() {
+        let (_gv, gf) = shader_sources(true);
+        let (_dv, df) = shader_sources(false);
+        for frag in [&gf, &df] {
+            assert!(frag.contains("uniform sampler2D u_yuv_u;"));
+            assert!(frag.contains("uniform sampler2D u_yuv_v;"));
+        }
     }
 }
