@@ -5382,6 +5382,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
+name = "rudis-android"
+version = "0.2.1"
+dependencies = [
+ "jni 0.21.1",
+ "libc",
+ "rudis-core",
+ "rudis-denoise",
+ "rudis-draw",
+ "rudis-gl",
+ "rudis-proto",
+ "rudis-text",
+ "rudis-ui",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rudis-core"
 version = "0.2.1"
 dependencies = [
