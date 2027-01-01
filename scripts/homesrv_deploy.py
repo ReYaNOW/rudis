@@ -162,8 +162,23 @@ def _validate_artifact_filename(name: str) -> None:
         raise DeployError(f"forbidden artifact filename {name!r}")
 
 
+def has_exe_extension(path: str) -> bool:
+    segment = path.rsplit("/", 1)[-1]
+    return len(segment) > 4 and segment[-4:].lower() == ".exe"
+
+
+def has_zip_extension(path: str) -> bool:
+    segment = path.rsplit("/", 1)[-1]
+    return len(segment) > 4 and segment[-4:].lower() == ".zip"
+
+
 def _validate_manifest_url(
-    raw_url: Any, target: str, field: str, *, require_exe: bool = False
+    raw_url: Any,
+    target: str,
+    field: str,
+    *,
+    require_zip: bool = False,
+    require_exe: bool = False,
 ) -> str | None:
     if not isinstance(raw_url, str) or not raw_url or _has_control_or_ws(raw_url):
         raise DeployError(f"invalid URL for target '{target}' field '{field}'")
@@ -171,7 +186,9 @@ def _validate_manifest_url(
     if raw_url.startswith(LOCAL_ARTIFACT_PREFIX):
         filename = raw_url[len(LOCAL_ARTIFACT_PREFIX) :]
         _validate_artifact_filename(filename)
-        if require_exe and not (len(filename) > 4 and filename.lower().endswith(".exe")):
+        if require_zip and not has_zip_extension(filename):
+            raise DeployError(f"url for target '{target}' must end with .zip")
+        if require_exe and not has_exe_extension(filename):
             raise DeployError(f"installer_url for target '{target}' must end with .exe")
         return filename
 
@@ -202,7 +219,9 @@ def _validate_manifest_url(
             f"invalid URL for target '{target}' field '{field}': scheme must be https or local artifact"
         )
 
-    if require_exe and not parsed.path.lower().endswith(".exe"):
+    if require_zip and not has_zip_extension(parsed.path):
+        raise DeployError(f"url for target '{target}' must end with .zip")
+    if require_exe and not has_exe_extension(parsed.path):
         raise DeployError(f"installer_url for target '{target}' must end with .exe")
     return None
 
@@ -327,7 +346,7 @@ def validate_release_dir(release_dir: Path) -> ValidatedRelease:
         ):
             raise DeployError(f"invalid size_bytes for target '{target_key}': {size_bytes!r}")
 
-        local_name = _validate_manifest_url(url, target_key, "url", require_exe=False)
+        local_name = _validate_manifest_url(url, target_key, "url", require_zip=True)
         if local_name is not None:
             meta = (sha256, size_bytes)
             existing = local_artifacts.get(local_name)
@@ -805,7 +824,7 @@ def _write_valid_release(dir_path: Path) -> dict[str, Any]:
     win_bytes = b"rudis-win-zip-payload"
     inst_bytes = b"rudis-win-setup-exe-payload"
 
-    (dir_path / "rudis-1.2.3-linux.tar.gz").write_bytes(linux_bytes)
+    (dir_path / "rudis-1.2.3-linux.zip").write_bytes(linux_bytes)
     (dir_path / "rudis-1.2.3-win.zip").write_bytes(win_bytes)
     (dir_path / "rudis-1.2.3-setup.exe").write_bytes(inst_bytes)
 
@@ -815,7 +834,7 @@ def _write_valid_release(dir_path: Path) -> dict[str, Any]:
         "published_at": "2026-01-01T00:00:00Z",
         "targets": {
             "linux-x86_64": {
-                "url": "/api/v1/updates/artifacts/rudis-1.2.3-linux.tar.gz",
+                "url": "/api/v1/updates/artifacts/rudis-1.2.3-linux.zip",
                 "sha256": hashlib.sha256(linux_bytes).hexdigest(),
                 "size_bytes": len(linux_bytes),
             },
@@ -876,7 +895,7 @@ def run_self_test() -> int:
         assert dispatch(args, stream=buf) == 0
         pub_out = buf.getvalue()
         assert "Validated release v1.2.3 (3 local artifact(s))" in pub_out
-        assert "rudis-1.2.3-linux.tar.gz" in pub_out
+        assert "rudis-1.2.3-linux.zip" in pub_out
         assert "rudis-1.2.3-setup.exe" in pub_out
         assert 'find "$stage" -type l' in pub_out
         assert 'find "$stage" -type f -exec chmod 0644 {} +' in pub_out
@@ -939,7 +958,7 @@ def run_self_test() -> int:
         missing_art_dir = tmp_path / "missing-art"
         missing_art_dir.mkdir()
         _write_valid_release(missing_art_dir)
-        (missing_art_dir / "rudis-1.2.3-linux.tar.gz").unlink()
+        (missing_art_dir / "rudis-1.2.3-linux.zip").unlink()
         _assert_raises(DeployError, lambda: validate_release_dir(missing_art_dir), "missing artifact")
 
         broken_json_dir = tmp_path / "broken-json"
@@ -954,15 +973,36 @@ def run_self_test() -> int:
         bad_sha_dir = tmp_path / "bad-sha"
         bad_sha_dir.mkdir()
         _write_valid_release(bad_sha_dir)
-        (bad_sha_dir / "rudis-1.2.3-linux.tar.gz").write_bytes(b"corrupted-same-len-bytes!!!")
+        (bad_sha_dir / "rudis-1.2.3-linux.zip").write_bytes(b"corrupted-same-len-bytes!!!")
         _assert_raises(DeployError, lambda: validate_release_dir(bad_sha_dir), "sha256 mismatch")
 
         traversal_dir = tmp_path / "traversal"
         traversal_dir.mkdir()
         manifest = _write_valid_release(traversal_dir)
-        manifest["targets"]["linux-x86_64"]["url"] = "/api/v1/updates/artifacts/../evil.tar.gz"
+        manifest["targets"]["linux-x86_64"]["url"] = "/api/v1/updates/artifacts/../evil.zip"
         (traversal_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         _assert_raises(DeployError, lambda: validate_release_dir(traversal_dir), "path traversal")
+
+        for idx, bad_target_url in enumerate(
+            (
+                "/api/v1/updates/artifacts/rudis-1.2.3-linux.tar.gz",
+                "/api/v1/updates/artifacts/rudis-1.2.3-macos.dmg",
+                "https://downloads.rudis.example/rudis-1.2.3-linux.tar.gz",
+                "https://downloads.rudis.example/rudis-1.2.3-macos.dmg",
+                "https://downloads.rudis.example/.zip",
+                "https://downloads.rudis.example/a.tar.gz?file=a.zip",
+            )
+        ):
+            bad_ext_dir = tmp_path / f"bad-ext-{idx}"
+            bad_ext_dir.mkdir()
+            manifest = _write_valid_release(bad_ext_dir)
+            manifest["targets"]["linux-x86_64"]["url"] = bad_target_url
+            (bad_ext_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            _assert_raises(
+                DeployError,
+                lambda d=bad_ext_dir: validate_release_dir(d),
+                f"non-.zip target url {bad_target_url!r}",
+            )
 
         symlink_rel_dir = tmp_path / "release-link"
         symlink_rel_dir.symlink_to(rel_dir)
@@ -990,9 +1030,9 @@ def run_self_test() -> int:
         symlink_art_dir = tmp_path / "symlink-artifact"
         symlink_art_dir.mkdir()
         _write_valid_release(symlink_art_dir)
-        (symlink_art_dir / "rudis-1.2.3-linux.tar.gz").unlink()
-        (symlink_art_dir / "rudis-1.2.3-linux.tar.gz").symlink_to(
-            rel_dir / "rudis-1.2.3-linux.tar.gz"
+        (symlink_art_dir / "rudis-1.2.3-linux.zip").unlink()
+        (symlink_art_dir / "rudis-1.2.3-linux.zip").symlink_to(
+            rel_dir / "rudis-1.2.3-linux.zip"
         )
         _assert_raises(
             DeployError,

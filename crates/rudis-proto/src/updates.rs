@@ -180,6 +180,8 @@ pub enum ManifestValidationError {
         "incomplete installer metadata for target '{target}': all installer_* fields must be set or omitted together"
     )]
     IncompleteInstallerMetadata { target: String },
+    #[error("url for target '{target}' must end with .zip")]
+    InvalidTargetExtension { target: String },
     #[error("installer_url for target '{target}' must end with .exe")]
     InvalidInstallerExtension { target: String },
     #[error("local artifact '{filename}' is referenced with conflicting sha256 or size_bytes")]
@@ -308,10 +310,18 @@ fn has_exe_extension(path: &str) -> bool {
         && segment[segment.len() - 4..].eq_ignore_ascii_case(".exe")
 }
 
+fn has_zip_extension(path: &str) -> bool {
+    let segment = path.rsplit('/').next().unwrap_or(path);
+    segment.len() > 4
+        && segment.is_char_boundary(segment.len() - 4)
+        && segment[segment.len() - 4..].eq_ignore_ascii_case(".zip")
+}
+
 fn validate_target_url<'a>(
     raw_url: &'a str,
     target: &str,
     field: &'static str,
+    require_zip: bool,
     require_exe: bool,
 ) -> Result<Option<&'a str>, ManifestValidationError> {
     if raw_url.is_empty() || raw_url.len() > MAX_URL_BYTES {
@@ -334,6 +344,11 @@ fn validate_target_url<'a>(
 
     if let Some(filename) = raw_url.strip_prefix(LOCAL_ARTIFACT_PREFIX) {
         validate_artifact_filename(filename)?;
+        if require_zip && !has_zip_extension(filename) {
+            return Err(ManifestValidationError::InvalidTargetExtension {
+                target: target.to_owned(),
+            });
+        }
         if require_exe && !has_exe_extension(filename) {
             return Err(ManifestValidationError::InvalidInstallerExtension {
                 target: target.to_owned(),
@@ -397,6 +412,11 @@ fn validate_target_url<'a>(
         }
     }
 
+    if require_zip && !has_zip_extension(parsed.path()) {
+        return Err(ManifestValidationError::InvalidTargetExtension {
+            target: target.to_owned(),
+        });
+    }
     if require_exe && !has_exe_extension(parsed.path()) {
         return Err(ManifestValidationError::InvalidInstallerExtension {
             target: target.to_owned(),
@@ -470,7 +490,9 @@ impl UpdateManifestDto {
                 });
             }
 
-            if let Some(filename) = validate_target_url(&target.url, target_key, "url", false)? {
+            if let Some(filename) =
+                validate_target_url(&target.url, target_key, "url", true, false)?
+            {
                 let meta = (target.sha256.as_str(), target.size_bytes);
                 if let Some(&existing) = local_artifacts.get(filename) {
                     if existing != meta {
@@ -504,7 +526,7 @@ impl UpdateManifestDto {
                         });
                     }
                     if let Some(filename) =
-                        validate_target_url(inst_url, target_key, "installer_url", true)?
+                        validate_target_url(inst_url, target_key, "installer_url", false, true)?
                     {
                         let meta = (inst_sha, inst_size);
                         if let Some(&existing) = local_artifacts.get(filename) {
@@ -539,7 +561,7 @@ mod tests {
 
     fn sample_target() -> UpdateTargetDto {
         UpdateTargetDto {
-            url: "/api/v1/updates/artifacts/rudis-0.2.0-linux-x86_64.tar.gz".to_owned(),
+            url: "/api/v1/updates/artifacts/rudis-0.2.0-linux-x86_64.zip".to_owned(),
             sha256: VALID_SHA_A.to_owned(),
             size_bytes: 1024,
             installer_url: None,
@@ -812,13 +834,53 @@ mod tests {
     }
 
     #[test]
+    fn manifest_validate_requires_zip_extension_for_target_url() {
+        for ok_url in [
+            "/api/v1/updates/artifacts/rudis-0.2.0-linux.ZIP",
+            "https://downloads.rudis.example/Rudis-0.2.0.ZIP?token=1#frag",
+        ] {
+            let mut m = sample_manifest();
+            m.targets.get_mut("linux-x86_64").unwrap().url = ok_url.to_owned();
+            assert!(
+                m.validate().is_ok(),
+                "expected target URL '{ok_url}' to be accepted"
+            );
+        }
+
+        for bad_url in [
+            "/api/v1/updates/artifacts/rudis-0.2.0-linux.tar.gz",
+            "/api/v1/updates/artifacts/rudis-0.2.0-macos.dmg",
+            "https://downloads.rudis.example/rudis-0.2.0-linux.tar.gz",
+            "https://downloads.rudis.example/rudis-0.2.0-macos.dmg",
+            "https://downloads.rudis.example/.zip",
+            "https://downloads.rudis.example/a.tar.gz?file=a.zip",
+            "https://downloads.rudis.example/a.tar.gz#a.zip",
+        ] {
+            let mut m = sample_manifest();
+            m.targets.get_mut("linux-x86_64").unwrap().url = bad_url.to_owned();
+            assert_eq!(
+                m.validate(),
+                Err(ManifestValidationError::InvalidTargetExtension {
+                    target: "linux-x86_64".to_owned(),
+                }),
+                "expected target URL '{bad_url}' to fail with InvalidTargetExtension"
+            );
+        }
+
+        let mut dot_zip = sample_manifest();
+        dot_zip.targets.get_mut("linux-x86_64").unwrap().url =
+            "/api/v1/updates/artifacts/.zip".to_owned();
+        assert!(dot_zip.validate().is_err());
+    }
+
+    #[test]
     fn manifest_validate_rejects_local_artifact_collision_with_different_metadata() {
         // Same local artifact across two targets with identical metadata is allowed.
         let mut shared_ok = sample_manifest();
         shared_ok.targets.insert(
             "linux-aarch64".to_owned(),
             UpdateTargetDto {
-                url: "/api/v1/updates/artifacts/rudis-0.2.0-linux-x86_64.tar.gz".to_owned(),
+                url: "/api/v1/updates/artifacts/rudis-0.2.0-linux-x86_64.zip".to_owned(),
                 sha256: VALID_SHA_A.to_owned(),
                 size_bytes: 1024,
                 installer_url: None,
@@ -834,17 +896,27 @@ mod tests {
         assert_eq!(
             diff_sha.validate(),
             Err(ManifestValidationError::LocalArtifactCollision {
-                filename: "rudis-0.2.0-linux-x86_64.tar.gz".to_owned()
+                filename: "rudis-0.2.0-linux-x86_64.zip".to_owned()
             })
         );
 
-        // Different size_bytes on same local artifact between url and installer_url is rejected.
+        // Different size_bytes on same local installer artifact across targets is rejected.
         let mut diff_inst = sample_manifest();
-        let t = diff_inst.targets.get_mut("linux-x86_64").unwrap();
-        t.url = "/api/v1/updates/artifacts/rudis-shared.exe".to_owned();
-        t.installer_url = Some("/api/v1/updates/artifacts/rudis-shared.exe".to_owned());
-        t.installer_sha256 = Some(VALID_SHA_A.to_owned());
-        t.installer_size_bytes = Some(2048);
+        let t1 = diff_inst.targets.get_mut("linux-x86_64").unwrap();
+        t1.installer_url = Some("/api/v1/updates/artifacts/rudis-shared.exe".to_owned());
+        t1.installer_sha256 = Some(VALID_SHA_A.to_owned());
+        t1.installer_size_bytes = Some(1024);
+        diff_inst.targets.insert(
+            "windows-x86_64".to_owned(),
+            UpdateTargetDto {
+                url: "/api/v1/updates/artifacts/rudis-0.2.0-windows-x86_64.zip".to_owned(),
+                sha256: VALID_SHA_B.to_owned(),
+                size_bytes: 2048,
+                installer_url: Some("/api/v1/updates/artifacts/rudis-shared.exe".to_owned()),
+                installer_sha256: Some(VALID_SHA_A.to_owned()),
+                installer_size_bytes: Some(2048),
+            },
+        );
         assert_eq!(
             diff_inst.validate(),
             Err(ManifestValidationError::LocalArtifactCollision {
