@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 pub use crate::updater_os::{
-    check_current_install_target, finalize_and_restart, prepare_update, run_apply_installer_cli,
+    check_current_install_target, finalize_and_restart, prepare_linux_update_in,
+    prepare_macos_update_in, prepare_update, prepare_windows_update_in, run_apply_installer_cli,
     run_apply_update_cli, run_cleanup_update_cli, run_cleanup_update_in, staging_root,
     swap_linux_binaries_in_dir, validate_apply_installer_paths, validate_apply_update_paths,
     wait_for_stdin_eof,
@@ -246,120 +247,155 @@ pub fn extract_zip_safely_with_limits(
         )));
     }
 
-    fs::create_dir_all(dest_dir).map_err(|error| UpdateError::Io(error.to_string()))?;
+    let mut created_dirs = Vec::new();
+    let mut created_files = Vec::new();
 
-    let mut seen_paths = HashSet::with_capacity(archive.len());
-    let mut total_unpacked: u64 = 0;
-    let mut extracted_files = Vec::new();
+    let outcome = (|| -> Result<Vec<PathBuf>, UpdateError> {
+        create_dir_all_tracked(dest_dir, &mut created_dirs)?;
 
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| {
-            UpdateError::InvalidArchive(format!("failed to read zip entry {index}: {error}"))
-        })?;
+        let mut seen_paths = HashSet::with_capacity(archive.len());
+        let mut total_unpacked: u64 = 0;
+        let mut extracted_files = Vec::new();
 
-        let raw_name = entry
-            .name()
-            .map_err(|error| {
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|error| {
+                UpdateError::InvalidArchive(format!("failed to read zip entry {index}: {error}"))
+            })?;
+
+            let raw_name = entry
+                .name()
+                .map_err(|error| {
+                    UpdateError::InvalidArchive(format!(
+                        "failed to decode zip entry {index} name: {error}"
+                    ))
+                })?
+                .into_owned();
+            if raw_name.contains('\\') || raw_name.contains(':') || raw_name.contains('\0') {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "archive entry contains forbidden character: {raw_name}"
+                )));
+            }
+            if raw_name.starts_with('/') {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "archive entry must be a relative path: {raw_name}"
+                )));
+            }
+
+            let enclosed = entry.enclosed_name().ok_or_else(|| {
                 UpdateError::InvalidArchive(format!(
-                    "failed to decode zip entry {index} name: {error}"
+                    "archive entry escapes destination directory: {raw_name}"
                 ))
-            })?
-            .into_owned();
-        if raw_name.contains('\\') || raw_name.contains(':') || raw_name.contains('\0') {
-            return Err(UpdateError::InvalidArchive(format!(
-                "archive entry contains forbidden character: {raw_name}"
-            )));
-        }
-        if raw_name.starts_with('/') {
-            return Err(UpdateError::InvalidArchive(format!(
-                "archive entry must be a relative path: {raw_name}"
-            )));
-        }
+            })?;
 
-        let enclosed = entry.enclosed_name().ok_or_else(|| {
-            UpdateError::InvalidArchive(format!(
-                "archive entry escapes destination directory: {raw_name}"
-            ))
-        })?;
-
-        let mut normalized_parts = Vec::new();
-        for component in enclosed.components() {
-            match component {
-                Component::Normal(part) => {
-                    let segment = part.to_str().ok_or_else(|| {
-                        UpdateError::InvalidArchive(format!(
-                            "archive entry is not valid UTF-8: {raw_name}"
-                        ))
-                    })?;
-                    crate::validate_child_name(segment).map_err(|reason| {
-                        UpdateError::InvalidArchive(format!(
-                            "invalid path segment '{segment}' in '{raw_name}': {reason}"
-                        ))
-                    })?;
-                    normalized_parts.push(segment.to_ascii_lowercase());
-                }
-                _ => {
-                    return Err(UpdateError::InvalidArchive(format!(
-                        "archive entry contains disallowed path component: {raw_name}"
-                    )));
+            let mut normalized_parts = Vec::new();
+            for component in enclosed.components() {
+                match component {
+                    Component::Normal(part) => {
+                        let segment = part.to_str().ok_or_else(|| {
+                            UpdateError::InvalidArchive(format!(
+                                "archive entry is not valid UTF-8: {raw_name}"
+                            ))
+                        })?;
+                        crate::validate_child_name(segment).map_err(|reason| {
+                            UpdateError::InvalidArchive(format!(
+                                "invalid path segment '{segment}' in '{raw_name}': {reason}"
+                            ))
+                        })?;
+                        normalized_parts.push(segment.to_ascii_lowercase());
+                    }
+                    _ => {
+                        return Err(UpdateError::InvalidArchive(format!(
+                            "archive entry contains disallowed path component: {raw_name}"
+                        )));
+                    }
                 }
             }
+
+            if normalized_parts.is_empty() {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "archive entry has empty relative path: {raw_name}"
+                )));
+            }
+
+            let normalized_key = normalized_parts.join("/");
+            if !seen_paths.insert(normalized_key) {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "duplicate archive path: {raw_name}"
+                )));
+            }
+
+            let is_dir = entry.is_dir();
+            let unix_mode = entry.unix_mode();
+            validate_zip_unix_mode(unix_mode, is_dir, &raw_name)?;
+
+            let out_path = dest_dir.join(&enclosed);
+            if is_dir {
+                create_dir_all_tracked(&out_path, &mut created_dirs)?;
+                continue;
+            }
+
+            if let Some(parent) = out_path.parent() {
+                create_dir_all_tracked(parent, &mut created_dirs)?;
+            }
+
+            let remaining = max_unpacked_bytes.saturating_sub(total_unpacked);
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            created_files.push(out_path.clone());
+
+            let mut limited_reader = (&mut entry).take(remaining.saturating_add(1));
+            let copied = io::copy(&mut limited_reader, &mut out_file)
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            drop(out_file);
+
+            if copied > remaining {
+                return Err(UpdateError::InvalidArchive(format!(
+                    "unpacked archive size exceeds limit of {max_unpacked_bytes} bytes"
+                )));
+            }
+
+            total_unpacked = total_unpacked.saturating_add(copied);
+            apply_extracted_file_permissions(&out_path, unix_mode)?;
+            extracted_files.push(out_path);
         }
 
-        if normalized_parts.is_empty() {
-            return Err(UpdateError::InvalidArchive(format!(
-                "archive entry has empty relative path: {raw_name}"
-            )));
+        Ok(extracted_files)
+    })();
+
+    if let Err(error) = outcome {
+        for file_path in created_files.iter().rev() {
+            let _ = fs::remove_file(file_path);
         }
-
-        let normalized_key = normalized_parts.join("/");
-        if !seen_paths.insert(normalized_key) {
-            return Err(UpdateError::InvalidArchive(format!(
-                "duplicate archive path: {raw_name}"
-            )));
+        for dir_path in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir_path);
         }
-
-        let is_dir = entry.is_dir();
-        let unix_mode = entry.unix_mode();
-        validate_zip_unix_mode(unix_mode, is_dir, &raw_name)?;
-
-        let out_path = dest_dir.join(&enclosed);
-        if is_dir {
-            fs::create_dir_all(&out_path).map_err(|error| UpdateError::Io(error.to_string()))?;
-            continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| UpdateError::Io(error.to_string()))?;
-        }
-
-        let remaining = max_unpacked_bytes.saturating_sub(total_unpacked);
-        let mut out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-            .map_err(|error| UpdateError::Io(error.to_string()))?;
-
-        let mut limited_reader = (&mut entry).take(remaining.saturating_add(1));
-        let copied = io::copy(&mut limited_reader, &mut out_file).map_err(|error| {
-            let _ = fs::remove_file(&out_path);
-            UpdateError::Io(error.to_string())
-        })?;
-        drop(out_file);
-
-        if copied > remaining {
-            let _ = fs::remove_file(&out_path);
-            return Err(UpdateError::InvalidArchive(format!(
-                "unpacked archive size exceeds limit of {max_unpacked_bytes} bytes"
-            )));
-        }
-
-        total_unpacked = total_unpacked.saturating_add(copied);
-        apply_extracted_file_permissions(&out_path, unix_mode)?;
-        extracted_files.push(out_path);
+        return Err(error);
     }
 
-    Ok(extracted_files)
+    outcome
+}
+
+fn create_dir_all_tracked(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), UpdateError> {
+    let mut missing = Vec::new();
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        current = dir.parent();
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => created_dirs.push(dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => return Err(UpdateError::Io(error.to_string())),
+        }
+    }
+    Ok(())
 }
 
 fn validate_zip_unix_mode(

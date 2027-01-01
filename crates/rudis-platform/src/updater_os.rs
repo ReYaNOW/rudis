@@ -74,7 +74,6 @@ pub fn check_current_install_target() -> UpdateTargetAccess {
     check_install_target_for_dir(install_dir)
 }
 
-#[cfg(target_os = "macos")]
 fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
@@ -127,6 +126,22 @@ fn check_macos_bundle_rename_access(app_bundle: &Path, parent_dir: &Path) -> Upd
     }
 }
 
+fn check_macos_app_bundle_access(app_bundle: &Path, parent_dir: &Path) -> UpdateTargetAccess {
+    let parent_access = check_install_target_for_dir(parent_dir);
+    if parent_access != UpdateTargetAccess::Writable {
+        return parent_access;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        check_macos_bundle_rename_access(app_bundle, parent_dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_bundle;
+        UpdateTargetAccess::Writable
+    }
+}
+
 /// Prepares a downloaded update archive or installer for restart.
 ///
 /// On Linux (and bare macOS binaries), performs the atomic binary swap in place
@@ -160,6 +175,28 @@ fn prepare_linux_like_update(
     version: &str,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdate, UpdateError> {
+    let current_exe = std::env::current_exe()
+        .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
+    let cache_dir = crate::app_paths().cache;
+    prepare_linux_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        &current_exe,
+        &cache_dir,
+    )
+}
+
+/// Testable Linux/Unix in-place update preparation using explicit executable and cache paths.
+pub fn prepare_linux_update_in(
+    staged_archive: &Path,
+    kind: StagedArtifactKind,
+    version: &str,
+    target: TargetPlatformOs,
+    current_exe: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
     if kind != StagedArtifactKind::ZipArchive {
         return Err(UpdateError::UnsupportedInstall(
             "only zip archives are supported on this platform".to_string(),
@@ -167,8 +204,7 @@ fn prepare_linux_like_update(
     }
 
     // Fix canonical_exe ONCE before any rename (after rename /proc/self/exe becomes "(deleted)").
-    let canonical_exe = std::env::current_exe()
-        .and_then(fs::canonicalize)
+    let canonical_exe = fs::canonicalize(current_exe)
         .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
     let install_dir = canonical_exe.parent().ok_or_else(|| {
         UpdateError::UnsupportedInstall("current executable has no parent directory".to_string())
@@ -179,7 +215,9 @@ fn prepare_linux_like_update(
 
     ensure_dir_writable(install_dir)?;
 
-    let stage_dir = staging_root()?.join(format!("stage-{}", unique_staging_token()));
+    let stage_dir = cache_dir
+        .join("updates")
+        .join(format!("stage-{}", unique_staging_token()));
     let result = (|| {
         extract_zip_safely(staged_archive, &stage_dir)?;
         let staged = validate_staged_payload(&stage_dir, target)?;
@@ -194,7 +232,7 @@ fn prepare_linux_like_update(
 
     let _ = fs::remove_dir_all(&stage_dir);
     result?;
-    cleanup_consumed_archive_dir(staged_archive);
+    cleanup_consumed_archive_dir_in(cache_dir, staged_archive);
 
     Ok(PreparedUpdate {
         version: version.to_string(),
@@ -221,7 +259,8 @@ fn prepare_windows_update(
     )
 }
 
-fn prepare_windows_update_in(
+/// Testable Windows update staging using explicit executable and cache paths.
+pub fn prepare_windows_update_in(
     staged_archive: &Path,
     kind: StagedArtifactKind,
     version: &str,
@@ -331,76 +370,106 @@ fn prepare_macos_update(
     version: &str,
     target: TargetPlatformOs,
 ) -> Result<PreparedUpdate, UpdateError> {
+    let current_exe = std::env::current_exe()
+        .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
+    let cache_dir = crate::app_paths().cache;
+    prepare_macos_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        &current_exe,
+        &cache_dir,
+    )
+}
+
+/// Testable macOS update preparation using explicit executable and cache paths.
+pub fn prepare_macos_update_in(
+    staged_archive: &Path,
+    kind: StagedArtifactKind,
+    version: &str,
+    target: TargetPlatformOs,
+    current_exe: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
     if kind != StagedArtifactKind::ZipArchive {
         return Err(UpdateError::UnsupportedInstall(
             "only zip archives are supported on macOS".to_string(),
         ));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let current_exe = std::env::current_exe()
-            .map_err(|error| UpdateError::Io(format!("failed to resolve current_exe: {error}")))?;
-        if let Some(app_bundle) = detect_macos_app_bundle(&current_exe) {
-            match check_current_install_target() {
-                UpdateTargetAccess::Writable => {}
-                UpdateTargetAccess::ReadOnlyRequiresElevation { install_dir } => {
-                    return Err(UpdateError::PermissionDenied(format!(
-                        "installation target is not writable: {}",
-                        install_dir.display()
-                    )));
-                }
-                UpdateTargetAccess::Unsupported { reason } => {
-                    return Err(UpdateError::UnsupportedInstall(reason));
-                }
-            }
-
-            let parent_dir = app_bundle.parent().ok_or_else(|| {
-                UpdateError::UnsupportedInstall("app bundle has no parent directory".to_string())
-            })?;
-            let updates_root = staging_root()?;
-            let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
-            let new_app = parent_dir.join(format!(".Rudis.app.new.{}", std::process::id()));
-
-            let outcome = (|| {
-                extract_zip_safely(staged_archive, &stage_dir)?;
-                let staged = validate_staged_payload(&stage_dir, target)?;
-                let extracted_app = staged.app_bundle.ok_or_else(|| {
-                    UpdateError::InvalidArchive(
-                        "expected macOS .app bundle inside update archive".to_string(),
-                    )
-                })?;
-                if crate::path_entry_exists(&new_app) {
-                    let _ = fs::remove_dir_all(&new_app);
-                }
-                move_directory_across_fs(&extracted_app, &new_app)?;
-                clear_macos_quarantine_xattrs(&new_app);
-                Ok(())
-            })();
-
-            let _ = fs::remove_dir_all(&stage_dir);
-            if let Err(error) = outcome {
-                let _ = fs::remove_dir_all(&new_app);
-                return Err(error);
-            }
-            cleanup_consumed_archive_dir(staged_archive);
-
-            let helper_exe = new_app.join("Contents").join("MacOS").join("Rudis");
-            return Ok(PreparedUpdate {
-                version: version.to_string(),
-                payload: PreparedUpdatePayload::MacOsApp {
-                    helper_exe,
-                    new_app,
-                    app_bundle,
-                },
-            });
+    if let Some(app_bundle) = detect_macos_app_bundle(current_exe) {
+        if current_exe.to_string_lossy().contains("/AppTranslocation/") {
+            return Err(UpdateError::UnsupportedInstall(
+                "Приложение запущено из AppTranslocation. Переместите Rudis.app в папку Программы и запустите снова.".to_string(),
+            ));
         }
+
+        let parent_dir = app_bundle.parent().ok_or_else(|| {
+            UpdateError::UnsupportedInstall("app bundle has no parent directory".to_string())
+        })?;
+        match check_macos_app_bundle_access(&app_bundle, parent_dir) {
+            UpdateTargetAccess::Writable => {}
+            UpdateTargetAccess::ReadOnlyRequiresElevation { install_dir } => {
+                return Err(UpdateError::PermissionDenied(format!(
+                    "installation target is not writable: {}",
+                    install_dir.display()
+                )));
+            }
+            UpdateTargetAccess::Unsupported { reason } => {
+                return Err(UpdateError::UnsupportedInstall(reason));
+            }
+        }
+
+        let updates_root = cache_dir.join("updates");
+        let stage_dir = updates_root.join(format!("stage-{}", unique_staging_token()));
+        let new_app = parent_dir.join(format!(".Rudis.app.new.{}", std::process::id()));
+
+        let outcome = (|| {
+            extract_zip_safely(staged_archive, &stage_dir)?;
+            let staged = validate_staged_payload(&stage_dir, target)?;
+            let extracted_app = staged.app_bundle.ok_or_else(|| {
+                UpdateError::InvalidArchive(
+                    "expected macOS .app bundle inside update archive".to_string(),
+                )
+            })?;
+            if crate::path_entry_exists(&new_app) {
+                let _ = fs::remove_dir_all(&new_app);
+            }
+            move_directory_across_fs(&extracted_app, &new_app)?;
+            #[cfg(target_os = "macos")]
+            clear_macos_quarantine_xattrs(&new_app);
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&stage_dir);
+        if let Err(error) = outcome {
+            let _ = fs::remove_dir_all(&new_app);
+            return Err(error);
+        }
+        cleanup_consumed_archive_dir_in(cache_dir, staged_archive);
+
+        let helper_exe = new_app.join("Contents").join("MacOS").join("Rudis");
+        return Ok(PreparedUpdate {
+            version: version.to_string(),
+            payload: PreparedUpdatePayload::MacOsApp {
+                helper_exe,
+                new_app,
+                app_bundle,
+            },
+        });
     }
 
-    prepare_linux_like_update(staged_archive, kind, version, target)
+    prepare_linux_update_in(
+        staged_archive,
+        kind,
+        version,
+        target,
+        current_exe,
+        cache_dir,
+    )
 }
 
-#[cfg(target_os = "macos")]
 fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), UpdateError> {
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
@@ -413,7 +482,6 @@ fn move_directory_across_fs(source: &Path, destination: &Path) -> Result<(), Upd
     }
 }
 
-#[cfg(target_os = "macos")]
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), UpdateError> {
     fs::create_dir_all(destination).map_err(|error| UpdateError::Io(error.to_string()))?;
     for entry in fs::read_dir(source).map_err(|error| UpdateError::Io(error.to_string()))? {
@@ -478,10 +546,6 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), UpdateError> {
         }
         UpdateTargetAccess::Unsupported { reason } => Err(UpdateError::UnsupportedInstall(reason)),
     }
-}
-
-fn cleanup_consumed_archive_dir(staged_archive: &Path) {
-    cleanup_consumed_archive_dir_in(&crate::app_paths().cache, staged_archive);
 }
 
 fn cleanup_consumed_archive_dir_in(cache_dir: &Path, staged_archive: &Path) {

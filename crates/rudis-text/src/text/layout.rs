@@ -505,6 +505,9 @@ impl Paragraph {
 
     fn layout_width(&self, max_width: f32, scale: f32) -> f32 {
         let width = max_width * scale;
+        if !width.is_finite() || width <= 0.0 {
+            return 0.0;
+        }
         if self.styles.iter().any(|s| s.explicit_metrics().is_some()) {
             width
         } else {
@@ -513,6 +516,11 @@ impl Paragraph {
     }
 
     fn set_width(&mut self, width_px: f32) {
+        let width_px = if width_px.is_finite() && width_px > 0.0 {
+            width_px
+        } else {
+            0.0
+        };
         if width_px == self.width_px {
             return;
         }

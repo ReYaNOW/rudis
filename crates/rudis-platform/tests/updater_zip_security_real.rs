@@ -1,10 +1,13 @@
 use rudis_platform::updater::{
     ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MACHO_CPU_TYPE_ARM64, MACHO_CPU_TYPE_X86_64,
-    PE_MACHINE_AMD64, PE_MACHINE_ARM64, PE_MACHINE_I386, StagedArtifactKind, TargetPlatformOs,
-    UpdateError, cleanup_stale_staging_in, extract_zip_safely, extract_zip_safely_with_limits,
-    is_within_updates_cache, unique_staging_token, validate_elf_header, validate_macho_header,
-    validate_pe_header, validate_staged_payload,
+    PE_MACHINE_AMD64, PE_MACHINE_ARM64, PE_MACHINE_I386, PreparedUpdatePayload, StagedArtifactKind,
+    TargetPlatformOs, UpdateError, cleanup_stale_staging_in, extract_zip_safely,
+    extract_zip_safely_with_limits, is_within_updates_cache, prepare_linux_update_in,
+    prepare_macos_update_in, prepare_windows_update_in, unique_staging_token,
+    validate_apply_update_paths, validate_elf_header, validate_macho_header, validate_pe_header,
+    validate_staged_payload,
 };
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -615,4 +618,349 @@ fn cleanup_stale_staging_handles_spaces_and_unicode_paths() {
         user_file.exists(),
         "unrelated unicode user file must survive"
     );
+}
+
+#[test]
+fn failed_mid_archive_extraction_rolls_back_prior_files_without_touching_preexisting() {
+    let tmp = TempDirGuard::new("rudis-zip-rollback-real");
+
+    let prepare_dest = |label: &str| -> PathBuf {
+        let dest = tmp.path().join(format!("dest-{label}"));
+        fs::create_dir_all(dest.join("nested")).expect("create preexisting nested dir");
+        fs::write(dest.join("preexisting.txt"), b"keep-root").expect("write preexisting root");
+        fs::write(dest.join("nested/keep.txt"), b"keep-nested").expect("write preexisting nested");
+        dest
+    };
+
+    let assert_rolled_back = |dest: &Path, label: &str| {
+        assert!(
+            !dest.join("good.txt").exists(),
+            "{label}: earlier extracted root file must be removed"
+        );
+        assert!(
+            !dest.join("nested/extracted.txt").exists(),
+            "{label}: earlier extracted nested file must be removed"
+        );
+        assert!(
+            !dest.join("fresh_dir/inner.txt").exists(),
+            "{label}: earlier extracted file in new dir must be removed"
+        );
+        assert!(
+            !dest.join("fresh_dir").exists(),
+            "{label}: newly created empty directory must be removed"
+        );
+        assert_eq!(
+            fs::read(dest.join("preexisting.txt")).expect("read preexisting root"),
+            b"keep-root",
+            "{label}: preexisting root file must survive untouched"
+        );
+        assert_eq!(
+            fs::read(dest.join("nested/keep.txt")).expect("read preexisting nested"),
+            b"keep-nested",
+            "{label}: preexisting nested file must survive untouched"
+        );
+    };
+
+    // 1. Entry N is a zip-slip traversal after valid entries 0..N-1.
+    let slip_zip = tmp.path().join("mid-zip-slip.zip");
+    write_zip_with_method(
+        &slip_zip,
+        &[
+            ("good.txt", b"ok-0", Some(0o100644)),
+            ("nested/extracted.txt", b"ok-1", Some(0o100644)),
+            ("fresh_dir/inner.txt", b"ok-2", Some(0o100644)),
+            ("../escape.txt", b"evil", Some(0o100644)),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let dest_slip = prepare_dest("slip");
+    let err = extract_zip_safely(&slip_zip, &dest_slip).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+    assert_rolled_back(&dest_slip, "zip-slip");
+
+    // 2. Entry N exceeds cumulative unpacked size limit after valid entries 0..N-1.
+    let size_zip = tmp.path().join("mid-oversize.zip");
+    let big_chunk = vec![0x5Au8; 64 * 1024];
+    write_zip_with_method(
+        &size_zip,
+        &[
+            ("good.txt", b"ok-0", Some(0o100644)),
+            ("nested/extracted.txt", b"ok-1", Some(0o100644)),
+            ("fresh_dir/inner.txt", b"ok-2", Some(0o100644)),
+            ("too_big.bin", &big_chunk, Some(0o100644)),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let dest_size = prepare_dest("oversize");
+    let err = extract_zip_safely_with_limits(&size_zip, &dest_size, 16, 16 * 1024).unwrap_err();
+    assert!(matches!(err, UpdateError::InvalidArchive(_)));
+    assert!(!dest_size.join("too_big.bin").exists());
+    assert_rolled_back(&dest_size, "oversize");
+
+    // 3. Entry N has a corrupted CRC after valid entries 0..N-1.
+    let crc_zip = tmp.path().join("mid-bad-crc.zip");
+    let marker = b"corrupt-me-third-entry-payload-1234567890";
+    write_zip_with_method(
+        &crc_zip,
+        &[
+            ("good.txt", b"ok-0", Some(0o100644)),
+            ("nested/extracted.txt", b"ok-1", Some(0o100644)),
+            ("fresh_dir/inner.txt", b"ok-2", Some(0o100644)),
+            ("bad_crc.bin", marker, Some(0o100644)),
+        ],
+        CompressionMethod::Stored,
+    );
+    let mut crc_bytes = fs::read(&crc_zip).expect("read crc zip");
+    let pos = crc_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("marker present in stored zip");
+    crc_bytes[pos] ^= 0xFF;
+    fs::write(&crc_zip, &crc_bytes).expect("write corrupted crc zip");
+
+    let dest_crc = prepare_dest("bad-crc");
+    let err = extract_zip_safely(&crc_zip, &dest_crc).unwrap_err();
+    assert!(matches!(
+        err,
+        UpdateError::Io(_) | UpdateError::InvalidArchive(_)
+    ));
+    assert!(!dest_crc.join("bad_crc.bin").exists());
+    assert_rolled_back(&dest_crc, "bad-crc");
+}
+
+#[test]
+fn cross_os_update_staging_prepares_linux_windows_and_macos_payloads() {
+    let tmp = TempDirGuard::new("rudis-cross-os-staging-real");
+
+    // 1. Linux in-place staging & atomic swap flow.
+    {
+        let install_dir = tmp.path().join("linux-install");
+        let cache_dir = tmp.path().join("linux-cache");
+        let run_dir = cache_dir.join("updates").join("run-linux-1");
+        fs::create_dir_all(&install_dir).expect("create linux install dir");
+        fs::create_dir_all(&run_dir).expect("create linux run dir");
+
+        let current_exe = install_dir.join("rudis-desktop");
+        let current_worker = install_dir.join("rudis-media-worker");
+        fs::write(&current_exe, b"old-linux-main").expect("write old linux main");
+        fs::write(&current_worker, b"old-linux-worker").expect("write old linux worker");
+
+        let mut new_main = make_elf64_le(ELF_MACHINE_X86_64);
+        new_main.extend_from_slice(b"new-linux-main-v2");
+        let mut new_worker = make_elf64_le(ELF_MACHINE_X86_64);
+        new_worker.extend_from_slice(b"new-linux-worker-v2");
+
+        let zip_path = run_dir.join("rudis-linux.zip");
+        write_zip_with_method(
+            &zip_path,
+            &[
+                ("rudis-desktop", &new_main, Some(0o100755)),
+                ("rudis-media-worker", &new_worker, Some(0o100755)),
+            ],
+            CompressionMethod::Deflated,
+        );
+
+        let prepared = prepare_linux_update_in(
+            &zip_path,
+            StagedArtifactKind::ZipArchive,
+            "2.0.0",
+            TargetPlatformOs::LinuxX86_64,
+            &current_exe,
+            &cache_dir,
+        )
+        .expect("prepare_linux_update_in should succeed");
+        assert_eq!(prepared.version, "2.0.0");
+        match prepared.payload {
+            PreparedUpdatePayload::Linux { canonical_exe } => {
+                assert_eq!(
+                    canonical_exe,
+                    fs::canonicalize(&current_exe).expect("canonicalize linux exe")
+                );
+            }
+            other => panic!("expected Linux payload, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&current_exe).expect("read swapped linux main"),
+            new_main
+        );
+        assert_eq!(
+            fs::read(&current_worker).expect("read swapped linux worker"),
+            new_worker
+        );
+        assert!(
+            !run_dir.exists(),
+            "consumed linux run-* archive dir should be cleaned up"
+        );
+    }
+
+    // 2. Windows ZIP staging & helper command generation flow.
+    {
+        let install_dir = tmp.path().join("win-install");
+        let cache_dir = tmp.path().join("win-cache");
+        let run_dir = cache_dir.join("updates").join("run-win-1");
+        fs::create_dir_all(&install_dir).expect("create win install dir");
+        fs::create_dir_all(&run_dir).expect("create win run dir");
+
+        let current_exe = install_dir.join("rudis-desktop.exe");
+        fs::write(&current_exe, b"old-win-main").expect("write old win exe");
+
+        let mut new_main = make_pe(PE_MACHINE_AMD64);
+        new_main.extend_from_slice(b"new-win-main-v2");
+        let mut new_worker = make_pe(PE_MACHINE_AMD64);
+        new_worker.extend_from_slice(b"new-win-worker-v2");
+
+        let zip_path = run_dir.join("rudis-windows.zip");
+        write_zip_with_method(
+            &zip_path,
+            &[
+                ("rudis-desktop.exe", &new_main, Some(0o100755)),
+                ("rudis-media-worker.exe", &new_worker, Some(0o100755)),
+            ],
+            CompressionMethod::Deflated,
+        );
+
+        let prepared = prepare_windows_update_in(
+            &zip_path,
+            StagedArtifactKind::ZipArchive,
+            "2.0.0",
+            TargetPlatformOs::WindowsX86_64,
+            &current_exe,
+            &cache_dir,
+        )
+        .expect("prepare_windows_update_in should succeed");
+        assert_eq!(prepared.version, "2.0.0");
+        match prepared.payload {
+            PreparedUpdatePayload::Windows {
+                helper_exe,
+                args,
+                stage_dir,
+                kind,
+            } => {
+                assert_eq!(kind, StagedArtifactKind::ZipArchive);
+                assert_eq!(helper_exe, stage_dir.join("rudis-desktop.exe"));
+                assert_eq!(
+                    fs::read(&helper_exe).expect("read staged win helper"),
+                    new_main
+                );
+                assert_eq!(
+                    fs::read(stage_dir.join("rudis-media-worker.exe"))
+                        .expect("read staged win worker"),
+                    new_worker
+                );
+                assert!(args.iter().any(|a| a == OsStr::new("--apply-update")));
+                assert!(args.iter().any(|a| a == OsStr::new("--wait-stdin")));
+                assert!(args.iter().any(|a| a == OsStr::new("--source-dir")));
+                assert!(args.iter().any(|a| a == OsStr::new("--target-dir")));
+                assert!(args.iter().any(|a| a == OsStr::new("--relaunch")));
+                validate_apply_update_paths(
+                    TargetPlatformOs::WindowsX86_64,
+                    &helper_exe,
+                    &cache_dir,
+                    &stage_dir,
+                    &install_dir,
+                )
+                .expect("staged windows helper paths must pass validation");
+            }
+            other => panic!("expected Windows payload, got {other:?}"),
+        }
+        assert!(
+            !run_dir.exists(),
+            "consumed windows run-* archive dir should be cleaned up"
+        );
+    }
+
+    // 3. macOS .app bundle staging & helper payload generation flow.
+    {
+        let apps_dir = tmp.path().join("macos-apps");
+        let app_bundle = apps_dir.join("Rudis.app");
+        let contents_dir = app_bundle.join("Contents");
+        let macos_dir = contents_dir.join("MacOS");
+        let cache_dir = tmp.path().join("macos-cache");
+        let run_dir = cache_dir.join("updates").join("run-macos-1");
+        fs::create_dir_all(&macos_dir).expect("create existing macos app bundle");
+        fs::create_dir_all(&run_dir).expect("create macos run dir");
+
+        fs::write(contents_dir.join("Info.plist"), b"<plist>old</plist>").expect("write old plist");
+        let current_exe = macos_dir.join("Rudis");
+        fs::write(&current_exe, b"old-macos-main").expect("write old macos main");
+        fs::write(macos_dir.join("rudis-media-worker"), b"old-macos-worker")
+            .expect("write old macos worker");
+
+        let mut new_main = make_macho_thin64_le(MACHO_CPU_TYPE_ARM64);
+        new_main.extend_from_slice(b"new-macos-main-v2");
+        let mut new_worker = make_macho_thin64_le(MACHO_CPU_TYPE_ARM64);
+        new_worker.extend_from_slice(b"new-macos-worker-v2");
+        let new_plist = b"<plist>new-v2</plist>";
+
+        let zip_path = run_dir.join("rudis-macos.zip");
+        write_zip_with_method(
+            &zip_path,
+            &[
+                ("Rudis.app/Contents/Info.plist", new_plist, Some(0o100644)),
+                ("Rudis.app/Contents/MacOS/Rudis", &new_main, Some(0o100755)),
+                (
+                    "Rudis.app/Contents/MacOS/rudis-media-worker",
+                    &new_worker,
+                    Some(0o100755),
+                ),
+            ],
+            CompressionMethod::Deflated,
+        );
+
+        let prepared = prepare_macos_update_in(
+            &zip_path,
+            StagedArtifactKind::ZipArchive,
+            "2.0.0",
+            TargetPlatformOs::MacOsAarch64,
+            &current_exe,
+            &cache_dir,
+        )
+        .expect("prepare_macos_update_in should succeed");
+        assert_eq!(prepared.version, "2.0.0");
+        match prepared.payload {
+            PreparedUpdatePayload::MacOsApp {
+                helper_exe,
+                new_app,
+                app_bundle: returned_bundle,
+            } => {
+                assert_eq!(returned_bundle, app_bundle);
+                assert_eq!(helper_exe, new_app.join("Contents/MacOS/Rudis"));
+                assert_eq!(
+                    fs::read(&helper_exe).expect("read staged macos helper"),
+                    new_main
+                );
+                assert_eq!(
+                    fs::read(new_app.join("Contents/MacOS/rudis-media-worker"))
+                        .expect("read staged macos worker"),
+                    new_worker
+                );
+                assert_eq!(
+                    fs::read(new_app.join("Contents/Info.plist")).expect("read staged plist"),
+                    new_plist
+                );
+            }
+            other => panic!("expected MacOsApp payload, got {other:?}"),
+        }
+        assert!(
+            !run_dir.exists(),
+            "consumed macos run-* archive dir should be cleaned up"
+        );
+    }
+
+    // Confirm current host OS target classification is recognized.
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        TargetPlatformOs::current(),
+        Some(TargetPlatformOs::LinuxX86_64 | TargetPlatformOs::LinuxAarch64)
+    ));
+    #[cfg(target_os = "windows")]
+    assert!(matches!(
+        TargetPlatformOs::current(),
+        Some(TargetPlatformOs::WindowsX86_64 | TargetPlatformOs::WindowsAarch64)
+    ));
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        TargetPlatformOs::current(),
+        Some(TargetPlatformOs::MacOsAarch64 | TargetPlatformOs::MacOsX86_64)
+    ));
 }

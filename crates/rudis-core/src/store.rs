@@ -1247,11 +1247,31 @@ impl AppState {
                 edited_at,
             } => {
                 self.advance_cursor(chat_id, event_seq);
-                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let updated_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
                     && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
                 {
                     msg.body = body;
                     msg.edited_at = Some(edited_at);
+                    if at_chat_head
+                        && msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m.deleted_at.is_none())
+                            .is_some_and(|m| m.id == message_id)
+                    {
+                        msgs.iter().find(|m| m.id == message_id).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(latest_msg) = updated_latest {
+                    let preview = self.format_chat_message_preview(chat_id, &latest_msg);
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.last_message_preview = Some(preview);
+                    }
                 }
                 self.bump_revision();
             }
@@ -1262,13 +1282,38 @@ impl AppState {
                 deleted_at,
             } => {
                 self.advance_cursor(chat_id, event_seq);
-                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
-                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
-                {
-                    msg.body.clear();
-                    msg.attachments.clear();
-                    msg.reactions.clear();
-                    msg.deleted_at = Some(deleted_at);
+                let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let new_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) {
+                    let was_latest_non_deleted = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.deleted_at.is_none())
+                        .is_some_and(|m| m.id == message_id);
+                    if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                        msg.body.clear();
+                        msg.attachments.clear();
+                        msg.reactions.clear();
+                        msg.deleted_at = Some(deleted_at);
+                        if at_chat_head && was_latest_non_deleted {
+                            Some(msgs.iter().rev().find(|m| m.deleted_at.is_none()).cloned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(fallback_msg) = new_latest {
+                    let next_preview = fallback_msg
+                        .as_ref()
+                        .map(|m| self.format_chat_message_preview(chat_id, m));
+                    let next_at = fallback_msg.as_ref().map(|m| m.created_at);
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.last_message_preview = next_preview;
+                        chat.last_message_at = next_at;
+                    }
                 }
                 self.bump_revision();
             }
@@ -1868,6 +1913,51 @@ impl AppState {
         }
     }
 
+    fn format_chat_message_preview(&self, chat_id: Uuid, message: &MessageDto) -> String {
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let is_own = my_id == Some(message.sender_id);
+        let chat_kind = self
+            .chats
+            .get(&chat_id)
+            .map_or(ChatKind::Dm, |chat| chat.kind);
+        let sender_name = if is_own {
+            None
+        } else {
+            self.chat_members
+                .get(&chat_id)
+                .and_then(|members| members.iter().find(|m| m.user_id == message.sender_id))
+                .map(|m| m.display_name.as_str())
+                .or_else(|| {
+                    self.directory_users
+                        .iter()
+                        .find(|u| u.id == message.sender_id)
+                        .map(|u| u.display_name.as_str())
+                })
+        };
+        format_last_message_preview(message, chat_kind, my_id, sender_name)
+    }
+
+    fn is_loaded_at_chat_head(&self, chat_id: Uuid) -> bool {
+        let has_newer = self
+            .has_newer_by_chat
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(false);
+        if has_newer {
+            return false;
+        }
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return false;
+        };
+        if chat.last_msg_seq == 0 {
+            return true;
+        }
+        self.messages_by_chat
+            .get(&chat_id)
+            .and_then(|msgs| msgs.last())
+            .is_some_and(|last| last.seq >= chat.last_msg_seq)
+    }
+
     fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, message: MessageDto) {
         if let Some(seq) = event_seq {
             self.advance_cursor(chat_id, seq);
@@ -1883,25 +1973,7 @@ impl AppState {
         let msg_sender = message.sender_id;
         let my_id = self.me.as_ref().map(|u| u.id);
         let is_own = my_id == Some(msg_sender);
-        let chat_kind = self
-            .chats
-            .get(&chat_id)
-            .map_or(ChatKind::Dm, |chat| chat.kind);
-        let sender_name = if is_own {
-            None
-        } else {
-            self.chat_members
-                .get(&chat_id)
-                .and_then(|members| members.iter().find(|m| m.user_id == msg_sender))
-                .map(|m| m.display_name.as_str())
-                .or_else(|| {
-                    self.directory_users
-                        .iter()
-                        .find(|u| u.id == msg_sender)
-                        .map(|u| u.display_name.as_str())
-                })
-        };
-        let msg_preview = format_last_message_preview(&message, chat_kind, my_id, sender_name);
+        let msg_preview = self.format_chat_message_preview(chat_id, &message);
         let msg_created_at = message.created_at;
 
         let has_newer = self

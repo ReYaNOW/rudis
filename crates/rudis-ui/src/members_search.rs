@@ -557,6 +557,8 @@ impl MembersSearchState {
     ) -> Vec<UiAction> {
         let mut actions = Vec::new();
         if !self.panel_open || panel_rect.w <= 0.0 {
+            self.panel_layout = MembersPanelLayout::default();
+            self.hovered_panel_btn = None;
             return actions;
         }
         let s = safe_scale(scale);
@@ -1109,6 +1111,8 @@ impl MembersSearchState {
         scale: f32,
     ) {
         if !self.panel_open || panel_rect.w <= 0.0 {
+            self.panel_layout = MembersPanelLayout::default();
+            self.hovered_panel_btn = None;
             return;
         }
         let s = safe_scale(scale);

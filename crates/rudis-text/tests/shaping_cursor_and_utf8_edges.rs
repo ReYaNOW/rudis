@@ -472,3 +472,63 @@ fn pixel_stable_integer_baselines_and_layout_determinism() {
         );
     }
 }
+
+#[test]
+fn non_finite_and_non_positive_max_width_normalizes_and_hits_cache() {
+    let mut ts = deterministic_text_system();
+    let style = TextStyle::sans(15.0, palette::TEXT);
+    let text = "Привет мир cache stability test 12345";
+
+    let mut para = Paragraph::new(Wrap::Words);
+    para.push(text, style);
+    assert_eq!(para.laid_width_px(), -1.0);
+
+    // First layout with NaN normalizes cached width to 0.0 instead of storing NaN.
+    let h_nan = para.layout(&mut ts, f32::NAN, 1.0);
+    assert!(h_nan > 0);
+    assert!(para.laid_width_px().is_finite());
+    assert_eq!(para.laid_width_px(), 0.0);
+    assert_layout_invariants(&para, "cache/nan-1");
+
+    let lines_snapshot: Vec<_> = para.lines().to_vec();
+    let lines_ptr = para.lines().as_ptr();
+
+    // Repeated NaN, +/-Inf, -1.0, and 0.0 all normalize to 0.0 and hit the line cache
+    // without clearing or reallocating lines.
+    for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        let h = para.layout(&mut ts, width, 1.0);
+        assert_eq!(h, h_nan, "width={width}: height must match cached layout");
+        assert_eq!(
+            para.laid_width_px(),
+            0.0,
+            "width={width}: cached width_px must stay normalized to 0.0"
+        );
+        assert_eq!(
+            para.lines().len(),
+            lines_snapshot.len(),
+            "width={width}: line count must stay stable"
+        );
+        assert_eq!(
+            para.lines().as_ptr(),
+            lines_ptr,
+            "width={width}: repeated layout must hit width_px cache without clearing lines"
+        );
+    }
+
+    // Fresh paragraph laid out with -1.0 must not collide with the -1.0 uninitialized sentinel.
+    let mut fresh = Paragraph::new(Wrap::Words);
+    fresh.push(text, style);
+    let h_neg_one = fresh.layout(&mut ts, -1.0, 1.0);
+    assert_eq!(h_neg_one, h_nan);
+    assert_eq!(fresh.laid_width_px(), 0.0);
+    assert!(fresh.same_layout(&para));
+
+    // Transitioning from finite positive width to NaN/Inf/-1.0 and back stays deterministic.
+    let h_200 = para.layout(&mut ts, 200.0, 1.0);
+    assert_eq!(para.laid_width_px(), 200.0);
+    assert_eq!(para.layout(&mut ts, f32::NAN, 1.0), h_nan);
+    assert_eq!(para.laid_width_px(), 0.0);
+    assert_eq!(para.layout(&mut ts, 200.0, 1.0), h_200);
+    assert_eq!(para.laid_width_px(), 200.0);
+    assert_layout_invariants(&para, "cache/roundtrip-200");
+}
