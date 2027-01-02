@@ -3867,6 +3867,7 @@ impl CoreWorker {
                 if notify_peer_telemetry {
                     self.maybe_send_peer_telemetry(true);
                 }
+                self.sync_ws_ping_cadence();
                 self.enter_suspend_if_needed();
                 self.publish_snapshot();
             }
@@ -5229,20 +5230,18 @@ async fn ensure_attachment_cached(
     let rel_path = cache.rel_path_for(attachment_id);
     let total_written = download_resumable_cancellable(req, &rel_path).await?;
     if *req.epoch_rx.borrow() != req.session_epoch {
+        let _ = cache
+            .finalize_committed_file_background(attachment_id)
+            .await;
         return Err(DownloadFailure::Cancelled);
     }
     if total_written == 0 {
         let _ = cache.remove_background(attachment_id).await;
     }
-    let touch_cache = cache.clone();
-    let total_bytes = tokio::task::spawn_blocking(move || {
-        let _ = touch_cache.has_cached(attachment_id);
-        touch_cache.total_bytes().unwrap_or(0)
-    })
-    .await
-    .map_err(|err| {
-        DownloadFailure::Error(format!("attachment cache finalize task failed: {err}"))
-    })?;
+    let total_bytes = cache
+        .finalize_committed_file_background(attachment_id)
+        .await
+        .map_err(|err| DownloadFailure::Error(err.to_string()))?;
     Ok((rel_path, Some(total_bytes)))
 }
 
@@ -7279,5 +7278,234 @@ mod tests {
         assert_eq!(stored.user_id, user_id);
         assert_eq!(stored.session_id, rotated_session_id);
         assert_eq!(stored.refresh_token, "refresh-rotated");
+    }
+
+    #[tokio::test]
+    async fn call_start_and_accept_switch_ws_ping_to_active_when_unfocused_or_backgrounded_and_restore_on_leave()
+     {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use rudis_proto::{
+            CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus,
+            StartCallResponse, UserDto, UserKind,
+        };
+        use tokio::net::TcpListener;
+
+        let user_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let start_call_id = Uuid::new_v4();
+        let accept_call_id = Uuid::new_v4();
+
+        let make_response = move |call_id: Uuid| {
+            Json(StartCallResponse {
+                call: CallDto {
+                    id: call_id,
+                    chat_id,
+                    kind: CallKind::Dm,
+                    status: CallStatus::Active,
+                    started_by: user_id,
+                    livekit_room: format!("room-{call_id}"),
+                    started_at: Utc::now(),
+                    activated_at: Some(Utc::now()),
+                    ended_at: None,
+                    end_reason: None,
+                    participants: vec![CallParticipantDto {
+                        user_id,
+                        state: CallParticipantState::Joined,
+                        joined_at: Some(Utc::now()),
+                        muted: false,
+                        deafened: false,
+                        camera_on: false,
+                    }],
+                },
+                livekit_url: "ws://127.0.0.1:7880".to_string(),
+                token: "test-token".to_string(),
+                expires_in_secs: 300,
+            })
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/v1/chats/{chat_id}/calls",
+                post(move || async move { make_response(start_call_id) }),
+            )
+            .route(
+                "/api/v1/calls/{call_id}/accept",
+                post(move |Path(call_id): Path<Uuid>| async move { make_response(call_id) }),
+            )
+            .route(
+                "/api/v1/calls/{call_id}/leave",
+                post(|| async { StatusCode::NO_CONTENT }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind call mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "access-token".to_string(),
+            refresh_token: "refresh-token".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.http = Some(http.clone());
+        worker.state.on_authenticated(
+            server_url,
+            AuthResponse {
+                user: UserDto {
+                    id: user_id,
+                    username: Some("alice".to_string()),
+                    display_name: "Alice".to_string(),
+                    kind: UserKind::Registered,
+                    is_admin: false,
+                    disabled_at: None,
+                    created_at: Utc::now(),
+                    last_seen_at: None,
+                    avatar_hash: None,
+                },
+                tokens: AuthTokensDto {
+                    access_token: "access-token".to_string(),
+                    refresh_token: "refresh-token".to_string(),
+                    expires_in_secs: 900,
+                    session_id: Uuid::new_v4(),
+                },
+            },
+            worker.secret_store.as_ref(),
+            Arc::clone(&worker.storage),
+        );
+        worker.spawn_ws_sync(http);
+
+        // Case 1: window unfocused -> WS ping is background (30s), StartCall switches it to active
+        // (10s), and LeaveCall restores it to background (30s).
+        worker
+            .handle_command(CoreCommand::SetWindowFocused(false), &mut shutdown_rx)
+            .await;
+        assert!(
+            !worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "unfocused idle state must use background 30s WS ping"
+        );
+
+        worker
+            .handle_command(
+                CoreCommand::StartCall {
+                    chat_id,
+                    with_video: false,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert!(
+            worker.state.active_call.is_some(),
+            "StartCall must activate active_call"
+        );
+        assert!(
+            worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "StartCall while unfocused must switch WS ping to active 10s"
+        );
+
+        worker
+            .handle_command(CoreCommand::LeaveCall, &mut shutdown_rx)
+            .await;
+        assert!(worker.state.active_call.is_none());
+        assert!(
+            !worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "LeaveCall while unfocused must restore WS ping to background 30s"
+        );
+
+        // Case 2: app backgrounded with incoming call (so WS stays alive) -> WS ping is background
+        // (30s), AcceptCall switches it to active (10s), and LeaveCall restores background (30s)
+        // when returning to unfocused foreground.
+        worker.state.incoming_call = Some(crate::ui_contract::IncomingCallState {
+            call_id: accept_call_id,
+            chat_id,
+            caller_id: peer_id,
+            caller_name: "Bob".to_string(),
+            with_video: false,
+            received_at: Utc::now(),
+        });
+        worker
+            .handle_command(CoreCommand::SetAppForeground(false), &mut shutdown_rx)
+            .await;
+        assert!(
+            worker.ws_handle.is_some(),
+            "incoming call must keep WS alive while app is in background"
+        );
+        assert!(
+            !worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "backgrounded incoming-call state before accept must use 30s WS ping"
+        );
+
+        worker
+            .handle_command(
+                CoreCommand::AcceptCall {
+                    call_id: accept_call_id,
+                    with_video: false,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert!(
+            worker.state.active_call.is_some(),
+            "AcceptCall must activate active_call"
+        );
+        assert!(
+            worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "AcceptCall while app_in_background must switch WS ping to active 10s"
+        );
+
+        // Bring app back to unfocused foreground and leave the call -> must restore 30s cadence.
+        worker
+            .handle_command(CoreCommand::SetAppForeground(true), &mut shutdown_rx)
+            .await;
+        worker
+            .handle_command(CoreCommand::LeaveCall, &mut shutdown_rx)
+            .await;
+        assert!(worker.state.active_call.is_none());
+        assert!(
+            !worker
+                .ws_handle
+                .as_ref()
+                .expect("ws_handle present")
+                .is_ping_interval_active(),
+            "LeaveCall after AcceptCall must restore WS ping to background 30s"
+        );
+
+        if let Some(ws) = worker.ws_handle.take() {
+            ws.stop();
+        }
+        server_task.abort();
     }
 }

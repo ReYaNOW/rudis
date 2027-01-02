@@ -416,6 +416,57 @@ impl AttachmentCache {
         .map_err(|err| StorageError::Io(format!("attachment cache commit task failed: {err}")))?
     }
 
+    /// Finalizes a file already committed directly into the scoped cache path (for example by
+    /// resumable download): removes it and fails if the cache has been cleared, drops empty files,
+    /// updates LRU access tracking, enforces the cache byte budget, and returns the updated cache
+    /// byte total.
+    pub fn finalize_committed_file(&self, attachment_id: Uuid) -> Result<u64, StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            if let Ok(mut map) = self.last_access.lock() {
+                map.remove(&rel_path);
+            }
+            let _ = self.storage.delete_file(&rel_path);
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        let is_empty = if let Some(abs_path) = self.storage.resolve_path(&rel_path) {
+            std::fs::metadata(&abs_path)
+                .ok()
+                .is_some_and(|meta| meta.len() == 0)
+        } else {
+            self.storage
+                .read_file(&rel_path)
+                .ok()
+                .flatten()
+                .is_some_and(|bytes| bytes.is_empty())
+        };
+        if is_empty {
+            if let Ok(mut map) = self.last_access.lock() {
+                map.remove(&rel_path);
+            }
+            let _ = self.storage.delete_file(&rel_path);
+            return Ok(self.total_bytes().unwrap_or(0));
+        }
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(self.total_bytes().unwrap_or(0))
+    }
+
+    /// Finalizes a file already committed directly into the scoped cache path on a blocking thread
+    /// off the async worker.
+    pub async fn finalize_committed_file_background(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<u64, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.finalize_committed_file(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment cache finalize task failed: {err}"))
+            })?
+    }
+
     /// Clears the scoped disk cache on a blocking thread off the async worker.
     pub async fn clear_background(&self) -> Result<(), StorageError> {
         let cache = self.clone();

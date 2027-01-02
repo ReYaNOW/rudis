@@ -1523,3 +1523,182 @@ async fn test_clear_contents_keeps_cache_usable_until_logout_clear() {
         "clear_contents must not reset cleared flag after logout clear()"
     );
 }
+
+struct DiskPartStorageAdapter {
+    storage: Arc<DiskCountingStorage>,
+    inner: rudis_core::MemoryPartFileStorage,
+}
+
+impl std::fmt::Debug for DiskPartStorageAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskPartStorageAdapter").finish()
+    }
+}
+
+impl DiskPartStorageAdapter {
+    fn new(storage: Arc<DiskCountingStorage>) -> Self {
+        Self {
+            storage,
+            inner: rudis_core::MemoryPartFileStorage::new(),
+        }
+    }
+}
+
+impl rudis_core::PartFileStorage for DiskPartStorageAdapter {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        rudis_core::PartFileStorage::file_len(&self.inner, key)
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        rudis_core::PartFileStorage::append_chunk(&self.inner, key, chunk)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        rudis_core::PartFileStorage::truncate(&self.inner, key, len)
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        rudis_core::PartFileStorage::read_chunk(&self.inner, key, offset, buf)
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut offset = 0u64;
+        loop {
+            let n = rudis_core::PartFileStorage::read_chunk(&self.inner, key, offset, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            offset = offset.saturating_add(n as u64);
+        }
+        rudis_core::PartFileStorage::commit_atomic(&self.inner, key, dest_rel_path)?;
+        self.storage.write_file(dest_rel_path, &bytes)
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        rudis_core::PartFileStorage::delete_part(&self.inner, key)
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        rudis_core::PartFileStorage::read_meta(&self.inner, key)
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        rudis_core::PartFileStorage::write_meta(&self.inner, key, bytes)
+    }
+}
+
+#[tokio::test]
+async fn test_finalize_committed_file_evicts_over_budget_after_resumable_download() {
+    let state = HarnessState::new();
+    let att_old = Uuid::new_v4();
+    let att_new = Uuid::new_v4();
+    state
+        .attachments
+        .lock()
+        .unwrap()
+        .insert(att_new, vec![0xABu8; 600]);
+    let server_url = spawn_harness(state.clone()).await;
+
+    let storage = Arc::new(DiskCountingStorage::new("k-i1-r1-evict"));
+    let cache = AttachmentCache::with_budget_bytes(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        &server_url,
+        state.user_id,
+        1000,
+    );
+    cache
+        .put(att_old, &vec![0x11u8; 600])
+        .expect("seed oldest cached attachment");
+    assert_eq!(cache.total_bytes().expect("initial total"), 600);
+
+    let http = rudis_core::HttpClient::new(&server_url).expect("http client");
+    http.set_tokens(Some(rudis_core::SessionTokens {
+        access_token: "test-access".to_string(),
+        refresh_token: "test-refresh".to_string(),
+        session_id: Uuid::new_v4(),
+        expires_in_secs: 900,
+    }))
+    .await;
+
+    let rel_path = cache.rel_path_for(att_new);
+    let part_key = att_new.to_string();
+    let part_storage = DiskPartStorageAdapter::new(Arc::clone(&storage));
+    let spec = rudis_core::ResumableDownloadSpec {
+        attachment_id: att_new,
+        part_key: &part_key,
+        dest_rel_path: &rel_path,
+        expected_sha256: None,
+        if_range_etag: None,
+        max_allowed_bytes: 1024 * 1024,
+    };
+    let outcome = http
+        .download_attachment_resumable(&spec, &part_storage, |_, _| {})
+        .await
+        .expect("resumable download succeeds");
+    assert_eq!(outcome.total_bytes, 600);
+
+    let total_after = cache
+        .finalize_committed_file_background(att_new)
+        .await
+        .expect("finalize committed file");
+    assert_eq!(
+        total_after, 600,
+        "LRU eviction must keep cache within max_bytes budget after resumable download"
+    );
+    assert!(
+        !cache.has_cached(att_old),
+        "oldest entry must be evicted once resumable download exceeds budget"
+    );
+    assert!(
+        cache.has_cached(att_new),
+        "newly downloaded entry must remain cached"
+    );
+}
+
+#[tokio::test]
+async fn test_finalize_committed_file_deletes_file_when_cache_cleared() {
+    let storage = Arc::new(DiskCountingStorage::new("k-i1-r1-cleared"));
+    let user_id = Uuid::new_v4();
+    let cache = AttachmentCache::with_budget_bytes(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        "https://example.invalid",
+        user_id,
+        1024 * 1024,
+    );
+    let att_id = Uuid::new_v4();
+    let rel_path = cache.rel_path_for(att_id);
+    let abs_path = storage.abs(&rel_path);
+
+    // Clear the cache (simulating logout/session revoke), then simulate a racing commit writing
+    // directly to rel_path before finalize runs.
+    cache.clear().expect("clear cache");
+    storage
+        .write_file(&rel_path, &[0xCDu8; 256])
+        .expect("simulate racing committed file");
+    assert!(
+        abs_path.is_file(),
+        "precondition: racing file exists on disk"
+    );
+
+    let err = cache
+        .finalize_committed_file_background(att_id)
+        .await
+        .expect_err("finalize must fail when cache is cleared");
+    assert!(
+        err.to_string().contains("cleared"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !abs_path.exists(),
+        "finalize must delete racing committed file when cache is cleared"
+    );
+    assert_eq!(
+        cache
+            .total_bytes()
+            .expect("total_bytes after cleared finalize"),
+        0
+    );
+}

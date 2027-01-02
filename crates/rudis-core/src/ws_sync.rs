@@ -227,6 +227,11 @@ impl WsSyncHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_ping_interval_active(&self) -> bool {
+        self.controls.ping_active.load(Ordering::SeqCst)
+    }
+
     /// Sets the message page limit used by background REST resync (`50` on Normal, `20` on Survival).
     pub fn set_resync_limit(&self, limit: u32) {
         self.controls
