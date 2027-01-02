@@ -894,6 +894,7 @@ async fn test_decode_image_downscales_over_1600px_and_gif_fallback() {
     // 1. 4000x3000 PNG downscales to 1600x1200 in RAM, while original stays in AttachmentCache.
     rt.send_command(CoreCommand::RequestImagePreview {
         attachment_id: png_id,
+        user_initiated: false,
     });
     let snap = wait_snapshot(&rt, Duration::from_secs(15), |s| {
         matches!(
@@ -927,6 +928,7 @@ async fn test_decode_image_downscales_over_1600px_and_gif_fallback() {
     // 2. Oversized multi-frame GIF falls back to 1st frame instead of blank Ready.
     rt.send_command(CoreCommand::RequestImagePreview {
         attachment_id: gif_id,
+        user_initiated: false,
     });
     let snap_gif = wait_snapshot(&rt, Duration::from_secs(15), |s| {
         matches!(
@@ -974,6 +976,7 @@ async fn test_decode_image_downscales_over_1600px_and_gif_fallback() {
     .await;
     tiny_rt.send_command(CoreCommand::RequestImagePreview {
         attachment_id: gif_id,
+        user_initiated: false,
     });
     let snap_fail = wait_snapshot(&tiny_rt, Duration::from_secs(10), |s| {
         matches!(
@@ -1086,9 +1089,11 @@ async fn test_trim_memory_moderate_and_critical_preserves_pinned() {
 
     rt.send_command(CoreCommand::RequestImagePreview {
         attachment_id: png_a,
+        user_initiated: false,
     });
     rt.send_command(CoreCommand::RequestImagePreview {
         attachment_id: png_b,
+        user_initiated: false,
     });
     wait_snapshot(&rt, Duration::from_secs(5), |s| {
         s.decoded_images.contains_key(&png_a) && s.decoded_images.contains_key(&png_b)

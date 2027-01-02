@@ -898,6 +898,7 @@ impl MobileHarnessClient {
         let avatar_hash = self.server.avatar_hash().to_owned();
         self.send(CoreCommand::RequestImagePreview {
             attachment_id: PHOTO_ATTACHMENT_ID,
+            user_initiated: false,
         })?;
         self.send(CoreCommand::RequestUserAvatar {
             user_id: OLEG_USER_ID,

@@ -737,29 +737,115 @@ impl CoreWorker {
 
             let (actual_hash, bytes_res) = match cached {
                 Some(bytes) => (requested_hash.clone(), Ok(bytes)),
-                None => match http.download_avatar(user_id).await {
-                    Ok(bytes) => {
-                        let computed_hash = sha256_hex(&bytes);
-                        if is_valid_avatar_hash(&computed_hash) {
-                            if let Some(cache) = attachment_cache {
-                                let _ = cache
-                                    .put_avatar_background(
-                                        user_id,
-                                        computed_hash.clone(),
-                                        bytes.clone(),
-                                    )
-                                    .await;
+                None => {
+                    let stored_meta = if let Some(cache) = attachment_cache.clone() {
+                        tokio::task::spawn_blocking(move || cache.get_avatar_etag(user_id))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let if_none_match = stored_meta.as_ref().map(|(etag, _)| etag.as_str());
+                    match http
+                        .download_avatar_conditional(user_id, if_none_match)
+                        .await
+                    {
+                        Ok(crate::http_client::AvatarFetchOutcome::NotModified) => {
+                            let reused = if let Some((cache, (_, cached_hash))) =
+                                attachment_cache.clone().zip(stored_meta)
+                            {
+                                let hash_clone = cached_hash.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    cache.get_avatar(user_id, &hash_clone)
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten()
+                                .map(|bytes| (cached_hash, bytes))
+                            } else {
+                                None
+                            };
+                            if let Some((cached_hash, bytes)) = reused {
+                                (cached_hash, Ok(bytes))
+                            } else {
+                                // Disk entry missing despite 304; refetch unconditionally.
+                                match http.download_avatar_conditional(user_id, None).await {
+                                    Ok(crate::http_client::AvatarFetchOutcome::Downloaded {
+                                        bytes,
+                                        etag,
+                                    }) => {
+                                        let computed_hash = sha256_hex(&bytes);
+                                        if is_valid_avatar_hash(&computed_hash) {
+                                            if let Some(cache) = attachment_cache {
+                                                let _ = cache
+                                                    .put_avatar_background(
+                                                        user_id,
+                                                        computed_hash.clone(),
+                                                        bytes.clone(),
+                                                    )
+                                                    .await;
+                                                if let Some(etag) = etag {
+                                                    let _ = cache
+                                                        .put_avatar_etag_background(
+                                                            user_id,
+                                                            etag,
+                                                            computed_hash.clone(),
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                            (computed_hash, Ok(bytes))
+                                        } else {
+                                            (
+                                                String::new(),
+                                                Err("computed avatar hash is invalid".to_string()),
+                                            )
+                                        }
+                                    }
+                                    Ok(crate::http_client::AvatarFetchOutcome::NotModified) => (
+                                        String::new(),
+                                        Err("unexpected 304 on unconditional avatar fetch"
+                                            .to_string()),
+                                    ),
+                                    Err(err) => (String::new(), Err(err.to_string())),
+                                }
                             }
-                            (computed_hash, Ok(bytes))
-                        } else {
-                            (
-                                String::new(),
-                                Err("computed avatar hash is invalid".to_string()),
-                            )
                         }
+                        Ok(crate::http_client::AvatarFetchOutcome::Downloaded { bytes, etag }) => {
+                            let computed_hash = sha256_hex(&bytes);
+                            if is_valid_avatar_hash(&computed_hash) {
+                                if let Some(cache) = attachment_cache {
+                                    let _ = cache
+                                        .put_avatar_background(
+                                            user_id,
+                                            computed_hash.clone(),
+                                            bytes.clone(),
+                                        )
+                                        .await;
+                                    if let Some(etag) = etag {
+                                        let _ = cache
+                                            .put_avatar_etag_background(
+                                                user_id,
+                                                etag,
+                                                computed_hash.clone(),
+                                            )
+                                            .await;
+                                    }
+                                }
+                                (computed_hash, Ok(bytes))
+                            } else {
+                                (
+                                    String::new(),
+                                    Err("computed avatar hash is invalid".to_string()),
+                                )
+                            }
+                        }
+                        Err(err) => (String::new(), Err(err.to_string())),
                     }
-                    Err(err) => (String::new(), Err(err.to_string())),
-                },
+                }
             };
 
             let result = match bytes_res {
@@ -1244,6 +1330,7 @@ mod tests {
             telemetry_retry_base_delay: Arc::new(Mutex::new(
                 crate::telemetry::DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
             )),
+            effective_network_mode: Arc::new(Mutex::new(rudis_proto::EffectiveNetworkMode::Normal)),
             meta_notify_rx,
             startup_stored_session: Ok(None),
         };

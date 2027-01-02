@@ -588,6 +588,76 @@ impl AttachmentCache {
             .map_err(|err| StorageError::Io(format!("avatar cache task failed: {err}")))?
     }
 
+    /// Returns the relative file path for a user's persisted avatar ETag metadata.
+    #[must_use]
+    pub fn avatar_etag_rel_path_for(&self, user_id: Uuid) -> String {
+        format!("{}/avatars/{user_id}.etag", self.scope_dir)
+    }
+
+    /// Reads the persisted `(etag, avatar_hash)` pair for `user_id`, if present.
+    pub fn get_avatar_etag(&self, user_id: Uuid) -> Result<Option<(String, String)>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let rel_path = self.avatar_etag_rel_path_for(user_id);
+        let Some(bytes) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        let mut lines = text.lines();
+        let Some(etag) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(hash) = lines
+            .next()
+            .map(str::trim)
+            .filter(|s| is_valid_avatar_hash(s))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((etag.to_string(), hash.to_string())))
+    }
+
+    /// Persists the `(etag, avatar_hash)` pair for `user_id` via [`StateStorage`].
+    pub fn put_avatar_etag(
+        &self,
+        user_id: Uuid,
+        etag: &str,
+        avatar_hash: &str,
+    ) -> Result<(), StorageError> {
+        if etag.trim().is_empty() || !is_valid_avatar_hash(avatar_hash) {
+            return Ok(());
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        let rel_path = self.avatar_etag_rel_path_for(user_id);
+        let content = format!("{}\n{}", etag.trim(), avatar_hash.to_ascii_lowercase());
+        self.storage.write_file(&rel_path, content.as_bytes())
+    }
+
+    /// Persists avatar ETag metadata on a blocking thread off the async worker.
+    pub async fn put_avatar_etag_background(
+        &self,
+        user_id: Uuid,
+        etag: String,
+        avatar_hash: String,
+    ) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put_avatar_etag(user_id, &etag, &avatar_hash))
+            .await
+            .map_err(|err| StorageError::Io(format!("avatar etag cache task failed: {err}")))?
+    }
+
+    /// Returns a reference to the backing [`StateStorage`].
+    #[must_use]
+    pub fn storage(&self) -> &dyn StateStorage {
+        self.storage.as_ref()
+    }
+
     /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
     pub fn clear(&self) -> Result<(), StorageError> {
         self.cleared.store(true, Ordering::Release);
@@ -740,6 +810,19 @@ impl DecodedImageLru {
     }
 
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_degraded(attachment_id, image, false)
+    }
+
+    fn insert_degraded(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_degraded(attachment_id, image, true)
+    }
+
+    fn insert_with_degraded(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+        force_degraded: bool,
+    ) -> bool {
         let (image, degraded) = if image.approx_bytes() > self.max_bytes {
             if image.is_animated() {
                 let first_only = Arc::new(static_first_frame(&image));
@@ -751,7 +834,7 @@ impl DecodedImageLru {
                 return false;
             }
         } else {
-            (image, false)
+            (image, force_degraded)
         };
         let size = image.approx_bytes();
         if let Some(prev) = self.entries.remove(&attachment_id) {
@@ -1183,6 +1266,9 @@ impl AppState {
         self.has_older_by_chat.clear();
         self.has_newer_by_chat.clear();
         self.outbox.clear();
+        if let Some(cache) = self.attachment_cache.as_ref() {
+            crate::outbox::DiskOutbox::clear_storage(cache.storage());
+        }
         self.pending_uploads.clear();
         self.search_results.clear();
         self.around_seq = None;
@@ -1491,6 +1577,20 @@ impl AppState {
     /// Returns `false` if the image exceeds the configured byte budget and was not stored.
     pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
         let inserted = self.decoded_images.insert(attachment_id, image);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    /// Inserts a static first-frame preview into the decoded image LRU marked as `degraded`,
+    /// so UI can render frame 0 immediately while Phase 2 full animation decoding finishes.
+    pub fn cache_decoded_image_degraded(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+    ) -> bool {
+        let inserted = self.decoded_images.insert_degraded(attachment_id, image);
         if inserted {
             self.bump_revision();
         }

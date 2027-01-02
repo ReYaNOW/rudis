@@ -806,6 +806,7 @@ async fn e2e_auth_chats_messages_media_and_calls(pool: PgPool) {
 
     bob.send(CoreCommand::RequestImagePreview {
         attachment_id: attachment.id,
+        user_initiated: false,
     });
     let preview_snap = bob
         .wait_for("bob decoded image preview", |s| {

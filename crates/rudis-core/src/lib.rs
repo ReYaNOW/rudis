@@ -4,6 +4,7 @@ pub mod call_fsm;
 pub mod diagnostics;
 pub mod format;
 pub mod http_client;
+pub mod outbox;
 pub mod picker_cache;
 pub mod runtime;
 pub mod store;
@@ -56,7 +57,11 @@ pub use http_client::{
     AvatarFetchOutcome, HttpClient, HttpError, ProbeMeasurement, ResumableDownloadOutcome,
     ResumableDownloadSpec, ResumableUploadSpec, SessionTokens, TokenRefreshHook,
 };
-pub use runtime::{CoreRuntime, CoreRuntimeConfig};
+pub use outbox::{
+    DiskOutbox, DiskOutboxEntry, DiskOutboxStatus, OUTBOX_ATTACHMENT_EXPIRED_MESSAGE,
+    OUTBOX_BACKOFF_SECS, OUTBOX_STORAGE_PATH, classify_outbox_error, outbox_backoff_delay,
+};
+pub use runtime::{CoreRuntime, CoreRuntimeConfig, IMAGE_PREVIEW_RETRY_DELAYS};
 pub use store::{
     AppState, AttachmentCache, AvatarImageCache, DEFAULT_ATTACHMENT_CACHE_BYTES, GifPreviewCache,
     MAX_AVATAR_IMAGE_BYTES, MAX_AVATAR_IMAGE_COUNT, MAX_DECODED_IMAGE_BYTES,

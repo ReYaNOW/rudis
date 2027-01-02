@@ -1215,6 +1215,7 @@ impl ChatFeedState {
                     self.pending_commands
                         .push(CoreCommand::RequestImagePreview {
                             attachment_id: att_id,
+                            user_initiated: false,
                         });
                 }
                 Some(decoded) => {
@@ -1229,6 +1230,7 @@ impl ChatFeedState {
                         self.pending_commands
                             .push(CoreCommand::RequestImagePreview {
                                 attachment_id: att_id,
+                                user_initiated: false,
                             });
                     }
                 }
@@ -2057,6 +2059,7 @@ impl ChatFeedState {
                             if !snapshot.decoded_images.contains_key(att_id) {
                                 actions.push(UiAction::Core(CoreCommand::RequestImagePreview {
                                     attachment_id: *att_id,
+                                    user_initiated: true,
                                 }));
                             }
                             return (actions, outcome);

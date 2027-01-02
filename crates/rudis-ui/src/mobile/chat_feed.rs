@@ -577,6 +577,7 @@ pub(super) fn render_feed_overlays(
                 } else {
                     out.commands.push(CoreCommand::RequestImagePreview {
                         attachment_id: att.id,
+                        user_initiated: false,
                     });
                 }
                 out.hits.push((

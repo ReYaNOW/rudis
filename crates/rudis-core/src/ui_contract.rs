@@ -689,6 +689,7 @@ pub enum CoreCommand {
     },
     RequestImagePreview {
         attachment_id: Uuid,
+        user_initiated: bool,
     },
     RequestLinkPreviews {
         urls: Vec<String>,
