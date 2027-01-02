@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 
 use rudis_core::{
     BoxFuture, DeviceId, FrameSink, JoinParams, MAX_PEER_VOLUME, MIN_PEER_VOLUME, MediaDevice,
-    MediaEngine, MediaEngineError, MediaEvent, UiVideoFrame, UiWaker, VideoColorSpace, VideoSlot,
-    VoiceMode, YuvI420Frame, sanitize_audio_gain,
+    MediaEngine, MediaEngineError, MediaEvent, RemoteVideoQuality, TileScreenSubscription,
+    UiVideoFrame, UiWaker, VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame,
+    sanitize_audio_gain,
 };
 use rudis_denoise::{
     FE_SLOT, GateEnvelopeTarget, GateMode, NoiseSuppressionMode, PeakLimiter, SmoothGateEnvelope,
     TARGET_SAMPLE_RATE, VoiceGate, VoiceNoiseSuppressor, fast_enhancer_available, soft_clip,
 };
-use tokio::sync::{broadcast, oneshot};
+use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
+use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
 use crate::protocol::{
-    AndroidRoomEvent, AudioFocusState, MAX_AUDIO_FRAMES, ProtocolError, parse_participant_uuid,
-    validate_audio_buffer, validate_rgba_frame_buffer, validate_yuv_i420_frame_buffer,
+    AudioFocusState, MAX_AUDIO_FRAMES, ProtocolError, validate_audio_buffer,
+    validate_rgba_frame_buffer, validate_yuv_i420_frame_buffer,
 };
 
 /// Canonical front camera device identifier.
@@ -76,6 +78,8 @@ pub struct JoinRoomCommand {
     pub mic_muted: bool,
     pub deafened: bool,
     pub desired_webrtc_ns: bool,
+    pub effective_mode: EffectiveNetworkMode,
+    pub probe_pending: bool,
     pub playout_volumes: PlayoutVolumes,
 }
 
@@ -117,6 +121,36 @@ pub trait CallMediaBridge: Send + Sync + 'static {
         volumes: &PlayoutVolumes,
     ) -> Result<(), MediaEngineError>;
     fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError>;
+    fn set_network_profile(
+        &self,
+        _call_session_id: u64,
+        _mode: EffectiveNetworkMode,
+        _transport: NetworkTransportClass,
+        _probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_remote_track_subscription(
+        &self,
+        _call_session_id: u64,
+        _user_id: Uuid,
+        _track_sid: &str,
+        _subscribed: bool,
+        _quality: Option<RemoteVideoQuality>,
+        _disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn publish_data(
+        &self,
+        _call_session_id: u64,
+        _topic: &str,
+        _payload: &[u8],
+        _reliable: bool,
+        _destination_identities: &[Uuid],
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
 }
 
 fn voice_mode_to_gate_mode(mode: VoiceMode) -> GateMode {
@@ -712,9 +746,12 @@ pub struct AndroidMediaEngine {
     audio_pipeline: Arc<AudioPipelineState>,
     next_session_id: AtomicU64,
     call_session_id: AtomicU64,
+    tile_sub_active: AtomicBool,
+    tile_sub_watch_tx: watch::Sender<bool>,
     events_tx: broadcast::Sender<MediaEvent>,
     state: Mutex<MediaEngineState>,
     video_slots: Mutex<HashMap<VideoSlot, VideoSlotState>>,
+    lowbw: Mutex<media_lowbw::LowBwDataState>,
 }
 
 impl AndroidMediaEngine {
@@ -725,16 +762,38 @@ impl AndroidMediaEngine {
         audio_pipeline: Arc<AudioPipelineState>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(128);
+        let (tile_sub_watch_tx, _) = watch::channel(false);
         Self {
             bridge,
             waker,
             audio_pipeline,
             next_session_id: AtomicU64::new(1),
             call_session_id: AtomicU64::new(0),
+            tile_sub_active: AtomicBool::new(false),
+            tile_sub_watch_tx,
             events_tx,
             state: Mutex::new(MediaEngineState::new()),
             video_slots: Mutex::new(HashMap::new()),
+            lowbw: Mutex::new(media_lowbw::LowBwDataState::new()),
         }
+    }
+
+    /// Subscribes to tile-screen subscription active/inactive transitions.
+    #[must_use]
+    pub(crate) fn subscribe_tile_sub_active(&self) -> watch::Receiver<bool> {
+        self.tile_sub_watch_tx.subscribe()
+    }
+
+    pub(super) fn set_tile_sub_active(&self, active: bool) {
+        self.tile_sub_active.store(active, Ordering::Release);
+        self.tile_sub_watch_tx.send_if_modified(|current| {
+            if *current == active {
+                false
+            } else {
+                *current = active;
+                true
+            }
+        });
     }
 
     #[must_use]
@@ -806,162 +865,6 @@ impl AndroidMediaEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&VideoSlot::LocalPreview);
-        true
-    }
-
-    /// Handles a room event callback from Kotlin `LiveKitBridge`, dropping stale sessions.
-    pub fn on_room_event(&self, call_session_id: u64, event: AndroidRoomEvent) -> bool {
-        if !self.is_active_session(call_session_id) {
-            return false;
-        }
-
-        match event {
-            AndroidRoomEvent::Connected | AndroidRoomEvent::Reconnected => {
-                let volumes = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
-                        return false;
-                    }
-                    st.room_state = RoomConnectionState::Connected;
-                    st.playout_volumes()
-                };
-                if !self.is_active_session(call_session_id) {
-                    return false;
-                }
-                let _ = self.bridge.set_playout_volumes(call_session_id, &volumes);
-                return self.emit_event_for_session(call_session_id, MediaEvent::Connected);
-            }
-            AndroidRoomEvent::Reconnecting => {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
-                        return false;
-                    }
-                    st.room_state = RoomConnectionState::Reconnecting;
-                }
-                return self.emit_event_for_session(call_session_id, MediaEvent::Reconnecting);
-            }
-            AndroidRoomEvent::Disconnected {
-                reason,
-                is_local_leave,
-            } => {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
-                        return false;
-                    }
-                    st.room_state = RoomConnectionState::Disconnected;
-                }
-                let final_reason = if is_local_leave {
-                    "local_leave".to_string()
-                } else if reason.trim().is_empty() {
-                    "disconnected".to_string()
-                } else {
-                    reason
-                };
-                return self.emit_event_for_session(
-                    call_session_id,
-                    MediaEvent::Disconnected {
-                        reason: final_reason,
-                    },
-                );
-            }
-            AndroidRoomEvent::ActiveSpeakersChanged { identities } => {
-                let next_speakers: HashSet<Uuid> = identities
-                    .iter()
-                    .filter_map(|id| parse_participant_uuid(id).ok())
-                    .collect();
-                let deltas = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.call_session_id.load(Ordering::Acquire) != call_session_id {
-                        return false;
-                    }
-                    let mut changes = Vec::new();
-                    for &uid in next_speakers.difference(&st.active_speakers) {
-                        changes.push((uid, true));
-                    }
-                    for &uid in st.active_speakers.difference(&next_speakers) {
-                        changes.push((uid, false));
-                    }
-                    st.active_speakers = next_speakers;
-                    changes
-                };
-                for (user_id, speaking) in deltas {
-                    if !self.emit_event_for_session(
-                        call_session_id,
-                        MediaEvent::SpeakingChanged { user_id, speaking },
-                    ) {
-                        return false;
-                    }
-                }
-            }
-            AndroidRoomEvent::RemoteScreenShareChanged {
-                identity,
-                active,
-                width,
-                height,
-                fps,
-            } => {
-                if let Ok(user_id) = parse_participant_uuid(&identity) {
-                    return self.emit_event_for_session(
-                        call_session_id,
-                        MediaEvent::RemoteScreenShareChanged {
-                            user_id,
-                            active,
-                            width,
-                            height,
-                            fps,
-                        },
-                    );
-                }
-            }
-            AndroidRoomEvent::RemoteScreenAudioChanged { identity, active } => {
-                if let Ok(user_id) = parse_participant_uuid(&identity) {
-                    return self.emit_event_for_session(
-                        call_session_id,
-                        MediaEvent::RemoteScreenAudioChanged { user_id, active },
-                    );
-                }
-            }
-            AndroidRoomEvent::ConnectionQualityChanged {
-                rtt_ms,
-                jitter_ms,
-                loss_pct,
-                transport,
-            } => {
-                return self.emit_event_for_session(
-                    call_session_id,
-                    MediaEvent::ConnectionQualityChanged {
-                        rtt_ms,
-                        jitter_ms,
-                        loss_pct,
-                        transport,
-                        screen_codec: None,
-                        screen_hw_encoder: None,
-                        screen_bitrate_kbps: None,
-                        available_incoming_bitrate_kbps: None,
-                    },
-                );
-            }
-            AndroidRoomEvent::TrackSubscribed { identity } => {
-                if parse_participant_uuid(&identity).is_ok() {
-                    let volumes = {
-                        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if self.call_session_id.load(Ordering::Acquire) != call_session_id {
-                            return false;
-                        }
-                        st.playout_volumes()
-                    };
-                    if !self.is_active_session(call_session_id) {
-                        return false;
-                    }
-                    let _ = self.bridge.set_playout_volumes(call_session_id, &volumes);
-                }
-            }
-            AndroidRoomEvent::Error { message } => {
-                return self.emit_event_for_session(call_session_id, MediaEvent::Error(message));
-            }
-        }
         true
     }
 
@@ -1197,11 +1100,17 @@ impl MediaEngine for AndroidMediaEngine {
                     mic_muted: st.mic_muted || st.deafened,
                     deafened: st.deafened,
                     desired_webrtc_ns: self.audio_pipeline.desired_webrtc_ns(),
+                    effective_mode: params.effective_mode,
+                    probe_pending: params.probe_pending,
                     playout_volumes: st.playout_volumes(),
                 }
             };
 
             self.call_session_id.store(sid, Ordering::Release);
+            {
+                self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+                self.set_tile_sub_active(false);
+            }
             self.video_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1288,6 +1197,10 @@ impl MediaEngine for AndroidMediaEngine {
             }
 
             self.audio_pipeline.set_active_session(0);
+            {
+                self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+                self.set_tile_sub_active(false);
+            }
             self.video_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1452,6 +1365,49 @@ impl MediaEngine for AndroidMediaEngine {
         Ok(())
     }
 
+    fn set_network_profile(
+        &self,
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.set_network_profile_impl(mode, transport, probe_pending)
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.set_remote_track_subscription_impl(
+            user_id,
+            track_sid,
+            subscribed,
+            quality,
+            disable_fec,
+        )
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        self.set_tile_screen_subscription_impl(sub)
+    }
+
+    fn send_room_data(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        reliable: bool,
+        destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        self.send_room_data_impl(topic, payload, reliable, destination_identities)
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
         self.events_tx.subscribe()
     }
@@ -1467,7 +1423,7 @@ impl MediaEngine for AndroidMediaEngine {
 }
 
 #[path = "media_lowbw.rs"]
-mod media_lowbw;
+pub(crate) mod media_lowbw;
 
 #[cfg(test)]
 #[path = "media_tests.rs"]

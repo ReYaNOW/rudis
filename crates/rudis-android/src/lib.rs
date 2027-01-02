@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rudis_core::{
     AuthPhase, CoreCommand, CoreRuntime, CoreRuntimeConfig, MemoryTrimLevel, NotificationSink,
@@ -196,6 +197,7 @@ impl RudisCoreHost {
             observer_shutdown_rx,
             bridges.shell,
             Arc::clone(&session_epoch),
+            Arc::clone(&media),
         )?;
 
         Ok(Arc::new(Self {
@@ -250,10 +252,13 @@ impl RudisCoreHost {
     /// Dispatches a parsed `Application`-scope [`HostEvent`] without requiring an `Activity`.
     pub fn dispatch_host_event(&self, event: HostEvent) {
         match event {
-            HostEvent::NetworkChanged { force_reconnect } => {
+            HostEvent::NetworkChanged {
+                force_reconnect,
+                transport,
+            } => {
                 let _ = self.runtime.send_command(CoreCommand::NetworkChanged {
                     force_reconnect,
-                    transport: rudis_proto::NetworkTransportClass::Unknown,
+                    transport,
                 });
             }
             HostEvent::SetMuted { muted } => {
@@ -323,11 +328,33 @@ impl Drop for RudisCoreHost {
     }
 }
 
+/// Poll cadence for low-bandwidth screen tile `TileAck` / 3 s keepalive while subscribed.
+const TILE_ACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+fn new_tile_ack_interval() -> tokio::time::Interval {
+    let mut iv = tokio::time::interval_at(
+        tokio::time::Instant::now() + TILE_ACK_POLL_INTERVAL,
+        TILE_ACK_POLL_INTERVAL,
+    );
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    iv
+}
+
+async fn maybe_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(iv) => {
+            iv.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 fn spawn_snapshot_observer(
     mut snapshot_rx: watch::Receiver<Arc<rudis_core::AppStateSnapshot>>,
     mut shutdown_rx: watch::Receiver<bool>,
     shell_bridge: Arc<dyn HostShellBridge>,
     session_epoch: Arc<AtomicU64>,
+    media: Arc<AndroidMediaEngine>,
 ) -> Result<JoinHandle<()>, String> {
     thread::Builder::new()
         .name("rudis-android-host-observer".to_string())
@@ -344,6 +371,14 @@ fn spawn_snapshot_observer(
                 let mut last_network_active = !initial.is_suspended;
                 let mut last_auth_phase = initial.auth_phase;
                 shell_bridge.set_network_callback_active(last_network_active);
+
+                let mut tile_sub_rx = media.subscribe_tile_sub_active();
+                let mut tile_sub_closed = false;
+                let mut tile_ack_interval = if *tile_sub_rx.borrow_and_update() {
+                    Some(new_tile_ack_interval())
+                } else {
+                    None
+                };
 
                 loop {
                     tokio::select! {
@@ -364,6 +399,26 @@ fn spawn_snapshot_observer(
                                 shell_bridge.clear_upload_cache();
                             }
                             last_auth_phase = snap.auth_phase;
+                        }
+                        _ = maybe_tick(&mut tile_ack_interval), if tile_ack_interval.is_some() => {
+                            let _ = media.poll_tile_ack_keepalive();
+                        }
+                        sub_changed = tile_sub_rx.changed(), if !tile_sub_closed => {
+                            match sub_changed {
+                                Ok(()) => {
+                                    if *tile_sub_rx.borrow_and_update() {
+                                        if tile_ack_interval.is_none() {
+                                            tile_ack_interval = Some(new_tile_ack_interval());
+                                        }
+                                    } else {
+                                        tile_ack_interval = None;
+                                    }
+                                }
+                                Err(_) => {
+                                    tile_sub_closed = true;
+                                    tile_ack_interval = None;
+                                }
+                            }
                         }
                         shut = shutdown_rx.changed() => {
                             if shut.is_err() || *shutdown_rx.borrow() {

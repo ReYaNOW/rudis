@@ -113,8 +113,14 @@ fn test_snapshot_observer_tracks_suspend_and_logout_without_activity() {
     let (snap_tx, snap_rx) = watch::channel(Arc::new(initial));
     let (shut_tx, shut_rx) = watch::channel(false);
 
-    let handle = spawn_snapshot_observer(snap_rx, shut_rx, shell.clone(), Arc::clone(&epoch))
-        .expect("spawn observer");
+    let media = Arc::new(AndroidMediaEngine::new(
+        Arc::new(NoopCallBridge),
+        Arc::new(CountingUiWaker::new()),
+        Arc::new(AudioPipelineState::new()),
+    ));
+    let handle =
+        spawn_snapshot_observer(snap_rx, shut_rx, shell.clone(), Arc::clone(&epoch), media)
+            .expect("spawn observer");
 
     // Wait for observer thread to observe initial non-suspended state.
     for _ in 0..50 {
@@ -1279,6 +1285,194 @@ fn test_host_event_camera_failed_resets_media_camera_state() {
     host.handle_host_event(br#"{"type":"camera_failed","call_session_id":7}"#)
         .expect("active camera_failed parses");
     assert!(!host.media().inspect_call_state_for_test().1);
+    drop(host);
+    let _ = std::fs::remove_dir_all(&files_dir);
+}
+
+#[test]
+fn android_protocol_parses_network_changed_with_transport_and_track_published() {
+    use crate::protocol::{AndroidRoomEvent, HostEvent, parse_host_event};
+    use rudis_core::RemoteTrackKind;
+    use rudis_proto::NetworkTransportClass;
+
+    // NetworkChanged with explicit transport.
+    assert_eq!(
+        parse_host_event(
+            br#"{"type":"network_changed","force_reconnect":true,"transport":"cellular"}"#
+        ),
+        Ok(HostEvent::NetworkChanged {
+            force_reconnect: true,
+            transport: NetworkTransportClass::Cellular,
+        })
+    );
+    // Backwards-compatible NetworkChanged without transport defaults to Unknown.
+    assert_eq!(
+        parse_host_event(br#"{"type":"network_changed","force_reconnect":false}"#),
+        Ok(HostEvent::NetworkChanged {
+            force_reconnect: false,
+            transport: NetworkTransportClass::Unknown,
+        })
+    );
+
+    let peer = Uuid::new_v4();
+    let pub_json = format!(
+        r#"{{"type":"room_event","call_session_id":3,"event":{{"kind":"remote_track_published","identity":"{peer}","source":"screen_share","track_sid":"TR_1","width":1920,"height":1080,"fps":60}}}}"#
+    );
+    assert_eq!(
+        parse_host_event(pub_json.as_bytes()),
+        Ok(HostEvent::RoomEvent {
+            call_session_id: 3,
+            event: AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::ScreenShare,
+                track_sid: "TR_1".to_string(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+        })
+    );
+
+    let unpub_json = format!(
+        r#"{{"type":"room_event","call_session_id":3,"event":{{"kind":"remote_track_unpublished","identity":"{peer}","source":"camera","track_sid":"TR_2"}}}}"#
+    );
+    assert_eq!(
+        parse_host_event(unpub_json.as_bytes()),
+        Ok(HostEvent::RoomEvent {
+            call_session_id: 3,
+            event: AndroidRoomEvent::RemoteTrackUnpublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::Camera,
+                track_sid: "TR_2".to_string(),
+            },
+        })
+    );
+
+    let disc_json = format!(
+        r#"{{"type":"room_event","call_session_id":3,"event":{{"kind":"participant_disconnected","identity":"{peer}"}}}}"#
+    );
+    assert_eq!(
+        parse_host_event(disc_json.as_bytes()),
+        Ok(HostEvent::RoomEvent {
+            call_session_id: 3,
+            event: AndroidRoomEvent::ParticipantDisconnected {
+                identity: peer.to_string(),
+            },
+        })
+    );
+
+    let quality_json = br#"{"type":"room_event","call_session_id":3,"event":{"kind":"connection_quality_changed","rtt_ms":45,"jitter_ms":5,"loss_pct":0.5,"transport":"udp","available_incoming_bitrate_kbps":420}}"#;
+    assert_eq!(
+        parse_host_event(quality_json),
+        Ok(HostEvent::RoomEvent {
+            call_session_id: 3,
+            event: AndroidRoomEvent::ConnectionQualityChanged {
+                rtt_ms: 45,
+                jitter_ms: 5,
+                loss_pct: 0.5,
+                transport: "udp".to_string(),
+                available_incoming_bitrate_kbps: Some(420),
+            },
+        })
+    );
+}
+
+#[test]
+fn android_dispatch_host_event_forwards_transport_to_core() {
+    use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
+
+    #[derive(Default)]
+    struct ProfileRecordingBridge {
+        profiles: Mutex<Vec<(u64, EffectiveNetworkMode, NetworkTransportClass, bool)>>,
+    }
+    impl CallMediaBridge for ProfileRecordingBridge {
+        fn join_room(&self, _cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn refresh_token(
+            &self,
+            _call_session_id: u64,
+            _url: &str,
+            _token: &str,
+            _state: RoomConnectionState,
+        ) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn leave_room(&self, _call_session_id: u64) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_camera_enabled(&self, _: u64, _: bool, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn switch_camera(&self, _: u64, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_audio_output(&self, _: Option<&str>) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_playout_volumes(&self, _: u64, _: &PlayoutVolumes) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            Ok(Vec::new())
+        }
+        fn set_network_profile(
+            &self,
+            call_session_id: u64,
+            mode: EffectiveNetworkMode,
+            transport: NetworkTransportClass,
+            probe_pending: bool,
+        ) -> Result<(), MediaEngineError> {
+            self.profiles.lock().expect("lock").push((
+                call_session_id,
+                mode,
+                transport,
+                probe_pending,
+            ));
+            Ok(())
+        }
+    }
+
+    let files_dir = std::env::temp_dir().join(format!("rudis-net-fwd-{}", Uuid::new_v4()));
+    let bridge = Arc::new(ProfileRecordingBridge::default());
+    let host = RudisCoreHost::new(
+        HostInitConfig {
+            files_dir: files_dir.clone(),
+            device_label: "Test".to_string(),
+            default_server_url: None,
+            os_version: "Android 15".to_string(),
+        },
+        HostBridges {
+            keystore: Arc::new(NoopKeystore),
+            media: bridge.clone(),
+            notifications: Arc::new(NoopNotifications),
+            shell: Arc::new(RecordingShellBridge::new()),
+            waker: Arc::new(CountingUiWaker::new()),
+        },
+    )
+    .expect("host init");
+
+    host.media().set_call_session_id_for_test(9);
+    host.handle_host_event(
+        br#"{"type":"network_changed","force_reconnect":false,"transport":"cellular"}"#,
+    )
+    .expect("network_changed parses");
+
+    for _ in 0..50 {
+        if !bridge.profiles.lock().expect("lock").is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let recorded = bridge.profiles.lock().expect("lock").clone();
+    assert!(
+        recorded.iter().any(
+            |(sid, _, transport, _)| *sid == 9 && *transport == NetworkTransportClass::Cellular
+        ),
+        "expected NetworkTransportClass::Cellular forwarded to CoreRuntime -> set_network_profile, got: {recorded:?}"
+    );
+
     drop(host);
     let _ = std::fs::remove_dir_all(&files_dir);
 }
