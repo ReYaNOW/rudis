@@ -780,6 +780,7 @@ async fn test_network_changed_noop_when_suspended_or_logged_out() {
     // Logged out: NetworkChanged must not spawn WS.
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(st.ws_ticket_calls.load(Ordering::SeqCst), 0);
@@ -805,6 +806,7 @@ async fn test_network_changed_noop_when_suspended_or_logged_out() {
     let conns_before = st.ws_connections.load(Ordering::SeqCst);
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(st.ws_ticket_calls.load(Ordering::SeqCst), tickets_before);
@@ -872,6 +874,7 @@ async fn test_foreground_resume_and_network_changed_catchup() {
 
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     wait_for_snapshot(&runtime, |s| {
         s.ws_state == WsConnectionState::Connected

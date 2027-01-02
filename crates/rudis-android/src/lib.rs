@@ -251,9 +251,10 @@ impl RudisCoreHost {
     pub fn dispatch_host_event(&self, event: HostEvent) {
         match event {
             HostEvent::NetworkChanged { force_reconnect } => {
-                let _ = self
-                    .runtime
-                    .send_command(CoreCommand::NetworkChanged { force_reconnect });
+                let _ = self.runtime.send_command(CoreCommand::NetworkChanged {
+                    force_reconnect,
+                    transport: rudis_proto::NetworkTransportClass::Unknown,
+                });
             }
             HostEvent::SetMuted { muted } => {
                 let _ = self.runtime.send_command(CoreCommand::SetMuted(muted));

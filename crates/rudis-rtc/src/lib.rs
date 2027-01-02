@@ -1799,6 +1799,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("join mock worker");
@@ -1985,6 +1987,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("join mock worker");
@@ -2035,6 +2039,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("second join mock worker");
@@ -2078,6 +2084,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("join mock worker");
@@ -2414,6 +2422,8 @@ fn main() {
                 audio_out: Some("spk-old".to_string()),
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             });
         }
         #[cfg(feature = "local-media")]
@@ -2542,6 +2552,8 @@ fn main() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         };
         engine
             .join_room(join_params)
@@ -2707,6 +2719,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("join mock worker");
@@ -2846,6 +2860,8 @@ fn main() {
                     audio_out: None,
                     camera: None,
                     ai_noise_suppression: true,
+                    effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                    probe_pending: false,
                 })
                 .await
                 .expect("join mock worker");
@@ -2961,6 +2977,8 @@ fn main() {
                 audio_out: Some("spk-initial".to_string()),
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("join mock worker");
@@ -3101,6 +3119,8 @@ fn main() {
                 audio_out: Some("usb-spk".to_string()),
                 camera: Some("usb-cam".to_string()),
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("first join mock worker");
@@ -3119,6 +3139,8 @@ fn main() {
                 audio_out: None,
                 camera: None,
                 ai_noise_suppression: true,
+                effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .expect("second join with system default devices");
@@ -3177,6 +3199,8 @@ fn main() {
                     audio_out: Some("spk-stale".to_string()),
                     camera: Some("cam-stale".to_string()),
                     ai_noise_suppression: true,
+                    effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+                    probe_pending: false,
                 },
                 false,
             )

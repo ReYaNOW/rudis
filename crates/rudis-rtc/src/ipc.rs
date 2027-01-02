@@ -275,6 +275,7 @@ impl WorkerEvent {
                 screen_codec,
                 screen_hw_encoder,
                 screen_bitrate_kbps,
+                available_incoming_bitrate_kbps: None,
             }),
             Self::PipelineTelemetry { telemetry } => Some(MediaEvent::PipelineTelemetry(telemetry)),
             Self::AudioInputSwitched { device_id } => {
@@ -1476,6 +1477,7 @@ mod tests {
                 screen_codec: None,
                 screen_hw_encoder: None,
                 screen_bitrate_kbps: None,
+                available_incoming_bitrate_kbps: None,
             })
         );
 

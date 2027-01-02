@@ -15,9 +15,12 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::http_client::{HttpClient, HttpError, ResumableUploadSpec};
+use crate::http_client::{HttpClient, HttpError, ProbeMeasurement, ResumableUploadSpec};
+use crate::network_mode::{NetworkModeTransition, ProbeReason};
 use crate::outbox::{DiskOutbox, DiskOutboxEntry, classify_outbox_error};
 use crate::store::AttachmentCache;
+use crate::survival_arbiter::ArbiterAction;
+use crate::traits::MediaEvent;
 use crate::ui_contract::{AttachmentLoadState, AuthPhase};
 
 use super::{
@@ -69,6 +72,14 @@ pub(super) enum ImagePreviewPhase {
     },
     /// Task was cancelled due to chat switch or session change.
     Cancelled,
+}
+
+/// Result emitted by a background `GET /api/v1/network/probe` task.
+pub(super) struct NetworkProbeOutcome {
+    pub session_epoch: u64,
+    pub probe_gen: u64,
+    pub reason: ProbeReason,
+    pub result: Result<ProbeMeasurement, ()>,
 }
 
 /// Message sent from a background image preview task back to `CoreWorker`.
@@ -217,12 +228,308 @@ async fn decode_first_frame_scaled_background(
 }
 
 impl CoreWorker {
-    /// Applies a new [`EffectiveNetworkMode`] to runtime savings knobs (`ws_sync` resync limit).
+    /// Applies a new [`EffectiveNetworkMode`] to runtime savings knobs (`ws_sync` resync limit
+    /// and `AppStateSnapshot`).
     pub(super) fn apply_effective_network_mode(&mut self, mode: EffectiveNetworkMode) {
         self.effective_network_mode = mode;
+        *self
+            .shared_effective_network_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mode;
+        if self.state.effective_network_mode != mode {
+            self.state.effective_network_mode = mode;
+            self.state.bump_revision();
+        }
         let limit = self.current_resync_limit();
         if let Some(ws) = self.ws_handle.as_ref() {
             ws.set_resync_limit(limit);
+        }
+    }
+
+    pub(super) fn cancel_in_flight_network_probe(&mut self) {
+        self.network_probe_gen = self.network_probe_gen.saturating_add(1);
+        self.network_probe_cancel.cancel();
+        self.network_probe_cancel = CancellationToken::new();
+    }
+
+    pub(super) fn spawn_network_probe(&mut self, reason: ProbeReason) {
+        let Some(http) = self.http.clone() else {
+            // No HTTP client available -> fail closed immediately.
+            let tr = self
+                .network_mode
+                .on_probe_result(reason, Err(()), Instant::now());
+            self.apply_network_mode_transition(tr);
+            return;
+        };
+        self.cancel_in_flight_network_probe();
+        let probe_gen = self.network_probe_gen;
+        let session_epoch = self.session_epoch;
+        let cancel = self.network_probe_cancel.clone();
+        let tx = self.network_probe_tx.clone();
+        let timeout = reason.timeout();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = http.network_probe(timeout) => res.map_err(|_| ()),
+            };
+            let _ = tx.send(NetworkProbeOutcome {
+                session_epoch,
+                probe_gen,
+                reason,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn apply_arbiter_actions(&mut self, actions: &[ArbiterAction]) {
+        if actions.is_empty() {
+            return;
+        }
+        let cam = self.state.settings.selected_camera.clone();
+        self.survival_arbiter
+            .apply_actions(actions, self.media.as_ref(), cam);
+        for action in actions {
+            match action {
+                ArbiterAction::PauseLocalCamera => {
+                    if let Some(active) = self.state.active_call.as_mut() {
+                        active.camera_on = false;
+                    }
+                    self.state.set_status_banner(Some(
+                        "Camera paused to preserve voice quality on low bandwidth".to_string(),
+                    ));
+                }
+                ArbiterAction::ResumeLocalCamera => {
+                    if let Some(active) = self.state.active_call.as_mut() {
+                        active.camera_on = true;
+                    }
+                    self.state.bump_revision();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn sync_arbiter_status_to_state(&mut self) {
+        let status = self.survival_arbiter.status();
+        if self.state.survival_video_status != status {
+            self.state.survival_video_status = status;
+            self.state.bump_revision();
+        }
+    }
+
+    pub(super) fn apply_network_mode_transition(&mut self, tr: NetworkModeTransition) {
+        if tr.cancel_probe {
+            self.cancel_in_flight_network_probe();
+        }
+        self.apply_effective_network_mode(tr.effective_mode);
+        let transport = self.network_mode.transport();
+        self.call_fsm
+            .set_network_join_context(tr.effective_mode, transport, tr.probe_pending);
+
+        if tr.profile_changed {
+            let _ = self
+                .media
+                .set_network_profile(tr.effective_mode, transport, tr.probe_pending);
+        }
+
+        let in_call = self.state.active_call.is_some();
+        if in_call {
+            let actions =
+                self.survival_arbiter
+                    .set_mode(tr.effective_mode, tr.probe_pending, Instant::now());
+            self.apply_arbiter_actions(&actions);
+            self.sync_arbiter_status_to_state();
+
+            // If Probe just resolved (probe_pending became false), start deferred local camera
+            // unless the arbiter immediately suspended video for voice.
+            if !tr.probe_pending
+                && self.call_fsm.take_deferred_camera_after_probe()
+                && !self.survival_arbiter.is_local_camera_auto_paused()
+            {
+                let cam = self.state.settings.selected_camera.clone();
+                if self.media.set_camera_enabled(true, cam).is_ok()
+                    && let Some(active) = self.state.active_call.as_mut()
+                {
+                    active.camera_on = true;
+                    self.state.bump_revision();
+                }
+            }
+        } else {
+            self.sync_arbiter_status_to_state();
+        }
+
+        if let Some(reason) = tr.start_probe {
+            self.spawn_network_probe(reason);
+        }
+    }
+
+    pub(super) fn handle_network_probe_outcome(&mut self, outcome: NetworkProbeOutcome) {
+        if outcome.session_epoch != self.session_epoch
+            || outcome.probe_gen != self.network_probe_gen
+        {
+            return;
+        }
+        let tr = self
+            .network_mode
+            .on_probe_result(outcome.reason, outcome.result, Instant::now());
+        self.apply_network_mode_transition(tr);
+        self.publish_snapshot();
+    }
+
+    pub(super) fn handle_set_network_mode_preference(
+        &mut self,
+        pref: rudis_proto::NetworkModePreference,
+    ) {
+        self.state.settings.network_mode_pref = pref;
+        self.persist_settings();
+        let in_call = self.state.active_call.is_some();
+        let tr = self
+            .network_mode
+            .set_preference(pref, in_call, Instant::now());
+        self.apply_network_mode_transition(tr);
+        self.state.bump_revision();
+        self.publish_snapshot();
+    }
+
+    pub(super) fn handle_set_screen_audio_override(&mut self, enabled: bool) {
+        self.state.screen_audio_override = enabled;
+        let actions = self
+            .survival_arbiter
+            .set_screen_audio_override(enabled, Instant::now());
+        self.apply_arbiter_actions(&actions);
+        self.sync_arbiter_status_to_state();
+        self.state.bump_revision();
+        self.publish_snapshot();
+    }
+
+    pub(super) fn handle_set_hw_h264_disabled(&mut self, disabled: bool) {
+        self.state.settings.hw_h264_disabled = disabled;
+        self.persist_settings();
+        let _ = self.media.set_hw_h264_disabled(disabled);
+        self.state.bump_revision();
+        self.publish_snapshot();
+    }
+
+    pub(super) fn on_call_starting_network_mode(&mut self, with_video: bool) {
+        self.survival_arbiter.reset_call();
+        self.survival_arbiter.set_local_camera_wanted(with_video);
+        self.state.screen_audio_override = false;
+        let tr = self.network_mode.on_call_starting(Instant::now());
+        self.apply_effective_network_mode(tr.effective_mode);
+        let transport = self.network_mode.transport();
+        self.call_fsm
+            .set_network_join_context(tr.effective_mode, transport, tr.probe_pending);
+        let actions =
+            self.survival_arbiter
+                .set_mode(tr.effective_mode, tr.probe_pending, Instant::now());
+        self.apply_arbiter_actions(&actions);
+        self.sync_arbiter_status_to_state();
+        if let Some(reason) = tr.start_probe {
+            self.spawn_network_probe(reason);
+        }
+    }
+
+    pub(super) fn on_call_ended_network_mode(&mut self) {
+        self.cancel_in_flight_network_probe();
+        self.survival_arbiter.reset_call();
+        self.state.screen_audio_override = false;
+        let tr = self.network_mode.on_call_ended(Instant::now());
+        self.apply_network_mode_transition(tr);
+        self.sync_arbiter_status_to_state();
+    }
+
+    pub(super) fn handle_media_event_lowbw(&mut self, event: &MediaEvent) {
+        let now = Instant::now();
+        match event {
+            MediaEvent::Connected => {
+                let actions = self.survival_arbiter.on_reconnected();
+                self.apply_arbiter_actions(&actions);
+            }
+            MediaEvent::RemoteTrackPublished {
+                user_id,
+                source,
+                track_sid,
+                ..
+            } => {
+                let actions = self.survival_arbiter.on_remote_track_published(
+                    *user_id,
+                    *source,
+                    track_sid.clone(),
+                    now,
+                );
+                self.apply_arbiter_actions(&actions);
+                self.sync_arbiter_status_to_state();
+            }
+            MediaEvent::RemoteTrackUnpublished {
+                user_id,
+                source,
+                track_sid,
+            } => {
+                let actions = self
+                    .survival_arbiter
+                    .on_remote_track_unpublished(*user_id, *source, track_sid, now);
+                self.apply_arbiter_actions(&actions);
+                self.sync_arbiter_status_to_state();
+            }
+            MediaEvent::ParticipantDisconnected { user_id } => {
+                let actions = self
+                    .survival_arbiter
+                    .on_participant_disconnected(*user_id, now);
+                self.apply_arbiter_actions(&actions);
+                self.sync_arbiter_status_to_state();
+            }
+            MediaEvent::SpeakingChanged { user_id, speaking } => {
+                let actions = self
+                    .survival_arbiter
+                    .on_speaking_changed(*user_id, *speaking, now);
+                self.apply_arbiter_actions(&actions);
+                self.sync_arbiter_status_to_state();
+                if !self.survival_arbiter.has_active_speech()
+                    && let Some(reason) = self.network_mode.on_speech_pause(now)
+                {
+                    self.spawn_network_probe(reason);
+                }
+            }
+            MediaEvent::RoomDataReceived {
+                sender_id,
+                topic,
+                payload,
+            } => {
+                self.survival_arbiter
+                    .on_room_data_received(*sender_id, topic, payload);
+            }
+            MediaEvent::ConnectionQualityChanged {
+                rtt_ms,
+                loss_pct,
+                available_incoming_bitrate_kbps,
+                ..
+            } => {
+                let has_active_video = self.survival_arbiter.has_any_remote_video()
+                    || self
+                        .state
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.camera_on || c.local_screen_share.is_some());
+                let speech_active = self.survival_arbiter.has_active_speech();
+                let tr = self.network_mode.on_rtc_quality(
+                    *rtt_ms,
+                    *loss_pct,
+                    *available_incoming_bitrate_kbps,
+                    has_active_video,
+                    speech_active,
+                    now,
+                );
+                self.apply_network_mode_transition(tr);
+                let actions = self.survival_arbiter.on_rtc_quality(
+                    *available_incoming_bitrate_kbps,
+                    *loss_pct,
+                    now,
+                );
+                self.apply_arbiter_actions(&actions);
+                self.sync_arbiter_status_to_state();
+            }
+            _ => {}
         }
     }
 

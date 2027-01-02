@@ -49,12 +49,14 @@ use crate::diagnostics::{
     set_os_version_override, truncate_utf8_tail,
 };
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
+use crate::network_mode::NetworkModeController;
 use crate::outbox::DiskOutbox;
 use crate::store::{
     AppState, AttachmentCache, MAX_AVATAR_IMAGE_BYTES, MAX_DECODED_IMAGE_BYTES,
     MAX_GIF_ANIMATED_BYTES, MAX_GIF_COMPACT_BYTES, SECRET_STORE_CORRUPTED_WARNING,
     SESSION_SECRET_KEY, StoredSession,
 };
+use crate::survival_arbiter::SurvivalVideoArbiter;
 use crate::telemetry::{
     DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_TELEMETRY_BATCH_SIZE, PipelineTelemetryTracker,
     ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
@@ -73,7 +75,7 @@ use crate::ui_contract::{
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
-use self::runtime_lowbw::{ImagePreviewOutcome, ImagePreviewRetryEntry};
+use self::runtime_lowbw::{ImagePreviewOutcome, ImagePreviewRetryEntry, NetworkProbeOutcome};
 use self::runtime_picker::{PickerWorkerState, SendGifParams, ToggleFavoriteGifParams};
 use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, UpdateWorkerState};
 
@@ -737,6 +739,12 @@ struct CoreWorker {
     remote_audio_rx: mpsc::UnboundedReceiver<RemoteAudioControlResult>,
     effective_network_mode: EffectiveNetworkMode,
     shared_effective_network_mode: Arc<Mutex<EffectiveNetworkMode>>,
+    network_mode: NetworkModeController,
+    survival_arbiter: SurvivalVideoArbiter,
+    network_probe_tx: mpsc::UnboundedSender<NetworkProbeOutcome>,
+    network_probe_rx: mpsc::UnboundedReceiver<NetworkProbeOutcome>,
+    network_probe_cancel: CancellationToken,
+    network_probe_gen: u64,
     disk_outbox: Option<DiskOutbox>,
     outbox_drain_tx: mpsc::UnboundedSender<OutboxDrainResult>,
     outbox_drain_rx: mpsc::UnboundedReceiver<OutboxDrainResult>,
@@ -772,16 +780,31 @@ impl CoreWorker {
         let (session_epoch_tx, _session_epoch_rx) = watch::channel(0u64);
         let (image_preview_tx, image_preview_rx) = mpsc::unbounded_channel();
         let (attachment_upload_tx, attachment_upload_rx) = mpsc::unbounded_channel();
+        let (network_probe_tx, network_probe_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let retry_base_delay = *deps
             .telemetry_retry_base_delay
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let initial_network_mode = *deps
-            .effective_network_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let network_mode = NetworkModeController::new(
+            state.settings.network_mode_pref,
+            rudis_proto::NetworkTransportClass::Unknown,
+        );
+        let initial_network_mode =
+            if state.settings.network_mode_pref != rudis_proto::NetworkModePreference::Auto {
+                network_mode.effective_mode()
+            } else {
+                *deps
+                    .effective_network_mode
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            };
+        let mut state = state;
+        state.effective_network_mode = initial_network_mode;
+        let _ = deps
+            .media
+            .set_hw_h264_disabled(state.settings.hw_h264_disabled);
         telemetry.set_retry_base_delay(retry_base_delay);
         let call_fsm = CallFsm::with_config(config.call_fsm);
         Self {
@@ -848,6 +871,12 @@ impl CoreWorker {
             remote_audio_rx,
             effective_network_mode: initial_network_mode,
             shared_effective_network_mode: deps.effective_network_mode,
+            network_mode,
+            survival_arbiter: SurvivalVideoArbiter::new(),
+            network_probe_tx,
+            network_probe_rx,
+            network_probe_cancel: CancellationToken::new(),
+            network_probe_gen: 0,
             disk_outbox: None,
             outbox_drain_tx,
             outbox_drain_rx,
@@ -877,6 +906,7 @@ impl CoreWorker {
         self.chat_generation = self.chat_generation.saturating_add(1);
         self.active_chat_cancel.cancel();
         self.active_chat_cancel = CancellationToken::new();
+        self.cancel_in_flight_network_probe();
         if let Some(cache) = self.state.attachment_cache.as_ref() {
             cache.cancel();
         }
@@ -992,11 +1022,22 @@ impl CoreWorker {
         self.publish_snapshot();
     }
 
-    fn handle_network_changed(&mut self, force_reconnect: bool) {
+    fn handle_network_changed(
+        &mut self,
+        force_reconnect: bool,
+        transport: rudis_proto::NetworkTransportClass,
+    ) {
+        let in_call = self.state.active_call.is_some();
+        let tr = self
+            .network_mode
+            .on_network_changed(transport, in_call, Instant::now());
+        self.apply_network_mode_transition(tr);
         if self.is_suspended() || self.state.auth_phase != AuthPhase::Authenticated {
+            self.publish_snapshot();
             return;
         }
         let Some(http) = self.http.clone() else {
+            self.publish_snapshot();
             return;
         };
         if force_reconnect {
@@ -1008,6 +1049,8 @@ impl CoreWorker {
             self.publish_snapshot();
         } else if self.ws_handle.is_none() {
             self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        } else {
             self.publish_snapshot();
         }
     }
@@ -1154,6 +1197,11 @@ impl CoreWorker {
                         self.handle_image_preview_outcome_lowbw(outcome);
                     }
                 }
+                maybe_probe = self.network_probe_rx.recv() => {
+                    if let Some(outcome) = maybe_probe {
+                        self.handle_network_probe_outcome(outcome);
+                    }
+                }
                 maybe_upload = self.attachment_upload_rx.recv() => {
                     if let Some(outcome) = maybe_upload {
                         self.in_flight_attachment_tasks.remove(&outcome.task_id);
@@ -1256,6 +1304,9 @@ impl CoreWorker {
                             )
                             .await;
                         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                if prev_call_id.is_some() && self.state.active_call.is_none() {
+                    self.on_call_ended_network_mode();
+                }
                         self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
@@ -2099,6 +2150,7 @@ impl CoreWorker {
                 return;
             }
             ev @ WsSyncEvent::HelloAck { .. } => {
+                self.network_mode.on_ws_healthy();
                 let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                 let (calls_snapshot, removed_chats) = match &ev {
                     WsSyncEvent::HelloAck {
@@ -2127,11 +2179,15 @@ impl CoreWorker {
                     )
                     .await;
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                if prev_call_id.is_some() && self.state.active_call.is_none() {
+                    self.on_call_ended_network_mode();
+                }
                 self.enter_suspend_if_needed();
                 self.sync_unread_badge();
                 self.trigger_outbox_reconnect_drain();
             }
             WsSyncEvent::Frame(frame) => {
+                self.network_mode.on_ws_healthy();
                 let ws_delivered = match &frame {
                     ServerWsFrame::MessageCreated {
                         chat_id, message, ..
@@ -2180,6 +2236,9 @@ impl CoreWorker {
                         .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                     self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                    if prev_call_id.is_some() && self.state.active_call.is_none() {
+                        self.on_call_ended_network_mode();
+                    }
                     self.enter_suspend_if_needed();
                     if matches!(cf, ServerWsFrame::CallRemoteAudioControl { .. })
                         && self.state.revision != rev_before
@@ -2238,7 +2297,11 @@ impl CoreWorker {
                     });
                 self.reconcile_outbox_after_resync(chat_id);
             }
-            other => self.state.apply_ws_sync_event(other),
+            WsSyncEvent::PingTimeout => {
+                let tr = self.network_mode.on_ws_ping_timeout(Instant::now());
+                self.apply_network_mode_transition(tr);
+                self.state.apply_ws_sync_event(WsSyncEvent::PingTimeout);
+            }
         }
         self.publish_snapshot();
     }
@@ -2505,6 +2568,7 @@ impl CoreWorker {
                 screen_codec,
                 screen_hw_encoder,
                 screen_bitrate_kbps,
+                available_incoming_bitrate_kbps: _,
             } => {
                 if can_record_telemetry && had_active_call {
                     let metrics = build_call_sample_metrics(
@@ -2576,6 +2640,7 @@ impl CoreWorker {
             _ => {}
         }
 
+        self.handle_media_event_lowbw(&event);
         let http = self.http.clone();
         let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
             &self.muted_notifications
@@ -3624,11 +3689,6 @@ impl CoreWorker {
             | CoreCommand::ForcePttRelease) => {
                 let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                 let http = self.http.clone();
-                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
-                    &self.muted_notifications
-                } else {
-                    self.notifications.as_ref()
-                };
                 let is_start_screen_share = matches!(cmd, CoreCommand::StartScreenShare(_));
                 let is_stop_screen_share = matches!(cmd, CoreCommand::StopScreenShare);
                 let notify_peer_telemetry = matches!(
@@ -3641,7 +3701,17 @@ impl CoreWorker {
                     CoreCommand::SetPeerVolume { user_id, .. }
                         if self.state.me.as_ref().is_some_and(|me| me.id == user_id)
                 );
+                if let CoreCommand::StartCall { with_video, .. }
+                | CoreCommand::AcceptCall { with_video, .. }
+                | CoreCommand::JoinCall { with_video, .. } = &cmd
+                {
+                    self.on_call_starting_network_mode(*with_video);
+                }
+                if let CoreCommand::SetCameraEnabled(enabled) = &cmd {
+                    self.survival_arbiter.set_local_camera_wanted(*enabled);
+                }
                 if matches!(cmd, CoreCommand::LeaveCall) {
+                    self.on_call_ended_network_mode();
                     self.pending_audio_input_rollback = None;
                     self.pending_audio_output_rollback = None;
                     if !self.screen_sources.is_empty() || !self.screen_audio_sources.is_empty() {
@@ -3653,6 +3723,11 @@ impl CoreWorker {
                 if is_stop_screen_share {
                     self.screen_telemetry.reset();
                 }
+                let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                    &self.muted_notifications
+                } else {
+                    self.notifications.as_ref()
+                };
                 let should_persist = self
                     .call_fsm
                     .dispatch_command(
@@ -3686,6 +3761,9 @@ impl CoreWorker {
                     }
                 }
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                if prev_call_id.is_some() && self.state.active_call.is_none() {
+                    self.on_call_ended_network_mode();
+                }
                 if should_persist {
                     self.persist_settings();
                 }
@@ -3896,8 +3974,20 @@ impl CoreWorker {
             CoreCommand::SetAppForeground(foreground) => {
                 self.handle_set_app_foreground(foreground);
             }
-            CoreCommand::NetworkChanged { force_reconnect } => {
-                self.handle_network_changed(force_reconnect);
+            CoreCommand::NetworkChanged {
+                force_reconnect,
+                transport,
+            } => {
+                self.handle_network_changed(force_reconnect, transport);
+            }
+            CoreCommand::SetNetworkModePreference(pref) => {
+                self.handle_set_network_mode_preference(pref);
+            }
+            CoreCommand::SetScreenShareAudioOverride(enabled) => {
+                self.handle_set_screen_audio_override(enabled);
+            }
+            CoreCommand::SetHwH264Disabled(disabled) => {
+                self.handle_set_hw_h264_disabled(disabled);
             }
             CoreCommand::UploadAttachmentFromPath {
                 chat_id,
@@ -4073,6 +4163,9 @@ impl CoreWorker {
                             .on_ws_frame(&leave_frame, self.media.as_ref(), notif, &mut self.state)
                             .await;
                         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                        if prev_call_id.is_some() && self.state.active_call.is_none() {
+                            self.on_call_ended_network_mode();
+                        }
                         self.sync_unread_badge();
                         self.publish_snapshot();
                     }
@@ -5636,6 +5729,7 @@ mod tests {
                 screen_codec: Some("H264".to_string()),
                 screen_hw_encoder: Some(true),
                 screen_bitrate_kbps: Some(4200),
+                available_incoming_bitrate_kbps: None,
             })
             .await;
 

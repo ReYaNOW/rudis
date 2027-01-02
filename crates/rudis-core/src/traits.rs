@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -90,6 +91,36 @@ pub struct JoinParams {
     pub audio_out: Option<DeviceId>,
     pub camera: Option<DeviceId>,
     pub ai_noise_suppression: bool,
+    pub effective_mode: EffectiveNetworkMode,
+    pub probe_pending: bool,
+}
+
+/// Source kind of a remote media track published in a LiveKit room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTrackKind {
+    Microphone,
+    Camera,
+    ScreenShare,
+    ScreenShareAudio,
+}
+
+/// Requested simulcast video quality layer for a remote video track subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteVideoQuality {
+    Low,
+    Medium,
+    High,
+}
+
+/// Active tiled screen-share subscription parameters managed by `SurvivalVideoArbiter`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileScreenSubscription {
+    pub sharer_id: Uuid,
+    pub max_w: u16,
+    pub max_h: u16,
+    pub budget_kbps: u16,
 }
 
 /// Target bounding resolution for screen sharing (aspect-preserving, even dimensions).
@@ -801,6 +832,7 @@ pub enum MediaEvent {
         screen_codec: Option<String>,
         screen_hw_encoder: Option<bool>,
         screen_bitrate_kbps: Option<u32>,
+        available_incoming_bitrate_kbps: Option<u32>,
     },
     PipelineTelemetry(CallPipelineTelemetry),
     AudioInputSwitched(Option<DeviceId>),
@@ -837,6 +869,27 @@ pub enum MediaEvent {
     RemoteScreenAudioChanged {
         user_id: Uuid,
         active: bool,
+    },
+    RemoteTrackPublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    RemoteTrackUnpublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+    },
+    ParticipantDisconnected {
+        user_id: Uuid,
+    },
+    RoomDataReceived {
+        sender_id: Uuid,
+        topic: String,
+        payload: Vec<u8>,
     },
     Error(String),
 }
@@ -958,6 +1011,47 @@ pub trait MediaEngine: Send + Sync + 'static {
         Ok(())
     }
     fn force_ptt_release(&self) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_network_profile(
+        &self,
+        _mode: EffectiveNetworkMode,
+        _transport: NetworkTransportClass,
+        _probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        _user_id: Uuid,
+        _track_sid: &str,
+        _subscribed: bool,
+        _quality: Option<RemoteVideoQuality>,
+        _disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        _sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn send_room_data(
+        &self,
+        _topic: &str,
+        _payload: Vec<u8>,
+        _reliable: bool,
+        _destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_hw_h264_disabled(&self, _disabled: bool) -> Result<(), MediaEngineError> {
         Ok(())
     }
 
@@ -1175,6 +1269,33 @@ impl UiWaker for CountingUiWaker {
     }
 }
 
+/// Recorded `MediaEngine::set_network_profile` call on [`MockMediaEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MockNetworkProfileCall {
+    pub mode: EffectiveNetworkMode,
+    pub transport: NetworkTransportClass,
+    pub probe_pending: bool,
+}
+
+/// Recorded `MediaEngine::set_remote_track_subscription` call on [`MockMediaEngine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockTrackSubscriptionCall {
+    pub user_id: Uuid,
+    pub track_sid: String,
+    pub subscribed: bool,
+    pub quality: Option<RemoteVideoQuality>,
+    pub disable_fec: bool,
+}
+
+/// Recorded `MediaEngine::send_room_data` call on [`MockMediaEngine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockRoomDataCall {
+    pub topic: String,
+    pub payload: Vec<u8>,
+    pub reliable: bool,
+    pub destination_identities: Vec<Uuid>,
+}
+
 #[derive(Debug)]
 struct MockMediaState {
     audio_inputs: Vec<MediaDevice>,
@@ -1199,6 +1320,12 @@ struct MockMediaState {
     selected_camera: Option<DeviceId>,
     frames: Vec<UiVideoFrame>,
     fail_join_error: Option<String>,
+    network_profile_calls: Vec<MockNetworkProfileCall>,
+    track_subscription_calls: Vec<MockTrackSubscriptionCall>,
+    tile_screen_subscriptions: Vec<Option<TileScreenSubscription>>,
+    room_data_calls: Vec<MockRoomDataCall>,
+    hw_h264_disabled_calls: Vec<bool>,
+    hw_h264_disabled: bool,
 }
 
 impl Default for MockMediaState {
@@ -1226,6 +1353,12 @@ impl Default for MockMediaState {
             selected_camera: None,
             frames: Vec::new(),
             fail_join_error: None,
+            network_profile_calls: Vec::new(),
+            track_subscription_calls: Vec::new(),
+            tile_screen_subscriptions: Vec::new(),
+            room_data_calls: Vec::new(),
+            hw_h264_disabled_calls: Vec::new(),
+            hw_h264_disabled: false,
         }
     }
 }
@@ -1250,6 +1383,12 @@ pub struct MockMediaSnapshot {
     pub ai_noise_suppression: bool,
     pub peer_volumes: HashMap<Uuid, f32>,
     pub camera_enabled: bool,
+    pub network_profile_calls: Vec<MockNetworkProfileCall>,
+    pub track_subscription_calls: Vec<MockTrackSubscriptionCall>,
+    pub tile_screen_subscriptions: Vec<Option<TileScreenSubscription>>,
+    pub room_data_calls: Vec<MockRoomDataCall>,
+    pub hw_h264_disabled_calls: Vec<bool>,
+    pub hw_h264_disabled: bool,
 }
 
 /// In-memory [`MediaEngine`] implementation for unit, core, UI, and headless tests.
@@ -1300,6 +1439,15 @@ impl MockMediaEngine {
         st.frames = frames;
     }
 
+    pub fn clear_recorded_calls(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.network_profile_calls.clear();
+        st.track_subscription_calls.clear();
+        st.tile_screen_subscriptions.clear();
+        st.room_data_calls.clear();
+        st.hw_h264_disabled_calls.clear();
+    }
+
     pub fn snapshot(&self) -> MockMediaSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         MockMediaSnapshot {
@@ -1320,6 +1468,12 @@ impl MockMediaEngine {
             ai_noise_suppression: st.ai_noise_suppression,
             peer_volumes: st.peer_volumes.clone(),
             camera_enabled: st.camera_enabled,
+            network_profile_calls: st.network_profile_calls.clone(),
+            track_subscription_calls: st.track_subscription_calls.clone(),
+            tile_screen_subscriptions: st.tile_screen_subscriptions.clone(),
+            room_data_calls: st.room_data_calls.clone(),
+            hw_h264_disabled_calls: st.hw_h264_disabled_calls.clone(),
+            hw_h264_disabled: st.hw_h264_disabled,
         }
     }
 }
@@ -1509,6 +1663,73 @@ impl MediaEngine for MockMediaEngine {
         if device_id.is_some() {
             st.selected_camera = device_id;
         }
+        Ok(())
+    }
+
+    fn set_network_profile(
+        &self,
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.network_profile_calls.push(MockNetworkProfileCall {
+            mode,
+            transport,
+            probe_pending,
+        });
+        Ok(())
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.track_subscription_calls.push(MockTrackSubscriptionCall {
+            user_id,
+            track_sid: track_sid.to_string(),
+            subscribed,
+            quality,
+            disable_fec,
+        });
+        Ok(())
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tile_screen_subscriptions.push(sub);
+        Ok(())
+    }
+
+    fn send_room_data(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        reliable: bool,
+        destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.room_data_calls.push(MockRoomDataCall {
+            topic: topic.to_string(),
+            payload,
+            reliable,
+            destination_identities,
+        });
+        Ok(())
+    }
+
+    fn set_hw_h264_disabled(&self, disabled: bool) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hw_h264_disabled = disabled;
+        st.hw_h264_disabled_calls.push(disabled);
         Ok(())
     }
 

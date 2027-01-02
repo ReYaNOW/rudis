@@ -655,6 +655,8 @@ async fn real_media_worker_failed_audio_input_switch_does_not_confirm_bad_device
             audio_out: Some(SYNTHETIC_AUDIO_OUTPUT_ID.to_string()),
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("join_room spawns real rudis-media-worker");

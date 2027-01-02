@@ -939,6 +939,7 @@ impl AndroidMediaEngine {
                         screen_codec: None,
                         screen_hw_encoder: None,
                         screen_bitrate_kbps: None,
+                        available_incoming_bitrate_kbps: None,
                     },
                 );
             }

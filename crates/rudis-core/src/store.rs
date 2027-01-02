@@ -1034,6 +1034,9 @@ pub struct AppState {
     pub is_suspended: bool,
     pub active_audio_output: Option<crate::traits::DeviceId>,
     pub media_cache_bytes: u64,
+    pub effective_network_mode: rudis_proto::EffectiveNetworkMode,
+    pub survival_video_status: crate::ui_contract::SurvivalVideoStatus,
+    pub screen_audio_override: bool,
 }
 
 impl Default for AppState {
@@ -1136,6 +1139,9 @@ impl AppState {
             is_suspended: false,
             active_audio_output: None,
             media_cache_bytes: 0,
+            effective_network_mode: rudis_proto::EffectiveNetworkMode::Normal,
+            survival_video_status: crate::ui_contract::SurvivalVideoStatus::Inactive,
+            screen_audio_override: false,
         }
     }
 
@@ -2512,6 +2518,11 @@ impl AppState {
             is_suspended: self.is_suspended,
             active_audio_output: self.active_audio_output.clone(),
             media_cache_bytes: self.media_cache_bytes,
+            network_mode_pref: self.settings.network_mode_pref,
+            effective_network_mode: self.effective_network_mode,
+            survival_video_status: self.survival_video_status,
+            screen_audio_override: self.screen_audio_override,
+            hw_h264_disabled: self.settings.hw_h264_disabled,
         }
     }
 

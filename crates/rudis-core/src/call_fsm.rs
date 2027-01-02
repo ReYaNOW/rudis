@@ -137,6 +137,10 @@ pub struct CallFsm {
     vad_by_user: HashMap<Uuid, LevelVadState>,
     remote_screens: HashMap<Uuid, RemoteScreenState>,
     remote_screen_audio: HashSet<Uuid>,
+    effective_network_mode: rudis_proto::EffectiveNetworkMode,
+    network_transport: rudis_proto::NetworkTransportClass,
+    probe_pending: bool,
+    deferred_camera_after_probe: bool,
 }
 
 impl Default for CallFsm {
@@ -163,7 +167,30 @@ impl CallFsm {
             vad_by_user: HashMap::new(),
             remote_screens: HashMap::new(),
             remote_screen_audio: HashSet::new(),
+            effective_network_mode: rudis_proto::EffectiveNetworkMode::Normal,
+            network_transport: rudis_proto::NetworkTransportClass::Unknown,
+            probe_pending: false,
+            deferred_camera_after_probe: false,
         }
+    }
+
+    /// Updates the network profile context applied on room join and token refresh.
+    pub fn set_network_join_context(
+        &mut self,
+        effective_network_mode: rudis_proto::EffectiveNetworkMode,
+        network_transport: rudis_proto::NetworkTransportClass,
+        probe_pending: bool,
+    ) {
+        self.effective_network_mode = effective_network_mode;
+        self.network_transport = network_transport;
+        self.probe_pending = probe_pending;
+    }
+
+    /// Consumes whether local camera startup was deferred during a `Probe` call start.
+    pub fn take_deferred_camera_after_probe(&mut self) -> bool {
+        let deferred = self.deferred_camera_after_probe;
+        self.deferred_camera_after_probe = false;
+        deferred
     }
 
     /// Returns the active incoming DM ringing timeout deadline, if an incoming call is ringing.
@@ -399,6 +426,11 @@ impl CallFsm {
         match http.call_token(call_id).await {
             Ok(resp) => {
                 state.livekit_degraded = false;
+                let _ = media.set_network_profile(
+                    self.effective_network_mode,
+                    self.network_transport,
+                    self.probe_pending,
+                );
                 if let Err(err) = media.refresh_token(resp.token).await {
                     let msg = format!("Failed to apply refreshed LiveKit token: {err}");
                     if self.worker_exit_recoveries > 0 {
@@ -819,6 +851,7 @@ impl CallFsm {
                 screen_codec,
                 screen_hw_encoder,
                 screen_bitrate_kbps,
+                available_incoming_bitrate_kbps: _,
             } => {
                 state.connection_quality = ConnectionQuality {
                     rtt_ms: Some(rtt_ms),
@@ -851,9 +884,13 @@ impl CallFsm {
             | MediaEvent::ScreenShareStopped { .. }
             | MediaEvent::ScreenAudioUnavailable { .. }
             | MediaEvent::RemoteScreenShareChanged { .. }
-            | MediaEvent::RemoteScreenAudioChanged { .. }) => {
+            | MediaEvent::RemoteScreenAudioChanged { .. }
+            | MediaEvent::RemoteTrackPublished { .. }
+            | MediaEvent::RemoteTrackUnpublished { .. }
+            | MediaEvent::ParticipantDisconnected { .. }) => {
                 self.on_screen_media_event(event, media, state);
             }
+            MediaEvent::RoomDataReceived { .. } => {}
             MediaEvent::Error(err) => {
                 state.set_status_banner(Some(err));
             }
@@ -967,6 +1004,17 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) {
+        if self.probe_pending && enabled {
+            self.deferred_camera_after_probe = true;
+            if let Some(active) = state.active_call.as_mut() {
+                active.camera_on = true;
+            }
+            state.bump_revision();
+            return;
+        }
+        if !enabled {
+            self.deferred_camera_after_probe = false;
+        }
         let camera = state.settings.selected_camera.clone();
         if let Err(err) = media.set_camera_enabled(enabled, camera) {
             state.set_status_banner(Some(format!("Failed to update camera: {err}")));
@@ -1123,6 +1171,7 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.deferred_camera_after_probe = false;
 
         if state.incoming_call.take().is_some() {
             notifications.stop_ringtone();
@@ -1275,6 +1324,7 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.deferred_camera_after_probe = false;
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
             reset_ptt_if_active(state, media);
@@ -1324,21 +1374,33 @@ impl CallFsm {
 
         self.clear_incoming_if_matches(resp.call.id, notifications, state);
 
+        let defer_cam = self.probe_pending && with_video;
+        self.deferred_camera_after_probe = defer_cam;
+        let join_with_video = if defer_cam { false } else { with_video };
+
         let join_params = JoinParams {
             url: resp.livekit_url,
             token: resp.token,
             local_user_id,
-            with_video,
+            with_video: join_with_video,
             audio_in: state.settings.selected_audio_input.clone(),
             audio_out: state.settings.selected_audio_output.clone(),
             camera: state.settings.selected_camera.clone(),
             ai_noise_suppression: state.settings.ai_noise_suppression,
+            effective_mode: self.effective_network_mode,
+            probe_pending: self.probe_pending,
         };
 
-        // Apply persistent user mute/deafen preferences, voice mode, and gains BEFORE joining
-        // so the media worker knows the active VoiceMode (e.g. PushToTalk) prior to mic capture.
+        // Apply persistent user mute/deafen preferences, voice mode, gains, and network profile
+        // BEFORE joining so the media worker knows the active profile prior to room connect.
         let initial_deafened = state.local_deafened;
         let initial_muted = state.local_muted || initial_deafened;
+        let _ = media.set_network_profile(
+            self.effective_network_mode,
+            self.network_transport,
+            self.probe_pending,
+        );
+        let _ = media.set_hw_h264_disabled(state.settings.hw_h264_disabled);
         let _ = media.set_deafened(initial_deafened);
         let _ = media.set_mic_muted(initial_muted);
         let _ = media.set_voice_mode(state.settings.voice_mode);
@@ -1380,6 +1442,7 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.deferred_camera_after_probe = false;
 
         let mut participants =
             self.build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
@@ -1478,6 +1541,7 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.deferred_camera_after_probe = false;
         let had_active = if let Some(active) = state.active_call.take() {
             clear_chat_call_banner_on_local_leave(&active, state);
             true

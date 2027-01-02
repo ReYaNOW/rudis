@@ -369,6 +369,8 @@ mod media_engine_tests {
             audio_out: Some(AUDIO_OUT_SPEAKER_ID.to_string()),
             camera: Some(CAMERA_FRONT_ID.to_string()),
             ai_noise_suppression: true,
+            effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         }
     }
 

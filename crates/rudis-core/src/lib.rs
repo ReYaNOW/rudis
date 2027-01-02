@@ -4,10 +4,12 @@ pub mod call_fsm;
 pub mod diagnostics;
 pub mod format;
 pub mod http_client;
+pub mod network_mode;
 pub mod outbox;
 pub mod picker_cache;
 pub mod runtime;
 pub mod store;
+pub mod survival_arbiter;
 pub mod telemetry;
 pub mod traits;
 pub mod ui_contract;
@@ -16,6 +18,7 @@ pub mod ws_codec;
 pub mod ws_sync;
 
 use rudis_proto::AppVersion;
+pub use rudis_proto::{EffectiveNetworkMode, NetworkModePreference, NetworkTransportClass};
 
 /// Default Rudis server URL used on the login screen and for startup update checks.
 pub const DEFAULT_SERVER_URL: &str = match option_env!("RUDIS_DEFAULT_SERVER_URL") {
@@ -84,18 +87,19 @@ pub use traits::{
     FrameSink, GlobalHotkeyAction, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, InMemorySecretStore, InMemoryStorage, JoinParams, LocalScreenShareState,
     MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MemoryPartFileStorage, MockMediaEngine,
-    MockMediaSnapshot, ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink,
-    PartFileStorage, RemoteScreenState, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
-    ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind,
-    SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry, UiVideoFrame,
-    UiWaker, UpdateInstaller, VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame,
-    parse_legacy_ptt_key,
+    MockMediaSnapshot, MockNetworkProfileCall, MockRoomDataCall, MockTrackSubscriptionCall,
+    ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, PartFileStorage,
+    RemoteScreenState, RemoteTrackKind, RemoteVideoQuality, ScreenAudioMode, ScreenContentType,
+    ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo,
+    ScreenSourceKind, SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry,
+    TileScreenSubscription, UiVideoFrame, UiWaker, UpdateInstaller, VideoColorSpace, VideoSlot,
+    VoiceMode, YuvI420Frame, parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, DiagnosticReportStatus,
     GifPreviewState, IncomingCallState, MemoryTrimLevel, OutboxItemView, OutboxStatus,
-    UpdateOfferView, UpdateUiState, WsConnectionState,
+    SurvivalVideoStatus, UpdateOfferView, UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,
@@ -161,6 +165,8 @@ mod tests {
                 audio_out: Some("spk-1".to_string()),
                 camera: Some("cam-1".to_string()),
                 ai_noise_suppression: true,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .unwrap();

@@ -177,6 +177,8 @@ fn refresh_token_does_not_block_current_thread_runtime() {
                 audio_out: None,
                 camera: Some(CAMERA_FRONT_ID.into()),
                 ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .unwrap();
@@ -245,6 +247,8 @@ fn set_mic_muted_and_deafened_forward_effective_mute_to_bridge() {
                 audio_out: None,
                 camera: Some(CAMERA_FRONT_ID.into()),
                 ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .unwrap();
@@ -298,6 +302,8 @@ fn on_camera_failed_resets_camera_state_and_rejects_stale_session() {
                 audio_out: None,
                 camera: Some(CAMERA_FRONT_ID.into()),
                 ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .unwrap();

@@ -1381,6 +1381,7 @@ async fn call_peer_telemetry_updates_rtt_and_expires_after_6s_ttl() {
             screen_codec: None,
             screen_hw_encoder: None,
             screen_bitrate_kbps: None,
+            available_incoming_bitrate_kbps: None,
         },
         None,
         &media,
