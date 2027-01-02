@@ -6,7 +6,7 @@ description = "Pure-Rust media codecs: ThumbHash and progressive JXL decoding"
 
 [features]
 default = ["raster", "jxl", "thumbhash"]
-raster = ["thumbhash", "dep:image", "dep:image-webp"]
+raster = ["jxl", "thumbhash", "dep:image", "dep:image-webp"]
 jxl = ["dep:jxl"]
 thumbhash = ["dep:thumbhash"]
 toc = ["jxl", "dep:jxl-oxide"]
