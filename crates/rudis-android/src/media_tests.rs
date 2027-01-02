@@ -19,6 +19,14 @@ impl AudioPipelineState {
     pub(crate) fn lock_for_contention_test(&self) -> impl Drop + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub(crate) fn fe_calls_for_test(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .noise_suppressor
+            .fe_calls()
+    }
 }
 
 impl AndroidMediaEngine {
@@ -332,4 +340,55 @@ fn on_camera_failed_resets_camera_state_and_rejects_stale_session() {
     let mut sink = CountingSink(0);
     engine.poll_video_frames(&mut sink);
     assert_eq!(sink.0, 0);
+}
+
+#[test]
+fn android_pipeline_uses_silence_bypass_with_preroll() {
+    let pipeline = AudioPipelineState::new();
+    pipeline.set_ai_noise_suppression(true);
+    pipeline.set_active_session(77);
+
+    // 50 hold frames + 3 drain frames of -65 dBFS silence enter BypassedSilence.
+    for _ in 0..53 {
+        let mut quiet = [18_i16; 480];
+        let _ = pipeline.process_frame_i16(77, &mut quiet, 480, 48_000, 1, 1);
+    }
+
+    // Next 20 silent frames must bypass FastEnhancer-M completely (0 FE calls).
+    let calls_before_bypass = pipeline.fe_calls_for_test();
+    for _ in 0..20 {
+        let mut quiet = [18_i16; 480];
+        let _ = pipeline.process_frame_i16(77, &mut quiet, 480, 48_000, 1, 1);
+        assert!(quiet.iter().all(|&s| s == 0));
+    }
+    assert_eq!(
+        pipeline.fe_calls_for_test(),
+        calls_before_bypass,
+        "Android 48 kHz single-band silence after drain must bypass FE"
+    );
+
+    // Speech onset wakes with 2 pre-roll frames + 1 current frame = +3 FE calls.
+    let two_pi_f = 2.0 * std::f64::consts::PI * 300.0 / 48_000.0;
+    let mut speech = [0_i16; 480];
+    for (i, s) in speech.iter_mut().enumerate() {
+        *s = ((i as f64 * two_pi_f).sin() * 8000.0) as i16;
+    }
+    let _ = pipeline.process_frame_i16(77, &mut speech, 480, 48_000, 1, 1);
+    assert_eq!(
+        pipeline.fe_calls_for_test(),
+        calls_before_bypass + 3,
+        "Android speech onset must warm STFT with 20 ms (2-frame) pre-roll"
+    );
+
+    // Negative cases: sample_rate != 48_000 or bands != 1 must skip FastEnhancer-M.
+    let calls_before_non48k = pipeline.fe_calls_for_test();
+    let mut frame_16k = [4000_i16; 160];
+    let _ = pipeline.process_frame_i16(77, &mut frame_16k, 160, 16_000, 1, 1);
+    assert_eq!(pipeline.fe_calls_for_test(), calls_before_non48k);
+    assert!(pipeline.desired_webrtc_ns());
+
+    let mut frame_2bands = [4000_i16; 960];
+    let _ = pipeline.process_frame_i16(77, &mut frame_2bands, 480, 48_000, 1, 2);
+    assert_eq!(pipeline.fe_calls_for_test(), calls_before_non48k);
+    assert!(pipeline.desired_webrtc_ns());
 }
