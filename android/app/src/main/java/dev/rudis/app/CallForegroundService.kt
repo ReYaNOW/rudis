@@ -85,17 +85,35 @@ class CallForegroundService : Service() {
         private var currentMuted: Boolean = false
 
         @Volatile
+        private var desiredMuted: Boolean = false
+
+        @Volatile
         private var currentWithVideo: Boolean = false
 
         @Volatile
         private var desiredWithVideo: Boolean = false
 
+        @Volatile
+        internal var cameraPromotionFailedCallback: (() -> Unit)? = null
+
+        internal enum class PromoteOutcome {
+            STARTED_WITH_VIDEO,
+            STARTED_AUDIO_ONLY,
+            FELL_BACK_TO_MICROPHONE,
+            FAILED_STOPPED,
+        }
+
         fun isRunning(): Boolean = running
 
         internal fun isDesiredWithVideo(): Boolean = desiredWithVideo
 
-        internal fun onStartRequested(effectiveVideo: Boolean) {
+        internal fun isDesiredMuted(): Boolean = desiredMuted
+
+        internal fun isCurrentMuted(): Boolean = currentMuted
+
+        internal fun onStartRequested(effectiveVideo: Boolean, muted: Boolean = false) {
             desiredWithVideo = effectiveVideo
+            desiredMuted = muted
         }
 
         internal fun onUpgradeCameraRequested(): Boolean {
@@ -112,8 +130,14 @@ class CallForegroundService : Service() {
             desiredWithVideo = false
         }
 
+        internal fun onMuteStateUpdated(muted: Boolean) {
+            desiredMuted = muted
+            currentMuted = muted
+        }
+
         internal fun onStopRequested() {
             desiredWithVideo = false
+            desiredMuted = false
             running = false
             currentWithVideo = false
             currentMuted = false
@@ -123,6 +147,92 @@ class CallForegroundService : Service() {
             intentWithVideo && desiredWithVideo
 
         internal fun resolveDowngradeWithVideo(): Boolean = desiredWithVideo
+
+        internal fun resolveEffectiveMuted(): Boolean = desiredMuted
+
+        internal fun resolveToggleMuteTarget(): Boolean = !desiredMuted
+
+        internal fun resolveNotificationStatus(muted: Boolean): String =
+            if (muted) LABEL_STATUS_MUTED else LABEL_STATUS_ACTIVE
+
+        internal fun onToggleMuteRequested(
+            dispatchSetMuted: (targetMuted: Boolean) -> Boolean,
+        ): Boolean {
+            val targetMuted = resolveToggleMuteTarget()
+            // Do not optimistically flip desiredMuted/currentMuted or redraw the notification:
+            // Rust is the source of truth (e.g. while deafened or if mute fails) and will push
+            // the confirmed effective mute state back via updateMuteState().
+            return dispatchSetMuted(targetMuted)
+        }
+
+        internal fun notifyCameraPromotionFailed() {
+            RudisApp.callServiceController.onCameraFgsPromotionFailed()
+            cameraPromotionFailedCallback?.invoke()
+        }
+
+        internal fun promoteWithFallback(
+            withVideo: Boolean,
+            hasCameraPermission: Boolean,
+            muted: Boolean,
+            startForegroundFn: (effectiveVideo: Boolean, muted: Boolean, fgsType: Int) -> Unit,
+            stopSelfFn: () -> Unit,
+            onCameraPromotionFailed: () -> Unit,
+            onWarn: (String) -> Unit = {},
+        ): PromoteOutcome {
+            val effectiveVideo = withVideo && hasCameraPermission
+            val primaryType = resolveCallFgsType(effectiveVideo, hasCameraPermission)
+            val primaryFailed = try {
+                startForegroundFn(effectiveVideo, muted, primaryType)
+                false
+            } catch (e: SecurityException) {
+                onWarn("startForeground(type=$primaryType) SecurityException: $e")
+                true
+            } catch (e: Exception) {
+                onWarn("startForeground(type=$primaryType) failed: $e")
+                true
+            }
+
+            if (!primaryFailed) {
+                running = true
+                currentWithVideo = effectiveVideo
+                currentMuted = muted
+                if (withVideo && !effectiveVideo) {
+                    desiredWithVideo = false
+                    onCameraPromotionFailed()
+                }
+                return if (effectiveVideo) {
+                    PromoteOutcome.STARTED_WITH_VIDEO
+                } else {
+                    PromoteOutcome.STARTED_AUDIO_ONLY
+                }
+            }
+
+            // If MICROPHONE | CAMERA failed, retry with MICROPHONE only before giving up.
+            if (effectiveVideo) {
+                desiredWithVideo = false
+                currentWithVideo = false
+                val fallbackSucceeded = try {
+                    startForegroundFn(false, muted, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    true
+                } catch (e: Exception) {
+                    onWarn("startForeground microphone fallback failed: $e")
+                    false
+                }
+                if (fallbackSucceeded) {
+                    running = true
+                    currentWithVideo = false
+                    currentMuted = muted
+                    onCameraPromotionFailed()
+                    return PromoteOutcome.FELL_BACK_TO_MICROPHONE
+                }
+                stopSelfFn()
+                onCameraPromotionFailed()
+                return PromoteOutcome.FAILED_STOPPED
+            }
+
+            stopSelfFn()
+            return PromoteOutcome.FAILED_STOPPED
+        }
 
         fun hasCameraPermission(context: Context): Boolean =
             context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -137,7 +247,7 @@ class CallForegroundService : Service() {
             muted: Boolean = false,
         ): CallFgsStartResult {
             val effectiveVideo = withVideo && hasCameraPermission(context)
-            onStartRequested(effectiveVideo)
+            onStartRequested(effectiveVideo, muted)
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_WITH_VIDEO, effectiveVideo)
@@ -146,6 +256,7 @@ class CallForegroundService : Service() {
             val result = startServiceSafely(context, intent)
             if (result is CallFgsStartResult.Unavailable && !running) {
                 desiredWithVideo = false
+                desiredMuted = false
             }
             return result
         }
@@ -163,7 +274,7 @@ class CallForegroundService : Service() {
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_UPGRADE_CAMERA
                 putExtra(EXTRA_WITH_VIDEO, true)
-                putExtra(EXTRA_MUTED, currentMuted)
+                putExtra(EXTRA_MUTED, desiredMuted)
             }
             try {
                 context.startForegroundService(intent)
@@ -180,14 +291,14 @@ class CallForegroundService : Service() {
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_DOWNGRADE_MICROPHONE
                 putExtra(EXTRA_WITH_VIDEO, false)
-                putExtra(EXTRA_MUTED, currentMuted)
+                putExtra(EXTRA_MUTED, desiredMuted)
             }
             updateRunningServiceSafely(context, intent)
         }
 
         /** Updates mute state shown in the ongoing call notification. */
         fun updateMuteState(context: Context, muted: Boolean) {
-            currentMuted = muted
+            onMuteStateUpdated(muted)
             if (!running) return
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_UPDATE_STATE
@@ -248,13 +359,12 @@ class CallForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
-                val nextMuted = !currentMuted
-                currentMuted = nextMuted
-                val payload = JSONObject()
-                    .put("type", "set_muted")
-                    .put("muted", nextMuted)
-                NativeBridge.sendHostEventJson(payload)
-                promoteForeground(resolveStartWithVideo(currentWithVideo), currentMuted)
+                onToggleMuteRequested { targetMuted ->
+                    val payload = JSONObject()
+                        .put("type", "set_muted")
+                        .put("muted", targetMuted)
+                    NativeBridge.sendHostEventJson(payload)
+                }
                 return START_NOT_STICKY
             }
             ACTION_LEAVE_CALL -> {
@@ -266,27 +376,23 @@ class CallForegroundService : Service() {
             ACTION_UPGRADE_CAMERA -> {
                 val intentWantVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, true) ?: true
                 val wantVideo = resolveStartWithVideo(intentWantVideo)
-                val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
-                promoteForeground(withVideo = wantVideo, muted = muted)
+                promoteForeground(withVideo = wantVideo, muted = resolveEffectiveMuted())
                 return START_NOT_STICKY
             }
             ACTION_DOWNGRADE_MICROPHONE -> {
-                val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
-                promoteForeground(withVideo = resolveDowngradeWithVideo(), muted = muted)
+                promoteForeground(withVideo = resolveDowngradeWithVideo(), muted = resolveEffectiveMuted())
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_STATE -> {
                 val intentWithVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, currentWithVideo) ?: currentWithVideo
                 val withVideo = resolveStartWithVideo(intentWithVideo)
-                val muted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
-                promoteForeground(withVideo = withVideo, muted = muted)
+                promoteForeground(withVideo = withVideo, muted = resolveEffectiveMuted())
                 return START_NOT_STICKY
             }
             else -> {
                 val intentWithVideo = intent?.getBooleanExtra(EXTRA_WITH_VIDEO, false) ?: false
                 val withVideo = resolveStartWithVideo(intentWithVideo)
-                val muted = intent?.getBooleanExtra(EXTRA_MUTED, false) ?: false
-                promoteForeground(withVideo = withVideo, muted = muted)
+                promoteForeground(withVideo = withVideo, muted = resolveEffectiveMuted())
                 return START_NOT_STICKY
             }
         }
@@ -296,57 +402,32 @@ class CallForegroundService : Service() {
         running = false
         currentWithVideo = false
         desiredWithVideo = false
+        currentMuted = false
+        desiredMuted = false
         super.onDestroy()
     }
 
     private fun promoteForeground(withVideo: Boolean, muted: Boolean) {
-        val camPerm = hasCameraPermission(this)
-        val effectiveVideo = withVideo && camPerm
-        val fgsType = resolveCallFgsType(effectiveVideo, camPerm)
-        val notification = buildCallNotification(effectiveVideo, muted)
-
-        try {
-            startForeground(NOTIFICATION_ID, notification, fgsType)
-            running = true
-            currentWithVideo = effectiveVideo
-            currentMuted = muted
-            return
-        } catch (e: SecurityException) {
-            Log.w(TAG, "startForeground(type=$fgsType) SecurityException: $e")
-        } catch (e: Exception) {
-            if (Build.VERSION.SDK_INT >= 31 && e is ForegroundServiceStartNotAllowedException) {
-                Log.w(TAG, "startForeground not allowed: $e")
-            } else {
-                Log.w(TAG, "startForeground failed: $e")
-            }
-        }
-
-        // If MICROPHONE | CAMERA failed, retry with MICROPHONE only before giving up.
-        if (effectiveVideo) {
-            try {
-                val micOnlyNotification = buildCallNotification(withVideo = false, muted = muted)
-                startForeground(
-                    NOTIFICATION_ID,
-                    micOnlyNotification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-                )
-                running = true
-                currentWithVideo = false
-                desiredWithVideo = false
-                currentMuted = muted
-                return
-            } catch (e: Exception) {
-                Log.w(TAG, "startForeground microphone fallback failed: $e")
-            }
-        }
-
-        stopForegroundAndSelf()
+        promoteWithFallback(
+            withVideo = withVideo,
+            hasCameraPermission = hasCameraPermission(this),
+            muted = muted,
+            startForegroundFn = { effectiveVideo, effectiveMuted, fgsType ->
+                val notification = buildCallNotification(effectiveVideo, effectiveMuted)
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            },
+            stopSelfFn = { stopForegroundAndSelf() },
+            onCameraPromotionFailed = { notifyCameraPromotionFailed() },
+            onWarn = { Log.w(TAG, it) },
+        )
     }
 
     private fun stopForegroundAndSelf() {
         running = false
         currentWithVideo = false
         desiredWithVideo = false
+        currentMuted = false
+        desiredMuted = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: RuntimeException) {
@@ -417,7 +498,7 @@ class CallForegroundService : Service() {
         ).build()
 
         val title = if (withVideo) LABEL_TITLE_VIDEO else LABEL_TITLE_AUDIO
-        val status = if (muted) LABEL_STATUS_MUTED else LABEL_STATUS_ACTIVE
+        val status = resolveNotificationStatus(muted)
 
         return Notification.Builder(this, CHANNEL_CALL)
             .setSmallIcon(R.drawable.ic_call_notification)

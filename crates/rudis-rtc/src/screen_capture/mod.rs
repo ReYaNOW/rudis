@@ -5,6 +5,8 @@
 pub mod linux_wayland;
 pub mod linux_x11;
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_audio;
 pub mod synthetic;
 pub mod windows;
 

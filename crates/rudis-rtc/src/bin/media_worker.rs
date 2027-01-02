@@ -106,9 +106,9 @@ const MIC_NORMAL_MAX_BITRATE: u64 = 64_000;
 const MIC_SURVIVAL_MAX_BITRATE: u64 = 12_000;
 const CAMERA_SURVIVAL_WIDTH: u32 = 320;
 const CAMERA_SURVIVAL_HEIGHT: u32 = 180;
-const CAMERA_SURVIVAL_MAX_BITRATE: u64 = 48_000;
-const CAMERA_SURVIVAL_MAX_FPS: f64 = 8.0;
-const CAMERA_SURVIVAL_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+const CAMERA_SURVIVAL_MAX_BITRATE: u64 = 32_000;
+const CAMERA_SURVIVAL_MAX_FPS: f64 = 6.0;
+const CAMERA_SURVIVAL_FRAME_INTERVAL: Duration = Duration::from_millis(167);
 
 #[must_use]
 fn build_room_options(effective_mode: EffectiveNetworkMode, probe_pending: bool) -> RoomOptions {
@@ -2203,9 +2203,12 @@ mod tests {
     #[test]
     fn camera_publish_options_normal_has_nonempty_simulcast_layers_for_hd_and_vga() {
         // HD (>= 960): 2 non-empty layers (320x180@45k/8fps, 640x360@200k/15fps).
+        let default_opts = TrackPublishOptions::default();
         let hd = build_camera_publish_options(EffectiveNetworkMode::Normal, 1280, 720);
         assert_eq!(hd.source, TrackSource::Camera);
         assert!(hd.simulcast);
+        assert_eq!(hd.video_codec, default_opts.video_codec);
+        assert!(hd.video_encoding.is_none());
         let hd_layers = hd.simulcast_layers.expect("HD simulcast_layers");
         assert_eq!(hd_layers.len(), 2);
         assert_eq!((hd_layers[0].width, hd_layers[0].height), (320, 180));
@@ -2229,7 +2232,9 @@ mod tests {
     }
 
     #[test]
-    fn camera_publish_options_survival_uses_320x180_8fps_48k_no_simulcast_no_fec_av1() {
+    fn camera_publish_options_survival_uses_320x180_6fps_32k_no_simulcast_no_fec_av1() {
+        assert_eq!((CAMERA_SURVIVAL_WIDTH, CAMERA_SURVIVAL_HEIGHT), (320, 180));
+        assert_eq!(CAMERA_SURVIVAL_FRAME_INTERVAL, Duration::from_millis(167));
         let opts = build_camera_publish_options(EffectiveNetworkMode::Survival, 1280, 720);
         assert_eq!(opts.source, TrackSource::Camera);
         assert!(!opts.simulcast);
@@ -2237,8 +2242,8 @@ mod tests {
         assert_eq!(opts.fec, FecProtection::DISABLED);
         assert_eq!(opts.video_codec, VideoCodec::AV1);
         let enc = opts.video_encoding.expect("survival camera encoding");
-        assert_eq!(enc.max_bitrate, 48_000);
-        assert!((enc.max_framerate - 8.0).abs() < 1e-6);
+        assert_eq!(enc.max_bitrate, 32_000);
+        assert!((enc.max_framerate - 6.0).abs() < 1e-6);
     }
 
     #[test]

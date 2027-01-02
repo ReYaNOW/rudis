@@ -109,6 +109,178 @@ class CallShellLogicTest {
         CallForegroundService.onStopRequested()
     }
 
+    @Test
+    fun fgsUpdateMuteStateBeforeOnStartCommandIsNotOverwrittenByStaleStartExtra() {
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.isDesiredMuted())
+
+        // 1. tryStart(muted = false) queues ACTION_START(EXTRA_MUTED = false) while running == false.
+        CallForegroundService.onStartRequested(effectiveVideo = false, muted = false)
+        assertFalse(CallForegroundService.isDesiredMuted())
+
+        // 2. updateMuteState(muted = true) arrives before onStartCommand(ACTION_START) runs.
+        CallForegroundService.onMuteStateUpdated(true)
+        assertTrue(CallForegroundService.isDesiredMuted())
+
+        // 3. Delayed ACTION_START must resolve desiredMuted == true, not stale EXTRA_MUTED == false.
+        assertTrue(CallForegroundService.resolveEffectiveMuted())
+        assertEquals(
+            CallForegroundService.LABEL_STATUS_MUTED,
+            CallForegroundService.resolveNotificationStatus(CallForegroundService.resolveEffectiveMuted()),
+        )
+
+        // 4. Subsequent unmute before ACTION_UPDATE_STATE also wins via desiredMuted.
+        CallForegroundService.onMuteStateUpdated(false)
+        assertFalse(CallForegroundService.resolveEffectiveMuted())
+        assertEquals(
+            CallForegroundService.LABEL_STATUS_ACTIVE,
+            CallForegroundService.resolveNotificationStatus(CallForegroundService.resolveEffectiveMuted()),
+        )
+
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.isDesiredMuted())
+    }
+
+    @Test
+    fun fgsToggleMuteWaitsForRustConfirmationInsteadOfOptimisticStatusFlip() {
+        CallForegroundService.onStopRequested()
+        CallForegroundService.onStartRequested(effectiveVideo = false, muted = false)
+
+        // User is deafened -> Rust pushes effective mute = true.
+        CallForegroundService.onMuteStateUpdated(true)
+        assertTrue(CallForegroundService.isDesiredMuted())
+        assertTrue(CallForegroundService.isCurrentMuted())
+
+        // Tapping notification mute button dispatches set_muted(false) to Rust without
+        // optimistically flipping notification state to unmuted.
+        val dispatchedTargets = mutableListOf<Boolean>()
+        val sent = CallForegroundService.onToggleMuteRequested { targetMuted ->
+            dispatchedTargets.add(targetMuted)
+            true
+        }
+        assertTrue(sent)
+        assertEquals(listOf(false), dispatchedTargets)
+        assertTrue(CallForegroundService.isDesiredMuted())
+        assertTrue(CallForegroundService.isCurrentMuted())
+        assertEquals(
+            CallForegroundService.LABEL_STATUS_MUTED,
+            CallForegroundService.resolveNotificationStatus(CallForegroundService.resolveEffectiveMuted()),
+        )
+
+        // If Rust keeps effective mute == true (e.g. still deafened), state stays muted.
+        CallForegroundService.onMuteStateUpdated(true)
+        assertTrue(CallForegroundService.resolveEffectiveMuted())
+
+        // Once Rust confirms effective mute == false, notification state updates.
+        CallForegroundService.onMuteStateUpdated(false)
+        assertFalse(CallForegroundService.resolveEffectiveMuted())
+        assertEquals(
+            CallForegroundService.LABEL_STATUS_ACTIVE,
+            CallForegroundService.resolveNotificationStatus(CallForegroundService.resolveEffectiveMuted()),
+        )
+
+        CallForegroundService.onStopRequested()
+    }
+
+    @Test
+    fun fgsCameraPromotionFallbackToMicrophoneNotifiesAndResetsDesiredVideo() {
+        CallForegroundService.onStopRequested()
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+
+        val startedTypes = mutableListOf<Int>()
+        var stopped = false
+        var cameraFailNotifications = 0
+
+        val outcome = CallForegroundService.promoteWithFallback(
+            withVideo = true,
+            hasCameraPermission = true,
+            muted = false,
+            startForegroundFn = { effectiveVideo, _, fgsType ->
+                startedTypes.add(fgsType)
+                if (effectiveVideo) {
+                    throw SecurityException("CAMERA FGS denied in background")
+                }
+            },
+            stopSelfFn = { stopped = true },
+            onCameraPromotionFailed = { cameraFailNotifications += 1 },
+        )
+
+        assertEquals(CallForegroundService.Companion.PromoteOutcome.FELL_BACK_TO_MICROPHONE, outcome)
+        assertEquals(
+            listOf(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            ),
+            startedTypes,
+        )
+        assertFalse(stopped)
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+        assertTrue(CallForegroundService.isRunning())
+        assertEquals(1, cameraFailNotifications)
+
+        // If both CAMERA and MICROPHONE fallback fail, service stops AND still notifies camera failure.
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+        var bothFailedStopped = false
+        var bothFailedCameraNotifications = 0
+
+        val failedOutcome = CallForegroundService.promoteWithFallback(
+            withVideo = true,
+            hasCameraPermission = true,
+            muted = false,
+            startForegroundFn = { _, _, _ ->
+                throw SecurityException("FGS start not allowed")
+            },
+            stopSelfFn = { bothFailedStopped = true },
+            onCameraPromotionFailed = { bothFailedCameraNotifications += 1 },
+        )
+
+        assertEquals(CallForegroundService.Companion.PromoteOutcome.FAILED_STOPPED, failedOutcome)
+        assertTrue(bothFailedStopped)
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+        assertEquals(1, bothFailedCameraNotifications)
+
+        CallForegroundService.onStopRequested()
+    }
+
+    @Test
+    fun fgsNotifyCameraPromotionFailedInvokesControllerEvenWithoutActivityCallback() {
+        val prevController = RudisApp.callServiceController
+        val prevCallback = CallForegroundService.cameraPromotionFailedCallback
+        var controllerPromotionFailedCalls = 0
+        var legacyStopCalls = 0
+        var activityCallbackCalls = 0
+        try {
+            RudisApp.callServiceController = object : CallServiceController {
+                override fun onCameraFgsPromotionFailed() {
+                    controllerPromotionFailedCalls += 1
+                }
+
+                override fun stopCameraForBackground() {
+                    legacyStopCalls += 1
+                }
+            }
+            CallForegroundService.cameraPromotionFailedCallback = null
+
+            // Destroyed Activity (null callback): controller still stops camera and emits camera_failed.
+            CallForegroundService.notifyCameraPromotionFailed()
+            assertEquals(1, controllerPromotionFailedCalls)
+            assertEquals(0, legacyStopCalls)
+            assertEquals(0, activityCallbackCalls)
+
+            // Active Activity: both controller and Activity UI callback are invoked.
+            CallForegroundService.cameraPromotionFailedCallback = { activityCallbackCalls += 1 }
+            CallForegroundService.notifyCameraPromotionFailed()
+            assertEquals(2, controllerPromotionFailedCalls)
+            assertEquals(0, legacyStopCalls)
+            assertEquals(1, activityCallbackCalls)
+        } finally {
+            RudisApp.callServiceController = prevController
+            CallForegroundService.cameraPromotionFailedCallback = prevCallback
+        }
+    }
+
     // ---- 2. AudioOutputObserver canonical mapping ----
 
     @Test

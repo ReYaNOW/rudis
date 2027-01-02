@@ -312,6 +312,12 @@ interface CallServiceController {
 
     /** Synchronously stops local camera capture when the Activity leaves foreground. */
     fun stopCameraForBackground() {}
+
+    /**
+     * Stops local camera capture and notifies Rust (`camera_failed` host event) when
+     * `CallForegroundService` fails to promote `FOREGROUND_SERVICE_TYPE_CAMERA`.
+     */
+    fun onCameraFgsPromotionFailed() {}
 }
 
 /**

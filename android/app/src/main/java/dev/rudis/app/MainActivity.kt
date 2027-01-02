@@ -320,6 +320,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         super.onCreate(savedInstanceState)
 
         currentInstance = this
+        CallForegroundService.cameraPromotionFailedCallback = {
+            mainHandler.post {
+                onCameraFgsPromotionFailed()
+            }
+        }
         RudisApp.pickersDelegate.restoreInstanceState(savedInstanceState)
         activityGen = NEXT_GENERATION.incrementAndGet()
         density = resources.displayMetrics.density
@@ -490,6 +495,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         surfaceReady = false
         if (currentInstance === this) {
             currentInstance = null
+            CallForegroundService.cameraPromotionFailedCallback = null
         }
         if (gen > 0L) {
             NativeBridge.nativeDetachActivity(gen)
@@ -819,6 +825,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 }
             }
         }
+    }
+
+    private fun onCameraFgsPromotionFailed() {
+        if (activityGen <= 0L) return
+        if (isActivityVisible()) {
+            showToast(CallPermissionGate.MSG_CAMERA_START_FAILED)
+        }
+        requestFrameOnMain()
     }
 
     // ---- Insets ----

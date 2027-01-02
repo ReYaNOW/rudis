@@ -1,5 +1,12 @@
 package dev.rudis.app
 
+import io.livekit.android.room.participant.BackupVideoCodec
+import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.VideoCaptureParameter
+import io.livekit.android.room.track.VideoCodec
+import io.livekit.android.room.track.VideoEncoding
+import io.livekit.android.room.track.VideoPreset169
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -8,6 +15,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Collections
@@ -352,5 +361,450 @@ class LiveKitBridgeMediaSyncTest {
 
         assertFalse(trackLookupCalled)
         assertFalse(facingUpdated)
+    }
+
+    // ---- Wave 3 Bug #1: republishAfterReconnect defers camera while Probe is pending ----
+
+    @Test
+    fun reconnectDefersCameraWhenProbePendingAndCameraWasActive() {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = false,
+        )
+        assertFalse(state.shouldStartCameraOnInitialConnect())
+
+        // Airplane -> Cellular enters Probe before refreshToken reconnect completes.
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = true,
+            consumeDeferredCamera = false,
+        )
+
+        val action = resolveReconnectCameraAction(
+            networkProfileState = state,
+            cameraActive = true,
+        )
+
+        assertEquals(ReconnectCameraAction.DEFERRED_FOR_PROBE, action)
+        assertTrue(state.isInitialConnectCompleted())
+        assertTrue(state.hasDeferredCamera())
+
+        // Once Probe finishes, deferred camera is ready to start.
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertTrue(state.consumePendingCameraStartIfReady())
+        assertFalse(state.hasDeferredCamera())
+    }
+
+    @Test
+    fun reconnectDeferredCameraRespectsCancellationDuringProbe() {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = false,
+        )
+        state.shouldStartCameraOnInitialConnect()
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = true,
+            consumeDeferredCamera = false,
+        )
+
+        assertEquals(
+            ReconnectCameraAction.DEFERRED_FOR_PROBE,
+            resolveReconnectCameraAction(state, cameraActive = true),
+        )
+        assertTrue(state.hasDeferredCamera())
+
+        // User turns camera off while still in Probe.
+        assertFalse(state.onCameraRequested(false))
+        assertFalse(state.hasDeferredCamera())
+
+        // Probe finishes: camera must stay off.
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertFalse(state.consumePendingCameraStartIfReady())
+    }
+
+    @Test
+    fun reconnectStartsCameraImmediatelyWhenProbeNotPending() {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = false,
+        )
+        state.shouldStartCameraOnInitialConnect()
+
+        assertEquals(
+            ReconnectCameraAction.START_NOW,
+            resolveReconnectCameraAction(state, cameraActive = true),
+        )
+        assertFalse(state.hasDeferredCamera())
+
+        // Pending initial camera also starts when Probe is not pending.
+        val pendingState = CallNetworkProfileState()
+        pendingState.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = true,
+        )
+        assertEquals(
+            ReconnectCameraAction.START_NOW,
+            resolveReconnectCameraAction(pendingState, cameraActive = false),
+        )
+        assertFalse(pendingState.hasDeferredCamera())
+    }
+
+    @Test
+    fun reconnectSkipsCameraWhenBackgroundedOrProbeKeepsPendingCameraDeferred() {
+        val bgState = CallNetworkProfileState()
+        bgState.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = true,
+        )
+        bgState.onAppForegroundChanged(false)
+        assertEquals(
+            ReconnectCameraAction.NONE,
+            resolveReconnectCameraAction(bgState, cameraActive = true),
+        )
+        assertFalse(bgState.hasDeferredCamera())
+
+        val probePendingOnly = CallNetworkProfileState()
+        probePendingOnly.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = true,
+            withVideo = true,
+        )
+        assertEquals(
+            ReconnectCameraAction.NONE,
+            resolveReconnectCameraAction(probePendingOnly, cameraActive = false),
+        )
+        assertTrue(probePendingOnly.hasDeferredCamera())
+    }
+
+    // ---- Wave 3 Bug #2: setNetworkProfile skips track republish when room is not CONNECTED ----
+
+    @Test
+    fun networkProfileUpdatesDefaultsButSkipsRepublishWhenDisconnectedOrReconnecting() = runBlocking {
+        for (roomState in listOf("DISCONNECTED", "RECONNECTING")) {
+            val state = CallNetworkProfileState()
+            state.onJoinStarted(
+                effectiveMode = EFFECTIVE_MODE_NORMAL,
+                probePending = true,
+                withVideo = true,
+            )
+            state.shouldStartCameraOnInitialConnect()
+            assertTrue(state.hasDeferredCamera())
+
+            // Profile changes while offline/reconnecting.
+            state.onNetworkProfileUpdated(
+                mode = EFFECTIVE_MODE_SURVIVAL,
+                probePending = false,
+                consumeDeferredCamera = false,
+            )
+
+            val appliedDefaults = mutableListOf<Pair<Boolean, Boolean>>()
+            var republishCalled = false
+            val errors = mutableListOf<String>()
+
+            val outcome = applyNetworkProfileLocked(
+                isSessionActive = { true },
+                networkProfileState = state,
+                hasRoom = true,
+                isRoomConnected = { roomState == "CONNECTED" },
+                applyPublishDefaults = { lowBw, survival ->
+                    appliedDefaults.add(lowBw to survival)
+                },
+                republishConnectedTracks = { _, _ ->
+                    republishCalled = true
+                    errors.add("should not emit error while $roomState")
+                },
+            )
+
+            assertEquals(NetworkProfileRepublishOutcome.SKIPPED_ROOM_NOT_CONNECTED, outcome)
+            assertEquals(listOf(true to true), appliedDefaults)
+            assertFalse(republishCalled)
+            assertTrue(errors.isEmpty())
+            // Deferred camera must remain pending for subsequent reconnect.
+            assertTrue(state.hasDeferredCamera())
+        }
+    }
+
+    @Test
+    fun networkProfileSkipsRepublishWhenRoomIsNull() = runBlocking {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = false,
+        )
+        state.shouldStartCameraOnInitialConnect()
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+
+        var defaultsCalled = false
+        var republishCalled = false
+
+        val outcome = applyNetworkProfileLocked(
+            isSessionActive = { true },
+            networkProfileState = state,
+            hasRoom = false,
+            isRoomConnected = { false },
+            applyPublishDefaults = { _, _ -> defaultsCalled = true },
+            republishConnectedTracks = { _, _ -> republishCalled = true },
+        )
+
+        assertEquals(NetworkProfileRepublishOutcome.SKIPPED_ROOM_NOT_CONNECTED, outcome)
+        assertFalse(defaultsCalled)
+        assertFalse(republishCalled)
+        assertTrue(state.isSurvival())
+    }
+
+    @Test
+    fun networkProfileAppliesDefaultsAndRepublishesWhenConnected() = runBlocking {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = false,
+        )
+        state.shouldStartCameraOnInitialConnect()
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+
+        val appliedDefaults = mutableListOf<Pair<Boolean, Boolean>>()
+        val republished = mutableListOf<Pair<Boolean, Boolean>>()
+
+        val outcome = applyNetworkProfileLocked(
+            isSessionActive = { true },
+            networkProfileState = state,
+            hasRoom = true,
+            isRoomConnected = { true },
+            applyPublishDefaults = { lowBw, survival ->
+                appliedDefaults.add(lowBw to survival)
+            },
+            republishConnectedTracks = { lowBw, survival ->
+                republished.add(lowBw to survival)
+            },
+        )
+
+        assertEquals(NetworkProfileRepublishOutcome.APPLIED, outcome)
+        assertEquals(listOf(true to true), appliedDefaults)
+        assertEquals(listOf(true to true), republished)
+    }
+
+    @Test
+    fun networkProfileSkipsWhenSessionStaleOrBeforeInitialConnect() = runBlocking {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = false,
+            withVideo = false,
+        )
+
+        var defaultsCalled = false
+        var republishCalled = false
+
+        val preConnect = applyNetworkProfileLocked(
+            isSessionActive = { true },
+            networkProfileState = state,
+            hasRoom = true,
+            isRoomConnected = { true },
+            applyPublishDefaults = { _, _ -> defaultsCalled = true },
+            republishConnectedTracks = { _, _ -> republishCalled = true },
+        )
+        assertEquals(NetworkProfileRepublishOutcome.PRE_INITIAL_CONNECT, preConnect)
+        assertFalse(defaultsCalled)
+        assertFalse(republishCalled)
+
+        state.shouldStartCameraOnInitialConnect()
+        val stale = applyNetworkProfileLocked(
+            isSessionActive = { false },
+            networkProfileState = state,
+            hasRoom = true,
+            isRoomConnected = { true },
+            applyPublishDefaults = { _, _ -> defaultsCalled = true },
+            republishConnectedTracks = { _, _ -> republishCalled = true },
+        )
+        assertEquals(NetworkProfileRepublishOutcome.STALE_SESSION, stale)
+        assertFalse(defaultsCalled)
+        assertFalse(republishCalled)
+    }
+
+    // ---- O1 E4: Survival AV1 320x180@6fps@32kbps with VP8 backup vs Normal Zero Degradation ----
+
+    @Test
+    fun videoTrackDefaultsSurvivalUsesAv1WithVp8Backup32k6fpsNoSimulcast() {
+        val publish = LiveKitBridge.buildVideoTrackPublishDefaults(survival = true)
+        val expectedEncoding = VideoEncoding(maxBitrate = 32_000, maxFps = 6)
+
+        assertFalse(publish.simulcast)
+        assertNull(publish.simulcastLayers)
+        assertEquals(VideoCodec.AV1.codecName, publish.videoCodec)
+        assertEquals(expectedEncoding, publish.videoEncoding)
+        assertEquals(
+            BackupVideoCodec(
+                codec = VideoCodec.VP8.codecName,
+                encoding = expectedEncoding,
+                simulcast = false,
+            ),
+            publish.backupCodec,
+        )
+
+        val capture = LiveKitBridge.buildVideoTrackCaptureDefaults(
+            facing = CameraPosition.FRONT,
+            survival = true,
+        )
+        assertEquals(CameraPosition.FRONT, capture.position)
+        assertEquals(
+            VideoCaptureParameter(width = 320, height = 180, maxFps = 6),
+            capture.captureParams,
+        )
+    }
+
+    @Test
+    fun videoTrackDefaultsNormalPreservesZeroDegradation() {
+        val publish = LiveKitBridge.buildVideoTrackPublishDefaults(survival = false)
+
+        assertTrue(publish.simulcast)
+        assertEquals(VideoCodec.VP8.codecName, publish.videoCodec)
+        assertNull(publish.videoEncoding)
+        assertNull(publish.backupCodec)
+
+        val layers = publish.simulcastLayers
+        assertNotNull(layers)
+        assertEquals(3, layers!!.size)
+        assertEquals(
+            VideoCaptureParameter(width = 320, height = 180, maxFps = 8),
+            layers[0].capture,
+        )
+        assertEquals(
+            VideoEncoding(maxBitrate = 48_000, maxFps = 8),
+            layers[0].encoding,
+        )
+        assertEquals(VideoPreset169.H360, layers[1])
+        assertEquals(VideoPreset169.H720, layers[2])
+
+        val capture = LiveKitBridge.buildVideoTrackCaptureDefaults(
+            facing = CameraPosition.BACK,
+            survival = false,
+        )
+        assertEquals(LocalVideoTrackOptions(position = CameraPosition.BACK), capture)
+    }
+
+    // ---- F2: Reconnected re-applies network profile diff & deferred camera skipped during RECONNECTING ----
+
+    @Test
+    fun networkProfileDiffAndDeferredCameraApplyAfterReconnected() = runBlocking {
+        val state = CallNetworkProfileState()
+        state.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = true,
+            withVideo = true,
+        )
+        state.shouldStartCameraOnInitialConnect()
+        assertTrue(state.hasDeferredCamera())
+
+        var appliedLowBwAudio: Boolean? = false
+        var appliedSurvivalVideo: Boolean? = false
+        var roomConnected = false
+        val appliedDefaults = mutableListOf<Pair<Boolean, Boolean>>()
+        val republishedMic = mutableListOf<Boolean>()
+        var deferredCameraStarted = 0
+
+        // 1. Profile switches to Survival and Probe ends while room is RECONNECTING.
+        state.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+
+        suspend fun runApply(): NetworkProfileRepublishOutcome = applyNetworkProfileLocked(
+            isSessionActive = { true },
+            networkProfileState = state,
+            hasRoom = true,
+            isRoomConnected = { roomConnected },
+            applyPublishDefaults = { lowBw, survival ->
+                appliedDefaults.add(lowBw to survival)
+            },
+            republishConnectedTracks = { lowBw, survival ->
+                if (appliedLowBwAudio != lowBw) {
+                    republishedMic.add(lowBw)
+                    appliedLowBwAudio = lowBw
+                }
+                val startDeferred = state.consumePendingCameraStartIfReady()
+                appliedSurvivalVideo = survival
+                if (startDeferred) {
+                    deferredCameraStarted += 1
+                }
+            },
+        )
+
+        assertEquals(NetworkProfileRepublishOutcome.SKIPPED_ROOM_NOT_CONNECTED, runApply())
+        assertEquals(listOf(true to true), appliedDefaults)
+        assertTrue(republishedMic.isEmpty())
+        assertEquals(0, deferredCameraStarted)
+        assertEquals(false, appliedLowBwAudio)
+        assertEquals(false, appliedSurvivalVideo)
+        assertTrue(state.hasDeferredCamera())
+
+        // 2. SDK emits RoomEvent.Reconnected (room is now CONNECTED) -> re-run applies diff + deferred camera.
+        roomConnected = true
+        assertEquals(NetworkProfileRepublishOutcome.APPLIED, runApply())
+        assertEquals(listOf(true to true, true to true), appliedDefaults)
+        assertEquals(listOf(true), republishedMic)
+        assertEquals(1, deferredCameraStarted)
+        assertEquals(true, appliedLowBwAudio)
+        assertEquals(true, appliedSurvivalVideo)
+        assertFalse(state.hasDeferredCamera())
+
+        // 3. Re-running with no further diff is idempotent (no duplicate mic republish or camera start).
+        assertEquals(NetworkProfileRepublishOutcome.APPLIED, runApply())
+        assertEquals(listOf(true), republishedMic)
+        assertEquals(1, deferredCameraStarted)
+    }
+
+    // ---- F1: Camera FGS promotion failure stops camera and emits camera_failed for active session ----
+
+    @Test
+    fun cameraFgsPromotionFailureStopsCameraAndEmitsCameraFailedForActiveSession() {
+        var stopCalls = 0
+        val emittedSessions = mutableListOf<Long>()
+
+        handleCameraFgsPromotionFailed(
+            activeSessionId = 42L,
+            stopCamera = { stopCalls += 1 },
+            emitCameraFailed = { sid -> emittedSessions.add(sid) },
+        )
+
+        assertEquals(1, stopCalls)
+        assertEquals(listOf(42L), emittedSessions)
+
+        // When no call session is active (sid <= 0), camera is still stopped without emitting camera_failed.
+        handleCameraFgsPromotionFailed(
+            activeSessionId = 0L,
+            stopCamera = { stopCalls += 1 },
+            emitCameraFailed = { sid -> emittedSessions.add(sid) },
+        )
+
+        assertEquals(2, stopCalls)
+        assertEquals(listOf(42L), emittedSessions)
     }
 }
