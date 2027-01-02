@@ -418,6 +418,7 @@ async fn download_attachment_range_206_416_and_404_rbac_uncompressed() {
     let manifest_json = serde_json::json!({
         "schema_version": 1,
         "version": "0.9.9",
+        "min_supported_version": "0.1.0",
         "published_at": "2027-01-01T00:00:00Z",
         "release_notes": "stage4 test",
         "targets": {
