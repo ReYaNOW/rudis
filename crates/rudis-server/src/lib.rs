@@ -15,9 +15,11 @@ pub mod routes_diagnostics;
 pub mod routes_gifs;
 pub mod routes_link_previews;
 pub mod routes_messages;
+pub mod routes_network;
 pub mod routes_stickers;
 pub mod routes_telemetry;
 pub mod updates;
+pub mod ws_codec;
 pub mod ws_hub;
 
 use std::io::Read;
@@ -40,6 +42,8 @@ use rand::rngs::OsRng;
 use rudis_proto::{canonicalize_username, validate_display_name, validate_password};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -70,6 +74,7 @@ pub struct AppState {
     pub manifest_cache: Arc<updates::ManifestCache>,
     pub gifs: Arc<routes_gifs::GifState>,
     pub link_previews: Arc<routes_link_previews::LinkPreviewState>,
+    pub network_probe_payload: Arc<[u8]>,
 }
 
 impl AppState {
@@ -99,6 +104,7 @@ impl AppState {
             manifest_cache: Arc::new(updates::ManifestCache::new()),
             gifs,
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
+            network_probe_payload: routes_network::build_probe_payload(),
         })
     }
 
@@ -129,6 +135,7 @@ impl AppState {
             manifest_cache: Arc::new(updates::ManifestCache::new()),
             gifs,
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
+            network_probe_payload: routes_network::build_probe_payload(),
         })
     }
 }
@@ -168,17 +175,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(routes_auth::readyz))
         .route("/api/v1/server/info", get(routes_auth::server_info))
         .route("/api/v1/updates/manifest", get(updates::get_manifest))
-        .route(
-            "/api/v1/updates/artifacts/{filename}",
-            get(updates::download_artifact),
-        )
         .route("/api/v1/auth/register", post(routes_auth::register))
         .route("/api/v1/auth/guest", post(routes_auth::guest_login))
         .route("/api/v1/auth/login", post(routes_auth::login))
         .route("/api/v1/auth/refresh", post(routes_auth::refresh))
         .route("/api/v1/auth/logout", post(routes_auth::logout))
         .route("/api/v1/ws-ticket", post(ws_hub::issue_ws_ticket))
-        .route("/api/v1/ws", get(ws_hub::ws_upgrade))
         .route(
             "/api/v1/me",
             get(routes_auth::get_me).patch(routes_auth::patch_me),
@@ -189,10 +191,6 @@ pub fn build_router(state: AppState) -> Router {
             post(routes_link_previews::fetch_link_previews),
         )
         .route("/api/v1/users", get(routes_auth::list_users))
-        .route(
-            "/api/v1/users/{user_id}/avatar",
-            get(routes_avatars::get_user_avatar),
-        )
         .route("/api/v1/chats", get(routes_chats::list_chats))
         .route("/api/v1/chats/dm", post(routes_chats::create_dm))
         .route("/api/v1/chats/group", post(routes_chats::create_group))
@@ -229,17 +227,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/chats/{chat_id}/search",
             get(routes_messages::search_messages),
         )
-        .route(
-            "/api/v1/attachments/{attachment_id}",
-            get(routes_attachments::download_attachment),
-        )
         .route("/api/v1/gifs/trending", get(routes_gifs::trending_gifs))
         .route("/api/v1/gifs/search", get(routes_gifs::search_gifs))
         .route(
             "/api/v1/gifs/categories",
             get(routes_stickers::gif_categories),
         )
-        .route("/api/v1/gifs/proxy", get(routes_gifs::proxy_gif))
         .route(
             "/api/v1/gifs/favorites",
             get(routes_gifs::list_favorite_gifs).post(routes_gifs::add_favorite_gif),
@@ -259,10 +252,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/stickers/search",
             get(routes_stickers::search_stickers),
-        )
-        .route(
-            "/api/v1/stickers/proxy",
-            get(routes_stickers::proxy_sticker),
         )
         .route(
             "/api/v1/chats/{chat_id}/stickers/import",
@@ -346,6 +335,37 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/revoke-sessions",
             post(routes_admin::revoke_user_sessions),
         )
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .compress_when(DefaultPredicate::new().and(SizeAbove::new(256))),
+        );
+
+    // Binary, streaming, WebSocket, and network probe routes are physically
+    // excluded from `CompressionLayer` so HTTP Range (206), updater artifact
+    // `Content-Length`, WS upgrades, and incompressible probes are never altered.
+    let binary_routes = Router::new()
+        .route("/api/v1/ws", get(ws_hub::ws_upgrade))
+        .route(
+            "/api/v1/attachments/{attachment_id}",
+            get(routes_attachments::download_attachment),
+        )
+        .route(
+            "/api/v1/users/{user_id}/avatar",
+            get(routes_avatars::get_user_avatar),
+        )
+        .route("/api/v1/gifs/proxy", get(routes_gifs::proxy_gif))
+        .route(
+            "/api/v1/stickers/proxy",
+            get(routes_stickers::proxy_sticker),
+        )
+        .route(
+            "/api/v1/updates/artifacts/{filename}",
+            get(updates::download_artifact),
+        )
+        .route("/api/v1/network/probe", get(routes_network::network_probe))
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT));
 
     let avatar_routes = Router::new().route(
@@ -379,6 +399,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::disable());
 
     let router = json_routes
+        .merge(binary_routes)
         .merge(diagnostics_routes)
         .merge(avatar_routes)
         .merge(upload_routes)
@@ -499,6 +520,41 @@ enum AdminCommand {
     RotateInvite,
 }
 
+/// Binds a TCP listener with `TCP_NODELAY = true` and TCP keepalive
+/// (`idle = 30s`, `interval = 10s`, `retries = 3` where supported by the OS)
+/// for fast half-open connection detection on degraded mobile links.
+pub fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.set_tcp_nodelay(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive.with_retries(3);
+    socket.set_tcp_keepalive(&keepalive)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    tokio::net::TcpListener::from_std(std_listener)
+}
+
 /// Entry point for the `rudis-server` CLI.
 pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     config::init_crypto_provider();
@@ -534,7 +590,7 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let _reconciler = routes_calls::spawn_call_reconciler(state.clone());
 
                 let internal_app = build_internal_router(state.clone());
-                let internal_listener = tokio::net::TcpListener::bind(webhook_bind_addr).await?;
+                let internal_listener = bind_tcp_listener(webhook_bind_addr)?;
                 tracing::info!(%webhook_bind_addr, "rudis-server internal webhook listening");
                 tokio::spawn(async move {
                     if let Err(err) = axum::serve(internal_listener, internal_app).await {
@@ -543,7 +599,7 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 });
 
                 let app = build_router(state);
-                let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+                let listener = bind_tcp_listener(bind_addr)?;
                 tracing::info!(%bind_addr, "rudis-server listening");
                 axum::serve(
                     listener,
@@ -783,5 +839,143 @@ mod tests {
             dup_user.is_err(),
             "duplicate active username must violate partial unique index"
         );
+    }
+
+    #[tokio::test]
+    async fn compression_layer_compresses_json_and_skips_binary_routes() {
+        use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+        use sha2::{Digest, Sha256};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        let releases_dir =
+            std::env::temp_dir().join(format!("rudis-compression-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&releases_dir).unwrap();
+
+        let artifact_name = "rudis-0.3.1-windows-x64.zip";
+        let artifact_bytes = vec![b'A'; 4096];
+        std::fs::write(releases_dir.join(artifact_name), &artifact_bytes).unwrap();
+        let artifact_sha = hex_lower(&Sha256::digest(&artifact_bytes));
+
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.3.1",
+            "min_supported_version": "0.1.0",
+            "published_at": "2027-01-02T00:00:00Z",
+            "release_notes": "Stage 4 compression layer test release notes padded to exceed 256 bytes cleanly across JSON endpoints.",
+            "targets": {
+                "windows-x86_64": {
+                    "url": format!("/api/v1/updates/artifacts/{artifact_name}"),
+                    "sha256": artifact_sha,
+                    "size_bytes": artifact_bytes.len()
+                }
+            }
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        assert!(manifest_bytes.len() > 256);
+        std::fs::write(releases_dir.join("manifest.json"), &manifest_bytes).unwrap();
+
+        let mut cfg = super::ServerConfig::for_test([7u8; 32], Vec::new());
+        cfg.releases_dir = Some(releases_dir.clone());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://rudis:rudis@127.0.0.1:5432/rudis_test")
+            .unwrap();
+        let state = super::AppState::new(
+            pool,
+            cfg,
+            Arc::new(super::NoopLiveKitClient { healthy: true }),
+            Arc::new(super::NoopEventHub),
+        )
+        .unwrap();
+
+        let listener = super::bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = super::build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .no_zstd()
+            .build()
+            .unwrap();
+
+        // 1. JSON route (> 256 bytes) with Accept-Encoding: zstd is zstd-compressed.
+        let zstd_resp = client
+            .get(format!("http://{addr}/api/v1/updates/manifest"))
+            .header(ACCEPT_ENCODING, "zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zstd_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            zstd_resp
+                .headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        let compressed_body = zstd_resp.bytes().await.unwrap();
+        let decompressed = zstd::stream::decode_all(compressed_body.as_ref()).unwrap();
+        assert_eq!(decompressed, manifest_bytes);
+
+        // 2. JSON route (> 256 bytes) with Accept-Encoding: gzip is gzip-compressed.
+        let gzip_resp = client
+            .get(format!("http://{addr}/api/v1/updates/manifest"))
+            .header(ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gzip_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            gzip_resp
+                .headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        // 3. Small JSON route (< 256 bytes, /healthz) is NOT compressed.
+        let health_resp = client
+            .get(format!("http://{addr}/healthz"))
+            .header(ACCEPT_ENCODING, "gzip, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+        assert!(health_resp.headers().get(CONTENT_ENCODING).is_none());
+
+        // 4. Binary route (/api/v1/updates/artifacts/{filename}) is NOT compressed even for
+        // highly compressible 4 KiB payload and preserves exact Content-Length.
+        let artifact_resp = client
+            .get(format!(
+                "http://{addr}/api/v1/updates/artifacts/{artifact_name}"
+            ))
+            .header(ACCEPT_ENCODING, "gzip, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(artifact_resp.status(), reqwest::StatusCode::OK);
+        assert!(artifact_resp.headers().get(CONTENT_ENCODING).is_none());
+        let raw_artifact = artifact_resp.bytes().await.unwrap();
+        assert_eq!(raw_artifact.as_ref(), artifact_bytes.as_slice());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&releases_dir);
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 }
