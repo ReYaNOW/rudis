@@ -126,6 +126,8 @@ impl DataChannelGuard {
 struct TileEncoderState {
     encoder: TileEncoder,
     subscribers: HashSet<Uuid>,
+    last_frame_at: Option<Instant>,
+    last_frame_dims: Option<(u32, u32)>,
 }
 
 /// Lock-free-checked hook shared with the screen-share capture thread.
@@ -145,6 +147,8 @@ impl TileEncoderHook {
             state: Arc::new(Mutex::new(TileEncoderState {
                 encoder: TileEncoder::new(),
                 subscribers: HashSet::new(),
+                last_frame_at: None,
+                last_frame_dims: None,
             })),
         }
     }
@@ -155,14 +159,26 @@ impl TileEncoderHook {
     }
 
     pub(super) fn push_frame_rgba(&self, rgba: &[u8], w: u32, h: u32, now: Instant) {
-        if !self.has_subscribers() {
+        if !self.has_subscribers() || w == 0 || h == 0 {
             return;
         }
         if let Ok(mut st) = self.state.lock() {
+            let dims_changed = st.last_frame_dims != Some((w, h));
+            let within_interval = st
+                .last_frame_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) < TILE_PACING_INTERVAL);
+            if !dims_changed && within_interval {
+                return;
+            }
             st.encoder.push_frame_rgba(rgba, w, h, now);
             let active = st.encoder.has_subscribers();
-            if !active {
+            if active {
+                st.last_frame_at = Some(now);
+                st.last_frame_dims = Some((w, h));
+            } else {
                 st.subscribers.clear();
+                st.last_frame_at = None;
+                st.last_frame_dims = None;
             }
             self.has_subscribers.store(active, Ordering::Release);
         }
@@ -170,8 +186,13 @@ impl TileEncoderHook {
 
     fn on_want_tiles(&self, sender_id: Uuid, params: TileSubscriberParams, now: Instant) {
         if let Ok(mut st) = self.state.lock() {
+            let was_empty = !st.encoder.has_subscribers();
             st.encoder.on_want_tiles(sender_id, params, now);
             st.subscribers.insert(sender_id);
+            if was_empty {
+                st.last_frame_at = None;
+                st.last_frame_dims = None;
+            }
             self.has_subscribers
                 .store(st.encoder.has_subscribers(), Ordering::Release);
         }
@@ -181,8 +202,12 @@ impl TileEncoderHook {
         if let Ok(mut st) = self.state.lock() {
             st.subscribers.remove(&sender_id);
             st.encoder.on_stop_tiles(sender_id);
-            self.has_subscribers
-                .store(st.encoder.has_subscribers(), Ordering::Release);
+            let active = st.encoder.has_subscribers();
+            if !active {
+                st.last_frame_at = None;
+                st.last_frame_dims = None;
+            }
+            self.has_subscribers.store(active, Ordering::Release);
         }
     }
 
@@ -192,6 +217,8 @@ impl TileEncoderHook {
             for id in ids {
                 st.encoder.on_stop_tiles(id);
             }
+            st.last_frame_at = None;
+            st.last_frame_dims = None;
             self.has_subscribers
                 .store(st.encoder.has_subscribers(), Ordering::Release);
         }
@@ -200,8 +227,13 @@ impl TileEncoderHook {
     fn on_tile_ack(&self, sender_id: Uuid, payload: &[u8], now: Instant) {
         if let Ok(mut st) = self.state.lock() {
             st.encoder.on_tile_ack(sender_id, payload, now);
-            self.has_subscribers
-                .store(st.encoder.has_subscribers(), Ordering::Release);
+            let active = st.encoder.has_subscribers();
+            if !active {
+                st.subscribers.clear();
+                st.last_frame_at = None;
+                st.last_frame_dims = None;
+            }
+            self.has_subscribers.store(active, Ordering::Release);
         }
     }
 
@@ -216,6 +248,8 @@ impl TileEncoderHook {
         let active = st.encoder.has_subscribers();
         if !active {
             st.subscribers.clear();
+            st.last_frame_at = None;
+            st.last_frame_dims = None;
         }
         self.has_subscribers.store(active, Ordering::Release);
         packets
@@ -878,6 +912,125 @@ mod tests {
         sender_engine.on_screen_share_stopped();
         assert!(!sender_engine.encoder_hook().has_subscribers());
         assert!(!sender_engine.needs_pacing());
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn push_frame_rgba_throttles_within_pacing_interval_and_accepts_res_change() {
+        let (shm_path, shm_writer) = temp_shm_ring();
+        let sharer_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let viewer_str = viewer_id.to_string();
+        let t0 = Instant::now();
+
+        let mut sender_engine = LowBwDataEngine::new(sharer_id);
+        let want_payload = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
+            target_user_id: sharer_id,
+            max_w: 320,
+            max_h: 180,
+            budget_kbps: 120,
+        })
+        .expect("serialize WantScreenTiles");
+
+        assert_eq!(
+            sender_engine.on_data_received(
+                Some(&viewer_str),
+                Some(LOWBW_DATA_TOPIC),
+                &want_payload,
+                &shm_writer,
+                true,
+                t0,
+            ),
+            DataReceivedAction::Handled
+        );
+
+        let make_solid_rgba = |w: u32, h: u32, rgb: [u8; 3]| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[0] = rgb[0];
+                px[1] = rgb[1];
+                px[2] = rgb[2];
+                px[3] = 0xFF;
+            }
+            buf
+        };
+
+        let hook = sender_engine.encoder_hook();
+
+        // 1. First frame after start is accepted immediately.
+        let frame1 = make_solid_rgba(160, 90, [0x10, 0x20, 0x30]);
+        hook.push_frame_rgba(&frame1, 160, 90, t0);
+        {
+            let st = hook.state.lock().expect("lock state");
+            assert_eq!(st.last_frame_at, Some(t0));
+            assert_eq!(st.last_frame_dims, Some((160, 90)));
+            assert_eq!(st.encoder.stream_epoch(), 1);
+        }
+
+        // 2. Second frame with same dimensions within < TILE_PACING_INTERVAL is throttled.
+        let frame2 = make_solid_rgba(160, 90, [0xE0, 0xD0, 0xC0]);
+        hook.push_frame_rgba(&frame2, 160, 90, t0 + Duration::from_millis(20));
+        {
+            let st = hook.state.lock().expect("lock state");
+            assert_eq!(st.last_frame_at, Some(t0));
+            assert_eq!(st.encoder.stream_epoch(), 1);
+        }
+
+        // Verify encoded output still reflects frame1, not the throttled frame2.
+        let pkts = sender_engine.poll_outgoing(false, t0 + Duration::from_millis(200));
+        assert!(!pkts.is_empty(), "expected outgoing tile batch");
+        let mut dec = TileDecoder::new();
+        for pkt in &pkts {
+            dec.on_packet(&pkt.payload, t0 + Duration::from_millis(210))
+                .expect("decode tile batch");
+        }
+        let (rgba, w, h) = dec.rgba_frame().expect("decoded frame");
+        assert_eq!((w, h), (160, 90));
+        assert_eq!(&rgba[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+
+        // 3. Frame at >= TILE_PACING_INTERVAL is accepted.
+        let t_next = t0 + TILE_PACING_INTERVAL;
+        let frame3 = make_solid_rgba(160, 90, [0x40, 0x90, 0x50]);
+        hook.push_frame_rgba(&frame3, 160, 90, t_next);
+        {
+            let st = hook.state.lock().expect("lock state");
+            assert_eq!(st.last_frame_at, Some(t_next));
+            assert_eq!(st.encoder.stream_epoch(), 1);
+        }
+
+        // 4. Resolution change within < TILE_PACING_INTERVAL is NEVER throttled.
+        let t_res = t_next + Duration::from_millis(10);
+        let frame4 = make_solid_rgba(192, 96, [0x80, 0x40, 0xC0]);
+        hook.push_frame_rgba(&frame4, 192, 96, t_res);
+        {
+            let st = hook.state.lock().expect("lock state");
+            assert_eq!(st.last_frame_at, Some(t_res));
+            assert_eq!(st.last_frame_dims, Some((192, 96)));
+            assert_eq!(st.encoder.stream_epoch(), 2);
+        }
+
+        // 5. After reset (screen share stop + new subscriber), first frame is accepted immediately
+        //    even if timestamps are within < TILE_PACING_INTERVAL of the previous session.
+        sender_engine.on_screen_share_stopped();
+        assert_eq!(
+            sender_engine.on_data_received(
+                Some(&viewer_str),
+                Some(LOWBW_DATA_TOPIC),
+                &want_payload,
+                &shm_writer,
+                true,
+                t_res + Duration::from_millis(5),
+            ),
+            DataReceivedAction::Handled
+        );
+        let t_reset = t_res + Duration::from_millis(10);
+        hook.push_frame_rgba(&frame4, 192, 96, t_reset);
+        {
+            let st = hook.state.lock().expect("lock state");
+            assert_eq!(st.last_frame_at, Some(t_reset));
+            assert_eq!(st.last_frame_dims, Some((192, 96)));
+        }
 
         let _ = std::fs::remove_file(&shm_path);
     }

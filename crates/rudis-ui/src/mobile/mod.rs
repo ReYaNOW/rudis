@@ -625,6 +625,11 @@ impl MobileUi {
         self.recognizer
             .tick(ctx.frame_time_nanos, &mut self.gesture_scratch);
         self.apply_gestures(ctx.frame_time_nanos);
+        if self.stack.current_screen() == ScreenId::MediaViewer
+            && let Some(cmd) = self.media_viewer.sync_original_request(ctx.snapshot)
+        {
+            self.pending_commands.push(cmd);
+        }
 
         self.render_active_screen(&mut ctx);
         self.pending_commands

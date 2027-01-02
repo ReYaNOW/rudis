@@ -875,11 +875,14 @@ impl VoiceNoiseSuppressor {
     /// Processes a single 10 ms (480-sample @ 48 kHz) mono `i16` frame in-place using
     /// `ADAPTER_PREFILL_10MS = 160` (minimal desktop latency).
     ///
+    /// Unconditionally runs the neural engine (resetting any internal silence-bypass state back
+    /// to `Active` so callers can force pre-roll warmup even on `< -60 dBFS` frames).
     /// Non-neural modes (or builds/CPUs without FastEnhancer support) leave `frame` untouched.
     pub fn process_10ms(&mut self, frame: &mut [i16; FRAME_SAMPLES_10MS]) {
         if !self.mode.uses_neural() {
             return;
         }
+        self.silence_bypass.reset();
         let _ = self.invoke_fe_10ms(frame);
     }
 

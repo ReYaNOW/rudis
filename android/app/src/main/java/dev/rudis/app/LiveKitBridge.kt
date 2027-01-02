@@ -38,7 +38,6 @@ import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoEncoding
 import io.livekit.android.room.track.VideoPreset
-import io.livekit.android.room.track.VideoPreset169
 import io.livekit.android.room.track.VideoQuality
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -87,6 +86,14 @@ class LiveKitBridge(
         private const val NORMAL_SIMULCAST_LOW_HEIGHT = 180
         private const val NORMAL_SIMULCAST_LOW_FPS = 8
         private const val NORMAL_SIMULCAST_LOW_BITRATE_BPS = 48_000
+        private const val NORMAL_SIMULCAST_MID_WIDTH = 640
+        private const val NORMAL_SIMULCAST_MID_HEIGHT = 360
+        private const val NORMAL_SIMULCAST_MID_FPS = 30
+        private const val NORMAL_SIMULCAST_MID_BITRATE_BPS = 300_000
+        private const val NORMAL_SIMULCAST_HIGH_WIDTH = 1280
+        private const val NORMAL_SIMULCAST_HIGH_HEIGHT = 720
+        private const val NORMAL_SIMULCAST_HIGH_FPS = 30
+        private const val NORMAL_SIMULCAST_HIGH_BITRATE_BPS = 1_200_000
         private const val SURVIVAL_VIDEO_WIDTH = 320
         private const val SURVIVAL_VIDEO_HEIGHT = 180
         private const val SURVIVAL_VIDEO_FPS = 6
@@ -114,8 +121,19 @@ class LiveKitBridge(
                     ),
                 )
             } else {
+                val normalHighEncoding = VideoEncoding(
+                    maxBitrate = NORMAL_SIMULCAST_HIGH_BITRATE_BPS,
+                    maxFps = NORMAL_SIMULCAST_HIGH_FPS,
+                )
                 VideoTrackPublishDefaults(
+                    videoEncoding = normalHighEncoding,
                     simulcast = true,
+                    videoCodec = VideoCodec.H264.codecName,
+                    backupCodec = BackupVideoCodec(
+                        codec = VideoCodec.VP8.codecName,
+                        encoding = normalHighEncoding,
+                        simulcast = true,
+                    ),
                     simulcastLayers = listOf(
                         CustomVideoPreset(
                             capture = VideoCaptureParameter(
@@ -128,8 +146,25 @@ class LiveKitBridge(
                                 maxFps = NORMAL_SIMULCAST_LOW_FPS,
                             ),
                         ),
-                        VideoPreset169.H360,
-                        VideoPreset169.H720,
+                        CustomVideoPreset(
+                            capture = VideoCaptureParameter(
+                                width = NORMAL_SIMULCAST_MID_WIDTH,
+                                height = NORMAL_SIMULCAST_MID_HEIGHT,
+                                maxFps = NORMAL_SIMULCAST_MID_FPS,
+                            ),
+                            encoding = VideoEncoding(
+                                maxBitrate = NORMAL_SIMULCAST_MID_BITRATE_BPS,
+                                maxFps = NORMAL_SIMULCAST_MID_FPS,
+                            ),
+                        ),
+                        CustomVideoPreset(
+                            capture = VideoCaptureParameter(
+                                width = NORMAL_SIMULCAST_HIGH_WIDTH,
+                                height = NORMAL_SIMULCAST_HIGH_HEIGHT,
+                                maxFps = NORMAL_SIMULCAST_HIGH_FPS,
+                            ),
+                            encoding = normalHighEncoding,
+                        ),
                     ),
                 )
             }

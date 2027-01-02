@@ -75,6 +75,8 @@ pub(super) enum ImagePreviewPhase {
     /// Terminal phase: static image decoded, Phase 2 full GIF decoded, or error.
     Complete {
         result: Result<(Arc<DecodedRgba>, Option<String>), ImagePreviewError>,
+        /// `true` when the decoded image is a 480 px preview rather than the full original.
+        is_preview: bool,
     },
     /// Task was cancelled due to chat switch or session change.
     Cancelled,
@@ -94,6 +96,7 @@ pub(super) struct ImagePreviewOutcome {
     pub chat_generation: u64,
     pub attachment_id: Uuid,
     pub user_initiated: bool,
+    pub is_original_request: bool,
     pub phase: ImagePreviewPhase,
     pub cache_total_bytes: Option<u64>,
 }
@@ -137,6 +140,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 async fn download_preview_cancellable(
     http: &HttpClient,
     attachment_id: Uuid,
+    use_preview_variant: bool,
     session_epoch: u64,
     epoch_rx: &mut watch::Receiver<u64>,
     chat_cancel: &CancellationToken,
@@ -144,11 +148,20 @@ async fn download_preview_cancellable(
     if *epoch_rx.borrow() != session_epoch || chat_cancel.is_cancelled() {
         return Err(PreviewDownloadFailure::Cancelled);
     }
-    let outcome = tokio::select! {
-        biased;
-        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
-        () = chat_cancel.cancelled() => None,
-        res = http.download_attachment(attachment_id) => Some(res),
+    let outcome = if use_preview_variant {
+        tokio::select! {
+            biased;
+            _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+            () = chat_cancel.cancelled() => None,
+            res = http.download_attachment_preview(attachment_id) => Some(res),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+            () = chat_cancel.cancelled() => None,
+            res = http.download_attachment(attachment_id) => Some(res),
+        }
     };
     match outcome {
         None => Err(PreviewDownloadFailure::Cancelled),
@@ -1040,7 +1053,11 @@ impl CoreWorker {
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
 
-        let cancelled_ids: Vec<Uuid> = self.in_flight_image_previews.drain().collect();
+        let cancelled_ids: Vec<Uuid> = self
+            .in_flight_image_previews
+            .drain()
+            .chain(self.in_flight_image_originals.drain())
+            .collect();
         let mut state_changed = false;
         for att_id in cancelled_ids {
             if matches!(
@@ -1115,6 +1132,7 @@ impl CoreWorker {
                 entry.user_initiated,
                 true,
                 cache_only,
+                false,
             );
         }
     }
@@ -1145,7 +1163,34 @@ impl CoreWorker {
             user_initiated,
             false,
             cache_only,
+            false,
         );
+    }
+
+    pub(super) fn spawn_request_image_original_lowbw(
+        &mut self,
+        http: HttpClient,
+        attachment_id: Uuid,
+    ) {
+        self.spawn_request_image_preview_inner(http, attachment_id, true, false, false, true);
+    }
+
+    fn is_gif_attachment(&self, attachment_id: Uuid) -> bool {
+        let is_gif = |mime: &str| mime.trim().eq_ignore_ascii_case("image/gif");
+        if self
+            .state
+            .pending_uploads
+            .iter()
+            .any(|att| att.id == attachment_id && is_gif(&att.mime_type))
+        {
+            return true;
+        }
+        self.state
+            .messages_by_chat
+            .values()
+            .flat_map(|msgs| msgs.iter())
+            .flat_map(|msg| msg.attachments.iter())
+            .any(|att| att.id == attachment_id && is_gif(&att.mime_type))
     }
 
     fn spawn_request_image_preview_inner(
@@ -1155,16 +1200,27 @@ impl CoreWorker {
         user_initiated: bool,
         is_retry: bool,
         cache_only: bool,
+        force_original: bool,
     ) {
-        if self.state.has_full_decoded_image(attachment_id) {
-            let _ = self.state.get_decoded_image(attachment_id);
-            return;
-        }
-        if !self.in_flight_image_previews.insert(attachment_id) {
-            return;
-        }
-        if !is_retry {
-            self.image_preview_retries.remove(&attachment_id);
+        if force_original {
+            if self.state.has_full_original_decoded_image(attachment_id) {
+                let _ = self.state.get_decoded_image(attachment_id);
+                return;
+            }
+            if !self.in_flight_image_originals.insert(attachment_id) {
+                return;
+            }
+        } else {
+            if self.state.has_full_decoded_image(attachment_id) {
+                let _ = self.state.get_decoded_image(attachment_id);
+                return;
+            }
+            if !self.in_flight_image_previews.insert(attachment_id) {
+                return;
+            }
+            if !is_retry {
+                self.image_preview_retries.remove(&attachment_id);
+            }
         }
         if !self.state.has_decoded_image(attachment_id) {
             self.state.attachment_states.insert(
@@ -1181,6 +1237,7 @@ impl CoreWorker {
         let mut epoch_rx = self.session_epoch_tx.subscribe();
         let chat_cancel = self.active_chat_cancel.clone();
         let attachment_cache = self.state.attachment_cache.clone();
+        let use_preview_variant = !force_original && !self.is_gif_attachment(attachment_id);
         let max_dim = self.config.max_decoded_image_dim;
         let max_bytes = Some(self.state.decoded_image_max_bytes());
 
@@ -1197,6 +1254,7 @@ impl CoreWorker {
                     chat_generation,
                     attachment_id,
                     user_initiated,
+                    is_original_request: force_original,
                     phase: ImagePreviewPhase::Cancelled,
                     cache_total_bytes: None,
                 });
@@ -1208,13 +1266,14 @@ impl CoreWorker {
                     chat_generation,
                     attachment_id,
                     user_initiated,
+                    is_original_request: force_original,
                     phase: ImagePreviewPhase::Cancelled,
                     cache_total_bytes: None,
                 });
                 return;
             }
 
-            let cached = if let Some(cache) = attachment_cache.clone() {
+            let cached_original = if let Some(cache) = attachment_cache.clone() {
                 let rel_path = cache.rel_path_for(attachment_id);
                 match tokio::task::spawn_blocking(move || cache.get(attachment_id)).await {
                     Ok(Ok(Some(bytes))) => Some((bytes, Some(rel_path))),
@@ -1224,19 +1283,82 @@ impl CoreWorker {
                 None
             };
 
+            let cached_preview = if cached_original.is_none()
+                && use_preview_variant
+                && let Some(cache) = attachment_cache.clone()
+            {
+                match tokio::task::spawn_blocking(move || cache.get_preview(attachment_id)).await {
+                    Ok(Ok(Some(bytes))) => Some(bytes),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             let mut cache_total_bytes = None;
-            let (fetched, from_cache) = if let Some(hit) = cached {
-                (Ok(hit), true)
+            let (fetched, from_cache, from_preview_cache) = if let Some(hit) = cached_original {
+                (Ok(hit), true, false)
+            } else if let Some(bytes) = cached_preview {
+                // Keep `local_path: None` so saving/lightbox never mistakes the 480px
+                // preview for the full original attachment.
+                (Ok((bytes, None)), true, true)
             } else if cache_only {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
                     attachment_id,
                     user_initiated,
+                    is_original_request: force_original,
                     phase: ImagePreviewPhase::Cancelled,
                     cache_total_bytes,
                 });
                 return;
+            } else if use_preview_variant {
+                match download_preview_cancellable(
+                    &http,
+                    attachment_id,
+                    true,
+                    session_epoch,
+                    &mut epoch_rx,
+                    &chat_cancel,
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        if *epoch_rx.borrow() != session_epoch || chat_cancel.is_cancelled() {
+                            let _ = tx.send(ImagePreviewOutcome {
+                                session_epoch,
+                                chat_generation,
+                                attachment_id,
+                                user_initiated,
+                                is_original_request: force_original,
+                                phase: ImagePreviewPhase::Cancelled,
+                                cache_total_bytes,
+                            });
+                            return;
+                        }
+                        if let Some(cache) = attachment_cache.as_ref() {
+                            let _ = cache
+                                .put_preview_background(attachment_id, bytes.clone())
+                                .await;
+                            cache_total_bytes = cache.total_bytes_background().await.ok();
+                        }
+                        (Ok((bytes, None)), false, false)
+                    }
+                    Err(PreviewDownloadFailure::Cancelled) => {
+                        let _ = tx.send(ImagePreviewOutcome {
+                            session_epoch,
+                            chat_generation,
+                            attachment_id,
+                            user_initiated,
+                            is_original_request: force_original,
+                            phase: ImagePreviewPhase::Cancelled,
+                            cache_total_bytes,
+                        });
+                        return;
+                    }
+                    Err(PreviewDownloadFailure::Error(err)) => (Err(err), false, false),
+                }
             } else if let Some(cache) = attachment_cache.as_ref() {
                 match ensure_preview_cached_cancellable(
                     &http,
@@ -1251,12 +1373,13 @@ impl CoreWorker {
                     Ok((rel_path, total)) => {
                         cache_total_bytes = total;
                         match read_cached_bytes(cache, attachment_id).await {
-                            Ok(Some(bytes)) => (Ok((bytes, Some(rel_path))), false),
+                            Ok(Some(bytes)) => (Ok((bytes, Some(rel_path))), false, false),
                             Ok(None) => (
                                 Err(ImagePreviewError {
                                     message: "cached attachment missing".to_string(),
                                     transient: false,
                                 }),
+                                false,
                                 false,
                             ),
                             Err(err) => (
@@ -1264,6 +1387,7 @@ impl CoreWorker {
                                     message: err,
                                     transient: false,
                                 }),
+                                false,
                                 false,
                             ),
                         }
@@ -1274,38 +1398,43 @@ impl CoreWorker {
                             chat_generation,
                             attachment_id,
                             user_initiated,
+                            is_original_request: force_original,
                             phase: ImagePreviewPhase::Cancelled,
                             cache_total_bytes,
                         });
                         return;
                     }
-                    Err(PreviewDownloadFailure::Error(err)) => (Err(err), false),
+                    Err(PreviewDownloadFailure::Error(err)) => (Err(err), false, false),
                 }
             } else {
                 match download_preview_cancellable(
                     &http,
                     attachment_id,
+                    false,
                     session_epoch,
                     &mut epoch_rx,
                     &chat_cancel,
                 )
                 .await
                 {
-                    Ok(bytes) => (Ok((bytes, None)), false),
+                    Ok(bytes) => (Ok((bytes, None)), false, false),
                     Err(PreviewDownloadFailure::Cancelled) => {
                         let _ = tx.send(ImagePreviewOutcome {
                             session_epoch,
                             chat_generation,
                             attachment_id,
                             user_initiated,
+                            is_original_request: force_original,
                             phase: ImagePreviewPhase::Cancelled,
                             cache_total_bytes,
                         });
                         return;
                     }
-                    Err(PreviewDownloadFailure::Error(err)) => (Err(err), false),
+                    Err(PreviewDownloadFailure::Error(err)) => (Err(err), false, false),
                 }
             };
+
+            let is_preview = from_preview_cache || (!from_cache && use_preview_variant);
 
             if *epoch_rx.borrow() != session_epoch || chat_cancel.is_cancelled() {
                 let _ = tx.send(ImagePreviewOutcome {
@@ -1313,6 +1442,7 @@ impl CoreWorker {
                     chat_generation,
                     attachment_id,
                     user_initiated,
+                    is_original_request: force_original,
                     phase: ImagePreviewPhase::Cancelled,
                     cache_total_bytes,
                 });
@@ -1333,6 +1463,7 @@ impl CoreWorker {
                                         chat_generation,
                                         attachment_id,
                                         user_initiated,
+                                        is_original_request: force_original,
                                         phase: ImagePreviewPhase::Cancelled,
                                         cache_total_bytes,
                                     });
@@ -1348,6 +1479,7 @@ impl CoreWorker {
                                         chat_generation,
                                         attachment_id,
                                         user_initiated,
+                                        is_original_request: force_original,
                                         phase: ImagePreviewPhase::FirstFrameStatic {
                                             decoded: Arc::new(first.first_frame),
                                             local_path: stored.clone(),
@@ -1368,6 +1500,22 @@ impl CoreWorker {
                                     }
                                 }
                             }
+                            Err(_) if from_preview_cache && !cache_only => {
+                                decode_after_preview_cache_heal(
+                                    PreviewCacheHealContext {
+                                        http: &http,
+                                        attachment_cache: attachment_cache.as_ref(),
+                                        attachment_id,
+                                        session_epoch,
+                                        epoch_rx: &mut epoch_rx,
+                                        chat_cancel: &chat_cancel,
+                                        max_dim,
+                                        max_bytes,
+                                    },
+                                    &mut cache_total_bytes,
+                                )
+                                .await
+                            }
                             Err(_) if from_cache && !cache_only => {
                                 decode_after_cache_heal(
                                     CacheHealContext {
@@ -1385,7 +1533,14 @@ impl CoreWorker {
                                 .await
                             }
                             Err(err) => {
-                                if let Some(cache) = attachment_cache.as_ref() {
+                                if is_preview {
+                                    if let Some(cache) = attachment_cache.as_ref() {
+                                        let _ =
+                                            cache.remove_preview_background(attachment_id).await;
+                                        cache_total_bytes =
+                                            cache.total_bytes_background().await.ok();
+                                    }
+                                } else if let Some(cache) = attachment_cache.as_ref() {
                                     let _ = cache.remove_background(attachment_id).await;
                                     cache_total_bytes = cache.total_bytes_background().await.ok();
                                 }
@@ -1400,6 +1555,22 @@ impl CoreWorker {
                             .await
                         {
                             Ok(decoded) => Ok((decoded, stored)),
+                            Err(_) if from_preview_cache && !cache_only => {
+                                decode_after_preview_cache_heal(
+                                    PreviewCacheHealContext {
+                                        http: &http,
+                                        attachment_cache: attachment_cache.as_ref(),
+                                        attachment_id,
+                                        session_epoch,
+                                        epoch_rx: &mut epoch_rx,
+                                        chat_cancel: &chat_cancel,
+                                        max_dim,
+                                        max_bytes,
+                                    },
+                                    &mut cache_total_bytes,
+                                )
+                                .await
+                            }
                             Err(_) if from_cache && !cache_only => {
                                 decode_after_cache_heal(
                                     CacheHealContext {
@@ -1417,7 +1588,14 @@ impl CoreWorker {
                                 .await
                             }
                             Err(err) => {
-                                if let Some(cache) = attachment_cache.as_ref() {
+                                if is_preview {
+                                    if let Some(cache) = attachment_cache.as_ref() {
+                                        let _ =
+                                            cache.remove_preview_background(attachment_id).await;
+                                        cache_total_bytes =
+                                            cache.total_bytes_background().await.ok();
+                                    }
+                                } else if let Some(cache) = attachment_cache.as_ref() {
                                     let _ = cache.remove_background(attachment_id).await;
                                     cache_total_bytes = cache.total_bytes_background().await.ok();
                                 }
@@ -1438,6 +1616,7 @@ impl CoreWorker {
                     chat_generation,
                     attachment_id,
                     user_initiated,
+                    is_original_request: force_original,
                     phase: ImagePreviewPhase::Cancelled,
                     cache_total_bytes,
                 });
@@ -1449,8 +1628,10 @@ impl CoreWorker {
                 chat_generation,
                 attachment_id,
                 user_initiated,
+                is_original_request: force_original,
                 phase: ImagePreviewPhase::Complete {
                     result: final_result,
+                    is_preview,
                 },
                 cache_total_bytes,
             });
@@ -1465,7 +1646,12 @@ impl CoreWorker {
             return;
         }
         if self.http.is_none() {
-            self.in_flight_image_previews.remove(&outcome.attachment_id);
+            if outcome.is_original_request {
+                self.in_flight_image_originals
+                    .remove(&outcome.attachment_id);
+            } else {
+                self.in_flight_image_previews.remove(&outcome.attachment_id);
+            }
             return;
         }
         if let Some(total) = outcome.cache_total_bytes {
@@ -1474,11 +1660,23 @@ impl CoreWorker {
 
         match outcome.phase {
             ImagePreviewPhase::Cancelled => {
-                self.in_flight_image_previews.remove(&outcome.attachment_id);
-                if matches!(
-                    self.state.attachment_states.get(&outcome.attachment_id),
-                    Some(AttachmentLoadState::Loading { .. })
-                ) {
+                if outcome.is_original_request {
+                    self.in_flight_image_originals
+                        .remove(&outcome.attachment_id);
+                } else {
+                    self.in_flight_image_previews.remove(&outcome.attachment_id);
+                }
+                if !self
+                    .in_flight_image_previews
+                    .contains(&outcome.attachment_id)
+                    && !self
+                        .in_flight_image_originals
+                        .contains(&outcome.attachment_id)
+                    && matches!(
+                        self.state.attachment_states.get(&outcome.attachment_id),
+                        Some(AttachmentLoadState::Loading { .. })
+                    )
+                {
                     self.state
                         .attachment_states
                         .insert(outcome.attachment_id, AttachmentLoadState::Idle);
@@ -1503,29 +1701,46 @@ impl CoreWorker {
                     self.commit();
                 }
             }
-            ImagePreviewPhase::Complete { result } => {
-                self.in_flight_image_previews.remove(&outcome.attachment_id);
+            ImagePreviewPhase::Complete { result, is_preview } => {
+                if outcome.is_original_request {
+                    self.in_flight_image_originals
+                        .remove(&outcome.attachment_id);
+                } else {
+                    self.in_flight_image_previews.remove(&outcome.attachment_id);
+                }
                 match result {
                     Ok((decoded, stored)) => {
                         self.image_preview_retries.remove(&outcome.attachment_id);
                         self.image_preview_attempts.remove(&outcome.attachment_id);
                         self.transient_failed_image_previews
                             .remove(&outcome.attachment_id);
-                        if self
-                            .state
-                            .cache_decoded_image(outcome.attachment_id, decoded)
+                        if is_preview
+                            && self
+                                .state
+                                .has_full_original_decoded_image(outcome.attachment_id)
                         {
-                            self.state.attachment_states.insert(
-                                outcome.attachment_id,
-                                AttachmentLoadState::Ready { local_path: stored },
-                            );
-                        } else if !self.state.has_decoded_image(outcome.attachment_id) {
-                            self.state.attachment_states.insert(
-                                outcome.attachment_id,
-                                AttachmentLoadState::Failed(
-                                    "decoded image exceeds cache budget".to_string(),
-                                ),
-                            );
+                            // A full original already landed; never downgrade it to a 480 px preview.
+                        } else {
+                            let inserted = if is_preview {
+                                self.state
+                                    .cache_decoded_image_preview(outcome.attachment_id, decoded)
+                            } else {
+                                self.state
+                                    .cache_decoded_image(outcome.attachment_id, decoded)
+                            };
+                            if inserted {
+                                self.state.attachment_states.insert(
+                                    outcome.attachment_id,
+                                    AttachmentLoadState::Ready { local_path: stored },
+                                );
+                            } else if !self.state.has_decoded_image(outcome.attachment_id) {
+                                self.state.attachment_states.insert(
+                                    outcome.attachment_id,
+                                    AttachmentLoadState::Failed(
+                                        "decoded image exceeds cache budget".to_string(),
+                                    ),
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -1535,7 +1750,7 @@ impl CoreWorker {
                                 AttachmentLoadState::Failed(err.message),
                             );
                         }
-                        if err.transient {
+                        if !outcome.is_original_request && err.transient {
                             self.transient_failed_image_previews
                                 .insert(outcome.attachment_id);
                             let attempts = self
@@ -1563,6 +1778,70 @@ impl CoreWorker {
                 }
                 self.commit();
             }
+        }
+    }
+}
+
+struct PreviewCacheHealContext<'a> {
+    http: &'a HttpClient,
+    attachment_cache: Option<&'a AttachmentCache>,
+    attachment_id: Uuid,
+    session_epoch: u64,
+    epoch_rx: &'a mut watch::Receiver<u64>,
+    chat_cancel: &'a CancellationToken,
+    max_dim: Option<u32>,
+    max_bytes: Option<usize>,
+}
+
+async fn decode_after_preview_cache_heal(
+    ctx: PreviewCacheHealContext<'_>,
+    cache_total_bytes: &mut Option<u64>,
+) -> Result<(Arc<DecodedRgba>, Option<String>), ImagePreviewError> {
+    if let Some(cache) = ctx.attachment_cache {
+        let _ = cache.remove_preview_background(ctx.attachment_id).await;
+    }
+    match download_preview_cancellable(
+        ctx.http,
+        ctx.attachment_id,
+        true,
+        ctx.session_epoch,
+        ctx.epoch_rx,
+        ctx.chat_cancel,
+    )
+    .await
+    {
+        Ok(fresh_bytes) => {
+            if let Some(cache) = ctx.attachment_cache {
+                let _ = cache
+                    .put_preview_background(ctx.attachment_id, fresh_bytes.clone())
+                    .await;
+                *cache_total_bytes = cache.total_bytes_background().await.ok();
+            }
+            match AttachmentCache::decode_image_background(fresh_bytes, ctx.max_dim, ctx.max_bytes)
+                .await
+            {
+                Ok(decoded) => Ok((decoded, None)),
+                Err(retry_err) => {
+                    if let Some(cache) = ctx.attachment_cache {
+                        let _ = cache.remove_preview_background(ctx.attachment_id).await;
+                        *cache_total_bytes = cache.total_bytes_background().await.ok();
+                    }
+                    Err(ImagePreviewError {
+                        message: retry_err.to_string(),
+                        transient: false,
+                    })
+                }
+            }
+        }
+        Err(PreviewDownloadFailure::Cancelled) => Err(ImagePreviewError {
+            message: "image preview cancelled".to_string(),
+            transient: false,
+        }),
+        Err(PreviewDownloadFailure::Error(retry_err)) => {
+            if let Some(cache) = ctx.attachment_cache {
+                *cache_total_bytes = cache.total_bytes_background().await.ok();
+            }
+            Err(retry_err)
         }
     }
 }
@@ -2095,6 +2374,7 @@ mod tests {
             chat_generation: worker.chat_generation,
             attachment_id: gif_id,
             user_initiated: true,
+            is_original_request: false,
             phase: ImagePreviewPhase::FirstFrameStatic {
                 decoded: static_frame,
                 local_path: Some(rel_path),
@@ -2150,5 +2430,386 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_raster_preview_uses_variant_preview_and_keeps_original_cache_separate() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use rudis_proto::{AttachmentDto, AttachmentKind};
+        use std::collections::HashMap;
+
+        let raster_id = Uuid::new_v4();
+        let gif_id = Uuid::new_v4();
+        let preview_webp =
+            rudis_media::transcode_to_webp(&encode_minimal_animated_gif(4, 4, 1), 16, 256, 4)
+                .expect("encode test webp")
+                .webp_bytes;
+        let gif_bytes = encode_minimal_animated_gif(4, 4, 2);
+
+        type SeenQueries = Arc<Mutex<Vec<(Uuid, Option<String>)>>>;
+        let seen: SeenQueries = Arc::new(Mutex::new(Vec::new()));
+        let seen_r = Arc::clone(&seen);
+        let seen_g = Arc::clone(&seen);
+        let preview_webp_srv = preview_webp.clone();
+        let gif_bytes_srv = gif_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/attachments/{raster_id}"),
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_r = Arc::clone(&seen_r);
+                    let body = preview_webp_srv.clone();
+                    async move {
+                        seen_r
+                            .lock()
+                            .unwrap()
+                            .push((raster_id, params.get("variant").cloned()));
+                        (StatusCode::OK, body)
+                    }
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{gif_id}"),
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_g = Arc::clone(&seen_g);
+                    let body = gif_bytes_srv.clone();
+                    async move {
+                        seen_g
+                            .lock()
+                            .unwrap()
+                            .push((gif_id, params.get("variant").cloned()));
+                        (StatusCode::OK, body)
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        let cache = AttachmentCache::new(Arc::clone(&worker.storage), &server_url, Uuid::new_v4());
+        worker.state.attachment_cache = Some(cache.clone());
+
+        let chat_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        worker.state.pending_uploads.push(AttachmentDto {
+            id: raster_id,
+            chat_id,
+            uploader_id: user_id,
+            kind: AttachmentKind::Image,
+            original_filename: "photo.webp".to_string(),
+            mime_type: "image/webp".to_string(),
+            size_bytes: 500_000,
+            width: Some(1920),
+            height: Some(1080),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        });
+        worker.state.pending_uploads.push(AttachmentDto {
+            id: gif_id,
+            chat_id,
+            uploader_id: user_id,
+            kind: AttachmentKind::Image,
+            original_filename: "anim.gif".to_string(),
+            mime_type: "image/gif".to_string(),
+            size_bytes: 120_000,
+            width: Some(320),
+            height: Some(240),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        });
+
+        // 1. Inline raster image preview requests `?variant=preview` and does NOT populate
+        // the original `AttachmentCache` entry or set `local_path: Some(...)`.
+        worker.spawn_request_image_preview_lowbw(http.clone(), raster_id, true);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("raster preview completes");
+
+        assert!(worker.state.has_full_decoded_image(raster_id));
+        assert!(worker.state.is_decoded_image_preview(raster_id));
+        assert!(
+            worker
+                .state
+                .snapshot()
+                .decoded_image_is_preview
+                .contains(&raster_id)
+        );
+        assert!(matches!(
+            worker.state.attachment_states.get(&raster_id),
+            Some(AttachmentLoadState::Ready { local_path: None })
+        ));
+        assert!(
+            !cache.has_cached(raster_id),
+            "480px preview must never shadow the original AttachmentCache entry"
+        );
+        let preview_rel = cache.preview_rel_path_for(raster_id);
+        assert_ne!(preview_rel, cache.rel_path_for(raster_id));
+        assert!(
+            cache
+                .get_preview(raster_id)
+                .expect("read preview cache")
+                .is_some(),
+            "480px preview should be stored in AttachmentCache preview path"
+        );
+
+        // 2. GIF inline preview must NOT pass `?variant=preview` and uses original cache.
+        worker.spawn_request_image_preview_lowbw(http, gif_id, true);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("gif preview completes");
+        assert!(cache.has_cached(gif_id));
+        assert!(!worker.state.is_decoded_image_preview(gif_id));
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![(raster_id, Some("preview".to_string())), (gif_id, None),]
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn request_image_original_upgrades_preview_and_deduplicates_in_flight() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use rudis_proto::{AttachmentDto, AttachmentKind};
+        use std::collections::HashMap;
+
+        let raster_id = Uuid::new_v4();
+        let preview_webp =
+            rudis_media::transcode_to_webp(&encode_minimal_animated_gif(4, 4, 1), 16, 256, 4)
+                .expect("encode 4x4 preview webp")
+                .webp_bytes;
+        let original_webp =
+            rudis_media::transcode_to_webp(&encode_minimal_animated_gif(8, 8, 1), 16, 256, 8)
+                .expect("encode 8x8 original webp")
+                .webp_bytes;
+
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let preview_srv = preview_webp.clone();
+        let original_srv = original_webp.clone();
+
+        let app = Router::new().route(
+            &format!("/api/v1/attachments/{raster_id}"),
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let seen_srv = Arc::clone(&seen_srv);
+                let preview_srv = preview_srv.clone();
+                let original_srv = original_srv.clone();
+                async move {
+                    let variant = params.get("variant").cloned();
+                    let body = if variant.as_deref() == Some("preview") {
+                        preview_srv
+                    } else {
+                        original_srv
+                    };
+                    seen_srv.lock().unwrap().push(variant);
+                    (StatusCode::OK, body)
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        let cache = AttachmentCache::new(Arc::clone(&worker.storage), &server_url, Uuid::new_v4());
+        worker.state.attachment_cache = Some(cache.clone());
+        worker.state.pending_uploads.push(AttachmentDto {
+            id: raster_id,
+            chat_id: Uuid::new_v4(),
+            uploader_id: Uuid::new_v4(),
+            kind: AttachmentKind::Image,
+            original_filename: "photo.webp".to_string(),
+            mime_type: "image/webp".to_string(),
+            size_bytes: 500_000,
+            width: Some(8),
+            height: Some(8),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        });
+
+        // 1. Load inline 480px preview.
+        worker.spawn_request_image_preview_lowbw(http.clone(), raster_id, true);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("preview completes");
+
+        let snap_preview = worker.state.snapshot();
+        assert!(snap_preview.decoded_image_is_preview.contains(&raster_id));
+        assert_eq!(
+            snap_preview.decoded_images.get(&raster_id).map(|d| d.w),
+            Some(4)
+        );
+
+        // 2. Request original twice concurrently -> deduplicated to 1 HTTP request without `?variant=preview`.
+        worker.spawn_request_image_original_lowbw(http.clone(), raster_id);
+        worker.spawn_request_image_original_lowbw(http, raster_id);
+        assert!(worker.in_flight_image_originals.contains(&raster_id));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("original completes");
+
+        let snap_full = worker.state.snapshot();
+        assert!(!snap_full.decoded_image_is_preview.contains(&raster_id));
+        assert_eq!(
+            snap_full.decoded_images.get(&raster_id).map(|d| d.w),
+            Some(8)
+        );
+        assert!(cache.has_cached(raster_id));
+        assert!(matches!(
+            worker.state.attachment_states.get(&raster_id),
+            Some(AttachmentLoadState::Ready {
+                local_path: Some(_)
+            })
+        ));
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![Some("preview".to_string()), None]
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn corrupt_cached_original_self_heal_removes_original_not_preview() {
+        use rudis_proto::{AttachmentDto, AttachmentKind};
+
+        let raster_id = Uuid::new_v4();
+        let preview_webp =
+            rudis_media::transcode_to_webp(&encode_minimal_animated_gif(4, 4, 1), 16, 256, 4)
+                .expect("encode 4x4 preview webp")
+                .webp_bytes;
+
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        let cache = AttachmentCache::new(
+            Arc::clone(&worker.storage),
+            "http://127.0.0.1:1",
+            Uuid::new_v4(),
+        );
+        cache
+            .put(raster_id, b"corrupt-original-bytes")
+            .expect("seed corrupt original");
+        cache
+            .put_preview(raster_id, &preview_webp)
+            .expect("seed valid preview");
+        worker.state.attachment_cache = Some(cache.clone());
+        worker.state.pending_uploads.push(AttachmentDto {
+            id: raster_id,
+            chat_id: Uuid::new_v4(),
+            uploader_id: Uuid::new_v4(),
+            kind: AttachmentKind::Image,
+            original_filename: "photo.webp".to_string(),
+            mime_type: "image/webp".to_string(),
+            size_bytes: 500_000,
+            width: Some(8),
+            height: Some(8),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        });
+
+        // `cache_only = true` hits corrupt `cached_original`, fails decode, and must evict
+        // the corrupt original entry without touching the separate preview cache entry.
+        worker.spawn_request_image_preview_inner(http, raster_id, false, false, true, false);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("corrupt original decode completes");
+
+        assert!(
+            cache.get(raster_id).expect("read original").is_none(),
+            "corrupt cached original must be removed on decode failure"
+        );
+        assert!(
+            cache
+                .get_preview(raster_id)
+                .expect("read preview")
+                .is_some(),
+            "preview cache entry must not be deleted when cached original fails to decode"
+        );
     }
 }

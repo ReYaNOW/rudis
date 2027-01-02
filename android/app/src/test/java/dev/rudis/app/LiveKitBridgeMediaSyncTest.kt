@@ -6,7 +6,6 @@ import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoEncoding
-import io.livekit.android.room.track.VideoPreset169
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -680,13 +679,21 @@ class LiveKitBridgeMediaSyncTest {
     }
 
     @Test
-    fun videoTrackDefaultsNormalPreservesZeroDegradation() {
+    fun videoTrackDefaultsNormalUsesH264WithVp8BackupAndCappedSimulcastLayers() {
         val publish = LiveKitBridge.buildVideoTrackPublishDefaults(survival = false)
+        val expectedTopEncoding = VideoEncoding(maxBitrate = 1_200_000, maxFps = 30)
 
         assertTrue(publish.simulcast)
-        assertEquals(VideoCodec.VP8.codecName, publish.videoCodec)
-        assertNull(publish.videoEncoding)
-        assertNull(publish.backupCodec)
+        assertEquals(VideoCodec.H264.codecName, publish.videoCodec)
+        assertEquals(expectedTopEncoding, publish.videoEncoding)
+        assertEquals(
+            BackupVideoCodec(
+                codec = VideoCodec.VP8.codecName,
+                encoding = expectedTopEncoding,
+                simulcast = true,
+            ),
+            publish.backupCodec,
+        )
 
         val layers = publish.simulcastLayers
         assertNotNull(layers)
@@ -699,8 +706,19 @@ class LiveKitBridgeMediaSyncTest {
             VideoEncoding(maxBitrate = 48_000, maxFps = 8),
             layers[0].encoding,
         )
-        assertEquals(VideoPreset169.H360, layers[1])
-        assertEquals(VideoPreset169.H720, layers[2])
+        assertEquals(
+            VideoCaptureParameter(width = 640, height = 360, maxFps = 30),
+            layers[1].capture,
+        )
+        assertEquals(
+            VideoEncoding(maxBitrate = 300_000, maxFps = 30),
+            layers[1].encoding,
+        )
+        assertEquals(
+            VideoCaptureParameter(width = 1280, height = 720, maxFps = 30),
+            layers[2].capture,
+        )
+        assertEquals(expectedTopEncoding, layers[2].encoding)
 
         val capture = LiveKitBridge.buildVideoTrackCaptureDefaults(
             facing = CameraPosition.BACK,

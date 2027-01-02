@@ -469,7 +469,7 @@ fn screen_publish_options_match_spec_presets_and_flexfec() {
     }
     let audio = build_screen_audio_publish_options(EffectiveNetworkMode::Normal);
     assert_eq!(audio.source, TrackSource::ScreenshareAudio);
-    assert!(!audio.dtx && audio.red);
+    assert!(audio.dtx && audio.red);
     assert_eq!(audio.audio_encoding.unwrap().max_bitrate, 96_000);
 }
 
@@ -679,7 +679,7 @@ fn tile_encoder_branch_in_screen_share_is_noop_when_zero_subscribers() {
 fn screen_audio_publish_options_normal_vs_survival() {
     let normal = build_screen_audio_publish_options(EffectiveNetworkMode::Normal);
     assert_eq!(normal.source, TrackSource::ScreenshareAudio);
-    assert!(!normal.dtx);
+    assert!(normal.dtx);
     assert!(normal.red);
     assert_eq!(
         normal

@@ -801,9 +801,45 @@ impl HttpClient {
         parse_json_response(resp).await
     }
 
+    pub(crate) fn attachment_url(&self, attachment_id: Uuid) -> Result<Url, HttpError> {
+        let att_seg = attachment_id.to_string();
+        self.endpoint(&["api", "v1", "attachments", &att_seg])
+    }
+
+    pub(crate) fn attachment_preview_url(&self, attachment_id: Uuid) -> Result<Url, HttpError> {
+        let mut url = self.attachment_url(attachment_id)?;
+        url.query_pairs_mut().append_pair("variant", "preview");
+        Ok(url)
+    }
+
     pub async fn download_attachment(&self, attachment_id: Uuid) -> Result<Vec<u8>, HttpError> {
         self.download_attachment_with_limit(attachment_id, MAX_ATTACHMENT_DOWNLOAD_BYTES)
             .await
+    }
+
+    /// Downloads an inline preview variant (`GET /api/v1/attachments/{id}?variant=preview`).
+    ///
+    /// Falls back to the original endpoint if an older server rejects the `variant` query
+    /// parameter with `400 Bad Request`.
+    pub async fn download_attachment_preview(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<Vec<u8>, HttpError> {
+        let url = self.attachment_preview_url(attachment_id)?;
+        let resp = self
+            .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
+            .await?;
+        match parse_bytes_response_capped_with_stall_timeout(
+            resp,
+            MAX_ATTACHMENT_DOWNLOAD_BYTES,
+            self.stall_timeout,
+        )
+        .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.status() == Some(400) => self.download_attachment(attachment_id).await,
+            Err(err) => Err(err),
+        }
     }
 
     async fn download_attachment_with_limit(
@@ -811,8 +847,7 @@ impl HttpClient {
         attachment_id: Uuid,
         max_bytes: usize,
     ) -> Result<Vec<u8>, HttpError> {
-        let att_seg = attachment_id.to_string();
-        let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
+        let url = self.attachment_url(attachment_id)?;
         let resp = self
             .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
             .await?;
@@ -3258,5 +3293,95 @@ mod tests {
                 "status {expected_status} must not trigger abort"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn download_attachment_preview_uses_variant_query_and_falls_back_on_400() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        type SeenQueries = Arc<Mutex<Vec<(Uuid, Option<String>)>>>;
+
+        let preview_id = Uuid::new_v4();
+        let legacy_id = Uuid::new_v4();
+        let seen_queries: SeenQueries = Arc::new(Mutex::new(Vec::new()));
+        let seen_p = Arc::clone(&seen_queries);
+        let seen_l = Arc::clone(&seen_queries);
+
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/attachments/{preview_id}"),
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_p = Arc::clone(&seen_p);
+                    async move {
+                        let variant = params.get("variant").cloned();
+                        seen_p.lock().unwrap().push((preview_id, variant.clone()));
+                        if variant.as_deref() == Some("preview") {
+                            (StatusCode::OK, b"preview-480".to_vec()).into_response()
+                        } else {
+                            (StatusCode::OK, b"original-full".to_vec()).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{legacy_id}"),
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_l = Arc::clone(&seen_l);
+                    async move {
+                        let variant = params.get("variant").cloned();
+                        seen_l.lock().unwrap().push((legacy_id, variant.clone()));
+                        if variant.is_some() {
+                            (StatusCode::BAD_REQUEST, "unknown query").into_response()
+                        } else {
+                            (StatusCode::OK, b"legacy-original".to_vec()).into_response()
+                        }
+                    }
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).expect("http client");
+        client.set_tokens(Some(test_tokens())).await;
+
+        let orig_url = client.attachment_url(preview_id).expect("orig url");
+        let prev_url = client
+            .attachment_preview_url(preview_id)
+            .expect("preview url");
+        assert_eq!(orig_url.query(), None);
+        assert_eq!(prev_url.query(), Some("variant=preview"));
+
+        let prev_bytes = client
+            .download_attachment_preview(preview_id)
+            .await
+            .expect("preview download");
+        assert_eq!(prev_bytes, b"preview-480");
+
+        let orig_bytes = client
+            .download_attachment(preview_id)
+            .await
+            .expect("original download");
+        assert_eq!(orig_bytes, b"original-full");
+
+        // Legacy server rejecting `?variant=preview` with 400 falls back to original.
+        let legacy_bytes = client
+            .download_attachment_preview(legacy_id)
+            .await
+            .expect("legacy fallback download");
+        assert_eq!(legacy_bytes, b"legacy-original");
+
+        let recorded = seen_queries.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (preview_id, Some("preview".to_string())),
+                (preview_id, None),
+                (legacy_id, Some("preview".to_string())),
+                (legacy_id, None),
+            ]
+        );
     }
 }

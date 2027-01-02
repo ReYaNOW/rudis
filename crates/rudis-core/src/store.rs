@@ -218,6 +218,88 @@ impl AttachmentCache {
         format!("{}/{attachment_id}.bin", self.scope_dir)
     }
 
+    /// Returns the relative file path for the 480 px inline preview of `attachment_id`.
+    #[must_use]
+    pub fn preview_rel_path_for(&self, attachment_id: Uuid) -> String {
+        format!("{}/previews/{attachment_id}_p480.bin", self.scope_dir)
+    }
+
+    /// Reads a cached 480 px preview from the scoped cache and updates its LRU recency.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
+    pub fn get_preview(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        let Some(data) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            let _ = self.remove_preview(attachment_id);
+            return Ok(None);
+        }
+        self.touch(&rel_path);
+        Ok(Some(data))
+    }
+
+    /// Writes a 480 px preview to the scoped cache and evicts oldest entries above `budget_bytes`.
+    ///
+    /// Empty slices are ignored so 0-byte files cannot poison the cache.
+    pub fn put_preview(&self, attachment_id: Uuid, bytes: &[u8]) -> Result<String, StorageError> {
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        if bytes.is_empty() {
+            return Ok(rel_path);
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        self.storage.write_file(&rel_path, bytes)?;
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(rel_path)
+    }
+
+    /// Writes a 480 px preview and runs LRU eviction on a blocking thread off the UI/async worker.
+    pub async fn put_preview_background(
+        &self,
+        attachment_id: Uuid,
+        bytes: Vec<u8>,
+    ) -> Result<String, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put_preview(attachment_id, &bytes))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment preview cache task failed: {err}"))
+            })?
+    }
+
+    /// Removes a single 480 px preview entry from the scoped cache.
+    pub fn remove_preview(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.remove(&rel_path);
+        }
+        self.storage.delete_file(&rel_path)
+    }
+
+    /// Removes a single 480 px preview entry from the scoped cache on a blocking thread.
+    pub async fn remove_preview_background(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.remove_preview(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!(
+                    "attachment preview cache remove task failed: {err}"
+                ))
+            })?
+    }
+
     /// Marks this cache instance as cancelled/cleared so in-flight background writes
     /// cannot repopulate the cache after logout or session switch.
     pub(crate) fn cancel(&self) {
@@ -811,6 +893,8 @@ struct DecodedImageEntry {
     last_access: u64,
     /// `true` when an animated image was degraded to its static first frame under memory pressure.
     degraded: bool,
+    /// `true` when the cached image is a downscaled 480 px preview rather than the full original.
+    is_preview: bool,
 }
 
 fn static_first_frame(image: &DecodedRgba) -> DecodedRgba {
@@ -861,18 +945,23 @@ impl DecodedImageLru {
     }
 
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
-        self.insert_with_degraded(attachment_id, image, false)
+        self.insert_with_flags(attachment_id, image, false, false)
+    }
+
+    fn insert_preview(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_flags(attachment_id, image, false, true)
     }
 
     fn insert_degraded(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
-        self.insert_with_degraded(attachment_id, image, true)
+        self.insert_with_flags(attachment_id, image, true, false)
     }
 
-    fn insert_with_degraded(
+    fn insert_with_flags(
         &mut self,
         attachment_id: Uuid,
         image: Arc<DecodedRgba>,
         force_degraded: bool,
+        is_preview: bool,
     ) -> bool {
         let (image, degraded) = if image.approx_bytes() > self.max_bytes {
             if image.is_animated() {
@@ -898,6 +987,7 @@ impl DecodedImageLru {
                 image,
                 last_access: self.clock,
                 degraded,
+                is_preview,
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -972,6 +1062,18 @@ impl DecodedImageLru {
             .is_some_and(|entry| !entry.degraded)
     }
 
+    fn has_full_original(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| !entry.degraded && !entry.is_preview)
+    }
+
+    fn is_preview(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| entry.is_preview)
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -981,6 +1083,14 @@ impl DecodedImageLru {
         self.entries
             .iter()
             .map(|(&id, entry)| (id, Arc::clone(&entry.image)))
+            .collect()
+    }
+
+    fn preview_ids(&self) -> HashSet<Uuid> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.is_preview)
+            .map(|(&id, _)| id)
             .collect()
     }
 }
@@ -1647,10 +1757,25 @@ impl AppState {
         self.bump_revision();
     }
 
-    /// Inserts a decoded image into the bounded in-memory LRU.
+    /// Inserts a decoded full-resolution image into the bounded in-memory LRU,
+    /// clearing any `is_preview` marker for `attachment_id`.
     /// Returns `false` if the image exceeds the configured byte budget and was not stored.
     pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
         let inserted = self.decoded_images.insert(attachment_id, image);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    /// Inserts a decoded 480 px preview into the bounded in-memory LRU marked as preview-only,
+    /// so fullscreen lightbox/media viewer knows to request the original attachment.
+    pub fn cache_decoded_image_preview(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+    ) -> bool {
+        let inserted = self.decoded_images.insert_preview(attachment_id, image);
         if inserted {
             self.bump_revision();
         }
@@ -1686,6 +1811,19 @@ impl AppState {
     #[must_use]
     pub(crate) fn has_full_decoded_image(&self, attachment_id: Uuid) -> bool {
         self.decoded_images.has_full(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is present in the decoded image cache as the full
+    /// original (neither degraded nor a 480 px preview).
+    #[must_use]
+    pub(crate) fn has_full_original_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.has_full_original(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is currently cached only as a 480 px preview.
+    #[must_use]
+    pub fn is_decoded_image_preview(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.is_preview(attachment_id)
     }
 
     /// Returns the number of cached decoded images.
@@ -2523,6 +2661,7 @@ impl AppState {
             search_results: self.search_results.clone(),
             around_seq: self.around_seq,
             decoded_images: self.decoded_images.as_map(),
+            decoded_image_is_preview: self.decoded_images.preview_ids(),
             attachment_states: self.attachment_states.clone(),
             link_previews: self.link_previews.clone(),
             active_calls_by_chat: self.active_calls_by_chat.clone(),
@@ -3387,5 +3526,72 @@ mod tests {
             "https://example.com/{}",
             MAX_LINK_PREVIEW_CACHE_ENTRIES + 1
         )));
+    }
+
+    #[tokio::test]
+    async fn attachment_cache_preview_respects_budget_and_clear() {
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let cache = AttachmentCache::with_budget_bytes(
+            storage,
+            "https://chat.example.com",
+            Uuid::new_v4(),
+            100,
+        );
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+
+        cache
+            .put_preview_background(id1, vec![1u8; 60])
+            .await
+            .expect("put preview 1");
+        assert_eq!(
+            cache.get_preview(id1).expect("get 1").map(|v| v.len()),
+            Some(60)
+        );
+        assert_eq!(cache.total_bytes().expect("total 1"), 60);
+
+        // Second preview pushes total over 100-byte budget and evicts oldest preview (id1).
+        cache
+            .put_preview_background(id2, vec![2u8; 60])
+            .await
+            .expect("put preview 2");
+        assert!(
+            cache
+                .get_preview(id1)
+                .expect("get 1 after eviction")
+                .is_none(),
+            "oldest preview must be evicted when budget is exceeded"
+        );
+        assert_eq!(
+            cache.get_preview(id2).expect("get 2").map(|v| v.len()),
+            Some(60)
+        );
+        assert_eq!(cache.total_bytes().expect("total 2"), 60);
+
+        // Removing preview drops it from disk and budget.
+        cache
+            .remove_preview_background(id2)
+            .await
+            .expect("remove preview 2");
+        assert!(
+            cache
+                .get_preview(id2)
+                .expect("get 2 after remove")
+                .is_none()
+        );
+        assert_eq!(cache.total_bytes().expect("total after remove"), 0);
+
+        // After `clear()` (logout), preview writes are rejected and do not repopulate storage.
+        cache.clear().expect("clear cache");
+        assert!(
+            cache
+                .put_preview_background(id3, vec![3u8; 32])
+                .await
+                .is_err(),
+            "put_preview_background must fail after clear()"
+        );
+        assert!(cache.get_preview(id3).expect("get 3 after clear").is_none());
+        assert_eq!(cache.total_bytes().expect("total after clear"), 0);
     }
 }

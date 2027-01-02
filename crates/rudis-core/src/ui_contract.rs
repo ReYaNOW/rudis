@@ -409,6 +409,7 @@ pub struct AppStateSnapshot {
     pub search_results: Vec<MessageDto>,
     pub around_seq: Option<i64>,
     pub decoded_images: HashMap<Uuid, Arc<DecodedRgba>>,
+    pub decoded_image_is_preview: HashSet<Uuid>,
     pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
     pub link_previews: HashMap<String, LinkPreviewDto>,
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
@@ -506,6 +507,7 @@ impl Default for AppStateSnapshot {
             search_results: Vec::new(),
             around_seq: None,
             decoded_images: HashMap::new(),
+            decoded_image_is_preview: HashSet::new(),
             attachment_states: HashMap::new(),
             active_calls_by_chat: HashMap::new(),
             active_call: None,
@@ -723,6 +725,9 @@ pub enum CoreCommand {
     RequestImagePreview {
         attachment_id: Uuid,
         user_initiated: bool,
+    },
+    RequestImageOriginal {
+        attachment_id: Uuid,
     },
     RequestLinkPreviews {
         urls: Vec<String>,

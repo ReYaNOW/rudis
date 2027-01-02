@@ -2429,7 +2429,7 @@ mod tests {
             {
                 let opts = room.published_audio_opts.lock().unwrap();
                 assert_eq!(opts.len(), 1);
-                assert!(!opts[0].dtx);
+                assert!(opts[0].dtx);
                 assert!(opts[0].red);
                 assert_eq!(opts[0].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
             }
@@ -2464,7 +2464,7 @@ mod tests {
             {
                 let opts = room.published_audio_opts.lock().unwrap();
                 assert_eq!(opts.len(), 3);
-                assert!(!opts[2].dtx);
+                assert!(opts[2].dtx);
                 assert!(opts[2].red);
                 assert_eq!(opts[2].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
             }

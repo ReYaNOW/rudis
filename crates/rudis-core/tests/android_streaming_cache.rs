@@ -935,9 +935,10 @@ async fn test_decode_image_downscales_over_1600px_and_gif_fallback() {
     .await;
 
     // 1. 4000x3000 PNG downscales to 1600x1200 in RAM, while original stays in AttachmentCache.
-    rt.send_command(CoreCommand::RequestImagePreview {
+    // RequestImageOriginal fetches the full attachment into AttachmentCache (setting local_path: Some),
+    // whereas RequestImagePreview fetches `?variant=preview` into the separate preview cache.
+    rt.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: png_id,
-        user_initiated: false,
     });
     let snap = wait_snapshot(&rt, Duration::from_secs(15), |s| {
         matches!(

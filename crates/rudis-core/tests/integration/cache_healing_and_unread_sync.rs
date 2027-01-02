@@ -558,17 +558,14 @@ async fn disk_cache_heals_zero_byte_and_corrupt_entries_without_infinite_retry()
     })
     .await;
 
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_zero,
-        user_initiated: false,
     });
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_corrupt,
-        user_initiated: false,
     });
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_server_corrupt,
-        user_initiated: false,
     });
 
     wait_until(Duration::from_secs(3), || {

@@ -10,7 +10,7 @@ use super::protocol::{
     BATCH_ENTRY_HEADER_LEN, BATCH_HEADER_LEN, INDEXED_AA2_RAW_BYTES, INDEXED_AA2BIT_BYTES,
     INDEXED_PACKED_PIXELS_BYTES, INDEXED_SUBMODE_AA2, INDEXED_SUBMODE_PALETTE16,
     MAX_INDEXED_PALETTE_LEN, SOLID_FILL_BYTES, TILE_RGB_BYTES, TileCodecError, TileCodecKind,
-    decompress_zstd_tile,
+    compress_zstd_with, decompress_zstd_tile,
 };
 use super::{MAX_TILE_PACKET_SEND, TILE_SIZE};
 
@@ -23,13 +23,14 @@ pub(crate) struct EncodedTile {
     pub(crate) payload: Vec<u8>,
 }
 
-/// Encodes a `32x32` RGB8 tile using `SolidFill`, `IndexedAa2Bit` (for `scale == 1`),
-/// `IndexedPalette16Raw` (for `scale == 1`, compressed at batch level via `BATCH_FLAG_ZSTD_BODY`),
-/// `ZstdRgb`, and lossy `Vp8Tile`.
-pub(crate) fn encode_best_tile(
+/// Encodes a `32x32` RGB8 tile using `SolidFill`, `IndexedAa2Bit` / `IndexedPalette16Raw`
+/// (always preferred on `scale == 1`; selected on `scale == 2` when their zstd-compressed
+/// wire estimate beats or ties `Vp8Tile`), `ZstdRgb`, and lossy `Vp8Tile`.
+pub(crate) fn encode_best_tile_with_compressor(
     rgb: &[u8],
     quality: u8,
     scale: u8,
+    mut compressor: Option<&mut zstd::bulk::Compressor<'static>>,
 ) -> Result<EncodedTile, TileCodecError> {
     if let Some(solid) = try_encode_solid_fill(rgb) {
         return Ok(EncodedTile {
@@ -51,11 +52,46 @@ pub(crate) fn encode_best_tile(
                 payload: pal16_raw,
             });
         }
+    } else if scale == 2 {
+        let indexed = try_encode_indexed_aa2bit(rgb)
+            .map(|p| (TileCodecKind::IndexedAa2Bit, p))
+            .or_else(|| {
+                try_encode_indexed_palette16_raw(rgb)
+                    .map(|p| (TileCodecKind::IndexedPalette16Raw, p))
+            });
+        if let Some((codec, payload)) = indexed {
+            let indexed_wire_est = compress_zstd_with(compressor.as_deref_mut(), &payload)
+                .map_or(payload.len(), |c| c.len());
+            let vp8_payload = encode_vp8_tile_raw(rgb, quality).ok();
+            let vp8_beats_indexed = vp8_payload
+                .as_ref()
+                .is_some_and(|v| v.len() < indexed_wire_est);
+            if !vp8_beats_indexed {
+                return Ok(EncodedTile { codec, payload });
+            }
+            if let Some(v) = vp8_payload
+                && v.len() <= MAX_SINGLE_TILE_PAYLOAD
+            {
+                return Ok(EncodedTile {
+                    codec: TileCodecKind::Vp8Tile,
+                    payload: v,
+                });
+            }
+        }
     }
 
-    let zstd_payload = zstd::bulk::compress(rgb, 3).ok();
+    let zstd_payload = compress_zstd_with(compressor, rgb);
     let vp8_payload = encode_vp8_tile_raw(rgb, quality).ok();
     select_legacy_tile(rgb, zstd_payload, vp8_payload)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_best_tile(
+    rgb: &[u8],
+    quality: u8,
+    scale: u8,
+) -> Result<EncodedTile, TileCodecError> {
+    encode_best_tile_with_compressor(rgb, quality, scale, None)
 }
 
 #[cfg(test)]

@@ -39,6 +39,156 @@ const AEC_DELAY_HYSTERESIS_MS: i32 = 5;
 const AEC_DELAY_EMA_ALPHA: f32 = 0.1;
 const DEFAULT_HW_CALLBACK_MS: f32 = 10.0;
 const STREAM_RECOVERY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+/// Minimum consecutive closed-VAD 10 ms frames (1.5 s) before VAD-aware FastEnhancer-M
+/// silence bypass may engage for room noise above `-60 dBFS`.
+const VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES: u32 = 150;
+/// Minimum consecutive quiet 10 ms frames (500 ms) below the VAD-aware silence bypass
+/// threshold before entering or re-entering bypass (matches `SILENCE_HOLD_FRAMES`).
+const VAD_SILENCE_BYPASS_HOLD_FRAMES: u32 = 50;
+/// Upper ceiling (dBFS) for VAD-aware FastEnhancer-M silence bypass.
+const VAD_SILENCE_BYPASS_MAX_DB: f32 = -52.0;
+/// Safety margin (dB) below the configured VAD threshold for VAD-aware silence bypass.
+const VAD_SILENCE_BYPASS_MARGIN_DB: f32 = 10.0;
+/// Number of 10 ms pre-roll frames (20 ms) buffered during VAD-aware silence bypass
+/// to warm up FastEnhancer-M STFT/GRU state on speech onset.
+const VAD_SILENCE_BYPASS_PREROLL_FRAMES: usize = 2;
+
+/// Computes the RMS threshold (dBFS) below which VAD-aware FastEnhancer-M silence bypass
+/// may engage once VAD has been continuously closed for [`VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES`].
+fn vad_silence_bypass_threshold_db(vad_threshold_db: f32) -> f32 {
+    if vad_threshold_db.is_finite() {
+        VAD_SILENCE_BYPASS_MAX_DB.min(vad_threshold_db - VAD_SILENCE_BYPASS_MARGIN_DB)
+    } else {
+        VAD_SILENCE_BYPASS_MAX_DB
+    }
+}
+
+struct VadSilenceBypassState {
+    closed_frames: u32,
+    quiet_frames: u32,
+    bypassed: bool,
+    preroll: [[i16; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+    preroll_write_idx: usize,
+    preroll_len: usize,
+}
+
+impl VadSilenceBypassState {
+    const fn new() -> Self {
+        Self {
+            closed_frames: 0,
+            quiet_frames: 0,
+            bypassed: false,
+            preroll: [[0; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+            preroll_write_idx: 0,
+            preroll_len: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.closed_frames = 0;
+        self.quiet_frames = 0;
+        self.bypassed = false;
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+    }
+
+    fn push_preroll(&mut self, frame: &[i16; FRAME_SAMPLES_10MS]) {
+        self.preroll[self.preroll_write_idx] = *frame;
+        self.preroll_write_idx = (self.preroll_write_idx + 1) % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+        if self.preroll_len < VAD_SILENCE_BYPASS_PREROLL_FRAMES {
+            self.preroll_len += 1;
+        }
+    }
+
+    fn take_preroll(
+        &mut self,
+    ) -> (
+        [[i16; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+        usize,
+    ) {
+        let count = self.preroll_len.min(VAD_SILENCE_BYPASS_PREROLL_FRAMES);
+        let frames = match count {
+            0 => [[0; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+            1 => {
+                let latest_idx = (self.preroll_write_idx + VAD_SILENCE_BYPASS_PREROLL_FRAMES - 1)
+                    % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+                [self.preroll[latest_idx], [0; FRAME_SAMPLES_10MS]]
+            }
+            _ => {
+                let oldest_idx = self.preroll_write_idx;
+                let newest_idx = (self.preroll_write_idx + 1) % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+                [self.preroll[oldest_idx], self.preroll[newest_idx]]
+            }
+        };
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+        (frames, count)
+    }
+
+    /// Processes a post-APM 10 ms frame through `noise_suppressor`, applying VAD-aware
+    /// silence bypass in `VoiceMode::Vad` once VAD has been continuously closed for >= 1.5 s
+    /// and the frame RMS has stayed below `min(-52.0, vad_threshold_db - 10.0)` for at least
+    /// [`VAD_SILENCE_BYPASS_HOLD_FRAMES`].
+    fn process_frame(
+        &mut self,
+        frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+        voice_mode: Option<VoiceMode>,
+        noise_suppressor: &mut VoiceNoiseSuppressor,
+    ) {
+        if !noise_suppressor.mode().uses_neural() {
+            self.reset();
+            let _ = noise_suppressor.process_10ms_with_silence_bypass(frame_10ms);
+            return;
+        }
+
+        let vad_bypass_eligible = match voice_mode {
+            Some(VoiceMode::Vad { threshold_db }) => {
+                let (_, db) = compute_rms_and_db(frame_10ms);
+                if db < vad_silence_bypass_threshold_db(threshold_db) {
+                    let eligible = self.closed_frames >= VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES
+                        && (self.bypassed || self.quiet_frames >= VAD_SILENCE_BYPASS_HOLD_FRAMES);
+                    self.quiet_frames = self.quiet_frames.saturating_add(1);
+                    eligible
+                } else {
+                    self.quiet_frames = 0;
+                    false
+                }
+            }
+            _ => {
+                self.closed_frames = 0;
+                self.quiet_frames = 0;
+                false
+            }
+        };
+
+        if vad_bypass_eligible {
+            self.push_preroll(frame_10ms);
+            self.bypassed = true;
+            frame_10ms.fill(0);
+            return;
+        }
+
+        if self.bypassed {
+            self.bypassed = false;
+            self.closed_frames = 0;
+            self.quiet_frames = 0;
+            let (mut preroll, preroll_count) = self.take_preroll();
+            for pre_frame in &mut preroll[..preroll_count] {
+                noise_suppressor.process_10ms(pre_frame);
+            }
+        }
+
+        let _ = noise_suppressor.process_10ms_with_silence_bypass(frame_10ms);
+    }
+
+    fn record_gate_outcome(&mut self, voice_mode: Option<VoiceMode>, transmitting: bool) {
+        if matches!(voice_mode, Some(VoiceMode::Vad { .. })) && !transmitting {
+            self.closed_frames = self.closed_frames.saturating_add(1);
+        } else {
+            self.closed_frames = 0;
+        }
+    }
+}
 
 fn stream_recovery_backoff(attempt: usize) -> Duration {
     let idx = attempt.min(STREAM_RECOVERY_BACKOFF_MS.len().saturating_sub(1));
@@ -563,6 +713,7 @@ struct CaptureLoopState {
     gate_envelope: SmoothGateEnvelope,
     capture_limiter: PeakLimiter,
     noise_suppressor: VoiceNoiseSuppressor,
+    vad_silence_bypass: VadSilenceBypassState,
     last_vp_config: VoiceProcessingConfig,
     last_effective_apm_ns: bool,
     aec_delay: AecDelayTracker,
@@ -622,6 +773,7 @@ impl CaptureLoopState {
             gate_envelope: SmoothGateEnvelope::new(TARGET_SAMPLE_RATE),
             capture_limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
             noise_suppressor,
+            vad_silence_bypass: VadSilenceBypassState::new(),
             last_vp_config: vp,
             last_effective_apm_ns: effective_apm_ns,
             aec_delay,
@@ -787,20 +939,23 @@ fn process_and_publish_capture_frame(
 
     let deafened = audio_state.deafened();
     let mic_muted = audio_state.mic_muted();
-    let ptt_inactive_after_hold = if !deafened && !mic_muted {
+    let (voice_mode, ptt_inactive_after_hold) = if !deafened && !mic_muted {
         if let Ok(mut vg) = audio_state.voice_gate.lock() {
-            matches!(vg.mode(), VoiceMode::PushToTalk { active: false })
-                && !vg.evaluate(&[], t0).transmitting
+            let mode = vg.mode();
+            let inactive = matches!(mode, VoiceMode::PushToTalk { active: false })
+                && !vg.evaluate(&[], t0).transmitting;
+            (Some(mode), inactive)
         } else {
-            false
+            (None, false)
         }
     } else {
-        false
+        (None, false)
     };
 
     // Fast-path A: deafened (playout is also disabled) -> skip BOTH FastEnhancer-M and WebRTC APM.
     if deafened {
         loop_state.noise_suppressor.reset_for_muted();
+        loop_state.vad_silence_bypass.reset();
         if let Ok(mut vg) = audio_state.voice_gate.lock() {
             vg.reset();
             let _ = vg.take_force_cut();
@@ -827,6 +982,7 @@ fn process_and_publish_capture_frame(
     let vp = audio_state.voice_processing();
     if loop_state.noise_suppressor.mode() != vp.noise_mode {
         loop_state.noise_suppressor.set_mode(vp.noise_mode);
+        loop_state.vad_silence_bypass.reset();
         if vp.uses_neural() {
             let _ = loop_state.noise_suppressor.prepare();
         }
@@ -840,6 +996,7 @@ fn process_and_publish_capture_frame(
     if mic_muted || ptt_inactive_after_hold {
         run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
         loop_state.noise_suppressor.reset_for_muted();
+        loop_state.vad_silence_bypass.reset();
         if let Ok(mut vg) = audio_state.voice_gate.lock() {
             vg.reset();
             let _ = vg.take_force_cut();
@@ -864,11 +1021,14 @@ fn process_and_publish_capture_frame(
     // 1-3) WebRTC APM (AEC + HPF + effective APM NS).
     run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
 
-    // 4) Built-in FastEnhancer-M post-processing with post-APM deep-silence bypass (< -60 dBFS)
+    // 4) Built-in FastEnhancer-M post-processing with post-APM deep-silence bypass (< -60 dBFS),
+    //    VAD-aware silence bypass (closed VAD >= 1.5 s and RMS < min(-52, vad_threshold - 10)),
     //    and 20 ms pre-roll warmup on speech onset.
-    let _ = loop_state
-        .noise_suppressor
-        .process_10ms_with_silence_bypass(frame_10ms);
+    loop_state.vad_silence_bypass.process_frame(
+        frame_10ms,
+        voice_mode,
+        &mut loop_state.noise_suppressor,
+    );
 
     // 5) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
     let (gate, force_cut) = if let Ok(mut vg) = audio_state.voice_gate.lock() {
@@ -885,6 +1045,9 @@ fn process_and_publish_capture_frame(
             true,
         )
     };
+    loop_state
+        .vad_silence_bypass
+        .record_gate_outcome(voice_mode, gate.transmitting);
 
     // 6) Single-pass SmoothGateEnvelope (or immediate zero cutoff on mute/ForcePttRelease)
     //    + ramped input_gain + capture PeakLimiter.
@@ -2874,6 +3037,370 @@ mod tests {
         assert!(
             transmitted,
             "speech above -42 dBFS must open VAD and transmit audio"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_engages_after_1500ms_and_wakes_with_preroll() {
+        assert!((vad_silence_bypass_threshold_db(-40.0) - (-52.0)).abs() < 1e-6);
+        assert!((vad_silence_bypass_threshold_db(-45.0) - (-55.0)).abs() < 1e-6);
+        assert!((vad_silence_bypass_threshold_db(-30.0) - (-52.0)).abs() < 1e-6);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -40.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // ~ -54 dBFS tone (RMS = 0.0028 / sqrt(2) ~= -54.07 dBFS):
+        // above -60 dBFS deep-silence bypass, below min(-52, -40 - 10) = -52 dBFS.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+
+        // 1) First 150 frames (< 1.5 s before frame 150 completes): VAD-aware bypass must NOT engage.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            u64::from(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES),
+            "closed VAD < 1.5 s must keep running FastEnhancer-M on -54 dBFS noise"
+        );
+
+        // 2) After >= 1.5 s of closed VAD: -54 dBFS noise must bypass FastEnhancer-M while
+        //    keeping WebRTC APM (AEC) running.
+        let fe_before_bypass = loop_state.noise_suppressor.fe_calls();
+        let apm_before_bypass = loop_state.apm_process_calls;
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_bypass,
+            "closed VAD >= 1.5 s with -54 dBFS noise must bypass FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_bypass + 10,
+            "VAD-aware silence bypass must keep WebRTC APM (AEC) running"
+        );
+
+        // 3) Speech onset (~ -20 dBFS): must immediately wake FastEnhancer-M with 20 ms
+        //    (2 frames) pre-roll warmup + current frame (3 FE calls on wake) and transmit.
+        let mut speech = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.15,
+            &mut speech,
+        );
+        process_and_publish_capture_frame(
+            &mut speech,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_bypass + (VAD_SILENCE_BYPASS_PREROLL_FRAMES as u64) + 1,
+            "waking from VAD-aware silence bypass must run 20 ms pre-roll warmup + current frame"
+        );
+        let mut transmitted = speech.iter().any(|&s| s != 0);
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.15,
+                &mut speech,
+            );
+            process_and_publish_capture_frame(
+                &mut speech,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            if speech.iter().any(|&s| s != 0) {
+                transmitted = true;
+            }
+        }
+        assert!(
+            transmitted,
+            "speech above -40 dBFS must open VAD and transmit audio after wake"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_respects_threshold_and_ptt_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -40.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // 1) Loud room noise at ~ -45 dBFS (RMS = 0.008 / sqrt(2) ~= -44.95 dBFS):
+        //    below -40 dBFS VAD, but above min(-52, -40 - 10) = -52 dBFS -> must NOT bypass.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        let frames = VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES + 20;
+        for _ in 0..frames {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.008,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            u64::from(frames),
+            "-45 dBFS noise above min(-52, -50) must not trigger VAD-aware silence bypass"
+        );
+
+        // 2) Active PushToTalk with -54 dBFS noise: must preserve strictly -60 dBFS behavior.
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.set_mode(VoiceMode::PushToTalk { active: true });
+        }
+        let fe_before_ptt = loop_state.noise_suppressor.fe_calls();
+        for _ in 0..frames {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_ptt + u64::from(frames),
+            "active PTT must not trigger VAD-aware silence bypass on -54 dBFS noise"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_jitter_around_minus52_dbfs_does_not_reenter_during_hold() {
+        let voice_mode = Some(VoiceMode::Vad {
+            threshold_db: -40.0,
+        });
+        let threshold_db = vad_silence_bypass_threshold_db(-40.0);
+        assert!((threshold_db - (-52.0)).abs() < 1e-6);
+
+        let below_frame = [81_i16; FRAME_SAMPLES_10MS]; // ~ -52.14 dBFS
+        let above_frame = [83_i16; FRAME_SAMPLES_10MS]; // ~ -51.93 dBFS
+        let (_, below_db) = compute_rms_and_db(&below_frame);
+        let (_, above_db) = compute_rms_and_db(&above_frame);
+        assert!(
+            below_db < threshold_db && below_db > -52.5,
+            "expected ~ -52.1 dBFS, got {below_db:.2}"
+        );
+        assert!(
+            above_db > threshold_db && above_db < -51.5,
+            "expected ~ -51.9 dBFS, got {above_db:.2}"
+        );
+
+        let mut bypass = VadSilenceBypassState::new();
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+
+        // 1) Drive VAD closed for 1.5 s with below-threshold noise, then enter bypass for 2 frames.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        let fe_before_bypass = suppressor.fe_calls();
+        for _ in 0..2 {
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        assert!(bypass.bypassed, "expected VAD silence bypass to be engaged");
+        assert_eq!(suppressor.fe_calls(), fe_before_bypass);
+
+        // 2) Wake on a -51.9 dBFS frame: warms up 2 pre-roll frames + current frame (3 FE calls).
+        let mut wake_frame = above_frame;
+        bypass.process_frame(&mut wake_frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        assert!(!bypass.bypassed);
+        assert_eq!(
+            suppressor.fe_calls(),
+            fe_before_bypass + (VAD_SILENCE_BYPASS_PREROLL_FRAMES as u64) + 1
+        );
+
+        // 3) Alternate -52.1 / -51.9 dBFS past hold and min-closed windows:
+        //    must not re-enter bypass or trigger 3x FastEnhancer call spikes.
+        for step in 0..(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES + VAD_SILENCE_BYPASS_HOLD_FRAMES) {
+            let fe_before = suppressor.fe_calls();
+            let mut frame = if step % 2 == 0 {
+                below_frame
+            } else {
+                above_frame
+            };
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+            assert!(
+                !bypass.bypassed,
+                "jitter around -52 dBFS must not re-enter bypass at step {step}"
+            );
+            assert_eq!(
+                suppressor.fe_calls() - fe_before,
+                1,
+                "jitter around -52 dBFS must invoke FastEnhancer once per frame at step {step}"
+            );
+        }
+
+        // 4) Even continuous -52.1 dBFS after wake must stay active during the hold window.
+        let mut wake_again = above_frame;
+        bypass.process_frame(&mut wake_again, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        for step in 0..VAD_SILENCE_BYPASS_HOLD_FRAMES {
+            let fe_before = suppressor.fe_calls();
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+            assert!(
+                !bypass.bypassed,
+                "must stay active during hold period after wake (step {step})"
+            );
+            assert_eq!(suppressor.fe_calls() - fe_before, 1);
+        }
+    }
+
+    #[test]
+    fn vad_silence_bypass_wake_with_single_deep_silence_preroll_warms_exact_one_frame() {
+        let voice_mode = Some(VoiceMode::Vad {
+            threshold_db: -40.0,
+        });
+        let deep_silence = [18_i16; FRAME_SAMPLES_10MS]; // ~ -65.2 dBFS (< -60 dBFS)
+        let wake_speech = [4000_i16; FRAME_SAMPLES_10MS]; // ~ -18.3 dBFS
+        let (_, deep_db) = compute_rms_and_db(&deep_silence);
+        assert!(deep_db < -60.0, "expected < -60 dBFS, got {deep_db:.2}");
+
+        let mut bypass = VadSilenceBypassState::new();
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+
+        // 1) Run 1.5 s of < -60 dBFS deep silence so internal FastEnhancer silence bypass
+        //    enters SilencePhase::Bypassed and VAD closed_frames reaches min threshold.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            let mut frame = deep_silence;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        assert!(!bypass.bypassed);
+        let fe_after_internal_bypass = suppressor.fe_calls();
+        assert!(
+            fe_after_internal_bypass < u64::from(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES),
+            "internal -60 dBFS silence bypass should have engaged during 1.5 s of deep silence"
+        );
+
+        // 2) Single deep-silence frame enters VAD-aware bypass with preroll_len == 1.
+        let mut bypassed_frame = deep_silence;
+        bypass.process_frame(&mut bypassed_frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        assert!(bypass.bypassed);
+        assert_eq!(bypass.preroll_len, 1);
+        assert!(bypassed_frame.iter().all(|&s| s == 0));
+        assert_eq!(suppressor.fe_calls(), fe_after_internal_bypass);
+
+        // 3) Wake immediately on speech: must unconditionally warm up ONLY the 1 accumulated
+        //    < -60 dBFS pre-roll frame via process_10ms (exiting internal SilencePhase::Bypassed)
+        //    plus the current frame = exactly 2 FastEnhancer calls.
+        let mut frame = wake_speech;
+        bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, true);
+        assert!(!bypass.bypassed);
+        assert_eq!(bypass.preroll_len, 0);
+        assert_eq!(
+            suppressor.fe_calls(),
+            fe_after_internal_bypass + 2,
+            "wake with preroll_len == 1 must run exactly 1 pre-roll frame + 1 current frame"
         );
     }
 

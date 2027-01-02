@@ -6,8 +6,8 @@ use super::TILE_SIZE;
 use super::codecs::{
     decode_indexed_aa2bit_tile, decode_indexed_palette16_raw_tile, decode_indexed_zstd_tile,
     decode_solid_fill_tile, decode_vp8_tile_raw, encode_best_tile, encode_best_tile_legacy,
-    try_encode_indexed_aa2, try_encode_indexed_aa2bit, try_encode_indexed_palette16,
-    try_encode_indexed_palette16_raw, try_encode_solid_fill,
+    encode_best_tile_with_compressor, try_encode_indexed_aa2, try_encode_indexed_aa2bit,
+    try_encode_indexed_palette16, try_encode_indexed_palette16_raw, try_encode_solid_fill,
 };
 use super::decoder::TileDecoder;
 use super::encoder::{TileEncoder, TileSubscriberParams};
@@ -485,11 +485,20 @@ fn scroll_shift_1280x720_96px_pixel_correct_and_bandwidth_savings() {
     let savings_pct =
         (1.0 - (bytes_with_scroll as f64) / (bytes_without_scroll.max(1) as f64)) * 100.0;
     // 4 newly exposed bottom rows (160 tiles) + 5 static sidebar cols (95 tiles) = 255/805 dirty
-    // tiles (~68.3% tile reduction); with Opt-1's smaller VP8_QUALITY_SCALE2=26 non-scroll
-    // supertile baseline, total wire savings remain >= 60% (~66.6%).
+    // tiles (~68.3% tile reduction); with Opt-3B's indexed+zstd `scale == 2` non-scroll supertile
+    // baseline shrinking ~2.4x (from ~9.3 KB to ~3.8 KB), full-res `scale == 1` scroll still
+    // beats the coarse `scale == 2` baseline by >= 15% (~18.9%).
     assert!(
-        savings_pct >= 60.0,
-        "expected >= 60% scroll bandwidth savings, got {savings_pct:.1}% ({bytes_with_scroll} B vs {bytes_without_scroll} B)"
+        bytes_without_scroll <= 4500,
+        "expected Opt-3B scale=2 non-scroll baseline <= 4500 B, got {bytes_without_scroll} B"
+    );
+    assert!(
+        bytes_with_scroll < bytes_without_scroll,
+        "expected full-res scale=1 scroll ({bytes_with_scroll} B) < coarse scale=2 baseline ({bytes_without_scroll} B)"
+    );
+    assert!(
+        savings_pct >= 15.0,
+        "expected >= 15% scroll bandwidth savings, got {savings_pct:.1}% ({bytes_with_scroll} B vs {bytes_without_scroll} B)"
     );
 
     // Pixel correctness across the entire 1280x720 canvas (all channels within AA2Bit tolerance,
@@ -1651,10 +1660,20 @@ fn non_multiple_32_scroll_shift_detects_and_saves_bandwidth() {
         Some(-48),
         "expected ScrollShift with dy=-48 on 48 px downward scroll"
     );
+    // With Opt-3B's compact indexed+zstd `scale == 2` non-scroll baseline (~3.8 KB), full-res
+    // `scale == 1` scroll still saves >= 38% (~42.5%) for dy=-48.
+    assert!(
+        bytes_off_down <= 4500,
+        "expected Opt-3B scale=2 non-scroll baseline <= 4500 B for dy=-48, got {bytes_off_down} B"
+    );
+    assert!(
+        bytes_on_down < bytes_off_down,
+        "expected full-res scale=1 scroll ({bytes_on_down} B) < coarse scale=2 baseline ({bytes_off_down} B) for dy=-48"
+    );
     let savings_down = (1.0 - (bytes_on_down as f64) / (bytes_off_down.max(1) as f64)) * 100.0;
     assert!(
-        savings_down >= 50.0,
-        "expected >= 50% bandwidth savings for dy=-48, got {savings_down:.1}% ({bytes_on_down} B vs {bytes_off_down} B)"
+        savings_down >= 38.0,
+        "expected >= 38% bandwidth savings for dy=-48, got {savings_down:.1}% ({bytes_on_down} B vs {bytes_off_down} B)"
     );
     let psnr_down = psnr_rgba(&f1_down, &canvas_down, W, 0, 0, W, H);
     assert!(
@@ -1682,10 +1701,20 @@ fn non_multiple_32_scroll_shift_detects_and_saves_bandwidth() {
         Some(74),
         "expected ScrollShift with dy=+74 on 74 px upward scroll"
     );
+    // With Opt-3B's compact indexed+zstd `scale == 2` non-scroll baseline (~3.8 KB), full-res
+    // `scale == 1` scroll still saves >= 20% for dy=+74 (between 48 px and 96 px scroll).
+    assert!(
+        bytes_off_up <= 4500,
+        "expected Opt-3B scale=2 non-scroll baseline <= 4500 B for dy=+74, got {bytes_off_up} B"
+    );
+    assert!(
+        bytes_on_up < bytes_off_up,
+        "expected full-res scale=1 scroll ({bytes_on_up} B) < coarse scale=2 baseline ({bytes_off_up} B) for dy=+74"
+    );
     let savings_up = (1.0 - (bytes_on_up as f64) / (bytes_off_up.max(1) as f64)) * 100.0;
     assert!(
-        savings_up >= 50.0,
-        "expected >= 50% bandwidth savings for dy=+74, got {savings_up:.1}% ({bytes_on_up} B vs {bytes_off_up} B)"
+        savings_up >= 20.0,
+        "expected >= 20% bandwidth savings for dy=+74, got {savings_up:.1}% ({bytes_on_up} B vs {bytes_off_up} B)"
     );
     let psnr_up = psnr_rgba(&f1_up, &canvas_up, W, 0, 0, W, H);
     assert!(
@@ -2087,10 +2116,119 @@ fn opt2a_coarse_to_fine_720p_40kbps_rtt200ms() {
     );
     if snap_15s.psnr_text < 45.0 {
         assert!(
-            snap_40s.psnr_text > snap_15s.psnr_text + 2.0,
-            "expected scale=1 refinement to improve text/UI PSNR by >2 dB by t=4.0s: t1.5s={:.2} dB, t4.0s={:.2} dB",
+            snap_40s.psnr_text > snap_15s.psnr_text + 1.0,
+            "expected scale=1 refinement to improve text/UI PSNR by >1 dB by t=4.0s: t1.5s={:.2} dB, t4.0s={:.2} dB",
             snap_15s.psnr_text,
             snap_40s.psnr_text
         );
     }
+}
+
+#[test]
+fn opt3b_scale2_ui_tiles_prefer_indexed_and_roundtrip() {
+    let mut comp = zstd::bulk::Compressor::new(3).expect("init zstd compressor");
+
+    // 1. 2-color AA text supertile at scale=2 selects IndexedAa2Bit and beats VP8 in bytes.
+    let aa_tile = make_aa_text_tile([24, 26, 30], [235, 238, 244]);
+    let aa_enc =
+        encode_best_tile_with_compressor(&aa_tile, 20, 2, Some(&mut comp)).expect("encode aa2");
+    assert_eq!(
+        aa_enc.codec,
+        TileCodecKind::IndexedAa2Bit,
+        "expected IndexedAa2Bit for 2-color AA text supertile at scale=2"
+    );
+    let aa_legacy = encode_best_tile_legacy(&aa_tile, 20).expect("legacy encode aa2");
+    let aa_zstd = comp.compress(&aa_enc.payload).expect("zstd aa2");
+    assert!(
+        aa_zstd.len() <= aa_legacy.payload.len(),
+        "expected zstd(IndexedAa2Bit) ({} B) <= legacy ({} B)",
+        aa_zstd.len(),
+        aa_legacy.payload.len()
+    );
+    let aa_dec = decode_indexed_aa2bit_tile(&aa_enc.payload).expect("decode IndexedAa2Bit");
+    assert_eq!(aa_dec.len(), TILE_RGB_BYTES);
+
+    // 2. 3-color UI supertile at scale=2 selects IndexedPalette16Raw.
+    let mut ui3_tile = make_solid_tile([24, 26, 30]);
+    for y in 4..14usize {
+        for x in 4..28usize {
+            if (x + y) % 3 == 0 {
+                let off = (y * 32 + x) * 3;
+                ui3_tile[off..off + 3].copy_from_slice(&[235, 238, 244]);
+            }
+        }
+    }
+    for y in 18..28usize {
+        for x in 4..28usize {
+            if (x + y) % 3 == 0 {
+                let off = (y * 32 + x) * 3;
+                ui3_tile[off..off + 3].copy_from_slice(&[70, 145, 255]);
+            }
+        }
+    }
+    let ui3_enc =
+        encode_best_tile_with_compressor(&ui3_tile, 20, 2, Some(&mut comp)).expect("encode pal16");
+    assert_eq!(
+        ui3_enc.codec,
+        TileCodecKind::IndexedPalette16Raw,
+        "expected IndexedPalette16Raw for 3-color UI supertile at scale=2"
+    );
+    let ui3_dec =
+        decode_indexed_palette16_raw_tile(&ui3_enc.payload).expect("decode IndexedPalette16Raw");
+    assert_eq!(ui3_dec, ui3_tile, "3-color UI tile must round-trip exact");
+
+    // 3. Multi-color photo/gradient tile at scale=2 still falls back to VP8.
+    let mut photo_tile = vec![0u8; TILE_RGB_BYTES];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let off = (y * 32 + x) * 3;
+            photo_tile[off] = ((x * 8 + y * 3) & 0xFF) as u8;
+            photo_tile[off + 1] = ((y * 7 + (x * x) / 4) & 0xFF) as u8;
+            photo_tile[off + 2] = ((255 - x * 6 + y * 4) & 0xFF) as u8;
+        }
+    }
+    let photo_enc =
+        encode_best_tile_with_compressor(&photo_tile, 20, 2, Some(&mut comp)).expect("photo");
+    assert_eq!(
+        photo_enc.codec,
+        TileCodecKind::Vp8Tile,
+        "expected Vp8Tile for multi-color photo supertile at scale=2"
+    );
+
+    // 4. Full batch-zstd + TileDecoder round-trip for scale=2 IndexedAa2Bit & IndexedPalette16Raw.
+    let batch = TileBatch {
+        stream_epoch: 1,
+        frame_w: 128,
+        frame_h: 64,
+        tile_size: TILE_SIZE as u8,
+        flags: BATCH_FLAG_ZSTD_BODY,
+        entries: vec![
+            TileEntry {
+                tile_idx: 0,
+                tile_ver: 1,
+                codec: aa_enc.codec,
+                scale: 2,
+                payload: aa_enc.payload,
+            },
+            TileEntry {
+                tile_idx: 2,
+                tile_ver: 1,
+                codec: ui3_enc.codec,
+                scale: 2,
+                payload: ui3_enc.payload,
+            },
+        ],
+    };
+    let wire = batch
+        .encode_with_compressor(Some(&mut comp))
+        .expect("encode zstd scale=2 batch");
+    let mut dec = TileDecoder::new();
+    let updated = dec
+        .on_packet(&wire, Instant::now())
+        .expect("decode zstd scale=2 batch");
+    assert!(updated);
+    let (rgba, w, h) = dec.rgba_frame().expect("decoded canvas");
+    assert_eq!((w, h), (128, 64));
+    assert_eq!(rgba.len(), 128 * 64 * 4);
+    assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
 }

@@ -128,7 +128,7 @@ pub(super) fn build_screen_audio_publish_options(
     mode: EffectiveNetworkMode,
 ) -> TrackPublishOptions {
     let (max_bitrate, dtx, red) = match mode {
-        EffectiveNetworkMode::Normal => (SCREEN_AUDIO_MAX_BITRATE_NORMAL, false, true),
+        EffectiveNetworkMode::Normal => (SCREEN_AUDIO_MAX_BITRATE_NORMAL, true, true),
         EffectiveNetworkMode::Survival => (SCREEN_AUDIO_MAX_BITRATE_SURVIVAL, true, false),
     };
     TrackPublishOptions {

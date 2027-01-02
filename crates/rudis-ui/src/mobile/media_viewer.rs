@@ -78,6 +78,7 @@ pub struct MobileMediaViewer {
     item: Option<MediaViewerItem>,
     dismiss_drag_px: f32,
     pending_save_after_download: bool,
+    original_requested: bool,
     last_fitted_size_px: (f32, f32),
     layout: MobileMediaViewerLayout,
 }
@@ -92,6 +93,7 @@ impl MobileMediaViewer {
         self.item = Some(item);
         self.dismiss_drag_px = 0.0;
         self.pending_save_after_download = false;
+        self.original_requested = false;
         self.last_fitted_size_px = (0.0, 0.0);
     }
 
@@ -99,6 +101,7 @@ impl MobileMediaViewer {
         self.item = None;
         self.dismiss_drag_px = 0.0;
         self.pending_save_after_download = false;
+        self.original_requested = false;
         self.last_fitted_size_px = (0.0, 0.0);
         self.layout = MobileMediaViewerLayout::default();
     }
@@ -234,6 +237,24 @@ impl MobileMediaViewer {
                     mime: item.mime_type.clone(),
                 });
             }
+        }
+        None
+    }
+
+    /// Requests the full-resolution original attachment once per opened viewer session when the
+    /// image is not yet decoded or only its 480 px preview is currently cached.
+    pub fn sync_original_request(&mut self, snapshot: &AppStateSnapshot) -> Option<CoreCommand> {
+        if self.original_requested {
+            return None;
+        }
+        let att_id = self.item.as_ref()?.attachment_id?;
+        let is_decoded = snapshot.decoded_images.contains_key(&att_id);
+        let is_preview_only = snapshot.decoded_image_is_preview.contains(&att_id);
+        if !is_decoded || is_preview_only {
+            self.original_requested = true;
+            return Some(CoreCommand::RequestImageOriginal {
+                attachment_id: att_id,
+            });
         }
         None
     }
@@ -454,4 +475,62 @@ fn draw_left_text(
     let x = round_px(rect.x, scale) / scale;
     let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
     ts.draw_paragraph(list, &p, x, y);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rudis_core::{AppStateSnapshot, CoreCommand};
+    use rudis_media::DecodedRgba;
+    use uuid::Uuid;
+
+    use super::{MediaViewerItem, MobileMediaViewer};
+
+    fn sample_item(att_id: Uuid) -> MediaViewerItem {
+        MediaViewerItem {
+            attachment_id: Some(att_id),
+            gif_key: None,
+            filename: "photo.webp".to_owned(),
+            mime_type: "image/webp".to_owned(),
+            local_path: None,
+            width: Some(1920),
+            height: Some(1080),
+        }
+    }
+
+    #[test]
+    fn mobile_media_viewer_requests_original_once_when_preview_only_is_cached() {
+        let att_id = Uuid::new_v4();
+        let mut snap = AppStateSnapshot::default();
+        snap.decoded_images.insert(
+            att_id,
+            Arc::new(DecodedRgba {
+                w: 480,
+                h: 270,
+                has_alpha: false,
+                rgba: vec![255; 480 * 270 * 4],
+                frames: Vec::new(),
+            }),
+        );
+        snap.decoded_image_is_preview.insert(att_id);
+
+        let mut viewer = MobileMediaViewer::new();
+        viewer.open(sample_item(att_id));
+
+        assert_eq!(
+            viewer.sync_original_request(&snap),
+            Some(CoreCommand::RequestImageOriginal {
+                attachment_id: att_id,
+            })
+        );
+        // Subsequent frames while viewer stays open must not spam duplicate requests.
+        assert_eq!(viewer.sync_original_request(&snap), None);
+
+        // Once full original is cached (preview flag cleared), reopening emits no request.
+        snap.decoded_image_is_preview.remove(&att_id);
+        viewer.reset();
+        viewer.open(sample_item(att_id));
+        assert_eq!(viewer.sync_original_request(&snap), None);
+    }
 }

@@ -761,6 +761,7 @@ struct CoreWorker {
     active_chat_cancel: CancellationToken,
     image_preview_sem: Arc<tokio::sync::Semaphore>,
     in_flight_image_previews: HashSet<Uuid>,
+    in_flight_image_originals: HashSet<Uuid>,
     image_preview_retries: HashMap<Uuid, ImagePreviewRetryEntry>,
     image_preview_attempts: HashMap<Uuid, u8>,
     transient_failed_image_previews: HashSet<Uuid>,
@@ -895,6 +896,7 @@ impl CoreWorker {
             active_chat_cancel: CancellationToken::new(),
             image_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS)),
             in_flight_image_previews: HashSet::new(),
+            in_flight_image_originals: HashSet::new(),
             image_preview_retries: HashMap::new(),
             image_preview_attempts: HashMap::new(),
             transient_failed_image_previews: HashSet::new(),
@@ -924,6 +926,7 @@ impl CoreWorker {
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
         self.in_flight_image_previews.clear();
+        self.in_flight_image_originals.clear();
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
         self.transient_failed_image_previews.clear();
@@ -3071,6 +3074,7 @@ impl CoreWorker {
             .in_flight_attachments
             .drain()
             .chain(self.in_flight_image_previews.drain())
+            .chain(self.in_flight_image_originals.drain())
         {
             if matches!(
                 self.state.attachment_states.get(&att_id),
@@ -4554,6 +4558,9 @@ impl CoreWorker {
                 user_initiated,
             } => {
                 self.spawn_request_image_preview_lowbw(http, attachment_id, user_initiated);
+            }
+            CoreCommand::RequestImageOriginal { attachment_id } => {
+                self.spawn_request_image_original_lowbw(http, attachment_id);
             }
             CoreCommand::LoadGifTrending => {
                 self.spawn_gif_catalog(http, String::new());

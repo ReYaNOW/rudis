@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use super::codecs::encode_best_tile_legacy;
-use super::codecs::{EncodedTile, encode_best_tile};
+use super::codecs::{EncodedTile, encode_best_tile_with_compressor};
 use super::frame_ops::{
     analyze_tile_rgb, center_weight, copy_tile_rgb, detect_vertical_scroll, downscale_rgba_to_rgb,
     extract_supertile_rgb_64x64_to_32x32, extract_tile_rgb_32x32, is_row_invalidated_by_scroll,
@@ -21,7 +21,8 @@ use super::frame_ops::{
 use super::protocol::{
     ACK_FLAG_HAS_SCROLL_SEQ, ACK_SCROLL_SEQ_MASK, BATCH_ENTRY_HEADER_LEN, BATCH_FLAG_ZSTD_BODY,
     BATCH_HEADER_LEN, BatchPackState, SCROLL_PACKET_LEN, SOLID_FILL_BYTES, ScrollShift,
-    TILE_RGB_BYTES, TileAck, TileBatch, TileCodecError, TileEntry, seq_gt, write_batch_header,
+    TILE_RGB_BYTES, TileAck, TileBatch, TileCodecError, TileEntry, ZSTD_COMPRESSION_LEVEL,
+    compress_zstd_with, seq_gt, write_batch_header,
 };
 use super::{
     MAX_BUDGET_KBPS, MAX_SUBSCRIBER_H, MAX_SUBSCRIBER_W, MAX_SUBSCRIBERS, MAX_TILE_PACKET_SEND,
@@ -164,6 +165,7 @@ pub struct TileEncoder {
     cache_hits: u64,
     cache_misses: u64,
     scratch_tile_rgb: Vec<u8>,
+    zstd_compressor: Option<zstd::bulk::Compressor<'static>>,
     #[cfg(test)]
     legacy_codecs_only: bool,
     #[cfg(test)]
@@ -205,6 +207,7 @@ impl TileEncoder {
             cache_hits: 0,
             cache_misses: 0,
             scratch_tile_rgb: Vec::new(),
+            zstd_compressor: None,
             #[cfg(test)]
             legacy_codecs_only: false,
             #[cfg(test)]
@@ -920,6 +923,9 @@ impl TileEncoder {
         let mut entries = Vec::new();
         let mut pack = BatchPackState::new();
         let mut consecutive_misses = 0usize;
+        if use_zstd {
+            self.ensure_zstd_compressor();
+        }
 
         for (bx, by, max_ver) in ordered {
             if entries.len() >= u8::MAX as usize {
@@ -937,7 +943,12 @@ impl TileEncoder {
                 payload: encoded.payload,
             };
 
-            if !pack.try_append(&candidate, budget_limit, use_zstd) {
+            if !pack.try_append(
+                &candidate,
+                budget_limit,
+                use_zstd,
+                self.zstd_compressor.as_mut(),
+            ) {
                 if entries.is_empty() {
                     return None;
                 }
@@ -1076,7 +1087,9 @@ impl TileEncoder {
             flags: scroll_flags,
             entries,
         };
-        batch.encode().ok()
+        batch
+            .encode_with_compressor(self.zstd_compressor.as_mut())
+            .ok()
     }
 
     /// Priority-ordered batch builder with batch-level zstd compression:
@@ -1134,6 +1147,7 @@ impl TileEncoder {
         let mut entries = Vec::new();
         let mut pack = BatchPackState::new();
         let mut consecutive_misses = 0usize;
+        self.ensure_zstd_compressor();
 
         for idx in ordered_candidates {
             if entries.len() >= u8::MAX as usize {
@@ -1152,7 +1166,12 @@ impl TileEncoder {
                 payload: encoded.payload,
             };
 
-            let fits = pack.try_append(&candidate, budget_limit, true);
+            let fits = pack.try_append(
+                &candidate,
+                budget_limit,
+                true,
+                self.zstd_compressor.as_mut(),
+            );
             if !fits {
                 if entries.is_empty() {
                     return None;
@@ -1180,7 +1199,7 @@ impl TileEncoder {
     }
 
     fn finalize_batch_wire(
-        &self,
+        &mut self,
         sub_id: Uuid,
         entry_count: usize,
         pack: BatchPackState,
@@ -1199,7 +1218,8 @@ impl TileEncoder {
             let compressed = if pack.last_compressed_raw_len == pack.raw_body.len() {
                 pack.last_compressed
             } else {
-                zstd::bulk::compress(&pack.raw_body, 3).ok()
+                self.ensure_zstd_compressor();
+                compress_zstd_with(self.zstd_compressor.as_mut(), &pack.raw_body)
             };
             if let Some(comp) = compressed
                 && comp.len() < pack.raw_body.len()
@@ -1378,14 +1398,25 @@ impl TileEncoder {
             );
         }
 
+        self.ensure_zstd_compressor();
         #[cfg(test)]
         let encoded = if self.legacy_codecs_only {
             encode_best_tile_legacy(&self.scratch_tile_rgb, LEGACY_VP8_QUALITY)?
         } else {
-            encode_best_tile(&self.scratch_tile_rgb, quality, scale)?
+            encode_best_tile_with_compressor(
+                &self.scratch_tile_rgb,
+                quality,
+                scale,
+                self.zstd_compressor.as_mut(),
+            )?
         };
         #[cfg(not(test))]
-        let encoded = encode_best_tile(&self.scratch_tile_rgb, quality, scale)?;
+        let encoded = encode_best_tile_with_compressor(
+            &self.scratch_tile_rgb,
+            quality,
+            scale,
+            self.zstd_compressor.as_mut(),
+        )?;
         self.encoded_cache.insert(key, encoded.clone());
         Ok(encoded)
     }
@@ -1473,5 +1504,12 @@ impl TileEncoder {
         self.supertile_active = false;
         self.encoded_cache = HashMap::new();
         self.scratch_tile_rgb = Vec::new();
+        self.zstd_compressor = None;
+    }
+
+    fn ensure_zstd_compressor(&mut self) {
+        if self.zstd_compressor.is_none() {
+            self.zstd_compressor = zstd::bulk::Compressor::new(ZSTD_COMPRESSION_LEVEL).ok();
+        }
     }
 }

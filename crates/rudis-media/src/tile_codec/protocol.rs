@@ -53,6 +53,19 @@ pub(crate) const ACK_HEADER_LEN: usize = 10;
 pub(crate) const ACK_ENTRY_LEN: usize = 5;
 pub(crate) const MAX_ACK_ENTRIES_PER_PACKET: usize =
     (MAX_TILE_PACKET_SEND - ACK_HEADER_LEN) / ACK_ENTRY_LEN;
+pub(crate) const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+
+/// Compresses `data` using a reusable `zstd::bulk::Compressor` when available,
+/// falling back to one-shot `zstd::bulk::compress` if the reusable context is absent.
+pub(crate) fn compress_zstd_with(
+    compressor: Option<&mut zstd::bulk::Compressor<'static>>,
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    match compressor {
+        Some(c) => c.compress(data).ok(),
+        None => zstd::bulk::compress(data, ZSTD_COMPRESSION_LEVEL).ok(),
+    }
+}
 
 /// Errors returned by tile codec parsing, encoding, and decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +171,14 @@ pub struct TileBatch {
 impl TileBatch {
     /// Serializes a `TileBatch`, enforcing `<= MAX_TILE_PACKET_SEND` (1200 bytes).
     pub fn encode(&self) -> Result<Vec<u8>, TileCodecError> {
+        self.encode_with_compressor(None)
+    }
+
+    /// Serializes a `TileBatch` using an optional reusable `zstd::bulk::Compressor`.
+    pub(crate) fn encode_with_compressor(
+        &self,
+        compressor: Option<&mut zstd::bulk::Compressor<'static>>,
+    ) -> Result<Vec<u8>, TileCodecError> {
         if self.stream_epoch == 0 {
             return Err(TileCodecError::InvalidEpoch);
         }
@@ -206,7 +227,7 @@ impl TileBatch {
 
         let wire_body = if zstd_body {
             let compressed =
-                zstd::bulk::compress(&body, 3).map_err(|_| TileCodecError::EncodeFailed)?;
+                compress_zstd_with(compressor, &body).ok_or(TileCodecError::EncodeFailed)?;
             if BATCH_HEADER_LEN + compressed.len() > MAX_TILE_PACKET_SEND {
                 return Err(TileCodecError::PacketTooLarge);
             }
@@ -625,6 +646,7 @@ impl BatchPackState {
         entry: &TileEntry,
         budget_limit: usize,
         use_zstd: bool,
+        compressor: Option<&mut zstd::bulk::Compressor<'static>>,
     ) -> bool {
         const ZSTD_HEADROOM_MARGIN: usize = 64;
         let entry_len = BATCH_ENTRY_HEADER_LEN + entry.payload.len();
@@ -666,7 +688,7 @@ impl BatchPackState {
             }
         }
 
-        if let Ok(comp) = zstd::bulk::compress(&self.raw_body, 3)
+        if let Some(comp) = compress_zstd_with(compressor, &self.raw_body)
             && BATCH_HEADER_LEN + comp.len() <= budget_limit
         {
             self.last_compressed_raw_len = self.raw_body.len();

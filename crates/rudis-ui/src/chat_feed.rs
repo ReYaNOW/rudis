@@ -2110,6 +2110,8 @@ impl ChatFeedState {
                     for (att_id, r) in &self.layout.image_hits {
                         if rect_contains(*r, *x_dp, *y_dp) {
                             let is_decoded = snapshot.decoded_images.contains_key(att_id);
+                            let is_preview_only =
+                                snapshot.decoded_image_is_preview.contains(att_id);
                             if snapshot.effective_network_mode == EffectiveNetworkMode::Survival
                                 && !is_decoded
                             {
@@ -2124,6 +2126,17 @@ impl ChatFeedState {
                                         CoreCommand::RequestImagePreview {
                                             attachment_id: *att_id,
                                             user_initiated: true,
+                                        },
+                                    ));
+                                    actions.push(UiAction::Core(
+                                        CoreCommand::RequestImageOriginal {
+                                            attachment_id: *att_id,
+                                        },
+                                    ));
+                                } else if is_preview_only {
+                                    actions.push(UiAction::Core(
+                                        CoreCommand::RequestImageOriginal {
+                                            attachment_id: *att_id,
                                         },
                                     ));
                                 }
@@ -5629,5 +5642,139 @@ mod tests {
         feed.sync_from_snapshot(&snap);
         assert_eq!(feed.reply_to, None);
         assert_eq!(feed.composer.value(), "Черновик ответа");
+    }
+
+    #[test]
+    fn desktop_lightbox_requests_original_when_only_preview_is_decoded() {
+        let chat_id = Uuid::from_u128(0x55);
+        let me_id = Uuid::from_u128(0x01);
+        let att_id = Uuid::from_u128(0xAA55);
+        let now = chrono::Utc::now();
+
+        let mut snap = AppStateSnapshot {
+            me: Some(rudis_proto::UserDto {
+                id: me_id,
+                username: Some("me".to_string()),
+                display_name: "Me".to_string(),
+                kind: rudis_proto::UserKind::Registered,
+                is_admin: false,
+                disabled_at: None,
+                created_at: now,
+                last_seen_at: None,
+                avatar_hash: None,
+            }),
+            selected_chat_id: Some(chat_id),
+            messages: vec![MessageDto {
+                id: Uuid::from_u128(0xBB55),
+                chat_id,
+                seq: 1,
+                sender_id: me_id,
+                client_msg_id: Uuid::from_u128(0xCC55),
+                reply_to_id: None,
+                body: String::new(),
+                attachments: vec![AttachmentDto {
+                    id: att_id,
+                    chat_id,
+                    uploader_id: me_id,
+                    kind: rudis_proto::AttachmentKind::Image,
+                    original_filename: "photo.webp".to_string(),
+                    mime_type: "image/webp".to_string(),
+                    size_bytes: 250_000,
+                    width: Some(1920),
+                    height: Some(1080),
+                    thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: now,
+                }],
+                reactions: Vec::new(),
+                created_at: now,
+                edited_at: None,
+                deleted_at: None,
+            }],
+            ..AppStateSnapshot::default()
+        };
+        snap.decoded_images.insert(
+            att_id,
+            Arc::new(DecodedRgba {
+                w: 480,
+                h: 270,
+                has_alpha: false,
+                rgba: vec![255; 480 * 270 * 4],
+                frames: Vec::new(),
+            }),
+        );
+        snap.decoded_image_is_preview.insert(att_id);
+
+        let mut feed = ChatFeedState::new();
+        let vp = Viewport::new(800, 600, 1.0);
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut list = DrawList::new();
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(vp.scale);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        ts.begin_frame(&mut list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snap, area, vp);
+        }
+
+        let (_, img_rect) = feed
+            .layout
+            .image_hits
+            .iter()
+            .find(|(id, _)| *id == att_id)
+            .copied()
+            .expect("image hit rect must be recorded");
+
+        // Opening lightbox while only 480px preview is cached requests the full original.
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: img_rect.x + img_rect.w * 0.5,
+                y_dp: img_rect.y + img_rect.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snap,
+            &mut ts,
+            area,
+            vp,
+        );
+        assert_eq!(feed.image_viewer_attachment, Some(att_id));
+        assert!(
+            actions.contains(&UiAction::Core(CoreCommand::RequestImageOriginal {
+                attachment_id: att_id,
+            }))
+        );
+
+        // Once original is loaded (preview flag cleared), reopening lightbox does not re-request.
+        feed.close_overlays();
+        snap.decoded_image_is_preview.remove(&att_id);
+        let (actions_full, _) = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: img_rect.x + img_rect.w * 0.5,
+                y_dp: img_rect.y + img_rect.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snap,
+            &mut ts,
+            area,
+            vp,
+        );
+        assert_eq!(feed.image_viewer_attachment, Some(att_id));
+        assert!(
+            !actions_full.contains(&UiAction::Core(CoreCommand::RequestImageOriginal {
+                attachment_id: att_id,
+            }))
+        );
     }
 }

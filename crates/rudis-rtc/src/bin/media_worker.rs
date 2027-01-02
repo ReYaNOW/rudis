@@ -27,7 +27,8 @@ use futures_util::StreamExt;
 use livekit::DataPacket;
 use livekit::id::TrackSid;
 use livekit::options::{
-    AudioEncoding, FecProtection, TrackPublishOptions, VideoCodec, VideoEncoding, VideoPreset,
+    AudioEncoding, FecProtection, TrackPublishOptions, VideoCodec, VideoEncoderBackend,
+    VideoEncoding, VideoPreset,
 };
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
@@ -103,6 +104,8 @@ const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
 const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 2;
 const MIC_NORMAL_MAX_BITRATE: u64 = 48_000;
 const MIC_SURVIVAL_MAX_BITRATE: u64 = 12_000;
+const CAMERA_NORMAL_MAX_BITRATE: u64 = 1_200_000;
+const CAMERA_NORMAL_MAX_FPS: f64 = 30.0;
 const CAMERA_SURVIVAL_WIDTH: u32 = 320;
 const CAMERA_SURVIVAL_HEIGHT: u32 = 180;
 const CAMERA_SURVIVAL_MAX_BITRATE: u64 = 32_000;
@@ -138,9 +141,15 @@ fn build_camera_publish_options(
     mode: EffectiveNetworkMode,
     width: u32,
     height: u32,
+    hw_h264_available: bool,
 ) -> TrackPublishOptions {
     match mode {
         EffectiveNetworkMode::Normal => {
+            let (video_codec, video_encoder) = if hw_h264_available {
+                (VideoCodec::H264, VideoEncoderBackend::Hardware)
+            } else {
+                (VideoCodec::VP8, VideoEncoderBackend::Auto)
+            };
             let max_dim = width.max(height);
             let (simulcast, simulcast_layers) = if max_dim >= 960 {
                 (
@@ -183,6 +192,12 @@ fn build_camera_publish_options(
                 source: TrackSource::Camera,
                 simulcast,
                 simulcast_layers,
+                video_codec,
+                video_encoder,
+                video_encoding: Some(VideoEncoding {
+                    max_bitrate: CAMERA_NORMAL_MAX_BITRATE,
+                    max_framerate: CAMERA_NORMAL_MAX_FPS,
+                }),
                 ..Default::default()
             }
         }
@@ -2052,15 +2067,39 @@ async fn start_camera_publisher(
         }
     };
 
+    let use_hw_h264 =
+        matches!(effective_mode, EffectiveNetworkMode::Normal) && probe_hw_h264_encoder();
     let local_video =
-        LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(video_source));
-    let publish_opts = build_camera_publish_options(effective_mode, actual_w, actual_h);
+        LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(video_source.clone()));
+    let publish_opts =
+        build_camera_publish_options(effective_mode, actual_w, actual_h, use_hw_h264);
     let pub_handle = match room
         .local_participant()
         .publish_track(LocalTrack::Video(local_video), publish_opts)
         .await
     {
         Ok(h) => h,
+        Err(first_err) if use_hw_h264 => {
+            set_hw_h264_session_disabled(true);
+            tracing::warn!(
+                "HW H264 camera publish failed ({first_err}); disabling HW H264 for this session and falling back to VP8 + Auto"
+            );
+            let fb_opts = build_camera_publish_options(effective_mode, actual_w, actual_h, false);
+            let fb_track =
+                LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(video_source));
+            match room
+                .local_participant()
+                .publish_track(LocalTrack::Video(fb_track), fb_opts)
+                .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    stop_flag.store(true, Ordering::Release);
+                    let _ = join_handle.join();
+                    return Err(format!("failed to publish local video track: {err}"));
+                }
+            }
+        }
         Err(err) => {
             stop_flag.store(true, Ordering::Release);
             let _ = join_handle.join();
@@ -2247,14 +2286,17 @@ mod tests {
     }
 
     #[test]
-    fn camera_publish_options_normal_has_nonempty_simulcast_layers_for_hd_and_vga() {
-        // HD (>= 960): 2 non-empty layers (320x180@45k/8fps, 640x360@200k/15fps).
-        let default_opts = TrackPublishOptions::default();
-        let hd = build_camera_publish_options(EffectiveNetworkMode::Normal, 1280, 720);
+    fn camera_publish_options_normal_uses_hw_h264_and_1200k_30fps_cap_with_simulcast_layers() {
+        // HD (>= 960) with HW H.264 available: H264 + Hardware, top cap 1.2 Mbps @ 30 fps,
+        // and 2 lower simulcast layers (320x180@45k/8fps, 640x360@200k/15fps).
+        let hd = build_camera_publish_options(EffectiveNetworkMode::Normal, 1280, 720, true);
         assert_eq!(hd.source, TrackSource::Camera);
         assert!(hd.simulcast);
-        assert_eq!(hd.video_codec, default_opts.video_codec);
-        assert!(hd.video_encoding.is_none());
+        assert_eq!(hd.video_codec, VideoCodec::H264);
+        assert_eq!(hd.video_encoder, VideoEncoderBackend::Hardware);
+        let hd_enc = hd.video_encoding.expect("HD normal camera encoding");
+        assert_eq!(hd_enc.max_bitrate, 1_200_000);
+        assert!((hd_enc.max_framerate - 30.0).abs() < 1e-6);
         let hd_layers = hd.simulcast_layers.expect("HD simulcast_layers");
         assert_eq!(hd_layers.len(), 2);
         assert_eq!((hd_layers[0].width, hd_layers[0].height), (320, 180));
@@ -2263,33 +2305,68 @@ mod tests {
         assert_eq!((hd_layers[1].width, hd_layers[1].height), (640, 360));
         assert_eq!(hd_layers[1].encoding.max_bitrate, 200_000);
         assert!((hd_layers[1].encoding.max_framerate - 15.0).abs() < 1e-6);
+        assert!(hd_layers[1].encoding.max_bitrate < hd_enc.max_bitrate);
 
         // VGA (480 <= max < 960): 1 non-empty layer (320x180@45k/8fps), never Some(vec![]).
-        let vga = build_camera_publish_options(EffectiveNetworkMode::Normal, 640, 480);
+        let vga = build_camera_publish_options(EffectiveNetworkMode::Normal, 640, 480, true);
         assert!(vga.simulcast);
+        assert_eq!(vga.video_codec, VideoCodec::H264);
+        assert_eq!(vga.video_encoder, VideoEncoderBackend::Hardware);
+        let vga_enc = vga.video_encoding.expect("VGA normal camera encoding");
+        assert_eq!(vga_enc.max_bitrate, 1_200_000);
+        assert!((vga_enc.max_framerate - 30.0).abs() < 1e-6);
         let vga_layers = vga.simulcast_layers.expect("VGA simulcast_layers");
         assert_eq!(vga_layers.len(), 1);
         assert_eq!((vga_layers[0].width, vga_layers[0].height), (320, 180));
 
         // Small (< 480): simulcast disabled, simulcast_layers None (never Some(vec![])).
-        let tiny = build_camera_publish_options(EffectiveNetworkMode::Normal, 320, 240);
+        let tiny = build_camera_publish_options(EffectiveNetworkMode::Normal, 320, 240, true);
         assert!(!tiny.simulcast);
         assert!(tiny.simulcast_layers.is_none());
+        assert_eq!(tiny.video_codec, VideoCodec::H264);
+        assert_eq!(tiny.video_encoder, VideoEncoderBackend::Hardware);
+        let tiny_enc = tiny.video_encoding.expect("tiny normal camera encoding");
+        assert_eq!(tiny_enc.max_bitrate, 1_200_000);
+        assert!((tiny_enc.max_framerate - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_publish_options_normal_falls_back_to_vp8_auto_when_hw_h264_unavailable_or_disabled() {
+        let hd = build_camera_publish_options(EffectiveNetworkMode::Normal, 1280, 720, false);
+        assert_eq!(hd.source, TrackSource::Camera);
+        assert!(hd.simulcast);
+        assert_eq!(hd.video_codec, VideoCodec::VP8);
+        assert_eq!(hd.video_encoder, VideoEncoderBackend::Auto);
+        let enc = hd.video_encoding.expect("fallback normal camera encoding");
+        assert_eq!(enc.max_bitrate, 1_200_000);
+        assert!((enc.max_framerate - 30.0).abs() < 1e-6);
+        let layers = hd.simulcast_layers.expect("fallback HD simulcast_layers");
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].encoding.max_bitrate, 45_000);
+        assert_eq!(layers[1].encoding.max_bitrate, 200_000);
     }
 
     #[test]
     fn camera_publish_options_survival_uses_320x180_6fps_32k_no_simulcast_no_fec_av1() {
         assert_eq!((CAMERA_SURVIVAL_WIDTH, CAMERA_SURVIVAL_HEIGHT), (320, 180));
         assert_eq!(CAMERA_SURVIVAL_FRAME_INTERVAL, Duration::from_millis(167));
-        let opts = build_camera_publish_options(EffectiveNetworkMode::Survival, 1280, 720);
-        assert_eq!(opts.source, TrackSource::Camera);
-        assert!(!opts.simulcast);
-        assert!(opts.simulcast_layers.is_none());
-        assert_eq!(opts.fec, FecProtection::DISABLED);
-        assert_eq!(opts.video_codec, VideoCodec::AV1);
-        let enc = opts.video_encoding.expect("survival camera encoding");
-        assert_eq!(enc.max_bitrate, 32_000);
-        assert!((enc.max_framerate - 6.0).abs() < 1e-6);
+        for hw_h264_available in [false, true] {
+            let opts = build_camera_publish_options(
+                EffectiveNetworkMode::Survival,
+                1280,
+                720,
+                hw_h264_available,
+            );
+            assert_eq!(opts.source, TrackSource::Camera);
+            assert!(!opts.simulcast);
+            assert!(opts.simulcast_layers.is_none());
+            assert_eq!(opts.fec, FecProtection::DISABLED);
+            assert_eq!(opts.video_codec, VideoCodec::AV1);
+            assert_eq!(opts.video_encoder, VideoEncoderBackend::Auto);
+            let enc = opts.video_encoding.expect("survival camera encoding");
+            assert_eq!(enc.max_bitrate, 32_000);
+            assert!((enc.max_framerate - 6.0).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -2336,7 +2413,7 @@ mod tests {
 
         let screen_normal =
             screen_share_remote::build_screen_audio_publish_options(EffectiveNetworkMode::Normal);
-        assert!(!screen_normal.dtx);
+        assert!(screen_normal.dtx);
         assert!(screen_normal.red);
         assert_eq!(
             screen_normal
