@@ -76,7 +76,10 @@ use crate::ui_contract::{
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
-use self::runtime_lowbw::{ImagePreviewOutcome, ImagePreviewRetryEntry, NetworkProbeOutcome};
+use self::runtime_lowbw::{
+    ActiveResumableUploadsState, ImagePreviewOutcome, ImagePreviewRetryEntry, NetworkProbeOutcome,
+    RESUMABLE_UPLOAD_ABORT_TIMEOUT,
+};
 use self::runtime_picker::{PickerWorkerState, SendGifParams, ToggleFavoriteGifParams};
 use self::runtime_update::{PreLoginCheckResult, RingtoneMutedNotificationSink, UpdateWorkerState};
 
@@ -765,6 +768,7 @@ struct CoreWorker {
     image_preview_retries: HashMap<Uuid, ImagePreviewRetryEntry>,
     image_preview_attempts: HashMap<Uuid, u8>,
     transient_failed_image_previews: HashSet<Uuid>,
+    transient_failed_image_originals: HashSet<Uuid>,
     image_preview_tx: mpsc::UnboundedSender<ImagePreviewOutcome>,
     image_preview_rx: mpsc::UnboundedReceiver<ImagePreviewOutcome>,
     attachment_upload_tx: mpsc::UnboundedSender<AttachmentUploadOutcome>,
@@ -772,6 +776,7 @@ struct CoreWorker {
     next_attachment_task_id: u64,
     in_flight_download_tasks: HashMap<u64, tokio::task::AbortHandle>,
     in_flight_upload_tasks: HashMap<u64, tokio::task::AbortHandle>,
+    active_resumable_uploads: Arc<std::sync::Mutex<ActiveResumableUploadsState>>,
     in_flight_attachments: HashSet<Uuid>,
 }
 
@@ -900,6 +905,7 @@ impl CoreWorker {
             image_preview_retries: HashMap::new(),
             image_preview_attempts: HashMap::new(),
             transient_failed_image_previews: HashSet::new(),
+            transient_failed_image_originals: HashSet::new(),
             image_preview_tx,
             image_preview_rx,
             attachment_upload_tx,
@@ -907,6 +913,9 @@ impl CoreWorker {
             next_attachment_task_id: 0,
             in_flight_download_tasks: HashMap::new(),
             in_flight_upload_tasks: HashMap::new(),
+            active_resumable_uploads: Arc::new(std::sync::Mutex::new(
+                ActiveResumableUploadsState::default(),
+            )),
             in_flight_attachments: HashSet::new(),
         }
     }
@@ -930,14 +939,13 @@ impl CoreWorker {
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
         self.transient_failed_image_previews.clear();
+        self.transient_failed_image_originals.clear();
         self.image_preview_sem =
             Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS));
         for (_, handle) in self.in_flight_download_tasks.drain() {
             handle.abort();
         }
-        for (_, handle) in self.in_flight_upload_tasks.drain() {
-            handle.abort();
-        }
+        self.abort_in_flight_uploads();
         self.in_flight_attachments.clear();
         while self.token_refresh_rx.try_recv().is_ok() {}
         while self.outbox_drain_rx.try_recv().is_ok() {}
@@ -1415,9 +1423,7 @@ impl CoreWorker {
         for (_, handle) in self.in_flight_download_tasks.drain() {
             handle.abort();
         }
-        for (_, handle) in self.in_flight_upload_tasks.drain() {
-            handle.abort();
-        }
+        self.abort_in_flight_uploads();
         self.in_flight_attachments.clear();
         self.telemetry_flush_deadline = None;
         if self.state.auth_phase == AuthPhase::Authenticated
@@ -3068,6 +3074,7 @@ impl CoreWorker {
         self.active_chat_cancel = CancellationToken::new();
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
+        self.transient_failed_image_originals.clear();
 
         let mut state_changed = false;
         for att_id in self
@@ -3303,6 +3310,7 @@ impl CoreWorker {
     }
 
     async fn handle_logout(&mut self) {
+        let aborted_uploads = self.drain_and_abort_in_flight_uploads();
         self.bump_session_epoch();
         self.clear_outbox_for_session();
         self.telemetry_flush_deadline = None;
@@ -3340,6 +3348,19 @@ impl CoreWorker {
             let telemetry_batch = self.telemetry.take_batch();
             let telemetry_gen = telemetry_batch.as_ref().map(|(g, _)| *g);
             let tail_outcome = tokio::time::timeout(LOGOUT_NETWORK_BUDGET, async {
+                if !aborted_uploads.is_empty() {
+                    let mut abort_set = tokio::task::JoinSet::new();
+                    for active in aborted_uploads {
+                        abort_set.spawn(async move {
+                            let _ = tokio::time::timeout(
+                                RESUMABLE_UPLOAD_ABORT_TIMEOUT,
+                                active.http.abort_resumable_upload(active.upload_id),
+                            )
+                            .await;
+                        });
+                    }
+                    while abort_set.join_next().await.is_some() {}
+                }
                 if let Some(call_id) = left_call_id {
                     let _ = http.leave_call(call_id).await;
                 }
@@ -3373,6 +3394,8 @@ impl CoreWorker {
                     http.clear_tokens().await;
                 }
             }
+        } else if !aborted_uploads.is_empty() {
+            Self::spawn_abort_resumable_uploads(aborted_uploads);
         }
 
         self.reset_telemetry_for_session_change();

@@ -130,4 +130,23 @@
     - **Поведение:** в отличие от `decline_call` (`696-702`) и `reconcile_calls_once` (`91-97`), которые переводят всех `'ringing'`/`'joined'` участников в `'left'`, отмена через `leave_call` обновляет только инициатора и завершает `calls.status = 'ended'`. На живых запросах маскируется фильтром `calls.status IN ('ringing', 'active')`, но оставляет неконсистентную строку в `call_participants`.
     - **Вопрос:** унифицировать `leave_call` при завершении звонка на перевод всех оставшихся `'ringing'`/`'joined'` участников в `'left'`?
 
+## Android, Desktop и Server (Волна 10 `evo-tests`)
+
+30. **Android `MediaViewer`: замена превью на оригинал переаплоадит текстуру только при изменении `(width, height)`** (`crates/rudis-ui/src/mobile/media_viewer.rs:365-378`, `crates/rudis-ui/src/mobile/image_cache.rs:198-205`)
+    - **Поведение:** `ImageTextureCache::get_or_upload` сверяет ключ `(attachment_id, width, height)`. В редком случае, когда превью и оригинал совпали по размерам (например, оригинал ровно 480px, но с другим качеством/пересжатием), в `MediaViewer` останется старая текстура превью.
+    - **Вопрос:** добавить в ключ текстуры флаг `is_preview` / поколение, или считать совпадение размеров достаточным?
+
+31. **Android `PendingNotificationTarget::Call` сбрасывается сразу при `active_call.is_none()`** (`crates/rudis-android/src/ui_session.rs:863-878`)
+    - **Поведение:** в отличие от `Chat` (который ждёт `snapshot.chats_loaded`), переход по пушу звонка очищает `pending_notification_target = None` сразу при `active_call.is_none()`, даже если сессия ещё восстанавливается после cold start / recreate.
+    - **Вопрос:** ждать загрузки начального snapshot (с таймаутом), или сбрасывать сразу, чтобы не открывать устаревший звонок?
+
+32. **Desktop `Normal`: клик по ещё не загруженной картинке шлёт одновременно `RequestImagePreview` и `RequestImageOriginal`** (`crates/rudis-ui/src/chat_feed.rs:2125-2139`)
+    - **Поведение:** даёт быстрый 480px placeholder до прихода оригинала, но в `Normal`-режиме тратит лишний HTTP-запрос и серверный транскод превью для картинки, оригинал которой уже качается параллельно.
+    - **Вопрос:** оставить двойной запрос для мгновенного placeholder'а или в `Normal` запрашивать только `RequestImageOriginal`?
+
+33. **Сервер: `upload_attachment` и `complete_upload` берут `lock_chat_sequences` (`FOR UPDATE` на чат) при вставке в `attachments`** (`crates/rudis-server/src/routes_attachments.rs:647`, `crates/rudis-server/src/routes_uploads.rs:902`)
+    - **Поведение:** вставка вложения не выделяет `seq` сообщения, но сериализуется с отправкой сообщений в тот же чат (защищает от гонки с удалением/выходом из чата, но создаёт contention при массовых загрузках в активный чат).
+    - **Вопрос:** ослабить блокировку до `FOR KEY SHARE` / проверки membership без `FOR UPDATE`, или оставить `lock_chat_sequences` ради строгой сериализации?
+
+
 

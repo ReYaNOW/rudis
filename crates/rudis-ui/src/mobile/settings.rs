@@ -469,6 +469,7 @@ impl MobileSettingsScreen {
                 return self.submit_guest_upgrade(ime_texts);
             }
             SettingsHitAction::SetNetworkMode(pref) => {
+                self.cached_settings.network_mode_pref = pref;
                 out.commands
                     .push(CoreCommand::SetNetworkModePreference(pref));
             }
@@ -481,6 +482,7 @@ impl MobileSettingsScreen {
                     next.voice_mode = VoiceMode::Vad {
                         threshold_db: next.vad_threshold,
                     };
+                    self.cached_settings = next.clone();
                     out.commands
                         .push(CoreCommand::UpdateClientSettings(Box::new(next)));
                 }
@@ -488,6 +490,7 @@ impl MobileSettingsScreen {
             SettingsHitAction::ToggleAiNoise => {
                 let mut next = self.cached_settings.clone();
                 next.ai_noise_suppression = !next.ai_noise_suppression;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
@@ -501,6 +504,7 @@ impl MobileSettingsScreen {
                         .unwrap_or(0);
                     let next = (cur + 1) % self.cached_audio_outputs.len();
                     if let Some(dev_id) = self.cached_audio_outputs.get(next).cloned() {
+                        self.cached_settings.selected_audio_output = Some(dev_id.clone());
                         out.commands.push(CoreCommand::SelectDevices {
                             audio_in: self.cached_settings.selected_audio_input.clone(),
                             audio_out: Some(dev_id),
@@ -515,24 +519,28 @@ impl MobileSettingsScreen {
             SettingsHitAction::ToggleNotifications => {
                 let mut next = self.cached_settings.clone();
                 next.notifications_enabled = !next.notifications_enabled;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleSounds => {
                 let mut next = self.cached_settings.clone();
                 next.sounds_enabled = !next.sounds_enabled;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleAutoscroll => {
                 let mut next = self.cached_settings.clone();
                 next.autoscroll_on_typing = !next.autoscroll_on_typing;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleGifMeta => {
                 let mut next = self.cached_settings.clone();
                 next.show_gif_metadata = !next.show_gif_metadata;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
@@ -1697,6 +1705,113 @@ mod wave7_tests {
                 );
             }
             other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_two_toggles_without_render_preserve_both_changes() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.notifications_enabled = true;
+        screen.cached_settings.sounds_enabled = true;
+        screen.hits.push((
+            NODE_SETTINGS_NOTIFICATIONS,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleNotifications,
+        ));
+        screen.hits.push((
+            NODE_SETTINGS_SOUNDS,
+            Rect::new(0.0, 60.0, 200.0, 54.0),
+            SettingsHitAction::ToggleSounds,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_NOTIFICATIONS, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_SOUNDS, &HashMap::new());
+
+        assert_eq!(out1.commands.len(), 1);
+        match &out1.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert!(!settings.notifications_enabled);
+                assert!(settings.sounds_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+
+        assert_eq!(out2.commands.len(), 1);
+        match &out2.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert!(!settings.notifications_enabled);
+                assert!(!settings.sounds_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_network_mode_then_toggle_preserves_network_mode_pref() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.network_mode_pref = NetworkModePreference::Auto;
+        screen.cached_settings.notifications_enabled = true;
+        screen.hits.push((
+            NODE_SETTINGS_NET_LOWBW,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::SetNetworkMode(NetworkModePreference::LowBandwidth),
+        ));
+        screen.hits.push((
+            NODE_SETTINGS_NOTIFICATIONS,
+            Rect::new(0.0, 60.0, 200.0, 54.0),
+            SettingsHitAction::ToggleNotifications,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_NET_LOWBW, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_NOTIFICATIONS, &HashMap::new());
+
+        assert!(matches!(
+            out1.commands.as_slice(),
+            [CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::LowBandwidth
+            )]
+        ));
+        match out2.commands.as_slice() {
+            [CoreCommand::UpdateClientSettings(settings)] => {
+                assert_eq!(
+                    settings.network_mode_pref,
+                    NetworkModePreference::LowBandwidth
+                );
+                assert!(!settings.notifications_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_cycle_audio_output_without_render_advances_selection() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_audio_outputs =
+            vec!["out-1".to_owned(), "out-2".to_owned(), "out-3".to_owned()];
+        screen.cached_settings.selected_audio_output = Some("out-1".to_owned());
+        screen.hits.push((
+            NODE_SETTINGS_AUDIO_OUTPUT,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::CycleAudioOutput,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_AUDIO_OUTPUT, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_AUDIO_OUTPUT, &HashMap::new());
+
+        assert_eq!(out1.commands.len(), 1);
+        match &out1.commands[0] {
+            CoreCommand::SelectDevices { audio_out, .. } => {
+                assert_eq!(audio_out.as_deref(), Some("out-2"));
+            }
+            other => panic!("expected SelectDevices, got {other:?}"),
+        }
+
+        assert_eq!(out2.commands.len(), 1);
+        match &out2.commands[0] {
+            CoreCommand::SelectDevices { audio_out, .. } => {
+                assert_eq!(audio_out.as_deref(), Some("out-3"));
+            }
+            other => panic!("expected SelectDevices, got {other:?}"),
         }
     }
 }

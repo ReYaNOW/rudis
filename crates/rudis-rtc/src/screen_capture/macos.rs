@@ -279,10 +279,35 @@ fn convert_bgra_to_rgba_rows(
     true
 }
 
+/// Convert logical macOS points (`SCWindow.frame().size` / `SCDisplay.width()/height()`)
+/// into physical pixel dimensions using the display's backing scale factor.
+///
+/// Non-finite or non-positive scale factors safely fall back to `1.0`. Zero input
+/// dimensions return `(0, 0)`.
+#[must_use]
+pub fn scale_logical_size_for_backing(
+    logical_w: u32,
+    logical_h: u32,
+    backing_scale: f64,
+) -> (u32, u32) {
+    if logical_w == 0 || logical_h == 0 {
+        return (0, 0);
+    }
+    let scale = if backing_scale.is_finite() && backing_scale > 0.0 {
+        backing_scale
+    } else {
+        1.0
+    };
+    let max_dim = f64::from(u32::MAX);
+    let w = (f64::from(logical_w) * scale).round().clamp(1.0, max_dim) as u32;
+    let h = (f64::from(logical_h) * scale).round().clamp(1.0, max_dim) as u32;
+    (w, h)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -392,6 +417,82 @@ mod imp {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *const c_void);
+    }
+
+    fn filter_backing_scale(filter: &SCContentFilter) -> Option<f64> {
+        // SAFETY: `respondsToSelector:` safely probes macOS 14+ `pointPixelScale`.
+        let supported = unsafe { filter.respondsToSelector(sel!(pointPixelScale)) };
+        if !supported {
+            return None;
+        }
+        // SAFETY: Selector availability verified above.
+        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        if scale.is_finite() && scale > 0.0 {
+            Some(scale)
+        } else {
+            None
+        }
+    }
+
+    fn display_backing_scale(display_id: u32) -> f64 {
+        // SAFETY: `CGDisplayCopyDisplayMode` returns a retained mode or null.
+        let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
+        if mode.is_null() {
+            return 1.0;
+        }
+        // SAFETY: `mode` is non-null until released below.
+        let (pixel_w, logical_w) = unsafe {
+            (
+                CGDisplayModeGetPixelWidth(mode),
+                CGDisplayModeGetWidth(mode),
+            )
+        };
+        // SAFETY: Paired with `CGDisplayCopyDisplayMode`.
+        unsafe {
+            CGDisplayModeRelease(mode);
+        }
+        if pixel_w > 0 && logical_w > 0 {
+            let scale = (pixel_w as f64) / (logical_w as f64);
+            if scale.is_finite() && scale > 0.0 {
+                return scale;
+            }
+        }
+        1.0
+    }
+
+    fn fallback_window_backing_scale(
+        content: &SCShareableContent,
+        origin_x: f64,
+        origin_y: f64,
+        width: f64,
+        height: f64,
+    ) -> f64 {
+        let displays = unsafe { content.displays() };
+        let count = displays.count();
+        if count == 0 {
+            return 1.0;
+        }
+        let cx = origin_x + width * 0.5;
+        let cy = origin_y + height * 0.5;
+        for idx in 0..count {
+            let display = displays.objectAtIndex(idx);
+            let dframe = unsafe { display.frame() };
+            let in_x = cx >= dframe.origin.x && cx < dframe.origin.x + dframe.size.width;
+            let in_y = cy >= dframe.origin.y && cy < dframe.origin.y + dframe.size.height;
+            if in_x && in_y {
+                return display_backing_scale(unsafe { display.displayID() });
+            }
+        }
+        let primary = displays.objectAtIndex(0);
+        display_backing_scale(unsafe { primary.displayID() })
     }
 
     struct PixelBufferLockGuard(*mut c_void);
@@ -816,6 +917,8 @@ mod imp {
         audio_unavailable_reason: Mutex<Option<String>>,
         video_cond: Condvar,
         video_slot: Mutex<Option<CapturedVideoFrame>>,
+        last_frame_width: AtomicU32,
+        last_frame_height: AtomicU32,
         audio_tx: Mutex<Option<SyncSender<ScreenAudioPacket>>>,
         audio_pipeline: Mutex<MacOsAudioPipeline>,
     }
@@ -884,12 +987,20 @@ mod imp {
                 if !ivars.accept_video {
                     return;
                 }
-                if let Some(frame) = extract_video_frame(sample_buffer, ivars.state.started_at)
-                    && let Ok(mut slot) = ivars.state.video_slot.lock()
-                {
-                    *slot = Some(frame);
-                    drop(slot);
-                    ivars.state.video_cond.notify_one();
+                if let Some(frame) = extract_video_frame(sample_buffer, ivars.state.started_at) {
+                    ivars
+                        .state
+                        .last_frame_width
+                        .store(frame.width, Ordering::Release);
+                    ivars
+                        .state
+                        .last_frame_height
+                        .store(frame.height, Ordering::Release);
+                    if let Ok(mut slot) = ivars.state.video_slot.lock() {
+                        *slot = Some(frame);
+                        drop(slot);
+                        ivars.state.video_cond.notify_one();
+                    }
                 }
             } else if output_type == SCStreamOutputType::Audio {
                 if !ivars.accept_audio.load(Ordering::Acquire)
@@ -1071,16 +1182,25 @@ mod imp {
             ScStreamFilterKind::DesktopIndependentWindow => {
                 let win = find_target_window(content, source_id)?;
                 let frame = unsafe { win.frame() };
-                let size = (
-                    frame.size.width.max(0.0) as u32,
-                    frame.size.height.max(0.0) as u32,
-                );
                 let filter = unsafe {
                     SCContentFilter::initWithDesktopIndependentWindow(
                         SCContentFilter::alloc(),
                         &win,
                     )
                 };
+                let logical_w = frame.size.width.max(0.0).round() as u32;
+                let logical_h = frame.size.height.max(0.0).round() as u32;
+                let backing_scale = filter_backing_scale(&filter).unwrap_or_else(|| {
+                    fallback_window_backing_scale(
+                        content,
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    )
+                });
+                let size =
+                    super::scale_logical_size_for_backing(logical_w, logical_h, backing_scale);
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayExcludingRudis => {
@@ -1089,10 +1209,6 @@ mod imp {
                 } else {
                     find_target_display(content, source_id)?
                 };
-                let size = (
-                    u32::try_from(unsafe { display.width() }).unwrap_or(0),
-                    u32::try_from(unsafe { display.height() }).unwrap_or(0),
-                );
                 let excluded_windows = collect_rudis_windows(content);
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
@@ -1101,6 +1217,12 @@ mod imp {
                         &excluded_windows,
                     )
                 };
+                let logical_w = u32::try_from(unsafe { display.width() }).unwrap_or(0);
+                let logical_h = u32::try_from(unsafe { display.height() }).unwrap_or(0);
+                let backing_scale = filter_backing_scale(&filter)
+                    .unwrap_or_else(|| display_backing_scale(unsafe { display.displayID() }));
+                let size =
+                    super::scale_logical_size_for_backing(logical_w, logical_h, backing_scale);
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayIncludingApp { pid } => {
@@ -1337,6 +1459,8 @@ mod imp {
                 audio_unavailable_reason: Mutex::new(topology.audio_unavailable_reason.clone()),
                 video_cond: Condvar::new(),
                 video_slot: Mutex::new(None),
+                last_frame_width: AtomicU32::new(0),
+                last_frame_height: AtomicU32::new(0),
                 audio_tx: Mutex::new(Some(audio_tx)),
                 audio_pipeline: Mutex::new(MacOsAudioPipeline::new(TARGET_SAMPLE_RATE)),
             });
@@ -1417,6 +1541,29 @@ mod imp {
                 audio_rx: Some(audio_rx),
                 state,
             })
+        }
+
+        fn refresh_source_size(&mut self) {
+            if let Ok(content) = fetch_shareable_content()
+                && let Ok((_, size)) = build_content_filter(
+                    &content,
+                    self.topology.video_stream.filter,
+                    &self.source_id,
+                    false,
+                )
+                && size.0 > 0
+                && size.1 > 0
+            {
+                self.source_size = size;
+                return;
+            }
+            if self.source_size == (0, 0) {
+                let fw = self.state.last_frame_width.load(Ordering::Acquire);
+                let fh = self.state.last_frame_height.load(Ordering::Acquire);
+                if fw > 0 && fh > 0 {
+                    self.source_size = (fw, fh);
+                }
+            }
         }
 
         fn stop_reason(&self) -> String {
@@ -1509,6 +1656,7 @@ mod imp {
         ) -> Result<(), MediaEngineError> {
             self.resolution = resolution;
             self.fps = fps;
+            self.refresh_source_size();
             let Some(video_stream) = self.video_stream.as_ref() else {
                 return Ok(());
             };
@@ -1555,6 +1703,12 @@ mod imp {
 
             // Update video stream configuration if its embedded audio capture flag changed, or if
             // embedded audio is requested again after previously degrading/stopping to video-only.
+            if (next.video_stream.captures_audio != self.topology.video_stream.captures_audio
+                || (next.video_stream.captures_audio && !prev_audio_active))
+                && self.video_stream.is_some()
+            {
+                self.refresh_source_size();
+            }
             if (next.video_stream.captures_audio != self.topology.video_stream.captures_audio
                 || (next.video_stream.captures_audio && !prev_audio_active))
                 && let Some(video_stream) = self.video_stream.as_mut()
@@ -1856,5 +2010,36 @@ mod tests {
                 "expected Err for macOS source_id '{source_id}' with kind {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn scale_logical_size_for_backing_handles_retina_and_edge_cases() {
+        use super::scale_logical_size_for_backing;
+
+        // Standard 1x and Retina 2x / fractional backing scales.
+        assert_eq!(scale_logical_size_for_backing(800, 600, 1.0), (800, 600));
+        assert_eq!(scale_logical_size_for_backing(800, 600, 2.0), (1600, 1200));
+        assert_eq!(scale_logical_size_for_backing(1001, 501, 1.5), (1502, 752));
+
+        // Invalid scales (zero, negative, NaN, infinities) safely fall back to 1.0.
+        assert_eq!(scale_logical_size_for_backing(800, 600, 0.0), (800, 600));
+        assert_eq!(scale_logical_size_for_backing(800, 600, -2.0), (800, 600));
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::NAN),
+            (800, 600)
+        );
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::INFINITY),
+            (800, 600)
+        );
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::NEG_INFINITY),
+            (800, 600)
+        );
+
+        // Zero logical dimensions always return (0, 0).
+        assert_eq!(scale_logical_size_for_backing(0, 600, 2.0), (0, 0));
+        assert_eq!(scale_logical_size_for_backing(800, 0, 2.0), (0, 0));
+        assert_eq!(scale_logical_size_for_backing(0, 0, 2.0), (0, 0));
     }
 }

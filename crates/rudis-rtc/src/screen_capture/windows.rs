@@ -111,6 +111,21 @@ pub fn should_accept_paced_frame(
     now_us.saturating_sub(prev_us) >= min_interval_us.max(0)
 }
 
+/// Windows places minimized top-level windows at off-screen sentinel coordinates
+/// around `(-32000, -32000)`. A threshold of `-16000` on both axes safely rejects
+/// minimized sentinels while preserving normal windows on negative-coordinate
+/// secondary monitors (e.g. `left = -1920` or `-3840`).
+const MINIMIZED_WINDOW_COORD_SENTINEL: i32 = -16_000;
+
+/// Return `true` when a Win32 `RECT` represents a minimized off-screen window
+/// (`left <= -16000 && top <= -16000`) or has empty/inverted dimensions.
+#[must_use]
+pub const fn is_minimized_window_rect(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    (left <= MINIMIZED_WINDOW_COORD_SENTINEL && top <= MINIMIZED_WINDOW_COORD_SENTINEL)
+        || right <= left
+        || bottom <= top
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::{BTreeMap, VecDeque};
@@ -145,13 +160,13 @@ mod imp {
     use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindow, IsWindowVisible,
+        IsIconic, IsWindow, IsWindowVisible,
     };
     use windows_sys::core::BOOL;
 
     use super::{
-        WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, WindowsAudioPlan, resolve_windows_audio_plan,
-        screen_frame_rate_fps, should_accept_paced_frame,
+        WINDOWS_PROCESS_LOOPBACK_MIN_BUILD, WindowsAudioPlan, is_minimized_window_rect,
+        resolve_windows_audio_plan, screen_frame_rate_fps, should_accept_paced_frame,
     };
     use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
     use crate::screen_capture::{
@@ -224,6 +239,9 @@ mod imp {
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
+        if unsafe { IsIconic(hwnd) } != 0 {
+            return 1;
+        }
         let mut cloaked: u32 = 0;
         let dwm_hr = unsafe {
             DwmGetWindowAttribute(
@@ -261,6 +279,9 @@ mod imp {
         }
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return 1;
+        }
+        if is_minimized_window_rect(rect.left, rect.top, rect.right, rect.bottom) {
             return 1;
         }
         let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
@@ -1010,6 +1031,22 @@ mod imp {
                             "invalid window handle: {source_id}"
                         )));
                     }
+                    // SAFETY: `hwnd` was validated above; `IsIconic` checks whether it is minimized.
+                    if unsafe { IsIconic(hwnd) } != 0 {
+                        return Err(MediaEngineError::Unavailable(
+                            "Выбранное окно свёрнуто. Разверните его перед началом демонстрации экрана"
+                                .to_string(),
+                        ));
+                    }
+                    let mut rect: RECT = unsafe { std::mem::zeroed() };
+                    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                        && is_minimized_window_rect(rect.left, rect.top, rect.right, rect.bottom)
+                    {
+                        return Err(MediaEngineError::Unavailable(
+                            "Выбранное окно свёрнуто. Разверните его перед началом демонстрации экрана"
+                                .to_string(),
+                        ));
+                    }
                     let window = Window::from_raw_hwnd(raw as *mut std::ffi::c_void);
                     let settings = Settings::new(
                         window,
@@ -1396,5 +1433,30 @@ mod tests {
             );
             last = Some(ts);
         }
+    }
+
+    #[test]
+    fn minimized_window_rect_filters_sentinel_but_keeps_left_secondary_monitors() {
+        use super::is_minimized_window_rect;
+
+        // Windows minimized sentinel (-32000, -32000, -31840, -31972) and threshold boundary.
+        assert!(is_minimized_window_rect(-32_000, -32_000, -31_840, -31_972));
+        assert!(is_minimized_window_rect(-16_000, -16_000, -15_840, -15_972));
+
+        // Empty or inverted rects are rejected.
+        assert!(is_minimized_window_rect(100, 100, 100, 400));
+        assert!(is_minimized_window_rect(100, 100, 400, 100));
+        assert!(is_minimized_window_rect(400, 100, 100, 400));
+
+        // Normal primary and negative-coordinate secondary monitors (left / top-left) pass.
+        assert!(!is_minimized_window_rect(0, 0, 1920, 1080));
+        assert!(!is_minimized_window_rect(-1920, 0, 0, 1080));
+        assert!(!is_minimized_window_rect(-3840, -1080, -1920, 0));
+        assert!(!is_minimized_window_rect(
+            -15_999, -16_000, -15_000, -15_000
+        ));
+        assert!(!is_minimized_window_rect(
+            -16_000, -15_999, -15_000, -15_000
+        ));
     }
 }

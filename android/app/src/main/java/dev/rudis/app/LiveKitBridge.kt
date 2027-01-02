@@ -767,13 +767,17 @@ class LiveKitBridge(
     override fun setAudioOutput(context: Context, deviceId: String?) {
         val normalized = validateAudioOutputId(deviceId)
         desiredAudioOutputId = normalized
-        val handler = activeAudioHandler ?: return
-        if (normalized == null) return
-        val match = findAudioSwitchDeviceById(handler.availableAudioDevices, normalized) ?: return
+        reapplyDesiredAudioOutput(activeAudioHandler)
+    }
+
+    private fun reapplyDesiredAudioOutput(audioHandler: AudioSwitchHandler?) {
+        val handler = audioHandler ?: return
+        val targetId = desiredAudioOutputId ?: return
+        val match = findAudioSwitchDeviceById(handler.availableAudioDevices, targetId) ?: return
         try {
             handler.selectDevice(match)
         } catch (e: Exception) {
-            Log.w(TAG, "selectDevice($normalized) failed: $e")
+            Log.w(TAG, "reapplyDesiredAudioOutput($targetId) failed: $e")
         }
     }
 
@@ -1104,15 +1108,7 @@ class LiveKitBridge(
             }
             if (activeSessionId.get() != cmd.callSessionId) return
 
-            desiredAudioOutputId?.let { targetId ->
-                findAudioSwitchDeviceById(audioHandler.availableAudioDevices, targetId)?.let { dev ->
-                    try {
-                        audioHandler.selectDevice(dev)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Initial selectDevice($targetId) failed: $e")
-                    }
-                }
-            }
+            reapplyDesiredAudioOutput(audioHandler)
 
             applyPlayoutVolumes(room, latestVolumes)
 
@@ -1189,6 +1185,10 @@ class LiveKitBridge(
             }
         }
         if (activeSessionId.get() != callSessionId) return
+        val audioHandler = synchronized(roomLock) {
+            if (activeSessionId.get() == callSessionId) activeAudioHandler else null
+        }
+        reapplyDesiredAudioOutput(audioHandler)
         applyPlayoutVolumes(room, latestVolumes)
         emitRemoteParticipantsInventory(callSessionId, room)
     }
@@ -1266,6 +1266,10 @@ class LiveKitBridge(
                     lastStatsElapsedMs = null
                     lastStatsPacketsLost = null
                     lastStatsPacketsReceived = null
+                    val audioHandler = synchronized(roomLock) {
+                        if (activeSessionId.get() == callSessionId) activeAudioHandler else null
+                    }
+                    reapplyDesiredAudioOutput(audioHandler)
                     applyPlayoutVolumes(room, latestVolumes)
                     emitRoomEvent(callSessionId, JSONObject().put("kind", "reconnected"))
                     emitRemoteParticipantsInventory(callSessionId, room)

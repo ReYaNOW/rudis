@@ -271,6 +271,7 @@ interface PickersDelegate {
     fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean = false
     fun saveInstanceState(outState: Bundle) {}
     fun restoreInstanceState(savedInstanceState: Bundle?) {}
+    fun flushPendingPickedEvents(activity: MainActivity) {}
 }
 
 /** Delegate for saving downloads, opening files, and clipboard operations (extended in Task 15: `MediaBridge`). */

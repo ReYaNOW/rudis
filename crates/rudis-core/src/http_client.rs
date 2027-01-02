@@ -101,6 +101,20 @@ pub struct ResumableUploadSpec<'a> {
     pub chunk_size: usize,
 }
 
+/// Attachment variant reported by the server via `X-Rudis-Variant` (or known from fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentVariant {
+    Preview,
+    Original,
+}
+
+/// Payload and reported variant returned by [`HttpClient::download_attachment_preview_with_variant`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedAttachmentVariant {
+    pub bytes: Vec<u8>,
+    pub variant: Option<AttachmentVariant>,
+}
+
 /// Error returned by [`HttpClient`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -825,10 +839,25 @@ impl HttpClient {
         &self,
         attachment_id: Uuid,
     ) -> Result<Vec<u8>, HttpError> {
+        self.download_attachment_preview_with_variant(attachment_id)
+            .await
+            .map(|downloaded| downloaded.bytes)
+    }
+
+    /// Downloads an inline preview variant (`GET /api/v1/attachments/{id}?variant=preview`)
+    /// and reports the `X-Rudis-Variant` response header when present.
+    ///
+    /// Falls back to the original endpoint if an older server rejects the `variant` query
+    /// parameter with `400 Bad Request` (reporting `Some(AttachmentVariant::Original)`).
+    pub async fn download_attachment_preview_with_variant(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<DownloadedAttachmentVariant, HttpError> {
         let url = self.attachment_preview_url(attachment_id)?;
         let resp = self
             .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
             .await?;
+        let variant = parse_rudis_variant_header(resp.headers());
         match parse_bytes_response_capped_with_stall_timeout(
             resp,
             MAX_ATTACHMENT_DOWNLOAD_BYTES,
@@ -836,8 +865,14 @@ impl HttpClient {
         )
         .await
         {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.status() == Some(400) => self.download_attachment(attachment_id).await,
+            Ok(bytes) => Ok(DownloadedAttachmentVariant { bytes, variant }),
+            Err(err) if err.status() == Some(400) => {
+                let bytes = self.download_attachment(attachment_id).await?;
+                Ok(DownloadedAttachmentVariant {
+                    bytes,
+                    variant: Some(AttachmentVariant::Original),
+                })
+            }
             Err(err) => Err(err),
         }
     }
@@ -1123,10 +1158,28 @@ impl HttpClient {
         &self,
         spec: &ResumableUploadSpec<'_>,
         data: &[u8],
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<AttachmentDto, HttpError>
     where
         F: FnMut(u64, u64),
+    {
+        self.upload_attachment_resumable_tracked(spec, data, on_progress, |_| {})
+            .await
+    }
+
+    /// Uploads an attachment using the resumable chunked protocol while invoking `on_upload_id`
+    /// whenever the active server-side upload ID is created/rotated (`Some(id)`) or released
+    /// on completion/terminal abort (`None`).
+    pub async fn upload_attachment_resumable_tracked<F, G>(
+        &self,
+        spec: &ResumableUploadSpec<'_>,
+        data: &[u8],
+        mut on_progress: F,
+        mut on_upload_id: G,
+    ) -> Result<AttachmentDto, HttpError>
+    where
+        F: FnMut(u64, u64),
+        G: FnMut(Option<Uuid>),
     {
         if data.is_empty() {
             return Err(HttpError::Validation(
@@ -1159,6 +1212,7 @@ impl HttpClient {
         }
 
         let mut upload_id = init_resp.upload_id;
+        on_upload_id(Some(upload_id));
         let server_chunk_size = usize::try_from(init_resp.chunk_size)
             .unwrap_or(MAX_RESUMABLE_CHUNK_BYTES)
             .max(1);
@@ -1175,6 +1229,7 @@ impl HttpClient {
         })?;
         if offset > data.len() {
             let _ = self.abort_resumable_upload(upload_id).await;
+            on_upload_id(None);
             return Err(HttpError::Transport(format!(
                 "server received_bytes {offset} exceeds local payload length {}",
                 data.len()
@@ -1263,6 +1318,7 @@ impl HttpClient {
                                         && status != StatusCode::REQUEST_TIMEOUT
                                     {
                                         let _ = self.abort_resumable_upload(upload_id).await;
+                                        on_upload_id(None);
                                     }
                                     return Err(err);
                                 }
@@ -1314,6 +1370,7 @@ impl HttpClient {
                     if resumed.status == ResumableUploadStatus::Completed
                         && let Some(attachment) = resumed.attachment
                     {
+                        on_upload_id(None);
                         on_progress(total_bytes_u64, total_bytes_u64);
                         return Ok(attachment);
                     }
@@ -1325,6 +1382,7 @@ impl HttpClient {
                     })?;
                     if server_offset > data.len() {
                         let _ = self.abort_resumable_upload(resumed.upload_id).await;
+                        on_upload_id(None);
                         return Err(HttpError::Transport(format!(
                             "server received_bytes {server_offset} exceeds local payload length {}",
                             data.len()
@@ -1333,6 +1391,7 @@ impl HttpClient {
                     if resumed.upload_id != upload_id {
                         upload_id = resumed.upload_id;
                         upload_seg = upload_id.to_string();
+                        on_upload_id(Some(upload_id));
                     }
                     if server_offset > offset {
                         consecutive_retries = 0;
@@ -1359,7 +1418,10 @@ impl HttpClient {
             .send_authed_json(Method::POST, complete_url, Option::<&()>::None)
             .await
         {
-            Ok(attachment) => Ok(attachment),
+            Ok(attachment) => {
+                on_upload_id(None);
+                Ok(attachment)
+            }
             Err(err) => {
                 let should_abort = match &err {
                     HttpError::Api { error, .. } => matches!(
@@ -1373,6 +1435,7 @@ impl HttpClient {
                 };
                 if should_abort {
                     let _ = self.abort_resumable_upload(upload_id).await;
+                    on_upload_id(None);
                 }
                 Err(err)
             }
@@ -2157,6 +2220,17 @@ async fn read_error_body_capped(
         err_buf.extend_from_slice(&slice[..take]);
     }
     Ok(err_buf)
+}
+
+fn parse_rudis_variant_header(headers: &reqwest::header::HeaderMap) -> Option<AttachmentVariant> {
+    let val = headers.get("x-rudis-variant")?.to_str().ok()?.trim();
+    if val.eq_ignore_ascii_case("original") {
+        Some(AttachmentVariant::Original)
+    } else if val.eq_ignore_ascii_case("preview") {
+        Some(AttachmentVariant::Preview)
+    } else {
+        None
+    }
 }
 
 async fn parse_bytes_response_capped_with_stall_timeout(
@@ -3383,5 +3457,86 @@ mod tests {
                 (legacy_id, None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn download_attachment_preview_with_variant_parses_rudis_variant_header() {
+        use axum::http::{HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+
+        let orig_hdr_id = Uuid::new_v4();
+        let prev_hdr_id = Uuid::new_v4();
+        let no_hdr_id = Uuid::new_v4();
+        let legacy_id = Uuid::new_v4();
+
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/attachments/{orig_hdr_id}"),
+                get(|| async {
+                    let mut resp = (StatusCode::OK, b"small-orig".to_vec()).into_response();
+                    resp.headers_mut()
+                        .insert("x-rudis-variant", HeaderValue::from_static("original"));
+                    resp
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{prev_hdr_id}"),
+                get(|| async {
+                    let mut resp = (StatusCode::OK, b"scaled-prev".to_vec()).into_response();
+                    resp.headers_mut()
+                        .insert("x-rudis-variant", HeaderValue::from_static("preview"));
+                    resp
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{no_hdr_id}"),
+                get(|| async { (StatusCode::OK, b"unknown-variant".to_vec()).into_response() }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{legacy_id}"),
+                get(
+                    |axum::extract::Query(params): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        if params.contains_key("variant") {
+                            (StatusCode::BAD_REQUEST, "unknown query").into_response()
+                        } else {
+                            (StatusCode::OK, b"legacy-orig".to_vec()).into_response()
+                        }
+                    },
+                ),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).expect("http client");
+        client.set_tokens(Some(test_tokens())).await;
+
+        let orig = client
+            .download_attachment_preview_with_variant(orig_hdr_id)
+            .await
+            .expect("original header download");
+        assert_eq!(orig.bytes, b"small-orig");
+        assert_eq!(orig.variant, Some(AttachmentVariant::Original));
+
+        let prev = client
+            .download_attachment_preview_with_variant(prev_hdr_id)
+            .await
+            .expect("preview header download");
+        assert_eq!(prev.bytes, b"scaled-prev");
+        assert_eq!(prev.variant, Some(AttachmentVariant::Preview));
+
+        let none = client
+            .download_attachment_preview_with_variant(no_hdr_id)
+            .await
+            .expect("missing header download");
+        assert_eq!(none.bytes, b"unknown-variant");
+        assert_eq!(none.variant, None);
+
+        let legacy = client
+            .download_attachment_preview_with_variant(legacy_id)
+            .await
+            .expect("legacy 400 fallback download");
+        assert_eq!(legacy.bytes, b"legacy-orig");
+        assert_eq!(legacy.variant, Some(AttachmentVariant::Original));
     }
 }

@@ -228,6 +228,130 @@ class CoreShellLogicTest {
         assertTrue(gate.onCameraEnableRequested(isActivityVisible = true) is CameraEnableDecision.RequestPermission)
     }
 
+    private class InMemoryPermissionState(
+        val map: MutableMap<String, Any?> = LinkedHashMap(),
+    ) : PermissionStateWriter, PermissionStateReader {
+        override fun putBoolean(key: String, value: Boolean) {
+            map[key] = value
+        }
+
+        override fun putString(key: String, value: String) {
+            map[key] = value
+        }
+
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+            map[key] as? Boolean ?: defaultValue
+
+        override fun getString(key: String): String? =
+            map[key] as? String
+    }
+
+    @Test
+    fun callPermissionGateSaveRestorePreservesPendingCallJoinAndCamera() {
+        val granted = mutableSetOf<String>()
+        val original = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val callAsk = original.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-77", withVideo = true, acceptCallId = "call-55"),
+        )
+        assertTrue(callAsk is CallJoinDecision.RequestPermissions)
+        val camAsk = original.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(camAsk is CameraEnableDecision.RequestPermission)
+
+        val state = InMemoryPermissionState()
+        original.saveState(state)
+
+        // Simulate Activity recreation while permission dialog is visible.
+        val restored = CallPermissionGate(sdkInt = 34) { it in granted }
+        restored.restoreState(state)
+        assertTrue(restored.hasPendingRequest())
+
+        val callResult = restored.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to true,
+                CallPermissionGate.PERM_CAMERA to true,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to false,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to false,
+            ),
+        )
+        assertTrue(callResult is CallJoinDecision.Proceed)
+        val proceed = callResult as CallJoinDecision.Proceed
+        assertEquals("chat-77", proceed.chatId)
+        assertTrue(proceed.withVideo)
+        assertEquals("call-55", proceed.acceptCallId)
+
+        val camResult = restored.onCameraPermissionResult(granted = true, isActivityVisible = true)
+        assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, camResult)
+        assertFalse(restored.hasPendingRequest())
+
+        // askedBluetoothOnce and askedNotificationsOnce were also restored: do not re-ask.
+        granted.add(CallPermissionGate.PERM_RECORD_AUDIO)
+        val nextCall = restored.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-78", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(nextCall is CallJoinDecision.Proceed)
+    }
+
+    @Test
+    fun callPermissionGateRestoreHandlesEmptyAndCorruptBundleSafely() {
+        val granted = mutableSetOf<String>()
+
+        // Null state -> clean defaults.
+        val nullGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        nullGate.restoreState(null)
+        assertFalse(nullGate.hasPendingRequest())
+        assertNull(nullGate.onCallJoinPermissionResult(mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true)))
+
+        // Empty state -> clean defaults.
+        val emptyGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        emptyGate.restoreState(InMemoryPermissionState())
+        assertFalse(emptyGate.hasPendingRequest())
+
+        // Corrupt state: blank chatId with extra fields -> pendingCallJoin stays null.
+        val blankChatState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to "   ",
+                CallPermissionGate.STATE_PENDING_CALL_WITH_VIDEO to true,
+                CallPermissionGate.STATE_PENDING_CALL_ACCEPT_ID to "call-1",
+            ),
+        )
+        val blankChatGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        blankChatGate.restoreState(blankChatState)
+        assertFalse(blankChatGate.hasPendingRequest())
+        assertNull(blankChatGate.onCallJoinPermissionResult(mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true)))
+
+        // Corrupt state: wrong value types -> safely ignored.
+        val wrongTypesState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to 12345,
+                CallPermissionGate.STATE_PENDING_CAMERA to "not-a-bool",
+                CallPermissionGate.STATE_ASKED_BLUETOOTH to 1,
+            ),
+        )
+        val wrongTypesGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        wrongTypesGate.restoreState(wrongTypesState)
+        assertFalse(wrongTypesGate.hasPendingRequest())
+
+        // Blank acceptCallId normalized to null.
+        val blankAcceptState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to "chat-ok",
+                CallPermissionGate.STATE_PENDING_CALL_WITH_VIDEO to false,
+                CallPermissionGate.STATE_PENDING_CALL_ACCEPT_ID to "  ",
+            ),
+        )
+        val blankAcceptGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        blankAcceptGate.restoreState(blankAcceptState)
+        assertTrue(blankAcceptGate.hasPendingRequest())
+        val proceed = blankAcceptGate.onCallJoinPermissionResult(
+            mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true),
+        ) as? CallJoinDecision.Proceed
+        assertNotNull(proceed)
+        assertEquals("chat-ok", proceed!!.chatId)
+        assertFalse(proceed.withVideo)
+        assertNull(proceed.acceptCallId)
+    }
+
     @Test
     fun surfaceRecoveryControllerBacksOffCapsAndResets() {
         val controller = SurfaceRecoveryController(maxAttempts = 4, baseDelayMs = 100L, maxDelayMs = 250L)

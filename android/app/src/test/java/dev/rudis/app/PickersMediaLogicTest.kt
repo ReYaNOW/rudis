@@ -5,6 +5,7 @@ import android.media.AudioManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -284,5 +285,109 @@ class PickersMediaLogicTest {
                 "\"filename\":\"ava.png\"}",
             avatarJson,
         )
+    }
+
+    // ---- 6. Double-tap guard & Application-scope picked event queue ----
+
+    @Test
+    fun pendingPickTrackerIgnoresDoubleTapWhilePending() {
+        val tracker = PendingPickTracker()
+        val photoPick = PendingPick(
+            kind = PickKind.PHOTO,
+            epoch = 1L,
+            chatId = "chat-1",
+            maxAttachmentBytes = PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+        )
+        val duplicatePhotoPick = PendingPick(
+            kind = PickKind.PHOTO,
+            epoch = 1L,
+            chatId = "chat-2",
+            maxAttachmentBytes = PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+        )
+        val filePick = PendingPick(
+            kind = PickKind.FILE,
+            epoch = 1L,
+            chatId = "chat-1",
+            maxAttachmentBytes = PickersBridge.DEFAULT_MAX_ATTACHMENT_BYTES,
+        )
+        val avatarPick = PendingPick(
+            kind = PickKind.AVATAR,
+            epoch = 1L,
+            chatId = "",
+            maxAttachmentBytes = PickersBridge.DEFAULT_MAX_AVATAR_BYTES,
+        )
+
+        assertTrue(tracker.tryStart(photoPick))
+        assertEquals(photoPick, tracker.current())
+
+        // Rapid second taps (same or different picker kind) must be ignored without overwriting.
+        assertFalse(tracker.tryStart(duplicatePhotoPick))
+        assertFalse(tracker.tryStart(filePick))
+        assertFalse(tracker.tryStart(avatarPick))
+        assertEquals(photoPick, tracker.current())
+
+        // Consuming the result frees the slot for the next pick.
+        assertEquals(photoPick, tracker.consume())
+        assertNull(tracker.current())
+
+        // Launch failure cancel clears only the matching pick.
+        assertTrue(tracker.tryStart(filePick))
+        tracker.cancel(avatarPick)
+        assertEquals(filePick, tracker.current())
+        tracker.cancel(filePick)
+        assertNull(tracker.current())
+        assertTrue(tracker.tryStart(avatarPick))
+    }
+
+    @Test
+    fun pickedEventDeliveryQueueRetainsFileUntilActivityAttachesAndRespectsEpoch() {
+        val uploadsDir = tempFolder.newFolder("uploads_queue")
+        val manager = UploadCacheManager(initialEpoch = 1L)
+        val queue = PickedEventDeliveryQueue(manager)
+        val epoch1 = manager.currentEpoch()
+
+        val file1 = File(uploadsDir, "photo1.webp").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val payload1 = serializeUploadPickedFileEvent(
+            sessionEpoch = epoch1,
+            chatId = "chat-1",
+            path = file1.absolutePath,
+            filename = "photo1.webp",
+            mimeType = "image/webp",
+            mode = "image",
+        ).toByteArray(Charsets.UTF_8)
+
+        // Activity destroyed during copy: dispatch returns false, file must NOT be deleted.
+        assertFalse(queue.enqueueOrDispatch(epoch1, file1, payload1) { false })
+        assertTrue(file1.exists())
+        assertEquals(1, queue.pendingCount())
+
+        // New Activity attaches and flushes pending events.
+        val delivered = ArrayList<String>()
+        val flushed = queue.flush { bytes ->
+            delivered.add(String(bytes, Charsets.UTF_8))
+            true
+        }
+        assertEquals(1, flushed)
+        assertEquals(0, queue.pendingCount())
+        assertEquals(1, delivered.size)
+        assertTrue(file1.exists())
+
+        // Stale epoch queued file is discarded and deleted on flush.
+        val staleFile = File(uploadsDir, "stale.webp").apply { writeBytes(byteArrayOf(5, 6)) }
+        assertFalse(queue.enqueueOrDispatch(epoch1, staleFile, payload1) { false })
+        assertEquals(1, queue.pendingCount())
+        manager.bumpEpoch()
+        assertEquals(0, queue.flush { true })
+        assertEquals(0, queue.pendingCount())
+        assertFalse(staleFile.exists())
+
+        // Explicit clearAndDeleteFiles deletes queued files immediately.
+        val epoch2 = manager.currentEpoch()
+        val file2 = File(uploadsDir, "queued.webp").apply { writeBytes(byteArrayOf(7, 8)) }
+        assertFalse(queue.enqueueOrDispatch(epoch2, file2, payload1) { false })
+        assertEquals(1, queue.pendingCount())
+        queue.clearAndDeleteFiles()
+        assertEquals(0, queue.pendingCount())
+        assertFalse(file2.exists())
     }
 }

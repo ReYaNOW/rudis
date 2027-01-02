@@ -77,6 +77,7 @@ pub struct AppState {
     pub link_previews: Arc<routes_link_previews::LinkPreviewState>,
     pub network_probe_payload: Arc<[u8]>,
     pub upload_locks: Arc<routes_uploads::UploadLockMap>,
+    pub preview_locks: Arc<routes_attachments::PreviewLockMap>,
 }
 
 impl AppState {
@@ -108,6 +109,7 @@ impl AppState {
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
             network_probe_payload: routes_network::build_probe_payload(),
             upload_locks: Arc::new(routes_uploads::UploadLockMap::new()),
+            preview_locks: Arc::new(routes_attachments::PreviewLockMap::new()),
         })
     }
 
@@ -140,6 +142,7 @@ impl AppState {
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
             network_probe_payload: routes_network::build_probe_payload(),
             upload_locks: Arc::new(routes_uploads::UploadLockMap::new()),
+            preview_locks: Arc::new(routes_attachments::PreviewLockMap::new()),
         })
     }
 }

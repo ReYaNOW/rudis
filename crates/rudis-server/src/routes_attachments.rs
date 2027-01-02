@@ -1,9 +1,10 @@
 //! Streaming attachment upload (WebP image transcoding + raw file), authorized download,
 //! orphan attachment GC, and 7-day `chat_events` pruning.
 
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use axum::Json;
@@ -13,7 +14,7 @@ use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
     ETAG, IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use rudis_media::{
@@ -58,6 +59,41 @@ pub const IMAGE_TRANSCODE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum age of stale temporary upload files under `storage_dir/.tmp` before GC removes them.
 const STALE_TMP_UPLOAD_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// Response header indicating which attachment representation was actually served
+/// (`"preview"` for a generated `_p480.webp` preview, `"original"` otherwise).
+pub const X_RUDIS_VARIANT: HeaderName = HeaderName::from_static("x-rudis-variant");
+
+/// In-process per-`attachment_id` single-flight mutex map (`Weak<tokio::sync::Mutex<()>>`)
+/// used by [`ensure_preview_file`] to serialize concurrent `?variant=preview` transcodes
+/// for the same attachment.
+#[derive(Default)]
+pub struct PreviewLockMap {
+    locks: StdMutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl PreviewLockMap {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the existing live mutex for `attachment_id` or inserts a new one,
+    /// guaranteeing two distinct mutexes are never handed out concurrently for the same ID.
+    #[must_use]
+    pub fn get_or_create(&self, attachment_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&attachment_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(attachment_id, Arc::downgrade(&mutex));
+        mutex
+    }
+}
 
 /// Acquires an owned permit from the image transcoding semaphore within `timeout`,
 /// returning `503 Service Unavailable` if the wait times out or the semaphore is closed.
@@ -795,6 +831,15 @@ pub(crate) enum AttachmentVariant {
     Preview,
 }
 
+impl AttachmentVariant {
+    pub(crate) fn as_header_value(self) -> HeaderValue {
+        match self {
+            Self::Original => HeaderValue::from_static("original"),
+            Self::Preview => HeaderValue::from_static("preview"),
+        }
+    }
+}
+
 pub(crate) fn parse_attachment_variant(raw: Option<&str>) -> Result<AttachmentVariant, AppError> {
     match raw {
         None | Some("original") => Ok(AttachmentVariant::Original),
@@ -872,14 +917,30 @@ async fn open_original_attachment(
 }
 
 /// Lazily generates and atomically caches `<id>_p480.webp` beside `original_path`.
+/// Uses a per-`attachment_id` single-flight lock to avoid duplicate concurrent transcodes
+/// and writes temporary files under `storage_dir/.tmp` so crash orphans are swept by GC.
 /// Returns `None` on any decode/transcode/IO failure so callers can gracefully fall back
 /// to serving the original attachment.
 pub(crate) async fn ensure_preview_file(
+    storage_dir: &Path,
     original_path: &Path,
     attachment_id: Uuid,
     image_transcode_sem: &Arc<tokio::sync::Semaphore>,
+    preview_locks: &PreviewLockMap,
 ) -> Option<(File, u64)> {
     let preview_path = preview_disk_path(original_path, attachment_id);
+    if let Ok(file) = File::open(&preview_path).await
+        && let Ok(meta) = file.metadata().await
+        && meta.len() > 0
+    {
+        return Some((file, meta.len()));
+    }
+
+    let lock = preview_locks.get_or_create(attachment_id);
+    let _single_flight = lock.lock().await;
+
+    // Double-checked disk lookup under the per-attachment lock before acquiring a
+    // transcode semaphore permit.
     if let Ok(file) = File::open(&preview_path).await
         && let Ok(meta) = file.metadata().await
         && meta.len() > 0
@@ -903,14 +964,6 @@ pub(crate) async fn ensure_preview_file(
             return None;
         }
     };
-
-    // Re-check after acquiring the permit in case a concurrent request populated the cache.
-    if let Ok(file) = File::open(&preview_path).await
-        && let Ok(meta) = file.metadata().await
-        && meta.len() > 0
-    {
-        return Some((file, meta.len()));
-    }
 
     let orig_bytes = match tokio::fs::read(original_path).await {
         Ok(bytes) => bytes,
@@ -953,14 +1006,22 @@ pub(crate) async fn ensure_preview_file(
         }
     };
 
+    let tmp_dir = storage_dir.join(".tmp");
+    if let Err(err) = tokio::fs::create_dir_all(&tmp_dir).await {
+        tracing::warn!(
+            %attachment_id,
+            dir = %tmp_dir.display(),
+            error = %err,
+            "failed to create preview temp dir"
+        );
+        return None;
+    }
+
     let tmp_name = format!(
-        ".{attachment_id}_p{PREVIEW_IMAGE_MAX_DIM}.{}.tmp",
+        "preview-{attachment_id}_p{PREVIEW_IMAGE_MAX_DIM}.{}.tmp",
         Uuid::new_v4()
     );
-    let tmp_path = match preview_path.parent() {
-        Some(parent) => parent.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
+    let tmp_path = tmp_dir.join(tmp_name);
     let mut guard = TempFileGuard::new(tmp_path.clone());
     let mut out_file = match File::create(&tmp_path).await {
         Ok(f) => f,
@@ -1057,35 +1118,99 @@ pub async fn download_attachment(
     let width: Option<i32> = row.try_get("width")?;
     let height: Option<i32> = row.try_get("height")?;
 
-    let orig_etag_val = format!("\"{}\"", hex_encode(&sha256));
-    let full_path = state.config.storage_dir.join(&storage_rel_path);
+    let meta = AttachmentDownloadMeta {
+        attachment_id,
+        variant,
+        kind_str: &kind_str,
+        original_filename: &original_filename,
+        mime_type,
+        size_bytes,
+        storage_rel_path: &storage_rel_path,
+        sha256: &sha256,
+        width,
+        height,
+    };
 
-    let use_preview = variant == AttachmentVariant::Preview
+    build_attachment_download_response(
+        &state.config.storage_dir,
+        &state.image_transcode_sem,
+        &state.preview_locks,
+        meta,
+        &req_headers,
+    )
+    .await
+}
+
+pub(crate) struct AttachmentDownloadMeta<'a> {
+    pub(crate) attachment_id: Uuid,
+    pub(crate) variant: AttachmentVariant,
+    pub(crate) kind_str: &'a str,
+    pub(crate) original_filename: &'a str,
+    pub(crate) mime_type: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) storage_rel_path: &'a str,
+    pub(crate) sha256: &'a [u8],
+    pub(crate) width: Option<i32>,
+    pub(crate) height: Option<i32>,
+}
+
+pub(crate) async fn build_attachment_download_response(
+    storage_dir: &Path,
+    image_transcode_sem: &Arc<tokio::sync::Semaphore>,
+    preview_locks: &PreviewLockMap,
+    meta: AttachmentDownloadMeta<'_>,
+    req_headers: &HeaderMap,
+) -> Result<Response, AppError> {
+    let orig_etag_val = format!("\"{}\"", hex_encode(meta.sha256));
+    let full_path = storage_dir.join(meta.storage_rel_path);
+
+    let use_preview = meta.variant == AttachmentVariant::Preview
         && should_generate_preview(
-            &kind_str,
-            &mime_type,
-            width.and_then(|w| u32::try_from(w).ok()),
-            height.and_then(|h| u32::try_from(h).ok()),
-            u64::try_from(size_bytes).unwrap_or(0),
+            meta.kind_str,
+            &meta.mime_type,
+            meta.width.and_then(|w| u32::try_from(w).ok()),
+            meta.height.and_then(|h| u32::try_from(h).ok()),
+            u64::try_from(meta.size_bytes).unwrap_or(0),
         );
 
-    let (mut file, total_bytes, serve_mime_type, etag_val) = if use_preview {
-        match ensure_preview_file(&full_path, attachment_id, &state.image_transcode_sem).await {
+    let (mut file, total_bytes, serve_mime_type, etag_val, served_variant) = if use_preview {
+        match ensure_preview_file(
+            storage_dir,
+            &full_path,
+            meta.attachment_id,
+            image_transcode_sem,
+            preview_locks,
+        )
+        .await
+        {
             Some((preview_file, preview_len)) => (
                 preview_file,
                 preview_len,
                 "image/webp".to_owned(),
-                preview_etag_for_sha256(&sha256),
+                preview_etag_for_sha256(meta.sha256),
+                AttachmentVariant::Preview,
             ),
             None => {
                 let (orig_file, orig_len) =
-                    open_original_attachment(&full_path, size_bytes).await?;
-                (orig_file, orig_len, mime_type, orig_etag_val)
+                    open_original_attachment(&full_path, meta.size_bytes).await?;
+                (
+                    orig_file,
+                    orig_len,
+                    meta.mime_type,
+                    orig_etag_val,
+                    AttachmentVariant::Original,
+                )
             }
         }
     } else {
-        let (orig_file, orig_len) = open_original_attachment(&full_path, size_bytes).await?;
-        (orig_file, orig_len, mime_type, orig_etag_val)
+        let (orig_file, orig_len) = open_original_attachment(&full_path, meta.size_bytes).await?;
+        (
+            orig_file,
+            orig_len,
+            meta.mime_type,
+            orig_etag_val,
+            AttachmentVariant::Original,
+        )
     };
 
     let if_range_ok = match req_headers.get(IF_RANGE) {
@@ -1113,6 +1238,7 @@ pub async fn download_attachment(
             let headers = resp.headers_mut();
             headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            headers.insert(X_RUDIS_VARIANT, served_variant.as_header_value());
             if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_bytes}")) {
                 headers.insert(CONTENT_RANGE, val);
             }
@@ -1136,8 +1262,9 @@ pub async fn download_attachment(
                 &serve_mime_type,
                 range_len,
                 &etag_val,
-                &kind_str,
-                &original_filename,
+                meta.kind_str,
+                meta.original_filename,
+                served_variant,
             );
             if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_bytes}")) {
                 headers.insert(CONTENT_RANGE, val);
@@ -1153,8 +1280,9 @@ pub async fn download_attachment(
                 &serve_mime_type,
                 total_bytes,
                 &etag_val,
-                &kind_str,
-                &original_filename,
+                meta.kind_str,
+                meta.original_filename,
+                served_variant,
             );
             Ok(resp)
         }
@@ -1168,6 +1296,7 @@ fn apply_attachment_download_headers(
     etag_val: &str,
     kind_str: &str,
     original_filename: &str,
+    served_variant: AttachmentVariant,
 ) {
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(val) = HeaderValue::from_str(mime_type) {
@@ -1182,6 +1311,7 @@ fn apply_attachment_download_headers(
         headers.insert(CONTENT_LENGTH, val);
     }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_RUDIS_VARIANT, served_variant.as_header_value());
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=604800"),
@@ -1909,6 +2039,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("rudis-preview-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base).expect("create temp dir");
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let preview_locks = PreviewLockMap::new();
 
         // 1. Large opaque 960x640 image -> <= 480px preview, much smaller than original.
         let (ow, oh) = (960u32, 640u32);
@@ -1927,9 +2058,10 @@ mod tests {
         let opaque_path = base.join(format!("{opaque_id}.png"));
         std::fs::write(&opaque_path, &opaque_png).expect("write opaque png");
 
-        let (mut file, len) = ensure_preview_file(&opaque_path, opaque_id, &sem)
-            .await
-            .expect("opaque preview should succeed");
+        let (mut file, len) =
+            ensure_preview_file(&base, &opaque_path, opaque_id, &sem, &preview_locks)
+                .await
+                .expect("opaque preview should succeed");
         let mut preview_bytes = Vec::new();
         file.read_to_end(&mut preview_bytes)
             .await
@@ -1953,9 +2085,10 @@ mod tests {
         // Disk cache hit: preview file exists beside original and is reused even if original changes.
         let cached_path = preview_disk_path(&opaque_path, opaque_id);
         assert!(cached_path.is_file());
-        let (_cached_file, cached_len) = ensure_preview_file(&opaque_path, opaque_id, &sem)
-            .await
-            .expect("second call hits disk cache");
+        let (_cached_file, cached_len) =
+            ensure_preview_file(&base, &opaque_path, opaque_id, &sem, &preview_locks)
+                .await
+                .expect("second call hits disk cache");
         assert_eq!(cached_len, len);
 
         // 2. Large transparent 800x600 PNG -> <= 480px preview preserving alpha < 255.
@@ -1975,9 +2108,10 @@ mod tests {
         let alpha_path = base.join(format!("{alpha_id}.png"));
         std::fs::write(&alpha_path, &alpha_png).expect("write alpha png");
 
-        let (mut alpha_file, _) = ensure_preview_file(&alpha_path, alpha_id, &sem)
-            .await
-            .expect("transparent preview should succeed");
+        let (mut alpha_file, _) =
+            ensure_preview_file(&base, &alpha_path, alpha_id, &sem, &preview_locks)
+                .await
+                .expect("transparent preview should succeed");
         let mut alpha_preview = Vec::new();
         alpha_file
             .read_to_end(&mut alpha_preview)
@@ -1997,11 +2131,334 @@ mod tests {
         let corrupt_path = base.join(format!("{corrupt_id}.webp"));
         std::fs::write(&corrupt_path, b"not a valid image").expect("write corrupt file");
         assert!(
-            ensure_preview_file(&corrupt_path, corrupt_id, &sem)
+            ensure_preview_file(&base, &corrupt_path, corrupt_id, &sem, &preview_locks)
                 .await
                 .is_none()
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ensure_preview_file_concurrent_calls_single_flight_and_no_leftover_tmp() {
+        let storage_dir =
+            std::env::temp_dir().join(format!("rudis-preview-race-test-{}", Uuid::new_v4()));
+        let shard_dir = storage_dir.join("aa").join("bb");
+        std::fs::create_dir_all(&shard_dir).expect("create shard dir");
+
+        let (ow, oh) = (960u32, 640u32);
+        let mut rgba = vec![0u8; (ow * oh * 4) as usize];
+        for y in 0..oh {
+            for x in 0..ow {
+                let idx = ((y * ow + x) * 4) as usize;
+                rgba[idx] = ((x * 255) / ow) as u8;
+                rgba[idx + 1] = ((y * 255) / oh) as u8;
+                rgba[idx + 2] = 90;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let png_bytes = encode_test_png_rgba(ow, oh, &rgba);
+        let att_id = Uuid::new_v4();
+        let orig_path = shard_dir.join(format!("{att_id}.png"));
+        std::fs::write(&orig_path, &png_bytes).expect("write original png");
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(IMAGE_TRANSCODE_CONCURRENCY));
+        let preview_locks = Arc::new(PreviewLockMap::new());
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let s_dir = storage_dir.clone();
+            let o_path = orig_path.clone();
+            let sem_c = Arc::clone(&sem);
+            let locks_c = Arc::clone(&preview_locks);
+            handles.push(tokio::spawn(async move {
+                let (mut file, len) =
+                    ensure_preview_file(&s_dir, &o_path, att_id, &sem_c, &locks_c)
+                        .await
+                        .expect("concurrent preview call must succeed");
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf).await.expect("read preview");
+                assert_eq!(buf.len() as u64, len);
+                buf
+            }));
+        }
+
+        let mut first_bytes: Option<Vec<u8>> = None;
+        for handle in handles {
+            let bytes = handle.await.expect("join preview task");
+            assert!(!bytes.is_empty());
+            if let Some(ref expected) = first_bytes {
+                assert_eq!(&bytes, expected);
+            } else {
+                first_bytes = Some(bytes);
+            }
+        }
+
+        // No temp files left in storage_dir/.tmp or in the shard directory.
+        let tmp_dir = storage_dir.join(".tmp");
+        assert!(tmp_dir.is_dir(), ".tmp dir should exist under storage_dir");
+        let tmp_entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .expect("read .tmp dir")
+            .collect();
+        assert!(
+            tmp_entries.is_empty(),
+            "no leftover preview temp files in .tmp"
+        );
+
+        let shard_files: Vec<String> = std::fs::read_dir(&shard_dir)
+            .expect("read shard dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(shard_files.len(), 2);
+        assert!(shard_files.iter().all(|name| !name.ends_with(".tmp")));
+
+        // Simulated crash orphan in storage_dir/.tmp is cleaned by sweep_stale_tmp_uploads.
+        let orphan_tmp = tmp_dir.join(format!("preview-{att_id}_p480.{}.tmp", Uuid::new_v4()));
+        std::fs::write(&orphan_tmp, b"partial").expect("write orphan preview tmp");
+        assert_eq!(sweep_stale_tmp_uploads(&storage_dir, Duration::ZERO), 1);
+        assert!(!orphan_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn download_response_sets_x_rudis_variant_header_for_preview_small_and_original() {
+        let storage_dir =
+            std::env::temp_dir().join(format!("rudis-variant-hdr-test-{}", Uuid::new_v4()));
+        let shard_dir = storage_dir.join("12").join("34");
+        std::fs::create_dir_all(&shard_dir).expect("create shard dir");
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(IMAGE_TRANSCODE_CONCURRENCY));
+        let preview_locks = PreviewLockMap::new();
+
+        // 1. Large image (960x640) -> ?variant=preview serves preview on 200, 206, and 416;
+        //    default (Original) serves original.
+        let (lw, lh) = (960u32, 640u32);
+        let mut large_rgba = vec![0u8; (lw * lh * 4) as usize];
+        for y in 0..lh {
+            for x in 0..lw {
+                let idx = ((y * lw + x) * 4) as usize;
+                large_rgba[idx] = ((x * 255) / lw) as u8;
+                large_rgba[idx + 1] = ((y * 255) / lh) as u8;
+                large_rgba[idx + 2] = 180;
+                large_rgba[idx + 3] = 255;
+            }
+        }
+        let large_png = encode_test_png_rgba(lw, lh, &large_rgba);
+        let large_id = Uuid::new_v4();
+        let large_rel = format!("12/34/{large_id}.png");
+        std::fs::write(storage_dir.join(&large_rel), &large_png).expect("write large png");
+        let large_sha = [0x11_u8; 32];
+
+        let resp_preview_200 = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: large_id,
+                variant: AttachmentVariant::Preview,
+                kind_str: "image",
+                original_filename: "large.png",
+                mime_type: "image/png".to_owned(),
+                size_bytes: large_png.len() as i64,
+                storage_rel_path: &large_rel,
+                sha256: &large_sha,
+                width: Some(lw as i32),
+                height: Some(lh as i32),
+            },
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("large preview 200");
+        assert_eq!(resp_preview_200.status(), StatusCode::OK);
+        assert_eq!(
+            resp_preview_200
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("preview")
+        );
+        assert_eq!(
+            resp_preview_200
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-15"));
+        let resp_preview_206 = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: large_id,
+                variant: AttachmentVariant::Preview,
+                kind_str: "image",
+                original_filename: "large.png",
+                mime_type: "image/png".to_owned(),
+                size_bytes: large_png.len() as i64,
+                storage_rel_path: &large_rel,
+                sha256: &large_sha,
+                width: Some(lw as i32),
+                height: Some(lh as i32),
+            },
+            &range_headers,
+        )
+        .await
+        .expect("large preview 206");
+        assert_eq!(resp_preview_206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_preview_206
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("preview")
+        );
+
+        let mut bad_range_headers = HeaderMap::new();
+        bad_range_headers.insert(RANGE, HeaderValue::from_static("bytes=99999999-"));
+        let resp_preview_416 = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: large_id,
+                variant: AttachmentVariant::Preview,
+                kind_str: "image",
+                original_filename: "large.png",
+                mime_type: "image/png".to_owned(),
+                size_bytes: large_png.len() as i64,
+                storage_rel_path: &large_rel,
+                sha256: &large_sha,
+                width: Some(lw as i32),
+                height: Some(lh as i32),
+            },
+            &bad_range_headers,
+        )
+        .await
+        .expect("large preview 416");
+        assert_eq!(resp_preview_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            resp_preview_416
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("preview")
+        );
+
+        let resp_original = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: large_id,
+                variant: AttachmentVariant::Original,
+                kind_str: "image",
+                original_filename: "large.png",
+                mime_type: "image/png".to_owned(),
+                size_bytes: large_png.len() as i64,
+                storage_rel_path: &large_rel,
+                sha256: &large_sha,
+                width: Some(lw as i32),
+                height: Some(lh as i32),
+            },
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("large original 200");
+        assert_eq!(resp_original.status(), StatusCode::OK);
+        assert_eq!(
+            resp_original
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("original")
+        );
+
+        // 2. Small image (<=480px, <=40 KiB) with ?variant=preview -> serves original.
+        let (sw, sh) = (64u32, 64u32);
+        let small_rgba = vec![120u8; (sw * sh * 4) as usize];
+        let small_png = encode_test_png_rgba(sw, sh, &small_rgba);
+        assert!(small_png.len() as u64 <= PREVIEW_SMALL_FILE_BYTES);
+        let small_id = Uuid::new_v4();
+        let small_rel = format!("12/34/{small_id}.png");
+        std::fs::write(storage_dir.join(&small_rel), &small_png).expect("write small png");
+        let small_sha = [0x22_u8; 32];
+
+        let resp_small = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: small_id,
+                variant: AttachmentVariant::Preview,
+                kind_str: "image",
+                original_filename: "small.png",
+                mime_type: "image/png".to_owned(),
+                size_bytes: small_png.len() as i64,
+                storage_rel_path: &small_rel,
+                sha256: &small_sha,
+                width: Some(sw as i32),
+                height: Some(sh as i32),
+            },
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("small image preview request 200");
+        assert_eq!(resp_small.status(), StatusCode::OK);
+        assert_eq!(
+            resp_small
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("original")
+        );
+        assert_eq!(
+            resp_small
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+
+        // 3. Corrupt image with ?variant=preview -> falls back to original with header "original".
+        let corrupt_id = Uuid::new_v4();
+        let corrupt_rel = format!("12/34/{corrupt_id}.webp");
+        let corrupt_bytes = b"not a valid webp";
+        std::fs::write(storage_dir.join(&corrupt_rel), corrupt_bytes).expect("write corrupt");
+        let corrupt_sha = [0x33_u8; 32];
+
+        let resp_corrupt = build_attachment_download_response(
+            &storage_dir,
+            &sem,
+            &preview_locks,
+            AttachmentDownloadMeta {
+                attachment_id: corrupt_id,
+                variant: AttachmentVariant::Preview,
+                kind_str: "image",
+                original_filename: "corrupt.webp",
+                mime_type: "image/webp".to_owned(),
+                size_bytes: corrupt_bytes.len() as i64,
+                storage_rel_path: &corrupt_rel,
+                sha256: &corrupt_sha,
+                width: Some(1024),
+                height: Some(768),
+            },
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("corrupt fallback 200");
+        assert_eq!(resp_corrupt.status(), StatusCode::OK);
+        assert_eq!(
+            resp_corrupt
+                .headers()
+                .get(&X_RUDIS_VARIANT)
+                .and_then(|v| v.to_str().ok()),
+            Some("original")
+        );
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }

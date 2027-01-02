@@ -245,6 +245,148 @@ internal fun formatAttachmentLimitRu(limitBytes: Long): String {
     }
 }
 
+internal enum class PickKind {
+    PHOTO,
+    FILE,
+    AVATAR,
+}
+
+internal data class PendingPick(
+    val kind: PickKind,
+    val epoch: Long,
+    val chatId: String,
+    val maxAttachmentBytes: Long,
+)
+
+/**
+ * Pure JVM-testable tracker ensuring a double-tap on picker buttons cannot overwrite
+ * an active [PendingPick] while a system picker activity is already open.
+ */
+internal class PendingPickTracker {
+    private val lock = Any()
+
+    @Volatile
+    private var pending: PendingPick? = null
+
+    fun current(): PendingPick? = pending
+
+    fun tryStart(pick: PendingPick): Boolean = synchronized(lock) {
+        if (pending != null) {
+            return false
+        }
+        pending = pick
+        true
+    }
+
+    fun restoreIfEmpty(pick: PendingPick): Boolean = synchronized(lock) {
+        if (pending != null) {
+            return false
+        }
+        pending = pick
+        true
+    }
+
+    fun consume(): PendingPick? = synchronized(lock) {
+        val current = pending
+        pending = null
+        current
+    }
+
+    fun cancel(expected: PendingPick? = null) = synchronized(lock) {
+        if (expected == null || pending == expected) {
+            pending = null
+        }
+    }
+
+    fun clear() = synchronized(lock) {
+        pending = null
+    }
+}
+
+/**
+ * Pure JVM-testable Application-scope delivery queue for completed picked files.
+ *
+ * If `MainActivity` is destroyed/recreating while background copy/compression finishes,
+ * the ready file and serialized event are retained until the next Activity attaches,
+ * while still enforcing `UploadCacheManager` session-epoch invalidation.
+ */
+internal class PickedEventDeliveryQueue(
+    private val cacheManager: UploadCacheManager,
+) {
+    private data class QueuedPickedEvent(
+        val epoch: Long,
+        val file: File,
+        val payloadUtf8: ByteArray,
+    )
+
+    private val lock = Any()
+    private val pending = ArrayDeque<QueuedPickedEvent>()
+
+    fun enqueueOrDispatch(
+        epoch: Long,
+        file: File,
+        payloadUtf8: ByteArray,
+        dispatch: (ByteArray) -> Boolean,
+    ): Boolean {
+        if (!cacheManager.acceptOrDiscardFile(epoch, file)) {
+            return false
+        }
+        if (dispatch(payloadUtf8)) {
+            return true
+        }
+        synchronized(lock) {
+            if (!cacheManager.acceptOrDiscardFile(epoch, file)) {
+                return false
+            }
+            pending.addLast(QueuedPickedEvent(epoch = epoch, file = file, payloadUtf8 = payloadUtf8))
+        }
+        return false
+    }
+
+    fun flush(dispatch: (ByteArray) -> Boolean): Int {
+        val snapshot = synchronized(lock) {
+            if (pending.isEmpty()) return 0
+            val copy = ArrayList(pending)
+            pending.clear()
+            copy
+        }
+        var delivered = 0
+        for (index in snapshot.indices) {
+            val item = snapshot[index]
+            if (!cacheManager.acceptOrDiscardFile(item.epoch, item.file)) {
+                continue
+            }
+            if (dispatch(item.payloadUtf8)) {
+                delivered++
+            } else {
+                synchronized(lock) {
+                    for (restIndex in snapshot.lastIndex downTo index) {
+                        val rest = snapshot[restIndex]
+                        if (cacheManager.acceptOrDiscardFile(rest.epoch, rest.file)) {
+                            pending.addFirst(rest)
+                        }
+                    }
+                }
+                break
+            }
+        }
+        return delivered
+    }
+
+    fun clearAndDeleteFiles() {
+        val toDelete = synchronized(lock) {
+            val copy = ArrayList(pending)
+            pending.clear()
+            copy
+        }
+        for (item in toDelete) {
+            item.file.delete()
+        }
+    }
+
+    fun pendingCount(): Int = synchronized(lock) { pending.size }
+}
+
 /**
  * Android system photo/file/avatar picker and upload-cache lifecycle bridge.
  *
@@ -306,30 +448,16 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
 
     private class AnimatedImageException : RuntimeException()
 
-    private enum class PickKind {
-        PHOTO,
-        FILE,
-        AVATAR,
-    }
-
-    private data class PendingPick(
-        val kind: PickKind,
-        val epoch: Long,
-        val chatId: String,
-        val maxAttachmentBytes: Long,
-    )
-
     private val cacheManager = UploadCacheManager(initialEpoch = 1L)
+    private val pendingPickTracker = PendingPickTracker()
+    private val pickedEventQueue = PickedEventDeliveryQueue(cacheManager)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "rudis-picker-worker").apply { isDaemon = true }
     }
 
-    @Volatile
-    private var pendingPick: PendingPick? = null
-
     override fun saveInstanceState(outState: Bundle) {
-        val pending = pendingPick ?: return
+        val pending = pendingPickTracker.current() ?: return
         outState.putString(STATE_PICK_KIND, pending.kind.name)
         outState.putLong(STATE_PICK_EPOCH, pending.epoch)
         outState.putString(STATE_PICK_CHAT_ID, pending.chatId)
@@ -337,7 +465,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
     }
 
     override fun restoreInstanceState(savedInstanceState: Bundle?) {
-        if (savedInstanceState == null || pendingPick != null) return
+        if (savedInstanceState == null || pendingPickTracker.current() != null) return
         val kindName = savedInstanceState.getString(STATE_PICK_KIND) ?: return
         val kind = try {
             PickKind.valueOf(kindName)
@@ -353,21 +481,32 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
             DEFAULT_MAX_ATTACHMENT_BYTES
         }
         val maxBytes = savedInstanceState.getLong(STATE_PICK_MAX_BYTES, defaultMax)
-        pendingPick = PendingPick(
-            kind = kind,
-            epoch = epoch,
-            chatId = chatId,
-            maxAttachmentBytes = maxBytes,
+        pendingPickTracker.restoreIfEmpty(
+            PendingPick(
+                kind = kind,
+                epoch = epoch,
+                chatId = chatId,
+                maxAttachmentBytes = maxBytes,
+            ),
         )
     }
 
+    override fun flushPendingPickedEvents(activity: MainActivity) {
+        pickedEventQueue.flush { bytes ->
+            activity.sendPickedEventUtf8(bytes)
+        }
+    }
+
     override fun openPhotoPicker(activity: Activity, chatId: String, maxAttachmentBytes: Long) {
-        pendingPick = PendingPick(
+        val pick = PendingPick(
             kind = PickKind.PHOTO,
             epoch = cacheManager.currentEpoch(),
             chatId = chatId,
             maxAttachmentBytes = maxAttachmentBytes,
         )
+        if (!pendingPickTracker.tryStart(pick)) {
+            return
+        }
         val intent = if (Build.VERSION.SDK_INT >= 33) {
             val maxLimit = MediaStore.getPickImagesMaxLimit().coerceAtLeast(2)
             val limit = MAX_PICK_PHOTOS.coerceIn(2, maxLimit)
@@ -382,31 +521,37 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
         }
-        launchPicker(activity, intent, REQUEST_PICK_PHOTOS, allowMultipleOnFallback = true)
+        launchPicker(activity, intent, REQUEST_PICK_PHOTOS, pick, allowMultipleOnFallback = true)
     }
 
     override fun openFilePicker(activity: Activity, chatId: String, maxAttachmentBytes: Long) {
-        pendingPick = PendingPick(
+        val pick = PendingPick(
             kind = PickKind.FILE,
             epoch = cacheManager.currentEpoch(),
             chatId = chatId,
             maxAttachmentBytes = maxAttachmentBytes,
         )
+        if (!pendingPickTracker.tryStart(pick)) {
+            return
+        }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-        launchPicker(activity, intent, REQUEST_PICK_FILES, allowMultipleOnFallback = true)
+        launchPicker(activity, intent, REQUEST_PICK_FILES, pick, allowMultipleOnFallback = true)
     }
 
     override fun openAvatarPicker(activity: Activity, maxAttachmentBytes: Long) {
-        pendingPick = PendingPick(
+        val pick = PendingPick(
             kind = PickKind.AVATAR,
             epoch = cacheManager.currentEpoch(),
             chatId = "",
             maxAttachmentBytes = maxAttachmentBytes,
         )
+        if (!pendingPickTracker.tryStart(pick)) {
+            return
+        }
         val intent = if (Build.VERSION.SDK_INT >= 33) {
             Intent(MediaStore.ACTION_PICK_IMAGES).apply {
                 type = "image/*"
@@ -417,7 +562,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                 type = "image/*"
             }
         }
-        launchPicker(activity, intent, REQUEST_PICK_AVATAR, allowMultipleOnFallback = false)
+        launchPicker(activity, intent, REQUEST_PICK_AVATAR, pick, allowMultipleOnFallback = false)
     }
 
     override fun onActivityResult(
@@ -433,8 +578,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
             return false
         }
 
-        val pending = pendingPick
-        pendingPick = null
+        val pending = pendingPickTracker.consume()
         if (pending == null || resultCode != Activity.RESULT_OK || data == null) {
             return true
         }
@@ -459,8 +603,11 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
     }
 
     override fun clearUploadCache(context: Context) {
-        pendingPick = null
+        pendingPickTracker.clear()
+        // Bump sessionEpoch and clear disk cache first so concurrent worker completions
+        // from the old epoch are rejected before draining the delivery queue.
         cacheManager.clearUploadCache(File(context.cacheDir, UPLOADS_DIR))
+        pickedEventQueue.clearAndDeleteFiles()
     }
 
     @Suppress("DEPRECATION")
@@ -468,6 +615,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
         activity: Activity,
         intent: Intent,
         requestCode: Int,
+        pick: PendingPick,
         allowMultipleOnFallback: Boolean = false,
     ) {
         try {
@@ -494,7 +642,7 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                 }
             }
         }
-        pendingPick = null
+        pendingPickTracker.cancel(pick)
         Toast.makeText(activity, MSG_NO_PICKER_APP, Toast.LENGTH_SHORT).show()
     }
 
@@ -600,12 +748,12 @@ class PickersBridge : PickersDelegate, HostShellDelegate {
                             mode = "file",
                         )
                     }
-                    val mainActivity = MainActivity.currentActive()
-                    val dispatched = mainActivity?.sendPickedEventUtf8(
-                        payloadJson.toByteArray(Charsets.UTF_8),
-                    ) ?: false
-                    if (!dispatched) {
-                        finalFile.delete()
+                    pickedEventQueue.enqueueOrDispatch(
+                        epoch = pending.epoch,
+                        file = finalFile,
+                        payloadUtf8 = payloadJson.toByteArray(Charsets.UTF_8),
+                    ) { bytes ->
+                        MainActivity.currentActive()?.sendPickedEventUtf8(bytes) ?: false
                     }
                 }
             }

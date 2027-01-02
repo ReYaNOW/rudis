@@ -172,6 +172,16 @@ internal fun dispatchExitAppEffect(effectType: String, onExitApp: () -> Unit): B
     return false
 }
 
+internal interface PermissionStateWriter {
+    fun putBoolean(key: String, value: Boolean)
+    fun putString(key: String, value: String)
+}
+
+internal interface PermissionStateReader {
+    fun getBoolean(key: String, defaultValue: Boolean): Boolean
+    fun getString(key: String): String?
+}
+
 /**
  * Pure JVM-testable pre-flight permission gate for calls and camera.
  *
@@ -194,12 +204,70 @@ internal class CallPermissionGate(
         const val MSG_CAMERA_DOWNGRADED = "Камера недоступна — подключаем звонок только со звуком"
         const val MSG_CAMERA_DENIED = "Чтобы включить видео, нужен доступ к камере"
         const val MSG_CAMERA_START_FAILED = "Не удалось включить камеру"
+
+        internal const val STATE_ASKED_BLUETOOTH = "rudis.perm.asked_bluetooth"
+        internal const val STATE_ASKED_NOTIFICATIONS = "rudis.perm.asked_notifications"
+        internal const val STATE_PENDING_CAMERA = "rudis.perm.pending_camera"
+        internal const val STATE_PENDING_CALL_CHAT_ID = "rudis.perm.pending_call_chat_id"
+        internal const val STATE_PENDING_CALL_WITH_VIDEO = "rudis.perm.pending_call_with_video"
+        internal const val STATE_PENDING_CALL_ACCEPT_ID = "rudis.perm.pending_call_accept_id"
     }
 
     private var askedBluetoothOnce: Boolean = false
     private var askedNotificationsOnce: Boolean = false
     private var pendingCallJoin: CallJoinRequest? = null
     private var pendingCameraEnable: Boolean = false
+
+    fun saveInstanceState(outState: Bundle) {
+        saveState(object : PermissionStateWriter {
+            override fun putBoolean(key: String, value: Boolean) = outState.putBoolean(key, value)
+            override fun putString(key: String, value: String) = outState.putString(key, value)
+        })
+    }
+
+    fun restoreInstanceState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        restoreState(object : PermissionStateReader {
+            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                savedInstanceState.getBoolean(key, defaultValue)
+            override fun getString(key: String): String? =
+                savedInstanceState.getString(key)
+        })
+    }
+
+    internal fun saveState(writer: PermissionStateWriter) {
+        writer.putBoolean(STATE_ASKED_BLUETOOTH, askedBluetoothOnce)
+        writer.putBoolean(STATE_ASKED_NOTIFICATIONS, askedNotificationsOnce)
+        writer.putBoolean(STATE_PENDING_CAMERA, pendingCameraEnable)
+        val pending = pendingCallJoin
+        if (pending != null) {
+            writer.putString(STATE_PENDING_CALL_CHAT_ID, pending.chatId)
+            writer.putBoolean(STATE_PENDING_CALL_WITH_VIDEO, pending.withVideo)
+            if (pending.acceptCallId != null) {
+                writer.putString(STATE_PENDING_CALL_ACCEPT_ID, pending.acceptCallId)
+            }
+        }
+    }
+
+    internal fun restoreState(reader: PermissionStateReader?) {
+        if (reader == null) return
+        askedBluetoothOnce = reader.getBoolean(STATE_ASKED_BLUETOOTH, false)
+        askedNotificationsOnce = reader.getBoolean(STATE_ASKED_NOTIFICATIONS, false)
+        pendingCameraEnable = reader.getBoolean(STATE_PENDING_CAMERA, false)
+        val chatId = reader.getString(STATE_PENDING_CALL_CHAT_ID)
+        pendingCallJoin = if (!chatId.isNullOrBlank()) {
+            val withVideo = reader.getBoolean(STATE_PENDING_CALL_WITH_VIDEO, false)
+            val acceptCallId = reader.getString(STATE_PENDING_CALL_ACCEPT_ID)
+                ?.takeIf { it.isNotBlank() }
+            CallJoinRequest(
+                chatId = chatId,
+                withVideo = withVideo,
+                acceptCallId = acceptCallId,
+            )
+        } else {
+            null
+        }
+    }
 
     fun hasPendingRequest(): Boolean = pendingCallJoin != null || pendingCameraEnable
 
@@ -389,8 +457,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         permissionGate = CallPermissionGate(Build.VERSION.SDK_INT) { perm ->
             checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
         }
+        permissionGate.restoreInstanceState(savedInstanceState)
 
         NativeBridge.nativeAttachActivity(this, activityGen)
+        RudisApp.pickersDelegate.flushPendingPickedEvents(this)
 
         window.setDecorFitsSystemWindows(false)
         @Suppress("DEPRECATION")
@@ -471,6 +541,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         RudisApp.pickersDelegate.saveInstanceState(outState)
+        permissionGate.saveInstanceState(outState)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -513,6 +584,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         }
         RudisApp.callServiceController.onAppForegroundChanged(true)
         sendAppForeground(true)
+        RudisApp.pickersDelegate.flushPendingPickedEvents(this)
         requestFrameOnMain()
     }
 
