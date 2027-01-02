@@ -32,8 +32,8 @@ use rudis_rtc::audio::TARGET_SAMPLE_RATE;
 use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent, encode_json_line};
 use rudis_rtc::screen_capture::{
     CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
-    fit_even_dimensions, i420_to_abgr, list_audio_app_sources, list_video_sources, rgba_to_i420,
-    scale_rgba_fit, target_bounding_box,
+    fit_even_dimensions, i420_to_abgr, list_audio_app_sources, list_video_sources, scale_rgba_fit,
+    target_bounding_box,
 };
 use rudis_rtc::video::I420Planes;
 
@@ -571,10 +571,43 @@ impl ScreenGenTracker {
 pub(super) struct CaptureScratch {
     scaled_rgba: Vec<u8>,
     preview_rgba: Vec<u8>,
-    y_buf: Vec<u8>,
-    u_buf: Vec<u8>,
-    v_buf: Vec<u8>,
     last_preview_at: Option<Instant>,
+}
+
+fn rgba_to_i420_into_buffer(rgba: &[u8], width: u32, height: u32) -> Option<I420Buffer> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected_rgba = w.checked_mul(h)?.checked_mul(4)?;
+    let src = rgba.get(..expected_rgba)?;
+    let w_i32 = i32::try_from(width).ok()?;
+    let h_i32 = i32::try_from(height).ok()?;
+    let src_stride = width.checked_mul(4)?;
+
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut i420 = I420Buffer::new(width, height);
+    let (stride_y, stride_u, stride_v) = i420.strides();
+    let sy = usize::try_from(stride_y).ok()?;
+    let su = usize::try_from(stride_u).ok()?;
+    let sv = usize::try_from(stride_v).ok()?;
+    if sy < w || su < cw || sv < cw {
+        return None;
+    }
+    let y_req = sy.checked_mul(h)?;
+    let u_req = su.checked_mul(ch)?;
+    let v_req = sv.checked_mul(ch)?;
+    let (dst_y, dst_u, dst_v) = i420.data_mut();
+    if dst_y.len() < y_req || dst_u.len() < u_req || dst_v.len() < v_req {
+        return None;
+    }
+
+    libwebrtc::native::yuv_helper::abgr_to_i420(
+        src, src_stride, dst_y, stride_y, dst_u, stride_u, dst_v, stride_v, w_i32, h_i32,
+    );
+    Some(i420)
 }
 
 pub(super) fn frame_interval_for_fps(fps: u32) -> Duration {
@@ -631,24 +664,7 @@ pub(super) fn publish_paced_screen_frame(
     {
         hook.push_frame_rgba(rgba_slice, dst_w, dst_h, now);
     }
-    if rgba_to_i420(
-        rgba_slice,
-        dst_w,
-        dst_h,
-        &mut scratch.y_buf,
-        &mut scratch.u_buf,
-        &mut scratch.v_buf,
-    ) {
-        let mut i420 = I420Buffer::new(dst_w, dst_h);
-        let (dy, du, dv) = i420.data_mut();
-        let (yc, uc, vc) = (
-            dy.len().min(scratch.y_buf.len()),
-            du.len().min(scratch.u_buf.len()),
-            dv.len().min(scratch.v_buf.len()),
-        );
-        dy[..yc].copy_from_slice(&scratch.y_buf[..yc]);
-        du[..uc].copy_from_slice(&scratch.u_buf[..uc]);
-        dv[..vc].copy_from_slice(&scratch.v_buf[..vc]);
+    if let Some(i420) = rgba_to_i420_into_buffer(rgba_slice, dst_w, dst_h) {
         let vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
         if let Some(source) = video_sink.lock().ok().and_then(|g| g.clone())
             && !source.capture_frame(&vf)

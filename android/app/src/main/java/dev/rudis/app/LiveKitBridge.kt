@@ -3,6 +3,7 @@ package dev.rudis.app
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.twilio.audioswitch.AudioDevice
@@ -418,7 +419,11 @@ class LiveKitBridge(
             audioOptions = AudioOptions(
                 audioHandler = audioHandler,
                 javaAudioDeviceModuleCustomizer = { builder ->
-                    builder.setUseHardwareNoiseSuppressor(false)
+                    configureJavaAudioDeviceModule(
+                        sdkInt = Build.VERSION.SDK_INT,
+                        setUseHardwareNoiseSuppressor = { builder.setUseHardwareNoiseSuppressor(it) },
+                        setUseLowLatency = { builder.setUseLowLatency(it) },
+                    )
                 },
                 audioProcessorOptions = AudioProcessorOptions(
                     capturePostProcessor = captureAudioProcessor,
@@ -2095,5 +2100,16 @@ internal suspend fun enableCameraWithBackgroundGuard(
         return CameraEnableOutcome.ENABLED
     } finally {
         setCameraStarting(false)
+    }
+}
+
+internal fun configureJavaAudioDeviceModule(
+    sdkInt: Int,
+    setUseHardwareNoiseSuppressor: (Boolean) -> Unit,
+    setUseLowLatency: (Boolean) -> Unit,
+) {
+    setUseHardwareNoiseSuppressor(false)
+    if (sdkInt >= Build.VERSION_CODES.O) {
+        setUseLowLatency(true)
     }
 }

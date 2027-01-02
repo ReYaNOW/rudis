@@ -1,5 +1,5 @@
-//! Per-tile encoders and decoders (`SolidFill`, `IndexedAa2Bit`, `IndexedZstd`,
-//! `ZstdRgb`, and stripped-header `Vp8Tile`).
+//! Per-tile encoders and decoders (`SolidFill`, `IndexedAa2Bit`, `IndexedPalette16Raw`,
+//! `IndexedZstd`, `ZstdRgb`, and stripped-header `Vp8Tile`).
 
 use std::io::Cursor;
 
@@ -23,8 +23,8 @@ pub(crate) struct EncodedTile {
     pub(crate) payload: Vec<u8>,
 }
 
-/// Encodes a `32x32` RGB8 tile using `SolidFill`, `IndexedAa2Bit` (for `scale == 1`,
-/// compressed at batch level via `BATCH_FLAG_ZSTD_BODY`), `IndexedZstd` (palette16),
+/// Encodes a `32x32` RGB8 tile using `SolidFill`, `IndexedAa2Bit` (for `scale == 1`),
+/// `IndexedPalette16Raw` (for `scale == 1`, compressed at batch level via `BATCH_FLAG_ZSTD_BODY`),
 /// `ZstdRgb`, and lossy `Vp8Tile`.
 pub(crate) fn encode_best_tile(
     rgb: &[u8],
@@ -38,47 +38,23 @@ pub(crate) fn encode_best_tile(
         });
     }
 
-    if scale == 1
-        && let Some(aa2bit) = try_encode_indexed_aa2bit(rgb)
-    {
-        return Ok(EncodedTile {
-            codec: TileCodecKind::IndexedAa2Bit,
-            payload: aa2bit,
-        });
+    if scale == 1 {
+        if let Some(aa2bit) = try_encode_indexed_aa2bit(rgb) {
+            return Ok(EncodedTile {
+                codec: TileCodecKind::IndexedAa2Bit,
+                payload: aa2bit,
+            });
+        }
+        if let Some(pal16_raw) = try_encode_indexed_palette16_raw(rgb) {
+            return Ok(EncodedTile {
+                codec: TileCodecKind::IndexedPalette16Raw,
+                payload: pal16_raw,
+            });
+        }
     }
-
-    let indexed_payload = if scale == 1 {
-        try_encode_indexed_palette16(rgb)
-    } else {
-        None
-    };
 
     let zstd_payload = zstd::bulk::compress(rgb, 3).ok();
     let vp8_payload = encode_vp8_tile_raw(rgb, quality).ok();
-
-    if let Some(idx) = indexed_payload
-        && idx.len() <= MAX_SINGLE_TILE_PAYLOAD
-    {
-        if let Some(ref z) = zstd_payload
-            && z.len() <= idx.len()
-        {
-            return Ok(EncodedTile {
-                codec: TileCodecKind::ZstdRgb,
-                payload: z.clone(),
-            });
-        }
-        let prefer_crisp_indexed = idx.len() <= 260
-            || vp8_payload
-                .as_ref()
-                .is_none_or(|v| idx.len() <= v.len().saturating_mul(2));
-        if prefer_crisp_indexed {
-            return Ok(EncodedTile {
-                codec: TileCodecKind::IndexedZstd,
-                payload: idx,
-            });
-        }
-    }
-
     select_legacy_tile(rgb, zstd_payload, vp8_payload)
 }
 
@@ -365,18 +341,29 @@ pub(crate) fn try_encode_indexed_aa2(rgb: &[u8]) -> Option<Vec<u8>> {
     zstd::bulk::compress(&raw, 3).ok()
 }
 
-/// Attempts `IndexedZstd` submode `0x01` (<=16-color palette).
+/// Attempts [`TileCodecKind::IndexedPalette16Raw`] (`<=16`-color palette without per-tile zstd).
 ///
+/// Payload layout: `[palette_len(1), palette_rgb(len*3), packed_4bit(512)]`.
 /// First tries tight `±6` per-channel clustering (keeps sharp UI lossless/exact); if AA blends
 /// of 3+ colors (e.g. dark bg + white text + blue link) exceed 16 clusters, retries with `±12`
 /// and then `±16` so colored text stays crisp without falling back to chroma-subsampled VP8.
-pub(crate) fn try_encode_indexed_palette16(rgb: &[u8]) -> Option<Vec<u8>> {
-    try_encode_indexed_palette16_with_tol(rgb, 6)
-        .or_else(|| try_encode_indexed_palette16_with_tol(rgb, 12))
-        .or_else(|| try_encode_indexed_palette16_with_tol(rgb, 16))
+pub(crate) fn try_encode_indexed_palette16_raw(rgb: &[u8]) -> Option<Vec<u8>> {
+    try_encode_indexed_palette16_raw_with_tol(rgb, 6)
+        .or_else(|| try_encode_indexed_palette16_raw_with_tol(rgb, 12))
+        .or_else(|| try_encode_indexed_palette16_raw_with_tol(rgb, 16))
 }
 
-fn try_encode_indexed_palette16_with_tol(rgb: &[u8], tol: u8) -> Option<Vec<u8>> {
+/// Attempts legacy `IndexedZstd` submode `0x01` (per-tile zstd-compressed `<=16`-color palette).
+#[cfg(test)]
+pub(crate) fn try_encode_indexed_palette16(rgb: &[u8]) -> Option<Vec<u8>> {
+    let body = try_encode_indexed_palette16_raw(rgb)?;
+    let mut raw = Vec::with_capacity(1 + body.len());
+    raw.push(INDEXED_SUBMODE_PALETTE16);
+    raw.extend_from_slice(&body);
+    zstd::bulk::compress(&raw, 3).ok()
+}
+
+fn try_encode_indexed_palette16_raw_with_tol(rgb: &[u8], tol: u8) -> Option<Vec<u8>> {
     if rgb.len() != TILE_RGB_BYTES {
         return None;
     }
@@ -430,8 +417,7 @@ fn try_encode_indexed_palette16_with_tol(rgb: &[u8], tol: u8) -> Option<Vec<u8>>
         return None;
     }
 
-    let mut raw = Vec::with_capacity(2 + palette_len * 3 + INDEXED_PACKED_PIXELS_BYTES);
-    raw.push(INDEXED_SUBMODE_PALETTE16);
+    let mut raw = Vec::with_capacity(1 + palette_len * 3 + INDEXED_PACKED_PIXELS_BYTES);
     raw.push(palette_len as u8);
     for sum in sums.iter().take(palette_len) {
         let cnt = sum[3].max(1);
@@ -444,7 +430,7 @@ fn try_encode_indexed_palette16_with_tol(rgb: &[u8], tol: u8) -> Option<Vec<u8>>
         raw.push((pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4));
     }
 
-    zstd::bulk::compress(&raw, 3).ok()
+    Some(raw)
 }
 
 /// Encodes a `32x32` RGB8 block via `image_webp::WebPEncoder` (`ColorType::Rgb8`, `use_lossy: true`)
@@ -556,44 +542,48 @@ pub(crate) fn decode_indexed_zstd_tile(payload: &[u8]) -> Result<Vec<u8>, TileCo
             }
             Ok(rgb)
         }
-        INDEXED_SUBMODE_PALETTE16 => {
-            if raw.len() < 2 {
-                return Err(TileCodecError::InvalidPayload);
-            }
-            let palette_len = usize::from(raw[1]);
-            if palette_len == 0 || palette_len > MAX_INDEXED_PALETTE_LEN {
-                return Err(TileCodecError::InvalidPayload);
-            }
-            let pal_bytes_len = palette_len * 3;
-            let expected_len = 2 + pal_bytes_len + INDEXED_PACKED_PIXELS_BYTES;
-            if raw.len() != expected_len {
-                return Err(TileCodecError::InvalidPayload);
-            }
-            let pal = &raw[2..2 + pal_bytes_len];
-            let packed = &raw[2 + pal_bytes_len..];
-
-            let mut rgb = vec![0u8; TILE_RGB_BYTES];
-            let mut out_off = 0usize;
-            for &byte in packed {
-                let idx0 = usize::from(byte & 0x0F);
-                let idx1 = usize::from(byte >> 4);
-                if idx0 >= palette_len || idx1 >= palette_len {
-                    return Err(TileCodecError::InvalidPayload);
-                }
-                let p0 = idx0 * 3;
-                let p1 = idx1 * 3;
-                rgb[out_off] = pal[p0];
-                rgb[out_off + 1] = pal[p0 + 1];
-                rgb[out_off + 2] = pal[p0 + 2];
-                rgb[out_off + 3] = pal[p1];
-                rgb[out_off + 4] = pal[p1 + 1];
-                rgb[out_off + 5] = pal[p1 + 2];
-                out_off += 6;
-            }
-            Ok(rgb)
-        }
+        INDEXED_SUBMODE_PALETTE16 => decode_indexed_palette16_raw_tile(&raw[1..]),
         _ => Err(TileCodecError::InvalidPayload),
     }
+}
+
+/// Decodes an uncompressed `IndexedPalette16Raw` tile payload
+/// (`[palette_len(1), palette_rgb(len*3), packed_4bit(512)]`) into `32x32` RGB8.
+pub(crate) fn decode_indexed_palette16_raw_tile(payload: &[u8]) -> Result<Vec<u8>, TileCodecError> {
+    let Some(&plen_u8) = payload.first() else {
+        return Err(TileCodecError::InvalidPayload);
+    };
+    let palette_len = usize::from(plen_u8);
+    if palette_len == 0 || palette_len > MAX_INDEXED_PALETTE_LEN {
+        return Err(TileCodecError::InvalidPayload);
+    }
+    let pal_bytes_len = palette_len * 3;
+    let expected_len = 1 + pal_bytes_len + INDEXED_PACKED_PIXELS_BYTES;
+    if payload.len() != expected_len {
+        return Err(TileCodecError::InvalidPayload);
+    }
+    let pal = &payload[1..1 + pal_bytes_len];
+    let packed = &payload[1 + pal_bytes_len..];
+
+    let mut rgb = vec![0u8; TILE_RGB_BYTES];
+    let mut out_off = 0usize;
+    for &byte in packed {
+        let idx0 = usize::from(byte & 0x0F);
+        let idx1 = usize::from(byte >> 4);
+        if idx0 >= palette_len || idx1 >= palette_len {
+            return Err(TileCodecError::InvalidPayload);
+        }
+        let p0 = idx0 * 3;
+        let p1 = idx1 * 3;
+        rgb[out_off] = pal[p0];
+        rgb[out_off + 1] = pal[p0 + 1];
+        rgb[out_off + 2] = pal[p0 + 2];
+        rgb[out_off + 3] = pal[p1];
+        rgb[out_off + 4] = pal[p1 + 1];
+        rgb[out_off + 5] = pal[p1 + 2];
+        out_off += 6;
+    }
+    Ok(rgb)
 }
 
 /// Decodes a raw VP8 keyframe bitstream (without RIFF/WebP header) into `32x32` RGB8.

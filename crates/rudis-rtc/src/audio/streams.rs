@@ -19,8 +19,8 @@ use super::{
 };
 use cpal::traits::DeviceTrait;
 
-/// Base software playout target latency in milliseconds (20 ms).
-const PLAYOUT_TARGET_MS: f32 = 20.0;
+/// Base software playout target latency in milliseconds (15 ms).
+const PLAYOUT_TARGET_MS: f32 = 15.0;
 /// Base software playout maximum queue latency in milliseconds (50 ms).
 const PLAYOUT_MAX_MS: f32 = 50.0;
 /// Extra headroom above the base target when `BufferSize::Default` adapts to a larger OS callback.
@@ -31,7 +31,7 @@ const CAPTURE_DOWNMIX_CHUNK: usize = 128;
 const CAPTURE_RESAMPLE_BUF: usize = 1024;
 
 /// Build a preferred `StreamConfig` for capture/playout, selecting a 10–20 ms `BufferSize`
-/// on Windows WASAPI before converting `SupportedStreamConfig`.
+/// on Windows WASAPI and macOS CoreAudio before converting `SupportedStreamConfig`.
 pub fn preferred_stream_config(
     supported: cpal::SupportedStreamConfig,
 ) -> (StreamConfig, SampleFormat) {
@@ -41,7 +41,7 @@ pub fn preferred_stream_config(
     if config.sample_rate.0 == 0 {
         config.sample_rate = SampleRate(TARGET_SAMPLE_RATE);
     }
-    if cfg!(target_os = "windows") {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
         config.buffer_size = select_cpal_buffer_size(config.sample_rate.0, &supported_buf);
     }
     (config, format)
@@ -57,7 +57,9 @@ where
     match build_and_play(config) {
         Ok(stream) => Ok((stream, config.buffer_size)),
         Err(err) => {
-            if cfg!(target_os = "windows") && matches!(config.buffer_size, BufferSize::Fixed(_)) {
+            if cfg!(any(target_os = "windows", target_os = "macos"))
+                && matches!(config.buffer_size, BufferSize::Fixed(_))
+            {
                 tracing::warn!(
                     "cpal stream open/play failed with {:?} ({err}); retrying once with BufferSize::Default",
                     config.buffer_size
@@ -535,8 +537,9 @@ impl AudioOutputStream {
         #[cfg(target_os = "linux")]
         {
             // PulseAudio holds ~20 ms (`tlength = 1920`, `prebuf = 960`, `minreq = 960`),
-            // so keep the SW ring tight at 20 ms target / 50 ms max.
-            let target_samples = FRAME_SAMPLES_10MS * 2;
+            // so keep the SW ring tight at 15 ms target / 50 ms max.
+            let target_samples =
+                playout_samples_for_ms(TARGET_SAMPLE_RATE, 1, PLAYOUT_TARGET_MS.ceil() as usize);
             let max_samples = FRAME_SAMPLES_10MS * 5;
             let ring = Arc::new(SpscRingI16::with_capacity(max_samples));
             let ring_cb = Arc::clone(&ring);
@@ -960,12 +963,17 @@ mod tests {
 
     #[test]
     fn adaptive_cpal_floor_raises_target_for_large_default_callbacks() {
-        // Fixed buffer always stays at 20 ms / 50 ms regardless of callback observation.
+        // Fixed buffer always stays at 15 ms / 50 ms regardless of callback observation.
         assert_eq!(
             effective_cpal_target_and_max_ms(false, Some(30.0)),
-            (20.0, 50.0)
+            (15.0, 50.0)
         );
-        // Default buffer with small callback stays at 20 ms / 50 ms.
+        // Default buffer with small callback stays at 15 ms / 50 ms.
+        assert_eq!(
+            effective_cpal_target_and_max_ms(true, Some(5.0)),
+            (15.0, 50.0)
+        );
+        // Default buffer with 10 ms callback raises target to 20 ms while max stays 50 ms.
         assert_eq!(
             effective_cpal_target_and_max_ms(true, Some(10.0)),
             (20.0, 50.0)

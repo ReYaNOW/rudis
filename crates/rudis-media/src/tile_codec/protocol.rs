@@ -113,6 +113,10 @@ pub enum TileCodecKind {
     /// Uncompressed 2-color 2-bit AA tile (`[bg_rgb(3), fg_rgb(3), 256B packed 2-bit alphas]`),
     /// designed to be compressed at batch level via [`BATCH_FLAG_ZSTD_BODY`].
     IndexedAa2Bit = 5,
+    /// Uncompressed <=16-color indexed palette tile (`[palette_len(1), palette_rgb(len*3),
+    /// 512B packed 4-bit indices]`), designed to be compressed at batch level via
+    /// [`BATCH_FLAG_ZSTD_BODY`] without per-tile zstd framing overhead.
+    IndexedPalette16Raw = 6,
 }
 
 impl TileCodecKind {
@@ -123,6 +127,7 @@ impl TileCodecKind {
             3 => Ok(Self::SolidFill),
             4 => Ok(Self::IndexedZstd),
             5 => Ok(Self::IndexedAa2Bit),
+            6 => Ok(Self::IndexedPalette16Raw),
             other => Err(TileCodecError::InvalidCodec(other)),
         }
     }

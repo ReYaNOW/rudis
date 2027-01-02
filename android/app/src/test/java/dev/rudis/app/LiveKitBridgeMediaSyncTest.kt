@@ -1116,4 +1116,36 @@ class LiveKitBridgeMediaSyncTest {
         assertEquals(0, reattachCalls)
         assertEquals(0, rollbackCalls)
     }
+
+    // ---- Opt-2A: JavaAudioDeviceModule low-latency audio on Android API 26+ ----
+
+    @Test
+    fun configureJavaAudioDeviceModuleEnablesLowLatencyOnApi26AndAbove() {
+        val hwNsValues = mutableListOf<Boolean>()
+        val lowLatencyValues = mutableListOf<Boolean>()
+
+        configureJavaAudioDeviceModule(
+            sdkInt = 26,
+            setUseHardwareNoiseSuppressor = { hwNsValues.add(it) },
+            setUseLowLatency = { lowLatencyValues.add(it) },
+        )
+
+        assertEquals(listOf(false), hwNsValues)
+        assertEquals(listOf(true), lowLatencyValues)
+    }
+
+    @Test
+    fun configureJavaAudioDeviceModuleSkipsLowLatencyBelowApi26() {
+        val hwNsValues = mutableListOf<Boolean>()
+        val lowLatencyValues = mutableListOf<Boolean>()
+
+        configureJavaAudioDeviceModule(
+            sdkInt = 25,
+            setUseHardwareNoiseSuppressor = { hwNsValues.add(it) },
+            setUseLowLatency = { lowLatencyValues.add(it) },
+        )
+
+        assertEquals(listOf(false), hwNsValues)
+        assertTrue(lowLatencyValues.isEmpty())
+    }
 }

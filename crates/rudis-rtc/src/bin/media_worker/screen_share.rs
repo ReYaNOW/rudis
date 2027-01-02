@@ -130,6 +130,17 @@ pub(super) struct CaptureSessionOutputs {
     pub(super) internal_tx: mpsc::UnboundedSender<ScreenInternalEvent>,
 }
 
+/// Drain `queue` to the newest buffered frame, returning `(latest_frame, skipped_count)`.
+fn pop_latest_frame<T>(queue: &mut DropOldestFrameQueue<T>) -> Option<(T, u64)> {
+    let mut latest = queue.pop()?;
+    let mut skipped = 0_u64;
+    while let Some(newer) = queue.pop() {
+        latest = newer;
+        skipped = skipped.saturating_add(1);
+    }
+    Some((latest, skipped))
+}
+
 impl CaptureSession {
     pub(super) fn start(
         mut session: Box<dyn ScreenCaptureSession>,
@@ -224,8 +235,14 @@ impl CaptureSession {
 
                     let now = Instant::now();
                     if now >= next_pace_at
-                        && let Some(frame) = queue.pop()
+                        && let Some((frame, skipped)) = pop_latest_frame(&mut queue)
                     {
+                        if skipped > 0 {
+                            tracing::trace!(
+                                skipped,
+                                "screen capture queue drained stale buffered frames to latest"
+                            );
+                        }
                         next_pace_at = if now.saturating_duration_since(next_pace_at)
                             > pace_interval.saturating_mul(2)
                         {
@@ -2455,5 +2472,28 @@ mod tests {
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);
         });
+    }
+
+    #[test]
+    fn pop_latest_frame_drains_to_newest_and_counts_skipped() {
+        let mut queue: DropOldestFrameQueue<u32> =
+            DropOldestFrameQueue::new(SCREEN_FRAME_QUEUE_DEPTH);
+        assert_eq!(pop_latest_frame(&mut queue), None);
+
+        assert!(!queue.push(1));
+        assert_eq!(pop_latest_frame(&mut queue), Some((1, 0)));
+        assert!(queue.is_empty());
+
+        assert!(!queue.push(10));
+        assert!(!queue.push(20));
+        assert_eq!(pop_latest_frame(&mut queue), Some((20, 1)));
+        assert!(queue.is_empty());
+
+        assert!(!queue.push(100));
+        assert!(!queue.push(200));
+        assert!(queue.push(300));
+        assert_eq!(queue.dropped_count(), 1);
+        assert_eq!(pop_latest_frame(&mut queue), Some((300, 1)));
+        assert!(queue.is_empty());
     }
 }

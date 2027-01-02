@@ -4,9 +4,10 @@ use uuid::Uuid;
 
 use super::TILE_SIZE;
 use super::codecs::{
-    decode_indexed_aa2bit_tile, decode_indexed_zstd_tile, decode_solid_fill_tile,
-    decode_vp8_tile_raw, encode_best_tile, encode_best_tile_legacy, try_encode_indexed_aa2,
-    try_encode_indexed_aa2bit, try_encode_indexed_palette16, try_encode_solid_fill,
+    decode_indexed_aa2bit_tile, decode_indexed_palette16_raw_tile, decode_indexed_zstd_tile,
+    decode_solid_fill_tile, decode_vp8_tile_raw, encode_best_tile, encode_best_tile_legacy,
+    try_encode_indexed_aa2, try_encode_indexed_aa2bit, try_encode_indexed_palette16,
+    try_encode_indexed_palette16_raw, try_encode_solid_fill,
 };
 use super::decoder::TileDecoder;
 use super::encoder::{TileEncoder, TileSubscriberParams};
@@ -323,9 +324,11 @@ fn indexed_zstd_palette16_roundtrip() {
     assert!(
         matches!(
             best.codec,
-            TileCodecKind::IndexedZstd | TileCodecKind::ZstdRgb
+            TileCodecKind::IndexedPalette16Raw
+                | TileCodecKind::IndexedZstd
+                | TileCodecKind::ZstdRgb
         ),
-        "3-color AA link tile should use IndexedZstd/ZstdRgb, got {:?}",
+        "3-color AA link tile should use IndexedPalette16Raw/IndexedZstd/ZstdRgb, got {:?}",
         best.codec
     );
 }
@@ -481,9 +484,12 @@ fn scroll_shift_1280x720_96px_pixel_correct_and_bandwidth_savings() {
 
     let savings_pct =
         (1.0 - (bytes_with_scroll as f64) / (bytes_without_scroll.max(1) as f64)) * 100.0;
+    // 4 newly exposed bottom rows (160 tiles) + 5 static sidebar cols (95 tiles) = 255/805 dirty
+    // tiles (~68.3% tile reduction); with Opt-1's smaller VP8_QUALITY_SCALE2=26 non-scroll
+    // supertile baseline, total wire savings remain >= 60% (~66.6%).
     assert!(
-        savings_pct >= 70.0,
-        "expected >= 70% scroll bandwidth savings, got {savings_pct:.1}% ({bytes_with_scroll} B vs {bytes_without_scroll} B)"
+        savings_pct >= 60.0,
+        "expected >= 60% scroll bandwidth savings, got {savings_pct:.1}% ({bytes_with_scroll} B vs {bytes_without_scroll} B)"
     );
 
     // Pixel correctness across the entire 1280x720 canvas (all channels within AA2Bit tolerance,
@@ -663,10 +669,10 @@ fn o1_e2_benchmark_text_and_ui_vs_vp8_baseline() {
     let total_tiles = (cols * rows) as usize;
 
     let mut legacy_bytes = 0usize;
-    let mut legacy_counts = [0usize; 6];
+    let mut legacy_counts = [0usize; 7];
     let mut legacy_full_rgba = vec![255u8; (W * H * 4) as usize];
 
-    let mut new_counts = [0usize; 6];
+    let mut new_counts = [0usize; 7];
     let mut new_full_rgba = vec![255u8; (W * H * 4) as usize];
 
     let mut tile_rgb = vec![0u8; TILE_RGB_BYTES];
@@ -770,12 +776,13 @@ fn o1_e2_benchmark_text_and_ui_vs_vp8_baseline() {
         scroll_savings_pct,
     );
     println!(
-        "Codecs: Legacy[ZstdRgb={} Vp8={} raw={}B] | E2v2[Solid={} Aa2Bit={} IdxZstd={} ZstdRgb={} Vp8={}]",
+        "Codecs: Legacy[ZstdRgb={} Vp8={} raw={}B] | E2v2[Solid={} Aa2Bit={} Pal16Raw={} IdxZstd={} ZstdRgb={} Vp8={}]",
         legacy_counts[TileCodecKind::ZstdRgb as usize],
         legacy_counts[TileCodecKind::Vp8Tile as usize],
         legacy_bytes,
         new_counts[TileCodecKind::SolidFill as usize],
         new_counts[TileCodecKind::IndexedAa2Bit as usize],
+        new_counts[TileCodecKind::IndexedPalette16Raw as usize],
         new_counts[TileCodecKind::IndexedZstd as usize],
         new_counts[TileCodecKind::ZstdRgb as usize],
         new_counts[TileCodecKind::Vp8Tile as usize],
@@ -960,6 +967,18 @@ fn simulate_scroll_update(
     h: u32,
     scroll_enabled: bool,
 ) -> (usize, bool, Vec<u8>) {
+    let (bytes, first_dy, canvas) =
+        simulate_scroll_update_with_dy(frame0, frame1, w, h, scroll_enabled);
+    (bytes, first_dy.is_some(), canvas)
+}
+
+fn simulate_scroll_update_with_dy(
+    frame0: &[u8],
+    frame1: &[u8],
+    w: u32,
+    h: u32,
+    scroll_enabled: bool,
+) -> (usize, Option<i16>, Vec<u8>) {
     let mut enc = TileEncoder::new();
     enc.set_scroll_enabled(scroll_enabled);
     let mut dec = TileDecoder::new();
@@ -1001,7 +1020,7 @@ fn simulate_scroll_update(
     // Push scrolled frame1 and measure wire bytes until convergence.
     enc.push_frame_rgba(frame1, w, h, now);
     let mut scroll_wire_bytes = 0usize;
-    let mut saw_scroll_first = false;
+    let mut first_scroll_dy: Option<i16> = None;
     let mut first_pkt_checked = false;
 
     for _ in 0..120 {
@@ -1013,7 +1032,9 @@ fn simulate_scroll_update(
         for (_, pkt) in pkts {
             if !first_pkt_checked {
                 first_pkt_checked = true;
-                saw_scroll_first = pkt.get(2) == Some(&PACKET_TYPE_SCROLL);
+                if pkt.get(2) == Some(&PACKET_TYPE_SCROLL) {
+                    first_scroll_dy = ScrollShift::decode(&pkt).ok().map(|s| s.dy);
+                }
             }
             scroll_wire_bytes += pkt.len();
             dec.on_packet(&pkt, now).expect("decode f1");
@@ -1026,7 +1047,7 @@ fn simulate_scroll_update(
     let canvas = dec
         .rgba_frame()
         .map_or_else(Vec::new, |(rgba, _, _)| rgba.to_vec());
-    (scroll_wire_bytes, saw_scroll_first, canvas)
+    (scroll_wire_bytes, first_scroll_dy, canvas)
 }
 
 fn make_scrollable_document_1280x720(scroll_offset_y: u32) -> Vec<u8> {
@@ -1079,6 +1100,9 @@ fn decode_single_tile_for_bench(codec: TileCodecKind, payload: &[u8]) -> Vec<u8>
         TileCodecKind::SolidFill => decode_solid_fill_tile(payload).expect("solid"),
         TileCodecKind::IndexedZstd => decode_indexed_zstd_tile(payload).expect("indexed"),
         TileCodecKind::IndexedAa2Bit => decode_indexed_aa2bit_tile(payload).expect("aa2bit"),
+        TileCodecKind::IndexedPalette16Raw => {
+            decode_indexed_palette16_raw_tile(payload).expect("pal16raw")
+        }
     }
 }
 
@@ -1592,5 +1616,265 @@ fn prioritized_zstd_batch_has_no_duplicate_tile_entries_after_supertile() {
                 entry.tile_idx
             );
         }
+    }
+}
+
+#[test]
+fn non_multiple_32_scroll_shift_detects_and_saves_bandwidth() {
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    // Case 1: scroll down (content moves up by 48 px -> dy = -48, non-multiple of 32).
+    let f0_down = make_scrollable_document_1280x720(0);
+    let f1_down = make_scrollable_document_1280x720(48);
+    let (bytes_on_down, dy_down, canvas_down) =
+        simulate_scroll_update_with_dy(&f0_down, &f1_down, W, H, true);
+    let (bytes_off_down, _, _) = simulate_scroll_update_with_dy(&f0_down, &f1_down, W, H, false);
+
+    assert_eq!(
+        dy_down,
+        Some(-48),
+        "expected ScrollShift with dy=-48 on 48 px downward scroll"
+    );
+    let savings_down = (1.0 - (bytes_on_down as f64) / (bytes_off_down.max(1) as f64)) * 100.0;
+    assert!(
+        savings_down >= 50.0,
+        "expected >= 50% bandwidth savings for dy=-48, got {savings_down:.1}% ({bytes_on_down} B vs {bytes_off_down} B)"
+    );
+    let psnr_down = psnr_rgba(&f1_down, &canvas_down, W, 0, 0, W, H);
+    assert!(
+        psnr_down >= 38.0,
+        "expected accurate canvas after dy=-48 scroll (PSNR >= 38 dB), got {psnr_down:.2} dB"
+    );
+    assert!(
+        canvas_down
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 0xFF),
+        "all pixels must remain opaque alpha=0xFF after dy=-48 scroll"
+    );
+
+    // Case 2: scroll up (content moves down by 74 px -> dy = +74, non-multiple of 32).
+    let f0_up = make_scrollable_document_1280x720(74);
+    let f1_up = make_scrollable_document_1280x720(0);
+    let (bytes_on_up, dy_up, canvas_up) =
+        simulate_scroll_update_with_dy(&f0_up, &f1_up, W, H, true);
+    let (bytes_off_up, _, _) = simulate_scroll_update_with_dy(&f0_up, &f1_up, W, H, false);
+
+    assert_eq!(
+        dy_up,
+        Some(74),
+        "expected ScrollShift with dy=+74 on 74 px upward scroll"
+    );
+    let savings_up = (1.0 - (bytes_on_up as f64) / (bytes_off_up.max(1) as f64)) * 100.0;
+    assert!(
+        savings_up >= 50.0,
+        "expected >= 50% bandwidth savings for dy=+74, got {savings_up:.1}% ({bytes_on_up} B vs {bytes_off_up} B)"
+    );
+    let psnr_up = psnr_rgba(&f1_up, &canvas_up, W, 0, 0, W, H);
+    assert!(
+        psnr_up >= 38.0,
+        "expected accurate canvas after dy=+74 scroll (PSNR >= 38 dB), got {psnr_up:.2} dB"
+    );
+    assert!(
+        canvas_up.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
+        "all pixels must remain opaque alpha=0xFF after dy=+74 scroll"
+    );
+}
+
+#[test]
+fn indexed_palette16_raw_roundtrip_and_batch_beats_double_zstd() {
+    let tile = make_palette16_ui_tile();
+    let raw_payload =
+        try_encode_indexed_palette16_raw(&tile).expect("Palette16Raw should encode 6-color UI");
+    let decoded = decode_indexed_palette16_raw_tile(&raw_payload).expect("decode Palette16Raw");
+    assert_eq!(
+        decoded, tile,
+        "6-color Palette16Raw tile must roundtrip losslessly"
+    );
+
+    let best = encode_best_tile(&tile, 42, 1).expect("encode_best_tile");
+    assert_eq!(
+        best.codec,
+        TileCodecKind::IndexedPalette16Raw,
+        "6-color UI tile must select IndexedPalette16Raw"
+    );
+
+    // Negative validation cases.
+    assert_eq!(
+        decode_indexed_palette16_raw_tile(&[]),
+        Err(TileCodecError::InvalidPayload)
+    );
+    for bad_plen in [0u8, 17u8] {
+        let mut bad = vec![bad_plen];
+        bad.resize(
+            1 + usize::from(bad_plen) * 3 + INDEXED_PACKED_PIXELS_BYTES,
+            0,
+        );
+        assert_eq!(
+            decode_indexed_palette16_raw_tile(&bad),
+            Err(TileCodecError::InvalidPayload)
+        );
+    }
+    let mut bad_idx = vec![2u8, 10, 20, 30, 200, 210, 220];
+    bad_idx.resize(1 + 6 + INDEXED_PACKED_PIXELS_BYTES, 0);
+    let last = bad_idx.len() - 1;
+    bad_idx[last] = 0x20;
+    assert_eq!(
+        decode_indexed_palette16_raw_tile(&bad_idx),
+        Err(TileCodecError::InvalidPayload)
+    );
+
+    // Pack 8 distinct 6-color UI tiles into a zstd-compressed TileBatch and compare
+    // IndexedPalette16Raw (single batch zstd) vs legacy IndexedZstd (double zstd).
+    // 8 tiles keep both variants comfortably within MAX_TILE_PACKET_BYTES (1200 B).
+    const TILE_COUNT: usize = 8;
+    let mut raw_entries = Vec::with_capacity(TILE_COUNT);
+    let mut zstd_entries = Vec::with_capacity(TILE_COUNT);
+    for i in 0..TILE_COUNT {
+        let mut ui_tile = make_palette16_ui_tile();
+        // Vary a horizontal badge stripe per tile so all 8 tiles are distinct.
+        let badge_y = 10 + (i % 8);
+        let badge_x0 = 4 + (i % 5);
+        for x in badge_x0..(badge_x0 + 12) {
+            let off = (badge_y * 32 + x) * 3;
+            ui_tile[off..off + 3].copy_from_slice(&[245, 160, 80]);
+        }
+        let p_raw = try_encode_indexed_palette16_raw(&ui_tile).expect("encode raw");
+        let p_zstd = try_encode_indexed_palette16(&ui_tile).expect("encode legacy zstd");
+        raw_entries.push(TileEntry {
+            tile_idx: i as u16,
+            tile_ver: 1,
+            codec: TileCodecKind::IndexedPalette16Raw,
+            scale: 1,
+            payload: p_raw,
+        });
+        zstd_entries.push(TileEntry {
+            tile_idx: i as u16,
+            tile_ver: 1,
+            codec: TileCodecKind::IndexedZstd,
+            scale: 1,
+            payload: p_zstd,
+        });
+    }
+
+    let raw_batch = TileBatch {
+        stream_epoch: 1,
+        frame_w: 256,
+        frame_h: 32,
+        tile_size: TILE_SIZE as u8,
+        flags: BATCH_FLAG_ZSTD_BODY,
+        entries: raw_entries,
+    };
+    let zstd_batch = TileBatch {
+        stream_epoch: 1,
+        frame_w: 256,
+        frame_h: 32,
+        tile_size: TILE_SIZE as u8,
+        flags: BATCH_FLAG_ZSTD_BODY,
+        entries: zstd_entries,
+    };
+
+    let wire_raw = raw_batch.encode().expect("encode raw palette16 batch");
+    let wire_double_zstd = zstd_batch
+        .encode()
+        .expect("encode legacy double-zstd batch");
+
+    assert!(
+        wire_raw.len() < wire_double_zstd.len(),
+        "expected IndexedPalette16Raw batch ({} B) < double-zstd IndexedZstd batch ({} B)",
+        wire_raw.len(),
+        wire_double_zstd.len()
+    );
+
+    // Verify full wire decode + canvas blit for IndexedPalette16Raw.
+    let mut dec = TileDecoder::new();
+    assert!(
+        dec.on_packet(&wire_raw, Instant::now())
+            .expect("decode raw palette16 batch")
+    );
+    let (rgba, w, h) = dec.rgba_frame().expect("decoded canvas");
+    assert_eq!((w, h), (256, 32));
+    assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
+}
+
+#[test]
+#[ignore = "exports PNG frames to /tmp/rudis-opt-tiles/ for visual inspection"]
+fn export_opt1_visual_comparison() {
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    let scroll_f0 = make_scrollable_document_1280x720(0);
+    let scroll_f1_48 = make_scrollable_document_1280x720(48);
+    let scroll_f0_74 = make_scrollable_document_1280x720(74);
+
+    let (bytes_48_on, dy_48, canvas_48) =
+        simulate_scroll_update_with_dy(&scroll_f0, &scroll_f1_48, W, H, true);
+    let (bytes_48_off, _, _) =
+        simulate_scroll_update_with_dy(&scroll_f0, &scroll_f1_48, W, H, false);
+    let psnr_48 = psnr_rgba(&scroll_f1_48, &canvas_48, W, 0, 0, W, H);
+    let sav_48 = (1.0 - (bytes_48_on as f64) / (bytes_48_off.max(1) as f64)) * 100.0;
+
+    let (bytes_74_on, dy_74, canvas_74) =
+        simulate_scroll_update_with_dy(&scroll_f0_74, &scroll_f0, W, H, true);
+    let (bytes_74_off, _, _) =
+        simulate_scroll_update_with_dy(&scroll_f0_74, &scroll_f0, W, H, false);
+    let psnr_74 = psnr_rgba(&scroll_f0, &canvas_74, W, 0, 0, W, H);
+    let sav_74 = (1.0 - (bytes_74_on as f64) / (bytes_74_off.max(1) as f64)) * 100.0;
+
+    let ui_frame = load_or_synthesize_1280x720();
+    let paced_40k = run_paced_40kbps(&ui_frame, W, H, false);
+    let wire_full = measure_full_frame_wire_bytes(&ui_frame, W, H, false);
+    let psnr_40k_25s = psnr_rgba(&ui_frame, &paced_40k.rgba_25s, W, 0, 0, W, H);
+
+    println!("\n=== Opt-1 Visual Comparison (1280x720) ===");
+    println!(
+        "Scroll dy={dy_48:?}: {bytes_48_on} B vs {bytes_48_off} B (-{sav_48:.1}%), PSNR={psnr_48:.2} dB"
+    );
+    println!(
+        "Scroll dy={dy_74:?}: {bytes_74_on} B vs {bytes_74_off} B (-{sav_74:.1}%), PSNR={psnr_74:.2} dB"
+    );
+    println!(
+        "Paced 40 kbps UI: full_wire={wire_full} B, 1.0s={:.1}%, 2.5s={:.1}%, PSNR@2.5s={psnr_40k_25s:.2} dB",
+        paced_40k.pct_1s, paced_40k.pct_25s
+    );
+
+    #[cfg(feature = "raster")]
+    {
+        let out_dir = std::path::Path::new("/tmp/rudis-opt-tiles");
+        std::fs::create_dir_all(out_dir).expect("create /tmp/rudis-opt-tiles");
+        save_rgba_png(out_dir.join("scroll-before-0px.png"), &scroll_f0, W, H);
+        save_rgba_png(
+            out_dir.join("scroll-after-48px-ref.png"),
+            &scroll_f1_48,
+            W,
+            H,
+        );
+        save_rgba_png(
+            out_dir.join("scroll-after-48px-decoded.png"),
+            &canvas_48,
+            W,
+            H,
+        );
+        save_rgba_png(
+            out_dir.join("scroll-after-74px-decoded.png"),
+            &canvas_74,
+            W,
+            H,
+        );
+        save_rgba_png(
+            out_dir.join("paced-40kbps-1s.png"),
+            &paced_40k.rgba_1s,
+            W,
+            H,
+        );
+        save_rgba_png(
+            out_dir.join("paced-40kbps-2.5s.png"),
+            &paced_40k.rgba_25s,
+            W,
+            H,
+        );
+        println!("Exported PNGs to {}", out_dir.display());
     }
 }

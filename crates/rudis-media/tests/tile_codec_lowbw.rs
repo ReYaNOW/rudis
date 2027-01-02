@@ -1007,14 +1007,14 @@ fn tile_codec_supertile_budget_miss_does_not_mutate_tile_versions() {
     }
     enc.push_frame_rgba(&frame1, 64, 64, t);
 
-    // Poll with just 15 ms refill (+37.5 B -> ~50-65 B total): enough to enter
+    // Poll with just 8 ms refill (+20 B -> ~35-40 B total): enough to enter
     // build_batch_for_subscriber (>= 29 B threshold), but smaller than the encoded
-    // noisy supertile entry.
-    t += Duration::from_millis(15);
+    // noisy supertile entry even at VP8 Q=26.
+    t += Duration::from_millis(8);
     let pkts = enc.poll_outgoing_packets(false, t);
     assert!(
         pkts.is_empty(),
-        "supertile must not fit in ~60 B budget window"
+        "supertile must not fit in ~35-40 B budget window"
     );
 
     // Push frame 2 identical to frame 1 -> dirty_count == 0 -> supertile_active = false.

@@ -64,8 +64,7 @@ use rudis_rtc::stats::{
 };
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
-    MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, open_camera_720p, rgb24_to_i420,
-    rgb24_to_premul_rgba,
+    MAX_FRAME_QUEUE_DEPTH, generate_synthetic_rgb24_frame, open_camera_720p, rgb24_to_premul_rgba,
 };
 
 use self::audio_io::{
@@ -101,7 +100,7 @@ const SYNTHETIC_CAMERA_HEIGHT: u32 = 240;
 const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
-const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 3;
+const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 2;
 const MIC_NORMAL_MAX_BITRATE: u64 = 64_000;
 const MIC_SURVIVAL_MAX_BITRATE: u64 = 12_000;
 const CAMERA_SURVIVAL_WIDTH: u32 = 320;
@@ -1741,11 +1740,76 @@ async fn pump_remote_video_stream(
 }
 
 struct CameraScratch {
-    y_buf: Vec<u8>,
-    u_buf: Vec<u8>,
-    v_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
     scaled_rgb: Vec<u8>,
+}
+
+fn rgb24_to_i420_into_buffer(rgb: &[u8], width: u32, height: u32) -> Option<I420Buffer> {
+    let rgba_len = rudis_rtc::video::checked_rgba_len(width, height)?;
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected_rgb = (rgba_len / 4).checked_mul(3)?;
+    let src = rgb.get(..expected_rgb)?;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+
+    let mut i420 = I420Buffer::new(width, height);
+    let (stride_y, stride_u, stride_v) = i420.strides();
+    let sy = usize::try_from(stride_y).ok()?;
+    let su = usize::try_from(stride_u).ok()?;
+    let sv = usize::try_from(stride_v).ok()?;
+    if sy < w || su < cw || sv < cw {
+        return None;
+    }
+    let y_req = sy.checked_mul(h)?;
+    let u_req = su.checked_mul(ch)?;
+    let v_req = sv.checked_mul(ch)?;
+
+    let (dst_y, dst_u, dst_v) = i420.data_mut();
+    if dst_y.len() < y_req || dst_u.len() < u_req || dst_v.len() < v_req {
+        return None;
+    }
+
+    for row in 0..h {
+        let src_row = row * w;
+        let dst_row = row * sy;
+        for col in 0..w {
+            let p = (src_row + col) * 3;
+            let r = i32::from(src[p]);
+            let g = i32::from(src[p + 1]);
+            let b = i32::from(src[p + 2]);
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            dst_y[dst_row + col] = y.clamp(0, 255) as u8;
+        }
+    }
+
+    for crow in 0..ch {
+        let r0 = crow * 2;
+        let r1 = (r0 + 1).min(h - 1);
+        let u_row = crow * su;
+        let v_row = crow * sv;
+        for ccol in 0..cw {
+            let c0 = ccol * 2;
+            let c1 = (c0 + 1).min(w - 1);
+            let coords = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)];
+            let (mut r_sum, mut g_sum, mut b_sum) = (0_i32, 0_i32, 0_i32);
+            for (r, c) in coords {
+                let p = (r * w + c) * 3;
+                r_sum += i32::from(src[p]);
+                g_sum += i32::from(src[p + 1]);
+                b_sum += i32::from(src[p + 2]);
+            }
+            let r = r_sum / 4;
+            let g = g_sum / 4;
+            let b = b_sum / 4;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            dst_u[u_row + ccol] = u.clamp(0, 255) as u8;
+            dst_v[v_row + ccol] = v.clamp(0, 255) as u8;
+        }
+    }
+
+    Some(i420)
 }
 
 fn downscale_rgb24_fit(
@@ -1795,22 +1859,7 @@ fn publish_rgb24_frame(
     shm_writer: &Arc<Mutex<ShmVideoRing>>,
     scratch: &mut CameraScratch,
 ) {
-    if rgb24_to_i420(
-        raw,
-        width,
-        height,
-        &mut scratch.y_buf,
-        &mut scratch.u_buf,
-        &mut scratch.v_buf,
-    ) {
-        let mut i420 = I420Buffer::new(width, height);
-        let (dy, du, dv) = i420.data_mut();
-        let y_copy = dy.len().min(scratch.y_buf.len());
-        let u_copy = du.len().min(scratch.u_buf.len());
-        let v_copy = dv.len().min(scratch.v_buf.len());
-        dy[..y_copy].copy_from_slice(&scratch.y_buf[..y_copy]);
-        du[..u_copy].copy_from_slice(&scratch.u_buf[..u_copy]);
-        dv[..v_copy].copy_from_slice(&scratch.v_buf[..v_copy]);
+    if let Some(i420) = rgb24_to_i420_into_buffer(raw, width, height) {
         let vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
         let _ = source.capture_frame(&vf);
     }
@@ -1857,9 +1906,6 @@ async fn start_camera_publisher(
         .name("rudis-worker-camera".to_string())
         .spawn(move || {
             let mut scratch = CameraScratch {
-                y_buf: Vec::new(),
-                u_buf: Vec::new(),
-                v_buf: Vec::new(),
                 rgba_buf: Vec::new(),
                 scaled_rgb: Vec::new(),
             };
@@ -2531,5 +2577,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn rgb24_to_i420_into_buffer_matches_reference_for_even_and_odd_dims() {
+        for (w, h) in [(8_u32, 6_u32), (5_u32, 3_u32)] {
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for i in 0..(w * h) {
+                rgb.push(((i * 37) % 256) as u8);
+                rgb.push(((i * 73 + 11) % 256) as u8);
+                rgb.push(((i * 19 + 127) % 256) as u8);
+            }
+            let mut ref_y = Vec::new();
+            let mut ref_u = Vec::new();
+            let mut ref_v = Vec::new();
+            assert!(rudis_rtc::video::rgb24_to_i420(
+                &rgb, w, h, &mut ref_y, &mut ref_u, &mut ref_v
+            ));
+
+            let buf = rgb24_to_i420_into_buffer(&rgb, w, h)
+                .expect("valid rgb24 frame must convert directly into I420Buffer");
+            let (sy, su, sv) = buf.strides();
+            let (y, u, v) = buf.data();
+            let wu = w as usize;
+            let hu = h as usize;
+            let cw = wu.div_ceil(2);
+            let ch = hu.div_ceil(2);
+            for row in 0..hu {
+                assert_eq!(
+                    &y[row * sy as usize..row * sy as usize + wu],
+                    &ref_y[row * wu..(row + 1) * wu]
+                );
+            }
+            for row in 0..ch {
+                assert_eq!(
+                    &u[row * su as usize..row * su as usize + cw],
+                    &ref_u[row * cw..(row + 1) * cw]
+                );
+                assert_eq!(
+                    &v[row * sv as usize..row * sv as usize + cw],
+                    &ref_v[row * cw..(row + 1) * cw]
+                );
+            }
+        }
+        assert!(rgb24_to_i420_into_buffer(&[], 0, 4).is_none());
+        assert!(rgb24_to_i420_into_buffer(&[0_u8; 6], 4, 4).is_none());
     }
 }

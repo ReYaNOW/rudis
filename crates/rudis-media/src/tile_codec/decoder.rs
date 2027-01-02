@@ -1,16 +1,16 @@
 //! `TileDecoder`: maintains an opaque `RGBA8` (`alpha = 0xFF`) reference canvas,
-//! decodes `ZstdRgb`, `Vp8Tile`, `SolidFill`, `IndexedZstd`, and `IndexedAa2Bit`
-//! payloads, applies `ScrollShift` (`0x03`) vertical canvas shifts, bilinear 2x
-//! upscaling for `scale = 2` supertiles with `is_full_res` tracking, clips edge
-//! tiles cleanly (e.g. the 16 px bottom row of 1280x720), and generates batched
-//! `TileAck` + 3s keepalive packets.
+//! decodes `ZstdRgb`, `Vp8Tile`, `SolidFill`, `IndexedZstd`, `IndexedAa2Bit`,
+//! and `IndexedPalette16Raw` payloads, applies `ScrollShift` (`0x03`) vertical
+//! canvas shifts, bilinear 2x upscaling for `scale = 2` supertiles with
+//! `is_full_res` tracking, clips edge tiles cleanly (e.g. the 16 px bottom row
+//! of 1280x720), and generates batched `TileAck` + 3s keepalive packets.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::codecs::{
-    decode_indexed_aa2bit_tile, decode_indexed_zstd_tile, decode_solid_fill_tile,
-    decode_vp8_tile_raw,
+    decode_indexed_aa2bit_tile, decode_indexed_palette16_raw_tile, decode_indexed_zstd_tile,
+    decode_solid_fill_tile, decode_vp8_tile_raw,
 };
 use super::protocol::{
     ACK_FLAG_HAS_SCROLL_SEQ, ACK_SCROLL_SEQ_MASK, MAX_ACK_ENTRIES_PER_PACKET, PACKET_TYPE_BATCH,
@@ -170,6 +170,9 @@ impl TileDecoder {
                 TileCodecKind::SolidFill => decode_solid_fill_tile(&entry.payload)?,
                 TileCodecKind::IndexedZstd => decode_indexed_zstd_tile(&entry.payload)?,
                 TileCodecKind::IndexedAa2Bit => decode_indexed_aa2bit_tile(&entry.payload)?,
+                TileCodecKind::IndexedPalette16Raw => {
+                    decode_indexed_palette16_raw_tile(&entry.payload)?
+                }
             };
             decoded_tiles.push(rgb);
         }

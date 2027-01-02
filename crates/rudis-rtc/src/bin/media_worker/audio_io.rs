@@ -1953,7 +1953,7 @@ mod tests {
         assert_eq!(NATIVE_AUDIO_SOURCE_QUEUE_MS, 0);
         assert_eq!(crate::TARGET_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS);
         assert_eq!(MAX_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS * 4);
-        assert_eq!(crate::NATIVE_AUDIO_STREAM_QUEUE_FRAMES, 3);
+        assert_eq!(crate::NATIVE_AUDIO_STREAM_QUEUE_FRAMES, 2);
         assert_eq!(TARGET_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 2);
         assert_eq!(MAX_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 5);
         let rt = tokio::runtime::Builder::new_current_thread()

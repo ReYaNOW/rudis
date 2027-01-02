@@ -16,7 +16,7 @@ use super::codecs::{EncodedTile, encode_best_tile};
 use super::frame_ops::{
     analyze_tile_rgb, center_weight, copy_tile_rgb, detect_vertical_scroll, downscale_rgba_to_rgb,
     extract_supertile_rgb_64x64_to_32x32, extract_tile_rgb_32x32, is_row_invalidated_by_scroll,
-    scroll_source_tile_row, tile_differs_rgb,
+    scroll_source_tile_rows, tile_differs_rgb,
 };
 use super::protocol::{
     ACK_FLAG_HAS_SCROLL_SEQ, ACK_SCROLL_SEQ_MASK, BATCH_ENTRY_HEADER_LEN, BATCH_FLAG_ZSTD_BODY,
@@ -32,7 +32,10 @@ use super::{
 const SUBSCRIBER_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(280);
 const SUPERTILE_DIRTY_PCT: usize = 35;
-const DEFAULT_VP8_QUALITY: u8 = 45;
+#[cfg(test)]
+const LEGACY_VP8_QUALITY: u8 = 45;
+const VP8_QUALITY_SCALE2: u8 = 26;
+const VP8_QUALITY_SCALE1: u8 = 42;
 const DIRTY_DEADBAND_LSB: u8 = 2;
 const AGE_BONUS_PER_SEC: f32 = 40.0;
 const MAX_PENDING_SCROLLS: usize = 8;
@@ -400,7 +403,7 @@ impl TileEncoder {
         downscale_rgba_to_rgb(rgba, w, h, target_w, target_h, &mut self.current_rgb);
 
         if had_prev_frame {
-            let scroll_dy_tiles = if self.is_scroll_enabled() {
+            let scroll_dy_px = if self.is_scroll_enabled() {
                 detect_vertical_scroll(
                     &self.prev_rgb,
                     &self.current_rgb,
@@ -411,7 +414,7 @@ impl TileEncoder {
                 None
             };
 
-            let scroll_overflow = scroll_dy_tiles.is_some()
+            let scroll_overflow = scroll_dy_px.is_some()
                 && self.subscribers.values().any(|sub| {
                     sub.has_sent_in_epoch
                         && (sub.pending_scrolls.len() >= MAX_PENDING_SCROLLS
@@ -422,8 +425,8 @@ impl TileEncoder {
                 self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
                 self.sync_full_prev_and_metrics(now);
             } else {
-                if let Some(dy_tiles) = scroll_dy_tiles {
-                    self.apply_scroll_shift(dy_tiles);
+                if let Some(dy_px) = scroll_dy_px {
+                    self.apply_scroll_shift(dy_px);
                 }
 
                 let deadband = if self.use_legacy_mode() {
@@ -436,7 +439,7 @@ impl TileEncoder {
                 let mut version_rollover = false;
                 for ty in 0..self.rows {
                     let row_forced_dirty =
-                        is_row_invalidated_by_scroll(ty, self.frame_h, scroll_dy_tiles);
+                        is_row_invalidated_by_scroll(ty, self.frame_h, scroll_dy_px);
                     for tx in 0..self.cols {
                         let idx = (ty * self.cols + tx) as usize;
                         let differs = row_forced_dirty
@@ -602,8 +605,7 @@ impl TileEncoder {
         outgoing
     }
 
-    fn apply_scroll_shift(&mut self, dy_tiles: i16) {
-        let dy_px = dy_tiles.saturating_mul(TILE_SIZE as i16);
+    fn apply_scroll_shift(&mut self, dy_px: i16) {
         let abs_dy = u32::from(dy_px.unsigned_abs());
         if abs_dy == 0 || abs_dy >= self.frame_h {
             return;
@@ -621,29 +623,55 @@ impl TileEncoder {
             }
         }
 
-        let shift_tiles = (abs_dy / TILE_SIZE) as usize;
         let cols = self.cols as usize;
         let rows = self.rows as usize;
-        let valid_y_end = self.frame_h.saturating_sub(abs_dy);
 
         let tile_count = self.tile_versions.len();
+        let old_versions = self.tile_versions.clone();
         let mut new_versions = self.tile_versions.clone();
         let mut new_solid = vec![false; tile_count];
         let mut new_energy = vec![0.0f32; tile_count];
         let mut new_dirty_at = vec![None; tile_count];
 
         for dst_ty in 0..rows {
-            if let Some(src_ty) =
-                scroll_source_tile_row(dst_ty, rows, self.frame_h, dy_px, shift_tiles, valid_y_end)
+            if let Some((src_first, src_last)) =
+                scroll_source_tile_rows(dst_ty, rows, self.frame_h, dy_px)
             {
                 let d0 = dst_ty.saturating_mul(cols);
-                let s0 = src_ty.saturating_mul(cols);
-                if d0 + cols <= tile_count && s0 + cols <= tile_count {
-                    new_versions[d0..d0 + cols].copy_from_slice(&self.tile_versions[s0..s0 + cols]);
-                    new_solid[d0..d0 + cols].copy_from_slice(&self.tile_is_solid[s0..s0 + cols]);
-                    new_energy[d0..d0 + cols]
-                        .copy_from_slice(&self.tile_edge_energy[s0..s0 + cols]);
-                    new_dirty_at[d0..d0 + cols].copy_from_slice(&self.tile_dirty_at[s0..s0 + cols]);
+                if src_first == src_last {
+                    let s0 = src_first.saturating_mul(cols);
+                    if d0 + cols <= tile_count && s0 + cols <= tile_count {
+                        new_versions[d0..d0 + cols].copy_from_slice(&old_versions[s0..s0 + cols]);
+                        new_solid[d0..d0 + cols]
+                            .copy_from_slice(&self.tile_is_solid[s0..s0 + cols]);
+                        new_energy[d0..d0 + cols]
+                            .copy_from_slice(&self.tile_edge_energy[s0..s0 + cols]);
+                        new_dirty_at[d0..d0 + cols]
+                            .copy_from_slice(&self.tile_dirty_at[s0..s0 + cols]);
+                    }
+                } else {
+                    let sa0 = src_first.saturating_mul(cols);
+                    let sb0 = src_last.saturating_mul(cols);
+                    if d0 + cols <= tile_count && sb0 + cols <= tile_count {
+                        for tx in 0..cols {
+                            let d = d0 + tx;
+                            let sa = sa0 + tx;
+                            let sb = sb0 + tx;
+                            let va = old_versions[sa];
+                            let vb = old_versions[sb];
+                            new_versions[d] = if seq_gt(va, vb) { va } else { vb };
+                            new_solid[d] = false;
+                            new_energy[d] =
+                                self.tile_edge_energy[sa].max(self.tile_edge_energy[sb]);
+                            new_dirty_at[d] = match (self.tile_dirty_at[sa], self.tile_dirty_at[sb])
+                            {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -657,18 +685,41 @@ impl TileEncoder {
         for sub in self.subscribers.values_mut() {
             let mut new_tiles = vec![SubscriberTileState::default(); tile_count];
             for dst_ty in 0..rows {
-                if let Some(src_ty) = scroll_source_tile_row(
-                    dst_ty,
-                    rows,
-                    self.frame_h,
-                    dy_px,
-                    shift_tiles,
-                    valid_y_end,
-                ) {
+                if let Some((src_first, src_last)) =
+                    scroll_source_tile_rows(dst_ty, rows, self.frame_h, dy_px)
+                {
                     let d0 = dst_ty.saturating_mul(cols);
-                    let s0 = src_ty.saturating_mul(cols);
-                    if d0 + cols <= tile_count && s0 + cols <= sub.tiles.len() {
-                        new_tiles[d0..d0 + cols].copy_from_slice(&sub.tiles[s0..s0 + cols]);
+                    if src_first == src_last {
+                        let s0 = src_first.saturating_mul(cols);
+                        if d0 + cols <= tile_count && s0 + cols <= sub.tiles.len() {
+                            new_tiles[d0..d0 + cols].copy_from_slice(&sub.tiles[s0..s0 + cols]);
+                        }
+                    } else {
+                        let sa0 = src_first.saturating_mul(cols);
+                        let sb0 = src_last.saturating_mul(cols);
+                        if d0 + cols <= tile_count && sb0 + cols <= sub.tiles.len() {
+                            for tx in 0..cols {
+                                let d = d0 + tx;
+                                let sa = sa0 + tx;
+                                let sb = sb0 + tx;
+                                let st_a = sub.tiles[sa];
+                                let st_b = sub.tiles[sb];
+                                let a_ok =
+                                    st_a.has_acked && !seq_gt(old_versions[sa], st_a.acked_ver);
+                                let b_ok =
+                                    st_b.has_acked && !seq_gt(old_versions[sb], st_b.acked_ver);
+                                if a_ok && b_ok {
+                                    new_tiles[d] = SubscriberTileState {
+                                        has_acked: true,
+                                        acked_ver: self.tile_versions[d],
+                                        acked_full_res: st_a.acked_full_res && st_b.acked_full_res,
+                                        last_sent_ver: 0,
+                                        last_sent_scale: 0,
+                                        last_sent_at: None,
+                                    };
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -743,8 +794,7 @@ impl TileEncoder {
             .map_or(0, |s| s.cursor_idx % total_blocks.max(1));
 
         let mut entries = Vec::new();
-        let mut raw_body = Vec::new();
-        let mut last_compressed: Option<Vec<u8>> = None;
+        let mut pack = BatchPackState::new();
         let use_zstd = !self.use_legacy_mode();
 
         let mut visited = 0usize;
@@ -773,13 +823,7 @@ impl TileEncoder {
                 payload: encoded.payload,
             };
 
-            let fits = try_append_to_batch_body(
-                &mut raw_body,
-                &candidate,
-                budget_limit,
-                use_zstd,
-                &mut last_compressed,
-            );
+            let fits = pack.try_append(&candidate, budget_limit, use_zstd);
             if !fits {
                 if entries.is_empty() {
                     return None;
@@ -831,14 +875,7 @@ impl TileEncoder {
             }
         }
 
-        self.finalize_batch_wire(
-            sub_id,
-            entries.len(),
-            &raw_body,
-            last_compressed,
-            budget_limit,
-            use_zstd,
-        )
+        self.finalize_batch_wire(sub_id, entries.len(), pack, budget_limit, use_zstd)
     }
 
     fn build_legacy_scale1_batch(
@@ -967,8 +1004,7 @@ impl TileEncoder {
         }
 
         let mut entries = Vec::new();
-        let mut raw_body = Vec::new();
-        let mut last_compressed: Option<Vec<u8>> = None;
+        let mut pack = BatchPackState::new();
         let mut consecutive_misses = 0usize;
 
         for idx in ordered_candidates {
@@ -987,22 +1023,13 @@ impl TileEncoder {
                 payload: encoded.payload,
             };
 
-            let fits = try_append_to_batch_body(
-                &mut raw_body,
-                &candidate,
-                budget_limit,
-                true,
-                &mut last_compressed,
-            );
+            let fits = pack.try_append(&candidate, budget_limit, true);
             if !fits {
                 if entries.is_empty() {
                     return None;
                 }
                 consecutive_misses += 1;
-                let current_wire = last_compressed
-                    .as_ref()
-                    .map_or(raw_body.len(), Vec::len)
-                    .saturating_add(BATCH_HEADER_LEN);
+                let current_wire = pack.estimated_wire_len();
                 if consecutive_misses >= 2 || budget_limit.saturating_sub(current_wire) < 48 {
                     break;
                 }
@@ -1020,22 +1047,14 @@ impl TileEncoder {
             }
         }
 
-        self.finalize_batch_wire(
-            sub_id,
-            entries.len(),
-            &raw_body,
-            last_compressed,
-            budget_limit,
-            true,
-        )
+        self.finalize_batch_wire(sub_id, entries.len(), pack, budget_limit, true)
     }
 
     fn finalize_batch_wire(
         &self,
         sub_id: Uuid,
         entry_count: usize,
-        raw_body: &[u8],
-        last_compressed: Option<Vec<u8>>,
+        pack: BatchPackState,
         budget_limit: usize,
         use_zstd: bool,
     ) -> Option<Vec<u8>> {
@@ -1048,9 +1067,13 @@ impl TileEncoder {
         });
 
         if use_zstd {
-            let compressed = last_compressed.or_else(|| zstd::bulk::compress(raw_body, 3).ok());
+            let compressed = if pack.last_compressed_raw_len == pack.raw_body.len() {
+                pack.last_compressed
+            } else {
+                zstd::bulk::compress(&pack.raw_body, 3).ok()
+            };
             if let Some(comp) = compressed
-                && comp.len() < raw_body.len()
+                && comp.len() < pack.raw_body.len()
                 && BATCH_HEADER_LEN + comp.len() <= budget_limit
             {
                 let mut out = Vec::with_capacity(BATCH_HEADER_LEN + comp.len());
@@ -1068,8 +1091,8 @@ impl TileEncoder {
             }
         }
 
-        if BATCH_HEADER_LEN + raw_body.len() <= budget_limit {
-            let mut out = Vec::with_capacity(BATCH_HEADER_LEN + raw_body.len());
+        if BATCH_HEADER_LEN + pack.raw_body.len() <= budget_limit {
+            let mut out = Vec::with_capacity(BATCH_HEADER_LEN + pack.raw_body.len());
             write_batch_header(
                 &mut out,
                 self.stream_epoch,
@@ -1079,7 +1102,7 @@ impl TileEncoder {
                 scroll_flags,
                 entry_count as u8,
             );
-            out.extend_from_slice(raw_body);
+            out.extend_from_slice(&pack.raw_body);
             return Some(out);
         }
 
@@ -1192,14 +1215,19 @@ impl TileEncoder {
             );
         }
 
+        let quality = if scale == 2 {
+            VP8_QUALITY_SCALE2
+        } else {
+            VP8_QUALITY_SCALE1
+        };
         #[cfg(test)]
         let encoded = if self.legacy_codecs_only {
-            encode_best_tile_legacy(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY)?
+            encode_best_tile_legacy(&self.scratch_tile_rgb, LEGACY_VP8_QUALITY)?
         } else {
-            encode_best_tile(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY, scale)?
+            encode_best_tile(&self.scratch_tile_rgb, quality, scale)?
         };
         #[cfg(not(test))]
-        let encoded = encode_best_tile(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY, scale)?;
+        let encoded = encode_best_tile(&self.scratch_tile_rgb, quality, scale)?;
         self.encoded_cache.insert(key, encoded.clone());
         Ok(encoded)
     }
@@ -1290,41 +1318,88 @@ impl TileEncoder {
     }
 }
 
-/// Tentatively appends `entry` to `raw_body`, checking whether the resulting batch fits within
-/// `budget_limit` either uncompressed or compressed as one zstd frame (`BATCH_FLAG_ZSTD_BODY`).
-fn try_append_to_batch_body(
-    raw_body: &mut Vec<u8>,
-    entry: &TileEntry,
-    budget_limit: usize,
-    use_zstd: bool,
-    last_compressed: &mut Option<Vec<u8>>,
-) -> bool {
-    let entry_len = BATCH_ENTRY_HEADER_LEN + entry.payload.len();
-    let max_raw = if use_zstd {
-        MAX_BATCH_DECOMPRESSED_BYTES
-    } else {
-        budget_limit.saturating_sub(BATCH_HEADER_LEN)
-    };
-    if raw_body.len().saturating_add(entry_len) > max_raw {
-        return false;
+struct BatchPackState {
+    raw_body: Vec<u8>,
+    last_compressed: Option<Vec<u8>>,
+    last_compressed_raw_len: usize,
+}
+
+impl BatchPackState {
+    fn new() -> Self {
+        Self {
+            raw_body: Vec::new(),
+            last_compressed: None,
+            last_compressed_raw_len: 0,
+        }
     }
 
-    let prev_len = raw_body.len();
-    append_batch_entry(raw_body, entry);
-
-    if BATCH_HEADER_LEN + raw_body.len() <= budget_limit {
-        *last_compressed = None;
-        return true;
+    fn estimated_wire_len(&self) -> usize {
+        let body_est = match &self.last_compressed {
+            Some(comp) => comp.len().saturating_add(
+                self.raw_body
+                    .len()
+                    .saturating_sub(self.last_compressed_raw_len),
+            ),
+            None => self.raw_body.len(),
+        };
+        BATCH_HEADER_LEN.saturating_add(body_est)
     }
 
-    if use_zstd
-        && let Ok(comp) = zstd::bulk::compress(raw_body, 3)
-        && BATCH_HEADER_LEN + comp.len() <= budget_limit
-    {
-        *last_compressed = Some(comp);
-        return true;
-    }
+    /// Tentatively appends `entry` to `raw_body`, checking whether the resulting batch fits
+    /// within `budget_limit` either uncompressed or compressed as one zstd frame
+    /// (`BATCH_FLAG_ZSTD_BODY`). Avoids O(N^2) per-tile recompression by deferring
+    /// `zstd::bulk::compress` while uncompressed or guaranteed within the remaining
+    /// compressed headroom.
+    fn try_append(&mut self, entry: &TileEntry, budget_limit: usize, use_zstd: bool) -> bool {
+        const ZSTD_HEADROOM_MARGIN: usize = 64;
+        let entry_len = BATCH_ENTRY_HEADER_LEN + entry.payload.len();
+        let max_raw = if use_zstd {
+            MAX_BATCH_DECOMPRESSED_BYTES
+        } else {
+            budget_limit.saturating_sub(BATCH_HEADER_LEN)
+        };
+        if self.raw_body.len().saturating_add(entry_len) > max_raw {
+            return false;
+        }
 
-    raw_body.truncate(prev_len);
-    false
+        let prev_len = self.raw_body.len();
+        append_batch_entry(&mut self.raw_body, entry);
+
+        if BATCH_HEADER_LEN + self.raw_body.len() <= budget_limit {
+            self.last_compressed = None;
+            self.last_compressed_raw_len = 0;
+            return true;
+        }
+
+        if !use_zstd {
+            self.raw_body.truncate(prev_len);
+            return false;
+        }
+
+        if let Some(ref comp) = self.last_compressed {
+            let delta_raw = self
+                .raw_body
+                .len()
+                .saturating_sub(self.last_compressed_raw_len);
+            if BATCH_HEADER_LEN
+                .saturating_add(comp.len())
+                .saturating_add(delta_raw)
+                .saturating_add(ZSTD_HEADROOM_MARGIN)
+                <= budget_limit
+            {
+                return true;
+            }
+        }
+
+        if let Ok(comp) = zstd::bulk::compress(&self.raw_body, 3)
+            && BATCH_HEADER_LEN + comp.len() <= budget_limit
+        {
+            self.last_compressed_raw_len = self.raw_body.len();
+            self.last_compressed = Some(comp);
+            return true;
+        }
+
+        self.raw_body.truncate(prev_len);
+        false
+    }
 }
