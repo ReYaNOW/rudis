@@ -140,6 +140,21 @@ impl ScreenStack {
         self.overlays.retain(|o| !o.kind.is_interactive());
     }
 
+    /// Retains only screens matching `predicate`, deduplicating adjacent screens
+    /// and falling back to `fallback` if the stack would become empty.
+    /// Does not modify overlays.
+    pub fn retain_screens(
+        &mut self,
+        mut predicate: impl FnMut(ScreenId) -> bool,
+        fallback: ScreenId,
+    ) {
+        self.screens.retain(|&s| predicate(s));
+        self.screens.dedup();
+        if self.screens.is_empty() {
+            self.screens.push(fallback);
+        }
+    }
+
     pub fn push_overlay(&mut self, kind: OverlayKind) -> u64 {
         let id = self.next_overlay_id;
         self.next_overlay_id = self.next_overlay_id.saturating_add(1);
@@ -323,5 +338,35 @@ mod tests {
 
         // Next Back at root signals ExitApp.
         assert_eq!(stack.on_back(), BackResult::ExitApp);
+    }
+
+    #[test]
+    fn test_retain_screens_preserves_overlays_dedups_and_falls_back() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let mut stack = ScreenStack::new(ScreenId::Chats);
+        stack.push_screen(ScreenId::Chat(chat_a));
+        stack.push_screen(ScreenId::Call);
+        stack.push_screen(ScreenId::Chat(chat_b));
+        stack.open_bottom_sheet(BottomSheetKind::CallMore, 1_000_000);
+
+        stack.retain_screens(|s| s != ScreenId::Chat(chat_a), ScreenId::Chats);
+        assert_eq!(
+            stack.screens(),
+            &[ScreenId::Chats, ScreenId::Call, ScreenId::Chat(chat_b)]
+        );
+        assert!(stack.has_interactive_overlay());
+
+        // Removing all screens falls back to the requested root while keeping overlays.
+        stack.retain_screens(|_| false, ScreenId::Chats);
+        assert_eq!(stack.screens(), &[ScreenId::Chats]);
+        assert!(stack.has_interactive_overlay());
+
+        // Deduplicates adjacent screens after pruning an intermediate screen.
+        let mut dup_stack = ScreenStack::new(ScreenId::Chats);
+        dup_stack.push_screen(ScreenId::Chat(chat_a));
+        dup_stack.push_screen(ScreenId::Chats);
+        dup_stack.retain_screens(|s| s != ScreenId::Chat(chat_a), ScreenId::Chats);
+        assert_eq!(dup_stack.screens(), &[ScreenId::Chats]);
     }
 }

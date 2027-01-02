@@ -245,9 +245,9 @@ impl MobileUi {
     /// Replaces the root screen on the stack and cleans up active chat state
     /// if leaving a `Chat` screen.
     pub fn replace_root(&mut self, root: ScreenId) {
-        self.sync_chat_lifecycle();
+        self.sync_active_chat();
         self.stack.replace_root(root);
-        self.sync_chat_lifecycle();
+        self.sync_active_chat();
     }
 
     #[must_use]
@@ -578,9 +578,11 @@ impl MobileUi {
         self.scroller.set_scale(scale);
         self.icons.set_scale(scale);
 
-        self.sync_auth_root(ctx.snapshot.auth_phase, ctx.avatars);
-        self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
-        self.sync_chat_lifecycle();
+        ctx.list
+            .begin(ctx.viewport_px.0, ctx.viewport_px.1, scale, None);
+        self.sync_auth_root(ctx.snapshot.auth_phase, ctx.avatars, ctx.videos, ctx.list);
+        self.sync_call_lifecycle(ctx.snapshot, ctx.videos, ctx.list);
+        self.sync_chat_lifecycle(ctx.snapshot);
         if ctx
             .snapshot
             .me
@@ -599,8 +601,6 @@ impl MobileUi {
         if let Some(eff) = self.chat.sync_pending_open(ctx.snapshot) {
             self.pending_shell_effects.push(eff);
         }
-        ctx.list
-            .begin(ctx.viewport_px.0, ctx.viewport_px.1, scale, None);
         if self.stack.current_screen() == ScreenId::Auth
             && let Some(cmd) = self
                 .auth
@@ -661,9 +661,16 @@ impl MobileUi {
         }
     }
 
-    fn sync_auth_root(&mut self, phase: AuthPhase, avatars: &mut AvatarTextureCache) {
+    fn sync_auth_root(
+        &mut self,
+        phase: AuthPhase,
+        avatars: &mut AvatarTextureCache,
+        videos: &mut VideoTexturePool,
+        list: &mut DrawList,
+    ) {
         match phase {
             AuthPhase::LoggedOut | AuthPhase::Authenticating => {
+                videos.clear_all(list);
                 if self.stack.current_screen() != ScreenId::Auth {
                     self.stack.replace_root(ScreenId::Auth);
                     self.ime.set_picker_open(false);
@@ -691,6 +698,7 @@ impl MobileUi {
             }
             AuthPhase::Authenticated => {
                 if self.stack.current_screen() == ScreenId::Auth {
+                    videos.clear_all(list);
                     self.stack.replace_root(ScreenId::Chats);
                     self.ime.set_focused_field(None);
                     self.auth.clear_sensitive_fields();
@@ -700,7 +708,13 @@ impl MobileUi {
         }
     }
 
-    fn sync_call_lifecycle(&mut self, has_active_call: bool) {
+    fn sync_call_lifecycle(
+        &mut self,
+        snapshot: &AppStateSnapshot,
+        videos: &mut VideoTexturePool,
+        list: &mut DrawList,
+    ) {
+        let has_active_call = snapshot.active_call.is_some();
         if self.had_active_call && !has_active_call {
             self.fullscreen_live = false;
             self.call.reset();
@@ -711,11 +725,52 @@ impl MobileUi {
             ) {
                 let _ = self.dismiss_top_overlay();
             }
+            videos.clear_all(list);
+        } else if !has_active_call && !snapshot.camera_preview_active {
+            videos.clear_all(list);
+        } else {
+            let active_slots = crate::active_video_slots(snapshot);
+            videos.reclaim_inactive(list, &active_slots);
         }
         self.had_active_call = has_active_call;
     }
 
-    fn sync_chat_lifecycle(&mut self) {
+    fn sync_chat_lifecycle(&mut self, snapshot: &AppStateSnapshot) {
+        if snapshot.chats_loaded {
+            let has_missing_chat = self.stack.screens().iter().any(|s| match s {
+                ScreenId::Chat(id) => !snapshot.chats.iter().any(|c| c.id == *id),
+                _ => false,
+            });
+            if has_missing_chat {
+                let prev_top_chat = self.stack.screens().iter().rev().find_map(|s| match s {
+                    ScreenId::Chat(id) => Some(*id),
+                    _ => None,
+                });
+                self.stack.retain_screens(
+                    |s| match s {
+                        ScreenId::Chat(id) => snapshot.chats.iter().any(|c| c.id == id),
+                        _ => true,
+                    },
+                    ScreenId::Chats,
+                );
+                let next_top_chat = self.stack.screens().iter().rev().find_map(|s| match s {
+                    ScreenId::Chat(id) => Some(*id),
+                    _ => None,
+                });
+                if prev_top_chat != next_top_chat {
+                    while self.top_sheet_kind() == Some(BottomSheetKind::ChatMembersAndSearch) {
+                        let _ = self.dismiss_top_overlay();
+                    }
+                    self.cleanup_chat_exit();
+                    self.active_chat_id = next_top_chat;
+                    return;
+                }
+            }
+        }
+        self.sync_active_chat();
+    }
+
+    fn sync_active_chat(&mut self) {
         let top_chat_id = self.stack.screens().iter().rev().find_map(|s| match s {
             ScreenId::Chat(id) => Some(*id),
             _ => None,
@@ -1491,9 +1546,10 @@ mod wave7_tests {
     fn test_back_from_chat_emits_select_chat_none_when_no_chat_remains() {
         let mut ui = MobileUi::new();
         let chat_id = Uuid::new_v4();
+        let snap = AppStateSnapshot::default();
         ui.stack.replace_root(ScreenId::Chats);
         ui.stack.push_screen(ScreenId::Chat(chat_id));
-        ui.sync_chat_lifecycle();
+        ui.sync_chat_lifecycle(&snap);
         ui.pending_commands.clear();
 
         assert_eq!(
@@ -1512,11 +1568,12 @@ mod wave7_tests {
         let mut ui = MobileUi::new();
         let chat_a = Uuid::new_v4();
         let chat_b = Uuid::new_v4();
+        let snap = AppStateSnapshot::default();
         ui.stack.replace_root(ScreenId::Chats);
         ui.stack.push_screen(ScreenId::Chat(chat_a));
         ui.stack.push_screen(ScreenId::Call);
         ui.stack.push_screen(ScreenId::Chat(chat_b));
-        ui.sync_chat_lifecycle();
+        ui.sync_chat_lifecycle(&snap);
         ui.pending_commands.clear();
 
         assert_eq!(
@@ -1535,11 +1592,12 @@ mod wave7_tests {
         let mut ui = MobileUi::new();
         let chat_a = Uuid::new_v4();
         let chat_b = Uuid::new_v4();
+        let snap = AppStateSnapshot::default();
         ui.stack.replace_root(ScreenId::Chats);
         ui.stack.push_screen(ScreenId::Chat(chat_a));
         ui.stack.push_screen(ScreenId::Call);
         ui.stack.push_screen(ScreenId::Chat(chat_b));
-        ui.sync_chat_lifecycle();
+        ui.sync_chat_lifecycle(&snap);
         ui.pending_commands.clear();
 
         assert_eq!(
@@ -1549,5 +1607,321 @@ mod wave7_tests {
         assert!(ui.pending_commands.iter().any(
             |cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_a)
         ));
+    }
+}
+
+#[cfg(test)]
+mod wave8_tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use rudis_core::traits::VideoSlot;
+    use rudis_core::ui_contract::{ActiveCallState, CallParticipantView};
+    use rudis_proto::{CallKind, CallParticipantState, CallStatus};
+
+    use super::*;
+
+    fn dummy_video_frame(slot: VideoSlot) -> UiVideoFrame {
+        UiVideoFrame {
+            slot,
+            version: 1,
+            width: 2,
+            height: 2,
+            premul_rgba: Arc::from([255_u8; 16]),
+            yuv_i420: None,
+            rotation_deg: 0,
+            mirror: false,
+        }
+    }
+
+    #[test]
+    fn test_kicked_from_group_removes_chat_from_stack_and_cleans_up() {
+        let mut ui = MobileUi::new();
+        let kicked_id = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chats);
+        ui.stack.push_screen(ScreenId::Chat(kicked_id));
+        ui.stack
+            .open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 1_000_000);
+        ui.ime.set_picker_open(true);
+        ui.on_ime_text(ImeFieldId::ChatComposer, "unsent draft".to_owned());
+
+        // Before chats_loaded == true, chat must stay on the stack.
+        let unloaded = AppStateSnapshot {
+            chats_loaded: false,
+            ..AppStateSnapshot::default()
+        };
+        ui.sync_chat_lifecycle(&unloaded);
+        assert_eq!(ui.stack.current_screen(), ScreenId::Chat(kicked_id));
+        ui.pending_commands.clear();
+
+        // Once chats_loaded == true and kicked_id is absent, prune and clean up.
+        let loaded_without_chat = AppStateSnapshot {
+            chats_loaded: true,
+            ..AppStateSnapshot::default()
+        };
+        ui.sync_chat_lifecycle(&loaded_without_chat);
+
+        assert_eq!(ui.stack.current_screen(), ScreenId::Chats);
+        assert!(!ui.stack.has_interactive_overlay());
+        assert!(!ui.ime.is_picker_open());
+        assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+        assert!(
+            ui.pending_commands
+                .iter()
+                .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+        );
+    }
+
+    #[test]
+    fn test_kicked_from_only_chat_on_stack_falls_back_to_chats_root() {
+        let mut ui = MobileUi::new();
+        let kicked_id = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chat(kicked_id));
+
+        let snap = AppStateSnapshot {
+            chats_loaded: true,
+            ..AppStateSnapshot::default()
+        };
+        ui.sync_chat_lifecycle(&snap);
+
+        assert_eq!(ui.stack.screens(), &[ScreenId::Chats]);
+        assert!(
+            ui.pending_commands
+                .iter()
+                .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+        );
+    }
+
+    #[test]
+    fn test_kicked_from_background_chat_preserves_active_chat_draft_and_sheet() {
+        use rudis_core::ui_contract::ChatSummaryView;
+        use rudis_proto::ChatKind;
+
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let snap_only_b = AppStateSnapshot {
+            chats_loaded: true,
+            chats: vec![ChatSummaryView {
+                id: chat_b,
+                kind: ChatKind::Group,
+                title: "Chat B".to_owned(),
+                raw_title: Some("Chat B".to_owned()),
+                peer_user_id: None,
+                peer_online: false,
+                member_count: 2,
+                my_role: None,
+                last_msg_seq: 1,
+                last_read_seq: 1,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            }],
+            ..AppStateSnapshot::default()
+        };
+
+        for stack_with_call in [true, false] {
+            let mut ui = MobileUi::new();
+            ui.stack.replace_root(ScreenId::Chats);
+            ui.stack.push_screen(ScreenId::Chat(chat_a));
+            if stack_with_call {
+                ui.stack.push_screen(ScreenId::Call);
+            }
+            ui.stack.push_screen(ScreenId::Chat(chat_b));
+            ui.sync_active_chat();
+            ui.pending_commands.clear();
+
+            ui.stack
+                .open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 1_000_000);
+            ui.ime.set_picker_open(true);
+            ui.on_ime_text(ImeFieldId::ChatComposer, "draft in B".to_owned());
+
+            ui.sync_chat_lifecycle(&snap_only_b);
+
+            if stack_with_call {
+                assert_eq!(
+                    ui.stack.screens(),
+                    &[ScreenId::Chats, ScreenId::Call, ScreenId::Chat(chat_b)]
+                );
+            } else {
+                assert_eq!(
+                    ui.stack.screens(),
+                    &[ScreenId::Chats, ScreenId::Chat(chat_b)]
+                );
+            }
+            assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "draft in B");
+            assert_eq!(
+                ui.top_sheet_kind(),
+                Some(BottomSheetKind::ChatMembersAndSearch)
+            );
+            assert!(ui.ime.is_picker_open());
+            assert!(
+                !ui.pending_commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn test_kicked_from_background_chat_under_call_preserves_call_sheet() {
+        for sheet_kind in [
+            BottomSheetKind::CallMore,
+            BottomSheetKind::AudioOutputPicker,
+        ] {
+            let mut ui = MobileUi::new();
+            let kicked_id = Uuid::new_v4();
+            ui.stack.replace_root(ScreenId::Chats);
+            ui.stack.push_screen(ScreenId::Chat(kicked_id));
+            ui.stack.push_screen(ScreenId::Call);
+            ui.sync_active_chat();
+            ui.pending_commands.clear();
+            ui.stack.open_bottom_sheet(sheet_kind, 1_000_000);
+
+            let snap = AppStateSnapshot {
+                chats_loaded: true,
+                ..AppStateSnapshot::default()
+            };
+            ui.sync_chat_lifecycle(&snap);
+
+            assert_eq!(ui.stack.screens(), &[ScreenId::Chats, ScreenId::Call]);
+            assert_eq!(ui.top_sheet_kind(), Some(sheet_kind));
+            assert!(
+                ui.pending_commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+            );
+        }
+    }
+
+    #[test]
+    fn test_video_textures_reclaimed_and_cleared_on_call_end_and_logout() {
+        let mut ui = MobileUi::new();
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+
+        let peer_active = Uuid::new_v4();
+        let peer_stale = Uuid::new_v4();
+
+        // Transition past initial Auth screen before binding active-call textures.
+        let authed_idle = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &authed_idle,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 500_000,
+        });
+
+        let _ = videos.bind_frame(&mut list, &dummy_video_frame(VideoSlot::LocalPreview));
+        let _ = videos.bind_frame(
+            &mut list,
+            &dummy_video_frame(VideoSlot::Remote(peer_active)),
+        );
+        let _ = videos.bind_frame(&mut list, &dummy_video_frame(VideoSlot::Remote(peer_stale)));
+
+        let in_call = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            active_call: Some(ActiveCallState {
+                call_id: Uuid::new_v4(),
+                chat_id: Uuid::new_v4(),
+                kind: CallKind::Group,
+                status: CallStatus::Active,
+                started_at: Utc::now(),
+                connected: true,
+                reconnecting: false,
+                muted: false,
+                deafened: false,
+                camera_on: true,
+                local_screen_share: None,
+                participants: vec![CallParticipantView {
+                    user_id: peer_active,
+                    display_name: "Active Peer".to_owned(),
+                    state: CallParticipantState::Joined,
+                    muted: false,
+                    deafened: false,
+                    camera_on: true,
+                    speaking: false,
+                    local_volume: 1.0,
+                    screen_sharing: false,
+                    screen_width: 0,
+                    screen_height: 0,
+                    screen_fps: 0,
+                    screen_audio_active: false,
+                    screen_local_volume: 1.0,
+                    rtt_ms: None,
+                    vad_threshold_db: None,
+                    mic_gain: None,
+                }],
+            }),
+            ..AppStateSnapshot::default()
+        };
+
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &in_call,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 1_000_000,
+        });
+        assert!(videos.texture_id(VideoSlot::LocalPreview).is_some());
+        assert!(videos.texture_id(VideoSlot::Remote(peer_active)).is_some());
+        assert!(
+            videos.texture_id(VideoSlot::Remote(peer_stale)).is_none(),
+            "inactive remote slot must be reclaimed during active call"
+        );
+
+        // Call ends -> all remaining video textures must be cleared.
+        let after_call = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            active_call: None,
+            ..AppStateSnapshot::default()
+        };
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &after_call,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 2_000_000,
+        });
+        assert!(videos.texture_id(VideoSlot::LocalPreview).is_none());
+        assert!(videos.texture_id(VideoSlot::Remote(peer_active)).is_none());
+
+        // Logout while textures are bound -> all textures must be cleared.
+        let _ = videos.bind_frame(&mut list, &dummy_video_frame(VideoSlot::LocalPreview));
+        let logged_out = AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            ..AppStateSnapshot::default()
+        };
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &logged_out,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 3_000_000,
+        });
+        assert!(videos.texture_id(VideoSlot::LocalPreview).is_none());
     }
 }

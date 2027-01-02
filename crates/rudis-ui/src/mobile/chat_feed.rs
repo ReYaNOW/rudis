@@ -651,8 +651,8 @@ pub(super) fn render_feed_overlays(
             );
         }
 
-        // Body tap target for reply (only for confirmed messages, not outbox items).
-        if item.outbox_status.is_none() {
+        // Body tap target for reply (only for confirmed non-deleted messages, not outbox items).
+        if item.outbox_status.is_none() && !item.is_deleted {
             out.hits.push((
                 GestureNodeId(*out.next_node),
                 row_rect,

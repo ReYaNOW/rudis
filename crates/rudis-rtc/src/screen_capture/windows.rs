@@ -212,7 +212,6 @@ mod imp {
     }
 
     struct EnumWindowsState {
-        self_pid: u32,
         sources: Vec<ScreenSourceInfo>,
     }
 
@@ -257,7 +256,7 @@ mod imp {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        if pid == 0 || pid == state.self_pid {
+        if pid == 0 || crate::screen_capture::is_excluded_rudis_pid(pid) {
             return 1;
         }
         let mut rect: RECT = unsafe { std::mem::zeroed() };
@@ -296,7 +295,6 @@ mod imp {
         }
 
         let mut win_state = EnumWindowsState {
-            self_pid: std::process::id(),
             sources: Vec::new(),
         };
         // SAFETY: Passing valid mutable state pointer to EnumWindows callback.

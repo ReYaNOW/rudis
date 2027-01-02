@@ -198,6 +198,23 @@ impl MembersSearchState {
         self.reset_search_tracking();
     }
 
+    /// Clears all session-bound modal, search, filter, selection, and scroll state.
+    pub fn reset_session(&mut self) {
+        self.close_modal();
+        self.search_input.set_value("");
+        self.title_input.set_value("");
+        self.user_filter_input.set_value("");
+        self.selected_member_ids.clear();
+        self.pending_jumped_seq = None;
+        self.search_scroll = ScrollArea::new();
+        self.members_scroll = ScrollArea::new();
+        self.modal_list_scroll = ScrollArea::new();
+        self.hovered_search_row = None;
+        self.hovered_user_row = None;
+        self.hovered_panel_btn = None;
+        self.panel_layout = MembersPanelLayout::default();
+    }
+
     pub fn open_search(&mut self) {
         self.modal = ActiveModal::Search;
         self.search_input.set_focused(true);
@@ -209,6 +226,13 @@ impl MembersSearchState {
     }
 
     pub fn on_chat_changed(&mut self) {
+        self.confirm_modal.close();
+        if matches!(
+            self.modal,
+            ActiveModal::RenameGroup { .. } | ActiveModal::AddMember { .. }
+        ) {
+            self.close_modal();
+        }
         self.reset_search_tracking();
         self.search_scroll.set_offset_dp(0.0, 1.0);
         self.hovered_search_row = None;
@@ -2123,5 +2147,148 @@ mod tests {
             .map(|u| u.id)
             .collect();
         assert_eq!(candidate_ids, vec![alice.id, bob.id]);
+    }
+
+    #[test]
+    fn on_chat_changed_closes_chat_scoped_modals_and_confirm_modal_but_keeps_global_modals() {
+        let chat_id = Uuid::new_v4();
+        let me_id = Uuid::new_v4();
+        let target_id = Uuid::new_v4();
+        let group_chat = ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Group,
+            title: "Команда".to_string(),
+            raw_title: Some("Команда".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 3,
+            my_role: Some(ChatMemberRole::Owner),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        };
+        let state = AppStateSnapshot {
+            me: Some(rudis_proto::UserDto {
+                id: me_id,
+                username: Some("owner".to_string()),
+                display_name: "Владелец".to_string(),
+                kind: UserKind::Registered,
+                is_admin: false,
+                disabled_at: None,
+                created_at: Utc::now(),
+                last_seen_at: None,
+                avatar_hash: None,
+            }),
+            selected_chat_id: Some(chat_id),
+            chats: vec![group_chat.clone()],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_rename_group(chat_id, "Команда");
+        ui.confirm_modal
+            .open_for_action(&state, &group_chat, MemberRowAction::Kick(target_id));
+        assert!(ui.confirm_modal.is_open());
+
+        ui.on_chat_changed();
+        assert_eq!(ui.modal, ActiveModal::None);
+        assert!(!ui.confirm_modal.is_open());
+        assert!(ui.pending_member_removal().is_none());
+
+        ui.open_add_member(chat_id);
+        ui.on_chat_changed();
+        assert_eq!(ui.modal, ActiveModal::None);
+
+        ui.open_create_dm();
+        ui.confirm_modal
+            .open_for_action(&state, &group_chat, MemberRowAction::Kick(target_id));
+        ui.on_chat_changed();
+        assert_eq!(ui.modal, ActiveModal::CreateDm);
+        assert!(!ui.confirm_modal.is_open());
+
+        ui.open_create_group();
+        ui.on_chat_changed();
+        assert_eq!(ui.modal, ActiveModal::CreateGroup);
+
+        ui.open_search();
+        ui.on_chat_changed();
+        assert_eq!(ui.modal, ActiveModal::Search);
+    }
+
+    #[test]
+    fn reset_session_clears_modals_inputs_selections_scrolls_and_jump_state() {
+        let chat_id = Uuid::new_v4();
+        let me_id = Uuid::new_v4();
+        let target_id = Uuid::new_v4();
+        let group_chat = ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Group,
+            title: "Группа".to_string(),
+            raw_title: Some("Группа".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: Some(ChatMemberRole::Owner),
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        };
+        let state = AppStateSnapshot {
+            me: Some(rudis_proto::UserDto {
+                id: me_id,
+                username: Some("owner".to_string()),
+                display_name: "Владелец".to_string(),
+                kind: UserKind::Registered,
+                is_admin: false,
+                disabled_at: None,
+                created_at: Utc::now(),
+                last_seen_at: None,
+                avatar_hash: None,
+            }),
+            selected_chat_id: Some(chat_id),
+            chats: vec![group_chat.clone()],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_create_group();
+        ui.search_input.set_value("секрет");
+        ui.title_input.set_value("Новая группа");
+        ui.user_filter_input.set_value("алиса");
+        ui.selected_member_ids.insert(target_id);
+        ui.pending_jumped_seq = Some((chat_id, 42));
+        ui.search_scroll.set_bounds(100.0, 500.0, 1.0);
+        ui.search_scroll.set_offset_dp(120.0, 1.0);
+        ui.members_scroll.set_bounds(100.0, 500.0, 1.0);
+        ui.members_scroll.set_offset_dp(80.0, 1.0);
+        ui.modal_list_scroll.set_bounds(100.0, 500.0, 1.0);
+        ui.modal_list_scroll.set_offset_dp(60.0, 1.0);
+        ui.confirm_modal
+            .open_for_action(&state, &group_chat, MemberRowAction::Kick(target_id));
+
+        ui.reset_session();
+
+        assert_eq!(ui.modal, ActiveModal::None);
+        assert!(!ui.has_open_modal());
+        assert!(ui.pending_member_removal().is_none());
+        assert!(ui.search_input.value().is_empty());
+        assert!(!ui.search_input.is_focused());
+        assert!(ui.title_input.value().is_empty());
+        assert!(!ui.title_input.is_focused());
+        assert!(ui.user_filter_input.value().is_empty());
+        assert!(!ui.user_filter_input.is_focused());
+        assert!(ui.selected_member_ids.is_empty());
+        assert_eq!(ui.take_jumped_seq(), None);
+        assert_eq!(ui.search_scroll.offset_dp(1.0), 0.0);
+        assert_eq!(ui.members_scroll.offset_dp(1.0), 0.0);
+        assert_eq!(ui.modal_list_scroll.offset_dp(1.0), 0.0);
     }
 }

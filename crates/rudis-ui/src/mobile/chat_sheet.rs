@@ -18,9 +18,9 @@ use crate::widgets::{round_px, snap_rect};
 
 use super::chat_feed::{resolve_sender_name, truncate_single_line};
 use super::{
-    ChatSheetTab, ChatTapOutcome, MobileChatScreen, NODE_SHEET_DYNAMIC_BASE, NODE_SHEET_LEAVE_CHAT,
-    NODE_SHEET_SCRIM, NODE_SHEET_SEARCH_FIELD, NODE_SHEET_TAB_MEMBERS, NODE_SHEET_TAB_SEARCH,
-    SheetHitAction,
+    ChatSheetTab, ChatTapOutcome, MobileChatScreen, NODE_SHEET_BODY, NODE_SHEET_DYNAMIC_BASE,
+    NODE_SHEET_LEAVE_CHAT, NODE_SHEET_SCRIM, NODE_SHEET_SEARCH_FIELD, NODE_SHEET_TAB_MEMBERS,
+    NODE_SHEET_TAB_SEARCH, SheetHitAction,
 };
 use crate::mobile::MobileInsets;
 use crate::mobile::gesture::GestureNodeId;
@@ -58,6 +58,7 @@ impl MobileChatScreen {
         let mut out = ChatTapOutcome::default();
         match action {
             SheetHitAction::ScrimTap => out.dismiss_sheet_scrim = true,
+            SheetHitAction::ConsumeSheetTap => {}
             SheetHitAction::SetTab(tab) => {
                 self.sheet.tab = tab;
                 if tab == ChatSheetTab::Search {
@@ -114,6 +115,8 @@ impl MobileChatScreen {
             .rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
         args.list
             .rounded_rect_border(sr, [16.0, 16.0, 0.0, 0.0], 1.0, palette::BORDER);
+        self.sheet_hits
+            .push((NODE_SHEET_BODY, sr, SheetHitAction::ConsumeSheetTap));
 
         let handle = snap_rect(Rect::new((vw - 36.0) * 0.5, sy + 10.0, 36.0, 4.0), s);
         args.list
@@ -410,4 +413,65 @@ fn draw_left_text(
     let x = round_px(rect.x, scale) / scale;
     let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
     ts.draw_paragraph(list, &p, x, y);
+}
+
+#[cfg(test)]
+mod wave8_tests {
+    use super::*;
+    use crate::mobile::ImageTextureCache;
+    use crate::mobile::chat::ChatRenderArgs;
+    use crate::mobile::stack::{BottomSheetKind, ScreenId, ScreenStack};
+    use rudis_text::IconRasterizer;
+
+    #[test]
+    fn test_chat_sheet_body_tap_does_not_dismiss_scrim() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let snap = AppStateSnapshot::default();
+        let mut stack = ScreenStack::new(ScreenId::Chat(chat_id));
+        stack.open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 1_000_000);
+
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(2.0);
+        let mut avatars = AvatarTextureCache::new();
+        let mut images = ImageTextureCache::new();
+        let ime_texts = HashMap::new();
+        list.begin(1000, 2000, 2.0, None);
+        let _ = screen.render(ChatRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            icons: &mut icons,
+            avatars: &mut avatars,
+            images: &mut images,
+            snapshot: &snap,
+            stack: &stack,
+            chat_id,
+            ime_texts: &ime_texts,
+            focused_field: None,
+            native_ime_overlay: false,
+            bottom_reserved_px: 0,
+            insets: MobileInsets::default(),
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+        });
+
+        let sr = screen.layout().sheet_rect.expect("sheet_rect must be set");
+        // Tap on empty body area inside the sheet -> consumed, does NOT dismiss scrim.
+        let body_target = screen.hit_test(
+            (sr.x + sr.w * 0.5) * 2.0,
+            (sr.y + sr.h - 20.0) * 2.0,
+            2.0,
+            true,
+        );
+        assert_eq!(body_target.tap, Some(NODE_SHEET_BODY));
+        let body_out = screen.handle_tap(NODE_SHEET_BODY, chat_id, &ime_texts, true);
+        assert!(!body_out.dismiss_sheet_scrim);
+
+        // Tap on scrim above the sheet -> dismisses scrim.
+        let scrim_target = screen.hit_test(200.0, 20.0, 2.0, true);
+        assert_eq!(scrim_target.tap, Some(NODE_SHEET_SCRIM));
+        let scrim_out = screen.handle_tap(NODE_SHEET_SCRIM, chat_id, &ime_texts, true);
+        assert!(scrim_out.dismiss_sheet_scrim);
+    }
 }

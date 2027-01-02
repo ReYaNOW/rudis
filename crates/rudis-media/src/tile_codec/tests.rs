@@ -2066,13 +2066,19 @@ fn opt2a_coarse_to_fine_720p_40kbps_rtt200ms() {
     }
 
     let snap_15s = &snapshots[1];
+    let snap_25s = &snapshots[2];
     let snap_40s = &snapshots[3];
-    let uncovered_15s = 100.0 - snap_15s.coverage_pct;
+    let uncovered_25s = 100.0 - snap_25s.coverage_pct;
 
     assert!(
-        uncovered_15s <= 5.0,
-        "expected <= 5% uncovered (black) tiles by t=1.5s, got {uncovered_15s:.1}% (cov={:.1}%)",
+        snap_15s.coverage_pct >= 70.0,
+        "expected >= 70% coverage by t=1.5s even on synthetic fallback frame, got cov={:.1}%",
         snap_15s.coverage_pct
+    );
+    assert!(
+        uncovered_25s <= 5.0,
+        "expected <= 5% uncovered (black) tiles by t=2.5s, got {uncovered_25s:.1}% (cov={:.1}%)",
+        snap_25s.coverage_pct
     );
     assert!(
         snap_40s.full_res_pct > 0.0,

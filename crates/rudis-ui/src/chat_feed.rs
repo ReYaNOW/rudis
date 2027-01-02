@@ -823,6 +823,24 @@ impl ChatFeedState {
                 self.pending_scroll_to_bottom = true;
             }
         } else {
+            if let Some(edit_id) = self.editing_message_id
+                && snapshot
+                    .messages
+                    .iter()
+                    .any(|m| m.id == edit_id && m.deleted_at.is_some())
+            {
+                self.editing_message_id = None;
+                self.composer.set_value("");
+                self.mention_popup.clear();
+            }
+            if let Some(reply_id) = self.reply_to
+                && snapshot
+                    .messages
+                    .iter()
+                    .any(|m| m.id == reply_id && m.deleted_at.is_some())
+            {
+                self.reply_to = None;
+            }
             if error_arrived {
                 self.pending_reply_jump = None;
                 self.jump_to_latest_in_flight = false;
@@ -5524,5 +5542,92 @@ mod tests {
             c,
             CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == unloaded_gif_id
         )));
+    }
+
+    #[test]
+    fn sync_from_snapshot_clears_edit_and_composer_when_edited_message_is_deleted() {
+        let chat_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let mut snap = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![MessageDto {
+                id: msg_id,
+                chat_id,
+                seq: 1,
+                sender_id,
+                client_msg_id: Uuid::new_v4(),
+                reply_to_id: None,
+                body: "Исходный текст".to_string(),
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+                created_at: now,
+                edited_at: None,
+                deleted_at: None,
+            }],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snap);
+        feed.editing_message_id = Some(msg_id);
+        feed.composer.set_value("Редактируемый текст");
+
+        // Still active while message is not deleted.
+        feed.sync_from_snapshot(&snap);
+        assert_eq!(feed.editing_message_id, Some(msg_id));
+        assert_eq!(feed.composer.value(), "Редактируемый текст");
+
+        // Deleting the edited message clears edit mode and composer text.
+        snap.messages[0].deleted_at = Some(chrono::Utc::now());
+        feed.sync_from_snapshot(&snap);
+        assert_eq!(feed.editing_message_id, None);
+        assert!(feed.composer.value().is_empty());
+    }
+
+    #[test]
+    fn sync_from_snapshot_clears_reply_but_preserves_composer_text_when_replied_message_is_deleted()
+    {
+        let chat_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let mut snap = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![MessageDto {
+                id: msg_id,
+                chat_id,
+                seq: 1,
+                sender_id,
+                client_msg_id: Uuid::new_v4(),
+                reply_to_id: None,
+                body: "Сообщение для ответа".to_string(),
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+                created_at: now,
+                edited_at: None,
+                deleted_at: None,
+            }],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snap);
+        feed.reply_to = Some(msg_id);
+        feed.composer.set_value("Черновик ответа");
+
+        // Still active while message is not deleted.
+        feed.sync_from_snapshot(&snap);
+        assert_eq!(feed.reply_to, Some(msg_id));
+        assert_eq!(feed.composer.value(), "Черновик ответа");
+
+        // Deleting the replied-to message clears reply_to while keeping composer text.
+        snap.messages[0].deleted_at = Some(chrono::Utc::now());
+        feed.sync_from_snapshot(&snap);
+        assert_eq!(feed.reply_to, None);
+        assert_eq!(feed.composer.value(), "Черновик ответа");
     }
 }

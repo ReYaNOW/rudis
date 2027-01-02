@@ -461,19 +461,28 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
     let dir = std::env::temp_dir().join(format!("rudis-pick-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let chat_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
 
     let small_path = dir.join("small.txt");
     std::fs::write(&small_path, b"hello").unwrap();
-    let ok = read_picked_file_event(FilePickMode::File, &small_path, 16, Some(chat_id))
-        .expect("file within limit should succeed");
+    let ok = read_picked_file_event(
+        FilePickMode::File,
+        &small_path,
+        16,
+        Some(chat_id),
+        Some(user_id),
+    )
+    .expect("file within limit should succeed");
     match ok {
         DesktopUserEvent::FilePicked {
+            expected_user_id,
             target_chat_id,
             mode,
             filename,
             bytes,
             ..
         } => {
+            assert_eq!(expected_user_id, Some(user_id));
             assert_eq!(target_chat_id, Some(chat_id));
             assert_eq!(mode, FilePickMode::File);
             assert_eq!(filename, "small.txt");
@@ -482,8 +491,9 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
         other => panic!("unexpected event: {other:?}"),
     }
 
-    let dir_err = read_picked_file_event(FilePickMode::File, &dir, 16, Some(chat_id))
-        .expect_err("directory must be rejected");
+    let dir_err =
+        read_picked_file_event(FilePickMode::File, &dir, 16, Some(chat_id), Some(user_id))
+            .expect_err("directory must be rejected");
     assert!(
         !dir_err.is_empty(),
         "directory rejection must return a non-empty error message"
@@ -491,22 +501,76 @@ fn read_picked_file_event_enforces_size_limit_and_reports_errors() {
 
     let big_path = dir.join("big.bin");
     std::fs::write(&big_path, vec![0u8; 32]).unwrap();
-    let err = read_picked_file_event(FilePickMode::File, &big_path, 16, Some(chat_id))
-        .expect_err("oversized file must be rejected before reading");
+    let err = read_picked_file_event(
+        FilePickMode::File,
+        &big_path,
+        16,
+        Some(chat_id),
+        Some(user_id),
+    )
+    .expect_err("oversized file must be rejected before reading");
     assert!(err.contains("слишком большой"), "unexpected error: {err}");
     assert!(err.contains("32 Б"), "unexpected error: {err}");
     assert!(err.contains("16 Б"), "unexpected error: {err}");
     assert!(!err.contains("байт"), "unexpected raw bytes suffix: {err}");
 
     let missing_path = dir.join("does-not-exist.bin");
-    let missing_err = read_picked_file_event(FilePickMode::File, &missing_path, 16, Some(chat_id))
-        .expect_err("missing file must return an error");
+    let missing_err = read_picked_file_event(
+        FilePickMode::File,
+        &missing_path,
+        16,
+        Some(chat_id),
+        Some(user_id),
+    )
+    .expect_err("missing file must return an error");
     assert!(
         missing_err.contains("Не удалось прочитать файл"),
         "unexpected error: {missing_err}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn is_expected_authenticated_user_rejects_logout_and_account_switch() {
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+
+    assert!(is_expected_authenticated_user(
+        AuthPhase::Authenticated,
+        Some(user_a),
+        Some(user_a),
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::LoggedOut,
+        Some(user_a),
+        Some(user_a),
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::Authenticating,
+        Some(user_a),
+        Some(user_a),
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::Authenticated,
+        None,
+        Some(user_a),
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::Authenticated,
+        Some(user_b),
+        Some(user_a),
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::Authenticated,
+        Some(user_a),
+        None,
+    ));
+    assert!(!is_expected_authenticated_user(
+        AuthPhase::Authenticated,
+        None,
+        None,
+    ));
 }
 
 #[test]
@@ -520,6 +584,7 @@ fn encode_clipboard_image_event_rejects_oversized_pixel_count_before_png_encodin
         &[],
         DEFAULT_MAX_ATTACHMENT_BYTES,
         Some(chat_id),
+        Some(Uuid::new_v4()),
     )
     .expect_err("image above MAX_UPLOAD_IMAGE_PIXELS must fail before PNG encoding");
     assert!(
@@ -589,10 +654,16 @@ fn read_picked_file_event_caps_image_uploads_at_max_image_upload_bytes() {
     drop(file);
 
     let chat_id = Uuid::new_v4();
-    let err = read_picked_file_event(FilePickMode::Image, &big_img, hundred_mib, Some(chat_id))
-        .expect_err(
-            "image above MAX_IMAGE_UPLOAD_BYTES must be rejected even when server limit is 100 MiB",
-        );
+    let err = read_picked_file_event(
+        FilePickMode::Image,
+        &big_img,
+        hundred_mib,
+        Some(chat_id),
+        Some(Uuid::new_v4()),
+    )
+    .expect_err(
+        "image above MAX_IMAGE_UPLOAD_BYTES must be rejected even when server limit is 100 MiB",
+    );
     assert!(
         err.contains("слишком большой"),
         "unexpected error for oversized image: {err}"
@@ -620,6 +691,7 @@ fn read_picked_file_event_formats_large_file_sizes_in_human_units() {
         &big_file,
         DEFAULT_MAX_ATTACHMENT_BYTES,
         Some(chat_id),
+        Some(Uuid::new_v4()),
     )
     .expect_err("137.8 MiB file must exceed 100 MiB limit");
     assert!(err.contains("слишком большой"), "unexpected error: {err}");
@@ -637,8 +709,15 @@ fn read_picked_file_event_formats_large_file_sizes_in_human_units() {
 fn encode_clipboard_image_event_formats_size_limit_error_in_human_units() {
     let chat_id = Uuid::new_v4();
     let rgba = [255u8; 16];
-    let err = crate::clipboard_worker::encode_clipboard_image_event(2, 2, &rgba, 10, Some(chat_id))
-        .expect_err("encoded 2x2 PNG must exceed 10-byte limit");
+    let err = crate::clipboard_worker::encode_clipboard_image_event(
+        2,
+        2,
+        &rgba,
+        10,
+        Some(chat_id),
+        Some(Uuid::new_v4()),
+    )
+    .expect_err("encoded 2x2 PNG must exceed 10-byte limit");
     assert!(
         err.contains("Изображение из буфера слишком большое"),
         "unexpected error: {err}"

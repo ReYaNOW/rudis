@@ -20,6 +20,10 @@ pub use crate::ipc::{
     SYNTHETIC_SCREEN_AUDIO_ID, SYNTHETIC_SCREEN_ID,
 };
 
+/// Environment variable passing the host `rudis-desktop` PID to `rudis-media-worker`
+/// so window enumeration and self-window exclusion filter out Rudis UI windows.
+pub const RUDIS_HOST_PID_ENV: &str = "RUDIS_HOST_PID";
+
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
@@ -503,7 +507,8 @@ impl LiveKitMediaEngine {
         let mut cmd = Command::new(&worker_bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .env(RUDIS_HOST_PID_ENV, std::process::id().to_string());
         if let Some(root) = rudis_platform::app_root_override() {
             cmd.env("RUDIS_APP_ROOT", root);
         }

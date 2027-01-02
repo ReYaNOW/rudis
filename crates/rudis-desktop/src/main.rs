@@ -81,6 +81,16 @@ fn classify_file_drop(can_accept: bool, active_chat_id: Option<Uuid>) -> FileDro
     }
 }
 
+fn is_expected_authenticated_user(
+    auth_phase: AuthPhase,
+    current_user_id: Option<Uuid>,
+    expected_user_id: Option<Uuid>,
+) -> bool {
+    auth_phase == AuthPhase::Authenticated
+        && expected_user_id.is_some()
+        && current_user_id == expected_user_id
+}
+
 fn copy_attachment_to_dest(
     storage: &impl StateStorage,
     rel_path: &str,
@@ -670,15 +680,18 @@ impl RudisDesktopApp {
                 }
                 UiAction::RequestPaste { allow_attachments } => {
                     let allow_attachments = allow_attachments && self.ui.can_accept_file_drop();
+                    let snapshot = self.ui.snapshot();
                     let target_chat_id = if allow_attachments {
-                        self.ui.snapshot().selected_chat_id
+                        snapshot.selected_chat_id
                     } else {
                         None
                     };
+                    let expected_user_id = snapshot.me.as_ref().map(|u| u.id);
                     let max_attachment_bytes = self.max_attachment_bytes();
                     self.clipboard.send(ClipboardCommand::Paste {
                         allow_attachments,
                         target_chat_id,
+                        expected_user_id,
                         max_attachment_bytes,
                     });
                 }
@@ -686,7 +699,12 @@ impl RudisDesktopApp {
                     self.spawn_pick_file(mode);
                 }
                 UiAction::PickAvatarImage => {
-                    spawn_pick_avatar_image(self.requests_log.sink().clone(), self.proxy.clone());
+                    let expected_user_id = self.ui.snapshot().me.as_ref().map(|u| u.id);
+                    spawn_pick_avatar_image(
+                        self.requests_log.sink().clone(),
+                        self.proxy.clone(),
+                        expected_user_id,
+                    );
                 }
                 UiAction::SaveFile {
                     suggested_name,
@@ -762,18 +780,22 @@ impl RudisDesktopApp {
     }
 
     fn enqueue_dropped_file(&mut self, path: PathBuf, target_chat_id: Uuid) {
+        let expected_user_id = self.ui.snapshot().me.as_ref().map(|u| u.id);
         let max_attachment_bytes = self.max_attachment_bytes();
         self.drop_worker.enqueue(DropFileTask {
             path,
             target_chat_id,
+            expected_user_id,
             max_attachment_bytes,
         });
     }
 
     fn spawn_pick_file(&self, mode: FilePickMode) {
-        let Some(target_chat_id) = self.ui.snapshot().selected_chat_id else {
+        let snapshot = self.ui.snapshot();
+        let Some(target_chat_id) = snapshot.selected_chat_id else {
             return;
         };
+        let expected_user_id = snapshot.me.as_ref().map(|u| u.id);
         spawn_pick_file_dialog(
             self.requests_log.sink().clone(),
             self.proxy.clone(),
@@ -781,6 +803,7 @@ impl RudisDesktopApp {
             mode,
             self.max_attachment_bytes(),
             target_chat_id,
+            expected_user_id,
         );
     }
 
@@ -1157,12 +1180,28 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                 self.dispatch_ui_event(event_loop, UiInputEvent::ClipboardText(text));
             }
             DesktopUserEvent::FilePicked {
+                expected_user_id,
                 target_chat_id,
                 mode,
                 filename,
                 mime_type,
                 bytes,
             } => {
+                let snapshot = self.ui.snapshot();
+                let current_user_id = snapshot.me.as_ref().map(|u| u.id);
+                if !is_expected_authenticated_user(
+                    snapshot.auth_phase,
+                    current_user_id,
+                    expected_user_id,
+                ) {
+                    tracing::debug!(
+                        ?expected_user_id,
+                        ?current_user_id,
+                        auth_phase = ?snapshot.auth_phase,
+                        "ignoring stale FilePicked after logout or account switch"
+                    );
+                    return;
+                }
                 self.dispatch_ui_event(
                     event_loop,
                     UiInputEvent::FilePicked {
@@ -1174,14 +1213,51 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
                     },
                 );
             }
-            DesktopUserEvent::AvatarPicked { filename, bytes } => {
+            DesktopUserEvent::AvatarPicked {
+                expected_user_id,
+                filename,
+                bytes,
+            } => {
+                let snapshot = self.ui.snapshot();
+                let current_user_id = snapshot.me.as_ref().map(|u| u.id);
+                if !is_expected_authenticated_user(
+                    snapshot.auth_phase,
+                    current_user_id,
+                    expected_user_id,
+                ) {
+                    tracing::debug!(
+                        ?expected_user_id,
+                        ?current_user_id,
+                        auth_phase = ?snapshot.auth_phase,
+                        "ignoring stale AvatarPicked after logout or account switch"
+                    );
+                    return;
+                }
                 self.ui.set_profile_avatar_error(None);
                 let _ = self
                     .core
                     .send_command(CoreCommand::UploadMyAvatar { bytes, filename });
                 self.redraw_needed = true;
             }
-            DesktopUserEvent::AvatarPickFailed(message) => {
+            DesktopUserEvent::AvatarPickFailed {
+                expected_user_id,
+                message,
+            } => {
+                let snapshot = self.ui.snapshot();
+                let current_user_id = snapshot.me.as_ref().map(|u| u.id);
+                if !is_expected_authenticated_user(
+                    snapshot.auth_phase,
+                    current_user_id,
+                    expected_user_id,
+                ) {
+                    tracing::debug!(
+                        ?expected_user_id,
+                        ?current_user_id,
+                        auth_phase = ?snapshot.auth_phase,
+                        "ignoring stale AvatarPickFailed after logout or account switch"
+                    );
+                    return;
+                }
                 self.ui.set_profile_avatar_error(Some(message));
                 self.redraw_needed = true;
                 if !self.hidden_to_tray

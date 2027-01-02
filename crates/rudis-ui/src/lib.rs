@@ -636,7 +636,8 @@ impl UiApp {
             prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
 
         if snapshot.auth_phase != AuthPhase::Authenticated || account_changed {
-            self.members_search.close_modal();
+            self.sidebar.reset_session();
+            self.members_search.reset_session();
             self.chat_feed.reset_session();
             self.avatar_textures.reset_session();
             self.settings_modal.reset_session_state();
@@ -2042,5 +2043,89 @@ mod tests {
             app.screen_share_picker.is_open(),
             "clicking incoming call card must not close ScreenSharePicker"
         );
+    }
+
+    #[test]
+    fn logout_and_account_switch_reset_sidebar_and_members_search_state() {
+        let user_a = rudis_proto::UserDto {
+            id: Uuid::new_v4(),
+            username: Some("alice".to_string()),
+            display_name: "Алиса".to_string(),
+            kind: rudis_proto::UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: chrono::Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let user_b = rudis_proto::UserDto {
+            id: Uuid::new_v4(),
+            username: Some("bob".to_string()),
+            display_name: "Боб".to_string(),
+            kind: rudis_proto::UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: chrono::Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let chat_id = Uuid::new_v4();
+
+        let mut app = UiApp::new();
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_a.clone()),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+
+        let populate_session_state = |app: &mut UiApp| {
+            app.sidebar.search_input.set_value("секретный чат");
+            app.sidebar.search_input.set_focused(true);
+            app.sidebar.scroll.set_bounds(100.0, 600.0, 1.0);
+            app.sidebar.scroll.set_offset_dp(140.0, 1.0);
+            app.members_search.open_search();
+            app.members_search.search_input.set_value("секрет");
+            app.members_search.title_input.set_value("Черновик группы");
+            app.members_search.user_filter_input.set_value("боб");
+            app.members_search.selected_member_ids.insert(user_b.id);
+        };
+
+        let assert_session_cleared = |app: &UiApp| {
+            assert!(app.sidebar.search_input.value().is_empty());
+            assert!(!app.sidebar.search_input.is_focused());
+            assert_eq!(app.sidebar.scroll.offset_dp(1.0), 0.0);
+            assert_eq!(app.members_search.modal, ActiveModal::None);
+            assert!(!app.members_search.has_open_modal());
+            assert!(app.members_search.search_input.value().is_empty());
+            assert!(!app.members_search.search_input.is_focused());
+            assert!(app.members_search.title_input.value().is_empty());
+            assert!(app.members_search.user_filter_input.value().is_empty());
+            assert!(app.members_search.selected_member_ids.is_empty());
+        };
+
+        // Logout clears sidebar filter/scroll and members_search state.
+        populate_session_state(&mut app);
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            ..AppStateSnapshot::default()
+        });
+        assert_session_cleared(&app);
+
+        // Direct account switch (User A -> User B) also clears both.
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_a),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+        populate_session_state(&mut app);
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_b),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+        assert_session_cleared(&app);
     }
 }

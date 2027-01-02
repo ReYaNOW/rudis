@@ -37,6 +37,7 @@ pub enum DesktopUserEvent {
     UnreadBadge(u32),
     ClipboardText(String),
     FilePicked {
+        expected_user_id: Option<Uuid>,
         target_chat_id: Option<Uuid>,
         mode: FilePickMode,
         filename: String,
@@ -44,10 +45,14 @@ pub enum DesktopUserEvent {
         bytes: Vec<u8>,
     },
     AvatarPicked {
+        expected_user_id: Option<Uuid>,
         filename: String,
         bytes: Vec<u8>,
     },
-    AvatarPickFailed(String),
+    AvatarPickFailed {
+        expected_user_id: Option<Uuid>,
+        message: String,
+    },
     SaveFileChosen {
         attachment_id: Uuid,
         user_id: Option<Uuid>,

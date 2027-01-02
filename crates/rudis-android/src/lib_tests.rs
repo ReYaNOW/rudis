@@ -592,9 +592,8 @@ mod media_engine_tests {
             );
             assert!(!st.playout_updates.is_empty());
             assert!(
-                st.camera_sets
-                    .iter()
-                    .any(|(s, enabled, dev)| *s == sid && *enabled && dev == CAMERA_FRONT_ID)
+                st.camera_sets.is_empty(),
+                "refresh_token must not re-issue duplicate set_camera_enabled after reconnect"
             );
         }
     }

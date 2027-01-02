@@ -638,7 +638,10 @@ class LiveKitBridge(
                         }
                         val existing = room.localParticipant
                             .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-                        if (cameraActive && existing != null && currentCameraFacing != targetPosition) {
+                        if (cameraActive && existing != null) {
+                            if (currentCameraFacing == targetPosition) {
+                                return@withLock
+                            }
                             existing.switchCamera(position = targetPosition)
                             if (activeSessionId.get() == callSessionId) {
                                 currentCameraFacing = targetPosition

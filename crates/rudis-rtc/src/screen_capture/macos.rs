@@ -558,7 +558,6 @@ mod imp {
             });
         }
 
-        let self_pid = std::process::id() as i32;
         let windows = unsafe { content.windows() };
         for idx in 0..windows.count() {
             let win = windows.objectAtIndex(idx);
@@ -573,7 +572,10 @@ mod imp {
             }
             let app = unsafe { win.owningApplication() };
             let pid = app.as_ref().map(|a| unsafe { a.processID() });
-            if pid == Some(self_pid) {
+            if pid
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(crate::screen_capture::is_excluded_rudis_pid)
+            {
                 continue;
             }
             let title = unsafe { win.title() }
@@ -1029,13 +1031,15 @@ mod imp {
     }
 
     fn collect_rudis_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>> {
-        let self_pid = std::process::id() as i32;
         let windows = unsafe { content.windows() };
         let mut own = Vec::new();
         for idx in 0..windows.count() {
             let win = windows.objectAtIndex(idx);
             let pid = unsafe { win.owningApplication() }.map(|app| unsafe { app.processID() });
-            if pid == Some(self_pid) {
+            if pid
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(crate::screen_capture::is_excluded_rudis_pid)
+            {
                 own.push(win);
             }
         }

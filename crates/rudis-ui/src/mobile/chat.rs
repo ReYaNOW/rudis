@@ -74,6 +74,7 @@ pub(super) const NODE_SHEET_TAB_MEMBERS: GestureNodeId = GestureNodeId(11_001);
 pub(super) const NODE_SHEET_TAB_SEARCH: GestureNodeId = GestureNodeId(11_002);
 pub(super) const NODE_SHEET_SEARCH_FIELD: GestureNodeId = GestureNodeId(11_003);
 pub(super) const NODE_SHEET_LEAVE_CHAT: GestureNodeId = GestureNodeId(11_004);
+pub(super) const NODE_SHEET_BODY: GestureNodeId = GestureNodeId(11_005);
 pub(super) const NODE_SHEET_DYNAMIC_BASE: u64 = 11_100;
 const NODE_FEED_DYNAMIC_BASE: u64 = 12_000;
 
@@ -117,6 +118,7 @@ enum ChatHitAction {
 #[derive(Clone, Debug)]
 pub(super) enum SheetHitAction {
     ScrimTap,
+    ConsumeSheetTap,
     SetTab(ChatSheetTab),
     FocusSearch,
     AddMember(Uuid),
@@ -838,6 +840,15 @@ impl MobileChatScreen {
             feed_bottom = pr.y;
             pr
         });
+        if let Some(reply_id) = self.reply_to_id
+            && args
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.id == reply_id && m.deleted_at.is_some())
+        {
+            self.reply_to_id = None;
+        }
         let reply_bar_rect = self.reply_to_id.map(|_| {
             let reply_h = 44.0;
             let rr = snap_rect(
@@ -1845,5 +1856,114 @@ mod wave7_tests {
             cmd,
             CoreCommand::RemovePendingUpload { attachment_id } if *attachment_id == att_id
         )));
+    }
+}
+
+#[cfg(test)]
+mod wave8_tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn make_test_msg(chat_id: Uuid, seq: i64, sender_id: Uuid, deleted: bool) -> MessageDto {
+        let now = Utc::now();
+        MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("message {seq}"),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: now,
+            edited_at: None,
+            deleted_at: deleted.then_some(now),
+        }
+    }
+
+    #[test]
+    fn test_deleted_message_has_no_reply_hit_and_clears_active_reply_preserving_draft() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let active_msg = make_test_msg(chat_id, 1, sender_id, false);
+        let deleted_msg = make_test_msg(chat_id, 2, sender_id, true);
+        let active_id = active_msg.id;
+        let deleted_id = deleted_msg.id;
+
+        let mut snap = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![active_msg, deleted_msg],
+            ..AppStateSnapshot::default()
+        };
+        let stack = ScreenStack::new(ScreenId::Chat(chat_id));
+        let mut ime_texts = HashMap::new();
+        ime_texts.insert(ImeFieldId::ChatComposer, "my draft".to_owned());
+        screen.set_reply_to(Some(active_id));
+
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(2.0);
+        let mut avatars = AvatarTextureCache::new();
+        let mut images = ImageTextureCache::new();
+        list.begin(1000, 2000, 2.0, None);
+        let _ = screen.render(ChatRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            icons: &mut icons,
+            avatars: &mut avatars,
+            images: &mut images,
+            snapshot: &snap,
+            stack: &stack,
+            chat_id,
+            ime_texts: &ime_texts,
+            focused_field: Some(ImeFieldId::ChatComposer),
+            native_ime_overlay: false,
+            bottom_reserved_px: 0,
+            insets: MobileInsets::default(),
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+        });
+
+        assert!(screen.feed_hits.iter().any(|(_, _, a)| matches!(
+            a,
+            FeedHitAction::ReplyToMessage(id) if *id == active_id
+        )));
+        assert!(!screen.feed_hits.iter().any(|(_, _, a)| matches!(
+            a,
+            FeedHitAction::ReplyToMessage(id) if *id == deleted_id
+        )));
+        assert_eq!(screen.reply_to_id(), Some(active_id));
+        assert!(screen.layout().reply_bar_rect.is_some());
+
+        // Deleting the reply target clears reply_to_id and hides reply bar while keeping draft.
+        snap.messages[0].deleted_at = Some(Utc::now());
+        list.begin(1000, 2000, 2.0, None);
+        let _ = screen.render(ChatRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            icons: &mut icons,
+            avatars: &mut avatars,
+            images: &mut images,
+            snapshot: &snap,
+            stack: &stack,
+            chat_id,
+            ime_texts: &ime_texts,
+            focused_field: Some(ImeFieldId::ChatComposer),
+            native_ime_overlay: false,
+            bottom_reserved_px: 0,
+            insets: MobileInsets::default(),
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+        });
+
+        assert_eq!(screen.reply_to_id(), None);
+        assert!(screen.layout().reply_bar_rect.is_none());
+        assert_eq!(
+            ime_texts.get(&ImeFieldId::ChatComposer).map(String::as_str),
+            Some("my draft")
+        );
     }
 }

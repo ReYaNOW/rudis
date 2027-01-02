@@ -1169,21 +1169,14 @@ impl MediaEngine for AndroidMediaEngine {
             }
 
             if room_state == RoomConnectionState::Disconnected && self.is_active_session(sid) {
-                let (camera_enabled, camera_device, volumes) = {
+                let volumes = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if !self.is_active_session(sid) {
                         return Ok(());
                     }
-                    (
-                        st.camera_enabled,
-                        st.selected_camera.clone(),
-                        st.playout_volumes(),
-                    )
+                    st.playout_volumes()
                 };
                 let _ = self.bridge.set_playout_volumes(sid, &volumes);
-                if camera_enabled && self.is_active_session(sid) {
-                    let _ = self.bridge.set_camera_enabled(sid, true, &camera_device);
-                }
             }
             Ok(())
         })
