@@ -146,7 +146,7 @@ pub struct LiveKitWebhookParticipant {
 
 /// Mints an HS256 LiveKit Room JWT scoped strictly to `call:{call_id}` with
 /// `identity = user_id`, `canPublish = true`, `canSubscribe = true`,
-/// `canPublishData = false`, and 10-minute TTL.
+/// `canPublishData = true`, and 10-minute TTL.
 pub fn generate_room_token(
     api_key: &str,
     api_secret: &str,
@@ -177,7 +177,7 @@ pub fn generate_room_token(
             room_create: None,
             can_publish: Some(true),
             can_subscribe: Some(true),
-            can_publish_data: Some(false),
+            can_publish_data: Some(true),
         },
     };
 
@@ -519,7 +519,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn room_jwt_scopes_strictly_to_call_room_and_disables_data_publish() {
+    fn livekit_room_token_enables_can_publish_data() {
         let call_id = Uuid::new_v4();
         let user_id = Uuid::new_v4();
         let token = generate_room_token("lk-key", "lk-secret", call_id, user_id).unwrap();
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(data.claims.video.room_join, Some(true));
         assert_eq!(data.claims.video.can_publish, Some(true));
         assert_eq!(data.claims.video.can_subscribe, Some(true));
-        assert_eq!(data.claims.video.can_publish_data, Some(false));
+        assert_eq!(data.claims.video.can_publish_data, Some(true));
     }
 
     #[test]
