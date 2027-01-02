@@ -53,6 +53,27 @@ pub enum FeProcessOutcome {
     Unavailable,
 }
 
+/// Silence RMS threshold (dBFS) below which [`VoiceNoiseSuppressor::process_10ms_with_silence_bypass`]
+/// counts consecutive silent frames before bypassing `FastEnhancer-M`.
+pub const SILENCE_BYPASS_THRESHOLD_DB: f32 = -60.0;
+/// Number of consecutive 10 ms silent frames (500 ms) before draining and bypassing `FastEnhancer-M`.
+pub const SILENCE_HOLD_FRAMES: u32 = 50;
+/// Number of silent drain frames (30 ms) run through `FastEnhancer-M` to flush STFT/GRU state cleanly.
+pub const SILENCE_DRAIN_FRAMES: u8 = 3;
+/// Number of 10 ms frames (20 ms) kept in the circular pre-roll buffer to warm STFT/GRU on wake.
+pub const SILENCE_PREROLL_FRAMES: usize = 2;
+
+/// Outcome of [`VoiceNoiseSuppressor::process_10ms_with_silence_bypass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenoiseFrameOutcome {
+    /// Frame was processed normally (or neural mode is disabled).
+    Processed,
+    /// Deep silence bypassed `FastEnhancer-M` and zeroed the frame after draining.
+    BypassedSilence,
+    /// Transitional silent drain frame run through `FastEnhancer-M` to flush STFT/GRU state.
+    DrainFrame,
+}
+
 /// Noise suppression backend / profile for microphone capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NoiseSuppressionMode {
@@ -624,6 +645,27 @@ impl FeEngineSlot {
         }
     }
 
+    /// Non-blocking reset of streaming state and adapter buffers if `session_id` currently owns
+    /// the engine. Returns `false` if the slot lock is contended (`WouldBlock`), allowing real-time
+    /// audio threads to retry on a subsequent muted frame without blocking.
+    pub fn try_reset_for_session(&self, session_id: u64) -> bool {
+        #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+        {
+            let mut inner = match self.inner.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => return false,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            };
+            inner.reset_if_session(session_id);
+            true
+        }
+        #[cfg(not(all(feature = "fast-enhancer", has_fast_enhancer)))]
+        {
+            let _ = session_id;
+            true
+        }
+    }
+
     /// Releases native FastEnhancer-M buffers via `fe_free()` if the slot is not currently held
     /// by an active audio callback. Safe to call repeatedly; subsequent processing lazily
     /// re-initializes via `fe_init()`.
@@ -657,6 +699,64 @@ impl FeEngineSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SilencePhase {
+    Active { silent_streak: u32 },
+    Draining { remaining: u8 },
+    Bypassed,
+}
+
+struct SilenceBypassState {
+    phase: SilencePhase,
+    preroll: [[i16; FRAME_SAMPLES_10MS]; SILENCE_PREROLL_FRAMES],
+    preroll_write_idx: usize,
+    preroll_len: usize,
+}
+
+impl SilenceBypassState {
+    const fn new() -> Self {
+        Self {
+            phase: SilencePhase::Active { silent_streak: 0 },
+            preroll: [[0; FRAME_SAMPLES_10MS]; SILENCE_PREROLL_FRAMES],
+            preroll_write_idx: 0,
+            preroll_len: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.phase = SilencePhase::Active { silent_streak: 0 };
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+    }
+
+    fn push_preroll(&mut self, frame: &[i16; FRAME_SAMPLES_10MS]) {
+        self.preroll[self.preroll_write_idx] = *frame;
+        self.preroll_write_idx = (self.preroll_write_idx + 1) % SILENCE_PREROLL_FRAMES;
+        if self.preroll_len < SILENCE_PREROLL_FRAMES {
+            self.preroll_len += 1;
+        }
+    }
+
+    fn take_preroll_pair(&mut self) -> [[i16; FRAME_SAMPLES_10MS]; SILENCE_PREROLL_FRAMES] {
+        let pair = match self.preroll_len {
+            0 => [[0; FRAME_SAMPLES_10MS]; SILENCE_PREROLL_FRAMES],
+            1 => {
+                let latest_idx =
+                    (self.preroll_write_idx + SILENCE_PREROLL_FRAMES - 1) % SILENCE_PREROLL_FRAMES;
+                [[0; FRAME_SAMPLES_10MS], self.preroll[latest_idx]]
+            }
+            _ => {
+                let oldest_idx = self.preroll_write_idx;
+                let newest_idx = (self.preroll_write_idx + 1) % SILENCE_PREROLL_FRAMES;
+                [self.preroll[oldest_idx], self.preroll[newest_idx]]
+            }
+        };
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+        pair
+    }
+}
+
 /// Stateful voice noise suppressor supporting `FastEnhancer-M`
 /// (under `feature = "fast-enhancer"` and `cfg(has_fast_enhancer)`).
 ///
@@ -665,6 +765,10 @@ impl FeEngineSlot {
 pub struct VoiceNoiseSuppressor {
     mode: NoiseSuppressionMode,
     session_id: u64,
+    silence_bypass: SilenceBypassState,
+    fe_calls: u64,
+    muted_reset_done: bool,
+    last_fe_outcome: Option<FeProcessOutcome>,
 }
 
 impl Default for VoiceNoiseSuppressor {
@@ -683,6 +787,10 @@ impl VoiceNoiseSuppressor {
         Self {
             mode,
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            silence_bypass: SilenceBypassState::new(),
+            fe_calls: 0,
+            muted_reset_done: true,
+            last_fe_outcome: None,
         }
     }
 
@@ -700,6 +808,20 @@ impl VoiceNoiseSuppressor {
         self.session_id
     }
 
+    /// Total number of `FE_SLOT` processing invocations performed by this suppressor.
+    #[inline]
+    #[must_use]
+    pub fn fe_calls(&self) -> u64 {
+        self.fe_calls
+    }
+
+    /// Outcome of the most recent `FE_SLOT` invocation, if any.
+    #[inline]
+    #[must_use]
+    pub fn last_fe_outcome(&self) -> Option<FeProcessOutcome> {
+        self.last_fe_outcome
+    }
+
     /// Switches noise suppression mode, resetting streaming state on mode change.
     pub fn set_mode(&mut self, mode: NoiseSuppressionMode) {
         if self.mode == mode {
@@ -709,9 +831,22 @@ impl VoiceNoiseSuppressor {
         self.reset();
     }
 
-    /// Resets internal denoiser and framing adapter state for this session.
+    /// Resets internal denoiser, silence-bypass state, and framing adapter for this session.
     pub fn reset(&mut self) {
+        self.silence_bypass.reset();
+        self.muted_reset_done = true;
         FE_SLOT.reset_for_session(self.session_id);
+    }
+
+    /// Idempotent, strictly non-blocking mute/PTT-inactive reset: clears silence-bypass state
+    /// and attempts to reset `FE_SLOT` via `try_lock()` once per active->muted transition.
+    /// If `FE_SLOT` is currently contended, leaves `muted_reset_done = false` so the reset
+    /// completes on a subsequent muted frame without blocking real-time audio threads.
+    pub fn reset_for_muted(&mut self) {
+        self.silence_bypass.reset();
+        if !self.muted_reset_done && FE_SLOT.try_reset_for_session(self.session_id) {
+            self.muted_reset_done = true;
+        }
     }
 
     /// Eagerly initializes and warms up the global neural engine (when in neural mode) before
@@ -729,6 +864,14 @@ impl VoiceNoiseSuppressor {
         FE_SLOT.prepare()
     }
 
+    fn invoke_fe_10ms(&mut self, frame: &mut [i16; FRAME_SAMPLES_10MS]) -> FeProcessOutcome {
+        self.muted_reset_done = false;
+        self.fe_calls = self.fe_calls.saturating_add(1);
+        let outcome = FE_SLOT.try_process_10ms(self.session_id, frame);
+        self.last_fe_outcome = Some(outcome);
+        outcome
+    }
+
     /// Processes a single 10 ms (480-sample @ 48 kHz) mono `i16` frame in-place using
     /// `ADAPTER_PREFILL_10MS = 160` (minimal desktop latency).
     ///
@@ -737,7 +880,76 @@ impl VoiceNoiseSuppressor {
         if !self.mode.uses_neural() {
             return;
         }
-        let _ = FE_SLOT.try_process_10ms(self.session_id, frame);
+        let _ = self.invoke_fe_10ms(frame);
+    }
+
+    /// Processes a 10 ms (480-sample @ 48 kHz) mono `i16` frame with deep-silence bypass
+    /// (`< -60 dBFS` for 500 ms -> 3 drain frames -> bypass with 20 ms pre-roll warmup on wake).
+    pub fn process_10ms_with_silence_bypass(
+        &mut self,
+        frame: &mut [i16; FRAME_SAMPLES_10MS],
+    ) -> DenoiseFrameOutcome {
+        if !self.mode.uses_neural() {
+            return DenoiseFrameOutcome::Processed;
+        }
+        let (_, db) = crate::gate::compute_rms_and_db(frame);
+        let is_silent = db < SILENCE_BYPASS_THRESHOLD_DB;
+
+        match self.silence_bypass.phase {
+            SilencePhase::Active { silent_streak } => {
+                if !is_silent {
+                    self.silence_bypass.phase = SilencePhase::Active { silent_streak: 0 };
+                    let _ = self.invoke_fe_10ms(frame);
+                    DenoiseFrameOutcome::Processed
+                } else if silent_streak < SILENCE_HOLD_FRAMES {
+                    self.silence_bypass.phase = SilencePhase::Active {
+                        silent_streak: silent_streak.saturating_add(1),
+                    };
+                    let _ = self.invoke_fe_10ms(frame);
+                    DenoiseFrameOutcome::Processed
+                } else {
+                    self.silence_bypass.push_preroll(frame);
+                    self.silence_bypass.phase = SilencePhase::Draining {
+                        remaining: SILENCE_DRAIN_FRAMES.saturating_sub(1),
+                    };
+                    let _ = self.invoke_fe_10ms(frame);
+                    DenoiseFrameOutcome::DrainFrame
+                }
+            }
+            SilencePhase::Draining { remaining } => {
+                if !is_silent {
+                    self.silence_bypass.reset();
+                    let _ = self.invoke_fe_10ms(frame);
+                    DenoiseFrameOutcome::Processed
+                } else {
+                    self.silence_bypass.push_preroll(frame);
+                    let _ = self.invoke_fe_10ms(frame);
+                    if remaining <= 1 {
+                        self.silence_bypass.phase = SilencePhase::Bypassed;
+                    } else {
+                        self.silence_bypass.phase = SilencePhase::Draining {
+                            remaining: remaining - 1,
+                        };
+                    }
+                    DenoiseFrameOutcome::DrainFrame
+                }
+            }
+            SilencePhase::Bypassed => {
+                if is_silent {
+                    self.silence_bypass.push_preroll(frame);
+                    frame.fill(0);
+                    DenoiseFrameOutcome::BypassedSilence
+                } else {
+                    let mut preroll = self.silence_bypass.take_preroll_pair();
+                    for pre_frame in &mut preroll {
+                        let _ = self.invoke_fe_10ms(pre_frame);
+                    }
+                    self.silence_bypass.phase = SilencePhase::Active { silent_streak: 0 };
+                    let _ = self.invoke_fe_10ms(frame);
+                    DenoiseFrameOutcome::Processed
+                }
+            }
+        }
     }
 
     /// Processes an arbitrary 48 kHz mono `i16` chunk (`1 <= samples.len() <= 4800`) in-place
@@ -747,7 +959,10 @@ impl VoiceNoiseSuppressor {
             return Err(DenoiseError::InvalidFrameLen);
         }
         if self.mode.uses_neural() {
-            let _ = FE_SLOT.try_process_samples(self.session_id, samples);
+            self.muted_reset_done = false;
+            self.fe_calls = self.fe_calls.saturating_add(1);
+            let outcome = FE_SLOT.try_process_samples(self.session_id, samples);
+            self.last_fe_outcome = Some(outcome);
         }
         Ok(())
     }
@@ -1368,5 +1583,300 @@ mod tests {
             );
             assert_eq!(inner.adapter.in_len, 0);
         }
+    }
+
+    #[test]
+    fn silence_below_minus60_dbfs_for_500ms_bypasses_fast_enhancer_after_drain() {
+        #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        let _ = suppressor.prepare();
+
+        // -65 dBFS quiet floor (amplitude ~18 -> ~-65.2 dBFS).
+        let quiet = [18_i16; FRAME_SAMPLES_10MS];
+        for i in 0..50 {
+            let mut frame = quiet;
+            assert_eq!(
+                suppressor.process_10ms_with_silence_bypass(&mut frame),
+                DenoiseFrameOutcome::Processed,
+                "frame {i} within 500 ms silence hold must still be Processed"
+            );
+        }
+        for i in 0..3 {
+            let mut frame = quiet;
+            assert_eq!(
+                suppressor.process_10ms_with_silence_bypass(&mut frame),
+                DenoiseFrameOutcome::DrainFrame,
+                "drain frame {i} must return DrainFrame"
+            );
+        }
+
+        let calls_after_drain = suppressor.fe_calls();
+        for i in 0..30 {
+            let mut frame = if i % 2 == 0 {
+                quiet
+            } else {
+                [0_i16; FRAME_SAMPLES_10MS]
+            };
+            assert_eq!(
+                suppressor.process_10ms_with_silence_bypass(&mut frame),
+                DenoiseFrameOutcome::BypassedSilence,
+                "silent frame {i} after drain must bypass FastEnhancer"
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            suppressor.fe_calls(),
+            calls_after_drain,
+            "FE_SLOT must not be called during BypassedSilence"
+        );
+
+        // Extreme amplitudes (i16::MIN / i16::MAX) must wake cleanly without overflow.
+        let mut extreme = [i16::MIN; FRAME_SAMPLES_10MS];
+        extreme[1] = i16::MAX;
+        assert_eq!(
+            suppressor.process_10ms_with_silence_bypass(&mut extreme),
+            DenoiseFrameOutcome::Processed
+        );
+
+        // Repeated mute/unmute resets must be idempotent and leave bypass state active.
+        suppressor.reset_for_muted();
+        suppressor.reset_for_muted();
+        let mut after_mute = quiet;
+        assert_eq!(
+            suppressor.process_10ms_with_silence_bypass(&mut after_mute),
+            DenoiseFrameOutcome::Processed
+        );
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    #[test]
+    fn reset_for_muted_is_non_blocking_when_fe_slot_busy_and_retries_after_unlock() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        let supported = suppressor.prepare();
+
+        // Process an active frame so this suppressor owns `FE_SLOT` and `muted_reset_done` is false.
+        let mut active = [4000_i16; FRAME_SAMPLES_10MS];
+        let _ = suppressor.process_10ms_with_silence_bypass(&mut active);
+        assert!(
+            !suppressor.muted_reset_done,
+            "active processing must clear muted_reset_done"
+        );
+
+        let reset_before = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+
+        // Hold `FE_SLOT.inner` and invoke `reset_for_muted()` from another thread with a timeout
+        // so a blocking `Mutex::lock()` fails cleanly instead of hanging the test runner.
+        let guard = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !FE_SLOT.try_reset_for_session(suppressor.session_id()),
+            "try_reset_for_session must return false while FE_SLOT is contended"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            suppressor.reset_for_muted();
+            let _ = done_tx.send(suppressor);
+        });
+
+        let recv = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let non_blocking = recv.is_ok();
+        drop(guard);
+
+        let mut suppressor = match recv {
+            Ok(s) => s,
+            Err(_) => done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker thread should unblock after FE_SLOT release"),
+        };
+        worker.join().expect("worker thread should join");
+
+        assert!(
+            non_blocking,
+            "reset_for_muted must not block while FE_SLOT is held"
+        );
+        assert!(
+            !suppressor.muted_reset_done,
+            "muted_reset_done must remain false when FE_SLOT is busy so reset retries on next muted frame"
+        );
+        {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.reset_count, reset_before,
+                "FE_SLOT must not be reset while contended"
+            );
+        }
+
+        // Now that FE_SLOT is free, reset_for_muted must complete the reset and become idempotent.
+        suppressor.reset_for_muted();
+        assert!(
+            suppressor.muted_reset_done,
+            "muted_reset_done must become true once FE_SLOT reset succeeds"
+        );
+        let reset_after_first = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+        if supported {
+            assert_eq!(
+                reset_after_first,
+                reset_before + 1,
+                "FE_SLOT must reset once on first uncontended muted frame"
+            );
+        }
+
+        // Subsequent muted frame must be a no-op (idempotent).
+        suppressor.reset_for_muted();
+        let reset_after_second = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+        assert_eq!(
+            reset_after_second, reset_after_first,
+            "subsequent reset_for_muted must not re-reset FE_SLOT"
+        );
+    }
+
+    #[test]
+    fn speech_onset_warms_stft_with_20ms_preroll_without_clipping_or_zero_onset() {
+        #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        let supported = suppressor.prepare();
+
+        // Enter BypassedSilence and fill the 2-frame (20 ms) pre-roll ring buffer.
+        for _ in 0..60 {
+            let mut frame = [10_i16; FRAME_SAMPLES_10MS];
+            let _ = suppressor.process_10ms_with_silence_bypass(&mut frame);
+        }
+        let calls_before_wake = suppressor.fe_calls();
+
+        // Speech onset (>= -60 dBFS): 300 Hz tone at amplitude 8000 (~-15 dBFS).
+        let two_pi_f = 2.0 * std::f64::consts::PI * 300.0 / 48_000.0;
+        let mut phase = 0.0_f64;
+        let mut saw_nonzero = false;
+        for idx in 0..6 {
+            let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+            for s in &mut frame {
+                phase += two_pi_f;
+                *s = (phase.sin() * 8000.0) as i16;
+            }
+            let outcome = suppressor.process_10ms_with_silence_bypass(&mut frame);
+            assert_eq!(outcome, DenoiseFrameOutcome::Processed);
+            if idx == 0 {
+                assert_eq!(
+                    suppressor.fe_calls(),
+                    calls_before_wake + 3,
+                    "wake frame must run 2 pre-roll frames + 1 current frame"
+                );
+            }
+            assert!(
+                frame.iter().all(|&s| s > i16::MIN && s < i16::MAX),
+                "speech onset frame {idx} must not clip"
+            );
+            if idx <= 2 && frame.iter().any(|&s| s.abs() > 200) {
+                saw_nonzero = true;
+            }
+        }
+        if supported {
+            assert!(
+                saw_nonzero,
+                "speech onset after 20 ms pre-roll must preserve non-zero energy"
+            );
+        }
+
+        // Short burst (< 10 ms) inside a frame wakes cleanly.
+        for _ in 0..60 {
+            let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+            let _ = suppressor.process_10ms_with_silence_bypass(&mut frame);
+        }
+        let calls_before_burst = suppressor.fe_calls();
+        let mut burst = [0_i16; FRAME_SAMPLES_10MS];
+        for s in burst.iter_mut().take(48) {
+            *s = 6000;
+        }
+        assert_eq!(
+            suppressor.process_10ms_with_silence_bypass(&mut burst),
+            DenoiseFrameOutcome::Processed
+        );
+        assert_eq!(suppressor.fe_calls(), calls_before_burst + 3);
+    }
+
+    #[test]
+    #[ignore = "SIMD release micro-benchmark: run with --release -- --ignored --nocapture"]
+    fn bench_fast_enhancer_simd_and_fastpaths() {
+        #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        assert!(
+            suppressor.prepare(),
+            "FastEnhancer-M must be available for SIMD benchmark"
+        );
+
+        let two_pi_f = 2.0 * std::f64::consts::PI * 300.0 / 48_000.0;
+        let mut speech_template = [0_i16; FRAME_SAMPLES_10MS];
+        for (i, s) in speech_template.iter_mut().enumerate() {
+            *s = ((i as f64 * two_pi_f).sin() * 8000.0) as i16;
+        }
+        let silence_template = [12_i16; FRAME_SAMPLES_10MS]; // ~-68 dBFS
+
+        // Warmup.
+        for _ in 0..20 {
+            let mut f = speech_template;
+            let _ = suppressor.process_10ms_with_silence_bypass(&mut f);
+        }
+
+        const ITERS: usize = 500;
+        let t_speech = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut f = speech_template;
+            let out = suppressor.process_10ms_with_silence_bypass(&mut f);
+            std::hint::black_box((out, f[0]));
+        }
+        let speech_us = t_speech.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        // Drive into BypassedSilence.
+        for _ in 0..60 {
+            let mut f = silence_template;
+            let _ = suppressor.process_10ms_with_silence_bypass(&mut f);
+        }
+        let calls_before_silence = suppressor.fe_calls();
+        let t_silence = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut f = silence_template;
+            let out = suppressor.process_10ms_with_silence_bypass(&mut f);
+            std::hint::black_box((out, f[0]));
+        }
+        let silence_us = t_silence.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+        assert_eq!(suppressor.fe_calls(), calls_before_silence);
+
+        // Muted fast-path.
+        let calls_before_muted = suppressor.fe_calls();
+        let t_muted = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut f = speech_template;
+            suppressor.reset_for_muted();
+            f.fill(0);
+            std::hint::black_box(f[0]);
+        }
+        let muted_us = t_muted.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+        assert_eq!(suppressor.fe_calls(), calls_before_muted);
+
+        println!(
+            "B3_BENCH: speech={speech_us:.2} us/frame | silence={silence_us:.2} us/frame | muted={muted_us:.2} us/frame"
+        );
+        assert!(
+            speech_us < 2000.0,
+            "speech frame {speech_us:.2} us exceeds 2000 us SIMD release budget"
+        );
+        assert!(silence_us < speech_us);
+        assert!(muted_us < speech_us);
     }
 }

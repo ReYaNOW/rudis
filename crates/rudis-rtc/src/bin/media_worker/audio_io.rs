@@ -471,6 +471,10 @@ struct CaptureLoopState {
     last_vp_config: VoiceProcessingConfig,
     last_effective_apm_ns: bool,
     aec_delay: AecDelayTracker,
+    #[cfg(test)]
+    apm_process_calls: u64,
+    #[cfg(test)]
+    emitted_mic_levels: Vec<f32>,
 }
 
 impl CaptureLoopState {
@@ -526,6 +530,10 @@ impl CaptureLoopState {
             last_vp_config: vp,
             last_effective_apm_ns: effective_apm_ns,
             aec_delay,
+            #[cfg(test)]
+            apm_process_calls: 0,
+            #[cfg(test)]
+            emitted_mic_levels: Vec::new(),
         }
     }
 
@@ -581,22 +589,34 @@ fn apply_capture_gate_and_gain(
     loop_state.current_input_gain = target_gain;
 }
 
-fn process_and_publish_capture_frame(
-    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
-    audio_state: &Arc<SharedAudioState>,
-    audio_metrics: &AudioIoMetrics,
-    audio_source: &NativeAudioSource,
-    rt_handle: &tokio::runtime::Handle,
-    loop_state: &mut CaptureLoopState,
-) {
-    let t0 = Instant::now();
+fn emit_local_mic_level(level: f32, loop_state: &mut CaptureLoopState) {
+    emit_event(&WorkerEvent::LocalMicLevel { level });
     #[cfg(test)]
     {
-        audio_state
-            .capture_frames_published
-            .fetch_add(1, Ordering::Relaxed);
+        loop_state.emitted_mic_levels.push(level);
     }
+    #[cfg(not(test))]
+    {
+        let _ = loop_state;
+    }
+}
 
+fn emit_zero_mic_level_once(t0: Instant, loop_state: &mut CaptureLoopState) {
+    loop_state.peak_rms = 0.0;
+    if !loop_state.last_emitted_zero {
+        emit_local_mic_level(0.0, loop_state);
+        loop_state.last_emitted_zero = true;
+        loop_state.last_level_emit = Some(t0);
+    }
+}
+
+fn run_capture_apm_stage(
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    audio_state: &Arc<SharedAudioState>,
+    loop_state: &mut CaptureLoopState,
+    vp: VoiceProcessingConfig,
+    effective_apm_ns: bool,
+) {
     // 1) Dynamic AEC delay (EMA + clamp [10, 250] + >=5 ms hysteresis).
     let new_delay = loop_state.aec_delay.update(
         audio_state.playout_queued_ms(),
@@ -607,18 +627,7 @@ fn process_and_publish_capture_frame(
         audio_state.set_aec_delay_ms(delay_ms);
     }
 
-    // 2) Sync neural suppressor mode before APM so `effective_apm_noise_suppression()`
-    //    reflects FastEnhancer availability on the very same frame (including live toggles).
-    let vp = audio_state.voice_processing();
-    if loop_state.noise_suppressor.mode() != vp.noise_mode {
-        loop_state.noise_suppressor.set_mode(vp.noise_mode);
-        if vp.uses_neural() {
-            let _ = loop_state.noise_suppressor.prepare();
-        }
-    }
-
-    // 3) WebRTC APM (brief `apm` lock only; never held with any other lock).
-    let effective_apm_ns = vp.effective_apm_noise_suppression();
+    // 2) WebRTC APM (brief `apm` lock only; never held with any other lock).
     let apm_reconfig = effective_apm_ns != loop_state.last_effective_apm_ns
         || vp.apm_high_pass_filter() != loop_state.last_vp_config.apm_high_pass_filter()
         || vp.agc_enabled != loop_state.last_vp_config.agc_enabled;
@@ -636,13 +645,135 @@ fn process_and_publish_capture_frame(
             let _ = apm.set_stream_delay_ms(delay_ms);
         }
         let _ = apm.process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
+        #[cfg(test)]
+        {
+            loop_state.apm_process_calls = loop_state.apm_process_calls.saturating_add(1);
+        }
     }
     loop_state.last_vp_config = vp;
     loop_state.last_effective_apm_ns = effective_apm_ns;
+}
 
-    // 4) Built-in FastEnhancer-M post-processing (capture-thread owned; serialized via global
-    //    C engine mutex only when neural mode is active).
-    loop_state.noise_suppressor.process_10ms(frame_10ms);
+fn publish_capture_frame_to_source(
+    frame_10ms: &[i16; FRAME_SAMPLES_10MS],
+    audio_metrics: &AudioIoMetrics,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    let audio_frame = AudioFrame {
+        data: Cow::Borrowed(frame_10ms.as_slice()),
+        sample_rate: TARGET_SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES_10MS as u32,
+    };
+    let t_enc = Instant::now();
+    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
+    AudioIoMetrics::store_opt_ms(
+        &audio_metrics.audio_encode_ms_bits,
+        t_enc.elapsed().as_secs_f32() * 1000.0,
+    );
+}
+
+fn process_and_publish_capture_frame(
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    audio_state: &Arc<SharedAudioState>,
+    audio_metrics: &AudioIoMetrics,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+    loop_state: &mut CaptureLoopState,
+) {
+    let t0 = Instant::now();
+    #[cfg(test)]
+    {
+        audio_state
+            .capture_frames_published
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let deafened = audio_state.deafened();
+    let mic_muted = audio_state.mic_muted();
+    let ptt_inactive_after_hold = if !deafened && !mic_muted {
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            matches!(vg.mode(), VoiceMode::PushToTalk { active: false })
+                && !vg.evaluate(&[], t0).transmitting
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    // Fast-path A: deafened (playout is also disabled) -> skip BOTH FastEnhancer-M and WebRTC APM.
+    if deafened {
+        loop_state.noise_suppressor.reset_for_muted();
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.reset();
+            let _ = vg.take_force_cut();
+        }
+        apply_capture_gate_and_gain(
+            frame_10ms,
+            false,
+            true,
+            false,
+            audio_state.input_gain(),
+            loop_state,
+        );
+        AudioIoMetrics::store_opt_ms(
+            &audio_metrics.audio_capture_ms_bits,
+            t0.elapsed().as_secs_f32() * 1000.0,
+        );
+        emit_zero_mic_level_once(t0, loop_state);
+        publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
+        return;
+    }
+
+    // Sync neural suppressor mode before APM so `effective_apm_noise_suppression()`
+    // reflects FastEnhancer availability on the very same frame (including live toggles).
+    let vp = audio_state.voice_processing();
+    if loop_state.noise_suppressor.mode() != vp.noise_mode {
+        loop_state.noise_suppressor.set_mode(vp.noise_mode);
+        if vp.uses_neural() {
+            let _ = loop_state.noise_suppressor.prepare();
+        }
+    }
+    let effective_apm_ns = vp.effective_apm_noise_suppression();
+
+    // Fast-path B: mic_muted or PTT released after PTT_HOLD_MS (150 ms) -> keep WebRTC APM
+    // (AEC + HPF + current `effective_apm_ns`) so echo canceller stays converged without
+    // recreating APM on mute/unmute or PTT, skip FE, reset denoiser & VoiceGate, and emit
+    // LocalMicLevel { level: 0.0 } once.
+    if mic_muted || ptt_inactive_after_hold {
+        run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
+        loop_state.noise_suppressor.reset_for_muted();
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.reset();
+            let _ = vg.take_force_cut();
+        }
+        apply_capture_gate_and_gain(
+            frame_10ms,
+            false,
+            true,
+            false,
+            audio_state.input_gain(),
+            loop_state,
+        );
+        AudioIoMetrics::store_opt_ms(
+            &audio_metrics.audio_capture_ms_bits,
+            t0.elapsed().as_secs_f32() * 1000.0,
+        );
+        emit_zero_mic_level_once(t0, loop_state);
+        publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
+        return;
+    }
+
+    // 1-3) WebRTC APM (AEC + HPF + effective APM NS).
+    run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
+
+    // 4) Built-in FastEnhancer-M post-processing with post-APM deep-silence bypass (< -60 dBFS)
+    //    and 20 ms pre-roll warmup on speech onset.
+    let _ = loop_state
+        .noise_suppressor
+        .process_10ms_with_silence_bypass(frame_10ms);
 
     // 5) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
     let (gate, force_cut) = if let Ok(mut vg) = audio_state.voice_gate.lock() {
@@ -684,27 +815,14 @@ fn process_and_publish_capture_frame(
     if due {
         let is_zero = loop_state.peak_rms <= 0.0;
         if !is_zero || !loop_state.last_emitted_zero {
-            emit_event(&WorkerEvent::LocalMicLevel {
-                level: loop_state.peak_rms,
-            });
+            emit_local_mic_level(loop_state.peak_rms, loop_state);
             loop_state.last_emitted_zero = is_zero;
         }
         loop_state.last_level_emit = Some(t0);
         loop_state.peak_rms = 0.0;
     }
 
-    let audio_frame = AudioFrame {
-        data: Cow::Borrowed(frame_10ms.as_slice()),
-        sample_rate: TARGET_SAMPLE_RATE,
-        num_channels: 1,
-        samples_per_channel: FRAME_SAMPLES_10MS as u32,
-    };
-    let t_enc = Instant::now();
-    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
-    AudioIoMetrics::store_opt_ms(
-        &audio_metrics.audio_encode_ms_bits,
-        t_enc.elapsed().as_secs_f32() * 1000.0,
-    );
+    publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
 }
 
 #[cfg(test)]
@@ -2275,5 +2393,459 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn desktop_muted_and_ptt_released_skip_fe_keep_aec_and_emit_zero_mic_level_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // Process active loud frames past STFT warmup so a non-zero LocalMicLevel is emitted
+        // and `last_emitted_zero` becomes false before muting.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        for _ in 0..4 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            loop_state.last_level_emit = None;
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert!(loop_state.noise_suppressor.fe_calls() >= 4);
+        assert_eq!(loop_state.apm_process_calls, 4);
+        assert!(!loop_state.last_emitted_zero);
+
+        // Mute mic: FE must be skipped, APM (AEC + HPF, effective_apm_ns = false) must keep running,
+        // and LocalMicLevel { level: 0.0 } must be emitted exactly once.
+        audio_state.set_mic_muted(true);
+        let fe_before_mute = loop_state.noise_suppressor.fe_calls();
+        let apm_before_mute = loop_state.apm_process_calls;
+        let emits_before_mute = loop_state.emitted_mic_levels.len();
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_mute,
+            "mic_muted must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_mute + 10,
+            "mic_muted must keep WebRTC APM (AEC) running"
+        );
+        assert!(!loop_state.last_effective_apm_ns);
+        assert_eq!(
+            &loop_state.emitted_mic_levels[emits_before_mute..],
+            &[0.0],
+            "mic_muted must emit LocalMicLevel 0.0 exactly once"
+        );
+
+        // Unmute and switch to released PTT (after PTT_HOLD_MS): FE skipped, APM keeps running.
+        audio_state.set_mic_muted(false);
+        {
+            let mut vg = audio_state.voice_gate.lock().unwrap();
+            vg.set_mode(VoiceMode::PushToTalk { active: false });
+            vg.reset();
+        }
+        let fe_before_ptt = loop_state.noise_suppressor.fe_calls();
+        let apm_before_ptt = loop_state.apm_process_calls;
+        let emits_before_ptt = loop_state.emitted_mic_levels.len();
+        for _ in 0..5 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_ptt,
+            "released PTT after hold must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_ptt + 5,
+            "released PTT after hold must keep WebRTC APM (AEC) running"
+        );
+        assert_eq!(
+            loop_state.emitted_mic_levels.len(),
+            emits_before_ptt,
+            "already-zero mic level must not re-emit on released PTT"
+        );
+    }
+
+    #[test]
+    fn desktop_deafened_skips_both_fe_and_apm() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        for _ in 0..4 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            loop_state.last_level_emit = None;
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert!(!loop_state.last_emitted_zero);
+
+        audio_state.set_deafened(true);
+        let fe_before = loop_state.noise_suppressor.fe_calls();
+        let apm_before = loop_state.apm_process_calls;
+        let emits_before = loop_state.emitted_mic_levels.len();
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before,
+            "deafened must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls, apm_before,
+            "deafened must skip WebRTC APM"
+        );
+        assert_eq!(
+            &loop_state.emitted_mic_levels[emits_before..],
+            &[0.0],
+            "deafened must emit LocalMicLevel 0.0 exactly once"
+        );
+    }
+
+    #[test]
+    fn vad_minus42_dbfs_threshold_unaffected_by_minus60_silence_bypass() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // 1) Drive deep silence (-65 dBFS) past 500 ms hold + 3 drain frames:
+        //    FE stops being called, APM (AEC) continues running, output is zero.
+        for _ in 0..55 {
+            let mut quiet = [18_i16; FRAME_SAMPLES_10MS];
+            process_and_publish_capture_frame(
+                &mut quiet,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(quiet.iter().all(|&s| s == 0));
+        }
+        let fe_after_enter_bypass = loop_state.noise_suppressor.fe_calls();
+        let apm_after_enter_bypass = loop_state.apm_process_calls;
+        for _ in 0..10 {
+            let mut quiet = [18_i16; FRAME_SAMPLES_10MS];
+            process_and_publish_capture_frame(
+                &mut quiet,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(quiet.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_after_enter_bypass,
+            "deep silence (-65 dBFS) must bypass FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_after_enter_bypass + 10,
+            "deep silence must keep WebRTC APM (AEC) running"
+        );
+
+        // 2) Signal at ~ -48 dBFS (above -60 dBFS bypass, below -42 dBFS VAD):
+        //    wakes FE, but VAD (-42 dBFS) must remain closed.
+        let mut phase = 0.0_f64;
+        let mut sub_vad = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.0056,
+            &mut sub_vad,
+        );
+        process_and_publish_capture_frame(
+            &mut sub_vad,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(
+            loop_state.noise_suppressor.fe_calls() > fe_after_enter_bypass,
+            "-48 dBFS signal must wake FastEnhancer-M from -60 dBFS silence bypass"
+        );
+        assert!(
+            sub_vad.iter().all(|&s| s == 0),
+            "-48 dBFS signal must stay gated closed by -42 dBFS VAD threshold"
+        );
+
+        // 3) Speech at ~ -20 dBFS (well above -42 dBFS VAD): must open and transmit non-zero audio.
+        let mut transmitted = false;
+        for _ in 0..4 {
+            let mut loud = [0_i16; FRAME_SAMPLES_10MS];
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.15,
+                &mut loud,
+            );
+            process_and_publish_capture_frame(
+                &mut loud,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            if loud.iter().any(|&s| s != 0) {
+                transmitted = true;
+            }
+        }
+        assert!(
+            transmitted,
+            "speech above -42 dBFS must open VAD and transmit audio"
+        );
+    }
+
+    #[test]
+    fn desktop_mic_muted_and_ptt_preserve_apm_ns_in_webrtc_clean_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        // `ai_noise_suppression = false` -> `NoiseSuppressionMode::WebRtcClean`,
+        // where `vp.effective_apm_noise_suppression() == true`.
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            false,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "WebRtcClean must start with effective_apm_ns = true"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.25,
+            &mut frame,
+        );
+        process_and_publish_capture_frame(
+            &mut frame,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(loop_state.last_effective_apm_ns);
+        assert!(audio_state.apm_applied_ns());
+
+        // Mute mic: Fast-path B must keep `effective_apm_ns == true` so WebRTC APM is not
+        // recreated (preserving AEC state) on mute/unmute.
+        audio_state.set_mic_muted(true);
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "mic_muted in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        // Released PTT after hold must likewise preserve `effective_apm_ns == true`.
+        audio_state.set_mic_muted(false);
+        {
+            let mut vg = audio_state.voice_gate.lock().unwrap();
+            vg.set_mode(VoiceMode::PushToTalk { active: false });
+            vg.reset();
+        }
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "released PTT in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
     }
 }

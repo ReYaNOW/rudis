@@ -13,8 +13,8 @@ use rudis_core::{
     VoiceMode, YuvI420Frame, sanitize_audio_gain,
 };
 use rudis_denoise::{
-    FE_SLOT, FeProcessOutcome, GateEnvelopeTarget, GateMode, PeakLimiter, SmoothGateEnvelope,
-    TARGET_SAMPLE_RATE, VoiceGate, fast_enhancer_available, soft_clip,
+    FE_SLOT, GateEnvelopeTarget, GateMode, NoiseSuppressionMode, PeakLimiter, SmoothGateEnvelope,
+    TARGET_SAMPLE_RATE, VoiceGate, VoiceNoiseSuppressor, fast_enhancer_available, soft_clip,
 };
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
@@ -144,6 +144,7 @@ struct AudioPipelineInner {
     voice_gate: VoiceGate,
     gate_envelope: SmoothGateEnvelope,
     peak_limiter: PeakLimiter,
+    noise_suppressor: VoiceNoiseSuppressor,
     mono_i16: [i16; MAX_AUDIO_FRAMES],
     mono_f32: [f32; MAX_AUDIO_FRAMES],
     slow_frame_streak: u8,
@@ -165,6 +166,7 @@ impl AudioPipelineInner {
             voice_gate: VoiceGate::new(voice_mode_to_gate_mode(VoiceMode::default())),
             gate_envelope: SmoothGateEnvelope::new(TARGET_SAMPLE_RATE),
             peak_limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
+            noise_suppressor: VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer),
             mono_i16: [0; MAX_AUDIO_FRAMES],
             mono_f32: [0.0; MAX_AUDIO_FRAMES],
             slow_frame_streak: 0,
@@ -214,40 +216,14 @@ impl AudioPipelineInner {
         bands: usize,
         desired_webrtc_ns: &AtomicBool,
     ) {
-        if !self.ai_noise_suppression {
-            desired_webrtc_ns.store(false, Ordering::Release);
-            return;
-        }
-        if sample_rate != TARGET_SAMPLE_RATE || bands != 1 || self.fe_fallback_active {
-            desired_webrtc_ns.store(true, Ordering::Release);
-            return;
-        }
-
-        let started = Instant::now();
-        let outcome = FE_SLOT.try_process_samples(call_session_id, &mut self.mono_i16[..frames]);
-        let elapsed = self.effective_fe_duration(started.elapsed());
-        let budget_units = u32::try_from(frames.div_ceil(320).max(1)).unwrap_or(u32::MAX);
-        let frame_budget = SLOW_FRAME_BUDGET.saturating_mul(budget_units);
-
-        match outcome {
-            FeProcessOutcome::Processed => {
-                if elapsed > frame_budget {
-                    self.slow_frame_streak = self.slow_frame_streak.saturating_add(1);
-                    if self.slow_frame_streak >= SLOW_FRAME_FALLBACK_STREAK {
-                        self.fe_fallback_active = true;
-                        desired_webrtc_ns.store(true, Ordering::Release);
-                    }
-                } else {
-                    self.slow_frame_streak = 0;
-                    desired_webrtc_ns.store(false, Ordering::Release);
-                }
-            }
-            FeProcessOutcome::BusyPassthrough => {}
-            FeProcessOutcome::FallbackToWebRtcNs | FeProcessOutcome::Unavailable => {
-                self.fe_fallback_active = true;
-                desired_webrtc_ns.store(true, Ordering::Release);
-            }
-        }
+        media_lowbw::run_fast_enhancer_with_silence_bypass(
+            self,
+            call_session_id,
+            frames,
+            sample_rate,
+            bands,
+            desired_webrtc_ns,
+        );
     }
 }
 
@@ -305,6 +281,7 @@ impl AudioPipelineState {
             inner.voice_gate.reset();
             inner.gate_envelope.reset();
             inner.peak_limiter.reset();
+            inner.noise_suppressor.reset();
             inner.last_mic_level_emit = None;
             inner.ai_noise_suppression
         };
@@ -415,6 +392,7 @@ impl AudioPipelineState {
 
         if inner.mic_muted || inner.deafened || inner.audio_focus_muted {
             pcm[..total_samples].fill(0);
+            inner.noise_suppressor.reset_for_muted();
             inner.gate_envelope.reset();
             return inner.maybe_emit_mic_level(0.0, now);
         }
@@ -1486,6 +1464,9 @@ impl MediaEngine for AndroidMediaEngine {
         }
     }
 }
+
+#[path = "media_lowbw.rs"]
+mod media_lowbw;
 
 #[cfg(test)]
 #[path = "media_tests.rs"]
