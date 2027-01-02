@@ -360,7 +360,7 @@ async fn download_attachment_range_206_416_and_404_rbac_uncompressed() {
         "INSERT INTO attachments \
             (id, chat_id, uploader_id, message_id, kind, original_filename, mime_type, \
              size_bytes, storage_rel_path, sha256, orphan_since) \
-         VALUES ($1, $2, $3, NULL, 'file', 'empty.bin', 'application/octet-stream', 0, $4, $5, now())",
+         VALUES ($1, $2, $3, NULL, 'file', 'empty.bin', 'application/octet-stream', 1, $4, $5, now())",
     )
     .bind(zero_att_id)
     .bind(chat.id)
