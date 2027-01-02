@@ -198,11 +198,6 @@ impl Stage4Server {
     }
 }
 
-async fn connect_test_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
-    PgPool::connect(&url).await.expect("connect postgres")
-}
-
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
@@ -212,10 +207,9 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn download_attachment_range_206_416_and_404_rbac_uncompressed() {
-    let pool = connect_test_pool().await;
+async fn download_attachment_range_206_416_and_404_rbac_uncompressed(pool: PgPool) {
     let srv = Stage4Server::start(pool.clone(), true).await;
 
     let alice = srv.register_user("rng_a").await;
@@ -457,10 +451,9 @@ async fn download_attachment_range_206_416_and_404_rbac_uncompressed() {
     );
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_init_idempotent_conflict_409_quota_429_and_aborted_410() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_init_idempotent_conflict_409_quota_429_and_aborted_410(pool: PgPool) {
     let srv = Stage4Server::start(pool, false).await;
 
     let alice = srv.register_user("init_a").await;
@@ -585,10 +578,9 @@ async fn resumable_upload_init_idempotent_conflict_409_quota_429_and_aborted_410
     assert_eq!(r_aborted.status(), StatusCode::GONE);
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_chunk_positional_retry_checked_add_overflow_and_409_offset() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_chunk_positional_retry_checked_add_overflow_and_409_offset(pool: PgPool) {
     let srv = Stage4Server::start(pool, false).await;
 
     let alice = srv.register_user("chk_a").await;
@@ -729,10 +721,11 @@ async fn resumable_upload_chunk_positional_retry_checked_add_overflow_and_409_of
     assert_eq!(att.sha256.as_deref(), Some(sha256_hex(&payload).as_str()));
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_complete_rejects_aborted_410_before_validation_and_handles_kick_403() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_complete_rejects_aborted_410_before_validation_and_handles_kick_403(
+    pool: PgPool,
+) {
     let srv = Stage4Server::start(pool.clone(), false).await;
 
     let owner = srv.register_user("cmp_owner").await;
@@ -863,10 +856,9 @@ async fn resumable_upload_complete_rejects_aborted_410_before_validation_and_han
     assert_eq!(att_count, 0);
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_complete_idempotent_and_410_after_orphan_gc() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_complete_idempotent_and_410_after_orphan_gc(pool: PgPool) {
     let srv = Stage4Server::start(pool.clone(), false).await;
 
     let alice = srv.register_user("idem_a").await;
@@ -977,10 +969,9 @@ async fn resumable_upload_complete_idempotent_and_410_after_orphan_gc() {
     assert_eq!(reinit_after_gc.status(), StatusCode::GONE);
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_gc_sweeps_expired_aborted_and_orphan_part_files() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_gc_sweeps_expired_aborted_and_orphan_part_files(pool: PgPool) {
     let srv = Stage4Server::start(pool.clone(), false).await;
 
     let alice = srv.register_user("gc_a").await;
@@ -1057,10 +1048,9 @@ async fn resumable_upload_gc_sweeps_expired_aborted_and_orphan_part_files() {
     assert!(resumable_part_path(&srv.storage_dir, active_id).exists());
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_init_concurrent_quota_serializes_and_cleans_unused_parts() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_init_concurrent_quota_serializes_and_cleans_unused_parts(pool: PgPool) {
     let srv = Stage4Server::start(pool.clone(), false).await;
 
     let alice = srv.register_user("conc_a").await;
@@ -1151,10 +1141,9 @@ async fn resumable_upload_init_concurrent_quota_serializes_and_cleans_unused_par
     assert_eq!(part_files, expected_files);
 }
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn resumable_upload_complete_enforces_attachment_upload_rate_limit_429() {
-    let pool = connect_test_pool().await;
+async fn resumable_upload_complete_enforces_attachment_upload_rate_limit_429(pool: PgPool) {
     let srv = Stage4Server::start(pool, false).await;
 
     let alice = srv.register_user("rl_cmp").await;

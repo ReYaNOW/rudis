@@ -483,11 +483,6 @@ impl CoreTestClient {
     }
 }
 
-async fn connect_test_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
-    PgPool::connect(&url).await.expect("connect postgres")
-}
-
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
@@ -501,10 +496,9 @@ fn sha256_hex(data: &[u8]) -> String {
 // 1. 12 KB/s + 250 ms RTT: ws_zstd_v1 negotiation, zstd frames & REST resync
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn e2e_12kbps_ws_zstd_resync_and_text_priority_under_250ms_rtt() {
-    let pool = connect_test_pool().await;
+async fn e2e_12kbps_ws_zstd_resync_and_text_priority_under_250ms_rtt(pool: PgPool) {
     let srv = LowBwServer::start(pool, false).await;
     let proxy = ShapedTcpProxy::start(srv.addr, 12_000, 250).await;
 
@@ -686,10 +680,9 @@ async fn e2e_12kbps_ws_zstd_resync_and_text_priority_under_250ms_rtt() {
 // 2. 12 KB/s half-open TCP recovery & per-chat FIFO outbox delivery
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn e2e_12kbps_half_open_tcp_recovery_and_outbox_fifo_delivery() {
-    let pool = connect_test_pool().await;
+async fn e2e_12kbps_half_open_tcp_recovery_and_outbox_fifo_delivery(pool: PgPool) {
     let srv = LowBwServer::start(pool, false).await;
     let proxy = ShapedTcpProxy::start(srv.addr, 12_000, 250).await;
 
@@ -842,10 +835,9 @@ async fn e2e_12kbps_half_open_tcp_recovery_and_outbox_fifo_delivery() {
 // 3. 15 KB/s resumable chunked upload + HTTP Range 206 resume after drop
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn e2e_12kbps_range_download_and_chunked_upload_resume_after_drop() {
-    let pool = connect_test_pool().await;
+async fn e2e_12kbps_range_download_and_chunked_upload_resume_after_drop(pool: PgPool) {
     let srv = LowBwServer::start(pool, false).await;
     let proxy = ShapedTcpProxy::start(srv.addr, 15_000, 250).await;
 
@@ -1087,10 +1079,9 @@ async fn e2e_12kbps_range_download_and_chunked_upload_resume_after_drop() {
 // 4. 12 KB/s network probe fail-closed (Survival) vs direct fast probe (Normal)
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn e2e_12kbps_network_probe_fail_closed_and_fast_probe_normal() {
-    let pool = connect_test_pool().await;
+async fn e2e_12kbps_network_probe_fail_closed_and_fast_probe_normal(pool: PgPool) {
     let srv = LowBwServer::start(pool, false).await;
     let proxy = ShapedTcpProxy::start(srv.addr, 12_000, 250).await;
 
@@ -1194,10 +1185,9 @@ async fn e2e_12kbps_network_probe_fail_closed_and_fast_probe_normal() {
 // 5. CompressionLayer preserves Range 206, updater artifacts & network probe
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn e2e_compression_layer_preserves_range_206_and_updater_content_length() {
-    let pool = connect_test_pool().await;
+async fn e2e_compression_layer_preserves_range_206_and_updater_content_length(pool: PgPool) {
     let srv = LowBwServer::start(pool, true).await;
 
     let releases_dir = srv.releases_dir.as_ref().expect("releases_dir configured");

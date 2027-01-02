@@ -1352,10 +1352,8 @@ fn resync_local_track_sid(
     new_sid: TrackSid,
 ) {
     match source {
-        TrackSource::Microphone => {
-            if mic_track_sid.as_ref() == Some(previous_sid) {
-                *mic_track_sid = Some(new_sid);
-            }
+        TrackSource::Microphone if mic_track_sid.as_ref() == Some(previous_sid) => {
+            *mic_track_sid = Some(new_sid);
         }
         TrackSource::Camera => {
             if let Some(cam_sid) = camera_track_sid

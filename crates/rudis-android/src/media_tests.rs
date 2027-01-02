@@ -360,18 +360,19 @@ struct RecordingLowBwBridge {
             bool,
         )>,
     >,
-    track_subs: Mutex<
-        Vec<(
-            u64,
-            Uuid,
-            String,
-            bool,
-            Option<rudis_core::RemoteVideoQuality>,
-            bool,
-        )>,
-    >,
-    published_data: Mutex<Vec<(u64, String, Vec<u8>, bool, Vec<Uuid>)>>,
+    track_subs: Mutex<Vec<TrackSubRecord>>,
+    published_data: Mutex<Vec<PublishedDataRecord>>,
 }
+
+type TrackSubRecord = (
+    u64,
+    Uuid,
+    String,
+    bool,
+    Option<rudis_core::RemoteVideoQuality>,
+    bool,
+);
+type PublishedDataRecord = (u64, String, Vec<u8>, bool, Vec<Uuid>);
 
 impl CallMediaBridge for RecordingLowBwBridge {
     fn join_room(&self, cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {

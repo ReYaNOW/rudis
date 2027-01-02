@@ -149,6 +149,8 @@ enum SendBehavior {
     },
 }
 
+type SeenRangeHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
 enum AttachmentBehavior {
     Bytes(Vec<u8>),
     FailThenOk {
@@ -166,7 +168,7 @@ enum AttachmentBehavior {
         split_at: usize,
         etag: String,
         release_drop: Arc<Notify>,
-        seen_ranges: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
+        seen_ranges: SeenRangeHeaders,
     },
 }
 
