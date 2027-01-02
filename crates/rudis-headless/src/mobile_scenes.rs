@@ -537,7 +537,6 @@ pub fn export_mobile_scenes(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
     use crate::mobile_harness::TempDirGuard;
     #[cfg(target_os = "linux")]
     use rudis_ui::mobile::{TouchAction, TouchInput};
