@@ -292,7 +292,7 @@ impl TileDecoder {
         self.canvas_rgba.clear();
         self.canvas_rgba.resize(rgba_len, 0);
         // Guarantee opaque alpha = 0xFF across the entire canvas from initialization.
-        for px in self.canvas_rgba.chunks_exact_mut(4) {
+        for px in self.canvas_rgba.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
         self.tile_states.clear();

@@ -585,15 +585,16 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
     const FIXED_VIDEO_VERSION: u64 = 42;
     let frames = live_call_video_frames(FIXED_VIDEO_VERSION);
 
-    // Retry once if the wall clock crossed a 1-second boundary between before_call and after_call
-    // so the elapsed call timer (`MM:SS`) stays identical across the GpuLost pixel comparison.
+    // Re-anchor `active_call.started_at` immediately before each Call render so the elapsed
+    // call timer (`MM:SS`) stays fixed at `00:42` even when EGL teardown/recreation spans a
+    // wall-clock second boundary (including subsecond offsets from snapshot creation).
+    // Retry once if a single render call was preempted long enough to tick the header subtitle.
     let mut last_err = None;
     for _ in 0..2 {
         let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
         let mut ui = MobileUi::new();
         ui.on_insets(DEFAULT_INSETS);
 
-        let sec_before = Utc::now().timestamp();
         // Phase 1: Render Chat (text + emoji + avatar + photo attachment) and Call
         // (text + emoji + avatar + I420 video slot) on the first EGL context.
         let _ = env.render_frame(&mut ui, &snaps.chat_media, &[], 130_000_000)?;
@@ -608,7 +609,12 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
             );
         }
         ui.stack_mut().push_screen(ScreenId::Call);
-        let (before_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
+        let mut call_snap = snaps.live_call.clone();
+        if let Some(call) = call_snap.active_call.as_mut() {
+            call.started_at = Utc::now() - Duration::seconds(42);
+        }
+        let (before_call, _) = env.render_frame(&mut ui, &call_snap, &frames, 150_000_000)?;
+        let subtitle_before = ui.call().layout().header_subtitle.clone();
 
         // Phase 2: Destroy HeadlessGl + GlExecutor (via resize), then reset all GPU caches cleanly.
         env.renderer
@@ -623,12 +629,16 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
         }
 
         // Phase 3: Re-render the exact same Call (unchanged frame.version == 42) and Chat screens.
-        let (after_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
-        let sec_after = Utc::now().timestamp();
+        if let Some(call) = call_snap.active_call.as_mut() {
+            call.started_at = Utc::now() - Duration::seconds(42);
+        }
+        let (after_call, _) = env.render_frame(&mut ui, &call_snap, &frames, 150_000_000)?;
+        let subtitle_after = ui.call().layout().header_subtitle.clone();
         if before_call != after_call {
-            if sec_before != sec_after {
-                last_err =
-                    Some("wall clock crossed second boundary during GpuLost check".to_owned());
+            if subtitle_before != subtitle_after {
+                last_err = Some(format!(
+                    "call header subtitle ticked during GpuLost check ({subtitle_before} -> {subtitle_after})"
+                ));
                 continue;
             }
             let diff_px = count_differing_pixels(&before_call, &after_call);

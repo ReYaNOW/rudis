@@ -650,7 +650,7 @@ mod tests {
 
         // Sharer pushes a 160x90 RGBA frame (alpha intentionally 0 to verify decoder writes 0xFF).
         let mut src_rgba = vec![0u8; 160 * 90 * 4];
-        for px in src_rgba.chunks_exact_mut(4) {
+        for px in src_rgba.as_chunks_mut::<4>().0 {
             px[0] = 0x22;
             px[1] = 0x88;
             px[2] = 0xCC;
@@ -693,7 +693,7 @@ mod tests {
                     assert_eq!((meta.width, meta.height), (160, 90));
                     assert_eq!(pixels.len(), 160 * 90 * 4);
                     assert!(
-                        pixels.chunks_exact(4).all(|px| px[3] == 0xFF),
+                        pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
                         "decoded tile canvas written to SHM must be opaque RGBA8 (alpha=0xFF)"
                     );
                 }

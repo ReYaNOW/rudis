@@ -454,8 +454,7 @@ fn generate_b3_audio_acceptance_artifacts() {
     let mut prev_outcome = DenoiseFrameOutcome::Processed;
     let mut prev_tail_sample = 0i16;
 
-    for chunk in output_samples.chunks_exact_mut(FRAME_SAMPLES_10MS) {
-        let frame: &mut [i16; FRAME_SAMPLES_10MS] = chunk.try_into().expect("480-sample frame");
+    for frame in output_samples.as_chunks_mut::<FRAME_SAMPLES_10MS>().0 {
         let t0 = Instant::now();
         let outcome = suppressor.process_10ms_with_silence_bypass(frame);
         let elapsed_us = t0.elapsed().as_micros();

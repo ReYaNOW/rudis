@@ -64,16 +64,17 @@ pub(super) fn run_fast_enhancer_with_silence_bypass(
     let outcome = if frames > 0 && frames.is_multiple_of(FRAME_SAMPLES_10MS) {
         let mut ran_fe = false;
         let mut last_outcome = FeProcessOutcome::Processed;
-        for chunk in inner.mono_i16[..frames].chunks_exact_mut(FRAME_SAMPLES_10MS) {
-            if let Ok(frame_arr) = <&mut [i16; FRAME_SAMPLES_10MS]>::try_from(chunk) {
-                let frame_outcome = inner
-                    .noise_suppressor
-                    .process_10ms_with_silence_bypass(frame_arr);
-                if frame_outcome != DenoiseFrameOutcome::BypassedSilence {
-                    ran_fe = true;
-                    if let Some(fe_out) = inner.noise_suppressor.last_fe_outcome() {
-                        last_outcome = fe_out;
-                    }
+        for frame_arr in inner.mono_i16[..frames]
+            .as_chunks_mut::<FRAME_SAMPLES_10MS>()
+            .0
+        {
+            let frame_outcome = inner
+                .noise_suppressor
+                .process_10ms_with_silence_bypass(frame_arr);
+            if frame_outcome != DenoiseFrameOutcome::BypassedSilence {
+                ran_fe = true;
+                if let Some(fe_out) = inner.noise_suppressor.last_fe_outcome() {
+                    last_outcome = fe_out;
                 }
             }
         }

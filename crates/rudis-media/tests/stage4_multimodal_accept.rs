@@ -219,8 +219,10 @@ fn compute_psnr_and_mae(src: &[u8], dst: &[u8], y_start: u32, y_end: u32) -> (f6
         let row_start = (y * WIDTH * 4) as usize;
         let row_end = row_start + (WIDTH * 4) as usize;
         for (a, b) in src[row_start..row_end]
-            .chunks_exact(4)
-            .zip(dst[row_start..row_end].chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst[row_start..row_end].as_chunks::<4>().0)
         {
             for c in 0..3 {
                 let d = f64::from(a[c]) - f64::from(b[c]);

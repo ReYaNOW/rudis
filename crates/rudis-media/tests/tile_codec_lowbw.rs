@@ -26,7 +26,7 @@ fn make_gradient_rgba(w: u32, h: u32, seed: u8) -> Vec<u8> {
 
 fn make_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = r;
         px[1] = g;
         px[2] = b;
@@ -358,7 +358,7 @@ fn tile_codec_720p_edge_row_16px_clipping_and_opaque_alpha() {
 
     // Every single pixel on the entire 1280x720 canvas must have alpha == 0xFF.
     assert!(
-        rgba.chunks_exact(4).all(|px| px[3] == 0xFF),
+        rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
         "all pixels on decoded canvas must be opaque (0xFF)"
     );
 
@@ -767,7 +767,7 @@ fn tile_codec_vp8_strips_riff_header_rejects_forged_vp8_dims_and_reset() {
     // High-entropy textured frame where lossy VP8 beats lossless zstd.
     let mut textured = vec![0u8; 160 * 90 * 4];
     let mut state = 0x1234_5678u32;
-    for px in textured.chunks_exact_mut(4) {
+    for px in textured.as_chunks_mut::<4>().0 {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         px[0] = (state >> 24) as u8;
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -808,7 +808,7 @@ fn tile_codec_vp8_strips_riff_header_rejects_forged_vp8_dims_and_reset() {
 
     let (rgba, w, h) = dec.rgba_frame().expect("canvas present");
     assert_eq!((w, h), (160, 90));
-    assert!(rgba.chunks_exact(4).all(|px| px[3] == 0xFF));
+    assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
 
     // Forged VP8 header claiming 16384x16384 must be rejected before Vp8Decoder allocation.
     let mut forged_vp8 = vec![0u8; 16];

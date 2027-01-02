@@ -844,7 +844,12 @@ fn downscale_rgba_to_rgb(
     dst_rgb.resize(needed, 0);
 
     if sw == dw && sh == dh {
-        for (dst_px, src_px) in dst_rgb.chunks_exact_mut(3).zip(src_rgba.chunks_exact(4)) {
+        for (dst_px, src_px) in dst_rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src_rgba.as_chunks::<4>().0.iter())
+        {
             dst_px[0] = src_px[0];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[2];
