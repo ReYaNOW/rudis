@@ -164,8 +164,6 @@ struct SharedControls {
     ping_active: AtomicBool,
     ping_config_notify: Notify,
     resync_limit: AtomicU32,
-    force_reconnect_pending: AtomicBool,
-    reconnect_notify: Notify,
 }
 
 impl SharedControls {
@@ -174,8 +172,6 @@ impl SharedControls {
             ping_active: AtomicBool::new(true),
             ping_config_notify: Notify::new(),
             resync_limit: AtomicU32::new(DEFAULT_RESYNC_LIMIT),
-            force_reconnect_pending: AtomicBool::new(false),
-            reconnect_notify: Notify::new(),
         }
     }
 }
@@ -185,6 +181,7 @@ impl SharedControls {
 pub struct WsSyncHandle {
     outbound_tx: mpsc::UnboundedSender<ClientWsFrame>,
     stop_tx: watch::Sender<bool>,
+    reconnect_tx: watch::Sender<u64>,
     abort_handle: Arc<tokio::task::AbortHandle>,
     controls: Arc<SharedControls>,
 }
@@ -217,10 +214,8 @@ impl WsSyncHandle {
     /// the reconnect attempt counter is reset to `0`, and any live session reconnects immediately.
     pub fn notify_network_changed(&self, force_reconnect: bool) {
         if force_reconnect {
-            self.controls
-                .force_reconnect_pending
-                .store(true, Ordering::SeqCst);
-            self.controls.reconnect_notify.notify_one();
+            self.reconnect_tx
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 
@@ -273,6 +268,7 @@ struct SessionLoopState {
     cursors: BTreeMap<Uuid, i64>,
     attempt: u32,
     pending_outbound: Option<ClientWsFrame>,
+    seen_reconnect_gen: u64,
 }
 
 struct HelloAckPayload {
@@ -348,6 +344,7 @@ impl WsSyncClient {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
         let controls = Arc::new(SharedControls::new());
 
         let client = self.clone();
@@ -359,6 +356,7 @@ impl WsSyncClient {
                     event_tx,
                     outbound_rx,
                     stop_rx,
+                    reconnect_rx,
                     loop_controls,
                 )
                 .await;
@@ -368,6 +366,7 @@ impl WsSyncClient {
             WsSyncHandle {
                 outbound_tx,
                 stop_tx,
+                reconnect_tx,
                 abort_handle: Arc::new(join_handle.abort_handle()),
                 controls,
             },
@@ -389,12 +388,15 @@ impl WsSyncClient {
         event_tx: mpsc::UnboundedSender<WsSyncEvent>,
         mut outbound_rx: mpsc::UnboundedReceiver<ClientWsFrame>,
         mut stop_rx: watch::Receiver<bool>,
+        mut reconnect_rx: watch::Receiver<u64>,
         controls: Arc<SharedControls>,
     ) {
+        let seen_reconnect_gen = *reconnect_rx.borrow_and_update();
         let mut loop_state = SessionLoopState {
             cursors,
             attempt: 0,
             pending_outbound: None,
+            seen_reconnect_gen,
         };
 
         loop {
@@ -416,6 +418,7 @@ impl WsSyncClient {
                     &event_tx,
                     &mut outbound_rx,
                     &mut stop_rx,
+                    &mut reconnect_rx,
                     &controls,
                 )
                 .await
@@ -431,10 +434,7 @@ impl WsSyncClient {
                         event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Reconnecting));
                 }
                 SessionEnd::Reconnect => {
-                    if controls
-                        .force_reconnect_pending
-                        .swap(false, Ordering::SeqCst)
-                    {
+                    if take_force_reconnect(&mut reconnect_rx, &mut loop_state.seen_reconnect_gen) {
                         loop_state.attempt = 0;
                         let _ = event_tx
                             .send(WsSyncEvent::StateChanged(WsConnectionState::Reconnecting));
@@ -445,17 +445,16 @@ impl WsSyncClient {
                     let _ =
                         event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Reconnecting));
                     tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        () = controls.reconnect_notify.notified() => {
-                            controls.force_reconnect_pending.store(false, Ordering::SeqCst);
+                        biased;
+                        () = wait_for_stop(&mut stop_rx) => {
+                            let _ = event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Disconnected));
+                            return;
+                        }
+                        new_gen = wait_for_reconnect(&mut reconnect_rx, loop_state.seen_reconnect_gen) => {
+                            loop_state.seen_reconnect_gen = new_gen;
                             loop_state.attempt = 0;
                         }
-                        changed = stop_rx.changed() => {
-                            if changed.is_err() || *stop_rx.borrow() {
-                                let _ = event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Disconnected));
-                                return;
-                            }
-                        }
+                        () = tokio::time::sleep(delay) => {}
                     }
                 }
             }
@@ -468,20 +467,29 @@ impl WsSyncClient {
         event_tx: &mpsc::UnboundedSender<WsSyncEvent>,
         outbound_rx: &mut mpsc::UnboundedReceiver<ClientWsFrame>,
         stop_rx: &mut watch::Receiver<bool>,
+        reconnect_rx: &mut watch::Receiver<u64>,
         controls: &Arc<SharedControls>,
     ) -> SessionEnd {
-        let ticket = match self.http.create_ws_ticket().await {
-            Ok(resp) => resp.ticket,
-            Err(err) => {
-                if is_fatal_auth_error(&err) {
-                    let _ = event_tx.send(WsSyncEvent::AuthFailed(err.to_string()));
-                    return SessionEnd::Stop;
-                }
-                let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
-                    "ws-ticket failed: {err}"
-                )));
-                return SessionEnd::Reconnect;
+        let ticket = tokio::select! {
+            biased;
+            () = wait_for_stop(stop_rx) => return SessionEnd::Stop,
+            new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
+                loop_state.seen_reconnect_gen = new_gen;
+                return SessionEnd::ForceReconnectNow;
             }
+            res = self.http.create_ws_ticket() => match res {
+                Ok(resp) => resp.ticket,
+                Err(err) => {
+                    if is_fatal_auth_error(&err) {
+                        let _ = event_tx.send(WsSyncEvent::AuthFailed(err.to_string()));
+                        return SessionEnd::Stop;
+                    }
+                    let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
+                        "ws-ticket failed: {err}"
+                    )));
+                    return SessionEnd::Reconnect;
+                }
+            },
         };
 
         let ws_url = match self.http.ws_url() {
@@ -492,35 +500,64 @@ impl WsSyncClient {
             }
         };
 
-        let tcp_stream = match connect_tcp_with_keepalive(&ws_url).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
-                    "ws connect failed: {err}"
-                )));
+        let connect_deadline = tokio::time::sleep(self.hello_timeout);
+        tokio::pin!(connect_deadline);
+
+        let tcp_stream = tokio::select! {
+            biased;
+            () = wait_for_stop(stop_rx) => return SessionEnd::Stop,
+            new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
+                loop_state.seen_reconnect_gen = new_gen;
+                return SessionEnd::ForceReconnectNow;
+            }
+            () = &mut connect_deadline => {
+                let _ = event_tx.send(WsSyncEvent::ProtocolError(
+                    "ws connect timed out".to_string(),
+                ));
                 return SessionEnd::Reconnect;
             }
+            res = connect_tcp_with_keepalive(&ws_url) => match res {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
+                        "ws connect failed: {err}"
+                    )));
+                    return SessionEnd::Reconnect;
+                }
+            },
         };
 
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(WS_CLIENT_MAX_MESSAGE_BYTES);
         ws_config.max_frame_size = Some(WS_CLIENT_MAX_FRAME_BYTES);
 
-        let (mut ws_stream, _resp) = match tokio_tungstenite::client_async_tls_with_config(
-            ws_url.as_str(),
-            tcp_stream,
-            Some(ws_config),
-            None,
-        )
-        .await
-        {
-            Ok(conn) => conn,
-            Err(err) => {
-                let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
-                    "ws connect failed: {err}"
-                )));
+        let (mut ws_stream, _resp) = tokio::select! {
+            biased;
+            () = wait_for_stop(stop_rx) => return SessionEnd::Stop,
+            new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
+                loop_state.seen_reconnect_gen = new_gen;
+                return SessionEnd::ForceReconnectNow;
+            }
+            () = &mut connect_deadline => {
+                let _ = event_tx.send(WsSyncEvent::ProtocolError(
+                    "ws connect timed out".to_string(),
+                ));
                 return SessionEnd::Reconnect;
             }
+            res = tokio_tungstenite::client_async_tls_with_config(
+                ws_url.as_str(),
+                tcp_stream,
+                Some(ws_config),
+                None,
+            ) => match res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
+                        "ws connect failed: {err}"
+                    )));
+                    return SessionEnd::Reconnect;
+                }
+            },
         };
 
         let hello = ClientWsFrame::Hello {
@@ -539,7 +576,22 @@ impl WsSyncClient {
                 return SessionEnd::Stop;
             }
         };
-        if let Err(err) = ws_stream.send(hello_msg).await {
+        let hello_send_res = tokio::select! {
+            biased;
+            () = wait_for_stop(stop_rx) => return SessionEnd::Stop,
+            new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
+                loop_state.seen_reconnect_gen = new_gen;
+                return SessionEnd::ForceReconnectNow;
+            }
+            () = tokio::time::sleep(self.hello_timeout) => {
+                let _ = event_tx.send(WsSyncEvent::ProtocolError(
+                    "ws hello send timed out".to_string(),
+                ));
+                return SessionEnd::Reconnect;
+            }
+            res = ws_stream.send(hello_msg) => res,
+        };
+        if let Err(err) = hello_send_res {
             let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
                 "ws hello send failed: {err}"
             )));
@@ -547,7 +599,13 @@ impl WsSyncClient {
         }
 
         let hello_ack = match self
-            .await_hello_ack(&mut ws_stream, event_tx, stop_rx)
+            .await_hello_ack(
+                &mut ws_stream,
+                event_tx,
+                stop_rx,
+                reconnect_rx,
+                &mut loop_state.seen_reconnect_gen,
+            )
             .await
         {
             Ok(ack) => ack,
@@ -602,30 +660,16 @@ impl WsSyncClient {
         let mut ping_deadline: Option<Pin<Box<Sleep>>> = None;
 
         loop {
-            if controls
-                .force_reconnect_pending
-                .swap(false, Ordering::SeqCst)
-            {
-                let _ = ws_stream.close(None).await;
-                return SessionEnd::ForceReconnectNow;
-            }
-
             tokio::select! {
                 biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        let _ = ws_stream.close(None).await;
-                        return SessionEnd::Stop;
-                    }
+                () = wait_for_stop(stop_rx) => {
+                    let _ = ws_stream.close(None).await;
+                    return SessionEnd::Stop;
                 }
-                () = controls.reconnect_notify.notified() => {
-                    if controls
-                        .force_reconnect_pending
-                        .swap(false, Ordering::SeqCst)
-                    {
-                        let _ = ws_stream.close(None).await;
-                        return SessionEnd::ForceReconnectNow;
-                    }
+                new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
+                    loop_state.seen_reconnect_gen = new_gen;
+                    let _ = ws_stream.close(None).await;
+                    return SessionEnd::ForceReconnectNow;
                 }
                 Some((chat_id, synced_event_seq)) = resync_cursor_rx.recv() => {
                     let entry = loop_state.cursors.entry(chat_id).or_insert(0);
@@ -764,6 +808,8 @@ impl WsSyncClient {
         ws_stream: &mut S,
         event_tx: &mpsc::UnboundedSender<WsSyncEvent>,
         stop_rx: &mut watch::Receiver<bool>,
+        reconnect_rx: &mut watch::Receiver<u64>,
+        seen_reconnect_gen: &mut u64,
     ) -> Result<HelloAckPayload, SessionEnd>
     where
         S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
@@ -775,12 +821,13 @@ impl WsSyncClient {
 
         loop {
             tokio::select! {
-                () = &mut deadline => return Err(SessionEnd::Reconnect),
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        return Err(SessionEnd::Stop);
-                    }
+                biased;
+                () = wait_for_stop(stop_rx) => return Err(SessionEnd::Stop),
+                new_gen = wait_for_reconnect(reconnect_rx, *seen_reconnect_gen) => {
+                    *seen_reconnect_gen = new_gen;
+                    return Err(SessionEnd::ForceReconnectNow);
                 }
+                () = &mut deadline => return Err(SessionEnd::Reconnect),
                 next = ws_stream.next() => {
                     match next {
                         Some(Ok(WsMessage::Text(text))) => {
@@ -963,16 +1010,52 @@ fn process_inbound_frame(
     is_revoked
 }
 
+fn take_force_reconnect(reconnect_rx: &mut watch::Receiver<u64>, seen_gen: &mut u64) -> bool {
+    let current = *reconnect_rx.borrow_and_update();
+    if current != *seen_gen {
+        *seen_gen = current;
+        true
+    } else {
+        false
+    }
+}
+
+async fn wait_for_reconnect(reconnect_rx: &mut watch::Receiver<u64>, seen_gen: u64) -> u64 {
+    loop {
+        let current = *reconnect_rx.borrow_and_update();
+        if current != seen_gen {
+            return current;
+        }
+        if reconnect_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    loop {
+        if stop_rx.changed().await.is_err() || *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn connect_tcp_with_keepalive(ws_url: &url::Url) -> Result<TcpStream, String> {
     let host = ws_url
-        .host_str()
+        .host()
         .ok_or_else(|| "websocket url missing host".to_string())?;
     let port = ws_url
         .port_or_known_default()
         .ok_or_else(|| "websocket url missing port".to_string())?;
-    let stream = TcpStream::connect((host, port))
-        .await
-        .map_err(|err| err.to_string())?;
+    let stream = match host {
+        url::Host::Ipv6(ip) => TcpStream::connect((ip, port)).await,
+        url::Host::Ipv4(ip) => TcpStream::connect((ip, port)).await,
+        url::Host::Domain(domain) => TcpStream::connect((domain, port)).await,
+    }
+    .map_err(|err| err.to_string())?;
     let _ = stream.set_nodelay(true);
 
     let keepalive = build_tcp_keepalive();
@@ -1444,5 +1527,324 @@ mod tests {
             saw_ping_before_resync_done,
             "ping loop must run concurrently while slow REST resync is in flight"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_with_keepalive_supports_ipv6_loopback() {
+        let listener = match TcpListener::bind("[::1]:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+            Err(err) => panic!("failed to bind IPv6 loopback listener: {err}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let ws_url = url::Url::parse(&format!("ws://[::1]:{port}/api/v1/ws")).unwrap();
+        let stream = connect_tcp_with_keepalive(&ws_url).await;
+        assert!(
+            stream.is_ok(),
+            "expected IPv6 ws_url connect to succeed, got: {stream:?}"
+        );
+        drop(stream);
+        let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn force_reconnect_during_active_session_does_not_skip_next_backoff() {
+        let ticket_count = Arc::new(AtomicUsize::new(0));
+        let ticket_count_srv = Arc::clone(&ticket_count);
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/ws-ticket",
+                post(move || {
+                    let ticket_count_srv = Arc::clone(&ticket_count_srv);
+                    async move {
+                        let call = ticket_count_srv.fetch_add(1, Ordering::SeqCst);
+                        if call == 1 {
+                            // Fail the reconnect attempt immediately before the session loop
+                            // so any stale wakeup would skip run_loop's backoff sleep.
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({"error": "temporary"})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(
+                                serde_json::to_value(WsTicketResponse {
+                                    ticket: format!("t-backoff-{call}"),
+                                    expires_in_secs: 30,
+                                })
+                                .unwrap(),
+                            ),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let conn_count_srv = Arc::clone(&conn_count_srv);
+                    async move {
+                        ws.on_upgrade(move |mut socket: WebSocket| async move {
+                            let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                            let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await else {
+                                return;
+                            };
+                            let ack = ServerWsFrame::HelloAck {
+                                chats: Vec::new(),
+                                online_user_ids: Vec::new(),
+                                active_calls: Vec::new(),
+                                negotiated_capabilities: Vec::new(),
+                            };
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&ack).unwrap().into(),
+                                ))
+                                .await;
+
+                            if idx == 1 {
+                                // Normal disconnect on second session; client must honor backoff.
+                                let _ = socket.close().await;
+                                return;
+                            }
+
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if matches!(msg, AxumWsMessage::Close(_)) {
+                                    break;
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+
+        let base_url = spawn_test_server(app).await;
+        let http = HttpClient::new(&base_url).unwrap();
+        http.set_tokens(Some(dummy_tokens())).await;
+
+        let client = WsSyncClient::new(http).with_backoff(BackoffPolicy {
+            base_ms: 400,
+            max_ms: 400,
+            jitter_ratio: 0.0,
+        });
+        let (handle, mut rx) = client.spawn(BTreeMap::new());
+
+        let mut connected_count = 0usize;
+        let mut triggered_force = false;
+        let mut ticket_failed_at: Option<Instant> = None;
+        let mut second_connected_at: Option<Instant> = None;
+        let mut third_connected_at: Option<Instant> = None;
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                () = &mut deadline => break,
+                maybe_ev = rx.recv() => {
+                    match maybe_ev {
+                        Some(WsSyncEvent::HelloAck { .. }) if !triggered_force => {
+                            triggered_force = true;
+                            handle.notify_network_changed(true);
+                        }
+                        Some(WsSyncEvent::ProtocolError(msg)) if msg.contains("ws-ticket failed") => {
+                            ticket_failed_at = Some(Instant::now());
+                        }
+                        Some(WsSyncEvent::StateChanged(WsConnectionState::Connected)) => {
+                            connected_count += 1;
+                            if connected_count == 2 {
+                                second_connected_at = Some(Instant::now());
+                            } else if connected_count == 3 {
+                                third_connected_at = Some(Instant::now());
+                                break;
+                            }
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        handle.stop();
+        let t_err = ticket_failed_at.expect("expected 503 ws-ticket error after force_reconnect");
+        let t2 = second_connected_at.expect("expected 2nd connection after backoff");
+        let t3 = third_connected_at.expect("expected 3rd connection after normal disconnect");
+        let elapsed_after_err = t2.saturating_duration_since(t_err);
+        let elapsed_after_close = t3.saturating_duration_since(t2);
+        assert!(
+            elapsed_after_err >= Duration::from_millis(300),
+            "force_reconnect left stale wakeup that skipped backoff after ws-ticket failure (elapsed={elapsed_after_err:?})"
+        );
+        assert!(
+            elapsed_after_close >= Duration::from_millis(300),
+            "normal disconnect after force_reconnect skipped backoff sleep (elapsed={elapsed_after_close:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_force_reconnect_and_timeout_interrupt_stalled_connect() {
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let entered_notify = Arc::new(Notify::new());
+
+        let attempt_srv = Arc::clone(&attempt);
+        let entered_srv = Arc::clone(&entered_notify);
+        let app = Router::new()
+            .route(
+                "/api/v1/ws-ticket",
+                post(|| async {
+                    Json(WsTicketResponse {
+                        ticket: "t-stall".to_string(),
+                        expires_in_secs: 30,
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let attempt_srv = Arc::clone(&attempt_srv);
+                    let entered_srv = Arc::clone(&entered_srv);
+                    async move {
+                        let idx = attempt_srv.fetch_add(1, Ordering::SeqCst);
+                        entered_srv.notify_one();
+                        if idx == 0 || idx == 1 || idx == 3 {
+                            // Stall before HTTP 101 upgrade response so client_async_tls_with_config blocks.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        ws.on_upgrade(move |mut socket: WebSocket| async move {
+                            let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await else {
+                                return;
+                            };
+                            let ack = ServerWsFrame::HelloAck {
+                                chats: Vec::new(),
+                                online_user_ids: Vec::new(),
+                                active_calls: Vec::new(),
+                                negotiated_capabilities: Vec::new(),
+                            };
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&ack).unwrap().into(),
+                                ))
+                                .await;
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if matches!(msg, AxumWsMessage::Close(_)) {
+                                    break;
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+
+        let base_url = spawn_test_server(app).await;
+        let http = HttpClient::new(&base_url).unwrap();
+        http.set_tokens(Some(dummy_tokens())).await;
+
+        // 1) stop() interrupts stalled connect (idx == 0)
+        {
+            let client =
+                WsSyncClient::new(http.clone()).with_hello_timeout(Duration::from_secs(10));
+            let (handle, mut rx) = client.spawn(BTreeMap::new());
+            tokio::time::timeout(Duration::from_secs(2), entered_notify.notified())
+                .await
+                .expect("expected stalled connect attempt 0");
+            handle.stop();
+
+            let mut saw_disconnected = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    () = &mut deadline => break,
+                    ev = rx.recv() => {
+                        if matches!(ev, Some(WsSyncEvent::StateChanged(WsConnectionState::Disconnected))) {
+                            saw_disconnected = true;
+                            break;
+                        }
+                        if ev.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(saw_disconnected, "stop() must interrupt stalled connect");
+        }
+
+        // 2) force_reconnect interrupts stalled connect (idx == 1) and connects on retry (idx == 2)
+        {
+            let client = WsSyncClient::new(http.clone())
+                .with_hello_timeout(Duration::from_secs(10))
+                .with_backoff(BackoffPolicy {
+                    base_ms: 30_000,
+                    max_ms: 30_000,
+                    jitter_ratio: 0.0,
+                });
+            let (handle, mut rx) = client.spawn(BTreeMap::new());
+            tokio::time::timeout(Duration::from_secs(2), entered_notify.notified())
+                .await
+                .expect("expected stalled connect attempt 1");
+            handle.notify_network_changed(true);
+
+            let mut saw_connected = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    () = &mut deadline => break,
+                    ev = rx.recv() => {
+                        if matches!(ev, Some(WsSyncEvent::StateChanged(WsConnectionState::Connected))) {
+                            saw_connected = true;
+                            break;
+                        }
+                        if ev.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            handle.stop();
+            assert!(
+                saw_connected,
+                "force_reconnect must interrupt stalled connect and immediately reconnect"
+            );
+        }
+
+        // 3) hello_timeout aborts stalled connect (idx == 3)
+        {
+            let client = WsSyncClient::new(http)
+                .with_hello_timeout(Duration::from_millis(150))
+                .with_backoff(BackoffPolicy {
+                    base_ms: 30_000,
+                    max_ms: 30_000,
+                    jitter_ratio: 0.0,
+                });
+            let (handle, mut rx) = client.spawn(BTreeMap::new());
+            let mut saw_timeout_err = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    () = &mut deadline => break,
+                    ev = rx.recv() => {
+                        if let Some(WsSyncEvent::ProtocolError(msg)) = ev
+                            && msg.contains("timed out")
+                        {
+                            saw_timeout_err = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            handle.stop();
+            assert!(
+                saw_timeout_err,
+                "stalled connect must fail with timeout ProtocolError after hello_timeout"
+            );
+        }
     }
 }
