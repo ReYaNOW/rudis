@@ -1109,7 +1109,7 @@ class CallShellLogicTest {
     @Test
     fun audioPublishProfileDisablesRedAndLowersBitrateInLowBwMode() {
         val normal = resolveAudioPublishProfileSpec(lowBw = false)
-        assertEquals(64_000, normal.bitrateBps)
+        assertEquals(48_000, normal.bitrateBps)
         assertTrue(normal.dtx)
         assertTrue(normal.red)
 

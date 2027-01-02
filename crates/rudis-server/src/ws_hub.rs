@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use rudis_proto::ws::WS_CAP_ZSTD_V2;
 use rudis_proto::{
     ApiError, CALL_TELEMETRY_MAX_RTT_MS, CallKind, CallParticipantDto, CallParticipantState,
     CallStatus, CallSummaryDto, ChatSyncSummary, ClientWsFrame, ErrorCode, MIC_GAIN_MAX_PERMILLE,
@@ -937,8 +938,12 @@ pub async fn ws_upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> 
         .on_upgrade(move |socket| handle_ws_connection(state, socket))
 }
 
-async fn send_ws_frame(socket: &mut WebSocket, frame: &ServerWsFrame, zstd_enabled: bool) -> bool {
-    let Ok(msg) = ws_codec::encode_server_frame(frame, zstd_enabled) else {
+async fn send_ws_frame(
+    socket: &mut WebSocket,
+    frame: &ServerWsFrame,
+    codec: &mut ws_codec::WsCodecState,
+) -> bool {
+    let Ok(msg) = codec.encode_server_frame(frame) else {
         return false;
     };
     socket.send(msg).await.is_ok()
@@ -957,26 +962,30 @@ async fn send_ws_error_and_close(
     socket: &mut WebSocket,
     code: ErrorCode,
     message: &str,
-    zstd_enabled: bool,
+    codec: &mut ws_codec::WsCodecState,
 ) {
     let _ = send_ws_frame(
         socket,
         &ServerWsFrame::Error {
             error: ApiError::new(code, message),
         },
-        zstd_enabled,
+        codec,
     )
     .await;
     let _ = socket.send(Message::Close(None)).await;
 }
 
-async fn handle_close_reason(socket: &mut WebSocket, reason: CloseReason, zstd_enabled: bool) {
+async fn handle_close_reason(
+    socket: &mut WebSocket,
+    reason: CloseReason,
+    codec: &mut ws_codec::WsCodecState,
+) {
     match reason {
         CloseReason::SessionRevoked(sid) => {
             let _ = send_ws_frame(
                 socket,
                 &ServerWsFrame::SessionRevoked { session_id: sid },
-                zstd_enabled,
+                codec,
             )
             .await;
             let _ = socket.send(Message::Close(None)).await;
@@ -986,7 +995,7 @@ async fn handle_close_reason(socket: &mut WebSocket, reason: CloseReason, zstd_e
                 socket,
                 ErrorCode::ServiceUnavailable,
                 "slow consumer: reconnect to resync",
-                zstd_enabled,
+                codec,
             )
             .await;
         }
@@ -998,7 +1007,7 @@ struct HelloPayload {
     cursors: BTreeMap<Uuid, i64>,
     supports_user_updated: bool,
     supports_call_telemetry: bool,
-    supports_zstd_v1: bool,
+    negotiated_compression: ws_codec::WsCompression,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1132,13 +1141,20 @@ async fn recv_hello_frame(
                             capabilities.iter().any(|c| c == WS_CAP_USER_UPDATED);
                         let supports_call_telemetry =
                             capabilities.iter().any(|c| c == WS_CAP_CALL_TELEMETRY);
-                        let supports_zstd_v1 = capabilities.iter().any(|c| c == WS_CAP_ZSTD_V1);
+                        let negotiated_compression =
+                            if capabilities.iter().any(|c| c == WS_CAP_ZSTD_V2) {
+                                ws_codec::WsCompression::ZstdV2
+                            } else if capabilities.iter().any(|c| c == WS_CAP_ZSTD_V1) {
+                                ws_codec::WsCompression::ZstdV1
+                            } else {
+                                ws_codec::WsCompression::None
+                            };
                         return Ok(HelloPayload {
                             ticket,
                             cursors,
                             supports_user_updated,
                             supports_call_telemetry,
-                            supports_zstd_v1,
+                            negotiated_compression,
                         });
                     }
                     _ => return Err((ErrorCode::BadRequest, "first frame must be hello")),
@@ -1427,17 +1443,17 @@ struct WsConnCtx<'a> {
     conn_id: u64,
     user_id: Uuid,
     session_id: Uuid,
-    zstd_enabled: bool,
 }
 
 async fn dispatch_client_frame(
     ctx: &WsConnCtx<'_>,
     socket: &mut WebSocket,
+    codec: &mut ws_codec::WsCodecState,
     frame: ClientWsFrame,
 ) -> bool {
     match frame {
         ClientWsFrame::Ping { seq } => {
-            send_ws_frame(socket, &ServerWsFrame::Pong { seq }, ctx.zstd_enabled).await
+            send_ws_frame(socket, &ServerWsFrame::Pong { seq }, codec).await
         }
         ClientWsFrame::Typing { chat_id } => {
             if ctx.hub.is_conn_in_chat(ctx.conn_id, chat_id) {
@@ -1460,7 +1476,7 @@ async fn dispatch_client_frame(
                             "not an active member of this chat",
                         ),
                     },
-                    ctx.zstd_enabled,
+                    codec,
                 )
                 .await;
             }
@@ -1501,7 +1517,7 @@ async fn dispatch_client_frame(
                                 "invalid call telemetry payload",
                             ),
                         },
-                        ctx.zstd_enabled,
+                        codec,
                     )
                     .await;
                 }
@@ -1514,7 +1530,7 @@ async fn dispatch_client_frame(
                 &ServerWsFrame::Error {
                     error: ApiError::new(ErrorCode::BadRequest, "handshake already completed"),
                 },
-                ctx.zstd_enabled,
+                codec,
             )
             .await;
             true
@@ -1524,12 +1540,13 @@ async fn dispatch_client_frame(
 
 async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     let hub = Arc::clone(&state.ws_hub);
+    let mut codec = ws_codec::WsCodecState::none();
 
     // 1. Wait for Hello { ticket, cursors, capabilities } within hello_timeout (15s).
     let hello = match recv_hello_frame(&mut socket, hub.config.hello_timeout).await {
         Ok(v) => v,
         Err((code, msg)) => {
-            send_ws_error_and_close(&mut socket, code, msg, false).await;
+            send_ws_error_and_close(&mut socket, code, msg, &mut codec).await;
             return;
         }
     };
@@ -1538,7 +1555,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         cursors,
         supports_user_updated,
         supports_call_telemetry,
-        supports_zstd_v1,
+        negotiated_compression,
     } = hello;
 
     // 2. Consume single-use ticket & verify active session/user in Postgres.
@@ -1547,14 +1564,14 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
             &mut socket,
             ErrorCode::Unauthorized,
             "invalid or expired ws ticket",
-            false,
+            &mut codec,
         )
         .await;
         return;
     };
 
     if let Err((code, msg)) = verify_ws_session_active(&state, user_id, session_id).await {
-        send_ws_error_and_close(&mut socket, code, msg, false).await;
+        send_ws_error_and_close(&mut socket, code, msg, &mut codec).await;
         return;
     }
 
@@ -1569,7 +1586,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
             &mut socket,
             ErrorCode::InternalError,
             "ws hub unavailable",
-            false,
+            &mut codec,
         )
         .await;
         return;
@@ -1577,7 +1594,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
 
     // Close the TOCTOU window between verify_ws_session_active and register_connection.
     if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
-        handle_close_reason(&mut socket, reason, false).await;
+        handle_close_reason(&mut socket, reason, &mut codec).await;
         hub.unregister_connection(conn_id);
         return;
     }
@@ -1601,7 +1618,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                 &mut socket,
                 ErrorCode::ServiceUnavailable,
                 "database unavailable",
-                false,
+                &mut codec,
             )
             .await;
             return;
@@ -1610,7 +1627,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     hub.subscribe_conn_chats(conn_id, &pre_chats);
 
     if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
-        handle_close_reason(&mut socket, reason, false).await;
+        handle_close_reason(&mut socket, reason, &mut codec).await;
         hub.unregister_connection(conn_id);
         return;
     }
@@ -1629,10 +1646,14 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         Err(err) => {
             if err.0.code == ErrorCode::SessionRevoked {
                 state.sessions.mark_revoked(&[session_id]);
-                handle_close_reason(&mut socket, CloseReason::SessionRevoked(session_id), false)
-                    .await;
+                handle_close_reason(
+                    &mut socket,
+                    CloseReason::SessionRevoked(session_id),
+                    &mut codec,
+                )
+                .await;
             } else {
-                send_ws_error_and_close(&mut socket, err.0.code, &err.0.message, false).await;
+                send_ws_error_and_close(&mut socket, err.0.code, &err.0.message, &mut codec).await;
             }
             hub.unregister_connection(conn_id);
             return;
@@ -1642,16 +1663,16 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     hub.finish_handshake(conn_id);
 
     if let Some(reason) = pending_handshake_close(&state, session_id, &mut close_rx) {
-        handle_close_reason(&mut socket, reason, false).await;
+        handle_close_reason(&mut socket, reason, &mut codec).await;
         hub.unregister_connection(conn_id);
         return;
     }
 
-    // 5. Send HelloAck (always Message::Text) + replay frames (batched when ws_zstd_v1 negotiated).
-    let negotiated_capabilities = if supports_zstd_v1 {
-        vec![WS_CAP_ZSTD_V1.to_owned()]
-    } else {
-        Vec::new()
+    // 5. Send HelloAck (always Message::Text) + replay frames (batched when zstd negotiated).
+    let negotiated_capabilities = match negotiated_compression {
+        ws_codec::WsCompression::ZstdV2 => vec![WS_CAP_ZSTD_V2.to_owned()],
+        ws_codec::WsCompression::ZstdV1 => vec![WS_CAP_ZSTD_V1.to_owned()],
+        ws_codec::WsCompression::None => Vec::new(),
     };
     let hello_ack = ServerWsFrame::HelloAck {
         chats: snapshot.summaries,
@@ -1659,21 +1680,22 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         active_calls: snapshot.active_calls,
         negotiated_capabilities,
     };
-    if !send_ws_frame(&mut socket, &hello_ack, false).await {
+    if !send_ws_frame(&mut socket, &hello_ack, &mut codec).await {
         hub.unregister_connection(conn_id);
         return;
     }
-    let zstd_enabled = supports_zstd_v1;
+    let Ok(mut codec) = ws_codec::WsCodecState::new(negotiated_compression) else {
+        hub.unregister_connection(conn_id);
+        return;
+    };
 
-    let Ok(replay_messages) =
-        ws_codec::encode_server_replay_messages(&snapshot.replay_frames, zstd_enabled)
-    else {
+    let Ok(replay_messages) = codec.encode_server_replay_messages(&snapshot.replay_frames) else {
         hub.unregister_connection(conn_id);
         return;
     };
     for msg in replay_messages {
         if let Some(reason) = poll_close_reason(&mut close_rx) {
-            handle_close_reason(&mut socket, reason, zstd_enabled).await;
+            handle_close_reason(&mut socket, reason, &mut codec).await;
             hub.unregister_connection(conn_id);
             return;
         }
@@ -1686,7 +1708,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
     // 6. Flush buffered live events, deduplicating persistent events <= snapshot_last_event_seq.
     loop {
         if let Some(reason) = poll_close_reason(&mut close_rx) {
-            handle_close_reason(&mut socket, reason, zstd_enabled).await;
+            handle_close_reason(&mut socket, reason, &mut codec).await;
             hub.unregister_connection(conn_id);
             return;
         }
@@ -1694,7 +1716,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
             break;
         };
         if should_deliver_buffered_frame(&frame, &snapshot.snapshot_cursors)
-            && !send_ws_frame(&mut socket, &frame, zstd_enabled).await
+            && !send_ws_frame(&mut socket, &frame, &mut codec).await
         {
             hub.unregister_connection(conn_id);
             return;
@@ -1708,7 +1730,6 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         conn_id,
         user_id,
         session_id,
-        zstd_enabled,
     };
     let mut ping_interval = tokio::time::interval(hub.config.ping_interval);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1718,7 +1739,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
 
     loop {
         if let Some(reason) = poll_close_reason(&mut close_rx) {
-            handle_close_reason(&mut socket, reason, zstd_enabled).await;
+            handle_close_reason(&mut socket, reason, &mut codec).await;
             break;
         }
         tokio::select! {
@@ -1727,7 +1748,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                     break;
                 }
                 if let Some(reason) = poll_close_reason(&mut close_rx) {
-                    handle_close_reason(&mut socket, reason, zstd_enabled).await;
+                    handle_close_reason(&mut socket, reason, &mut codec).await;
                     break;
                 }
             }
@@ -1742,12 +1763,12 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
             }
             outbound = rx.recv() => {
                 if let Some(reason) = poll_close_reason(&mut close_rx) {
-                    handle_close_reason(&mut socket, reason, zstd_enabled).await;
+                    handle_close_reason(&mut socket, reason, &mut codec).await;
                     break;
                 }
                 match outbound {
                     Some(frame) => {
-                        if !send_ws_frame(&mut socket, &frame, zstd_enabled).await {
+                        if !send_ws_frame(&mut socket, &frame, &mut codec).await {
                             break;
                         }
                     }
@@ -1767,7 +1788,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientWsFrame>(&text) {
                             Ok(frame) => {
-                                if !dispatch_client_frame(&conn_ctx, &mut socket, frame).await {
+                                if !dispatch_client_frame(&conn_ctx, &mut socket, &mut codec, frame).await {
                                     break;
                                 }
                             }
@@ -1780,14 +1801,14 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                                             "invalid websocket frame",
                                         ),
                                     },
-                                    zstd_enabled,
+                                    &mut codec,
                                 )
                                 .await;
                             }
                         }
                     }
                     Some(Ok(Message::Binary(payload))) => {
-                        if !zstd_enabled {
+                        if !codec.compression().is_enabled() {
                             let _ = send_ws_frame(
                                 &mut socket,
                                 &ServerWsFrame::Error {
@@ -1796,21 +1817,21 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                                         "binary frames are not supported",
                                     ),
                                 },
-                                false,
+                                &mut codec,
                             )
                             .await;
                             send_ws_protocol_close(&mut socket, "binary frames are not supported")
                                 .await;
                             break;
                         }
-                        match ws_codec::decode_client_binary_frame(&payload) {
+                        match codec.decode_client_binary_frame(&payload) {
                             Ok(frame) => {
-                                if !dispatch_client_frame(&conn_ctx, &mut socket, frame).await {
+                                if !dispatch_client_frame(&conn_ctx, &mut socket, &mut codec, frame).await {
                                     break;
                                 }
                             }
                             Err(_) => {
-                                send_ws_protocol_close(&mut socket, "invalid ws_zstd_v1 frame")
+                                send_ws_protocol_close(&mut socket, "invalid ws_zstd frame")
                                     .await;
                                 break;
                             }
@@ -2547,17 +2568,20 @@ mod tests {
             Duration::from_secs(15)
         );
 
-        // 1. Without ws_zstd_v1, even large frames and replay batches stay Message::Text.
+        // 1. Without ws_zstd_v1/v2, even large frames and replay batches stay Message::Text.
         let large_frame = ServerWsFrame::ChatUpdated {
             chat_id: Uuid::new_v4(),
             event_seq: 42,
             title: Some("A".repeat(512)),
         };
-        let encoded = ws_codec::encode_server_frame(&large_frame, false).unwrap();
+        let encoded =
+            ws_codec::encode_server_frame(&large_frame, ws_codec::WsCompression::None).unwrap();
         assert!(matches!(encoded, Message::Text(_)));
-        let replay =
-            ws_codec::encode_server_replay_messages(&[large_frame.clone(), large_frame], false)
-                .unwrap();
+        let replay = ws_codec::encode_server_replay_messages(
+            &[large_frame.clone(), large_frame],
+            ws_codec::WsCompression::None,
+        )
+        .unwrap();
         assert_eq!(replay.len(), 2);
         assert!(replay.iter().all(|m| matches!(m, Message::Text(_))));
 

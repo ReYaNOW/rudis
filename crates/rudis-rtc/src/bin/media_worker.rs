@@ -101,7 +101,7 @@ const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
 const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 2;
-const MIC_NORMAL_MAX_BITRATE: u64 = 64_000;
+const MIC_NORMAL_MAX_BITRATE: u64 = 48_000;
 const MIC_SURVIVAL_MAX_BITRATE: u64 = 12_000;
 const CAMERA_SURVIVAL_WIDTH: u32 = 320;
 const CAMERA_SURVIVAL_HEIGHT: u32 = 180;
@@ -2319,7 +2319,7 @@ mod tests {
         assert!(mic_normal.red);
         assert_eq!(
             mic_normal.audio_encoding.expect("mic normal").max_bitrate,
-            64_000
+            48_000
         );
 
         let mic_survival = build_mic_publish_options(EffectiveNetworkMode::Survival);

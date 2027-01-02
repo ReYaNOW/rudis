@@ -1,4 +1,4 @@
-//! WebSocket synchronization client with exponential backoff, jitter, `ws_zstd_v1`,
+//! WebSocket synchronization client with exponential backoff, jitter, `ws_zstd_v1`/`ws_zstd_v2`,
 //! TCP keepalive, client Ping/Pong liveness, and non-blocking per-chat resync.
 
 use std::collections::{BTreeMap, HashSet};
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
+use rudis_proto::ws::WS_CAP_ZSTD_V2;
 use rudis_proto::{
     CallSummaryDto, ChatDto, ChatSyncSummary, ClientWsFrame, MessagesPageResponse, MessagesQuery,
     ServerWsFrame, WS_CAP_CALL_TELEMETRY, WS_CAP_USER_UPDATED, WS_CAP_ZSTD_V1,
@@ -25,7 +26,7 @@ use uuid::Uuid;
 use crate::http_client::{HttpClient, HttpError};
 use crate::ui_contract::WsConnectionState;
 use crate::ws_codec::{
-    WS_CLIENT_MAX_FRAME_BYTES, WS_CLIENT_MAX_MESSAGE_BYTES, decode_server_binary_frames,
+    WS_CLIENT_MAX_FRAME_BYTES, WS_CLIENT_MAX_MESSAGE_BYTES, WsCodecState, WsCompression,
     encode_client_frame,
 };
 
@@ -571,10 +572,11 @@ impl WsSyncClient {
             capabilities: vec![
                 WS_CAP_USER_UPDATED.to_owned(),
                 WS_CAP_CALL_TELEMETRY.to_owned(),
+                WS_CAP_ZSTD_V2.to_owned(),
                 WS_CAP_ZSTD_V1.to_owned(),
             ],
         };
-        let hello_msg = match encode_client_frame(&hello, false) {
+        let hello_msg = match encode_client_frame(&hello, WsCompression::None) {
             Ok(msg) => msg,
             Err(err) => {
                 let _ = event_tx.send(WsSyncEvent::ProtocolError(err.to_string()));
@@ -617,10 +619,30 @@ impl WsSyncClient {
             Err(end) => return end,
         };
 
-        let zstd_enabled = hello_ack
+        let compression = if hello_ack
             .negotiated_capabilities
             .iter()
-            .any(|cap| cap == WS_CAP_ZSTD_V1);
+            .any(|cap| cap == WS_CAP_ZSTD_V2)
+        {
+            WsCompression::ZstdV2
+        } else if hello_ack
+            .negotiated_capabilities
+            .iter()
+            .any(|cap| cap == WS_CAP_ZSTD_V1)
+        {
+            WsCompression::ZstdV1
+        } else {
+            WsCompression::None
+        };
+        let mut codec = match WsCodecState::new(compression) {
+            Ok(codec) => codec,
+            Err(err) => {
+                let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
+                    "ws codec init failed: {err}"
+                )));
+                return SessionEnd::Reconnect;
+            }
+        };
 
         loop_state.attempt = 0;
 
@@ -643,7 +665,7 @@ impl WsSyncClient {
         }
 
         if let Some(frame) = loop_state.pending_outbound.take() {
-            match encode_client_frame(&frame, zstd_enabled) {
+            match codec.encode_client_frame(&frame) {
                 Ok(msg) => {
                     if ws_stream.send(msg).await.is_err() {
                         loop_state.pending_outbound = Some(frame);
@@ -726,7 +748,7 @@ impl WsSyncClient {
                         Some(Ok(WsMessage::Binary(payload))) => {
                             ping_deadline = None;
                             ping_sleep.as_mut().reset(Instant::now() + self.current_ping_interval(controls));
-                            if !zstd_enabled {
+                            if !codec.compression().is_enabled() {
                                 let _ = event_tx.send(WsSyncEvent::ProtocolError(
                                     "unexpected binary ws frame".to_string(),
                                 ));
@@ -737,7 +759,7 @@ impl WsSyncClient {
                                 .await;
                                 return SessionEnd::Reconnect;
                             }
-                            match decode_server_binary_frames(&payload) {
+                            match codec.decode_server_binary_frames(&payload) {
                                 Ok(frames) => {
                                     for frame in frames {
                                         if process_inbound_frame(frame, loop_state, event_tx) {
@@ -752,7 +774,7 @@ impl WsSyncClient {
                                 }
                                 Err(err) => {
                                     let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
-                                        "ws_zstd_v1 decode error: {err}"
+                                        "ws_zstd decode error: {err}"
                                     )));
                                     let _ = tokio::time::timeout(
                                         Duration::from_secs(2),
@@ -788,7 +810,7 @@ impl WsSyncClient {
                 () = &mut ping_sleep => {
                     ping_seq = ping_seq.wrapping_add(1);
                     let ping_frame = ClientWsFrame::Ping { seq: ping_seq };
-                    match encode_client_frame(&ping_frame, zstd_enabled) {
+                    match codec.encode_client_frame(&ping_frame) {
                         Ok(msg) => {
                             if ws_stream.send(msg).await.is_err() {
                                 return SessionEnd::Reconnect;
@@ -811,7 +833,7 @@ impl WsSyncClient {
                 }
                 maybe_out = outbound_rx.recv() => {
                     if let Some(frame) = maybe_out {
-                        match encode_client_frame(&frame, zstd_enabled) {
+                        match codec.encode_client_frame(&frame) {
                             Ok(msg) => {
                                 if ws_stream.send(msg).await.is_err() {
                                     loop_state.pending_outbound = Some(frame);
@@ -1219,6 +1241,7 @@ mod tests {
                             let ClientWsFrame::Hello { capabilities, .. } = hello else {
                                 panic!("expected Hello");
                             };
+                            assert!(capabilities.iter().any(|c| c == WS_CAP_ZSTD_V2));
                             assert!(capabilities.iter().any(|c| c == WS_CAP_ZSTD_V1));
 
                             let ack = ServerWsFrame::HelloAck {

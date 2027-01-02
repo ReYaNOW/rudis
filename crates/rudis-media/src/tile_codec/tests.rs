@@ -889,9 +889,24 @@ fn run_paced_40kbps(src_rgba: &[u8], w: u32, h: u32, legacy: bool) -> PacedSimRe
                 && let Ok(batch) = TileBatch::decode(&pkt)
             {
                 for entry in &batch.entries {
-                    let idx = usize::from(entry.tile_idx);
-                    if idx < decoded_set.len() {
-                        decoded_set[idx] = true;
+                    let tx = u32::from(entry.tile_idx) % cols;
+                    let ty = u32::from(entry.tile_idx) / cols;
+                    let span = if entry.scale == 2 { 2u32 } else { 1u32 };
+                    for dy in 0..span {
+                        let cy = ty + dy;
+                        if cy >= rows {
+                            continue;
+                        }
+                        for dx in 0..span {
+                            let cx = tx + dx;
+                            if cx >= cols {
+                                continue;
+                            }
+                            let idx = (cy * cols + cx) as usize;
+                            if idx < decoded_set.len() {
+                                decoded_set[idx] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1876,5 +1891,200 @@ fn export_opt1_visual_comparison() {
             H,
         );
         println!("Exported PNGs to {}", out_dir.display());
+    }
+}
+
+#[test]
+fn opt2a_coarse_to_fine_720p_40kbps_rtt200ms() {
+    use std::collections::VecDeque;
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+    const STEP_MS: u64 = 25;
+    const ONE_WAY_DELAY: Duration = Duration::from_millis(100); // RTT = 200ms
+
+    let src_rgba = load_or_synthesize_1280x720();
+    let cols = W.div_ceil(TILE_SIZE);
+    let rows = H.div_ceil(TILE_SIZE);
+    let total_tiles = (cols * rows) as usize;
+
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: W as u16,
+            max_h: H as u16,
+            budget_kbps: 40,
+        },
+        t0,
+    );
+    enc.push_frame_rgba(&src_rgba, W, H, t0);
+
+    let mut covered = vec![false; total_tiles];
+    let mut full_res = vec![false; total_tiles];
+    let mut in_flight_data: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut in_flight_acks: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut total_bytes_sent = 0usize;
+
+    struct Snapshot {
+        label: &'static str,
+        rgba: Vec<u8>,
+        coverage_pct: f64,
+        full_res_pct: f64,
+        psnr_full: f64,
+        psnr_text: f64,
+        bytes_sent: usize,
+    }
+
+    let mut snapshots: Vec<Snapshot> = Vec::new();
+    // Text/code UI region matching load_or_synthesize_1280x720().
+    let text_x = 320u32;
+    let text_y = 160u32;
+    let text_w = 540u32;
+    let text_h = 300u32;
+
+    // Simulate 4.0s in 25ms ticks (160 steps) with 200ms RTT and 200ms ACK cadence.
+    for step in 1..=160u64 {
+        let now = t0 + Duration::from_millis(step * STEP_MS);
+
+        while in_flight_acks
+            .front()
+            .is_some_and(|(deliver_at, _)| *deliver_at <= now)
+        {
+            if let Some((_, ack)) = in_flight_acks.pop_front() {
+                enc.on_tile_ack(sub_id, &ack, now);
+            }
+        }
+
+        while in_flight_data
+            .front()
+            .is_some_and(|(deliver_at, _)| *deliver_at <= now)
+        {
+            if let Some((_, pkt)) = in_flight_data.pop_front() {
+                if pkt.get(2) == Some(&PACKET_TYPE_BATCH)
+                    && let Ok(batch) = TileBatch::decode(&pkt)
+                {
+                    for entry in &batch.entries {
+                        let tx = u32::from(entry.tile_idx) % cols;
+                        let ty = u32::from(entry.tile_idx) / cols;
+                        let span = if entry.scale == 2 { 2u32 } else { 1u32 };
+                        for dy in 0..span {
+                            let cy = ty + dy;
+                            if cy >= rows {
+                                continue;
+                            }
+                            for dx in 0..span {
+                                let cx = tx + dx;
+                                if cx >= cols {
+                                    continue;
+                                }
+                                let idx = (cy * cols + cx) as usize;
+                                if idx < total_tiles {
+                                    covered[idx] = true;
+                                    if entry.scale == 1 {
+                                        full_res[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dec.on_packet(&pkt, now).expect("decode opt2a packet");
+            }
+        }
+
+        if step % 8 == 0
+            && let Some(ack) = dec.take_pending_ack(now)
+        {
+            in_flight_acks.push_back((now + ONE_WAY_DELAY, ack));
+        }
+
+        let pkts = enc.poll_outgoing_packets(true, now);
+        for (_, pkt) in pkts {
+            total_bytes_sent += pkt.len();
+            in_flight_data.push_back((now + ONE_WAY_DELAY, pkt));
+        }
+
+        let label = match step {
+            40 => Some("t1.0s"),
+            60 => Some("t1.5s"),
+            100 => Some("t2.5s"),
+            160 => Some("t4.0s"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            let rgba = dec
+                .rgba_frame()
+                .map_or_else(|| vec![0u8; (W * H * 4) as usize], |(r, _, _)| r.to_vec());
+            let cov_count = covered.iter().filter(|&&v| v).count();
+            let full_count = full_res.iter().filter(|&&v| v).count();
+            let coverage_pct = (cov_count as f64) * 100.0 / (total_tiles as f64);
+            let full_res_pct = (full_count as f64) * 100.0 / (total_tiles as f64);
+            let psnr_full = psnr_rgba(&src_rgba, &rgba, W, 0, 0, W, H);
+            let psnr_text = psnr_rgba(&src_rgba, &rgba, W, text_x, text_y, text_w, text_h);
+            snapshots.push(Snapshot {
+                label,
+                rgba,
+                coverage_pct,
+                full_res_pct,
+                psnr_full,
+                psnr_text,
+                bytes_sent: total_bytes_sent,
+            });
+        }
+    }
+
+    let dump = std::env::var("RUDIS_DUMP_OPT2_TILES").ok().as_deref() == Some("1");
+    if dump {
+        println!("\n=== Opt-2A Coarse-to-Fine (1280x720, 40 kbps, RTT=200ms, ACK=200ms) ===");
+        for s in &snapshots {
+            println!(
+                "{}: cov={:.1}% (black={:.1}%), full_res={:.1}%, PSNR_full={:.2} dB, PSNR_text={:.2} dB, bytes={} B",
+                s.label,
+                s.coverage_pct,
+                100.0 - s.coverage_pct,
+                s.full_res_pct,
+                s.psnr_full,
+                s.psnr_text,
+                s.bytes_sent,
+            );
+        }
+        #[cfg(feature = "raster")]
+        {
+            let out_dir = std::path::Path::new("/tmp/rudis-opt2-tiles");
+            std::fs::create_dir_all(out_dir).expect("create /tmp/rudis-opt2-tiles");
+            save_rgba_png(out_dir.join("reference.png"), &src_rgba, W, H);
+            for s in &snapshots {
+                save_rgba_png(out_dir.join(format!("{}.png", s.label)), &s.rgba, W, H);
+            }
+            println!("Exported Opt-2A PNGs to {}", out_dir.display());
+        }
+    }
+
+    let snap_15s = &snapshots[1];
+    let snap_40s = &snapshots[3];
+    let uncovered_15s = 100.0 - snap_15s.coverage_pct;
+
+    assert!(
+        uncovered_15s <= 5.0,
+        "expected <= 5% uncovered (black) tiles by t=1.5s, got {uncovered_15s:.1}% (cov={:.1}%)",
+        snap_15s.coverage_pct
+    );
+    assert!(
+        snap_40s.full_res_pct > 0.0,
+        "expected scale=1 Pass 1 refinement by t=4.0s, got full_res={:.1}%",
+        snap_40s.full_res_pct
+    );
+    if snap_15s.psnr_text < 45.0 {
+        assert!(
+            snap_40s.psnr_text > snap_15s.psnr_text + 2.0,
+            "expected scale=1 refinement to improve text/UI PSNR by >2 dB by t=4.0s: t1.5s={:.2} dB, t4.0s={:.2} dB",
+            snap_15s.psnr_text,
+            snap_40s.psnr_text
+        );
     }
 }

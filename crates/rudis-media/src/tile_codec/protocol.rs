@@ -587,3 +587,94 @@ fn decompress_zstd_bounded(
     }
     Ok(out)
 }
+
+pub(crate) struct BatchPackState {
+    pub(crate) raw_body: Vec<u8>,
+    pub(crate) last_compressed: Option<Vec<u8>>,
+    pub(crate) last_compressed_raw_len: usize,
+}
+
+impl BatchPackState {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw_body: Vec::new(),
+            last_compressed: None,
+            last_compressed_raw_len: 0,
+        }
+    }
+
+    pub(crate) fn estimated_wire_len(&self) -> usize {
+        let body_est = match &self.last_compressed {
+            Some(comp) => comp.len().saturating_add(
+                self.raw_body
+                    .len()
+                    .saturating_sub(self.last_compressed_raw_len),
+            ),
+            None => self.raw_body.len(),
+        };
+        BATCH_HEADER_LEN.saturating_add(body_est)
+    }
+
+    /// Tentatively appends `entry` to `raw_body`, checking whether the resulting batch fits
+    /// within `budget_limit` either uncompressed or compressed as one zstd frame
+    /// (`BATCH_FLAG_ZSTD_BODY`). Avoids O(N^2) per-tile recompression by deferring
+    /// `zstd::bulk::compress` while uncompressed or guaranteed within the remaining
+    /// compressed headroom.
+    pub(crate) fn try_append(
+        &mut self,
+        entry: &TileEntry,
+        budget_limit: usize,
+        use_zstd: bool,
+    ) -> bool {
+        const ZSTD_HEADROOM_MARGIN: usize = 64;
+        let entry_len = BATCH_ENTRY_HEADER_LEN + entry.payload.len();
+        let max_raw = if use_zstd {
+            MAX_BATCH_DECOMPRESSED_BYTES
+        } else {
+            budget_limit.saturating_sub(BATCH_HEADER_LEN)
+        };
+        if self.raw_body.len().saturating_add(entry_len) > max_raw {
+            return false;
+        }
+
+        let prev_len = self.raw_body.len();
+        append_batch_entry(&mut self.raw_body, entry);
+
+        if BATCH_HEADER_LEN + self.raw_body.len() <= budget_limit {
+            self.last_compressed = None;
+            self.last_compressed_raw_len = 0;
+            return true;
+        }
+
+        if !use_zstd {
+            self.raw_body.truncate(prev_len);
+            return false;
+        }
+
+        if let Some(ref comp) = self.last_compressed {
+            let delta_raw = self
+                .raw_body
+                .len()
+                .saturating_sub(self.last_compressed_raw_len);
+            if BATCH_HEADER_LEN
+                .saturating_add(comp.len())
+                .saturating_add(delta_raw)
+                .saturating_add(ZSTD_HEADROOM_MARGIN)
+                <= budget_limit
+            {
+                return true;
+            }
+        }
+
+        if let Ok(comp) = zstd::bulk::compress(&self.raw_body, 3)
+            && BATCH_HEADER_LEN + comp.len() <= budget_limit
+        {
+            self.last_compressed_raw_len = self.raw_body.len();
+            self.last_compressed = Some(comp);
+            return true;
+        }
+
+        self.raw_body.truncate(prev_len);
+        false
+    }
+}
