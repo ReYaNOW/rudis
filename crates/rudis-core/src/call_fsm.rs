@@ -137,6 +137,8 @@ pub struct CallFsm {
     vad_by_user: HashMap<Uuid, LevelVadState>,
     remote_screens: HashMap<Uuid, RemoteScreenState>,
     remote_screen_audio: HashSet<Uuid>,
+    published_remote_screens: HashSet<Uuid>,
+    published_remote_screen_audio: HashSet<Uuid>,
     effective_network_mode: rudis_proto::EffectiveNetworkMode,
     network_transport: rudis_proto::NetworkTransportClass,
     probe_pending: bool,
@@ -167,6 +169,8 @@ impl CallFsm {
             vad_by_user: HashMap::new(),
             remote_screens: HashMap::new(),
             remote_screen_audio: HashSet::new(),
+            published_remote_screens: HashSet::new(),
+            published_remote_screen_audio: HashSet::new(),
             effective_network_mode: rudis_proto::EffectiveNetworkMode::Normal,
             network_transport: rudis_proto::NetworkTransportClass::Unknown,
             probe_pending: false,
@@ -1171,6 +1175,8 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.published_remote_screens.clear();
+        self.published_remote_screen_audio.clear();
         self.deferred_camera_after_probe = false;
 
         if state.incoming_call.take().is_some() {
@@ -1324,6 +1330,8 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.published_remote_screens.clear();
+        self.published_remote_screen_audio.clear();
         self.deferred_camera_after_probe = false;
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
@@ -1410,6 +1418,7 @@ impl CallFsm {
         let _ = media.set_ai_noise_suppression(state.settings.ai_noise_suppression);
 
         if let Err(err) = media.join_room(join_params).await {
+            self.deferred_camera_after_probe = false;
             let _ = http.leave_call(resp.call.id).await;
             reset_ptt_if_active(state, media);
             let msg = format!("Failed to connect to media room: {err}");
@@ -1442,7 +1451,8 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
-        self.deferred_camera_after_probe = false;
+        self.published_remote_screens.clear();
+        self.published_remote_screen_audio.clear();
 
         let mut participants =
             self.build_participant_views(&resp.call.participants, &[], state, resp.call.chat_id);
@@ -1463,7 +1473,7 @@ impl CallFsm {
             reconnecting: false,
             muted: initial_muted,
             deafened: initial_deafened,
-            camera_on: with_video,
+            camera_on: join_with_video,
             local_screen_share: None,
             participants,
         };
@@ -1541,6 +1551,8 @@ impl CallFsm {
         self.vad_by_user.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
+        self.published_remote_screens.clear();
+        self.published_remote_screen_audio.clear();
         self.deferred_camera_after_probe = false;
         let had_active = if let Some(active) = state.active_call.take() {
             clear_chat_call_banner_on_local_leave(&active, state);

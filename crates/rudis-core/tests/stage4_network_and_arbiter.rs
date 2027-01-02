@@ -808,3 +808,176 @@ fn i4_continuous_active_speaker_receives_camera_via_rtc_quality_after_3s_hystere
             .any(|c| c.track_sid == "c1" && !c.subscribed)
     );
 }
+
+#[tokio::test]
+async fn i1_call_end_cleanup_on_failed_start_accept_join_and_logout() {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_core::{
+        AuthPhase, CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore,
+        NoopNotificationSink,
+    };
+    use rudis_proto::{AuthResponse, AuthTokensDto, UserDto, UserKind};
+    use std::sync::Arc;
+
+    let user = UserDto {
+        id: Uuid::new_v4(),
+        username: Some("alice".to_string()),
+        display_name: "Alice".to_string(),
+        kind: UserKind::Registered,
+        is_admin: false,
+        avatar_hash: None,
+        last_seen_at: None,
+        created_at: Utc::now(),
+        disabled_at: None,
+    };
+    let user_for_login = user.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/login",
+            post(move || {
+                let u = user_for_login.clone();
+                async move {
+                    Json(AuthResponse {
+                        user: u,
+                        tokens: AuthTokensDto {
+                            access_token: "access-token".to_string(),
+                            refresh_token: "refresh-token".to_string(),
+                            expires_in_secs: 3600,
+                            session_id: Uuid::new_v4(),
+                        },
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<UserDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|| async { Json(Vec::<serde_json::Value>::new()) }),
+        )
+        .route(
+            "/api/v1/network/probe",
+            get(|| async {
+                // Hold probe open so it is still in-flight when StartCall/AcceptCall/JoinCall fails.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                (StatusCode::OK, vec![0u8; PROBE_EXPECTED_BYTES])
+            }),
+        )
+        .fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let media = Arc::new(MockMediaEngine::new());
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        media.clone(),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    async fn wait_for(
+        runtime: &CoreRuntime,
+        timeout: Duration,
+        mut pred: impl FnMut(&AppStateSnapshot) -> bool,
+    ) -> AppStateSnapshot {
+        let deadline = Instant::now() + timeout;
+        let mut rx = runtime.subscribe_snapshots();
+        loop {
+            let snap = runtime.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for snapshot condition; last={snap:?}");
+            };
+            let _ = tokio::time::timeout(rem, rx.changed()).await;
+        }
+    }
+
+    // Login so http client is present and on_call_starting_network_mode spawns a real probe.
+    runtime.send_command(CoreCommand::Login {
+        server_url: server_url.clone(),
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    // Switch transport to Cellular so StartCall/AcceptCall/JoinCall enter Probe (Survival).
+    runtime.send_command(CoreCommand::NetworkChanged {
+        transport: NetworkTransportClass::Cellular,
+        force_reconnect: false,
+    });
+    wait_for(&runtime, Duration::from_secs(2), |s| {
+        s.effective_network_mode == EffectiveNetworkMode::Normal
+    })
+    .await;
+
+    // 1. Failed StartCall / AcceptCall / JoinCall (HTTP 500 while probe is in-flight) must
+    //    call on_call_ended_network_mode, cancel the probe, and exit Probe back to Normal.
+    for cmd in [
+        CoreCommand::StartCall {
+            chat_id: Uuid::new_v4(),
+            with_video: true,
+        },
+        CoreCommand::AcceptCall {
+            call_id: Uuid::new_v4(),
+            with_video: true,
+        },
+        CoreCommand::JoinCall {
+            call_id: Uuid::new_v4(),
+            with_video: false,
+        },
+    ] {
+        let rev_before = runtime.snapshot().revision;
+        runtime.send_command(cmd);
+        let snap = wait_for(&runtime, Duration::from_secs(3), |s| {
+            s.revision > rev_before && s.status_banner.is_some()
+        })
+        .await;
+        assert_eq!(
+            snap.effective_network_mode,
+            EffectiveNetworkMode::Normal,
+            "failed call start command must cancel in-flight Probe and return to Normal"
+        );
+    }
+
+    // 2. Logout must call on_call_ended_network_mode and reset screen_audio_override.
+    runtime.send_command(CoreCommand::SetNetworkModePreference(
+        NetworkModePreference::LowBandwidth,
+    ));
+    runtime.send_command(CoreCommand::SetScreenShareAudioOverride(true));
+    let before_logout = wait_for(&runtime, Duration::from_secs(2), |s| {
+        s.screen_audio_override && s.effective_network_mode == EffectiveNetworkMode::Survival
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::Logout);
+    let after_logout = wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.revision > before_logout.revision && s.auth_phase == AuthPhase::LoggedOut
+    })
+    .await;
+    assert!(
+        !after_logout.screen_audio_override,
+        "handle_logout must call on_call_ended_network_mode and reset screen_audio_override"
+    );
+
+    drop(runtime);
+    server_task.abort();
+}

@@ -339,6 +339,9 @@ impl CallFsm {
                         },
                     );
                 } else {
+                    if self.published_remote_screens.contains(&user_id) {
+                        return;
+                    }
                     self.remote_screens.remove(&user_id);
                 }
                 if let Some(active_call) = state.active_call.as_mut() {
@@ -354,6 +357,9 @@ impl CallFsm {
                 if active {
                     self.remote_screen_audio.insert(user_id);
                 } else {
+                    if self.published_remote_screen_audio.contains(&user_id) {
+                        return;
+                    }
                     self.remote_screen_audio.remove(&user_id);
                 }
                 if let Some(remote) = self.remote_screens.get_mut(&user_id) {
@@ -377,6 +383,7 @@ impl CallFsm {
                 ..
             } => match source {
                 crate::traits::RemoteTrackKind::ScreenShare => {
+                    self.published_remote_screens.insert(user_id);
                     let audio_active = self.remote_screen_audio.contains(&user_id);
                     self.remote_screens.insert(
                         user_id,
@@ -397,6 +404,7 @@ impl CallFsm {
                     state.bump_revision();
                 }
                 crate::traits::RemoteTrackKind::ScreenShareAudio => {
+                    self.published_remote_screen_audio.insert(user_id);
                     self.remote_screen_audio.insert(user_id);
                     if let Some(remote) = self.remote_screens.get_mut(&user_id) {
                         remote.audio_active = true;
@@ -417,6 +425,7 @@ impl CallFsm {
                 user_id, source, ..
             } => match source {
                 crate::traits::RemoteTrackKind::ScreenShare => {
+                    self.published_remote_screens.remove(&user_id);
                     self.remote_screens.remove(&user_id);
                     if let Some(active_call) = state.active_call.as_mut() {
                         for participant in &mut active_call.participants {
@@ -428,6 +437,7 @@ impl CallFsm {
                     state.bump_revision();
                 }
                 crate::traits::RemoteTrackKind::ScreenShareAudio => {
+                    self.published_remote_screen_audio.remove(&user_id);
                     self.remote_screen_audio.remove(&user_id);
                     if let Some(remote) = self.remote_screens.get_mut(&user_id) {
                         remote.audio_active = false;
@@ -445,6 +455,8 @@ impl CallFsm {
                 | crate::traits::RemoteTrackKind::Camera => {}
             },
             MediaEvent::ParticipantDisconnected { user_id } => {
+                self.published_remote_screens.remove(&user_id);
+                self.published_remote_screen_audio.remove(&user_id);
                 self.remote_screens.remove(&user_id);
                 self.remote_screen_audio.remove(&user_id);
                 self.vad_by_user.remove(&user_id);
@@ -464,6 +476,8 @@ impl CallFsm {
 
     /// Resets all local and remote screen-share state (used on disconnect/leave/reset).
     pub(super) fn clear_screen_share_state(&mut self, state: &mut AppState) {
+        self.published_remote_screens.clear();
+        self.published_remote_screen_audio.clear();
         self.remote_screens.clear();
         self.remote_screen_audio.clear();
         if let Some(active) = state.active_call.as_mut() {

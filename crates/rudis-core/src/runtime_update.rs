@@ -811,6 +811,7 @@ impl CoreWorker {
                         &mut self.state,
                     )
                     .await;
+                self.on_call_ended_network_mode();
                 self.set_update_state(UpdateUiState::ReadyToRestart { info });
                 self.commit();
                 self.config.update_installer.notify_restart_ready(prepared);

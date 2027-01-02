@@ -1304,9 +1304,9 @@ impl CoreWorker {
                             )
                             .await;
                         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
-                if prev_call_id.is_some() && self.state.active_call.is_none() {
-                    self.on_call_ended_network_mode();
-                }
+                        if prev_call_id.is_some() && self.state.active_call.is_none() {
+                            self.on_call_ended_network_mode();
+                        }
                         self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
@@ -1439,6 +1439,7 @@ impl CoreWorker {
                 &mut self.state,
             )
             .await;
+        self.on_call_ended_network_mode();
     }
 
     fn commit(&mut self) {
@@ -2657,6 +2658,9 @@ impl CoreWorker {
             )
             .await;
         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+        if prev_call_id.is_some() && self.state.active_call.is_none() {
+            self.on_call_ended_network_mode();
+        }
         self.enter_suspend_if_needed();
         match peer_telemetry_trigger {
             PeerTelemetryTrigger::None => {}
@@ -2689,6 +2693,7 @@ impl CoreWorker {
                 &mut self.state,
             )
             .await;
+        self.on_call_ended_network_mode();
         if let Some(http) = self.http.take() {
             http.clear_tokens().await;
         }
@@ -3233,6 +3238,7 @@ impl CoreWorker {
                 &mut self.state,
             )
             .await;
+        self.on_call_ended_network_mode();
         let cache_to_clear = self.state.attachment_cache.take();
         self.clear_outbox_for_session();
         self.state.clear_local_session(self.secret_store.as_ref());
@@ -3701,9 +3707,17 @@ impl CoreWorker {
                     CoreCommand::SetPeerVolume { user_id, .. }
                         if self.state.me.as_ref().is_some_and(|me| me.id == user_id)
                 );
-                if let CoreCommand::StartCall { with_video, .. }
-                | CoreCommand::AcceptCall { with_video, .. }
-                | CoreCommand::JoinCall { with_video, .. } = &cmd
+                let is_call_start_cmd = http.is_some()
+                    && matches!(
+                        cmd,
+                        CoreCommand::StartCall { .. }
+                            | CoreCommand::AcceptCall { .. }
+                            | CoreCommand::JoinCall { .. }
+                    );
+                if http.is_some()
+                    && let CoreCommand::StartCall { with_video, .. }
+                    | CoreCommand::AcceptCall { with_video, .. }
+                    | CoreCommand::JoinCall { with_video, .. } = &cmd
                 {
                     self.on_call_starting_network_mode(*with_video);
                 }
@@ -3761,7 +3775,8 @@ impl CoreWorker {
                     }
                 }
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
-                if prev_call_id.is_some() && self.state.active_call.is_none() {
+                if (prev_call_id.is_some() || is_call_start_cmd) && self.state.active_call.is_none()
+                {
                     self.on_call_ended_network_mode();
                 }
                 if should_persist {
