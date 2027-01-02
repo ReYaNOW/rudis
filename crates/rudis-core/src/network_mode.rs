@@ -12,6 +12,8 @@ use crate::http_client::ProbeMeasurement;
 
 /// Hard timeout for the initial Cellular call-start probe (`36 KiB` in `<= 1.2s` => `>= 240 kbps`).
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Expected minimum payload size (`36 KiB`) for `GET /api/v1/network/probe` to be considered valid.
+pub const PROBE_EXPECTED_BYTES: usize = 36_864;
 /// Freshness window for reusing a recent probe outcome on Cellular rejoin.
 pub const PROBE_FRESH_TTL: Duration = Duration::from_secs(30);
 /// Minimum throughput (`kbps`) required for the initial Cellular probe to pass into `Normal`.
@@ -239,6 +241,8 @@ impl NetworkModeController {
                         self.degradation_since = None;
                         self.stable_since = None;
                         start_probe = self.evaluate_cellular_entry(now);
+                    } else if !in_call && self.phase == NetworkModePhase::Probe {
+                        self.phase = NetworkModePhase::Normal;
                     }
                 }
                 NetworkTransportClass::Offline => {
@@ -259,12 +263,13 @@ impl NetworkModeController {
 
         let next_mode = self.effective_mode();
         let next_probe = self.probe_pending();
+        let keep_existing_probe = prev_probe && next_probe && start_probe.is_none();
         NetworkModeTransition {
             previous_mode: prev_mode,
             effective_mode: next_mode,
             probe_pending: next_probe,
             start_probe,
-            cancel_probe: was_probing,
+            cancel_probe: was_probing && !keep_existing_probe,
             profile_changed: prev_mode != next_mode
                 || prev_probe != next_probe
                 || prev_transport != transport,
@@ -529,7 +534,8 @@ impl NetworkModeController {
                         .is_none_or(|loss| loss < PROBE_MAX_LOSS_PCT);
                 let passed = match measurement {
                     Ok(m) => {
-                        m.elapsed <= PROBE_TIMEOUT
+                        m.bytes_received >= PROBE_EXPECTED_BYTES
+                            && m.elapsed <= PROBE_TIMEOUT
                             && m.throughput_kbps >= PROBE_MIN_THROUGHPUT_KBPS
                             && rtc_ok
                     }
@@ -562,7 +568,8 @@ impl NetworkModeController {
                 self.reprobe_in_flight = false;
                 let passed = match measurement {
                     Ok(m) => {
-                        m.elapsed <= REPROBE_TIMEOUT
+                        m.bytes_received >= PROBE_EXPECTED_BYTES
+                            && m.elapsed <= REPROBE_TIMEOUT
                             && m.throughput_kbps >= REPROBE_MIN_THROUGHPUT_KBPS
                     }
                     Err(()) => false,

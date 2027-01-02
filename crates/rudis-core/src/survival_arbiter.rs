@@ -557,8 +557,8 @@ impl SurvivalVideoArbiter {
                     self.local_camera_auto_paused = true;
                     actions.push(ArbiterAction::PauseLocalCamera);
                 }
-                self.reconcile_survival(now, &mut actions);
             }
+            self.reconcile_survival(now, &mut actions);
         } else if !low_bitrate && !high_loss {
             let since = *self.resume_stable_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= RESUME_STABLE_DURATION {

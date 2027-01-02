@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use rudis_core::network_mode::{
-    DEGRADATION_HOLD_DURATION, NetworkModeController, ProbeReason, RECOVERY_STABLE_DURATION,
-    REPROBE_BACKOFF_SECS,
+    DEGRADATION_HOLD_DURATION, NetworkModeController, PROBE_EXPECTED_BYTES, ProbeReason,
+    RECOVERY_STABLE_DURATION, REPROBE_BACKOFF_SECS,
 };
 use rudis_core::survival_arbiter::{
     ArbiterAction, RESUME_STABLE_DURATION, SPEAKER_HYSTERESIS, SUSPEND_LOSS_HOLD,
@@ -660,4 +660,151 @@ fn negative_inputs_and_ping_timeout_and_settings_persistence() {
         screen_bitrate_kbps: None,
         available_incoming_bitrate_kbps: Some(500),
     };
+}
+
+#[test]
+fn c2_repeated_cellular_network_changed_during_probe_does_not_cancel_in_flight_probe() {
+    let t0 = Instant::now();
+    let mut ctrl =
+        NetworkModeController::new(NetworkModePreference::Auto, NetworkTransportClass::Cellular);
+    let tr_start = ctrl.on_call_starting(t0);
+    assert!(tr_start.probe_pending);
+    assert_eq!(tr_start.start_probe, Some(ProbeReason::CellularCallStart));
+
+    // Repeated Cellular NetworkChanged while Probe is already in flight must NOT cancel
+    // the active probe without starting a new one (otherwise the call hangs in Probe forever).
+    let tr_dup = ctrl.on_network_changed(
+        NetworkTransportClass::Cellular,
+        true,
+        t0 + Duration::from_millis(200),
+    );
+    assert!(tr_dup.probe_pending);
+    assert!(
+        !tr_dup.cancel_probe || tr_dup.start_probe.is_some(),
+        "repeated Cellular NetworkChanged during Probe must keep or restart the probe, never orphan it"
+    );
+
+    // The in-flight probe still resolves cleanly within 1.2s.
+    let tr_done = ctrl.on_probe_result(
+        ProbeReason::CellularCallStart,
+        Ok(make_probe_ok(36_864, 400)),
+        t0 + Duration::from_millis(400),
+    );
+    assert_eq!(tr_done.effective_mode, EffectiveNetworkMode::Normal);
+    assert!(!tr_done.probe_pending);
+}
+
+#[test]
+fn i3_short_probe_response_below_36kib_fails_closed_for_call_start_and_reprobe() {
+    let t0 = Instant::now();
+    let mut ctrl =
+        NetworkModeController::new(NetworkModePreference::Auto, NetworkTransportClass::Cellular);
+    let tr_start = ctrl.on_call_starting(t0);
+    assert!(tr_start.probe_pending);
+
+    // Truncated 200 OK (512 bytes in 5 ms => 819.2 kbps >= 240 kbps) must fail closed to Survival.
+    assert_eq!(PROBE_EXPECTED_BYTES, 36_864);
+    let t_short = t0 + Duration::from_millis(5);
+    let tr_short = ctrl.on_probe_result(
+        ProbeReason::CellularCallStart,
+        Ok(make_probe_ok(512, 5)),
+        t_short,
+    );
+    assert_eq!(
+        tr_short.effective_mode,
+        EffectiveNetworkMode::Survival,
+        "truncated CellularCallStart probe (< 36_864 bytes) must fail closed to Survival"
+    );
+    assert!(!tr_short.probe_pending);
+
+    // After 12s stable RTC without speech, RecoveryReprobe launches.
+    let t_stable0 = t_short + Duration::from_secs(1);
+    let _ = ctrl.on_rtc_quality(40, 0.1, Some(800), true, false, t_stable0);
+    let t_reprobe = t_stable0 + RECOVERY_STABLE_DURATION;
+    let tr_launch = ctrl.on_rtc_quality(40, 0.1, Some(800), true, false, t_reprobe);
+    assert_eq!(tr_launch.start_probe, Some(ProbeReason::RecoveryReprobe));
+
+    // Truncated 200 OK (512 bytes in 5 ms => 819.2 kbps >= 300 kbps) must also fail closed on reprobe.
+    let t_reprobe_short = t_reprobe + Duration::from_millis(5);
+    let tr_reprobe_res = ctrl.on_probe_result(
+        ProbeReason::RecoveryReprobe,
+        Ok(make_probe_ok(512, 5)),
+        t_reprobe_short,
+    );
+    assert_eq!(
+        tr_reprobe_res.effective_mode,
+        EffectiveNetworkMode::Survival,
+        "truncated RecoveryReprobe (< 36_864 bytes) must stay in Survival"
+    );
+    assert!(!tr_reprobe_res.profile_changed);
+
+    // Backoff must be armed after the failed truncated reprobe.
+    let tr_backoff = ctrl.on_rtc_quality(
+        40,
+        0.1,
+        Some(800),
+        true,
+        false,
+        t_reprobe_short + Duration::from_secs(REPROBE_BACKOFF_SECS[0] - 1),
+    );
+    assert_eq!(tr_backoff.start_probe, None);
+}
+
+#[test]
+fn i4_continuous_active_speaker_receives_camera_via_rtc_quality_after_3s_hysteresis() {
+    let t0 = Instant::now();
+    let media = MockMediaEngine::new();
+    let mut arbiter = SurvivalVideoArbiter::new();
+
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+
+    let _ = arbiter.set_mode(EffectiveNetworkMode::Survival, false, t0);
+    let a1 = arbiter.on_remote_track_published(u1, RemoteTrackKind::Camera, "c1".to_string(), t0);
+    arbiter.apply_actions(&a1, &media, None);
+    let a2 = arbiter.on_remote_track_published(
+        u2,
+        RemoteTrackKind::Camera,
+        "c2".to_string(),
+        t0 + Duration::from_millis(10),
+    );
+    arbiter.apply_actions(&a2, &media, None);
+    assert_eq!(arbiter.status(), SurvivalVideoStatus::SingleWebcam(u1));
+
+    // u2 starts speaking continuously within the 3s hysteresis window -> stays on u1.
+    let a_spk = arbiter.on_speaking_changed(u2, true, t0 + Duration::from_secs(1));
+    arbiter.apply_actions(&a_spk, &media, None);
+    assert_eq!(arbiter.status(), SurvivalVideoStatus::SingleWebcam(u1));
+
+    // Periodic RTC quality tick before 3s elapses -> still on u1.
+    let a_early = arbiter.on_rtc_quality(Some(120), 0.5, t0 + Duration::from_secs(2));
+    arbiter.apply_actions(&a_early, &media, None);
+    assert_eq!(arbiter.status(), SurvivalVideoStatus::SingleWebcam(u1));
+
+    // Periodic RTC quality tick after 3s hysteresis without any new SpeakingChanged event ->
+    // must switch active webcam to continuous speaker u2.
+    media.clear_recorded_calls();
+    let a_after = arbiter.on_rtc_quality(
+        Some(120),
+        0.5,
+        t0 + SPEAKER_HYSTERESIS + Duration::from_millis(100),
+    );
+    arbiter.apply_actions(&a_after, &media, None);
+    assert_eq!(
+        arbiter.status(),
+        SurvivalVideoStatus::SingleWebcam(u2),
+        "continuous speaker must receive camera once 3s hysteresis expires on periodic RTC quality tick"
+    );
+    let snap = media.snapshot();
+    assert!(snap.track_subscription_calls.iter().any(|c| {
+        c.track_sid == "c2"
+            && c.subscribed
+            && c.quality == Some(RemoteVideoQuality::Low)
+            && c.disable_fec
+    }));
+    assert!(
+        snap.track_subscription_calls
+            .iter()
+            .any(|c| c.track_sid == "c1" && !c.subscribed)
+    );
 }
