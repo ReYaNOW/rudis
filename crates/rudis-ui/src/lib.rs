@@ -26,6 +26,7 @@ mod settings_audio_tab;
 pub mod settings_hotkeys_tab;
 mod settings_metrics_tab;
 pub mod settings_modal;
+mod settings_network_tab;
 mod settings_tabs;
 pub mod sidebar;
 pub mod sidebar_voice;
