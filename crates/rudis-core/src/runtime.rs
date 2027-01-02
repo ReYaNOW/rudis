@@ -3789,7 +3789,19 @@ impl CoreWorker {
                     CoreCommand::SetPeerVolume { user_id, .. }
                         if self.state.me.as_ref().is_some_and(|me| me.id == user_id)
                 );
+                let is_duplicate_active_call = match (&cmd, self.state.active_call.as_ref()) {
+                    (CoreCommand::StartCall { chat_id, .. }, Some(active)) => {
+                        active.chat_id == *chat_id
+                    }
+                    (
+                        CoreCommand::AcceptCall { call_id, .. }
+                        | CoreCommand::JoinCall { call_id, .. },
+                        Some(active),
+                    ) => active.call_id == *call_id,
+                    _ => false,
+                };
                 let is_call_start_cmd = http.is_some()
+                    && !is_duplicate_active_call
                     && matches!(
                         cmd,
                         CoreCommand::StartCall { .. }
@@ -3797,6 +3809,7 @@ impl CoreWorker {
                             | CoreCommand::JoinCall { .. }
                     );
                 if http.is_some()
+                    && !is_duplicate_active_call
                     && let CoreCommand::StartCall { with_video, .. }
                     | CoreCommand::AcceptCall { with_video, .. }
                     | CoreCommand::JoinCall { with_video, .. } = &cmd

@@ -1308,3 +1308,202 @@ fn mobile_chat_renders_download_progress_percent() {
         "progress_pct: None must fall back to Загрузка…"
     );
 }
+
+#[test]
+fn mobile_chat_normal_failed_loading_ready_do_not_auto_retry() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Normal;
+
+    let idle_id = Uuid::new_v4();
+    let loading_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let ready_id = Uuid::new_v4();
+
+    let make_img = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 64_000,
+        width: Some(320),
+        height: Some(200),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+
+    let mut msg = make_message(chat_id, 1, peer_id, "Картинки", 0, None);
+    msg.attachments = vec![
+        make_img(idle_id, "idle.png"),
+        make_img(loading_id, "loading.png"),
+        make_img(failed_id, "failed.png"),
+        make_img(ready_id, "ready.png"),
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        loading_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(50),
+        },
+    );
+    snap.attachment_states.insert(
+        failed_id,
+        AttachmentLoadState::Failed("http 503".to_owned()),
+    );
+    snap.attachment_states
+        .insert(ready_id, AttachmentLoadState::Ready { local_path: None });
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+
+    for ts in [2_000_000_u64, 3_000_000_u64] {
+        let out = run_frame(&mut ui, &snap, ts);
+        assert!(
+            out.commands.contains(&CoreCommand::RequestImagePreview {
+                attachment_id: idle_id,
+                user_initiated: false,
+            }),
+            "Idle image in Normal mode must auto-request preview"
+        );
+        for forbidden in [loading_id, failed_id, ready_id] {
+            assert!(
+                !out.commands.iter().any(|c| matches!(
+                    c,
+                    CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == forbidden
+                )),
+                "Loading/Failed/Ready image ({forbidden}) must not auto-request preview, got: {:?}",
+                out.commands
+            );
+        }
+    }
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == failed_id))
+        .expect("message row with failed attachment must be rendered");
+
+    let failed_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(failed_badge, Some("Повторить"));
+
+    let failed_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, r)| *r)
+        .expect("failed attachment rect");
+
+    // Explicit tap on Failed image emits user_initiated: true retry.
+    tap_rect(&mut ui, failed_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: failed_id,
+            user_initiated: true,
+        }),
+        "tapping Failed image must emit user_initiated RequestImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_thumbhash_uploads_once_across_frames() {
+    use rudis_draw::DrawCmd;
+    use rudis_media::encode_thumbhash;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let thumb_rgba = vec![90u8; 16 * 16 * 4];
+    let valid_hash = encode_thumbhash(&thumb_rgba, 16, 16).expect("encode thumbhash");
+    let att_id = Uuid::new_v4();
+
+    let mut msg = make_message(chat_id, 1, peer_id, "ThumbHash", 0, None);
+    msg.attachments = vec![AttachmentDto {
+        id: att_id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: "photo.jpg".to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 256_000,
+        width: Some(320),
+        height: Some(240),
+        thumbhash: Some(valid_hash),
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    }];
+    snap.messages.push(msg);
+
+    let mut ui = MobileUi::new();
+    let mut text = TextSystem::without_fallback();
+    let mut avatars = AvatarTextureCache::new();
+    let mut videos = VideoTexturePool::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+
+    let mut list1 = DrawList::new();
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snap,
+        video_frames: &[],
+        list: &mut list1,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 2_000_000,
+    });
+    let uploads1 = list1
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert!(
+        uploads1 >= 1,
+        "first frame must upload decoded thumbhash texture"
+    );
+
+    let mut list2 = DrawList::new();
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snap,
+        video_frames: &[],
+        list: &mut list2,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 3_000_000,
+    });
+    let uploads2 = list2
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(
+        uploads2, 0,
+        "subsequent frames must hit ImageTextureCache without re-uploading thumbhash"
+    );
+}

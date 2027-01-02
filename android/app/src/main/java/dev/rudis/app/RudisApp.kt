@@ -304,8 +304,11 @@ interface CallServiceController {
     /** Downgrades running call FGS back to `MICROPHONE`. */
     fun downgradeToMicrophone(context: Context) {}
 
-    /** Returns `true` if local camera capture is currently active in a call. */
+    /** Returns `true` if local camera capture is currently active or deferred for start in a call. */
     fun isCameraActive(): Boolean = false
+
+    /** Tracks whether the Activity is in foreground so deferred camera never starts in background. */
+    fun onAppForegroundChanged(foreground: Boolean) {}
 
     /** Synchronously stops local camera capture when the Activity leaves foreground. */
     fun stopCameraForBackground() {}

@@ -1,6 +1,11 @@
 package dev.rudis.app
 
 import android.media.AudioManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -70,13 +75,14 @@ internal class CallNetworkProfileState {
     private var probePending: Boolean = false
     private var initialConnectCompleted: Boolean = false
     private var pendingCameraStart: Boolean = false
+    private var appInBackground: Boolean = false
 
     @Synchronized
     fun onJoinStarted(effectiveMode: String, probePending: Boolean, withVideo: Boolean) {
         this.effectiveMode = normalizeEffectiveNetworkMode(effectiveMode)
         this.probePending = probePending
         this.initialConnectCompleted = false
-        this.pendingCameraStart = withVideo
+        this.pendingCameraStart = withVideo && !appInBackground
     }
 
     @Synchronized
@@ -86,6 +92,17 @@ internal class CallNetworkProfileState {
         initialConnectCompleted = false
         pendingCameraStart = false
     }
+
+    @Synchronized
+    fun onAppForegroundChanged(foreground: Boolean) {
+        appInBackground = !foreground
+        if (appInBackground) {
+            pendingCameraStart = false
+        }
+    }
+
+    @Synchronized
+    fun isAppInBackground(): Boolean = appInBackground
 
     @Synchronized
     fun currentMode(): String = effectiveMode
@@ -108,6 +125,10 @@ internal class CallNetworkProfileState {
     @Synchronized
     fun shouldStartCameraOnInitialConnect(): Boolean {
         initialConnectCompleted = true
+        if (appInBackground) {
+            pendingCameraStart = false
+            return false
+        }
         if (!pendingCameraStart || probePending) {
             return false
         }
@@ -117,6 +138,10 @@ internal class CallNetworkProfileState {
 
     @Synchronized
     fun consumePendingCameraStartIfReady(): Boolean {
+        if (appInBackground) {
+            pendingCameraStart = false
+            return false
+        }
         if (!initialConnectCompleted || probePending || !pendingCameraStart) {
             return false
         }
@@ -129,7 +154,7 @@ internal class CallNetworkProfileState {
 
     @Synchronized
     fun onCameraRequested(enabled: Boolean): Boolean {
-        if (!enabled) {
+        if (!enabled || appInBackground) {
             pendingCameraStart = false
             return false
         }
@@ -155,7 +180,7 @@ internal class CallNetworkProfileState {
 
         val newLowBwAudio = shouldUseLowBwAudioProfile(normalizedMode, probePending)
         val newSurvival = normalizedMode == EFFECTIVE_MODE_SURVIVAL
-        val startDeferred = initialConnectCompleted && pendingCameraStart && !probePending
+        val startDeferred = !appInBackground && initialConnectCompleted && pendingCameraStart && !probePending
         if (startDeferred && consumeDeferredCamera) {
             pendingCameraStart = false
         }
@@ -168,6 +193,76 @@ internal class CallNetworkProfileState {
             videoProfileChanged = (newSurvival != prevSurvival),
             startDeferredCamera = startDeferred,
         )
+    }
+}
+
+/**
+ * Tracks all active session coroutines (connect, profile updates, camera ops, reconnects, pollers)
+ * so teardown can cancel and await them before releasing `Room`.
+ */
+internal class SessionJobTracker {
+    private val lock = Any()
+    private val jobs = LinkedHashSet<Job>()
+
+    fun track(job: Job): Job {
+        synchronized(lock) {
+            if (!job.isCompleted) {
+                jobs.add(job)
+            }
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                jobs.remove(job)
+            }
+        }
+        return job
+    }
+
+    fun cancelAndDrain(): List<Job> {
+        val snapshot = synchronized(lock) {
+            val copy = jobs.toList()
+            jobs.clear()
+            copy
+        }
+        for (job in snapshot) {
+            job.cancel()
+        }
+        return snapshot
+    }
+
+    fun activeCount(): Int = synchronized(lock) { jobs.size }
+}
+
+/**
+ * Coordinates cancelling and awaiting session jobs plus acquiring `mediaPublishMutex` (with
+ * bounded timeouts) before invoking `disconnectRoom` and `releaseRoom`.
+ */
+internal suspend fun cleanupRoomWithSessionSync(
+    drainedJobs: List<Job>,
+    mediaPublishMutex: Mutex,
+    joinTimeoutMs: Long = 1_500L,
+    mutexTimeoutMs: Long = 1_000L,
+    disconnectRoom: () -> Unit,
+    releaseRoom: () -> Unit,
+) {
+    for (job in drainedJobs) {
+        job.cancel()
+    }
+    if (drainedJobs.isNotEmpty()) {
+        withTimeoutOrNull(joinTimeoutMs) {
+            drainedJobs.joinAll()
+        }
+    }
+    val locked = withTimeoutOrNull(mutexTimeoutMs) {
+        mediaPublishMutex.withLock {
+            disconnectRoom()
+            releaseRoom()
+        }
+        true
+    } ?: false
+    if (!locked) {
+        disconnectRoom()
+        releaseRoom()
     }
 }
 
@@ -839,6 +934,9 @@ internal data class RtcQualitySnapshot(
     val availableIncomingBitrateKbps: Int? = null,
     val totalBytesReceived: Long = 0L,
     val bytesReceivedDelta: Long? = null,
+    val totalPacketsLost: Long = 0L,
+    val totalPacketsReceived: Long = 0L,
+    val hasInboundRtp: Boolean = false,
 )
 
 private data class CandidatePairStats(
@@ -939,6 +1037,8 @@ internal fun extractRtcQualityFromStatsMap(
     previousBytesReceived: Long? = null,
     elapsedMs: Long? = null,
     publisherStatsById: Map<String, Pair<String, Map<String, Any>>>? = null,
+    previousPacketsLost: Long? = null,
+    previousPacketsReceived: Long? = null,
 ): RtcQualitySnapshot? {
     val subPair = extractCandidatePairStats(statsById)
     val pubPair = if (publisherStatsById != null && (subPair.rttMs == null || subPair.transport == null)) {
@@ -954,12 +1054,14 @@ internal fun extractRtcQualityFromStatsMap(
     var jitterMs = 0
     var packetsLost = 0L
     var packetsReceived = 0L
+    var sawInboundRtp = false
     var inboundBytesReceived = 0L
     var sawInboundBytes = false
 
     for ((_, entry) in statsById) {
         val (type, members) = entry
         if (type == "inbound-rtp") {
+            sawInboundRtp = true
             val jitterSec = (members["jitter"] as? Number)?.toDouble()
             if (jitterSec != null && jitterSec.isFinite() && jitterSec >= 0.0) {
                 jitterMs = maxOf(jitterMs, (jitterSec * 1000.0).roundToInt())
@@ -1016,9 +1118,23 @@ internal fun extractRtcQualityFromStatsMap(
         null
     }
 
-    val total = packetsLost + packetsReceived
-    val lossPct = if (total > 0L) {
-        ((packetsLost.toDouble() / total.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+    val lossPct = if (
+        sawInboundRtp &&
+        previousPacketsLost != null &&
+        previousPacketsReceived != null &&
+        previousPacketsLost >= 0L &&
+        previousPacketsReceived >= 0L &&
+        packetsLost >= previousPacketsLost &&
+        packetsReceived >= previousPacketsReceived
+    ) {
+        val deltaLost = packetsLost - previousPacketsLost
+        val deltaRecv = packetsReceived - previousPacketsReceived
+        val deltaTotal = deltaLost + deltaRecv
+        if (deltaTotal > 0L) {
+            ((deltaLost.toDouble() / deltaTotal.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+        } else {
+            0f
+        }
     } else {
         0f
     }
@@ -1031,5 +1147,8 @@ internal fun extractRtcQualityFromStatsMap(
         availableIncomingBitrateKbps = effectiveBitrateKbps,
         totalBytesReceived = totalBytesReceived,
         bytesReceivedDelta = bytesReceivedDelta,
+        totalPacketsLost = packetsLost,
+        totalPacketsReceived = packetsReceived,
+        hasInboundRtp = sawInboundRtp,
     )
 }

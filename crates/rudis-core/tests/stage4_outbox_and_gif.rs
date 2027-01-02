@@ -179,6 +179,7 @@ struct MockServerState {
     send_behaviors: Mutex<VecDeque<SendBehavior>>,
     send_hits: AtomicUsize,
     sent_bodies: Mutex<Vec<String>>,
+    sent_attachment_ids: Mutex<Vec<Vec<Uuid>>>,
     next_seq: AtomicUsize,
     message_query_limits: Mutex<Vec<(Uuid, Option<u32>)>>,
     typing_frames_received: AtomicUsize,
@@ -254,6 +255,7 @@ impl MockServerState {
             send_behaviors: Mutex::new(VecDeque::new()),
             send_hits: AtomicUsize::new(0),
             sent_bodies: Mutex::new(Vec::new()),
+            sent_attachment_ids: Mutex::new(Vec::new()),
             next_seq: AtomicUsize::new(1),
             message_query_limits: Mutex::new(Vec::new()),
             typing_frames_received: AtomicUsize::new(0),
@@ -388,6 +390,10 @@ async fn handle_send_message(
             arrived.notify_waiters();
             release.notified().await;
             st.sent_bodies.lock().unwrap().push(req.body.clone());
+            st.sent_attachment_ids
+                .lock()
+                .unwrap()
+                .push(req.attachment_ids.clone());
             let seq = st.next_seq.fetch_add(1, Ordering::SeqCst) as i64;
             (
                 StatusCode::CREATED,
@@ -410,6 +416,10 @@ async fn handle_send_message(
         }
         SendBehavior::Ok => {
             st.sent_bodies.lock().unwrap().push(req.body.clone());
+            st.sent_attachment_ids
+                .lock()
+                .unwrap()
+                .push(req.attachment_ids.clone());
             let seq = st.next_seq.fetch_add(1, Ordering::SeqCst) as i64;
             (
                 StatusCode::CREATED,
@@ -1771,4 +1781,134 @@ async fn core_runtime_download_attachment_resumes_from_part_storage_and_reports_
         Some(format!("bytes={split_at}-").as_str())
     );
     assert_eq!(recorded[1].1.as_deref(), Some(etag.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// 10. Rapid 2x Send and offline Send clear pending_uploads on enqueue (E2E #3)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rapid_double_send_and_offline_send_clear_pending_uploads_on_enqueue() {
+    let st = MockServerState::new();
+    let server_url = spawn_mock_server(Arc::clone(&st)).await;
+    let storage = Arc::new(InMemoryStorage::new());
+    let runtime = spawn_runtime(
+        &server_url,
+        Arc::clone(&storage),
+        CoreRuntimeConfig::default(),
+    );
+    login_and_wait_connected(&runtime, &server_url).await;
+
+    // Upload an attachment via resumable endpoints (Survival uses chunked upload for small files).
+    runtime.set_effective_network_mode(EffectiveNetworkMode::Survival);
+    wait_snapshot(&runtime, Duration::from_secs(2), |s| {
+        s.effective_network_mode == EffectiveNetworkMode::Survival
+    })
+    .await;
+    runtime.send_command(CoreCommand::UploadAttachment {
+        chat_id: st.chat_a.id,
+        filename: "first.bin".to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        bytes: vec![0x42u8; 32 * 1024],
+        mode: AttachmentUploadMode::File,
+    });
+    let snap_uploaded = wait_snapshot(&runtime, Duration::from_secs(3), |s| {
+        s.pending_uploads.len() == 1
+    })
+    .await;
+    let att_id = snap_uploaded.pending_uploads[0].id;
+
+    // Hold msg-1 HTTP send in flight to simulate rapid double Send before HTTP ACK arrives.
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    st.send_behaviors
+        .lock()
+        .unwrap()
+        .push_back(SendBehavior::HoldThenOk {
+            arrived: Arc::clone(&arrived),
+            release: Arc::clone(&release),
+        });
+
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id: st.chat_a.id,
+        body: "msg-with-att".to_string(),
+        reply_to_id: None,
+        attachment_ids: vec![att_id],
+    });
+    tokio::time::timeout(Duration::from_secs(3), arrived.notified())
+        .await
+        .expect("msg-1 should reach server");
+
+    // Even before HTTP ACK, pending_uploads must already be cleared upon enqueue.
+    let snap_before_ack = wait_snapshot(&runtime, Duration::from_secs(2), |s| {
+        s.outbox.len() == 1 && s.pending_uploads.is_empty()
+    })
+    .await;
+    assert!(
+        snap_before_ack.pending_uploads.is_empty(),
+        "pending_uploads must be cleared immediately on outbox enqueue"
+    );
+
+    // Second rapid Send reads current pending_uploads (empty) and must not re-attach att_id.
+    let followup_atts: Vec<Uuid> = snap_before_ack
+        .pending_uploads
+        .iter()
+        .map(|u| u.id)
+        .collect();
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id: st.chat_a.id,
+        body: "msg-followup".to_string(),
+        reply_to_id: None,
+        attachment_ids: followup_atts,
+    });
+    wait_snapshot(&runtime, Duration::from_secs(2), |s| s.outbox.len() == 2).await;
+
+    release.notify_waiters();
+    wait_snapshot(&runtime, Duration::from_secs(3), |s| s.outbox.is_empty()).await;
+
+    assert_eq!(
+        *st.sent_bodies.lock().unwrap(),
+        vec!["msg-with-att".to_string(), "msg-followup".to_string()]
+    );
+    assert_eq!(
+        *st.sent_attachment_ids.lock().unwrap(),
+        vec![vec![att_id], Vec::new()]
+    );
+    assert!(runtime.snapshot().pending_uploads.is_empty());
+
+    // Offline / transient-failure send: pending_uploads must also clear immediately on enqueue.
+    runtime.send_command(CoreCommand::UploadAttachment {
+        chat_id: st.chat_a.id,
+        filename: "second.bin".to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        bytes: vec![0x99u8; 20 * 1024],
+        mode: AttachmentUploadMode::File,
+    });
+    let snap_uploaded_2 = wait_snapshot(&runtime, Duration::from_secs(3), |s| {
+        s.pending_uploads.len() == 1
+    })
+    .await;
+    let att_id_2 = snap_uploaded_2.pending_uploads[0].id;
+
+    st.send_behaviors
+        .lock()
+        .unwrap()
+        .push_back(SendBehavior::Fail {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: ErrorCode::InternalError,
+        });
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id: st.chat_a.id,
+        body: "msg-offline".to_string(),
+        reply_to_id: None,
+        attachment_ids: vec![att_id_2],
+    });
+    let snap_offline = wait_snapshot(&runtime, Duration::from_secs(3), |s| {
+        s.outbox.len() == 1 && s.pending_uploads.is_empty()
+    })
+    .await;
+    assert!(
+        snap_offline.pending_uploads.is_empty(),
+        "offline/retrying send must not leave used attachment_ids in pending_uploads"
+    );
 }

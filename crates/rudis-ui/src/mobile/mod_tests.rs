@@ -93,6 +93,76 @@ fn test_image_texture_cache_enforces_16mb_budget_and_gpu_reset() {
 }
 
 #[test]
+fn test_image_texture_cache_get_or_upload_with_skips_decode_on_hit() {
+    // Budget fits exactly two 4x4 RGBA textures (64 bytes each => 128 bytes).
+    let mut cache = ImageTextureCache::with_budget(128);
+    let mut list = DrawList::new();
+    let k1 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+    let k2 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+    let k3 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+
+    let mut decode_calls = 0usize;
+    let tid1 = cache.get_or_upload_with(k1.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xAA_u8; 4 * 4 * 4]))
+    });
+    assert!(tid1.is_some());
+    assert_eq!(decode_calls, 1);
+
+    let tid2 = cache.get_or_upload_with(k2.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xBB_u8; 4 * 4 * 4]))
+    });
+    assert!(tid2.is_some());
+    assert_eq!(decode_calls, 2);
+
+    let uploads_after_misses = list
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(uploads_after_misses, 2);
+
+    // Cache hit on k1 must NOT invoke the decode closure and must refresh LRU.
+    let tid1_hit = cache.get_or_upload_with(k1.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xCC_u8; 4 * 4 * 4]))
+    });
+    assert_eq!(tid1_hit, tid1);
+    assert_eq!(decode_calls, 2, "decode closure must not run on cache hit");
+
+    let uploads_after_hit = list
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(uploads_after_hit, 2, "cache hit must not re-upload texture");
+
+    // Inserting k3 evicts k2 (LRU), while k1 remains cached because the hit refreshed it.
+    let tid3 = cache.get_or_upload_with(k3, &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xDD_u8; 4 * 4 * 4]))
+    });
+    assert!(tid3.is_some());
+    assert_eq!(decode_calls, 3);
+    assert_eq!(
+        cache.get(&k1),
+        tid1,
+        "k1 must survive eviction after LRU hit"
+    );
+    assert_eq!(cache.get(&k2), None, "k2 must be evicted as LRU");
+}
+
+#[test]
 fn test_mobile_ui_on_gpu_lost_resets_all_gpu_caches() {
     let mut ui = MobileUi::new();
     let mut list = DrawList::new();

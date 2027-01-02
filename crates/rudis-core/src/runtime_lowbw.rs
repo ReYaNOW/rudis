@@ -345,35 +345,55 @@ impl CoreWorker {
 
             // If Probe just resolved (probe_pending became false), start deferred local camera
             // unless the arbiter immediately suspended video for voice.
-            if !tr.probe_pending
-                && self.call_fsm.take_deferred_camera_after_probe()
-                && !self.survival_arbiter.is_local_camera_auto_paused()
-            {
-                let cam = self.state.settings.selected_camera.clone();
-                if self.media.set_camera_enabled(true, cam).is_ok()
-                    && let Some(active) = self.state.active_call.as_mut()
-                {
-                    active.camera_on = true;
-                    let call_id = active.call_id;
-                    self.state.bump_revision();
-                    if let Some(http) = self.http.clone() {
-                        let session_epoch = self.session_epoch;
-                        let mut epoch_rx = self.session_epoch_tx.subscribe();
-                        let req = UpdateCallStateRequest {
-                            muted: None,
-                            deafened: None,
-                            camera_on: Some(true),
-                        };
-                        tokio::spawn(async move {
-                            if *epoch_rx.borrow() != session_epoch {
-                                return;
+            if !tr.probe_pending && self.call_fsm.take_deferred_camera_after_probe() {
+                if self.survival_arbiter.is_local_camera_auto_paused() {
+                    if let Some(active) = self.state.active_call.as_mut()
+                        && active.camera_on
+                    {
+                        active.camera_on = false;
+                        self.state.bump_revision();
+                        self.publish_snapshot();
+                    }
+                } else {
+                    let cam = self.state.settings.selected_camera.clone();
+                    match self.media.set_camera_enabled(true, cam) {
+                        Ok(()) => {
+                            if let Some(active) = self.state.active_call.as_mut() {
+                                active.camera_on = true;
+                                let call_id = active.call_id;
+                                self.state.bump_revision();
+                                if let Some(http) = self.http.clone() {
+                                    let session_epoch = self.session_epoch;
+                                    let mut epoch_rx = self.session_epoch_tx.subscribe();
+                                    let req = UpdateCallStateRequest {
+                                        muted: None,
+                                        deafened: None,
+                                        camera_on: Some(true),
+                                    };
+                                    tokio::spawn(async move {
+                                        if *epoch_rx.borrow() != session_epoch {
+                                            return;
+                                        }
+                                        tokio::select! {
+                                            biased;
+                                            _ = epoch_rx.wait_for(|&e| e != session_epoch) => {}
+                                            _ = http.update_call_state(call_id, &req) => {}
+                                        }
+                                    });
+                                }
                             }
-                            tokio::select! {
-                                biased;
-                                _ = epoch_rx.wait_for(|&e| e != session_epoch) => {}
-                                _ = http.update_call_state(call_id, &req) => {}
+                        }
+                        Err(err) => {
+                            if let Some(active) = self.state.active_call.as_mut()
+                                && active.camera_on
+                            {
+                                active.camera_on = false;
                             }
-                        });
+                            self.state
+                                .set_status_banner(Some(format!("Failed to update camera: {err}")));
+                            self.state.bump_revision();
+                            self.publish_snapshot();
+                        }
                     }
                 }
             }
@@ -668,6 +688,11 @@ impl CoreWorker {
             self.disk_outbox = Some(DiskOutbox::new(&self.state.server_url, me.id));
         }
         if let Some(outbox) = self.disk_outbox.as_mut() {
+            if !entry.attachment_ids.is_empty() {
+                self.state
+                    .pending_uploads
+                    .retain(|u| !entry.attachment_ids.contains(&u.id));
+            }
             outbox.enqueue(entry);
             self.sync_outbox_to_state(true);
             self.publish_snapshot();

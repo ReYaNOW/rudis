@@ -39,6 +39,7 @@ import io.livekit.android.room.track.VideoPreset169
 import io.livekit.android.room.track.VideoQuality
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -58,6 +59,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 // ---- LiveKitBridge (lazy LiveKit 2.32.0 runtime + CallMediaDelegate + CallServiceController) ----
 
@@ -139,7 +141,13 @@ class LiveKitBridge(
     @Volatile
     private var lastStatsElapsedMs: Long? = null
 
-    private var sessionJobs: MutableList<Job> = ArrayList()
+    @Volatile
+    private var lastStatsPacketsLost: Long? = null
+
+    @Volatile
+    private var lastStatsPacketsReceived: Long? = null
+
+    private val sessionJobTracker = SessionJobTracker()
     private val attachedSinks = ConcurrentHashMap<String, Pair<Track, VideoSink>>()
     private val slotBuffers = ConcurrentHashMap<String, PingPongDirectBuffers>()
 
@@ -229,19 +237,21 @@ class LiveKitBridge(
         CallForegroundService.downgradeToMicrophone(context)
     }
 
-    override fun isCameraActive(): Boolean = cameraActive
+    override fun isCameraActive(): Boolean = cameraActive || networkProfileState.hasDeferredCamera()
+
+    override fun onAppForegroundChanged(foreground: Boolean) {
+        networkProfileState.onAppForegroundChanged(foreground)
+    }
 
     override fun stopCameraForBackground() {
         val sid = activeSessionId.get()
-        if (sid <= 0L) {
-            cameraActive = false
-            return
-        }
         networkProfileState.onCameraRequested(false)
         cameraActive = false
-        val room = activeRoom ?: return
+        if (sid <= 0L) {
+            return
+        }
         detachSinkByKey("local_preview")
-        scope.launch {
+        launchSessionJob(sid) { room ->
             mediaPublishMutex.withLock {
                 if (activeSessionId.get() != sid) return@withLock
                 cameraActive = false
@@ -280,6 +290,7 @@ class LiveKitBridge(
 
         val previousRoom: Room?
         val previousHandler: AudioSwitchHandler?
+        val previousJobs: List<Job>
         synchronized(roomLock) {
             // Start foreground service inside roomLock so a concurrent leaveRoom cleanup
             // cannot observe activeSessionId == 0L and stop the newly started FGS.
@@ -291,7 +302,7 @@ class LiveKitBridge(
             if (fgsResult is CallFgsStartResult.Unavailable) {
                 throw IllegalStateException("Unavailable: ${fgsResult.reason}")
             }
-            cancelSessionJobsLocked()
+            previousJobs = sessionJobTracker.cancelAndDrain()
             detachAllSinksLocked()
             previousRoom = activeRoom
             previousHandler = activeAudioHandler
@@ -304,6 +315,8 @@ class LiveKitBridge(
             lastAppliedWebRtcNs = cmd.desiredWebRtcNs
             lastStatsBytesReceived = null
             lastStatsElapsedMs = null
+            lastStatsPacketsLost = null
+            lastStatsPacketsReceived = null
             appliedProfileSessionId = 0L
             appliedLowBwAudio = null
             appliedSurvivalVideo = null
@@ -316,7 +329,11 @@ class LiveKitBridge(
         emitAudioFocusChanged(AUDIO_FOCUS_STATE_GAINED)
 
         // Release any stale previous room before creating the new one.
-        cleanupRoomResources(previousRoom, previousHandler)
+        if (previousRoom != null || previousHandler != null || previousJobs.isNotEmpty()) {
+            runBlocking {
+                cleanupRoomResources(previousRoom, previousHandler, previousJobs)
+            }
+        }
 
         val audioHandler = AudioSwitchHandler(appContext).apply {
             manageAudioFocus = true
@@ -355,20 +372,27 @@ class LiveKitBridge(
         )
 
         val room = LiveKit.create(appContext, roomOptions, overrides)
+        var superseded = false
         synchronized(roomLock) {
             if (activeSessionId.get() != cmd.callSessionId) {
                 // Superseded by a newer join/leave before creation finished.
-                cleanupRoomResources(room, audioHandler)
-                return
+                superseded = true
+            } else {
+                activeRoom = room
+                activeAudioHandler = audioHandler
+                audioOutputObserver.setLiveCallActive(true)
+                startSessionCoroutinesLocked(cmd.callSessionId, room)
+                sessionJobTracker.track(
+                    scope.launch {
+                        connectAndPublishInitial(cmd, room, audioHandler)
+                    },
+                )
             }
-            activeRoom = room
-            activeAudioHandler = audioHandler
-            audioOutputObserver.setLiveCallActive(true)
-            startSessionCoroutinesLocked(cmd.callSessionId, room)
         }
-
-        scope.launch {
-            connectAndPublishInitial(cmd, room, audioHandler)
+        if (superseded) {
+            scope.launch {
+                cleanupRoomResources(room, audioHandler, emptyList())
+            }
         }
     }
 
@@ -386,39 +410,70 @@ class LiveKitBridge(
             RefreshTokenDecision.AlreadyInFlight,
             -> return
             is RefreshTokenDecision.ReconnectNow -> {
-                val room = synchronized(roomLock) {
-                    if (activeSessionId.get() == decision.callSessionId) activeRoom else null
-                }
-                executeRefreshTokenReconnect(
-                    refreshMachine = refreshMachine,
-                    decision = decision,
-                    isSessionActive = { sid -> activeSessionId.get() == sid },
-                    hasRoom = room != null,
-                    connectAndRepublish = {
-                        runBlocking(Dispatchers.IO) {
-                            withTimeout(RECONNECT_TIMEOUT_MS) {
-                                if (activeSessionId.get() != decision.callSessionId) return@withTimeout
-                                val autoSubscribe = networkProfileState.shouldAutoSubscribe()
-                                room!!.connect(
-                                    decision.url,
-                                    decision.token,
-                                    ConnectOptions(autoSubscribe = autoSubscribe),
-                                )
-                                if (activeSessionId.get() != decision.callSessionId) return@withTimeout
-                                republishAfterReconnect(decision.callSessionId, room)
-                            }
-                        }
-                    },
-                    onError = { message ->
-                        Log.w(TAG, "refreshToken reconnect failed: $message")
-                        emitRoomEvent(
-                            decision.callSessionId,
-                            JSONObject()
-                                .put("kind", "error")
-                                .put("message", message),
+                val reconnectFailure = AtomicReference<Throwable?>(null)
+                var reconnectJob: Job? = null
+                val hasRoom = synchronized(roomLock) {
+                    val room = if (activeSessionId.get() == decision.callSessionId) activeRoom else null
+                    if (room != null) {
+                        reconnectJob = sessionJobTracker.track(
+                            scope.launch(start = CoroutineStart.LAZY) {
+                                try {
+                                    withTimeout(RECONNECT_TIMEOUT_MS) {
+                                        if (activeSessionId.get() != decision.callSessionId) return@withTimeout
+                                        val autoSubscribe = networkProfileState.shouldAutoSubscribe()
+                                        room.connect(
+                                            decision.url,
+                                            decision.token,
+                                            ConnectOptions(autoSubscribe = autoSubscribe),
+                                        )
+                                        if (activeSessionId.get() != decision.callSessionId) return@withTimeout
+                                        republishAfterReconnect(decision.callSessionId, room)
+                                    }
+                                } catch (e: Throwable) {
+                                    reconnectFailure.set(e)
+                                    if (e is CancellationException) throw e
+                                }
+                            },
                         )
-                    },
-                )
+                        true
+                    } else {
+                        false
+                    }
+                }
+                try {
+                    executeRefreshTokenReconnect(
+                        refreshMachine = refreshMachine,
+                        decision = decision,
+                        isSessionActive = { sid -> activeSessionId.get() == sid },
+                        hasRoom = hasRoom,
+                        connectAndRepublish = {
+                            val job = reconnectJob ?: return@executeRefreshTokenReconnect
+                            runBlocking {
+                                job.start()
+                                job.join()
+                            }
+                            val err = reconnectFailure.get()
+                            if (err != null) {
+                                if (err is Exception) {
+                                    throw err
+                                } else {
+                                    throw IllegalStateException(err.message ?: "Reconnect failed", err)
+                                }
+                            }
+                        },
+                        onError = { message ->
+                            Log.w(TAG, "refreshToken reconnect failed: $message")
+                            emitRoomEvent(
+                                decision.callSessionId,
+                                JSONObject()
+                                    .put("kind", "error")
+                                    .put("message", message),
+                            )
+                        },
+                    )
+                } finally {
+                    reconnectJob?.let { if (!it.isCompleted) it.cancel() }
+                }
             }
         }
     }
@@ -427,13 +482,14 @@ class LiveKitBridge(
         val accepted = refreshMachine.onLeaveRequested(callSessionId)
         val roomToRelease: Room?
         val handlerToStop: AudioSwitchHandler?
+        val drainedJobs: List<Job>
         synchronized(roomLock) {
             if (!accepted && activeSessionId.get() != callSessionId) {
                 // Still send leave_ack so Rust never stalls waiting 3s on an already-ended session.
                 emitLeaveAck(callSessionId)
                 return
             }
-            cancelSessionJobsLocked()
+            drainedJobs = sessionJobTracker.cancelAndDrain()
             detachAllSinksLocked()
             roomToRelease = activeRoom
             handlerToStop = activeAudioHandler
@@ -442,6 +498,8 @@ class LiveKitBridge(
             cameraActive = false
             lastStatsBytesReceived = null
             lastStatsElapsedMs = null
+            lastStatsPacketsLost = null
+            lastStatsPacketsReceived = null
             appliedProfileSessionId = 0L
             appliedLowBwAudio = null
             appliedSurvivalVideo = null
@@ -455,7 +513,7 @@ class LiveKitBridge(
         emitAudioFocusChanged(AUDIO_FOCUS_STATE_GAINED)
 
         scope.launch {
-            cleanupRoomResources(roomToRelease, handlerToStop)
+            cleanupRoomResources(roomToRelease, handlerToStop, drainedJobs)
             synchronized(roomLock) {
                 if (shouldStopFgsAfterLeave(activeSessionId.get())) {
                     CallForegroundService.stop(appContext)
@@ -477,9 +535,11 @@ class LiveKitBridge(
         deviceId: String,
     ) {
         if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
-        val room = synchronized(roomLock) {
-            if (activeSessionId.get() == callSessionId) activeRoom else null
-        } ?: return
+        if (enabled && networkProfileState.isAppInBackground()) {
+            networkProfileState.onCameraRequested(false)
+            rollbackFailedCameraStart(callSessionId)
+            return
+        }
 
         val targetPosition = if (deviceId == "back") CameraPosition.BACK else CameraPosition.FRONT
         val deferredDuringProbe = networkProfileState.onCameraRequested(enabled)
@@ -487,11 +547,15 @@ class LiveKitBridge(
             currentCameraFacing = targetPosition
             return
         }
-        scope.launch {
+        launchSessionJob(callSessionId) { room ->
             mediaPublishMutex.withLock {
                 if (activeSessionId.get() != callSessionId) return@withLock
                 try {
                     if (enabled) {
+                        if (networkProfileState.isAppInBackground()) {
+                            rollbackFailedCameraStart(callSessionId)
+                            return@withLock
+                        }
                         val existing = room.localParticipant
                             .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
                         if (cameraActive && existing != null && currentCameraFacing != targetPosition) {
@@ -549,20 +613,16 @@ class LiveKitBridge(
 
     override fun switchCamera(context: Context, callSessionId: Long, deviceId: String) {
         if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
-        val room = synchronized(roomLock) {
-            if (activeSessionId.get() == callSessionId) activeRoom else null
-        } ?: return
-
         val targetPosition = if (deviceId == "back") CameraPosition.BACK else CameraPosition.FRONT
-        scope.launch {
-            if (activeSessionId.get() != callSessionId) return@launch
+        launchSessionJob(callSessionId) { room ->
+            if (activeSessionId.get() != callSessionId) return@launchSessionJob
             val track = room.localParticipant
                 .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
             if (track == null) {
                 if (activeSessionId.get() == callSessionId) {
                     currentCameraFacing = targetPosition
                 }
-                return@launch
+                return@launchSessionJob
             }
             try {
                 track.switchCamera(position = targetPosition)
@@ -570,6 +630,7 @@ class LiveKitBridge(
                     currentCameraFacing = targetPosition
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 // Do not flip currentCameraFacing if switchCamera was rejected/failed.
                 Log.w(TAG, "switchCamera($targetPosition) failed: $e")
             }
@@ -612,11 +673,8 @@ class LiveKitBridge(
             probePending = probePending,
             consumeDeferredCamera = false,
         )
-        val room = synchronized(roomLock) {
-            if (activeSessionId.get() == callSessionId) activeRoom else null
-        } ?: return
 
-        scope.launch {
+        launchSessionJob(callSessionId) { room ->
             mediaPublishMutex.withLock {
                 if (activeSessionId.get() != callSessionId) return@withLock
                 if (!networkProfileState.isInitialConnectCompleted()) return@withLock
@@ -643,11 +701,11 @@ class LiveKitBridge(
                     if (existingMic != null) {
                         try {
                             room.localParticipant.unpublishTrack(existingMic, stopOnUnpublish = true)
-                            if (activeSessionId.get() == callSessionId) {
-                                room.localParticipant.setMicrophoneEnabled(true)
-                                appliedProfileSessionId = callSessionId
-                                appliedLowBwAudio = targetLowBwAudio
-                            }
+                            if (activeSessionId.get() != callSessionId) return@withLock
+                            room.localParticipant.setMicrophoneEnabled(true)
+                            if (activeSessionId.get() != callSessionId) return@withLock
+                            appliedProfileSessionId = callSessionId
+                            appliedLowBwAudio = targetLowBwAudio
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
                             Log.w(TAG, "setNetworkProfile mic republish failed: $e")
@@ -660,14 +718,15 @@ class LiveKitBridge(
 
                 if (activeSessionId.get() != callSessionId) return@withLock
                 val startDeferredCamera = networkProfileState.consumePendingCameraStartIfReady()
-                if (videoChanged && cameraActive) {
+                if (videoChanged && cameraActive && !networkProfileState.isAppInBackground()) {
                     val existingCam = room.localParticipant
                         .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
                     if (existingCam != null) {
                         try {
                             detachSinkByKey("local_preview")
                             room.localParticipant.unpublishTrack(existingCam, stopOnUnpublish = true)
-                            if (activeSessionId.get() == callSessionId) {
+                            if (activeSessionId.get() != callSessionId) return@withLock
+                            if (!networkProfileState.isAppInBackground()) {
                                 startLocalCameraLocked(callSessionId, room)
                             }
                         } catch (e: Exception) {
@@ -681,7 +740,7 @@ class LiveKitBridge(
                 } else {
                     appliedProfileSessionId = callSessionId
                     appliedSurvivalVideo = targetSurvival
-                    if (startDeferredCamera && !cameraActive) {
+                    if (startDeferredCamera && !cameraActive && !networkProfileState.isAppInBackground()) {
                         startLocalCameraLocked(callSessionId, room)
                     }
                 }
@@ -741,9 +800,6 @@ class LiveKitBridge(
     ) {
         if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
         if (topic.isBlank() || payload.isEmpty()) return
-        val room = synchronized(roomLock) {
-            if (activeSessionId.get() == callSessionId) activeRoom else null
-        } ?: return
 
         val reliability = if (reliable) {
             DataPublishReliability.RELIABLE
@@ -757,8 +813,8 @@ class LiveKitBridge(
             destIds.map { Participant.Identity(it) }
         }
 
-        scope.launch {
-            if (activeSessionId.get() != callSessionId) return@launch
+        launchSessionJob(callSessionId) { room ->
+            if (activeSessionId.get() != callSessionId) return@launchSessionJob
             try {
                 room.localParticipant.publishData(
                     payload,
@@ -835,6 +891,11 @@ class LiveKitBridge(
 
     private suspend fun startLocalCameraLocked(callSessionId: Long, room: Room) {
         if (activeSessionId.get() != callSessionId) return
+        if (networkProfileState.isAppInBackground()) {
+            networkProfileState.onCameraRequested(false)
+            cameraActive = false
+            return
+        }
         if (CallForegroundService.hasCameraPermission(appContext)) {
             val survival = networkProfileState.isSurvival()
             room.localParticipant.videoTrackPublishDefaults =
@@ -949,6 +1010,8 @@ class LiveKitBridge(
         if (activeSessionId.get() != callSessionId) return
         lastStatsBytesReceived = null
         lastStatsElapsedMs = null
+        lastStatsPacketsLost = null
+        lastStatsPacketsReceived = null
         val desiredNs = NativeBridge.nativeDesiredWebRtcNs()
         lastAppliedWebRtcNs = desiredNs
         mediaPublishMutex.withLock {
@@ -973,7 +1036,7 @@ class LiveKitBridge(
             appliedSurvivalVideo = survival
 
             val shouldStartPendingCamera = networkProfileState.shouldStartCameraOnInitialConnect()
-            if (cameraActive || shouldStartPendingCamera) {
+            if (!networkProfileState.isAppInBackground() && (cameraActive || shouldStartPendingCamera)) {
                 startLocalCameraLocked(callSessionId, room)
             }
         }
@@ -984,49 +1047,55 @@ class LiveKitBridge(
 
     private fun startSessionCoroutinesLocked(callSessionId: Long, room: Room) {
         // 1. LiveKit RoomEvent collector
-        sessionJobs += scope.launch {
-            room.events.collect { event ->
-                if (activeSessionId.get() != callSessionId) return@collect
-                handleRoomEvent(callSessionId, room, event)
-            }
-        }
+        sessionJobTracker.track(
+            scope.launch {
+                room.events.collect { event ->
+                    if (activeSessionId.get() != callSessionId) return@collect
+                    handleRoomEvent(callSessionId, room, event)
+                }
+            },
+        )
 
         // 2. Out-of-band WebRTC NS toggle observer (never called from RT audio thread)
-        sessionJobs += scope.launch {
-            while (isActive && activeSessionId.get() == callSessionId) {
-                val desired = NativeBridge.nativeDesiredWebRtcNs()
-                if (desired != lastAppliedWebRtcNs) {
-                    lastAppliedWebRtcNs = desired
-                    val options = LocalAudioTrackOptions(
-                        noiseSuppression = desired,
-                        echoCancellation = true,
-                        autoGainControl = false,
-                    )
-                    room.localParticipant.audioTrackCaptureDefaults = options
-                    val localAudio = room.localParticipant
-                        .getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
-                    if (localAudio != null) {
-                        try {
-                            localAudio.applyOptions(options)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "applyOptions(noiseSuppression=$desired) failed: $e")
+        sessionJobTracker.track(
+            scope.launch {
+                while (isActive && activeSessionId.get() == callSessionId) {
+                    val desired = NativeBridge.nativeDesiredWebRtcNs()
+                    if (desired != lastAppliedWebRtcNs) {
+                        lastAppliedWebRtcNs = desired
+                        val options = LocalAudioTrackOptions(
+                            noiseSuppression = desired,
+                            echoCancellation = true,
+                            autoGainControl = false,
+                        )
+                        room.localParticipant.audioTrackCaptureDefaults = options
+                        val localAudio = room.localParticipant
+                            .getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                        if (localAudio != null) {
+                            try {
+                                localAudio.applyOptions(options)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "applyOptions(noiseSuppression=$desired) failed: $e")
+                            }
                         }
                     }
+                    delay(NS_POLL_INTERVAL_MS)
                 }
-                delay(NS_POLL_INTERVAL_MS)
-            }
-        }
+            },
+        )
 
         // 3. Periodic Track.getRTCStats() polling every 2 seconds
-        sessionJobs += scope.launch {
-            while (isActive && activeSessionId.get() == callSessionId) {
-                delay(RTC_STATS_INTERVAL_MS)
-                if (activeSessionId.get() != callSessionId) break
-                if (room.state == Room.State.CONNECTED) {
-                    pollRtcStatsOnce(callSessionId, room)
+        sessionJobTracker.track(
+            scope.launch {
+                while (isActive && activeSessionId.get() == callSessionId) {
+                    delay(RTC_STATS_INTERVAL_MS)
+                    if (activeSessionId.get() != callSessionId) break
+                    if (room.state == Room.State.CONNECTED) {
+                        pollRtcStatsOnce(callSessionId, room)
+                    }
                 }
-            }
-        }
+            },
+        )
     }
 
     private fun handleRoomEvent(callSessionId: Long, room: Room, event: RoomEvent) {
@@ -1047,6 +1116,8 @@ class LiveKitBridge(
                 if (refreshMachine.onRoomConnected(callSessionId)) {
                     lastStatsBytesReceived = null
                     lastStatsElapsedMs = null
+                    lastStatsPacketsLost = null
+                    lastStatsPacketsReceived = null
                     applyPlayoutVolumes(room, latestVolumes)
                     emitRoomEvent(callSessionId, JSONObject().put("kind", "reconnected"))
                     emitRemoteParticipantsInventory(callSessionId, room)
@@ -1335,19 +1406,29 @@ class LiveKitBridge(
         val nowMs = SystemClock.elapsedRealtime()
         val prevBytes = lastStatsBytesReceived
         val prevTimeMs = lastStatsElapsedMs
+        val prevPacketsLost = lastStatsPacketsLost
+        val prevPacketsReceived = lastStatsPacketsReceived
         val elapsedMs = if (prevTimeMs != null && nowMs > prevTimeMs) nowMs - prevTimeMs else null
         val quality = extractRtcQualityFromStatsMap(
             statsById = subscriberStats ?: emptyMap(),
             previousBytesReceived = if (subscriberStats != null) prevBytes else null,
             elapsedMs = if (subscriberStats != null) elapsedMs else null,
             publisherStatsById = publisherStats,
+            previousPacketsLost = if (subscriberStats != null) prevPacketsLost else null,
+            previousPacketsReceived = if (subscriberStats != null) prevPacketsReceived else null,
         ) ?: return
         if (subscriberStats != null) {
             lastStatsBytesReceived = quality.totalBytesReceived
             lastStatsElapsedMs = nowMs
+            if (quality.hasInboundRtp) {
+                lastStatsPacketsLost = quality.totalPacketsLost
+                lastStatsPacketsReceived = quality.totalPacketsReceived
+            }
         } else {
             lastStatsBytesReceived = null
             lastStatsElapsedMs = null
+            lastStatsPacketsLost = null
+            lastStatsPacketsReceived = null
         }
         val eventJson = JSONObject()
             .put("kind", "connection_quality_changed")
@@ -1477,32 +1558,56 @@ class LiveKitBridge(
         slotBuffers.clear()
     }
 
-    private fun cancelSessionJobsLocked() {
-        for (job in sessionJobs) {
-            job.cancel()
+    private fun launchSessionJob(
+        callSessionId: Long,
+        block: suspend CoroutineScope.(Room) -> Unit,
+    ): Job? {
+        return synchronized(roomLock) {
+            val room = activeRoom
+            if (callSessionId <= 0L || activeSessionId.get() != callSessionId || room == null) {
+                return@synchronized null
+            }
+            val job = scope.launch {
+                if (activeSessionId.get() != callSessionId) return@launch
+                block(room)
+            }
+            sessionJobTracker.track(job)
         }
-        sessionJobs.clear()
     }
 
-    private fun cleanupRoomResources(room: Room?, audioHandler: AudioSwitchHandler?) {
+    private suspend fun cleanupRoomResources(
+        room: Room?,
+        audioHandler: AudioSwitchHandler?,
+        drainedJobs: List<Job> = emptyList(),
+    ) {
         try {
             audioHandler?.unregisterOnAudioFocusChangeListener(audioFocusListener)
             audioHandler?.unregisterAudioDeviceChangeListener(audioDeviceChangeListener)
         } catch (e: Exception) {
             Log.w(TAG, "audioHandler unregister failed: $e")
         }
-        if (room != null) {
-            try {
-                room.disconnect()
-            } catch (e: Exception) {
-                Log.w(TAG, "room.disconnect failed: $e")
-            }
-            try {
-                room.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "room.release failed: $e")
-            }
-        }
+        cleanupRoomWithSessionSync(
+            drainedJobs = drainedJobs,
+            mediaPublishMutex = mediaPublishMutex,
+            disconnectRoom = {
+                if (room != null) {
+                    try {
+                        room.disconnect()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "room.disconnect failed: $e")
+                    }
+                }
+            },
+            releaseRoom = {
+                if (room != null) {
+                    try {
+                        room.release()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "room.release failed: $e")
+                    }
+                }
+            },
+        )
     }
 
     private fun rollbackFailedCameraStart(callSessionId: Long) {

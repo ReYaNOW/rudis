@@ -590,63 +590,89 @@ pub(super) fn render_feed_overlays(
                     *out.next_node += 1;
                 } else {
                     if let Some(hash) = att.thumbhash.as_deref()
-                        && let Ok(thumb) = decode_thumbhash_premul(hash)
-                        && let Some(tid) = ctx.images.get_or_upload(
+                        && let Some(tid) = ctx.images.get_or_upload_with(
                             ImageCacheKey::Attachment {
                                 id: att.id,
                                 max_dim: 0,
                             },
-                            thumb.w,
-                            thumb.h,
-                            &thumb.rgba,
                             ctx.list,
+                            || {
+                                decode_thumbhash_premul(hash)
+                                    .ok()
+                                    .map(|thumb| (thumb.w, thumb.h, thumb.rgba))
+                            },
                         )
                     {
                         ctx.list.image(abs, tid, [0.0, 0.0, 1.0, 1.0], 10.0, 1.0);
                     }
 
-                    if let Some(AttachmentLoadState::Loading { progress_pct }) = load_state {
-                        let label = format_loading_progress(*progress_pct);
-                        draw_centered_progress_pill(
-                            ctx.list,
-                            ctx.text,
-                            abs,
-                            &label,
-                            *progress_pct,
-                            s,
-                        );
-                        att_badges.push((att.id, label));
-                        out.hits.push((
-                            GestureNodeId(*out.next_node),
-                            abs,
+                    match load_state {
+                        Some(AttachmentLoadState::Loading { progress_pct }) => {
+                            let label = format_loading_progress(*progress_pct);
+                            draw_centered_progress_pill(
+                                ctx.list,
+                                ctx.text,
+                                abs,
+                                &label,
+                                *progress_pct,
+                                s,
+                            );
+                            att_badges.push((att.id, label));
+                            out.hits.push((
+                                GestureNodeId(*out.next_node),
+                                abs,
+                                if is_survival {
+                                    FeedHitAction::LoadImagePreview(att.id)
+                                } else {
+                                    FeedHitAction::OpenMedia(att.clone())
+                                },
+                            ));
+                            *out.next_node += 1;
+                        }
+                        Some(AttachmentLoadState::Failed(_)) => {
+                            let label = "Повторить".to_owned();
+                            draw_centered_media_pill(ctx.list, ctx.text, abs, &label, s);
+                            att_badges.push((att.id, label));
+                            out.hits.push((
+                                GestureNodeId(*out.next_node),
+                                abs,
+                                FeedHitAction::LoadImagePreview(att.id),
+                            ));
+                            *out.next_node += 1;
+                        }
+                        Some(AttachmentLoadState::Ready { .. }) => {
+                            out.hits.push((
+                                GestureNodeId(*out.next_node),
+                                abs,
+                                FeedHitAction::OpenMedia(att.clone()),
+                            ));
+                            *out.next_node += 1;
+                        }
+                        None | Some(AttachmentLoadState::Idle) => {
                             if is_survival {
-                                FeedHitAction::LoadImagePreview(att.id)
+                                let badge_text =
+                                    format_survival_media_badge(is_gif, att.size_bytes);
+                                draw_centered_media_pill(ctx.list, ctx.text, abs, &badge_text, s);
+                                att_badges.push((att.id, badge_text));
+                                out.hits.push((
+                                    GestureNodeId(*out.next_node),
+                                    abs,
+                                    FeedHitAction::LoadImagePreview(att.id),
+                                ));
+                                *out.next_node += 1;
                             } else {
-                                FeedHitAction::OpenMedia(att.clone())
-                            },
-                        ));
-                        *out.next_node += 1;
-                    } else if is_survival {
-                        let badge_text = format_survival_media_badge(is_gif, att.size_bytes);
-                        draw_centered_media_pill(ctx.list, ctx.text, abs, &badge_text, s);
-                        att_badges.push((att.id, badge_text));
-                        out.hits.push((
-                            GestureNodeId(*out.next_node),
-                            abs,
-                            FeedHitAction::LoadImagePreview(att.id),
-                        ));
-                        *out.next_node += 1;
-                    } else {
-                        out.commands.push(CoreCommand::RequestImagePreview {
-                            attachment_id: att.id,
-                            user_initiated: false,
-                        });
-                        out.hits.push((
-                            GestureNodeId(*out.next_node),
-                            abs,
-                            FeedHitAction::OpenMedia(att.clone()),
-                        ));
-                        *out.next_node += 1;
+                                out.commands.push(CoreCommand::RequestImagePreview {
+                                    attachment_id: att.id,
+                                    user_initiated: false,
+                                });
+                                out.hits.push((
+                                    GestureNodeId(*out.next_node),
+                                    abs,
+                                    FeedHitAction::OpenMedia(att.clone()),
+                                ));
+                                *out.next_node += 1;
+                            }
+                        }
                     }
                 }
 

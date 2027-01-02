@@ -1476,3 +1476,513 @@ async fn k_i6_deferred_camera_after_probe_sends_update_call_state() {
     drop(runtime);
     server_task.abort();
 }
+
+#[tokio::test]
+async fn duplicate_call_start_join_accept_in_active_call_preserves_arbiter_and_probe() {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_core::{
+        AuthPhase, CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore,
+        NoopNotificationSink,
+    };
+    use rudis_proto::{
+        AuthResponse, AuthTokensDto, CallDto, CallKind, CallParticipantDto, CallParticipantState,
+        CallStatus, StartCallRequest, StartCallResponse, UserDto, UserKind,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let user = UserDto {
+        id: Uuid::new_v4(),
+        username: Some("alice".to_string()),
+        display_name: "Alice".to_string(),
+        kind: UserKind::Registered,
+        is_admin: false,
+        avatar_hash: None,
+        last_seen_at: None,
+        created_at: Utc::now(),
+        disabled_at: None,
+    };
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let probe_arrived = Arc::new(Notify::new());
+    let probe_release = Arc::new(Notify::new());
+
+    let user_login = user.clone();
+    let me_id = user.id;
+    let probe_hits_srv = Arc::clone(&probe_hits);
+    let probe_arrived_srv = Arc::clone(&probe_arrived);
+    let probe_release_srv = Arc::clone(&probe_release);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/login",
+            post(move || {
+                let u = user_login.clone();
+                async move {
+                    Json(AuthResponse {
+                        user: u,
+                        tokens: AuthTokensDto {
+                            access_token: "access-token".to_string(),
+                            refresh_token: "refresh-token".to_string(),
+                            expires_in_secs: 3600,
+                            session_id: Uuid::new_v4(),
+                        },
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<UserDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|| async { Json(Vec::<serde_json::Value>::new()) }),
+        )
+        .route(
+            "/api/v1/network/probe",
+            get(move || {
+                let hits = Arc::clone(&probe_hits_srv);
+                let arrived = Arc::clone(&probe_arrived_srv);
+                let release = Arc::clone(&probe_release_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    arrived.notify_one();
+                    release.notified().await;
+                    // Fail closed to Survival so arbiter must act on preserved remote_tracks.
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/calls",
+            post(
+                move |Path(cid): Path<Uuid>, Json(req): Json<StartCallRequest>| async move {
+                    let call = CallDto {
+                        id: call_id,
+                        chat_id: cid,
+                        kind: CallKind::Dm,
+                        status: CallStatus::Ringing,
+                        livekit_room: format!("room-{call_id}"),
+                        started_by: me_id,
+                        started_at: Utc::now(),
+                        activated_at: None,
+                        ended_at: None,
+                        end_reason: None,
+                        participants: vec![
+                            CallParticipantDto {
+                                user_id: me_id,
+                                state: CallParticipantState::Joined,
+                                muted: false,
+                                deafened: false,
+                                camera_on: req.with_video,
+                                joined_at: Some(Utc::now()),
+                            },
+                            CallParticipantDto {
+                                user_id: peer_id,
+                                state: CallParticipantState::Ringing,
+                                muted: false,
+                                deafened: false,
+                                camera_on: false,
+                                joined_at: None,
+                            },
+                        ],
+                    };
+                    Json(StartCallResponse {
+                        call,
+                        livekit_url: "wss://livekit.loopback.test".to_string(),
+                        token: format!("lk-token-{call_id}"),
+                        expires_in_secs: 300,
+                    })
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let media = Arc::new(MockMediaEngine::new());
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        media.clone(),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    async fn wait_for(
+        runtime: &CoreRuntime,
+        timeout: Duration,
+        mut pred: impl FnMut(&AppStateSnapshot) -> bool,
+    ) -> AppStateSnapshot {
+        let deadline = Instant::now() + timeout;
+        let mut rx = runtime.subscribe_snapshots();
+        loop {
+            let snap = runtime.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for snapshot condition; last={snap:?}");
+            };
+            let _ = tokio::time::timeout(rem, rx.changed()).await;
+        }
+    }
+
+    runtime.send_command(CoreCommand::Login {
+        server_url,
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::NetworkChanged {
+        transport: NetworkTransportClass::Cellular,
+        force_reconnect: false,
+    });
+    runtime.send_command(CoreCommand::StartCall {
+        chat_id,
+        with_video: false,
+    });
+    tokio::time::timeout(Duration::from_secs(3), probe_arrived.notified())
+        .await
+        .expect("initial probe should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.active_call.is_some()
+    })
+    .await;
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
+
+    // Peer publishes mic + camera during Probe; arbiter must retain them across duplicate commands.
+    media.emit_event(MediaEvent::RemoteTrackPublished {
+        user_id: peer_id,
+        source: RemoteTrackKind::Microphone,
+        track_sid: "mic-1".to_string(),
+        width: 0,
+        height: 0,
+        fps: 0,
+    });
+    media.emit_event(MediaEvent::RemoteTrackPublished {
+        user_id: peer_id,
+        source: RemoteTrackKind::Camera,
+        track_sid: "cam-1".to_string(),
+        width: 640,
+        height: 480,
+        fps: 30,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Duplicate StartCall / JoinCall / AcceptCall for the same active call must be a no-op
+    // and must NOT reset SurvivalVideoArbiter or restart Probe.
+    runtime.send_command(CoreCommand::StartCall {
+        chat_id,
+        with_video: false,
+    });
+    runtime.send_command(CoreCommand::JoinCall {
+        call_id,
+        with_video: false,
+    });
+    runtime.send_command(CoreCommand::AcceptCall {
+        call_id,
+        with_video: false,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        1,
+        "duplicate call start/join/accept must not restart Probe"
+    );
+
+    // Release Probe -> fails closed to Survival; preserved remote camera must be subscribed.
+    probe_release.notify_one();
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.survival_video_status == SurvivalVideoStatus::SingleWebcam(peer_id)
+    })
+    .await;
+    assert!(
+        media
+            .snapshot()
+            .track_subscription_calls
+            .iter()
+            .any(|c| c.track_sid == "cam-1"
+                && c.subscribed
+                && c.quality == Some(RemoteVideoQuality::Low)),
+        "preserved remote camera track must be subscribed when Probe resolves to Survival"
+    );
+
+    // Duplicate commands after Probe must also preserve arbiter state without restarting Probe.
+    runtime.send_command(CoreCommand::StartCall {
+        chat_id,
+        with_video: false,
+    });
+    runtime.send_command(CoreCommand::JoinCall {
+        call_id,
+        with_video: false,
+    });
+    runtime.send_command(CoreCommand::AcceptCall {
+        call_id,
+        with_video: false,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        runtime.snapshot().survival_video_status,
+        SurvivalVideoStatus::SingleWebcam(peer_id),
+        "duplicate call commands in active call must not reset SurvivalVideoArbiter"
+    );
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
+
+    drop(runtime);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn deferred_camera_after_probe_rolls_back_camera_on_when_enable_fails() {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_core::{
+        AuthPhase, CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore,
+        NoopNotificationSink,
+    };
+    use rudis_proto::{
+        AuthResponse, AuthTokensDto, CallDto, CallKind, CallParticipantDto, CallParticipantState,
+        CallStatus, StartCallRequest, StartCallResponse, UpdateCallStateRequest, UserDto, UserKind,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    let user = UserDto {
+        id: Uuid::new_v4(),
+        username: Some("alice".to_string()),
+        display_name: "Alice".to_string(),
+        kind: UserKind::Registered,
+        is_admin: false,
+        avatar_hash: None,
+        last_seen_at: None,
+        created_at: Utc::now(),
+        disabled_at: None,
+    };
+    let peer_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let probe_arrived = Arc::new(Notify::new());
+    let probe_release = Arc::new(Notify::new());
+    let state_updates: Arc<Mutex<Vec<(Uuid, UpdateCallStateRequest)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let user_login = user.clone();
+    let me_id = user.id;
+    let probe_arrived_srv = Arc::clone(&probe_arrived);
+    let probe_release_srv = Arc::clone(&probe_release);
+    let state_updates_srv = Arc::clone(&state_updates);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/login",
+            post(move || {
+                let u = user_login.clone();
+                async move {
+                    Json(AuthResponse {
+                        user: u,
+                        tokens: AuthTokensDto {
+                            access_token: "access-token".to_string(),
+                            refresh_token: "refresh-token".to_string(),
+                            expires_in_secs: 3600,
+                            session_id: Uuid::new_v4(),
+                        },
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<UserDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|| async { Json(Vec::<serde_json::Value>::new()) }),
+        )
+        .route(
+            "/api/v1/network/probe",
+            get(move || {
+                let arrived = Arc::clone(&probe_arrived_srv);
+                let release = Arc::clone(&probe_release_srv);
+                async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    (StatusCode::OK, vec![0u8; PROBE_EXPECTED_BYTES])
+                }
+            }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/calls",
+            post(
+                move |Path(chat_id): Path<Uuid>, Json(req): Json<StartCallRequest>| async move {
+                    let call = CallDto {
+                        id: call_id,
+                        chat_id,
+                        kind: CallKind::Dm,
+                        status: CallStatus::Ringing,
+                        livekit_room: format!("room-{call_id}"),
+                        started_by: me_id,
+                        started_at: Utc::now(),
+                        activated_at: None,
+                        ended_at: None,
+                        end_reason: None,
+                        participants: vec![
+                            CallParticipantDto {
+                                user_id: me_id,
+                                state: CallParticipantState::Joined,
+                                muted: false,
+                                deafened: false,
+                                camera_on: req.with_video,
+                                joined_at: Some(Utc::now()),
+                            },
+                            CallParticipantDto {
+                                user_id: peer_id,
+                                state: CallParticipantState::Ringing,
+                                muted: false,
+                                deafened: false,
+                                camera_on: false,
+                                joined_at: None,
+                            },
+                        ],
+                    };
+                    Json(StartCallResponse {
+                        call,
+                        livekit_url: "wss://livekit.loopback.test".to_string(),
+                        token: format!("lk-token-{call_id}"),
+                        expires_in_secs: 300,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/state",
+            post(
+                move |Path(cid): Path<Uuid>, Json(req): Json<UpdateCallStateRequest>| {
+                    let updates = Arc::clone(&state_updates_srv);
+                    async move {
+                        updates.lock().unwrap().push((cid, req));
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let media = Arc::new(MockMediaEngine::new());
+    media.set_fail_camera(Some("camera busy".to_string()));
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        media.clone(),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    async fn wait_for(
+        runtime: &CoreRuntime,
+        timeout: Duration,
+        mut pred: impl FnMut(&AppStateSnapshot) -> bool,
+    ) -> AppStateSnapshot {
+        let deadline = Instant::now() + timeout;
+        let mut rx = runtime.subscribe_snapshots();
+        loop {
+            let snap = runtime.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for snapshot condition; last={snap:?}");
+            };
+            let _ = tokio::time::timeout(rem, rx.changed()).await;
+        }
+    }
+
+    runtime.send_command(CoreCommand::Login {
+        server_url,
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    runtime.send_command(CoreCommand::NetworkChanged {
+        transport: NetworkTransportClass::Cellular,
+        force_reconnect: false,
+    });
+    runtime.send_command(CoreCommand::StartCall {
+        chat_id: Uuid::new_v4(),
+        with_video: false,
+    });
+    tokio::time::timeout(Duration::from_secs(3), probe_arrived.notified())
+        .await
+        .expect("probe should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.active_call.is_some()
+    })
+    .await;
+
+    // Optimistic camera_on=true while Probe is pending.
+    runtime.send_command(CoreCommand::SetCameraEnabled(true));
+    wait_for(&runtime, Duration::from_secs(2), |s| {
+        s.active_call.as_ref().is_some_and(|c| c.camera_on)
+    })
+    .await;
+
+    // Probe completes -> deferred set_camera_enabled(true) fails -> camera_on rolls back to false.
+    probe_release.notify_one();
+    let rolled_back = wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.active_call.as_ref().is_some_and(|c| !c.camera_on)
+    })
+    .await;
+    assert!(!media.snapshot().camera_enabled);
+    assert!(
+        rolled_back
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("camera busy")),
+        "status banner should surface camera failure: {:?}",
+        rolled_back.status_banner
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        state_updates.lock().unwrap().is_empty(),
+        "failed deferred camera must not send update_call_state(camera_on: Some(true))"
+    );
+
+    drop(runtime);
+    server_task.abort();
+}

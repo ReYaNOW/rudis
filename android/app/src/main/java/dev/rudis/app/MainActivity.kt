@@ -452,6 +452,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         if (backInterceptActive) {
             registerBackCallback()
         }
+        RudisApp.callServiceController.onAppForegroundChanged(true)
         sendAppForeground(true)
         requestFrameOnMain()
     }
@@ -464,7 +465,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
         if (!isChangingConfigurations) {
             val controller = RudisApp.callServiceController
-            if (controller.isCameraActive()) {
+            val hadCamera = controller.isCameraActive()
+            controller.onAppForegroundChanged(false)
+            if (hadCamera) {
                 controller.stopCameraForBackground()
                 sendSetCameraEnabled(false)
                 controller.downgradeToMicrophone(this)

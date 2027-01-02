@@ -4,6 +4,16 @@ import android.content.pm.ServiceInfo
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import com.twilio.audioswitch.AudioDevice
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +22,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
+import java.util.Collections
 
 class CallShellLogicTest {
 
@@ -405,7 +416,11 @@ class CallShellLogicTest {
                 )
             ),
         )
-        val parsed = extractRtcQualityFromStatsMap(stats)
+        val parsed = extractRtcQualityFromStatsMap(
+            statsById = stats,
+            previousPacketsLost = 0L,
+            previousPacketsReceived = 0L,
+        )
         assertNotNull(parsed)
         assertEquals(42, parsed!!.rttMs)
         assertEquals(15, parsed.jitterMs)
@@ -981,6 +996,8 @@ class CallShellLogicTest {
         val combined = extractRtcQualityFromStatsMap(
             statsById = subscriberStats,
             publisherStatsById = publisherStats,
+            previousPacketsLost = 0L,
+            previousPacketsReceived = 0L,
         )
         assertNotNull(combined)
         assertEquals(65, combined!!.rttMs)
@@ -1009,6 +1026,8 @@ class CallShellLogicTest {
         val fallbackRtt = extractRtcQualityFromStatsMap(
             statsById = subscriberNoRtt,
             publisherStatsById = publisherStats,
+            previousPacketsLost = 0L,
+            previousPacketsReceived = 0L,
         )
         assertNotNull(fallbackRtt)
         assertEquals(25, fallbackRtt!!.rttMs)
@@ -1108,5 +1127,212 @@ class CallShellLogicTest {
         assertEquals(50_000L, fallback.bytesReceivedDelta)
         // 50_000 bytes * 8 / 2_000 ms = 200 kbps
         assertEquals(200, fallback.availableIncomingBitrateKbps)
+    }
+
+    // ---- 13. Bug-High fixes: background deferred camera, delta loss_pct, leaveRoom/release sync ----
+
+    @Test
+    fun backgroundDuringProbeCancelsDeferredCameraAndPreventsBackgroundStart() {
+        val profile = CallNetworkProfileState()
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = true,
+            withVideo = true,
+        )
+        // Deferred camera is armed during Probe (LiveKitBridge.isCameraActive() observes this).
+        assertTrue(profile.hasDeferredCamera())
+        assertFalse(profile.isAppInBackground())
+
+        // User backgrounds the app before Probe finishes.
+        profile.onAppForegroundChanged(false)
+        assertTrue(profile.isAppInBackground())
+        assertFalse(profile.hasDeferredCamera())
+
+        // Initial connect completing in background must NOT start camera.
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+        assertTrue(profile.isInitialConnectCompleted())
+
+        // Probe finishing in background must NOT start deferred camera.
+        val probeDone = profile.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertFalse(probeDone.startDeferredCamera)
+        assertFalse(profile.consumePendingCameraStartIfReady())
+
+        // Requesting camera while in background must not arm pendingCameraStart.
+        assertFalse(profile.onCameraRequested(true))
+        assertFalse(profile.hasDeferredCamera())
+
+        // Joining a new video call while already in background must not arm deferred camera.
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = true,
+        )
+        assertFalse(profile.hasDeferredCamera())
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+
+        // Returning to foreground clears background flag without auto-starting cancelled camera.
+        profile.onAppForegroundChanged(true)
+        assertFalse(profile.isAppInBackground())
+        assertFalse(profile.hasDeferredCamera())
+        assertFalse(profile.consumePendingCameraStartIfReady())
+    }
+
+    @Test
+    fun rtcStatsParserComputesIntervalDeltaLossPctAndHandlesResets() {
+        fun makeStats(lost: Long, recv: Long): Map<String, Pair<String, Map<String, Any>>> = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.040,
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.010,
+                    "packetsLost" to lost,
+                    "packetsReceived" to recv,
+                )
+            ),
+        )
+
+        // Tick 1: 5-10 min on Wi-Fi baseline (no previous counters -> 0% and seeds counters).
+        val tick1 = extractRtcQualityFromStatsMap(makeStats(lost = 10L, recv = 50_000L))
+        assertNotNull(tick1)
+        assertTrue(tick1!!.hasInboundRtp)
+        assertEquals(0.0f, tick1.lossPct, 0.001f)
+        assertEquals(10L, tick1.totalPacketsLost)
+        assertEquals(50_000L, tick1.totalPacketsReceived)
+
+        // Tick 2: switched to 12-15 KB/s Cellular with 15% loss (+15 lost, +85 recv).
+        // Cumulative would be 25/50110 (~0.05%), delta must be 15.0%.
+        val tick2 = extractRtcQualityFromStatsMap(
+            statsById = makeStats(lost = 25L, recv = 50_085L),
+            previousPacketsLost = tick1.totalPacketsLost,
+            previousPacketsReceived = tick1.totalPacketsReceived,
+        )
+        assertNotNull(tick2)
+        assertEquals(15.0f, tick2!!.lossPct, 0.01f)
+
+        // Tick 3: no new packets in interval -> 0%.
+        val tick3 = extractRtcQualityFromStatsMap(
+            statsById = makeStats(lost = 25L, recv = 50_085L),
+            previousPacketsLost = tick2.totalPacketsLost,
+            previousPacketsReceived = tick2.totalPacketsReceived,
+        )
+        assertNotNull(tick3)
+        assertEquals(0.0f, tick3!!.lossPct, 0.001f)
+
+        // Tick 4: WebRTC counter reset (negative delta) -> clamped safely to 0%, never negative.
+        val tick4 = extractRtcQualityFromStatsMap(
+            statsById = makeStats(lost = 2L, recv = 40L),
+            previousPacketsLost = tick3.totalPacketsLost,
+            previousPacketsReceived = tick3.totalPacketsReceived,
+        )
+        assertNotNull(tick4)
+        assertEquals(0.0f, tick4!!.lossPct, 0.001f)
+
+        // Tick 5: subsequent interval after counter reset computes accurate 10% delta (+10 lost, +90 recv).
+        val tick5 = extractRtcQualityFromStatsMap(
+            statsById = makeStats(lost = 12L, recv = 130L),
+            previousPacketsLost = tick4.totalPacketsLost,
+            previousPacketsReceived = tick4.totalPacketsReceived,
+        )
+        assertNotNull(tick5)
+        assertEquals(10.0f, tick5!!.lossPct, 0.01f)
+
+        // Reconnect / new call reset (previous = null) -> 0% even with large cumulative counters.
+        val afterReconnect = extractRtcQualityFromStatsMap(
+            statsById = makeStats(lost = 500L, recv = 1_000L),
+            previousPacketsLost = null,
+            previousPacketsReceived = null,
+        )
+        assertNotNull(afterReconnect)
+        assertEquals(0.0f, afterReconnect!!.lossPct, 0.001f)
+    }
+
+    @Test
+    fun cleanupRoomWithSessionSyncCancelsAndAwaitsJobsAndMutexBeforeRelease() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val tracker = SessionJobTracker()
+            val mutex = Mutex()
+            val events = Collections.synchronizedList(mutableListOf<String>())
+            val connectStarted = CompletableDeferred<Unit>()
+            val profileLocked = CompletableDeferred<Unit>()
+
+            // Simulate long-running connectAndPublishInitial tracked in SessionJobTracker.
+            tracker.track(
+                scope.launch {
+                    try {
+                        connectStarted.complete(Unit)
+                        delay(10_000L)
+                    } finally {
+                        events.add("connect_done")
+                    }
+                },
+            )
+            // Simulate setNetworkProfile holding mediaPublishMutex.
+            tracker.track(
+                scope.launch {
+                    mutex.withLock {
+                        try {
+                            profileLocked.complete(Unit)
+                            delay(10_000L)
+                        } finally {
+                            events.add("profile_done")
+                        }
+                    }
+                },
+            )
+
+            connectStarted.await()
+            profileLocked.await()
+            assertEquals(2, tracker.activeCount())
+
+            val drained = tracker.cancelAndDrain()
+            assertEquals(0, tracker.activeCount())
+            assertEquals(2, drained.size)
+
+            cleanupRoomWithSessionSync(
+                drainedJobs = drained,
+                mediaPublishMutex = mutex,
+                joinTimeoutMs = 1_500L,
+                mutexTimeoutMs = 1_000L,
+                disconnectRoom = { events.add("disconnect") },
+                releaseRoom = { events.add("release") },
+            )
+
+            val snapshot = events.toList()
+            val connectIdx = snapshot.indexOf("connect_done")
+            val profileIdx = snapshot.indexOf("profile_done")
+            val disconnectIdx = snapshot.indexOf("disconnect")
+            val releaseIdx = snapshot.indexOf("release")
+            assertTrue("expected all events, got $snapshot", connectIdx >= 0 && profileIdx >= 0 && disconnectIdx >= 0 && releaseIdx >= 0)
+            assertTrue("connect must finish before disconnect: $snapshot", connectIdx < disconnectIdx)
+            assertTrue("profile must finish before disconnect: $snapshot", profileIdx < disconnectIdx)
+            assertTrue("disconnect must happen before release: $snapshot", disconnectIdx < releaseIdx)
+
+            // Bounded timeout fallback: even if mutex is held externally, cleanup still completes.
+            val busyMutex = Mutex(locked = true)
+            var fallbackDisconnected = false
+            var fallbackReleased = false
+            cleanupRoomWithSessionSync(
+                drainedJobs = emptyList(),
+                mediaPublishMutex = busyMutex,
+                joinTimeoutMs = 50L,
+                mutexTimeoutMs = 50L,
+                disconnectRoom = { fallbackDisconnected = true },
+                releaseRoom = { fallbackReleased = true },
+            )
+            assertTrue(fallbackDisconnected)
+            assertTrue(fallbackReleased)
+        } finally {
+            scope.cancel()
+        }
     }
 }

@@ -1320,6 +1320,7 @@ struct MockMediaState {
     selected_camera: Option<DeviceId>,
     frames: Vec<UiVideoFrame>,
     fail_join_error: Option<String>,
+    fail_camera_error: Option<String>,
     network_profile_calls: Vec<MockNetworkProfileCall>,
     track_subscription_calls: Vec<MockTrackSubscriptionCall>,
     tile_screen_subscriptions: Vec<Option<TileScreenSubscription>>,
@@ -1353,6 +1354,7 @@ impl Default for MockMediaState {
             selected_camera: None,
             frames: Vec::new(),
             fail_join_error: None,
+            fail_camera_error: None,
             network_profile_calls: Vec::new(),
             track_subscription_calls: Vec::new(),
             tile_screen_subscriptions: Vec::new(),
@@ -1428,6 +1430,11 @@ impl MockMediaEngine {
     pub fn set_fail_join(&self, error: Option<String>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.fail_join_error = error;
+    }
+
+    pub fn set_fail_camera(&self, error: Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.fail_camera_error = error;
     }
 
     pub fn emit_event(&self, event: MediaEvent) {
@@ -1659,6 +1666,9 @@ impl MediaEngine for MockMediaEngine {
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled && let Some(err) = &st.fail_camera_error {
+            return Err(MediaEngineError::OperationFailed(err.clone()));
+        }
         st.camera_enabled = enabled;
         if device_id.is_some() {
             st.selected_camera = device_id;
