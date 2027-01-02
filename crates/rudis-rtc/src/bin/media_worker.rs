@@ -103,7 +103,7 @@ const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
 const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 3;
 const MIC_NORMAL_MAX_BITRATE: u64 = 64_000;
-const MIC_SURVIVAL_MAX_BITRATE: u64 = 16_000;
+const MIC_SURVIVAL_MAX_BITRATE: u64 = 12_000;
 const CAMERA_SURVIVAL_WIDTH: u32 = 320;
 const CAMERA_SURVIVAL_HEIGHT: u32 = 180;
 const CAMERA_SURVIVAL_MAX_BITRATE: u64 = 48_000;
@@ -121,14 +121,14 @@ fn build_room_options(effective_mode: EffectiveNetworkMode, probe_pending: bool)
 
 #[must_use]
 fn build_mic_publish_options(mode: EffectiveNetworkMode) -> TrackPublishOptions {
-    let max_bitrate = match mode {
-        EffectiveNetworkMode::Normal => MIC_NORMAL_MAX_BITRATE,
-        EffectiveNetworkMode::Survival => MIC_SURVIVAL_MAX_BITRATE,
+    let (max_bitrate, red) = match mode {
+        EffectiveNetworkMode::Normal => (MIC_NORMAL_MAX_BITRATE, true),
+        EffectiveNetworkMode::Survival => (MIC_SURVIVAL_MAX_BITRATE, false),
     };
     TrackPublishOptions {
         source: TrackSource::Microphone,
         dtx: true,
-        red: true,
+        red,
         audio_encoding: Some(AudioEncoding { max_bitrate }),
         ..Default::default()
     }
@@ -2274,13 +2274,13 @@ mod tests {
         let mic_survival = build_mic_publish_options(EffectiveNetworkMode::Survival);
         assert_eq!(mic_survival.source, TrackSource::Microphone);
         assert!(mic_survival.dtx);
-        assert!(mic_survival.red);
+        assert!(!mic_survival.red);
         assert_eq!(
             mic_survival
                 .audio_encoding
                 .expect("mic survival")
                 .max_bitrate,
-            16_000
+            12_000
         );
 
         let screen_normal =
@@ -2298,13 +2298,13 @@ mod tests {
         let screen_survival =
             screen_share_remote::build_screen_audio_publish_options(EffectiveNetworkMode::Survival);
         assert!(screen_survival.dtx);
-        assert!(screen_survival.red);
+        assert!(!screen_survival.red);
         assert_eq!(
             screen_survival
                 .audio_encoding
                 .expect("screen survival")
                 .max_bitrate,
-            24_000
+            16_000
         );
     }
 

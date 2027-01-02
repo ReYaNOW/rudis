@@ -2435,8 +2435,8 @@ mod tests {
                 let opts = room.published_audio_opts.lock().unwrap();
                 assert_eq!(opts.len(), 2);
                 assert!(opts[1].dtx);
-                assert!(opts[1].red);
-                assert_eq!(opts[1].audio_encoding.as_ref().unwrap().max_bitrate, 24_000);
+                assert!(!opts[1].red);
+                assert_eq!(opts[1].audio_encoding.as_ref().unwrap().max_bitrate, 16_000);
             }
 
             // Transition Survival -> Normal must republish back at 96k without DTX.

@@ -1,5 +1,5 @@
-//! Binary wire protocol for `rudis.screen_tile.v1` (`TileBatch` `0x01`, `TileAck` `0x02`),
-//! RFC-1982 `u16` sequence comparison, and zip-bomb-safe decompression.
+//! Binary wire protocol for `rudis.screen_tile.v1` (`TileBatch` `0x01`, `TileAck` `0x02`,
+//! `ScrollShift` `0x03`), RFC-1982 `u16` sequence comparison, and zip-bomb-safe decompression.
 
 use std::fmt;
 use std::io::Read;
@@ -14,10 +14,34 @@ pub const TILE_MAGIC: [u8; 2] = [0x52, 0x54];
 pub const PACKET_TYPE_BATCH: u8 = 0x01;
 /// Packet type byte for `TileAck` (viewer -> sender).
 pub const PACKET_TYPE_ACK: u8 = 0x02;
+/// Packet type byte for `ScrollShift` (sender -> viewer, 12 bytes).
+pub const PACKET_TYPE_SCROLL: u8 = 0x03;
+/// Exact wire length of a [`ScrollShift`] packet.
+pub const SCROLL_PACKET_LEN: usize = 12;
+/// `TileBatch.flags` bit indicating the body after the 14-byte header is a single zstd frame.
+pub const BATCH_FLAG_ZSTD_BODY: u8 = 0x01;
 /// Hard ceiling on decompressed bytes for a single tile (`32 * 32 * 4 = 4096`).
 pub const MAX_TILE_DECOMPRESSED_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 4;
+/// Hard ceiling on decompressed bytes for a zstd-compressed `TileBatch` body (`16 KiB`).
+pub const MAX_BATCH_DECOMPRESSED_BYTES: usize = 16_384;
 /// Exact uncompressed RGB8 byte size for a `32x32` tile.
 pub const TILE_RGB_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 3;
+/// Exact payload length for [`TileCodecKind::SolidFill`] (`[r, g, b]`).
+pub const SOLID_FILL_BYTES: usize = 3;
+/// Submode byte for [`TileCodecKind::IndexedZstd`]: 2-color 4-bit AA-blend.
+pub const INDEXED_SUBMODE_AA2: u8 = 0x00;
+/// Submode byte for [`TileCodecKind::IndexedZstd`]: up to 16-color indexed palette.
+pub const INDEXED_SUBMODE_PALETTE16: u8 = 0x01;
+/// Packed 4-bit pixel data length for a `32x32` tile (`1024 / 2 = 512` bytes).
+pub const INDEXED_PACKED_PIXELS_BYTES: usize = ((TILE_SIZE as usize) * (TILE_SIZE as usize)) / 2;
+/// Exact decompressed payload length for `IndexedZstd` submode `0x00` (`1 + 6 + 512 = 519` bytes).
+pub const INDEXED_AA2_RAW_BYTES: usize = 1 + 6 + INDEXED_PACKED_PIXELS_BYTES;
+/// Maximum palette length for `IndexedZstd` submode `0x01`.
+pub const MAX_INDEXED_PALETTE_LEN: usize = 16;
+/// Packed 2-bit pixel data length for [`TileCodecKind::IndexedAa2Bit`] (`1024 / 4 = 256` bytes).
+pub const INDEXED_AA2BIT_PACKED_BYTES: usize = ((TILE_SIZE as usize) * (TILE_SIZE as usize)) / 4;
+/// Exact payload length for [`TileCodecKind::IndexedAa2Bit`] (`6 + 256 = 262` bytes).
+pub const INDEXED_AA2BIT_BYTES: usize = 6 + INDEXED_AA2BIT_PACKED_BYTES;
 
 pub(crate) const BATCH_HEADER_LEN: usize = 14;
 pub(crate) const BATCH_ENTRY_HEADER_LEN: usize = 8;
@@ -78,6 +102,13 @@ pub enum TileCodecKind {
     ZstdRgb = 1,
     /// Lossy VP8 bitstream (`ColorType::Rgb8`) with 20-byte RIFF/WebP header stripped.
     Vp8Tile = 2,
+    /// Solid-color fill: 3 bytes `[r, g, b]` covering the entire tile.
+    SolidFill = 3,
+    /// `zstd`-compressed indexed/AA tile (submode `0x00` 2-color 4-bit AA, `0x01` <=16-color palette).
+    IndexedZstd = 4,
+    /// Uncompressed 2-color 2-bit AA tile (`[bg_rgb(3), fg_rgb(3), 256B packed 2-bit alphas]`),
+    /// designed to be compressed at batch level via [`BATCH_FLAG_ZSTD_BODY`].
+    IndexedAa2Bit = 5,
 }
 
 impl TileCodecKind {
@@ -85,6 +116,9 @@ impl TileCodecKind {
         match v {
             1 => Ok(Self::ZstdRgb),
             2 => Ok(Self::Vp8Tile),
+            3 => Ok(Self::SolidFill),
+            4 => Ok(Self::IndexedZstd),
+            5 => Ok(Self::IndexedAa2Bit),
             other => Err(TileCodecError::InvalidCodec(other)),
         }
     }
@@ -132,7 +166,14 @@ impl TileBatch {
             return Err(TileCodecError::PacketTooLarge);
         }
 
-        let mut total_len = BATCH_HEADER_LEN;
+        let zstd_body = (self.flags & BATCH_FLAG_ZSTD_BODY) != 0;
+        let max_raw_body = if zstd_body {
+            MAX_BATCH_DECOMPRESSED_BYTES
+        } else {
+            MAX_TILE_PACKET_SEND - BATCH_HEADER_LEN
+        };
+
+        let mut body_len = 0usize;
         for entry in &self.entries {
             if entry.scale != 1 && entry.scale != 2 {
                 return Err(TileCodecError::InvalidScale(entry.scale));
@@ -140,34 +181,42 @@ impl TileBatch {
             if entry.payload.is_empty() || entry.payload.len() > u16::MAX as usize {
                 return Err(TileCodecError::InvalidPayload);
             }
-            total_len = total_len
+            body_len = body_len
                 .checked_add(BATCH_ENTRY_HEADER_LEN)
                 .and_then(|n| n.checked_add(entry.payload.len()))
                 .ok_or(TileCodecError::PacketTooLarge)?;
-            if total_len > MAX_TILE_PACKET_SEND {
+            if body_len > max_raw_body {
                 return Err(TileCodecError::PacketTooLarge);
             }
         }
 
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&TILE_MAGIC);
-        out.push(PACKET_TYPE_BATCH);
-        out.extend_from_slice(&self.stream_epoch.to_be_bytes());
-        out.extend_from_slice(&self.frame_w.to_be_bytes());
-        out.extend_from_slice(&self.frame_h.to_be_bytes());
-        out.push(self.tile_size);
-        out.push(self.flags);
-        out.push(self.entries.len() as u8);
-
+        let mut body = Vec::with_capacity(body_len);
         for entry in &self.entries {
-            out.extend_from_slice(&entry.tile_idx.to_be_bytes());
-            out.extend_from_slice(&entry.tile_ver.to_be_bytes());
-            out.push(entry.codec as u8);
-            out.push(entry.scale);
-            out.extend_from_slice(&(entry.payload.len() as u16).to_be_bytes());
-            out.extend_from_slice(&entry.payload);
+            append_batch_entry(&mut body, entry);
         }
 
+        let wire_body = if zstd_body {
+            let compressed =
+                zstd::bulk::compress(&body, 3).map_err(|_| TileCodecError::EncodeFailed)?;
+            if BATCH_HEADER_LEN + compressed.len() > MAX_TILE_PACKET_SEND {
+                return Err(TileCodecError::PacketTooLarge);
+            }
+            compressed
+        } else {
+            body
+        };
+
+        let mut out = Vec::with_capacity(BATCH_HEADER_LEN + wire_body.len());
+        write_batch_header(
+            &mut out,
+            self.stream_epoch,
+            self.frame_w,
+            self.frame_h,
+            self.tile_size,
+            self.flags,
+            self.entries.len() as u8,
+        );
+        out.extend_from_slice(&wire_body);
         Ok(out)
     }
 
@@ -207,33 +256,41 @@ impl TileBatch {
         let rows = u32::from(frame_h).div_ceil(TILE_SIZE);
         let total_tiles = cols.saturating_mul(rows);
 
-        let mut offset = BATCH_HEADER_LEN;
+        let decompressed;
+        let body: &[u8] = if (flags & BATCH_FLAG_ZSTD_BODY) != 0 {
+            decompressed = decompress_zstd_batch(&bytes[BATCH_HEADER_LEN..])?;
+            &decompressed
+        } else {
+            &bytes[BATCH_HEADER_LEN..]
+        };
+
+        let mut offset = 0usize;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let entry_hdr_end = offset
                 .checked_add(BATCH_ENTRY_HEADER_LEN)
                 .ok_or(TileCodecError::Truncated)?;
-            if entry_hdr_end > bytes.len() {
+            if entry_hdr_end > body.len() {
                 return Err(TileCodecError::Truncated);
             }
-            let tile_idx = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
-            let tile_ver = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
-            let codec = TileCodecKind::from_u8(bytes[offset + 4])?;
-            let scale = bytes[offset + 5];
+            let tile_idx = u16::from_be_bytes([body[offset], body[offset + 1]]);
+            let tile_ver = u16::from_be_bytes([body[offset + 2], body[offset + 3]]);
+            let codec = TileCodecKind::from_u8(body[offset + 4])?;
+            let scale = body[offset + 5];
             if scale != 1 && scale != 2 {
                 return Err(TileCodecError::InvalidScale(scale));
             }
             if u32::from(tile_idx) >= total_tiles {
                 return Err(TileCodecError::TileOutOfBounds);
             }
-            let payload_len = u16::from_be_bytes([bytes[offset + 6], bytes[offset + 7]]) as usize;
+            let payload_len = u16::from_be_bytes([body[offset + 6], body[offset + 7]]) as usize;
             if payload_len == 0 {
                 return Err(TileCodecError::InvalidPayload);
             }
             let payload_end = entry_hdr_end
                 .checked_add(payload_len)
                 .ok_or(TileCodecError::Truncated)?;
-            if payload_end > bytes.len() {
+            if payload_end > body.len() {
                 return Err(TileCodecError::Truncated);
             }
             entries.push(TileEntry {
@@ -241,12 +298,12 @@ impl TileBatch {
                 tile_ver,
                 codec,
                 scale,
-                payload: bytes[entry_hdr_end..payload_end].to_vec(),
+                payload: body[entry_hdr_end..payload_end].to_vec(),
             });
             offset = payload_end;
         }
 
-        if offset != bytes.len() {
+        if offset != body.len() {
             return Err(TileCodecError::InvalidPayload);
         }
 
@@ -257,6 +314,102 @@ impl TileBatch {
             tile_size,
             flags,
             entries,
+        })
+    }
+}
+
+pub(crate) fn write_batch_header(
+    out: &mut Vec<u8>,
+    stream_epoch: u32,
+    frame_w: u16,
+    frame_h: u16,
+    tile_size: u8,
+    flags: u8,
+    count: u8,
+) {
+    out.extend_from_slice(&TILE_MAGIC);
+    out.push(PACKET_TYPE_BATCH);
+    out.extend_from_slice(&stream_epoch.to_be_bytes());
+    out.extend_from_slice(&frame_w.to_be_bytes());
+    out.extend_from_slice(&frame_h.to_be_bytes());
+    out.push(tile_size);
+    out.push(flags);
+    out.push(count);
+}
+
+pub(crate) fn append_batch_entry(out: &mut Vec<u8>, entry: &TileEntry) {
+    out.extend_from_slice(&entry.tile_idx.to_be_bytes());
+    out.extend_from_slice(&entry.tile_ver.to_be_bytes());
+    out.push(entry.codec as u8);
+    out.push(entry.scale);
+    out.extend_from_slice(&(entry.payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&entry.payload);
+}
+
+/// 12-byte vertical scroll shift command (`0x03`, sender -> viewer).
+///
+/// Wire layout (big-endian): `magic[2] | 0x03 | stream_epoch:u32 | dy:i16 | flags:u8 | reserved:u16`.
+/// `dy` is the destination pixel displacement: a row at `y` moves to `y + dy`
+/// (e.g. scrolling down a page moves content up -> negative `dy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollShift {
+    pub stream_epoch: u32,
+    pub dy: i16,
+    pub flags: u8,
+    pub reserved: u16,
+}
+
+impl ScrollShift {
+    /// Serializes a 12-byte `ScrollShift` packet.
+    pub fn encode(&self) -> Result<Vec<u8>, TileCodecError> {
+        if self.stream_epoch == 0 {
+            return Err(TileCodecError::InvalidEpoch);
+        }
+        if self.dy == 0 {
+            return Err(TileCodecError::InvalidPayload);
+        }
+        let mut out = Vec::with_capacity(SCROLL_PACKET_LEN);
+        out.extend_from_slice(&TILE_MAGIC);
+        out.push(PACKET_TYPE_SCROLL);
+        out.extend_from_slice(&self.stream_epoch.to_be_bytes());
+        out.extend_from_slice(&self.dy.to_be_bytes());
+        out.push(self.flags);
+        out.extend_from_slice(&self.reserved.to_be_bytes());
+        Ok(out)
+    }
+
+    /// Parses and validates a 12-byte `ScrollShift` packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self, TileCodecError> {
+        if bytes.len() > MAX_TILE_PACKET_RECV {
+            return Err(TileCodecError::PacketTooLarge);
+        }
+        if bytes.len() < SCROLL_PACKET_LEN {
+            return Err(TileCodecError::Truncated);
+        }
+        if bytes.len() > SCROLL_PACKET_LEN {
+            return Err(TileCodecError::InvalidPayload);
+        }
+        if bytes[0..2] != TILE_MAGIC {
+            return Err(TileCodecError::InvalidMagic);
+        }
+        if bytes[2] != PACKET_TYPE_SCROLL {
+            return Err(TileCodecError::InvalidPacketType(bytes[2]));
+        }
+        let stream_epoch = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+        if stream_epoch == 0 {
+            return Err(TileCodecError::InvalidEpoch);
+        }
+        let dy = i16::from_be_bytes([bytes[7], bytes[8]]);
+        if dy == 0 {
+            return Err(TileCodecError::InvalidPayload);
+        }
+        let flags = bytes[9];
+        let reserved = u16::from_be_bytes([bytes[10], bytes[11]]);
+        Ok(Self {
+            stream_epoch,
+            dy,
+            flags,
+            reserved,
         })
     }
 }
@@ -385,20 +538,42 @@ pub const fn seq_lt(a: u16, b: u16) -> bool {
 /// so any payload decompressing beyond `32 * 32 * 4` bytes is rejected immediately without
 /// unbounded allocation.
 pub fn decompress_zstd_tile(payload: &[u8]) -> Result<Vec<u8>, TileCodecError> {
+    decompress_zstd_bounded(payload, 12, MAX_TILE_DECOMPRESSED_BYTES, TILE_RGB_BYTES)
+}
+
+/// Zip-bomb-safe zstd decompression for a `TileBatch` body (`BATCH_FLAG_ZSTD_BODY`).
+///
+/// Caps the zstd decompression window at `2^14 = 16_384` bytes (`MAX_BATCH_DECOMPRESSED_BYTES`)
+/// via `window_log_max(14)` before reading, and rejects any payload decompressing beyond
+/// `MAX_BATCH_DECOMPRESSED_BYTES`.
+pub fn decompress_zstd_batch(payload: &[u8]) -> Result<Vec<u8>, TileCodecError> {
+    let init_cap = payload
+        .len()
+        .saturating_mul(2)
+        .min(MAX_BATCH_DECOMPRESSED_BYTES);
+    decompress_zstd_bounded(payload, 14, MAX_BATCH_DECOMPRESSED_BYTES, init_cap)
+}
+
+fn decompress_zstd_bounded(
+    payload: &[u8],
+    window_log_max: u32,
+    max_bytes: usize,
+    init_cap: usize,
+) -> Result<Vec<u8>, TileCodecError> {
     let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
         .map_err(|_| TileCodecError::InvalidPayload)?;
     decoder
-        .window_log_max(12)
+        .window_log_max(window_log_max)
         .map_err(|_| TileCodecError::InvalidPayload)?;
-    let mut limited = decoder.take((MAX_TILE_DECOMPRESSED_BYTES + 1) as u64);
-    let mut out = Vec::with_capacity(TILE_RGB_BYTES);
+    let mut limited = decoder.take((max_bytes + 1) as u64);
+    let mut out = Vec::with_capacity(init_cap);
     if let Err(err) = limited.read_to_end(&mut out) {
         if err.to_string().contains("too much memory") {
             return Err(TileCodecError::ZipBomb);
         }
         return Err(TileCodecError::InvalidPayload);
     }
-    if out.len() > MAX_TILE_DECOMPRESSED_BYTES {
+    if out.len() > max_bytes {
         return Err(TileCodecError::ZipBomb);
     }
     Ok(out)

@@ -22,7 +22,7 @@ internal data class ParsedPlayoutVolumes(
 internal const val EFFECTIVE_MODE_NORMAL = "normal"
 internal const val EFFECTIVE_MODE_SURVIVAL = "survival"
 internal const val AUDIO_BITRATE_NORMAL_BPS = 64_000
-internal const val AUDIO_BITRATE_LOW_BW_BPS = 16_000
+internal const val AUDIO_BITRATE_LOW_BW_BPS = 12_000
 
 internal data class AudioPublishProfileSpec(
     val bitrateBps: Int,
@@ -35,7 +35,7 @@ internal fun resolveAudioPublishProfileSpec(lowBw: Boolean): AudioPublishProfile
         AudioPublishProfileSpec(
             bitrateBps = AUDIO_BITRATE_LOW_BW_BPS,
             dtx = true,
-            red = true,
+            red = false,
         )
     } else {
         AudioPublishProfileSpec(

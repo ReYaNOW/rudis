@@ -1,20 +1,23 @@
 //! `TileDecoder`: maintains an opaque `RGBA8` (`alpha = 0xFF`) reference canvas,
-//! decodes `ZstdRgb` and stripped-header `Vp8Tile` payloads, applies bilinear 2x
+//! decodes `ZstdRgb`, `Vp8Tile`, `SolidFill`, `IndexedZstd`, and `IndexedAa2Bit`
+//! payloads, applies `ScrollShift` (`0x03`) vertical canvas shifts, bilinear 2x
 //! upscaling for `scale = 2` supertiles with `is_full_res` tracking, clips edge
 //! tiles cleanly (e.g. the 16 px bottom row of 1280x720), and generates batched
 //! `TileAck` + 3s keepalive packets.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-use image_webp::vp8::Vp8Decoder;
-
-use super::TILE_SIZE;
-use super::protocol::{
-    MAX_ACK_ENTRIES_PER_PACKET, TILE_RGB_BYTES, TileAck, TileAckEntry, TileBatch, TileCodecError,
-    TileCodecKind, decompress_zstd_tile, seq_gt,
+use super::codecs::{
+    decode_indexed_aa2bit_tile, decode_indexed_zstd_tile, decode_solid_fill_tile,
+    decode_vp8_tile_raw,
 };
+use super::protocol::{
+    MAX_ACK_ENTRIES_PER_PACKET, PACKET_TYPE_BATCH, PACKET_TYPE_SCROLL, ScrollShift, TILE_MAGIC,
+    TILE_RGB_BYTES, TileAck, TileAckEntry, TileBatch, TileCodecError, TileCodecKind,
+    decompress_zstd_tile, seq_gt,
+};
+use super::{MAX_TILE_PACKET_RECV, TILE_SIZE};
 
 const ACK_BATCH_INTERVAL: Duration = Duration::from_millis(200);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
@@ -107,12 +110,30 @@ impl TileDecoder {
         })
     }
 
-    /// Processes an incoming `TileBatch` packet (`rudis.screen_tile.v1`).
+    /// Processes an incoming `TileBatch` (`0x01`) or `ScrollShift` (`0x03`) packet
+    /// (`rudis.screen_tile.v1`).
     ///
-    /// Returns `Ok(true)` if at least one tile updated the canvas, `Ok(false)` if all
-    /// tiles were duplicates or stale out-of-order versions, or `Err` on invalid/malicious
-    /// packets (zip-bomb, bad geometry, OOB coordinates, stale `stream_epoch`).
+    /// Returns `Ok(true)` if the canvas was updated, `Ok(false)` if all tiles were
+    /// duplicates/stale out-of-order versions or a scroll arrived before epoch init,
+    /// or `Err` on invalid/malicious packets.
     pub fn on_packet(&mut self, bytes: &[u8], _now: Instant) -> Result<bool, TileCodecError> {
+        if bytes.len() > MAX_TILE_PACKET_RECV {
+            return Err(TileCodecError::PacketTooLarge);
+        }
+        if bytes.len() < 3 {
+            return Err(TileCodecError::Truncated);
+        }
+        if bytes[0..2] != TILE_MAGIC {
+            return Err(TileCodecError::InvalidMagic);
+        }
+        match bytes[2] {
+            PACKET_TYPE_BATCH => self.on_batch_packet(bytes),
+            PACKET_TYPE_SCROLL => self.on_scroll_packet(bytes),
+            other => Err(TileCodecError::InvalidPacketType(other)),
+        }
+    }
+
+    fn on_batch_packet(&mut self, bytes: &[u8]) -> Result<bool, TileCodecError> {
         let batch = TileBatch::decode(bytes)?;
 
         if batch.stream_epoch < self.current_epoch {
@@ -135,6 +156,9 @@ impl TileDecoder {
                     raw
                 }
                 TileCodecKind::Vp8Tile => decode_vp8_tile_raw(&entry.payload)?,
+                TileCodecKind::SolidFill => decode_solid_fill_tile(&entry.payload)?,
+                TileCodecKind::IndexedZstd => decode_indexed_zstd_tile(&entry.payload)?,
+                TileCodecKind::IndexedAa2Bit => decode_indexed_aa2bit_tile(&entry.payload)?,
             };
             decoded_tiles.push(rgb);
         }
@@ -222,6 +246,122 @@ impl TileDecoder {
         }
 
         Ok(canvas_updated)
+    }
+
+    fn on_scroll_packet(&mut self, bytes: &[u8]) -> Result<bool, TileCodecError> {
+        let scroll = ScrollShift::decode(bytes)?;
+
+        if scroll.stream_epoch < self.current_epoch {
+            return Err(TileCodecError::StaleEpoch);
+        }
+        if scroll.stream_epoch > self.current_epoch || self.frame_w == 0 || self.frame_h == 0 {
+            return Ok(false);
+        }
+
+        let abs_dy = u32::from(scroll.dy.unsigned_abs());
+        if abs_dy == 0 || abs_dy >= self.frame_h {
+            return Err(TileCodecError::InvalidPayload);
+        }
+
+        let Some(row_bytes) = (self.frame_w as usize).checked_mul(4) else {
+            return Err(TileCodecError::InvalidGeometry);
+        };
+        let Some(total_bytes) = (self.frame_h as usize).checked_mul(row_bytes) else {
+            return Err(TileCodecError::InvalidGeometry);
+        };
+        let Some(shift_bytes) = (abs_dy as usize).checked_mul(row_bytes) else {
+            return Err(TileCodecError::InvalidPayload);
+        };
+        if total_bytes > self.canvas_rgba.len() || shift_bytes >= total_bytes {
+            return Err(TileCodecError::InvalidPayload);
+        }
+
+        if scroll.dy < 0 {
+            self.canvas_rgba.copy_within(shift_bytes..total_bytes, 0);
+        } else {
+            let copy_len = total_bytes.saturating_sub(shift_bytes);
+            self.canvas_rgba.copy_within(0..copy_len, shift_bytes);
+        }
+
+        let tile_size_i16 = TILE_SIZE as i16;
+        if scroll.dy % tile_size_i16 == 0 {
+            let shift_tiles = (abs_dy / TILE_SIZE) as usize;
+            let cols = self.cols as usize;
+            let rows = self.rows as usize;
+            let mut new_states = vec![DecodedTileState::default(); self.tile_states.len()];
+
+            if scroll.dy < 0 {
+                let valid_y_end = self.frame_h.saturating_sub(abs_dy);
+                for dst_ty in 0..rows {
+                    let dst_y_end = ((dst_ty as u32).saturating_add(1).saturating_mul(TILE_SIZE))
+                        .min(self.frame_h);
+                    let src_ty = dst_ty.saturating_add(shift_tiles);
+                    if dst_y_end <= valid_y_end && src_ty < rows {
+                        let dst_start = dst_ty.saturating_mul(cols);
+                        let src_start = src_ty.saturating_mul(cols);
+                        if dst_start.saturating_add(cols) <= new_states.len()
+                            && src_start.saturating_add(cols) <= self.tile_states.len()
+                        {
+                            new_states[dst_start..dst_start + cols]
+                                .copy_from_slice(&self.tile_states[src_start..src_start + cols]);
+                        }
+                    }
+                }
+            } else {
+                for dst_ty in shift_tiles..rows {
+                    let src_ty = dst_ty.saturating_sub(shift_tiles);
+                    let dst_start = dst_ty.saturating_mul(cols);
+                    let src_start = src_ty.saturating_mul(cols);
+                    if dst_start.saturating_add(cols) <= new_states.len()
+                        && src_start.saturating_add(cols) <= self.tile_states.len()
+                    {
+                        new_states[dst_start..dst_start + cols]
+                            .copy_from_slice(&self.tile_states[src_start..src_start + cols]);
+                    }
+                }
+            }
+            self.tile_states = new_states;
+
+            // Keep pending ACKs aligned with the shifted tile grid.
+            let mut shifted_acks = BTreeMap::new();
+            let old_acks = std::mem::take(&mut self.pending_acks);
+            let valid_y_end = self.frame_h.saturating_sub(abs_dy);
+            for (old_idx, val) in old_acks {
+                if cols == 0 {
+                    break;
+                }
+                let old_ty = usize::from(old_idx) / cols;
+                let old_tx = usize::from(old_idx) % cols;
+                let new_ty_opt = if scroll.dy < 0 {
+                    old_ty.checked_sub(shift_tiles).filter(|&dst_ty| {
+                        let dst_y_end =
+                            ((dst_ty as u32).saturating_add(1).saturating_mul(TILE_SIZE))
+                                .min(self.frame_h);
+                        dst_y_end <= valid_y_end
+                    })
+                } else {
+                    old_ty
+                        .checked_add(shift_tiles)
+                        .filter(|&dst_ty| dst_ty < rows)
+                };
+                if let Some(new_ty) = new_ty_opt {
+                    let new_idx = new_ty.saturating_mul(cols).saturating_add(old_tx);
+                    if new_idx < self.tile_states.len()
+                        && let Ok(idx_u16) = u16::try_from(new_idx)
+                    {
+                        shifted_acks.insert(idx_u16, val);
+                    }
+                }
+            }
+            self.pending_acks = shifted_acks;
+        } else {
+            for st in &mut self.tile_states {
+                *st = DecodedTileState::default();
+            }
+            self.pending_acks.clear();
+        }
+
+        Ok(true)
     }
 
     /// Returns an encoded `TileAck` when either:
@@ -316,93 +456,6 @@ impl TileDecoder {
             }
         }
     }
-}
-
-/// Decodes a raw VP8 keyframe bitstream (without RIFF/WebP header) into `32x32` RGB8.
-///
-/// Validates the 10-byte RFC-6386 keyframe header BEFORE calling `Vp8Decoder` so
-/// forged oversized dimensions cannot trigger large allocations.
-pub(crate) fn decode_vp8_tile_raw(payload: &[u8]) -> Result<Vec<u8>, TileCodecError> {
-    if payload.len() < 10 {
-        return Err(TileCodecError::InvalidPayload);
-    }
-    // Bit 0 == 0 indicates a VP8 keyframe.
-    if (payload[0] & 0x01) != 0 {
-        return Err(TileCodecError::InvalidPayload);
-    }
-    // RFC-6386 keyframe start code.
-    if payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
-        return Err(TileCodecError::InvalidPayload);
-    }
-    let header_w = u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff;
-    let header_h = u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff;
-    if header_w != TILE_SIZE as u16 || header_h != TILE_SIZE as u16 {
-        return Err(TileCodecError::InvalidGeometry);
-    }
-    let frame_tag =
-        u32::from(payload[0]) | (u32::from(payload[1]) << 8) | (u32::from(payload[2]) << 16);
-    let first_part_size = (frame_tag >> 5) as usize;
-    if first_part_size == 0 || 10usize.saturating_add(first_part_size) > payload.len() {
-        return Err(TileCodecError::InvalidPayload);
-    }
-
-    let frame = Vp8Decoder::decode_frame(Cursor::new(payload))
-        .map_err(|_| TileCodecError::InvalidPayload)?;
-    if frame.width != TILE_SIZE as u16 || frame.height != TILE_SIZE as u16 {
-        return Err(TileCodecError::InvalidGeometry);
-    }
-
-    let w = TILE_SIZE as usize;
-    let h = TILE_SIZE as usize;
-    let chroma_w = w / 2;
-    let chroma_h = h / 2;
-    if frame.ybuf.len() < w * h
-        || frame.ubuf.len() < chroma_w * chroma_h
-        || frame.vbuf.len() < chroma_w * chroma_h
-    {
-        return Err(TileCodecError::InvalidPayload);
-    }
-
-    let mut rgb = vec![0u8; TILE_RGB_BYTES];
-    for y in 0..h {
-        let cy = y / 2;
-        for x in 0..w {
-            let cx = x / 2;
-            let yv = frame.ybuf[y * w + x];
-            let uv = frame.ubuf[cy * chroma_w + cx];
-            let vv = frame.vbuf[cy * chroma_w + cx];
-            let off = (y * w + x) * 3;
-            rgb[off] = yuv_to_r(yv, vv);
-            rgb[off + 1] = yuv_to_g(yv, uv, vv);
-            rgb[off + 2] = yuv_to_b(yv, uv);
-        }
-    }
-    Ok(rgb)
-}
-
-#[inline]
-fn mulhi(v: u8, coeff: u16) -> i32 {
-    ((u32::from(v) * u32::from(coeff)) >> 8) as i32
-}
-
-#[inline]
-fn clip_yuv(v: i32) -> u8 {
-    (v >> 6).clamp(0, 255) as u8
-}
-
-#[inline]
-fn yuv_to_r(y: u8, v: u8) -> u8 {
-    clip_yuv(mulhi(y, 19077) + mulhi(v, 26149) - 14234)
-}
-
-#[inline]
-fn yuv_to_g(y: u8, u: u8, v: u8) -> u8 {
-    clip_yuv(mulhi(y, 19077) - mulhi(u, 6419) - mulhi(v, 13320) + 8708)
-}
-
-#[inline]
-fn yuv_to_b(y: u8, u: u8) -> u8 {
-    clip_yuv(mulhi(y, 19077) + mulhi(u, 33050) - 17685)
 }
 
 /// Blits a `32x32` RGB8 tile onto an `RGBA8` canvas with edge clipping and `alpha = 0xFF`.

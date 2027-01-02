@@ -972,11 +972,11 @@ fn tile_codec_supertile_budget_miss_does_not_mutate_tile_versions() {
     );
 
     // Frame 0: solid black, deliver and ACK all 4 tiles at tile_ver = 1.
-    // 50 ms at 2500 B/s = 125 B: enough for one ~100 B batch of 4 solid-black zstd tiles,
-    // leaving ~15-30 B in the token bucket.
+    // 28 ms at 2500 B/s = 70 B: enough for one 58 B batch of 4 solid-black SolidFill tiles,
+    // leaving ~12 B in the token bucket.
     let frame0 = make_solid_rgba(64, 64, 0, 0, 0, 255);
     enc.push_frame_rgba(&frame0, 64, 64, t0);
-    let mut t = t0 + Duration::from_millis(50);
+    let mut t = t0 + Duration::from_millis(28);
     let init_pkts = enc.poll_outgoing_packets(false, t);
     assert!(!init_pkts.is_empty(), "initial solid frame should be sent");
     for (_, pkt) in &init_pkts {
@@ -1070,11 +1070,12 @@ fn tile_codec_large_version_divergence_rolls_epoch_without_rollback() {
     let initial_epoch = enc.stream_epoch();
     assert_eq!(initial_epoch, 1);
 
-    // Toggle only tile (0, 0) for 0x8004 frames while tile (1, 0), (0, 1), (1, 1) stay static.
+    // Toggle only tile (0, 0) for 0x8004 frames (stepping by 4 LSB to clear the ±2 LSB deadband)
+    // while tiles (1, 0), (0, 1), (1, 1) stay static.
     // Periodically send keepalive ACKs so the subscriber does not expire.
     for step in 0..0x8004u32 {
-        frame[0] = (step & 0xFF) as u8;
-        frame[1] = ((step >> 8) & 0xFF) as u8;
+        frame[0] = ((step.wrapping_mul(4)) & 0xFF) as u8;
+        frame[1] = (((step.wrapping_mul(4)) >> 8) & 0xFF) as u8;
         enc.push_frame_rgba(&frame, 64, 64, t);
         if step % 0x2000 == 0x1FFF {
             t += Duration::from_millis(100);

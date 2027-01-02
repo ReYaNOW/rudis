@@ -692,12 +692,12 @@ fn screen_audio_publish_options_normal_vs_survival() {
     let survival = build_screen_audio_publish_options(EffectiveNetworkMode::Survival);
     assert_eq!(survival.source, TrackSource::ScreenshareAudio);
     assert!(survival.dtx);
-    assert!(survival.red);
+    assert!(!survival.red);
     assert_eq!(
         survival
             .audio_encoding
             .expect("survival screen audio")
             .max_bitrate,
-        24_000
+        16_000
     );
 }

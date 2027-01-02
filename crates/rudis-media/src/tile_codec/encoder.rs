@@ -1,16 +1,27 @@
 //! `TileEncoder`: zero-overhead-on-normal screen-share tile encoder with shared
 //! downscale + `(tile_idx, tile_ver, scale)` cache for up to 8 subscribers,
-//! `64x64` supertiles under motion, and a speech-adaptive token-bucket pacer.
+//! batch-level zstd packing (`BATCH_FLAG_ZSTD_BODY`), `ScrollShift` (`0x03`)
+//! vertical scroll detection, `SolidFill`-first + `edge_energy * center_weight + age`
+//! priority scheduling, `±2 LSB` dirty-tile deadband, `64x64` supertiles under motion,
+//! and a speech-adaptive token-bucket pacer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use image_webp::{ColorType, EncoderParams, WebPEncoder};
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::codecs::encode_best_tile_legacy;
+use super::codecs::{EncodedTile, encode_best_tile};
+use super::frame_ops::{
+    analyze_tile_rgb, center_weight, copy_tile_rgb, detect_vertical_scroll, downscale_rgba_to_rgb,
+    extract_supertile_rgb_64x64_to_32x32, extract_tile_rgb_32x32, is_row_invalidated_by_scroll,
+    scroll_source_tile_row, tile_differs_rgb,
+};
 use super::protocol::{
-    BATCH_ENTRY_HEADER_LEN, BATCH_HEADER_LEN, TILE_RGB_BYTES, TileAck, TileBatch, TileCodecError,
-    TileCodecKind, TileEntry, seq_gt,
+    BATCH_ENTRY_HEADER_LEN, BATCH_FLAG_ZSTD_BODY, BATCH_HEADER_LEN, MAX_BATCH_DECOMPRESSED_BYTES,
+    SCROLL_PACKET_LEN, SOLID_FILL_BYTES, ScrollShift, TILE_RGB_BYTES, TileAck, TileBatch,
+    TileCodecError, TileEntry, append_batch_entry, seq_gt, write_batch_header,
 };
 use super::{
     MAX_BUDGET_KBPS, MAX_SUBSCRIBER_H, MAX_SUBSCRIBER_W, MAX_SUBSCRIBERS, MAX_TILE_PACKET_SEND,
@@ -21,8 +32,9 @@ const SUBSCRIBER_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(280);
 const SUPERTILE_DIRTY_PCT: usize = 35;
 const DEFAULT_VP8_QUALITY: u8 = 45;
-const MAX_SINGLE_TILE_PAYLOAD: usize =
-    MAX_TILE_PACKET_SEND - BATCH_HEADER_LEN - BATCH_ENTRY_HEADER_LEN;
+const DIRTY_DEADBAND_LSB: u8 = 2;
+const AGE_BONUS_PER_SEC: f32 = 40.0;
+const MAX_PENDING_SCROLLS: usize = 8;
 const MAX_BUCKET_BURST_BYTES: f64 = (MAX_TILE_PACKET_SEND as f64) * 1.25;
 /// Maximum per-epoch tile version span from initial version `1` before triggering
 /// a clean `stream_epoch` rollover. Keeping all tile versions strictly inside
@@ -109,13 +121,9 @@ struct SubscriberState {
     last_refill_at: Instant,
     tokens_bytes: f64,
     cursor_idx: usize,
+    has_sent_in_epoch: bool,
+    pending_scrolls: VecDeque<i16>,
     tiles: Vec<SubscriberTileState>,
-}
-
-#[derive(Debug, Clone)]
-struct EncodedTile {
-    codec: TileCodecKind,
-    payload: Vec<u8>,
 }
 
 /// Screen-share tile encoder shared across up to `MAX_SUBSCRIBERS` (8) low-bandwidth viewers.
@@ -129,12 +137,19 @@ pub struct TileEncoder {
     current_rgb: Vec<u8>,
     prev_rgb: Vec<u8>,
     tile_versions: Vec<u16>,
+    tile_is_solid: Vec<bool>,
+    tile_edge_energy: Vec<f32>,
+    tile_dirty_at: Vec<Option<Instant>>,
     supertile_active: bool,
     subscribers: BTreeMap<Uuid, SubscriberState>,
     encoded_cache: HashMap<(u16, u16, u8), EncodedTile>,
     cache_hits: u64,
     cache_misses: u64,
     scratch_tile_rgb: Vec<u8>,
+    #[cfg(test)]
+    legacy_codecs_only: bool,
+    #[cfg(test)]
+    scroll_enabled: bool,
 }
 
 impl Default for TileEncoder {
@@ -163,12 +178,52 @@ impl TileEncoder {
             current_rgb: Vec::new(),
             prev_rgb: Vec::new(),
             tile_versions: Vec::new(),
+            tile_is_solid: Vec::new(),
+            tile_edge_energy: Vec::new(),
+            tile_dirty_at: Vec::new(),
             supertile_active: false,
             subscribers: BTreeMap::new(),
             encoded_cache: HashMap::new(),
             cache_hits: 0,
             cache_misses: 0,
             scratch_tile_rgb: Vec::new(),
+            #[cfg(test)]
+            legacy_codecs_only: false,
+            #[cfg(test)]
+            scroll_enabled: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_legacy_codecs_only(&mut self, legacy: bool) {
+        self.legacy_codecs_only = legacy;
+        self.encoded_cache.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scroll_enabled(&mut self, enabled: bool) {
+        self.scroll_enabled = enabled;
+    }
+
+    fn use_legacy_mode(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.legacy_codecs_only
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn is_scroll_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.legacy_codecs_only && self.scroll_enabled
+        }
+        #[cfg(not(test))]
+        {
+            true
         }
     }
 
@@ -228,6 +283,8 @@ impl TileEncoder {
                 last_refill_at: now,
                 tokens_bytes: 0.0,
                 cursor_idx: 0,
+                has_sent_in_epoch: false,
+                pending_scrolls: VecDeque::new(),
                 tiles: vec![SubscriberTileState::default(); tile_count],
             },
         );
@@ -308,19 +365,45 @@ impl TileEncoder {
         downscale_rgba_to_rgb(rgba, w, h, target_w, target_h, &mut self.current_rgb);
 
         if had_prev_frame {
+            let scroll_dy_tiles = if self.is_scroll_enabled() {
+                detect_vertical_scroll(
+                    &self.prev_rgb,
+                    &self.current_rgb,
+                    self.frame_w,
+                    self.frame_h,
+                )
+            } else {
+                None
+            };
+
+            if let Some(dy_tiles) = scroll_dy_tiles {
+                self.apply_scroll_shift(dy_tiles);
+            }
+
+            let deadband = if self.use_legacy_mode() {
+                0
+            } else {
+                DIRTY_DEADBAND_LSB
+            };
+
             let mut dirty_count = 0usize;
             let mut version_rollover = false;
             for ty in 0..self.rows {
+                let row_forced_dirty =
+                    is_row_invalidated_by_scroll(ty, self.frame_h, scroll_dy_tiles);
                 for tx in 0..self.cols {
                     let idx = (ty * self.cols + tx) as usize;
-                    if tile_differs_rgb(
-                        &self.current_rgb,
-                        &self.prev_rgb,
-                        self.frame_w,
-                        self.frame_h,
-                        tx,
-                        ty,
-                    ) {
+                    let differs = row_forced_dirty
+                        || tile_differs_rgb(
+                            &self.current_rgb,
+                            &self.prev_rgb,
+                            self.frame_w,
+                            self.frame_h,
+                            tx,
+                            ty,
+                            deadband,
+                        );
+                    if differs {
                         dirty_count += 1;
                         if let Some(ver) = self.tile_versions.get_mut(idx) {
                             let next_ver = ver.wrapping_add(1);
@@ -329,22 +412,39 @@ impl TileEncoder {
                             }
                             *ver = next_ver;
                         }
+                        copy_tile_rgb(
+                            &self.current_rgb,
+                            &mut self.prev_rgb,
+                            self.frame_w,
+                            self.frame_h,
+                            tx,
+                            ty,
+                        );
+                        let (is_solid, edge_energy) =
+                            analyze_tile_rgb(&self.current_rgb, self.frame_w, self.frame_h, tx, ty);
+                        if let Some(s) = self.tile_is_solid.get_mut(idx) {
+                            *s = is_solid;
+                        }
+                        if let Some(e) = self.tile_edge_energy.get_mut(idx) {
+                            *e = edge_energy;
+                        }
+                        if let Some(t) = self.tile_dirty_at.get_mut(idx) {
+                            *t = Some(now);
+                        }
                     }
                 }
             }
             if version_rollover {
                 self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
+                self.sync_full_prev_and_metrics(now);
             } else {
                 self.supertile_active = dirty_count.saturating_mul(100)
                     > tile_count.saturating_mul(SUPERTILE_DIRTY_PCT);
             }
         } else {
             self.supertile_active = false;
+            self.sync_full_prev_and_metrics(now);
         }
-
-        // Keep prev_rgb in sync with current_rgb without reallocating.
-        self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(&self.current_rgb);
 
         // Bound cache size so stale versions don't accumulate unboundedly.
         if self.encoded_cache.len() > tile_count.saturating_mul(4).max(256) {
@@ -355,7 +455,8 @@ impl TileEncoder {
         }
     }
 
-    /// Generates paced outgoing `TileBatch` packets (`<= 1200 B`) for all active subscribers.
+    /// Generates paced outgoing `ScrollShift` (12 B) and `TileBatch` (`<= 1200 B`) packets
+    /// for all active subscribers.
     pub fn poll_outgoing_packets(
         &mut self,
         speech_active: bool,
@@ -383,14 +484,42 @@ impl TileEncoder {
             sub.tokens_bytes = (sub.tokens_bytes + dt * bytes_per_sec).min(MAX_BUCKET_BURST_BYTES);
             sub.last_refill_at = now;
 
+            // Send queued 12-byte ScrollShift commands FIRST before new tiles.
+            while let Some(&dy) = sub.pending_scrolls.front() {
+                if sub.tokens_bytes < SCROLL_PACKET_LEN as f64 {
+                    break;
+                }
+                let scroll = ScrollShift {
+                    stream_epoch: self.stream_epoch,
+                    dy,
+                    flags: 0,
+                    reserved: 0,
+                };
+                sub.pending_scrolls.pop_front();
+                if let Ok(pkt) = scroll.encode() {
+                    sub.tokens_bytes = (sub.tokens_bytes - pkt.len() as f64).max(0.0);
+                    outgoing.push((sub_id, pkt));
+                }
+            }
+
+            // Do not send TileBatches ahead of an unsent ScrollShift for this subscriber.
+            if self
+                .subscribers
+                .get(&sub_id)
+                .is_some_and(|s| !s.pending_scrolls.is_empty())
+            {
+                continue;
+            }
+
             // Emit packets while enough token budget exists for at least one tile.
+            let min_tile_packet = BATCH_HEADER_LEN + BATCH_ENTRY_HEADER_LEN + SOLID_FILL_BYTES;
             let mut emitted_for_sub = 0usize;
             while emitted_for_sub < 2 {
                 let avail_bytes = self
                     .subscribers
                     .get(&sub_id)
                     .map_or(0, |s| s.tokens_bytes.floor().max(0.0) as usize);
-                if avail_bytes < BATCH_HEADER_LEN + BATCH_ENTRY_HEADER_LEN + 8 {
+                if avail_bytes < min_tile_packet {
                     break;
                 }
                 let budget_limit = avail_bytes.min(MAX_TILE_PACKET_SEND);
@@ -400,6 +529,7 @@ impl TileEncoder {
                 let pkt_len = pkt.len();
                 if let Some(s) = self.subscribers.get_mut(&sub_id) {
                     s.tokens_bytes = (s.tokens_bytes - pkt_len as f64).max(0.0);
+                    s.has_sent_in_epoch = true;
                 }
                 outgoing.push((sub_id, pkt));
                 emitted_for_sub += 1;
@@ -407,6 +537,107 @@ impl TileEncoder {
         }
 
         outgoing
+    }
+
+    fn apply_scroll_shift(&mut self, dy_tiles: i16) {
+        let dy_px = dy_tiles.saturating_mul(TILE_SIZE as i16);
+        let abs_dy = u32::from(dy_px.unsigned_abs());
+        if abs_dy == 0 || abs_dy >= self.frame_h {
+            return;
+        }
+
+        let row_bytes = (self.frame_w as usize).saturating_mul(3);
+        let total_bytes = (self.frame_h as usize).saturating_mul(row_bytes);
+        let shift_bytes = (abs_dy as usize).saturating_mul(row_bytes);
+        if total_bytes <= self.prev_rgb.len() && shift_bytes < total_bytes {
+            if dy_px < 0 {
+                self.prev_rgb.copy_within(shift_bytes..total_bytes, 0);
+            } else {
+                let copy_len = total_bytes.saturating_sub(shift_bytes);
+                self.prev_rgb.copy_within(0..copy_len, shift_bytes);
+            }
+        }
+
+        let shift_tiles = (abs_dy / TILE_SIZE) as usize;
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let valid_y_end = self.frame_h.saturating_sub(abs_dy);
+
+        let tile_count = self.tile_versions.len();
+        let mut new_versions = self.tile_versions.clone();
+        let mut new_solid = vec![false; tile_count];
+        let mut new_energy = vec![0.0f32; tile_count];
+        let mut new_dirty_at = vec![None; tile_count];
+
+        for dst_ty in 0..rows {
+            if let Some(src_ty) =
+                scroll_source_tile_row(dst_ty, rows, self.frame_h, dy_px, shift_tiles, valid_y_end)
+            {
+                let d0 = dst_ty.saturating_mul(cols);
+                let s0 = src_ty.saturating_mul(cols);
+                if d0 + cols <= tile_count && s0 + cols <= tile_count {
+                    new_versions[d0..d0 + cols].copy_from_slice(&self.tile_versions[s0..s0 + cols]);
+                    new_solid[d0..d0 + cols].copy_from_slice(&self.tile_is_solid[s0..s0 + cols]);
+                    new_energy[d0..d0 + cols]
+                        .copy_from_slice(&self.tile_edge_energy[s0..s0 + cols]);
+                    new_dirty_at[d0..d0 + cols].copy_from_slice(&self.tile_dirty_at[s0..s0 + cols]);
+                }
+            }
+        }
+
+        self.tile_versions = new_versions;
+        self.tile_is_solid = new_solid;
+        self.tile_edge_energy = new_energy;
+        self.tile_dirty_at = new_dirty_at;
+        self.encoded_cache.clear();
+
+        for sub in self.subscribers.values_mut() {
+            let mut new_tiles = vec![SubscriberTileState::default(); tile_count];
+            for dst_ty in 0..rows {
+                if let Some(src_ty) = scroll_source_tile_row(
+                    dst_ty,
+                    rows,
+                    self.frame_h,
+                    dy_px,
+                    shift_tiles,
+                    valid_y_end,
+                ) {
+                    let d0 = dst_ty.saturating_mul(cols);
+                    let s0 = src_ty.saturating_mul(cols);
+                    if d0 + cols <= tile_count && s0 + cols <= sub.tiles.len() {
+                        new_tiles[d0..d0 + cols].copy_from_slice(&sub.tiles[s0..s0 + cols]);
+                    }
+                }
+            }
+            sub.tiles = new_tiles;
+            if sub.has_sent_in_epoch {
+                if sub.pending_scrolls.len() >= MAX_PENDING_SCROLLS {
+                    sub.pending_scrolls.pop_front();
+                }
+                sub.pending_scrolls.push_back(dy_px);
+            }
+        }
+    }
+
+    fn sync_full_prev_and_metrics(&mut self, now: Instant) {
+        self.prev_rgb.clear();
+        self.prev_rgb.extend_from_slice(&self.current_rgb);
+        for ty in 0..self.rows {
+            for tx in 0..self.cols {
+                let idx = (ty * self.cols + tx) as usize;
+                let (is_solid, edge_energy) =
+                    analyze_tile_rgb(&self.current_rgb, self.frame_w, self.frame_h, tx, ty);
+                if let Some(s) = self.tile_is_solid.get_mut(idx) {
+                    *s = is_solid;
+                }
+                if let Some(e) = self.tile_edge_energy.get_mut(idx) {
+                    *e = edge_energy;
+                }
+                if let Some(t) = self.tile_dirty_at.get_mut(idx) {
+                    *t = Some(now);
+                }
+            }
+        }
     }
 
     fn build_batch_for_subscriber(
@@ -420,49 +651,99 @@ impl TileEncoder {
             return None;
         }
 
-        let mut entries = Vec::new();
-        let mut batch_bytes = BATCH_HEADER_LEN;
-
         if self.supertile_active {
-            let block_cols = self.cols.div_ceil(2);
-            let block_rows = self.rows.div_ceil(2);
-            let total_blocks = (block_cols * block_rows) as usize;
-            let start = self
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, |s| s.cursor_idx % total_blocks.max(1));
+            return self.build_supertile_batch(sub_id, budget_limit, now);
+        }
 
-            let mut visited = 0usize;
-            let mut cursor = start;
-            while visited < total_blocks && entries.len() < u8::MAX as usize {
-                let b_idx = cursor % total_blocks;
-                cursor = (cursor + 1) % total_blocks;
-                visited += 1;
+        if self.use_legacy_mode() {
+            return self.build_legacy_scale1_batch(sub_id, budget_limit, now);
+        }
 
-                let bx = (b_idx as u32 % block_cols) * 2;
-                let by = (b_idx as u32 / block_cols) * 2;
-                let anchor_idx = (by * self.cols + bx) as u16;
+        self.build_prioritized_zstd_batch(sub_id, budget_limit, now)
+    }
 
-                let Some(max_ver) = self.supertile_needed_ver(sub_id, bx, by, now) else {
-                    continue;
-                };
+    fn build_supertile_batch(
+        &mut self,
+        sub_id: Uuid,
+        budget_limit: usize,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let block_cols = self.cols.div_ceil(2);
+        let block_rows = self.rows.div_ceil(2);
+        let total_blocks = (block_cols * block_rows) as usize;
+        let start = self
+            .subscribers
+            .get(&sub_id)
+            .map_or(0, |s| s.cursor_idx % total_blocks.max(1));
 
-                let Ok(encoded) = self.get_or_encode_tile(anchor_idx, max_ver, 2) else {
-                    continue;
-                };
-                let entry_size = BATCH_ENTRY_HEADER_LEN + encoded.payload.len();
-                if batch_bytes + entry_size > budget_limit {
-                    if entries.is_empty() {
-                        // Not enough tokens yet for this tile; wait for next refill.
-                        return None;
-                    }
-                    break;
+        let mut entries = Vec::new();
+        let mut raw_body = Vec::new();
+        let mut last_compressed: Option<Vec<u8>> = None;
+        let use_zstd = !self.use_legacy_mode();
+
+        let mut visited = 0usize;
+        let mut cursor = start;
+        while visited < total_blocks && entries.len() < u8::MAX as usize {
+            let b_idx = cursor % total_blocks;
+            cursor = (cursor + 1) % total_blocks;
+            visited += 1;
+
+            let bx = (b_idx as u32 % block_cols) * 2;
+            let by = (b_idx as u32 / block_cols) * 2;
+            let anchor_idx = (by * self.cols + bx) as u16;
+
+            let Some(max_ver) = self.supertile_needed_ver(sub_id, bx, by, now) else {
+                continue;
+            };
+
+            let Ok(encoded) = self.get_or_encode_tile(anchor_idx, max_ver, 2) else {
+                continue;
+            };
+            let candidate = TileEntry {
+                tile_idx: anchor_idx,
+                tile_ver: max_ver,
+                codec: encoded.codec,
+                scale: 2,
+                payload: encoded.payload,
+            };
+
+            let fits = try_append_to_batch_body(
+                &mut raw_body,
+                &candidate,
+                budget_limit,
+                use_zstd,
+                &mut last_compressed,
+            );
+            if !fits {
+                if entries.is_empty() {
+                    return None;
                 }
+                break;
+            }
 
-                // Synchronize covered child tile versions to max_ver only after the
-                // supertile is guaranteed to be emitted into this batch, so refinement
-                // at scale=1 uses the exact same tile_ver as the supertile ACK without
-                // mutating state on budget rejection.
+            // Synchronize covered child tile versions to max_ver only after the
+            // supertile is guaranteed to be emitted into this batch.
+            for dy in 0..2 {
+                let cy = by + dy;
+                if cy >= self.rows {
+                    continue;
+                }
+                for dx in 0..2 {
+                    let cx = bx + dx;
+                    if cx >= self.cols {
+                        continue;
+                    }
+                    let cidx = (cy * self.cols + cx) as usize;
+                    if let Some(v) = self.tile_versions.get_mut(cidx) {
+                        *v = max_ver;
+                    }
+                }
+            }
+
+            entries.push(candidate);
+
+            if let Some(sub) = self.subscribers.get_mut(&sub_id) {
+                sub.cursor_idx = cursor;
                 for dy in 0..2 {
                     let cy = by + dy;
                     if cy >= self.rows {
@@ -474,109 +755,79 @@ impl TileEncoder {
                             continue;
                         }
                         let cidx = (cy * self.cols + cx) as usize;
-                        if let Some(v) = self.tile_versions.get_mut(cidx) {
-                            *v = max_ver;
+                        if let Some(st) = sub.tiles.get_mut(cidx) {
+                            st.last_sent_ver = max_ver;
+                            st.last_sent_scale = 2;
+                            st.last_sent_at = Some(now);
                         }
                     }
+                }
+            }
+        }
+
+        self.finalize_batch_wire(
+            entries.len(),
+            &raw_body,
+            last_compressed,
+            budget_limit,
+            use_zstd,
+        )
+    }
+
+    fn build_legacy_scale1_batch(
+        &mut self,
+        sub_id: Uuid,
+        budget_limit: usize,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let tile_count = self.tile_versions.len();
+        let start = self
+            .subscribers
+            .get(&sub_id)
+            .map_or(0, |s| s.cursor_idx % tile_count);
+
+        let mut entries = Vec::new();
+        let mut batch_bytes = BATCH_HEADER_LEN;
+
+        for pass in 0..2 {
+            let mut visited = 0usize;
+            let mut cursor = start;
+            while visited < tile_count && entries.len() < u8::MAX as usize {
+                let idx = cursor % tile_count;
+                cursor = (cursor + 1) % tile_count;
+                visited += 1;
+
+                let cur_ver = self.tile_versions[idx];
+                if !self.tile_needs_send_scale1(sub_id, idx, cur_ver, pass, now) {
+                    continue;
+                }
+
+                let Ok(encoded) = self.get_or_encode_tile(idx as u16, cur_ver, 1) else {
+                    continue;
+                };
+                let entry_size = BATCH_ENTRY_HEADER_LEN + encoded.payload.len();
+                if batch_bytes + entry_size > budget_limit {
+                    if entries.is_empty() {
+                        return None;
+                    }
+                    break;
                 }
 
                 batch_bytes += entry_size;
                 entries.push(TileEntry {
-                    tile_idx: anchor_idx,
-                    tile_ver: max_ver,
+                    tile_idx: idx as u16,
+                    tile_ver: cur_ver,
                     codec: encoded.codec,
-                    scale: 2,
+                    scale: 1,
                     payload: encoded.payload,
                 });
 
                 if let Some(sub) = self.subscribers.get_mut(&sub_id) {
                     sub.cursor_idx = cursor;
-                    for dy in 0..2 {
-                        let cy = by + dy;
-                        if cy >= self.rows {
-                            continue;
-                        }
-                        for dx in 0..2 {
-                            let cx = bx + dx;
-                            if cx >= self.cols {
-                                continue;
-                            }
-                            let cidx = (cy * self.cols + cx) as usize;
-                            if let Some(st) = sub.tiles.get_mut(cidx) {
-                                st.last_sent_ver = max_ver;
-                                st.last_sent_scale = 2;
-                                st.last_sent_at = Some(now);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let start = self
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, |s| s.cursor_idx % tile_count);
-
-            // Two passes: pass 0 = completely unacked/outdated tiles; pass 1 = coarse tiles needing full-res refinement.
-            for pass in 0..2 {
-                let mut visited = 0usize;
-                let mut cursor = start;
-                while visited < tile_count && entries.len() < u8::MAX as usize {
-                    let idx = cursor % tile_count;
-                    cursor = (cursor + 1) % tile_count;
-                    visited += 1;
-
-                    let cur_ver = self.tile_versions[idx];
-                    let needs_send = {
-                        let sub = self.subscribers.get(&sub_id)?;
-                        let st = sub.tiles[idx];
-                        let is_outdated = !st.has_acked || seq_gt(cur_ver, st.acked_ver);
-                        let needs_refine = st.has_acked && !st.acked_full_res;
-
-                        let matches_pass = if pass == 0 { is_outdated } else { needs_refine };
-                        if !matches_pass {
-                            false
-                        } else {
-                            let recently_sent_full = st.last_sent_scale == 1
-                                && st.last_sent_ver == cur_ver
-                                && st.last_sent_at.is_some_and(|t| {
-                                    now.saturating_duration_since(t) < RETRANSMIT_COOLDOWN
-                                });
-                            !recently_sent_full
-                        }
-                    };
-
-                    if !needs_send {
-                        continue;
-                    }
-
-                    let Ok(encoded) = self.get_or_encode_tile(idx as u16, cur_ver, 1) else {
-                        continue;
-                    };
-                    let entry_size = BATCH_ENTRY_HEADER_LEN + encoded.payload.len();
-                    if batch_bytes + entry_size > budget_limit {
-                        if entries.is_empty() {
-                            return None;
-                        }
-                        break;
-                    }
-
-                    batch_bytes += entry_size;
-                    entries.push(TileEntry {
-                        tile_idx: idx as u16,
-                        tile_ver: cur_ver,
-                        codec: encoded.codec,
-                        scale: 1,
-                        payload: encoded.payload,
-                    });
-
-                    if let Some(sub) = self.subscribers.get_mut(&sub_id) {
-                        sub.cursor_idx = cursor;
-                        if let Some(st) = sub.tiles.get_mut(idx) {
-                            st.last_sent_ver = cur_ver;
-                            st.last_sent_scale = 1;
-                            st.last_sent_at = Some(now);
-                        }
+                    if let Some(st) = sub.tiles.get_mut(idx) {
+                        st.last_sent_ver = cur_ver;
+                        st.last_sent_scale = 1;
+                        st.last_sent_at = Some(now);
                     }
                 }
             }
@@ -595,6 +846,196 @@ impl TileEncoder {
             entries,
         };
         batch.encode().ok()
+    }
+
+    /// Priority-ordered batch builder with batch-level zstd compression:
+    /// 1. `SolidFill` tiles first (3 B each, hundreds pack into a single zstd batch so the
+    ///    screen background appears in <0.2s instead of black).
+    /// 2. Textured/UI tiles sorted by `edge_energy * center_weight + age_bonus`.
+    fn build_prioritized_zstd_batch(
+        &mut self,
+        sub_id: Uuid,
+        budget_limit: usize,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let tile_count = self.tile_versions.len();
+        let mut ordered_candidates: Vec<usize> = Vec::new();
+
+        for pass in 0..2 {
+            let mut solid = Vec::new();
+            let mut textured: Vec<(usize, f32)> = Vec::new();
+
+            for idx in 0..tile_count {
+                let cur_ver = self.tile_versions[idx];
+                if !self.tile_needs_send_scale1(sub_id, idx, cur_ver, pass, now) {
+                    continue;
+                }
+                if self.tile_is_solid.get(idx).copied().unwrap_or(false) {
+                    solid.push(idx);
+                } else {
+                    let tx = (idx as u32) % self.cols;
+                    let ty = (idx as u32) / self.cols;
+                    let energy = self.tile_edge_energy.get(idx).copied().unwrap_or(0.0);
+                    let cw = center_weight(tx, ty, self.cols, self.rows);
+                    let age_secs = self
+                        .tile_dirty_at
+                        .get(idx)
+                        .and_then(|t| *t)
+                        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+                    let priority = energy * cw + age_secs * AGE_BONUS_PER_SEC;
+                    textured.push((idx, priority));
+                }
+            }
+
+            textured.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ordered_candidates.extend(solid);
+            ordered_candidates.extend(textured.into_iter().map(|(idx, _)| idx));
+        }
+
+        if ordered_candidates.is_empty() {
+            return None;
+        }
+
+        let mut entries = Vec::new();
+        let mut raw_body = Vec::new();
+        let mut last_compressed: Option<Vec<u8>> = None;
+        let mut consecutive_misses = 0usize;
+
+        for idx in ordered_candidates {
+            if entries.len() >= u8::MAX as usize {
+                break;
+            }
+            let cur_ver = self.tile_versions[idx];
+            let Ok(encoded) = self.get_or_encode_tile(idx as u16, cur_ver, 1) else {
+                continue;
+            };
+            let candidate = TileEntry {
+                tile_idx: idx as u16,
+                tile_ver: cur_ver,
+                codec: encoded.codec,
+                scale: 1,
+                payload: encoded.payload,
+            };
+
+            let fits = try_append_to_batch_body(
+                &mut raw_body,
+                &candidate,
+                budget_limit,
+                true,
+                &mut last_compressed,
+            );
+            if !fits {
+                if entries.is_empty() {
+                    return None;
+                }
+                consecutive_misses += 1;
+                let current_wire = last_compressed
+                    .as_ref()
+                    .map_or(raw_body.len(), Vec::len)
+                    .saturating_add(BATCH_HEADER_LEN);
+                if consecutive_misses >= 2 || budget_limit.saturating_sub(current_wire) < 48 {
+                    break;
+                }
+                continue;
+            }
+
+            consecutive_misses = 0;
+            entries.push(candidate);
+            if let Some(sub) = self.subscribers.get_mut(&sub_id)
+                && let Some(st) = sub.tiles.get_mut(idx)
+            {
+                st.last_sent_ver = cur_ver;
+                st.last_sent_scale = 1;
+                st.last_sent_at = Some(now);
+            }
+        }
+
+        self.finalize_batch_wire(
+            entries.len(),
+            &raw_body,
+            last_compressed,
+            budget_limit,
+            true,
+        )
+    }
+
+    fn finalize_batch_wire(
+        &self,
+        entry_count: usize,
+        raw_body: &[u8],
+        last_compressed: Option<Vec<u8>>,
+        budget_limit: usize,
+        use_zstd: bool,
+    ) -> Option<Vec<u8>> {
+        if entry_count == 0 || entry_count > u8::MAX as usize {
+            return None;
+        }
+
+        if use_zstd {
+            let compressed = last_compressed.or_else(|| zstd::bulk::compress(raw_body, 3).ok());
+            if let Some(comp) = compressed
+                && comp.len() < raw_body.len()
+                && BATCH_HEADER_LEN + comp.len() <= budget_limit
+            {
+                let mut out = Vec::with_capacity(BATCH_HEADER_LEN + comp.len());
+                write_batch_header(
+                    &mut out,
+                    self.stream_epoch,
+                    self.frame_w as u16,
+                    self.frame_h as u16,
+                    TILE_SIZE as u8,
+                    BATCH_FLAG_ZSTD_BODY,
+                    entry_count as u8,
+                );
+                out.extend_from_slice(&comp);
+                return Some(out);
+            }
+        }
+
+        if BATCH_HEADER_LEN + raw_body.len() <= budget_limit {
+            let mut out = Vec::with_capacity(BATCH_HEADER_LEN + raw_body.len());
+            write_batch_header(
+                &mut out,
+                self.stream_epoch,
+                self.frame_w as u16,
+                self.frame_h as u16,
+                TILE_SIZE as u8,
+                0,
+                entry_count as u8,
+            );
+            out.extend_from_slice(raw_body);
+            return Some(out);
+        }
+
+        None
+    }
+
+    fn tile_needs_send_scale1(
+        &self,
+        sub_id: Uuid,
+        idx: usize,
+        cur_ver: u16,
+        pass: usize,
+        now: Instant,
+    ) -> bool {
+        let Some(sub) = self.subscribers.get(&sub_id) else {
+            return false;
+        };
+        let Some(st) = sub.tiles.get(idx) else {
+            return false;
+        };
+        let is_outdated = !st.has_acked || seq_gt(cur_ver, st.acked_ver);
+        let needs_refine = st.has_acked && !st.acked_full_res;
+        let matches_pass = if pass == 0 { is_outdated } else { needs_refine };
+        if !matches_pass {
+            return false;
+        }
+        let recently_sent_full = st.last_sent_scale == 1
+            && st.last_sent_ver == cur_ver
+            && st
+                .last_sent_at
+                .is_some_and(|t| now.saturating_duration_since(t) < RETRANSMIT_COOLDOWN);
+        !recently_sent_full
     }
 
     fn supertile_needed_ver(&self, sub_id: Uuid, bx: u32, by: u32, now: Instant) -> Option<u16> {
@@ -675,7 +1116,14 @@ impl TileEncoder {
             );
         }
 
-        let encoded = encode_best_tile(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY)?;
+        #[cfg(test)]
+        let encoded = if self.legacy_codecs_only {
+            encode_best_tile_legacy(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY)?
+        } else {
+            encode_best_tile(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY, scale)?
+        };
+        #[cfg(not(test))]
+        let encoded = encode_best_tile(&self.scratch_tile_rgb, DEFAULT_VP8_QUALITY, scale)?;
         self.encoded_cache.insert(key, encoded.clone());
         Ok(encoded)
     }
@@ -729,6 +1177,12 @@ impl TileEncoder {
         self.rows = target_rows;
         self.tile_versions.clear();
         self.tile_versions.resize(tile_count, 1);
+        self.tile_is_solid.clear();
+        self.tile_is_solid.resize(tile_count, false);
+        self.tile_edge_energy.clear();
+        self.tile_edge_energy.resize(tile_count, 0.0);
+        self.tile_dirty_at.clear();
+        self.tile_dirty_at.resize(tile_count, None);
         self.prev_rgb.clear();
         self.encoded_cache.clear();
         self.supertile_active = false;
@@ -736,6 +1190,8 @@ impl TileEncoder {
             sub.tiles.clear();
             sub.tiles.resize(tile_count, SubscriberTileState::default());
             sub.cursor_idx = 0;
+            sub.has_sent_in_epoch = false;
+            sub.pending_scrolls.clear();
         }
     }
 
@@ -747,249 +1203,50 @@ impl TileEncoder {
         self.current_rgb = Vec::new();
         self.prev_rgb = Vec::new();
         self.tile_versions = Vec::new();
+        self.tile_is_solid = Vec::new();
+        self.tile_edge_energy = Vec::new();
+        self.tile_dirty_at = Vec::new();
         self.supertile_active = false;
         self.encoded_cache = HashMap::new();
         self.scratch_tile_rgb = Vec::new();
     }
 }
 
-/// Encodes a `32x32` RGB8 tile with both `ZstdRgb` and lossy `Vp8Tile`, selecting the smaller payload.
-fn encode_best_tile(rgb: &[u8], quality: u8) -> Result<EncodedTile, TileCodecError> {
-    let zstd_payload = zstd::bulk::compress(rgb, 3).ok();
-    let vp8_payload = encode_vp8_tile_raw(rgb, quality).ok();
-
-    let best = match (zstd_payload, vp8_payload) {
-        (Some(z), Some(v)) => {
-            if z.len() <= v.len() {
-                EncodedTile {
-                    codec: TileCodecKind::ZstdRgb,
-                    payload: z,
-                }
-            } else {
-                EncodedTile {
-                    codec: TileCodecKind::Vp8Tile,
-                    payload: v,
-                }
-            }
-        }
-        (Some(z), None) => EncodedTile {
-            codec: TileCodecKind::ZstdRgb,
-            payload: z,
-        },
-        (None, Some(v)) => EncodedTile {
-            codec: TileCodecKind::Vp8Tile,
-            payload: v,
-        },
-        (None, None) => return Err(TileCodecError::EncodeFailed),
-    };
-
-    if best.payload.len() <= MAX_SINGLE_TILE_PAYLOAD {
-        return Ok(best);
-    }
-
-    // Defensive fallback for pathological noise tiles: lower VP8 quality until it fits MTU.
-    for fallback_q in [25u8, 10, 1] {
-        if let Ok(v) = encode_vp8_tile_raw(rgb, fallback_q)
-            && v.len() <= MAX_SINGLE_TILE_PAYLOAD
-        {
-            return Ok(EncodedTile {
-                codec: TileCodecKind::Vp8Tile,
-                payload: v,
-            });
-        }
-    }
-
-    Err(TileCodecError::PacketTooLarge)
-}
-
-/// Encodes a `32x32` RGB8 block via `image_webp::WebPEncoder` (`ColorType::Rgb8`, `use_lossy: true`)
-/// and strips the 20-byte RIFF/WebP header + optional trailing RIFF padding byte.
-pub(crate) fn encode_vp8_tile_raw(rgb: &[u8], quality: u8) -> Result<Vec<u8>, TileCodecError> {
-    if rgb.len() != TILE_RGB_BYTES {
-        return Err(TileCodecError::InvalidPayload);
-    }
-    let mut buf = Vec::with_capacity(512);
-    let mut enc = WebPEncoder::new(&mut buf);
-    let mut params = EncoderParams::default();
-    params.use_lossy = true;
-    // Clamp <= 100 because image-webp 0.2.5 panics on lossy_quality > 100.
-    params.lossy_quality = quality.min(100);
-    enc.set_params(params);
-    enc.encode(rgb, TILE_SIZE, TILE_SIZE, ColorType::Rgb8)
-        .map_err(|_| TileCodecError::EncodeFailed)?;
-
-    if buf.len() <= 20 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WEBP" || &buf[12..16] != b"VP8 "
-    {
-        return Err(TileCodecError::EncodeFailed);
-    }
-    let vp8_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
-    let vp8_end = 20usize
-        .checked_add(vp8_len)
-        .ok_or(TileCodecError::EncodeFailed)?;
-    if vp8_len == 0 || vp8_end > buf.len() {
-        return Err(TileCodecError::EncodeFailed);
-    }
-    Ok(buf[20..vp8_end].to_vec())
-}
-
-fn downscale_rgba_to_rgb(
-    src_rgba: &[u8],
-    sw: u32,
-    sh: u32,
-    dw: u32,
-    dh: u32,
-    dst_rgb: &mut Vec<u8>,
-) {
-    let needed = (dw as usize).saturating_mul(dh as usize).saturating_mul(3);
-    dst_rgb.resize(needed, 0);
-
-    if sw == dw && sh == dh {
-        for (dst_px, src_px) in dst_rgb
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(src_rgba.as_chunks::<4>().0.iter())
-        {
-            dst_px[0] = src_px[0];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[2];
-        }
-        return;
-    }
-
-    let sw_usize = sw as usize;
-    let dw_usize = dw as usize;
-    for dy in 0..dh {
-        let sy0 = ((u64::from(dy) * u64::from(sh)) / u64::from(dh)) as u32;
-        let sy1 = (((u64::from(dy + 1) * u64::from(sh)) / u64::from(dh)) as u32)
-            .max(sy0 + 1)
-            .min(sh);
-        for dx in 0..dw {
-            let sx0 = ((u64::from(dx) * u64::from(sw)) / u64::from(dw)) as u32;
-            let sx1 = (((u64::from(dx + 1) * u64::from(sw)) / u64::from(dw)) as u32)
-                .max(sx0 + 1)
-                .min(sw);
-            let mut r_sum = 0u64;
-            let mut g_sum = 0u64;
-            let mut b_sum = 0u64;
-            let mut count = 0u64;
-            for sy in sy0..sy1 {
-                let row_off = (sy as usize) * sw_usize;
-                for sx in sx0..sx1 {
-                    let base = (row_off + sx as usize) * 4;
-                    if base + 2 < src_rgba.len() {
-                        r_sum += u64::from(src_rgba[base]);
-                        g_sum += u64::from(src_rgba[base + 1]);
-                        b_sum += u64::from(src_rgba[base + 2]);
-                        count += 1;
-                    }
-                }
-            }
-            let out_base = ((dy as usize) * dw_usize + dx as usize) * 3;
-            if count > 0 && out_base + 2 < dst_rgb.len() {
-                dst_rgb[out_base] = (r_sum / count) as u8;
-                dst_rgb[out_base + 1] = (g_sum / count) as u8;
-                dst_rgb[out_base + 2] = (b_sum / count) as u8;
-            }
-        }
-    }
-}
-
-fn tile_differs_rgb(
-    cur_rgb: &[u8],
-    prev_rgb: &[u8],
-    frame_w: u32,
-    frame_h: u32,
-    tx: u32,
-    ty: u32,
+/// Tentatively appends `entry` to `raw_body`, checking whether the resulting batch fits within
+/// `budget_limit` either uncompressed or compressed as one zstd frame (`BATCH_FLAG_ZSTD_BODY`).
+fn try_append_to_batch_body(
+    raw_body: &mut Vec<u8>,
+    entry: &TileEntry,
+    budget_limit: usize,
+    use_zstd: bool,
+    last_compressed: &mut Option<Vec<u8>>,
 ) -> bool {
-    let x0 = tx * TILE_SIZE;
-    let y0 = ty * TILE_SIZE;
-    let cw = frame_w.saturating_sub(x0).min(TILE_SIZE) as usize;
-    let ch = frame_h.saturating_sub(y0).min(TILE_SIZE) as usize;
-    let stride = (frame_w as usize) * 3;
-    let row_bytes = cw * 3;
-
-    for row in 0..ch {
-        let start = (y0 as usize + row) * stride + (x0 as usize) * 3;
-        let end = start + row_bytes;
-        if end <= cur_rgb.len()
-            && end <= prev_rgb.len()
-            && cur_rgb[start..end] != prev_rgb[start..end]
-        {
-            return true;
-        }
+    let entry_len = BATCH_ENTRY_HEADER_LEN + entry.payload.len();
+    let max_raw = if use_zstd {
+        MAX_BATCH_DECOMPRESSED_BYTES
+    } else {
+        budget_limit.saturating_sub(BATCH_HEADER_LEN)
+    };
+    if raw_body.len().saturating_add(entry_len) > max_raw {
+        return false;
     }
+
+    let prev_len = raw_body.len();
+    append_batch_entry(raw_body, entry);
+
+    if BATCH_HEADER_LEN + raw_body.len() <= budget_limit {
+        *last_compressed = None;
+        return true;
+    }
+
+    if use_zstd
+        && let Ok(comp) = zstd::bulk::compress(raw_body, 3)
+        && BATCH_HEADER_LEN + comp.len() <= budget_limit
+    {
+        *last_compressed = Some(comp);
+        return true;
+    }
+
+    raw_body.truncate(prev_len);
     false
-}
-
-/// Extracts a `32x32` RGB8 tile, clamping edge coordinates to the last valid frame pixel.
-fn extract_tile_rgb_32x32(
-    frame_rgb: &[u8],
-    frame_w: u32,
-    frame_h: u32,
-    x0: u32,
-    y0: u32,
-    out: &mut [u8],
-) {
-    let max_x = frame_w.saturating_sub(1);
-    let max_y = frame_h.saturating_sub(1);
-    let stride = (frame_w as usize) * 3;
-
-    for dy in 0..TILE_SIZE {
-        let sy = (y0 + dy).min(max_y) as usize;
-        let src_row = sy * stride;
-        let dst_row = (dy as usize) * (TILE_SIZE as usize) * 3;
-        for dx in 0..TILE_SIZE {
-            let sx = (x0 + dx).min(max_x) as usize;
-            let s_off = src_row + sx * 3;
-            let d_off = dst_row + (dx as usize) * 3;
-            if s_off + 2 < frame_rgb.len() && d_off + 2 < out.len() {
-                out[d_off] = frame_rgb[s_off];
-                out[d_off + 1] = frame_rgb[s_off + 1];
-                out[d_off + 2] = frame_rgb[s_off + 2];
-            }
-        }
-    }
-}
-
-/// Extracts a `64x64` region downscaled 2x2 into a `32x32` RGB8 block.
-fn extract_supertile_rgb_64x64_to_32x32(
-    frame_rgb: &[u8],
-    frame_w: u32,
-    frame_h: u32,
-    x0: u32,
-    y0: u32,
-    out: &mut [u8],
-) {
-    let max_x = frame_w.saturating_sub(1);
-    let max_y = frame_h.saturating_sub(1);
-    let stride = (frame_w as usize) * 3;
-
-    for dy in 0..TILE_SIZE {
-        let sy0 = (y0 + dy * 2).min(max_y) as usize;
-        let sy1 = (y0 + dy * 2 + 1).min(max_y) as usize;
-        let dst_row = (dy as usize) * (TILE_SIZE as usize) * 3;
-        for dx in 0..TILE_SIZE {
-            let sx0 = (x0 + dx * 2).min(max_x) as usize;
-            let sx1 = (x0 + dx * 2 + 1).min(max_x) as usize;
-            let mut r = 0u32;
-            let mut g = 0u32;
-            let mut b = 0u32;
-            for (sy, sx) in [(sy0, sx0), (sy0, sx1), (sy1, sx0), (sy1, sx1)] {
-                let off = sy * stride + sx * 3;
-                if off + 2 < frame_rgb.len() {
-                    r += u32::from(frame_rgb[off]);
-                    g += u32::from(frame_rgb[off + 1]);
-                    b += u32::from(frame_rgb[off + 2]);
-                }
-            }
-            let d_off = dst_row + (dx as usize) * 3;
-            if d_off + 2 < out.len() {
-                out[d_off] = ((r + 2) / 4) as u8;
-                out[d_off + 1] = ((g + 2) / 4) as u8;
-                out[d_off + 2] = ((b + 2) / 4) as u8;
-            }
-        }
-    }
 }

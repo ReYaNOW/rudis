@@ -33,3 +33,25 @@
 7. **На Desktop полноэкранный просмотр фото (`image_viewer_attachment`) не закрывается при программном `SelectChat`** (`crates/rudis-ui/src/chat_feed.rs:730-775`)
    - **Поведение сейчас:** переключение чата из уведомления или при кике/удалении чата оставляет открытым lightbox картинки из предыдущего чата.
    - **Вопрос:** всегда закрывать lightbox при смене `selected_chat_id`, или сохранять, пока пользователь сам не закроет его?
+
+## Android JNI/Kotlin и macOS (Волна 3 `evo-tests`)
+
+8. **Android: при `Disconnected` не сбрасываются `active_tile_sub` / `tile_decoder` / `published_tracks`** (`crates/rudis-android/src/media_lowbw.rs:506-528`, `crates/rudis-android/src/lib.rs:398`)
+   - **Поведение сейчас:** последний декодированный тайл остаётся на экране, а `poll_tile_ack_keepalive` шлёт `publishData` каждые 3с в офлайне (логируя ворнинги), зато после `Reconnected` поток тайлов продолжает обновляться без повторного `WantTiles`.
+   - **Вопрос:** паузить keepalive-отправку на время `Disconnected` (сохраняя последний кадр), или сбрасывать подписку полностью?
+
+9. **Android: `join_room` вызывает JNI `joinRoom` напрямую на Tokio worker-потоке** (`crates/rudis-android/src/media.rs:1148-1154`, `android/app/src/main/java/dev/rudis/app/LiveKitBridge.kt:408-413`)
+   - **Поведение сейчас:** при оставшейся предыдущей комнате `cleanupRoomResources` может заблокировать `runBlocking` до 2.5с прямо на Tokio worker-потоке (без `spawn_blocking`).
+   - **Вопрос:** выносить ли JNI `joinRoom` в `spawn_blocking` (или сделать очистку полностью асинхронной в Kotlin) для гарантии неблокирующего Tokio?
+
+10. **macOS: `list_audio_app_sources()` фильтрует по `win.isOnScreen()`** (`crates/rudis-rtc/src/screen_capture/macos.rs:647,685-698`)
+    - **Поведение сейчас:** свёрнутые приложения или приложения на другом macOS Space (например, Spotify/браузер) не попадают в список аудиоисточников, хотя присутствуют в `content.applications()`.
+    - **Вопрос:** строить список аудиоисточников из `content.applications()` (включая свёрнутые/фоновые приложения) или оставить только видимые окна на текущем Space?
+
+11. **macOS: закрытие/сворачивание расшаренного окна без `didStopWithError:`** (`crates/rudis-rtc/src/screen_capture/macos.rs:956-984`)
+    - **Поведение сейчас:** завершение окна обрабатывается только через `stream:didStopWithError:`, но на части версий macOS ScreenCaptureKit при сворачивании окна просто перестаёт слать `SCFrameStatusComplete` без ошибки, замораживая последний кадр.
+    - **Вопрос:** считать заморозку допустимой (пользователь просто свернул окно) или показывать плашку «Окно свёрнуто» / проверять наличие окна по таймеру?
+
+12. **macOS: Input Monitoring после выдачи права в рантайме до перезапуска** (`crates/rudis-platform/src/hotkeys/macos.rs:672-716,772-779`)
+    - **Поведение сейчас:** если пользователь выдал Input Monitoring в рантайме (`CGPreflightListenEventAccess() == true`), но macOS всё равно требует перезапуска приложения для `CGEventTapCreate`, статус перезаписывается с `PermissionRequired` на `Unavailable`.
+    - **Вопрос:** оставлять `PermissionRequired` (или ввести статус «требуется перезапуск после выдачи прав»), чтобы пользователь понимал, почему глобальные хоткеи ещё не работают?

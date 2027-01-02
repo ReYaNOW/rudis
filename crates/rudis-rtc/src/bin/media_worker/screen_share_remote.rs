@@ -48,7 +48,7 @@ const REMOTE_SHM_MAX_HEIGHT: u32 = 1080;
 const REMOTE_FPS_EMIT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_SCREEN_SOURCE_LABEL_CHARS: usize = 160;
 const SCREEN_AUDIO_MAX_BITRATE_NORMAL: u64 = 96_000;
-const SCREEN_AUDIO_MAX_BITRATE_SURVIVAL: u64 = 24_000;
+const SCREEN_AUDIO_MAX_BITRATE_SURVIVAL: u64 = 16_000;
 
 #[must_use]
 pub(super) const fn screen_fps_value(fps: ScreenFrameRate) -> u32 {
@@ -127,14 +127,14 @@ pub(super) fn build_screen_video_publish_options(
 pub(super) fn build_screen_audio_publish_options(
     mode: EffectiveNetworkMode,
 ) -> TrackPublishOptions {
-    let (max_bitrate, dtx) = match mode {
-        EffectiveNetworkMode::Normal => (SCREEN_AUDIO_MAX_BITRATE_NORMAL, false),
-        EffectiveNetworkMode::Survival => (SCREEN_AUDIO_MAX_BITRATE_SURVIVAL, true),
+    let (max_bitrate, dtx, red) = match mode {
+        EffectiveNetworkMode::Normal => (SCREEN_AUDIO_MAX_BITRATE_NORMAL, false, true),
+        EffectiveNetworkMode::Survival => (SCREEN_AUDIO_MAX_BITRATE_SURVIVAL, true, false),
     };
     TrackPublishOptions {
         source: TrackSource::ScreenshareAudio,
         dtx,
-        red: true,
+        red,
         audio_encoding: Some(AudioEncoding { max_bitrate }),
         ..Default::default()
     }

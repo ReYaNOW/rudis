@@ -9,15 +9,21 @@
 //!   `stream_epoch`.
 //! - Speech-adaptive token-bucket pacer (`38-45 kbps` during speech, `55-65 kbps` during silence).
 
+mod codecs;
 pub mod decoder;
 pub mod encoder;
+mod frame_ops;
 pub mod protocol;
+#[cfg(test)]
+mod tests;
 
 pub use decoder::{DecodedCanvasView, TileDecoder};
 pub use encoder::{SpeechBudgetState, TileEncoder, TileSubscriberParams};
 pub use protocol::{
-    MAX_TILE_DECOMPRESSED_BYTES, PACKET_TYPE_ACK, PACKET_TYPE_BATCH, TILE_MAGIC, TileAck,
-    TileAckEntry, TileBatch, TileCodecError, TileCodecKind, TileEntry, seq_ge, seq_gt, seq_lt,
+    BATCH_FLAG_ZSTD_BODY, MAX_BATCH_DECOMPRESSED_BYTES, MAX_TILE_DECOMPRESSED_BYTES,
+    PACKET_TYPE_ACK, PACKET_TYPE_BATCH, PACKET_TYPE_SCROLL, SCROLL_PACKET_LEN, ScrollShift,
+    TILE_MAGIC, TileAck, TileAckEntry, TileBatch, TileCodecError, TileCodecKind, TileEntry, seq_ge,
+    seq_gt, seq_lt,
 };
 
 /// Tile edge length in pixels.
