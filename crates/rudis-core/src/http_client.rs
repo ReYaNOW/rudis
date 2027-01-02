@@ -1044,6 +1044,9 @@ impl HttpClient {
         if let Some(total) = expected_total
             && written_bytes != total
         {
+            if written_bytes > total {
+                let _ = part_storage.delete_part(spec.part_key);
+            }
             return Err(HttpError::Transport(format!(
                 "incomplete download: received {written_bytes} of {total} bytes"
             )));
@@ -1053,6 +1056,7 @@ impl HttpClient {
         if let Some(expected) = spec.expected_sha256 {
             let expected_clean = expected.trim().trim_matches('"');
             if !actual_sha256.eq_ignore_ascii_case(expected_clean) {
+                let _ = part_storage.delete_part(spec.part_key);
                 return Err(HttpError::Transport(format!(
                     "attachment sha256 mismatch: expected {expected_clean}, got {actual_sha256}"
                 )));
@@ -2652,6 +2656,97 @@ mod tests {
             .expect_err("sha256 mismatch must fail");
         assert!(matches!(err, HttpError::Transport(ref m) if m.contains("sha256 mismatch")));
         assert_eq!(storage.read_committed("cache/bad-sha.bin"), None);
+    }
+
+    #[tokio::test]
+    async fn http_client_range_download_deletes_corrupt_part_on_sha256_mismatch_and_retries() {
+        use crate::traits::MemoryPartFileStorage;
+        use axum::http::{HeaderMap, HeaderValue, header};
+        use axum::response::IntoResponse;
+
+        let att_id = Uuid::new_v4();
+        let payload: Vec<u8> = (0u8..96u8).collect();
+        let sha_hex = {
+            let mut h = Sha256::new();
+            h.update(&payload);
+            encode_hex_lower(&h.finalize())
+        };
+        let payload_srv = payload.clone();
+        let etag_srv = format!("\"{sha_hex}\"");
+
+        let app = Router::new().route(
+            &format!("/api/v1/attachments/{att_id}"),
+            get(move |headers: HeaderMap| {
+                let data = payload_srv.clone();
+                let etag = etag_srv.clone();
+                async move {
+                    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        let start: usize = range
+                            .strip_prefix("bytes=")
+                            .and_then(|s| s.strip_suffix('-'))
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        if start >= data.len() {
+                            let cr = format!("bytes */{}", data.len());
+                            return (
+                                StatusCode::RANGE_NOT_SATISFIABLE,
+                                [(header::CONTENT_RANGE, HeaderValue::from_str(&cr).unwrap())],
+                            )
+                                .into_response();
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::ETAG, HeaderValue::from_str(&etag).unwrap())],
+                        data,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).unwrap();
+        client.set_tokens(Some(test_tokens())).await;
+        let storage = MemoryPartFileStorage::new();
+
+        // Pre-populate corrupt .part of exact full length so first attempt hits 416.
+        let corrupt = vec![0xFFu8; payload.len()];
+        storage.append_chunk("k-corrupt", &corrupt).unwrap();
+        storage
+            .write_meta("k-corrupt", format!("\"{sha_hex}\"").as_bytes())
+            .unwrap();
+
+        let spec = ResumableDownloadSpec {
+            attachment_id: att_id,
+            part_key: "k-corrupt",
+            dest_rel_path: "cache/corrupt-retry.bin",
+            expected_sha256: Some(&sha_hex),
+            if_range_etag: None,
+            max_allowed_bytes: 1024,
+        };
+
+        let err = client
+            .download_attachment_resumable(&spec, &storage, |_, _| {})
+            .await
+            .expect_err("corrupt full-length .part must fail sha256 verification");
+        assert!(matches!(err, HttpError::Transport(ref m) if m.contains("sha256 mismatch")));
+        assert_eq!(storage.file_len("k-corrupt").unwrap(), 0);
+        assert_eq!(storage.read_meta("k-corrupt").unwrap(), None);
+        assert_eq!(storage.read_committed("cache/corrupt-retry.bin"), None);
+
+        // Retry after .part deletion must download fresh 200 OK and commit valid payload.
+        let out = client
+            .download_attachment_resumable(&spec, &storage, |_, _| {})
+            .await
+            .expect("retry after corrupt part deletion must succeed");
+        assert_eq!(out.resumed_from_bytes, 0);
+        assert_eq!(out.total_bytes, payload.len() as u64);
+        assert_eq!(out.sha256_hex, sha_hex);
+        assert_eq!(
+            storage.read_committed("cache/corrupt-retry.bin"),
+            Some(payload)
+        );
     }
 
     #[tokio::test]

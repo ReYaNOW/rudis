@@ -444,10 +444,6 @@ impl PartFileStorage for PlatformStateStorage {
             file.sync_all()
                 .map_err(|err| StorageError::Io(err.to_string()))?;
         }
-        #[cfg(windows)]
-        if dest_path.exists() {
-            let _ = rudis_platform::remove_path_entry(&dest_path);
-        }
         fs::rename(&part_path, &dest_path).map_err(|err| StorageError::Io(err.to_string()))?;
         let _ = rudis_platform::remove_path_entry(&meta_path);
         Ok(())
