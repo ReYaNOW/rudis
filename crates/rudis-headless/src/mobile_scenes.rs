@@ -537,9 +537,12 @@ pub fn export_mobile_scenes(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::mobile_harness::TempDirGuard;
+    #[cfg(target_os = "linux")]
     use rudis_ui::mobile::{TouchAction, TouchInput};
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mobile_gpu_lost_pixel_exact_recovery() {
         let snaps = PreparedMobileSnapshots::from_real_runtime().expect("prepare snapshots");
@@ -552,6 +555,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mobile_idle_zero_fps_and_120hz_overscroller_fling() {
         let snaps = PreparedMobileSnapshots::from_real_runtime().expect("prepare snapshots");
@@ -657,6 +661,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mobile_all_scenes_export_pngs() {
         let dir = TempDirGuard::new("rudis-mobile-scenes-test").expect("temp dir");
