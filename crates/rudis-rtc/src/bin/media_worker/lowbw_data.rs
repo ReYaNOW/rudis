@@ -5,7 +5,7 @@
 //! JSON stdio IPC) and decoded opaque `RGBA8` frames are written directly to `ShmVideoRing`
 //! under `VideoSlot::RemoteScreen`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +123,11 @@ impl DataChannelGuard {
     }
 }
 
+struct TileEncoderState {
+    encoder: TileEncoder,
+    subscribers: HashSet<Uuid>,
+}
+
 /// Lock-free-checked hook shared with the screen-share capture thread.
 ///
 /// When zero `Survival` subscribers are active, [`Self::has_subscribers`] returns `false`
@@ -130,14 +135,17 @@ impl DataChannelGuard {
 #[derive(Clone)]
 pub(super) struct TileEncoderHook {
     has_subscribers: Arc<AtomicBool>,
-    encoder: Arc<Mutex<TileEncoder>>,
+    state: Arc<Mutex<TileEncoderState>>,
 }
 
 impl TileEncoderHook {
     pub(super) fn new() -> Self {
         Self {
             has_subscribers: Arc::new(AtomicBool::new(false)),
-            encoder: Arc::new(Mutex::new(TileEncoder::new())),
+            state: Arc::new(Mutex::new(TileEncoderState {
+                encoder: TileEncoder::new(),
+                subscribers: HashSet::new(),
+            })),
         }
     }
 
@@ -150,34 +158,50 @@ impl TileEncoderHook {
         if !self.has_subscribers() {
             return;
         }
-        if let Ok(mut enc) = self.encoder.lock() {
-            enc.push_frame_rgba(rgba, w, h, now);
-            self.has_subscribers
-                .store(enc.has_subscribers(), Ordering::Release);
+        if let Ok(mut st) = self.state.lock() {
+            st.encoder.push_frame_rgba(rgba, w, h, now);
+            let active = st.encoder.has_subscribers();
+            if !active {
+                st.subscribers.clear();
+            }
+            self.has_subscribers.store(active, Ordering::Release);
         }
     }
 
     fn on_want_tiles(&self, sender_id: Uuid, params: TileSubscriberParams, now: Instant) {
-        if let Ok(mut enc) = self.encoder.lock() {
-            enc.on_want_tiles(sender_id, params, now);
+        if let Ok(mut st) = self.state.lock() {
+            st.encoder.on_want_tiles(sender_id, params, now);
+            st.subscribers.insert(sender_id);
             self.has_subscribers
-                .store(enc.has_subscribers(), Ordering::Release);
+                .store(st.encoder.has_subscribers(), Ordering::Release);
         }
     }
 
     fn on_stop_tiles(&self, sender_id: Uuid) {
-        if let Ok(mut enc) = self.encoder.lock() {
-            enc.on_stop_tiles(sender_id);
+        if let Ok(mut st) = self.state.lock() {
+            st.subscribers.remove(&sender_id);
+            st.encoder.on_stop_tiles(sender_id);
             self.has_subscribers
-                .store(enc.has_subscribers(), Ordering::Release);
+                .store(st.encoder.has_subscribers(), Ordering::Release);
+        }
+    }
+
+    pub(super) fn clear_subscribers(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            let ids: Vec<Uuid> = st.subscribers.drain().collect();
+            for id in ids {
+                st.encoder.on_stop_tiles(id);
+            }
+            self.has_subscribers
+                .store(st.encoder.has_subscribers(), Ordering::Release);
         }
     }
 
     fn on_tile_ack(&self, sender_id: Uuid, payload: &[u8], now: Instant) {
-        if let Ok(mut enc) = self.encoder.lock() {
-            enc.on_tile_ack(sender_id, payload, now);
+        if let Ok(mut st) = self.state.lock() {
+            st.encoder.on_tile_ack(sender_id, payload, now);
             self.has_subscribers
-                .store(enc.has_subscribers(), Ordering::Release);
+                .store(st.encoder.has_subscribers(), Ordering::Release);
         }
     }
 
@@ -185,12 +209,15 @@ impl TileEncoderHook {
         if !self.has_subscribers() {
             return Vec::new();
         }
-        let Ok(mut enc) = self.encoder.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return Vec::new();
         };
-        let packets = enc.poll_outgoing_packets(speech_active, now);
-        self.has_subscribers
-            .store(enc.has_subscribers(), Ordering::Release);
+        let packets = st.encoder.poll_outgoing_packets(speech_active, now);
+        let active = st.encoder.has_subscribers();
+        if !active {
+            st.subscribers.clear();
+        }
+        self.has_subscribers.store(active, Ordering::Release);
         packets
     }
 }
@@ -311,6 +338,10 @@ impl LowBwDataEngine {
         })
     }
 
+    pub(super) fn on_screen_share_stopped(&mut self) {
+        self.encoder_hook.clear_subscribers();
+    }
+
     pub(super) fn on_participant_disconnected(&mut self, user_id: Uuid) {
         self.guard.clear_sender(user_id);
         self.encoder_hook.on_stop_tiles(user_id);
@@ -330,6 +361,7 @@ impl LowBwDataEngine {
         topic: Option<&str>,
         payload: &[u8],
         shm_writer: &Arc<Mutex<ShmVideoRing>>,
+        screen_share_active: bool,
         now: Instant,
     ) -> DataReceivedAction {
         let (sender_id, validated_topic) =
@@ -360,7 +392,7 @@ impl LowBwDataEngine {
                         max_h,
                         budget_kbps,
                     } => {
-                        if target_user_id == self.local_user_id {
+                        if target_user_id == self.local_user_id && screen_share_active {
                             self.encoder_hook.on_want_tiles(
                                 sender_id,
                                 TileSubscriberParams {
@@ -609,6 +641,7 @@ mod tests {
                 Some(LOWBW_DATA_TOPIC),
                 &want_pkts[0].payload,
                 &shm_writer,
+                true,
                 t0,
             ),
             DataReceivedAction::Handled
@@ -643,6 +676,7 @@ mod tests {
                     Some(SCREEN_TILE_DATA_TOPIC),
                     &pkt.payload,
                     &shm_writer,
+                    false,
                     t0 + Duration::from_millis(210),
                 ),
                 DataReceivedAction::Handled
@@ -717,6 +751,7 @@ mod tests {
                 Some(SCREEN_TILE_DATA_TOPIC),
                 &attacker_pkts[0].1,
                 &shm_writer,
+                false,
                 t0 + Duration::from_millis(210),
             ),
             DataReceivedAction::InvalidPayload
@@ -738,6 +773,7 @@ mod tests {
                     Some(SCREEN_TILE_DATA_TOPIC),
                     bad_bytes,
                     &shm_writer,
+                    false,
                     t0 + Duration::from_millis(220),
                 ),
                 DataReceivedAction::InvalidPayload
@@ -751,6 +787,7 @@ mod tests {
                 Some(LOWBW_DATA_TOPIC),
                 b"{not valid json",
                 &shm_writer,
+                false,
                 t0 + Duration::from_millis(230),
             ),
             DataReceivedAction::InvalidPayload
@@ -769,6 +806,7 @@ mod tests {
             Some(LOWBW_DATA_TOPIC),
             &payload,
             &shm_writer,
+            false,
             t0 + Duration::from_millis(240),
         ) {
             DataReceivedAction::ForwardToCore(WorkerEvent::RoomDataReceived {
@@ -784,6 +822,61 @@ mod tests {
             }
             other => panic!("expected ForwardToCore(RoomDataReceived), got {other:?}"),
         }
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn want_screen_tiles_ignored_when_inactive_and_cleared_on_screen_share_stop() {
+        let (shm_path, shm_writer) = temp_shm_ring();
+        let sharer_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        let mut sender_engine = LowBwDataEngine::new(sharer_id);
+        let payload = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
+            target_user_id: sharer_id,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 120,
+        })
+        .expect("serialize WantScreenTiles");
+        let viewer_str = viewer_id.to_string();
+
+        // When local screen share is inactive, WantScreenTiles must be ignored.
+        assert_eq!(
+            sender_engine.on_data_received(
+                Some(&viewer_str),
+                Some(LOWBW_DATA_TOPIC),
+                &payload,
+                &shm_writer,
+                false,
+                t0,
+            ),
+            DataReceivedAction::Handled
+        );
+        assert!(!sender_engine.encoder_hook().has_subscribers());
+        assert!(!sender_engine.needs_pacing());
+
+        // When local screen share is active, WantScreenTiles registers the subscriber.
+        assert_eq!(
+            sender_engine.on_data_received(
+                Some(&viewer_str),
+                Some(LOWBW_DATA_TOPIC),
+                &payload,
+                &shm_writer,
+                true,
+                t0,
+            ),
+            DataReceivedAction::Handled
+        );
+        assert!(sender_engine.encoder_hook().has_subscribers());
+        assert!(sender_engine.needs_pacing());
+
+        // Stopping screen share clears all subscribers and disables pacing.
+        sender_engine.on_screen_share_stopped();
+        assert!(!sender_engine.encoder_hook().has_subscribers());
+        assert!(!sender_engine.needs_pacing());
 
         let _ = std::fs::remove_file(&shm_path);
     }

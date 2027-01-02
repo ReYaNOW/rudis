@@ -326,11 +326,15 @@ impl LiveKitMediaEngine {
 
     /// Enable or disable hardware H.264 screen-share encoding for the active and future worker sessions.
     pub fn set_hw_h264_disabled(&self, disabled: bool) -> Result<(), MediaEngineError> {
-        self.with_worker_forwarded(&WorkerCommand::SetHwH264Disabled { disabled }, || {
-            if let Ok(mut cfg) = self.config.lock() {
-                cfg.hw_h264_disabled = disabled;
-            }
-        })
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.hw_h264_disabled = disabled;
+        }
+        forward_to_worker_guard(&mut guard, &WorkerCommand::SetHwH264Disabled { disabled })
+            .map(|_| ())
     }
 
     /// Return the current derived SHM poll interval (`4 ms` when any 60 FPS screen share is active,
@@ -1292,24 +1296,28 @@ impl MediaEngine for LiveKitMediaEngine {
         transport: NetworkTransportClass,
         probe_pending: bool,
     ) -> Result<(), MediaEngineError> {
-        self.with_worker_forwarded(
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.network_mode = mode;
+            cfg.network_transport = transport;
+            cfg.probe_pending = probe_pending;
+            if let Some(active) = cfg.active_join.as_mut() {
+                active.effective_mode = mode;
+                active.probe_pending = probe_pending;
+            }
+        }
+        forward_to_worker_guard(
+            &mut guard,
             &WorkerCommand::SetNetworkProfile {
                 mode,
                 transport,
                 probe_pending,
             },
-            || {
-                if let Ok(mut cfg) = self.config.lock() {
-                    cfg.network_mode = mode;
-                    cfg.network_transport = transport;
-                    cfg.probe_pending = probe_pending;
-                    if let Some(active) = cfg.active_join.as_mut() {
-                        active.effective_mode = mode;
-                        active.probe_pending = probe_pending;
-                    }
-                }
-            },
         )
+        .map(|_| ())
     }
 
     fn set_remote_track_subscription(
@@ -3417,6 +3425,97 @@ fn main() {
             cmds.iter()
                 .any(|c| matches!(c, WorkerCommand::SetHwH264Disabled { disabled: true })),
             "expected SetHwH264Disabled(true) replay in startup_cmds, got {cmds:?}"
+        );
+
+        engine.leave_room().await.expect("leave mock worker");
+    }
+
+    #[tokio::test]
+    async fn set_network_profile_updates_active_join_even_when_worker_is_dead() {
+        let mock = spawn_lib_mock_worker("lowbw-dead-worker-profile");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
+        let local_user_id = Uuid::new_v4();
+
+        engine
+            .join_room(JoinParams {
+                url: "wss://livekit.example.invalid".to_string(),
+                token: "initial-token".to_string(),
+                local_user_id,
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+                ai_noise_suppression: true,
+                effective_mode: EffectiveNetworkMode::Normal,
+                probe_pending: true,
+            })
+            .await
+            .expect("join with mock worker");
+
+        // Kill the worker BEFORE calling set_network_profile / set_hw_h264_disabled.
+        {
+            let mut guard = engine.worker.lock().expect("worker lock");
+            if let Some(session) = guard.as_mut() {
+                session.shutdown();
+            }
+        }
+        let _ = std::fs::write(&mock.log_path, "");
+
+        assert!(
+            engine
+                .set_network_profile(
+                    EffectiveNetworkMode::Survival,
+                    NetworkTransportClass::Cellular,
+                    false,
+                )
+                .is_err(),
+            "forwarding to dead worker returns Err"
+        );
+        assert!(
+            engine.set_hw_h264_disabled(true).is_err(),
+            "forwarding hw_h264_disabled to dead worker returns Err"
+        );
+
+        engine
+            .refresh_token("refreshed-after-dead-profile".to_string())
+            .await
+            .expect("refresh_token restarts dead worker");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let cmds = loop {
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path) {
+                let parsed: Vec<WorkerCommand> = content
+                    .lines()
+                    .filter_map(|line| decode_json_line::<WorkerCommand>(line).ok())
+                    .collect();
+                if parsed.len() >= 2 {
+                    break parsed;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for restarted startup_cmds"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert!(
+            matches!(
+                &cmds[0],
+                WorkerCommand::Join {
+                    token,
+                    effective_mode: EffectiveNetworkMode::Survival,
+                    probe_pending: false,
+                    ..
+                } if token == "refreshed-after-dead-profile"
+            ),
+            "restarted Join must preserve Survival profile updated while worker was dead, got {:?}",
+            cmds[0]
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, WorkerCommand::SetHwH264Disabled { disabled: true })),
+            "restarted worker must replay SetHwH264Disabled(true) updated while worker was dead, got {cmds:?}"
         );
 
         engine.leave_room().await.expect("leave mock worker");

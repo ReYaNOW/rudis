@@ -792,7 +792,7 @@ pub(super) struct ScreenVideoPublisher {
 }
 
 pub(super) struct ScreenAudioPublisher {
-    pub(super) _source: NativeAudioSource,
+    pub(super) source: NativeAudioSource,
     pub(super) _track: LocalAudioTrack,
     pub(super) sid: TrackSid,
 }
@@ -933,12 +933,11 @@ pub(super) async fn publish_screen_video_with_fallback<R: ScreenRoomOps>(
     }
 }
 
-pub(super) async fn publish_screen_audio<R: ScreenRoomOps>(
+pub(super) async fn publish_screen_audio_with_source<R: ScreenRoomOps>(
     room: &R,
+    audio_source: NativeAudioSource,
     mode: EffectiveNetworkMode,
-) -> Result<(ScreenAudioPublisher, NativeAudioSource), String> {
-    let audio_source =
-        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 100);
+) -> Result<ScreenAudioPublisher, String> {
     let local_audio = LocalAudioTrack::create_audio_track(
         "screen-audio",
         RtcAudioSource::Native(audio_source.clone()),
@@ -949,14 +948,21 @@ pub(super) async fn publish_screen_audio<R: ScreenRoomOps>(
             build_screen_audio_publish_options(mode),
         )
         .await?;
-    Ok((
-        ScreenAudioPublisher {
-            _source: audio_source.clone(),
-            _track: local_audio,
-            sid,
-        },
-        audio_source,
-    ))
+    Ok(ScreenAudioPublisher {
+        source: audio_source,
+        _track: local_audio,
+        sid,
+    })
+}
+
+pub(super) async fn publish_screen_audio<R: ScreenRoomOps>(
+    room: &R,
+    mode: EffectiveNetworkMode,
+) -> Result<(ScreenAudioPublisher, NativeAudioSource), String> {
+    let audio_source =
+        NativeAudioSource::new(AudioSourceOptions::default(), TARGET_SAMPLE_RATE, 1, 100);
+    let publisher = publish_screen_audio_with_source(room, audio_source.clone(), mode).await?;
+    Ok((publisher, audio_source))
 }
 
 #[cfg(test)]

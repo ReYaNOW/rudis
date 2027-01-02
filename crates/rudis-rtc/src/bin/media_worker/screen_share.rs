@@ -29,9 +29,9 @@ use super::lowbw_data::TileEncoderHook;
 use super::screen_share_remote::{
     CaptureScratch, PendingPublishGuard, RepublishAction, ScreenAudioPublisher, ScreenGenTracker,
     ScreenRoomOps, ScreenVideoPublisher, drain_capture_audio, frame_interval_for_fps,
-    publish_paced_screen_frame, publish_screen_audio, publish_screen_video_with_fallback,
-    reconcile_local_track_republished, screen_fps_value, spawn_screen_audio_pump,
-    spawn_unpublish_tracks,
+    publish_paced_screen_frame, publish_screen_audio, publish_screen_audio_with_source,
+    publish_screen_video_with_fallback, reconcile_local_track_republished, screen_fps_value,
+    spawn_screen_audio_pump, spawn_unpublish_tracks,
 };
 pub(super) use super::screen_share_remote::{ScreenInternalEvent, probe_hw_h264_encoder};
 
@@ -390,6 +390,37 @@ impl ScreenShareManager {
 
     pub(super) fn set_effective_mode(&mut self, mode: EffectiveNetworkMode) {
         self.effective_mode = mode;
+    }
+
+    pub(super) async fn republish_audio_for_mode<R: ScreenRoomOps>(
+        &mut self,
+        room: &R,
+        mode: EffectiveNetworkMode,
+    ) -> Result<(), String> {
+        self.effective_mode = mode;
+        if self.pending_update_audio_dirty {
+            return Ok(());
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let Some(old_audio) = active.audio.take() else {
+            return Ok(());
+        };
+        let old_sid = old_audio.sid.clone();
+        let source = old_audio.source.clone();
+        let _ = room.unpublish_track(&old_sid).await;
+        match publish_screen_audio_with_source(room, source, mode).await {
+            Ok(new_pub) => {
+                active.audio = Some(new_pub);
+                Ok(())
+            }
+            Err(err) => {
+                active.capture.set_audio_sink(None);
+                active.config.audio_mode = ScreenAudioMode::None;
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn set_tile_encoder(&mut self, hook: TileEncoderHook) {
@@ -1134,6 +1165,7 @@ mod tests {
         fail_video_after: Option<usize>,
         published_videos: Mutex<Vec<TrackSid>>,
         published_audios: Mutex<Vec<TrackSid>>,
+        published_audio_opts: Mutex<Vec<TrackPublishOptions>>,
         unpublished: Mutex<Vec<TrackSid>>,
     }
 
@@ -1145,6 +1177,7 @@ mod tests {
                 fail_video_after,
                 published_videos: Mutex::new(Vec::new()),
                 published_audios: Mutex::new(Vec::new()),
+                published_audio_opts: Mutex::new(Vec::new()),
                 unpublished: Mutex::new(Vec::new()),
             }
         }
@@ -1168,11 +1201,12 @@ mod tests {
         async fn publish_screen_audio(
             &self,
             _: LocalAudioTrack,
-            _: TrackPublishOptions,
+            opts: TrackPublishOptions,
         ) -> Result<TrackSid, String> {
             let n = self.next_aud.fetch_add(1, Ordering::SeqCst);
             let s = sid(&format!("TR_AUD{n}"));
             self.published_audios.lock().unwrap().push(s.clone());
+            self.published_audio_opts.lock().unwrap().push(opts);
             Ok(s)
         }
 
@@ -2329,6 +2363,94 @@ mod tests {
             assert!(active.audio.is_some());
             assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
             assert!(log.lock().unwrap().contains(&"capture:update_audio_other"));
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn republish_audio_for_mode_switches_bitrate_and_dtx_on_active_share() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let room = Arc::new(MockRoomOps::new(None));
+            let mut mgr = ScreenShareManager::default();
+            mgr.set_effective_mode(EffectiveNetworkMode::Normal);
+            let cfg = test_cfg(
+                SYNTHETIC_SCREEN_ID,
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = open_capture_session(&cfg).expect("open synthetic");
+            let started = start_mgr(
+                &mut mgr,
+                room.as_ref(),
+                gen_id,
+                cfg,
+                session,
+                Arc::clone(&shm),
+                tx,
+            )
+            .await;
+            assert!(matches!(
+                started.last(),
+                Some(WorkerEvent::ScreenShareStarted {
+                    audio_active: true,
+                    ..
+                })
+            ));
+            let first_aud_sid = mgr
+                .active
+                .as_ref()
+                .and_then(|a| a.audio.as_ref())
+                .expect("active audio")
+                .sid
+                .clone();
+
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 1);
+                assert!(!opts[0].dtx);
+                assert!(opts[0].red);
+                assert_eq!(opts[0].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
+            }
+
+            // Transition Normal -> Survival must unpublish old track and republish at 24k DTX.
+            mgr.republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect("republish to Survival");
+
+            let second_aud_sid = mgr
+                .active
+                .as_ref()
+                .and_then(|a| a.audio.as_ref())
+                .expect("active audio after Survival republish")
+                .sid
+                .clone();
+            assert_ne!(second_aud_sid, first_aud_sid);
+            assert!(room.unpublished.lock().unwrap().contains(&first_aud_sid));
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 2);
+                assert!(opts[1].dtx);
+                assert!(opts[1].red);
+                assert_eq!(opts[1].audio_encoding.as_ref().unwrap().max_bitrate, 24_000);
+            }
+
+            // Transition Survival -> Normal must republish back at 96k without DTX.
+            mgr.republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Normal)
+                .await
+                .expect("republish to Normal");
+            assert!(room.unpublished.lock().unwrap().contains(&second_aud_sid));
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 3);
+                assert!(!opts[2].dtx);
+                assert!(opts[2].red);
+                assert_eq!(opts[2].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
+            }
 
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);

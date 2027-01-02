@@ -329,6 +329,7 @@ impl ActiveCall {
         self.playout_output_wake.notify_blocking();
         self.audio_state.rx_wake.notify_blocking();
         let was_sharing = self.screen_share.stop_active(self.room.as_deref()).await;
+        self.lowbw_data.on_screen_share_stopped();
         if was_sharing && let Some(reason) = disconnect_screen_reason {
             emit_event(&WorkerEvent::ScreenShareStopped {
                 reason: Some(reason.to_string()),
@@ -583,6 +584,9 @@ async fn run_worker() {
                         call.room.clone(),
                         call.disconnected,
                     );
+                    if !call.screen_share.has_active_share() {
+                        call.lowbw_data.on_screen_share_stopped();
+                    }
                     if !events.is_empty() {
                         call.screen_bitrate_tracker.reset();
                         call.last_screen_stats = ScreenEncoderStats::default();
@@ -599,6 +603,7 @@ async fn run_worker() {
                         .handle_internal_event(call.room.as_deref(), internal_ev)
                         .await;
                     if !call.screen_share.has_active_share() {
+                        call.lowbw_data.on_screen_share_stopped();
                         call.screen_bitrate_tracker.reset();
                         call.last_screen_stats = ScreenEncoderStats::default();
                     }
@@ -1165,6 +1170,7 @@ async fn handle_runtime_command(
         }
         WorkerCommand::StopScreenShare => {
             let stopped = call.screen_share.stop_active(call.room.as_deref()).await;
+            call.lowbw_data.on_screen_share_stopped();
             call.screen_bitrate_tracker.reset();
             call.last_screen_stats = ScreenEncoderStats::default();
             if stopped {
@@ -1241,6 +1247,17 @@ async fn handle_runtime_command(
                         Ok(handle) => call.camera_handle = Some(handle),
                         Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
                     }
+                }
+                // Republish active screen-share audio with the new network profile
+                // (96 kbps dtx=false on Normal, 24 kbps dtx=true on Survival).
+                if let Some(room) = call.room.as_deref()
+                    && let Err(err) = call.screen_share.republish_audio_for_mode(room, mode).await
+                {
+                    emit_event(&WorkerEvent::Error {
+                        message: format!(
+                            "failed to republish screen-share audio for {mode:?}: {err}"
+                        ),
+                    });
                 }
             }
         }
@@ -1439,6 +1456,7 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                 topic.as_deref(),
                 payload.as_slice(),
                 &call.shm_writer,
+                call.screen_share.has_active_share(),
                 Instant::now(),
             ) {
                 emit_event(&ev);
@@ -2249,5 +2267,101 @@ mod tests {
                 .max_bitrate,
             24_000
         );
+    }
+
+    #[test]
+    fn teardown_room_streams_clears_tile_encoder_subscribers() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let local_user_id = Uuid::new_v4();
+            let viewer_id = Uuid::new_v4();
+            let shm_path =
+                std::env::temp_dir().join(format!("rudis-worker-i1-{}.shm", Uuid::new_v4()));
+            let shm_ring =
+                ShmVideoRing::create(shm_path.clone(), 1, 64).expect("create temp shm ring");
+            let mut call = ActiveCall {
+                url: "wss://example.invalid".to_string(),
+                latest_token: "tok".to_string(),
+                effective_mode: EffectiveNetworkMode::Normal,
+                network_transport: NetworkTransportClass::Unknown,
+                probe_pending: false,
+                audio_in: None,
+                audio_out: None,
+                camera_device: None,
+                camera_enabled: false,
+                disconnected: false,
+                room: None,
+                audio_source: None,
+                mic_track_sid: None,
+                active_speakers: HashSet::new(),
+                audio_state: Arc::new(SharedAudioState::new(
+                    VoiceMode::default(),
+                    false,
+                    false,
+                    1.0,
+                    1.0,
+                    true,
+                )),
+                audio_metrics: Arc::new(AudioIoMetrics::new()),
+                shm_writer: Arc::new(Mutex::new(shm_ring)),
+                capture_stop_flag: Arc::new(AtomicBool::new(false)),
+                capture_wake: Arc::new(AudioWakeSignal::new()),
+                playout_stop_flag: Arc::new(AtomicBool::new(false)),
+                playout_output_wake: Arc::new(AudioWakeSignal::new()),
+                capture_thread: None,
+                playout_thread: None,
+                capture_switch: AudioSwitchTracker::default(),
+                playout_switch: AudioSwitchTracker::default(),
+                camera_handle: None,
+                remote_tracks: RemoteTrackRegistry::default(),
+                screen_share: ScreenShareManager::default(),
+                lowbw_data: LowBwDataEngine::new(local_user_id),
+                screen_bitrate_tracker: ScreenBitrateTracker::default(),
+                last_screen_stats: ScreenEncoderStats::default(),
+                last_quality_transport: String::new(),
+                last_quality: None,
+                inbound_loss_tracker: InboundLossTracker::default(),
+                pipeline_stats_tracker: PipelineStatsTracker::new(),
+            };
+
+            let payload =
+                serde_json::to_vec(&rudis_proto::lowbw::LowBwControlMessage::WantScreenTiles {
+                    target_user_id: local_user_id,
+                    max_w: 320,
+                    max_h: 180,
+                    budget_kbps: 100,
+                })
+                .expect("serialize WantScreenTiles");
+            let viewer_str = viewer_id.to_string();
+            let _ = call.lowbw_data.on_data_received(
+                Some(&viewer_str),
+                Some(rudis_proto::lowbw::LOWBW_DATA_TOPIC),
+                &payload,
+                &call.shm_writer,
+                true,
+                Instant::now(),
+            );
+            assert!(
+                call.lowbw_data.encoder_hook().has_subscribers(),
+                "precondition: subscriber registered"
+            );
+
+            call.teardown_room_streams(None).await;
+
+            assert!(
+                !call.lowbw_data.encoder_hook().has_subscribers(),
+                "teardown_room_streams must clear TileEncoderHook subscribers"
+            );
+            assert!(
+                !call.lowbw_data.needs_pacing(),
+                "teardown_room_streams must stop tile pacing"
+            );
+            let _ = std::fs::remove_file(&shm_path);
+        });
     }
 }
