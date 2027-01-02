@@ -152,6 +152,9 @@ pub enum WorkerCommand {
         user_id: Uuid,
         gain: f32,
     },
+    SetHwH264Disabled {
+        disabled: bool,
+    },
     ForcePttRelease,
 }
 
@@ -1381,6 +1384,8 @@ mod tests {
             },
             WorkerCommand::SetAiNoiseSuppression { enabled: false },
             WorkerCommand::SetAiNoiseSuppression { enabled: true },
+            WorkerCommand::SetHwH264Disabled { disabled: true },
+            WorkerCommand::SetHwH264Disabled { disabled: false },
             WorkerCommand::ForcePttRelease,
         ];
         for cmd in &commands {
@@ -1507,5 +1512,20 @@ mod tests {
             !path.exists(),
             "dropping owning ring must unmap and remove shm file"
         );
+    }
+
+    #[test]
+    fn ipc_set_hw_h264_disabled_roundtrip() {
+        for disabled in [true, false] {
+            let cmd = WorkerCommand::SetHwH264Disabled { disabled };
+            let encoded = encode_json_line(&cmd).expect("encode SetHwH264Disabled");
+            assert!(
+                encoded.contains(r#""cmd":"set_hw_h264_disabled""#),
+                "unexpected json tag: {encoded}"
+            );
+            let decoded: WorkerCommand =
+                decode_json_line(&encoded).expect("decode SetHwH264Disabled");
+            assert_eq!(decoded, cmd);
+        }
     }
 }

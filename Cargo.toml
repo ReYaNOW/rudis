@@ -146,3 +146,6 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }

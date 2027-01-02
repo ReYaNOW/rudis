@@ -89,6 +89,7 @@ struct EngineConfig {
     voice_mode: VoiceMode,
     mic_muted: bool,
     deafened: bool,
+    hw_h264_disabled: bool,
     peer_volumes: HashMap<Uuid, f32>,
     screen_volumes: HashMap<Uuid, f32>,
     shm_poll: ShmPollState,
@@ -307,6 +308,24 @@ impl LiveKitMediaEngine {
             .ok()
             .and_then(|cfg| cfg.screen_volumes.get(&user_id).copied())
             .unwrap_or(1.0)
+    }
+
+    /// Return whether hardware H.264 screen-share encoding is manually disabled for this engine.
+    #[must_use]
+    pub fn hw_h264_disabled(&self) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .is_some_and(|cfg| cfg.hw_h264_disabled)
+    }
+
+    /// Enable or disable hardware H.264 screen-share encoding for the active and future worker sessions.
+    pub fn set_hw_h264_disabled(&self, disabled: bool) -> Result<(), MediaEngineError> {
+        self.with_worker_forwarded(&WorkerCommand::SetHwH264Disabled { disabled }, || {
+            if let Ok(mut cfg) = self.config.lock() {
+                cfg.hw_h264_disabled = disabled;
+            }
+        })
     }
 
     /// Return the current derived SHM poll interval (`4 ms` when any 60 FPS screen share is active,
@@ -530,7 +549,15 @@ impl LiveKitMediaEngine {
             .lock()
             .map_err(|_| MediaEngineError::OperationFailed("worker mutex poisoned".to_string()))?;
 
-        let (saved_params, voice_mode, mic_muted, deafened, peer_volumes, screen_volumes) = {
+        let (
+            saved_params,
+            voice_mode,
+            mic_muted,
+            deafened,
+            hw_h264_disabled,
+            peer_volumes,
+            screen_volumes,
+        ) = {
             let mut cfg = self.config.lock().map_err(|_| {
                 MediaEngineError::OperationFailed("config mutex poisoned".to_string())
             })?;
@@ -556,12 +583,15 @@ impl LiveKitMediaEngine {
                 cfg.voice_mode,
                 cfg.mic_muted,
                 cfg.deafened,
+                cfg.hw_h264_disabled,
                 cfg.peer_volumes.clone(),
                 cfg.screen_volumes.clone(),
             )
         };
 
-        let mut startup_cmds = Vec::with_capacity(1 + peer_volumes.len() + screen_volumes.len());
+        let mut startup_cmds = Vec::with_capacity(
+            1 + usize::from(hw_h264_disabled) + peer_volumes.len() + screen_volumes.len(),
+        );
         startup_cmds.push(WorkerCommand::Join {
             url: params.url,
             token: params.token,
@@ -578,6 +608,9 @@ impl LiveKitMediaEngine {
             master_output_volume: self.master_output_volume(),
             ai_noise_suppression: params.ai_noise_suppression,
         });
+        if hw_h264_disabled {
+            startup_cmds.push(WorkerCommand::SetHwH264Disabled { disabled: true });
+        }
         for (user_id, gain) in peer_volumes {
             startup_cmds.push(WorkerCommand::SetPeerVolume { user_id, gain });
         }

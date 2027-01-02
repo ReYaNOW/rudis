@@ -668,13 +668,33 @@ pub(super) fn publish_paced_screen_frame(
     }
 }
 
+static HW_H264_SESSION_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_hw_h264_session_disabled(disabled: bool) {
+    HW_H264_SESSION_DISABLED.store(disabled, Ordering::Release);
+}
+
+#[must_use]
+pub(super) fn is_hw_h264_session_disabled() -> bool {
+    HW_H264_SESSION_DISABLED.load(Ordering::Acquire)
+}
+
+fn probe_hw_h264_encoder_with(probe: impl FnOnce() -> bool) -> bool {
+    if is_hw_h264_session_disabled() {
+        return false;
+    }
+    probe()
+}
+
 #[must_use]
 pub(super) fn probe_hw_h264_encoder() -> bool {
     static HAS_HW_H264: OnceLock<bool> = OnceLock::new();
-    *HAS_HW_H264.get_or_init(|| {
-        libwebrtc::peer_connection_factory::PeerConnectionFactory::default()
-            .video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware)
-            .contains(&libwebrtc::video_codec::VideoCodec::H264)
+    probe_hw_h264_encoder_with(|| {
+        *HAS_HW_H264.get_or_init(|| {
+            libwebrtc::peer_connection_factory::PeerConnectionFactory::default()
+                .video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware)
+                .contains(&libwebrtc::video_codec::VideoCodec::H264)
+        })
     })
 }
 
@@ -868,8 +888,9 @@ pub(super) async fn publish_screen_video_with_fallback<R: ScreenRoomOps>(
     content_type: ScreenContentType,
     hw_h264_available: bool,
 ) -> Result<ScreenVideoPublisher, String> {
+    let use_hw_h264 = hw_h264_available && !is_hw_h264_session_disabled();
     let name = screen_track_name(resolution, fps);
-    let opts = build_screen_video_publish_options(resolution, fps, content_type, hw_h264_available);
+    let opts = build_screen_video_publish_options(resolution, fps, content_type, use_hw_h264);
     let track = LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source.clone()));
     match room.publish_screen_video(track.clone(), opts).await {
         Ok(sid) => Ok(ScreenVideoPublisher {
@@ -877,9 +898,10 @@ pub(super) async fn publish_screen_video_with_fallback<R: ScreenRoomOps>(
             track,
             sid,
         }),
-        Err(first_err) if hw_h264_available => {
+        Err(first_err) if use_hw_h264 => {
+            set_hw_h264_session_disabled(true);
             tracing::warn!(
-                "HW H264 screen publish failed ({first_err}); falling back to VP8 + Auto"
+                "HW H264 screen publish failed ({first_err}); disabling HW H264 for this session and falling back to VP8 + Auto"
             );
             let fb_opts = build_screen_video_publish_options(resolution, fps, content_type, false);
             let fb_track =
@@ -1418,5 +1440,155 @@ mod tests {
         assert_eq!(bucket_remote_fps(f64::INFINITY), 0);
         assert_eq!(bucket_remote_fps(f64::NEG_INFINITY), 0);
         assert_eq!(bucket_remote_fps(300.0), 240);
+    }
+
+    static TEST_HW_H264_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MockScreenPublishRoom {
+        fail_hw_h264: bool,
+        calls: Mutex<Vec<(VideoCodec, VideoEncoderBackend)>>,
+    }
+
+    impl MockScreenPublishRoom {
+        fn new(fail_hw_h264: bool) -> Self {
+            Self {
+                fail_hw_h264,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<(VideoCodec, VideoEncoderBackend)> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+    }
+
+    impl ScreenRoomOps for MockScreenPublishRoom {
+        async fn publish_screen_video(
+            &self,
+            _track: LocalVideoTrack,
+            opts: TrackPublishOptions,
+        ) -> Result<TrackSid, String> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push((opts.video_codec, opts.video_encoder));
+            if self.fail_hw_h264
+                && opts.video_codec == VideoCodec::H264
+                && opts.video_encoder == VideoEncoderBackend::Hardware
+            {
+                return Err("mock HW H264 encoder init failed".to_string());
+            }
+            Ok(sid("TR_SCREEN_OK"))
+        }
+
+        async fn publish_screen_audio(
+            &self,
+            _track: LocalAudioTrack,
+            _opts: TrackPublishOptions,
+        ) -> Result<TrackSid, String> {
+            Ok(sid("TR_SCREEN_AUD"))
+        }
+
+        async fn unpublish_track(&self, _sid: &TrackSid) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hw_h264_publish_failure_sets_session_disabled_and_falls_back_to_vp8() {
+        let _guard = TEST_HW_H264_LOCK.lock().expect("hw_h264 test lock");
+        set_hw_h264_session_disabled(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let room = MockScreenPublishRoom::new(true);
+        let result = rt.block_on(async {
+            let source = NativeVideoSource::new(
+                livekit::webrtc::video_source::VideoResolution {
+                    width: 1280,
+                    height: 720,
+                },
+                true,
+            );
+            publish_screen_video_with_fallback(
+                &room,
+                source,
+                ScreenResolution::P1080,
+                ScreenFrameRate::Fps30,
+                ScreenContentType::Clarity,
+                true,
+            )
+            .await
+        });
+        let disabled_after = is_hw_h264_session_disabled();
+        set_hw_h264_session_disabled(false);
+
+        assert!(result.is_ok(), "fallback publish to VP8 must succeed");
+        assert!(
+            disabled_after,
+            "HW H264 publish failure must set HW_H264_SESSION_DISABLED"
+        );
+        assert_eq!(
+            room.recorded_calls(),
+            vec![
+                (VideoCodec::H264, VideoEncoderBackend::Hardware),
+                (VideoCodec::VP8, VideoEncoderBackend::Auto),
+            ]
+        );
+    }
+
+    #[test]
+    fn hw_h264_session_disabled_skips_hw_on_subsequent_publish() {
+        let _guard = TEST_HW_H264_LOCK.lock().expect("hw_h264 test lock");
+        set_hw_h264_session_disabled(true);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let room = MockScreenPublishRoom::new(true);
+        let result = rt.block_on(async {
+            let source = NativeVideoSource::new(
+                livekit::webrtc::video_source::VideoResolution {
+                    width: 1280,
+                    height: 720,
+                },
+                true,
+            );
+            publish_screen_video_with_fallback(
+                &room,
+                source,
+                ScreenResolution::P720,
+                ScreenFrameRate::Fps60,
+                ScreenContentType::Smoothness,
+                true,
+            )
+            .await
+        });
+        set_hw_h264_session_disabled(false);
+
+        assert!(
+            result.is_ok(),
+            "publish with session-disabled HW must succeed"
+        );
+        assert_eq!(
+            room.recorded_calls(),
+            vec![(VideoCodec::VP8, VideoEncoderBackend::Auto)]
+        );
+    }
+
+    #[test]
+    fn hw_h264_manual_disable_flag_overrides_probe() {
+        let _guard = TEST_HW_H264_LOCK.lock().expect("hw_h264 test lock");
+        set_hw_h264_session_disabled(false);
+        assert!(probe_hw_h264_encoder_with(|| true));
+        assert!(!probe_hw_h264_encoder_with(|| false));
+
+        set_hw_h264_session_disabled(true);
+        assert!(!probe_hw_h264_encoder_with(|| true));
+        assert!(!probe_hw_h264_encoder());
+
+        set_hw_h264_session_disabled(false);
+        assert!(probe_hw_h264_encoder_with(|| true));
     }
 }

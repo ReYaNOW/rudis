@@ -68,7 +68,7 @@ use self::screen_share::{
 use self::screen_share_remote::{
     RemoteScreenMetaTracker, RemoteTrackKind, RemoteTrackRegistry, RepublishAction,
     collect_screen_sources_for_ipc, parse_peer_uuid, parse_screen_track_nominal_fps,
-    prepare_remote_rgba_for_shm,
+    prepare_remote_rgba_for_shm, set_hw_h264_session_disabled,
 };
 
 const TARGET_MIXER_BUFFER_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
@@ -339,6 +339,9 @@ async fn run_worker() {
                                 emit_event(&WorkerEvent::Error { message });
                             }
                         });
+                    }
+                    Some(WorkerCommand::SetHwH264Disabled { disabled }) => {
+                        set_hw_h264_session_disabled(disabled);
                     }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
@@ -940,6 +943,9 @@ async fn handle_runtime_command(
             if let Ok(mut mixer) = call.audio_state.rx_mixer.lock() {
                 mixer.screen_volumes.insert(user_id, clamp_peer_gain(gain));
             }
+        }
+        WorkerCommand::SetHwH264Disabled { disabled } => {
+            set_hw_h264_session_disabled(disabled);
         }
         WorkerCommand::ForcePttRelease => {
             if let Ok(mut gate) = call.audio_state.voice_gate.lock() {
