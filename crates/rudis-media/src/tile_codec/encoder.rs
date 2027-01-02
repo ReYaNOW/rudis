@@ -123,6 +123,26 @@ struct SubscriberTileState {
     last_sent_at: Option<Instant>,
 }
 
+impl SubscriberTileState {
+    /// Returns the tile version to place on the wire for a `scale = 1` send.
+    ///
+    /// When a `scale = 2` supertile previously advanced this subscriber's decoded
+    /// version above `cur_ver` (without mutating the shared `tile_versions`),
+    /// sending `max(cur_ver, acked_ver, last_sent_ver)` ensures `TileDecoder`
+    /// accepts the `scale = 1` refinement (`tile_ver == decoded_ver && !is_full_res`)
+    /// or fresh decode instead of dropping it as stale under RFC-1982.
+    fn scale1_wire_ver(&self, cur_ver: u16) -> u16 {
+        let mut ver = cur_ver;
+        if self.has_acked && seq_gt(self.acked_ver, ver) {
+            ver = self.acked_ver;
+        }
+        if self.last_sent_at.is_some() && seq_gt(self.last_sent_ver, ver) {
+            ver = self.last_sent_ver;
+        }
+        ver
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingScroll {
     seq: u16,
@@ -361,6 +381,16 @@ impl TileEncoder {
         for entry in ack.entries {
             let idx = usize::from(entry.tile_idx);
             if let Some(st) = sub.tiles.get_mut(idx) {
+                // Reject forged or out-of-range ACKs for versions never sent to this
+                // subscriber so a single peer cannot advance global tile versions or
+                // trigger an epoch rollover for other subscribers. Within an epoch all
+                // valid versions are strictly in `1..=MAX_EPOCH_VERSION_SPAN`.
+                if st.last_sent_at.is_none()
+                    || entry.tile_ver == 0
+                    || entry.tile_ver > st.last_sent_ver
+                {
+                    continue;
+                }
                 if !st.has_acked || seq_gt(entry.tile_ver, st.acked_ver) {
                     st.has_acked = true;
                     st.acked_ver = entry.tile_ver;
@@ -459,12 +489,24 @@ impl TileEncoder {
                             );
                         if differs {
                             dirty_count += 1;
-                            if let Some(ver) = self.tile_versions.get_mut(idx) {
-                                let next_ver = ver.wrapping_add(1);
+                            self.invalidate_supertile_cache(tx, ty);
+                            if let Some(cur_ver) = self.tile_versions.get(idx).copied() {
+                                let mut base_ver = cur_ver;
+                                for sub in self.subscribers.values() {
+                                    if let Some(st) = sub.tiles.get(idx) {
+                                        let sub_ver = st.scale1_wire_ver(cur_ver);
+                                        if seq_gt(sub_ver, base_ver) {
+                                            base_ver = sub_ver;
+                                        }
+                                    }
+                                }
+                                let next_ver = base_ver.wrapping_add(1);
                                 if next_ver.wrapping_sub(1) >= MAX_EPOCH_VERSION_SPAN {
                                     version_rollover = true;
                                 }
-                                *ver = next_ver;
+                                if let Some(ver) = self.tile_versions.get_mut(idx) {
+                                    *ver = next_ver;
+                                }
                             }
                             copy_tile_rgb(
                                 &self.current_rgb,
@@ -962,25 +1004,13 @@ impl TileEncoder {
             }
             consecutive_misses = 0;
 
-            // Synchronize covered child tile versions to max_ver only after the
-            // supertile is guaranteed to be emitted into this batch.
-            for dy in 0..2 {
-                let cy = by + dy;
-                if cy >= self.rows {
-                    continue;
-                }
-                for dx in 0..2 {
-                    let cx = bx + dx;
-                    if cx >= self.cols {
-                        continue;
-                    }
-                    let cidx = (cy * self.cols + cx) as usize;
-                    if let Some(v) = self.tile_versions.get_mut(cidx) {
-                        *v = max_ver;
-                    }
-                }
-            }
-
+            // Do not overwrite shared `self.tile_versions[cidx] = max_ver`:
+            // other subscribers that already ACKed static sibling tiles at their
+            // true `tile_versions[cidx]` must not be invalidated by this
+            // subscriber's supertile pass. `SubscriberTileState::scale1_wire_ver`
+            // keeps this subscriber's subsequent `scale = 1` refinements at
+            // `>= max_ver`, and `push_frame_rgba` advances future changes past
+            // every subscriber's highest sent/ACKed version.
             entries.push(candidate);
 
             if let Some(sub) = self.subscribers.get_mut(&sub_id) {
@@ -995,7 +1025,9 @@ impl TileEncoder {
                             continue;
                         }
                         let cidx = (cy * self.cols + cx) as usize;
-                        if let Some(st) = sub.tiles.get_mut(cidx) {
+                        if let Some(st) = sub.tiles.get_mut(cidx)
+                            && (st.last_sent_at.is_none() || !seq_gt(st.last_sent_ver, max_ver))
+                        {
                             st.last_sent_ver = max_ver;
                             st.last_sent_scale = 2;
                             st.last_sent_at = Some(now);
@@ -1039,6 +1071,12 @@ impl TileEncoder {
                     continue;
                 }
 
+                let wire_ver = self
+                    .subscribers
+                    .get(&sub_id)
+                    .and_then(|s| s.tiles.get(idx))
+                    .map_or(cur_ver, |st| st.scale1_wire_ver(cur_ver));
+
                 let Ok(encoded) =
                     self.get_or_encode_tile(idx as u16, cur_ver, 1, VP8_QUALITY_SCALE1)
                 else {
@@ -1055,7 +1093,7 @@ impl TileEncoder {
                 batch_bytes += entry_size;
                 entries.push(TileEntry {
                     tile_idx: idx as u16,
-                    tile_ver: cur_ver,
+                    tile_ver: wire_ver,
                     codec: encoded.codec,
                     scale: 1,
                     payload: encoded.payload,
@@ -1064,7 +1102,7 @@ impl TileEncoder {
                 if let Some(sub) = self.subscribers.get_mut(&sub_id) {
                     sub.cursor_idx = cursor;
                     if let Some(st) = sub.tiles.get_mut(idx) {
-                        st.last_sent_ver = cur_ver;
+                        st.last_sent_ver = wire_ver;
                         st.last_sent_scale = 1;
                         st.last_sent_at = Some(now);
                     }
@@ -1154,13 +1192,18 @@ impl TileEncoder {
                 break;
             }
             let cur_ver = self.tile_versions[idx];
+            let wire_ver = self
+                .subscribers
+                .get(&sub_id)
+                .and_then(|s| s.tiles.get(idx))
+                .map_or(cur_ver, |st| st.scale1_wire_ver(cur_ver));
             let Ok(encoded) = self.get_or_encode_tile(idx as u16, cur_ver, 1, VP8_QUALITY_SCALE1)
             else {
                 continue;
             };
             let candidate = TileEntry {
                 tile_idx: idx as u16,
-                tile_ver: cur_ver,
+                tile_ver: wire_ver,
                 codec: encoded.codec,
                 scale: 1,
                 payload: encoded.payload,
@@ -1189,7 +1232,7 @@ impl TileEncoder {
             if let Some(sub) = self.subscribers.get_mut(&sub_id)
                 && let Some(st) = sub.tiles.get_mut(idx)
             {
-                st.last_sent_ver = cur_ver;
+                st.last_sent_ver = wire_ver;
                 st.last_sent_scale = 1;
                 st.last_sent_at = Some(now);
             }
@@ -1274,21 +1317,23 @@ impl TileEncoder {
         if !matches_pass {
             return None;
         }
+        let wire_ver = st.scale1_wire_ver(cur_ver);
         let in_cooldown = st
             .last_sent_at
             .is_some_and(|t| now.saturating_duration_since(t) < RETRANSMIT_COOLDOWN);
         if pass == 0 {
-            if st.last_sent_ver == cur_ver && in_cooldown {
+            if st.last_sent_ver == wire_ver && in_cooldown {
                 return None;
             }
-            let is_retry = st.last_sent_at.is_some() && st.last_sent_ver == cur_ver;
+            let is_retry = st.last_sent_at.is_some() && st.last_sent_ver == wire_ver;
             Some(is_retry)
         } else {
-            if st.last_sent_scale == 1 && st.last_sent_ver == cur_ver && in_cooldown {
+            if st.last_sent_scale == 1 && st.last_sent_ver == wire_ver && in_cooldown {
                 return None;
             }
-            let is_retry =
-                st.last_sent_at.is_some() && st.last_sent_scale == 1 && st.last_sent_ver == cur_ver;
+            let is_retry = st.last_sent_at.is_some()
+                && st.last_sent_scale == 1
+                && st.last_sent_ver == wire_ver;
             Some(is_retry)
         }
     }
@@ -1335,17 +1380,16 @@ impl TileEncoder {
 
                 let outdated = !st.has_acked || seq_gt(cur_ver, st.acked_ver);
                 if outdated {
+                    let covered_by_last_send =
+                        st.last_sent_at.is_some() && !seq_gt(cur_ver, st.last_sent_ver);
                     let recently_sent = st.last_sent_scale == 2
-                        && st.last_sent_ver == cur_ver
+                        && covered_by_last_send
                         && st.last_sent_at.is_some_and(|t| {
                             now.saturating_duration_since(t) < RETRANSMIT_COOLDOWN
                         });
                     if !recently_sent {
                         any_needed = true;
-                        if st.last_sent_at.is_none()
-                            || st.last_sent_ver != cur_ver
-                            || st.last_sent_scale != 2
-                        {
+                        if !covered_by_last_send || st.last_sent_scale != 2 {
                             any_never_sent = true;
                         }
                     }
@@ -1357,6 +1401,42 @@ impl TileEncoder {
             max_ver.map(|v| (v, !any_never_sent))
         } else {
             None
+        }
+    }
+
+    fn invalidate_supertile_cache(&mut self, tx: u32, ty: u32) {
+        let bx = tx & !1;
+        let by = ty & !1;
+        let mut max_ver: Option<u16> = None;
+        for dy in 0..2 {
+            let cy = by + dy;
+            if cy >= self.rows {
+                continue;
+            }
+            for dx in 0..2 {
+                let cx = bx + dx;
+                if cx >= self.cols {
+                    continue;
+                }
+                let cidx = (cy * self.cols + cx) as usize;
+                if let Some(&v) = self.tile_versions.get(cidx) {
+                    max_ver = Some(match max_ver {
+                        None => v,
+                        Some(prev) if seq_gt(v, prev) => v,
+                        Some(prev) => prev,
+                    });
+                }
+            }
+        }
+        if let Some(ver) = max_ver {
+            let anchor_idx = (by * self.cols + bx) as u16;
+            self.encoded_cache
+                .remove(&(anchor_idx, ver, 2, VP8_QUALITY_SCALE2));
+            self.encoded_cache
+                .remove(&(anchor_idx, ver, 2, VP8_QUALITY_SCALE2_COARSE));
+            #[cfg(test)]
+            self.encoded_cache
+                .remove(&(anchor_idx, ver, 2, LEGACY_VP8_QUALITY));
         }
     }
 

@@ -1781,3 +1781,251 @@ fn test_present_surface_lost_flag_set_and_cleared_after_recreate() {
         assert_eq!(presents.load(Ordering::SeqCst), 2);
     }
 }
+
+fn make_test_chat_summary(id: Uuid, title: &str) -> ChatSummaryView {
+    ChatSummaryView {
+        id,
+        kind: ChatKind::Dm,
+        title: title.to_owned(),
+        raw_title: None,
+        peer_user_id: None,
+        peer_online: false,
+        member_count: 2,
+        my_role: None,
+        last_msg_seq: 1,
+        last_read_seq: 0,
+        unread_count: 1,
+        muted_until: None,
+        last_message_preview: None,
+        last_message_at: None,
+        active_call_id: None,
+    }
+}
+
+#[test]
+fn test_notification_switch_from_chat_a_to_chat_b_does_not_emit_select_chat_none() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let missing_chat = Uuid::new_v4();
+    let reply_a = Uuid::new_v4();
+    let snapshot = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![
+            make_test_chat_summary(chat_a, "Alice"),
+            make_test_chat_summary(chat_b, "Bob"),
+        ],
+        ..AppStateSnapshot::default()
+    };
+
+    // Open Chat(A) and populate draft + reply so we verify old chat cleanup.
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_a));
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(chat_a)
+    );
+    session
+        .mobile_ui
+        .on_ime_text(ImeFieldId::ChatComposer, "draft in A".to_owned());
+    session.mobile_ui.chat_mut().set_reply_to(Some(reply_a));
+
+    // Simulate ActivityEvent::OpenFromNotification for Chat(B) followed by the next render frame.
+    let mut emitted_cmds = Vec::new();
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_b));
+    session.apply_pending_notification_target(&snapshot, |cmd| {
+        emitted_cmds.push(cmd);
+    });
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 2_000_000, |cmd| {
+        emitted_cmds.push(cmd);
+    });
+
+    assert_eq!(
+        session.mobile_ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Chat(chat_b)]
+    );
+    assert_eq!(session.mobile_ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(session.mobile_ui.chat().reply_to_id(), None);
+    let select_cmds: Vec<Option<Uuid>> = emitted_cmds
+        .iter()
+        .filter_map(|cmd| match cmd {
+            CoreCommand::SelectChat { chat_id } => Some(*chat_id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !select_cmds.contains(&None),
+        "switching Chat(A) -> Chat(B) via push must not emit SelectChat(None): {select_cmds:?}"
+    );
+    assert_eq!(select_cmds.last().copied(), Some(Some(chat_b)));
+
+    // Push for the same open Chat(B) keeps draft and emits SelectChat(Some(B)) without None.
+    session
+        .mobile_ui
+        .on_ime_text(ImeFieldId::ChatComposer, "draft in B".to_owned());
+    let mut same_cmds = Vec::new();
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_b));
+    session.apply_pending_notification_target(&snapshot, |cmd| {
+        same_cmds.push(cmd);
+    });
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 3_000_000, |cmd| {
+        same_cmds.push(cmd);
+    });
+    assert_eq!(
+        session.mobile_ui.ime_text(ImeFieldId::ChatComposer),
+        "draft in B"
+    );
+    assert!(
+        !same_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+    );
+    assert!(same_cmds.iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_b
+    )));
+
+    // Push for an unknown chat_id leaves Chat(B) intact and emits no SelectChat.
+    let mut missing_cmds = Vec::new();
+    session.pending_notification_target =
+        Some(super::PendingNotificationTarget::Chat(missing_chat));
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 4_000_000, |cmd| {
+        missing_cmds.push(cmd);
+    });
+    assert_eq!(session.pending_notification_target, None);
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(chat_b)
+    );
+    assert_eq!(
+        session.mobile_ui.ime_text(ImeFieldId::ChatComposer),
+        "draft in B"
+    );
+    assert!(
+        !missing_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+}
+
+#[test]
+fn test_notification_from_call_settings_media_viewer_resets_ui_and_selects_chat_b() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+    let snapshot = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![
+            make_test_chat_summary(chat_a, "Alice"),
+            make_test_chat_summary(chat_b, "Bob"),
+        ],
+        ..AppStateSnapshot::default()
+    };
+
+    // Start in Chat(A) -> Settings -> fullscreen Call -> MediaViewer + bottom sheet.
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_a));
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    session
+        .mobile_ui
+        .on_ime_text(ImeFieldId::ChatComposer, "draft in A".to_owned());
+    session
+        .mobile_ui
+        .stack_mut()
+        .push_screen(ScreenId::Settings);
+    session.mobile_ui.on_ime_text(
+        ImeFieldId::SettingsUpgradeUsername,
+        "guest_upgrade".to_owned(),
+    );
+    session.mobile_ui.on_ime_text(
+        ImeFieldId::SettingsUpgradePassword,
+        "password123".to_owned(),
+    );
+    session.mobile_ui.stack_mut().push_screen(ScreenId::Call);
+    session.mobile_ui.set_fullscreen_live(true);
+    session
+        .mobile_ui
+        .open_media_viewer(rudis_ui::mobile::MediaViewerItem {
+            attachment_id: Some(att_id),
+            gif_key: None,
+            filename: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            local_path: None,
+            width: Some(1024),
+            height: Some(768),
+        });
+    session
+        .mobile_ui
+        .stack_mut()
+        .open_bottom_sheet(BottomSheetKind::CallMore, 2_000_000);
+
+    let mut cmds = Vec::new();
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(chat_b));
+    let bytes = session.render_frame_with_snapshot(&snapshot, None, 3_000_000, |cmd| {
+        cmds.push(cmd);
+    });
+    let frame_json: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
+
+    assert_eq!(
+        session.mobile_ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Chat(chat_b)]
+    );
+    assert!(!session.mobile_ui.stack().has_interactive_overlay());
+    assert!(!session.mobile_ui.call().is_fullscreen());
+    assert!(session.mobile_ui.media_viewer().item().is_none());
+    assert_eq!(session.mobile_ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(
+        session
+            .mobile_ui
+            .ime_text(ImeFieldId::SettingsUpgradeUsername),
+        ""
+    );
+    assert_eq!(
+        session
+            .mobile_ui
+            .ime_text(ImeFieldId::SettingsUpgradePassword),
+        ""
+    );
+    assert_eq!(frame_json["orientation"], "portrait");
+    let select_cmds: Vec<Option<Uuid>> = cmds
+        .iter()
+        .filter_map(|cmd| match cmd {
+            CoreCommand::SelectChat { chat_id } => Some(*chat_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!select_cmds.contains(&None));
+    assert_eq!(select_cmds.last().copied(), Some(Some(chat_b)));
+}

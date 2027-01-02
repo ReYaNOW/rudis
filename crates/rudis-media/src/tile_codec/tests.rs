@@ -2232,3 +2232,252 @@ fn opt3b_scale2_ui_tiles_prefer_indexed_and_roundtrip() {
     assert_eq!(rgba.len(), 128 * 64 * 4);
     assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
 }
+
+#[test]
+fn coarse_pass_for_new_subscriber_does_not_invalidate_synced_subscriber() {
+    const W: u32 = 256;
+    const H: u32 = 256; // 8x8 = 64 tiles (>= COARSE_PASS_MIN_TILES)
+
+    let paint_tile = |buf: &mut [u8], tx: u32, ty: u32, rgba: [u8; 4]| {
+        for y in (ty * TILE_SIZE)..((ty + 1) * TILE_SIZE) {
+            for x in (tx * TILE_SIZE)..((tx + 1) * TILE_SIZE) {
+                let off = ((y * W + x) * 4) as usize;
+                buf[off..off + 4].copy_from_slice(&rgba);
+            }
+        }
+    };
+
+    let sample_tile_center = |buf: &[u8], tx: u32, ty: u32| -> [u8; 4] {
+        let x = tx * TILE_SIZE + TILE_SIZE / 2;
+        let y = ty * TILE_SIZE + TILE_SIZE / 2;
+        let off = ((y * W + x) * 4) as usize;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+
+    // Frame 0: uniform background + distinct colors on tiles (0, 0) and (1, 0).
+    let mut frame = vec![0u8; (W * H * 4) as usize];
+    for px in frame.as_chunks_mut::<4>().0 {
+        *px = [30, 40, 50, 255];
+    }
+    paint_tile(&mut frame, 0, 0, [80, 120, 160, 255]);
+    paint_tile(&mut frame, 1, 0, [40, 160, 80, 255]);
+
+    let mut enc = TileEncoder::new();
+    let mut dec_a = TileDecoder::new();
+    let mut dec_b = TileDecoder::new();
+    let sub_a = Uuid::new_v4();
+    let sub_b = Uuid::new_v4();
+    let params = TileSubscriberParams {
+        max_w: W as u16,
+        max_h: H as u16,
+        budget_kbps: 120,
+    };
+
+    let mut now = Instant::now();
+    enc.on_want_tiles(sub_a, params, now);
+    enc.push_frame_rgba(&frame, W, H, now);
+
+    // Sync subscriber A completely on Frame 0 (all tiles at ver = 1, full-res).
+    for _ in 0..30 {
+        now += Duration::from_millis(250);
+        for (sid, pkt) in enc.poll_outgoing_packets(false, now) {
+            assert_eq!(sid, sub_a);
+            dec_a.on_packet(&pkt, now).expect("decode A frame0");
+        }
+        if let Some(ack) = dec_a.take_pending_ack(now) {
+            enc.on_tile_ack(sub_a, &ack, now);
+        }
+    }
+
+    // Frame 1: change ONLY tile (0, 0) so block (0, 0) has heterogeneous versions:
+    // (0, 0) at ver = 2, while static siblings (1, 0), (0, 1), (1, 1) stay at ver = 1.
+    paint_tile(&mut frame, 0, 0, [200, 180, 40, 255]);
+    now += Duration::from_millis(250);
+    enc.push_frame_rgba(&frame, W, H, now);
+
+    for _ in 0..10 {
+        now += Duration::from_millis(250);
+        for (sid, pkt) in enc.poll_outgoing_packets(false, now) {
+            assert_eq!(sid, sub_a);
+            dec_a.on_packet(&pkt, now).expect("decode A frame1");
+        }
+        if let Some(ack) = dec_a.take_pending_ack(now) {
+            enc.on_tile_ack(sub_a, &ack, now);
+        }
+    }
+    now += Duration::from_millis(250);
+    assert!(
+        enc.poll_outgoing_packets(false, now).is_empty(),
+        "subscriber A must be fully synced before subscriber B joins"
+    );
+
+    // Connect subscriber B on the static frame -> triggers coarse-pass for B.
+    enc.on_want_tiles(sub_b, params, now);
+
+    let mut a_extra_packets = 0usize;
+    let mut b_saw_coarse_block0 = false;
+    let mut b_fine_sibling10_accepted = false;
+    let sibling_idx = 1u16; // tile (1, 0), row 0 col 1
+
+    for _ in 0..40 {
+        now += Duration::from_millis(250);
+        for (sid, pkt) in enc.poll_outgoing_packets(false, now) {
+            if sid == sub_a {
+                a_extra_packets += 1;
+            } else if sid == sub_b {
+                let mut pkt_has_fine_sibling10 = false;
+                if pkt.get(2) == Some(&PACKET_TYPE_BATCH)
+                    && let Ok(batch) = TileBatch::decode(&pkt)
+                {
+                    for entry in &batch.entries {
+                        if entry.scale == 2 && entry.tile_idx == 0 {
+                            b_saw_coarse_block0 = true;
+                        }
+                        if entry.scale == 1 && entry.tile_idx == sibling_idx {
+                            pkt_has_fine_sibling10 = true;
+                        }
+                    }
+                }
+                let updated = dec_b.on_packet(&pkt, now).expect("decode B frame1");
+                if pkt_has_fine_sibling10 && updated {
+                    b_fine_sibling10_accepted = true;
+                }
+            }
+        }
+        if let Some(ack) = dec_a.take_pending_ack(now) {
+            enc.on_tile_ack(sub_a, &ack, now);
+        }
+        if let Some(ack) = dec_b.take_pending_ack(now) {
+            enc.on_tile_ack(sub_b, &ack, now);
+        }
+    }
+
+    assert_eq!(
+        a_extra_packets, 0,
+        "coarse-pass for new subscriber B must not invalidate synced static tiles on subscriber A"
+    );
+    assert!(
+        b_saw_coarse_block0,
+        "expected new subscriber B to receive coarse scale=2 supertile for block (0, 0)"
+    );
+    assert!(
+        b_fine_sibling10_accepted,
+        "expected B decoder to accept fine scale=1 refinement for static sibling (1, 0)"
+    );
+    let (rgba_b, bw, bh) = dec_b.rgba_frame().expect("B canvas after frame1");
+    assert_eq!((bw, bh), (W, H));
+    assert_eq!(
+        sample_tile_center(rgba_b, 1, 0),
+        [40, 160, 80, 255],
+        "B must hold crisp fine pixels for static sibling tile (1, 0)"
+    );
+
+    // Frame 2: now mutate static sibling tile (1, 0) and verify BOTH A and B receive it
+    // (confirming B's earlier coarse ver=2 does not shadow future updates to (1, 0)).
+    let updated_color = [230, 50, 200, 255];
+    paint_tile(&mut frame, 1, 0, updated_color);
+    now += Duration::from_millis(250);
+    enc.push_frame_rgba(&frame, W, H, now);
+
+    let mut a_got_frame2 = false;
+    let mut b_got_frame2 = false;
+    for _ in 0..10 {
+        now += Duration::from_millis(250);
+        for (sid, pkt) in enc.poll_outgoing_packets(false, now) {
+            if sid == sub_a {
+                if dec_a.on_packet(&pkt, now).expect("decode A frame2") {
+                    a_got_frame2 = true;
+                }
+            } else if sid == sub_b && dec_b.on_packet(&pkt, now).expect("decode B frame2") {
+                b_got_frame2 = true;
+            }
+        }
+        if let Some(ack) = dec_a.take_pending_ack(now) {
+            enc.on_tile_ack(sub_a, &ack, now);
+        }
+        if let Some(ack) = dec_b.take_pending_ack(now) {
+            enc.on_tile_ack(sub_b, &ack, now);
+        }
+    }
+
+    assert!(a_got_frame2, "subscriber A must receive Frame 2 update");
+    assert!(b_got_frame2, "subscriber B must receive Frame 2 update");
+    let (rgba_a2, _, _) = dec_a.rgba_frame().expect("A canvas after frame2");
+    let (rgba_b2, _, _) = dec_b.rgba_frame().expect("B canvas after frame2");
+    assert_eq!(sample_tile_center(rgba_a2, 1, 0), updated_color);
+    assert_eq!(sample_tile_center(rgba_b2, 1, 0), updated_color);
+}
+
+#[test]
+fn forged_tile_ack_does_not_force_epoch_rollover() {
+    use super::protocol::{TileAck, TileAckEntry};
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+    let mut enc = TileEncoder::new();
+    let mut dec_a = TileDecoder::new();
+    let sub_a = Uuid::from_u128(0xAA01);
+    let sub_b = Uuid::from_u128(0xBB02);
+    let mut now = Instant::now();
+
+    enc.on_want_tiles(sub_a, TileSubscriberParams::default(), now);
+    enc.on_want_tiles(sub_b, TileSubscriberParams::default(), now);
+
+    let mut frame = vec![0u8; (W * H * 4) as usize];
+    for px in frame.as_chunks_mut::<4>().0 {
+        *px = [20, 30, 40, 255];
+    }
+    enc.push_frame_rgba(&frame, W, H, now);
+
+    let epoch_before = enc.stream_epoch();
+    assert!(epoch_before > 0);
+
+    // Let A decode at least one packet to observe the active epoch.
+    for _ in 0..4 {
+        now += Duration::from_millis(250);
+        for (sid, pkt) in enc.poll_outgoing_packets(false, now) {
+            if sid == sub_a {
+                dec_a.on_packet(&pkt, now).expect("decode A");
+            }
+        }
+        if let Some(ack) = dec_a.take_pending_ack(now) {
+            enc.on_tile_ack(sub_a, &ack, now);
+        }
+    }
+
+    // Forged ACKs from B with unsent tile_ver (0x4000, upper-half wraparound 0x8001,
+    // and zero) must be ignored and must NOT trigger an epoch rollover across
+    // subsequent tile mutations.
+    for forged_ver in [0x4000u16, 0x8001u16, 0u16] {
+        let forged = TileAck {
+            stream_epoch: epoch_before,
+            flags: 0,
+            entries: vec![TileAckEntry {
+                tile_idx: 0,
+                tile_ver: forged_ver,
+                res_flag: 1,
+            }],
+        }
+        .encode()
+        .expect("encode forged ack");
+        enc.on_tile_ack(sub_b, &forged, now);
+    }
+
+    // Mutate tile 0 twice on subsequent frames (catches wraparound 0x8001 vs ver=2).
+    for color in [[200u8, 100, 50, 255], [50u8, 200, 100, 255]] {
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let off = (y * W as usize + x) * 4;
+                frame[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        now += Duration::from_millis(250);
+        enc.push_frame_rgba(&frame, W, H, now);
+    }
+
+    assert_eq!(
+        enc.stream_epoch(),
+        epoch_before,
+        "forged TileAck from one subscriber must not trigger global advance_epoch()"
+    );
+}

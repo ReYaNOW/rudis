@@ -302,6 +302,8 @@ struct ActiveCall {
     camera_device: Option<DeviceId>,
     camera_enabled: bool,
     disconnected: bool,
+    reconnecting: bool,
+    pending_profile_republish: bool,
     room: Option<Arc<Room>>,
     audio_source: Option<NativeAudioSource>,
     mic_track_sid: Option<TrackSid>,
@@ -412,6 +414,8 @@ impl ActiveCall {
         self.playout_thread = playout_thread;
         self.camera_handle = connected.camera_handle;
         self.disconnected = false;
+        self.reconnecting = false;
+        self.pending_profile_republish = false;
         Ok(connected.rx)
     }
 
@@ -642,7 +646,11 @@ async fn run_worker() {
                         && !call.disconnected
                     {
                         call.teardown_room_streams(Some("Соединение прервано")).await;
-                        call.disconnected = true;
+                        on_room_disconnected(
+                            &mut call.reconnecting,
+                            &mut call.disconnected,
+                            &mut call.pending_profile_republish,
+                        );
                         emit_event(&WorkerEvent::Disconnected {
                             reason: "room_event_channel_closed".to_string(),
                         });
@@ -654,7 +662,11 @@ async fn run_worker() {
                     if let Some(reason) = disconnected_reason {
                         room_events = None;
                         call.teardown_room_streams(Some("Соединение прервано")).await;
-                        call.disconnected = true;
+                        on_room_disconnected(
+                            &mut call.reconnecting,
+                            &mut call.disconnected,
+                            &mut call.pending_profile_republish,
+                        );
                         emit_event(&WorkerEvent::Disconnected { reason });
                     }
                 }
@@ -1031,6 +1043,8 @@ async fn start_call(
             camera_device: camera,
             camera_enabled: with_video,
             disconnected: false,
+            reconnecting: false,
+            pending_profile_republish: false,
             room: Some(Arc::new(connected.room)),
             audio_source: Some(connected.audio_source),
             mic_track_sid: Some(connected.mic_track_sid),
@@ -1086,7 +1100,11 @@ async fn handle_runtime_command(
                     }
                     Err(msg) => {
                         *room_events = None;
-                        call.disconnected = true;
+                        on_room_disconnected(
+                            &mut call.reconnecting,
+                            &mut call.disconnected,
+                            &mut call.pending_profile_republish,
+                        );
                         emit_event(&WorkerEvent::Error {
                             message: format!("reconnect after token refresh failed: {msg}"),
                         });
@@ -1216,70 +1234,18 @@ async fn handle_runtime_command(
             transport,
             probe_pending,
         } => {
-            let mode_changed = call.effective_mode != mode;
-            call.effective_mode = mode;
             call.network_transport = transport;
             call.probe_pending = probe_pending;
             call.screen_share.set_effective_mode(mode);
 
-            if mode_changed && !call.disconnected {
-                // Controlled microphone republish ONLY when effective_mode actually changes.
-                if let (Some(room), Some(audio_source)) =
-                    (call.room.as_deref(), call.audio_source.clone())
-                {
-                    if let Some(old_sid) = call.mic_track_sid.take() {
-                        let _ = room.local_participant().unpublish_track(&old_sid).await;
-                    }
-                    let local_audio = LocalAudioTrack::create_audio_track(
-                        "microphone",
-                        RtcAudioSource::Native(audio_source),
-                    );
-                    let opts = build_mic_publish_options(mode);
-                    match room
-                        .local_participant()
-                        .publish_track(LocalTrack::Audio(local_audio), opts)
-                        .await
-                    {
-                        Ok(pub_handle) => call.mic_track_sid = Some(pub_handle.sid()),
-                        Err(err) => emit_event(&WorkerEvent::Error {
-                            message: format!("failed to republish microphone for {mode:?}: {err}"),
-                        }),
-                    }
-                }
-                // Republish local camera with new profile if currently enabled.
-                if call.camera_enabled
-                    && let Some(room) = call.room.as_deref()
-                {
-                    if let Some(mut existing) = call.camera_handle.take() {
-                        existing.stop();
-                        if let Some(sid) = &existing.track_sid {
-                            let _ = room.local_participant().unpublish_track(sid).await;
-                        }
-                    }
-                    match start_camera_publisher(
-                        room,
-                        call.camera_device.clone(),
-                        mode,
-                        Arc::clone(&call.shm_writer),
-                        Arc::clone(&call.audio_metrics),
-                    )
-                    .await
-                    {
-                        Ok(handle) => call.camera_handle = Some(handle),
-                        Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
-                    }
-                }
-                // Republish active screen-share audio with the new network profile
-                // (96 kbps dtx=false on Normal, 24 kbps dtx=true on Survival).
-                if let Some(room) = call.room.as_deref()
-                    && let Err(err) = call.screen_share.republish_audio_for_mode(room, mode).await
-                {
-                    emit_event(&WorkerEvent::Error {
-                        message: format!(
-                            "failed to republish screen-share audio for {mode:?}: {err}"
-                        ),
-                    });
-                }
+            if let ProfileRepublishDecision::Republish(target_mode) = plan_set_network_profile(
+                &mut call.effective_mode,
+                call.reconnecting,
+                call.disconnected,
+                &mut call.pending_profile_republish,
+                mode,
+            ) {
+                republish_tracks_for_mode(call, target_mode).await;
             }
         }
         WorkerCommand::SetRemoteTrackSubscription {
@@ -1354,6 +1320,157 @@ async fn handle_runtime_command(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileRepublishDecision {
+    None,
+    Republish(EffectiveNetworkMode),
+}
+
+fn plan_set_network_profile(
+    effective_mode: &mut EffectiveNetworkMode,
+    reconnecting: bool,
+    disconnected: bool,
+    pending_profile_republish: &mut bool,
+    new_mode: EffectiveNetworkMode,
+) -> ProfileRepublishDecision {
+    let mode_changed = *effective_mode != new_mode;
+    *effective_mode = new_mode;
+    if disconnected {
+        *pending_profile_republish = false;
+        return ProfileRepublishDecision::None;
+    }
+    if reconnecting {
+        if mode_changed {
+            *pending_profile_republish = true;
+        }
+        return ProfileRepublishDecision::None;
+    }
+    if mode_changed {
+        *pending_profile_republish = false;
+        ProfileRepublishDecision::Republish(new_mode)
+    } else {
+        ProfileRepublishDecision::None
+    }
+}
+
+fn on_room_reconnecting(reconnecting: &mut bool) {
+    *reconnecting = true;
+}
+
+fn on_room_reconnected(
+    effective_mode: EffectiveNetworkMode,
+    reconnecting: &mut bool,
+    disconnected: bool,
+    pending_profile_republish: &mut bool,
+) -> ProfileRepublishDecision {
+    *reconnecting = false;
+    if !disconnected && *pending_profile_republish {
+        *pending_profile_republish = false;
+        ProfileRepublishDecision::Republish(effective_mode)
+    } else {
+        *pending_profile_republish = false;
+        ProfileRepublishDecision::None
+    }
+}
+
+fn on_room_disconnected(
+    reconnecting: &mut bool,
+    disconnected: &mut bool,
+    pending_profile_republish: &mut bool,
+) {
+    *reconnecting = false;
+    *disconnected = true;
+    *pending_profile_republish = false;
+}
+
+fn on_profile_republish_failed(disconnected: bool, pending_profile_republish: &mut bool) {
+    if !disconnected {
+        *pending_profile_republish = true;
+    }
+}
+
+async fn republish_tracks_for_mode(call: &mut ActiveCall, mode: EffectiveNetworkMode) {
+    let mut had_failure = false;
+
+    // Controlled microphone republish ONLY when effective_mode actually changes or recovering.
+    if let (Some(room), Some(audio_source)) = (call.room.as_deref(), call.audio_source.clone()) {
+        if let Some(old_sid) = call.mic_track_sid.take() {
+            let _ = room.local_participant().unpublish_track(&old_sid).await;
+        }
+        let local_audio =
+            LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(audio_source));
+        let opts = build_mic_publish_options(mode);
+        match room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(local_audio), opts)
+            .await
+        {
+            Ok(pub_handle) => call.mic_track_sid = Some(pub_handle.sid()),
+            Err(err) => {
+                had_failure = true;
+                emit_event(&WorkerEvent::Error {
+                    message: format!("failed to republish microphone for {mode:?}: {err}"),
+                });
+            }
+        }
+    }
+
+    // Republish local camera with new profile if currently enabled.
+    if call.camera_enabled
+        && let Some(room) = call.room.as_deref()
+    {
+        if let Some(mut existing) = call.camera_handle.take() {
+            existing.stop();
+            if let Some(sid) = &existing.track_sid {
+                let _ = room.local_participant().unpublish_track(sid).await;
+            }
+        }
+        match start_camera_publisher(
+            room,
+            call.camera_device.clone(),
+            mode,
+            Arc::clone(&call.shm_writer),
+            Arc::clone(&call.audio_metrics),
+        )
+        .await
+        {
+            Ok(handle) => call.camera_handle = Some(handle),
+            Err(msg) => {
+                had_failure = true;
+                emit_event(&WorkerEvent::Error { message: msg });
+            }
+        }
+    }
+
+    // Republish active screen-share audio with the new network profile
+    // (96 kbps dtx=true red=true on Normal, 16 kbps dtx=true red=false on Survival).
+    if let Some(room) = call.room.as_deref() {
+        match call.screen_share.republish_audio_for_mode(room, mode).await {
+            Ok(events) => {
+                for ev in events {
+                    emit_event(&ev);
+                }
+            }
+            Err(err) => {
+                had_failure = true;
+                for ev in err.events {
+                    emit_event(&ev);
+                }
+                emit_event(&WorkerEvent::Error {
+                    message: format!(
+                        "failed to republish screen-share audio for {mode:?}: {}",
+                        err.message
+                    ),
+                });
+            }
+        }
+    }
+
+    if had_failure {
+        on_profile_republish_failed(call.disconnected, &mut call.pending_profile_republish);
+    }
+}
+
 fn update_camera_device(
     current: &mut Option<DeviceId>,
     device_id: Option<DeviceId>,
@@ -1389,12 +1506,19 @@ fn resync_local_track_sid(
 async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
     match event {
         RoomEvent::Connected { .. } => {
+            call.reconnecting = false;
             emit_event(&WorkerEvent::Connected);
             if let Some(room) = call.room.as_deref() {
                 emit_remote_participants_inventory(room);
             }
         }
         RoomEvent::Reconnected => {
+            let republish_decision = on_room_reconnected(
+                call.effective_mode,
+                &mut call.reconnecting,
+                call.disconnected,
+                &mut call.pending_profile_republish,
+            );
             emit_event(&WorkerEvent::Connected);
             if let Some(room) = call.room.as_deref() {
                 emit_remote_participants_inventory(room);
@@ -1402,8 +1526,12 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                     publish_outgoing_data(room, pkt).await;
                 }
             }
+            if let ProfileRepublishDecision::Republish(target_mode) = republish_decision {
+                republish_tracks_for_mode(call, target_mode).await;
+            }
         }
         RoomEvent::Reconnecting => {
+            on_room_reconnecting(&mut call.reconnecting);
             emit_event(&WorkerEvent::Reconnecting);
         }
         RoomEvent::TokenRefreshed { token } => {
@@ -1411,6 +1539,11 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
             emit_event(&WorkerEvent::TokenRefreshed { token });
         }
         RoomEvent::Disconnected { reason } => {
+            on_room_disconnected(
+                &mut call.reconnecting,
+                &mut call.disconnected,
+                &mut call.pending_profile_republish,
+            );
             return Some(format!("{reason:?}"));
         }
         RoomEvent::LocalTrackRepublished {
@@ -2198,6 +2331,8 @@ mod tests {
                 camera_device: None,
                 camera_enabled: false,
                 disconnected: false,
+                reconnecting: false,
+                pending_profile_republish: false,
                 room: None,
                 audio_source: None,
                 mic_track_sid: None,
@@ -2462,6 +2597,8 @@ mod tests {
                 camera_device: None,
                 camera_enabled: false,
                 disconnected: false,
+                reconnecting: false,
+                pending_profile_republish: false,
                 room: None,
                 audio_source: None,
                 mic_track_sid: None,
@@ -2699,5 +2836,165 @@ mod tests {
         }
         assert!(rgb24_to_i420_into_buffer(&[], 0, 4).is_none());
         assert!(rgb24_to_i420_into_buffer(&[0_u8; 6], 4, 4).is_none());
+    }
+
+    #[test]
+    fn profile_republish_defers_during_reconnecting_and_applies_latest_on_reconnected() {
+        let mut mode = EffectiveNetworkMode::Normal;
+        let mut reconnecting = false;
+        let disconnected = false;
+        let mut pending = false;
+
+        // Connected: mode change republishes immediately.
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Survival,
+            ),
+            ProfileRepublishDecision::Republish(EffectiveNetworkMode::Survival)
+        );
+        assert_eq!(mode, EffectiveNetworkMode::Survival);
+        assert!(!pending);
+
+        // Same mode while connected: no-op.
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Survival,
+            ),
+            ProfileRepublishDecision::None
+        );
+
+        // Enter Reconnecting: multiple profile changes defer and apply only the latest on Reconnected.
+        on_room_reconnecting(&mut reconnecting);
+        assert!(reconnecting);
+
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Normal,
+            ),
+            ProfileRepublishDecision::None
+        );
+        assert!(pending);
+        assert_eq!(mode, EffectiveNetworkMode::Normal);
+
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Survival,
+            ),
+            ProfileRepublishDecision::None
+        );
+        assert!(pending);
+        assert_eq!(mode, EffectiveNetworkMode::Survival);
+
+        assert_eq!(
+            on_room_reconnected(mode, &mut reconnecting, disconnected, &mut pending),
+            ProfileRepublishDecision::Republish(EffectiveNetworkMode::Survival)
+        );
+        assert!(!reconnecting);
+        assert!(!pending);
+
+        // Reconnect without any pending profile change must not trigger a republish.
+        on_room_reconnecting(&mut reconnecting);
+        assert_eq!(
+            on_room_reconnected(mode, &mut reconnecting, disconnected, &mut pending),
+            ProfileRepublishDecision::None
+        );
+        assert!(!reconnecting);
+        assert!(!pending);
+    }
+
+    #[test]
+    fn profile_republish_during_reconnecting_then_disconnected_does_not_republish() {
+        let mut mode = EffectiveNetworkMode::Normal;
+        let mut reconnecting = false;
+        let mut disconnected = false;
+        let mut pending = false;
+
+        on_room_reconnecting(&mut reconnecting);
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Survival,
+            ),
+            ProfileRepublishDecision::None
+        );
+        assert!(pending);
+
+        on_room_disconnected(&mut reconnecting, &mut disconnected, &mut pending);
+        assert!(!reconnecting);
+        assert!(disconnected);
+        assert!(!pending);
+
+        // Profile update while disconnected updates desired mode without scheduling republish.
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Normal,
+            ),
+            ProfileRepublishDecision::None
+        );
+        assert_eq!(mode, EffectiveNetworkMode::Normal);
+        assert!(!pending);
+
+        // Even if Reconnected were delivered while disconnected, it must not republish.
+        assert_eq!(
+            on_room_reconnected(mode, &mut reconnecting, disconnected, &mut pending),
+            ProfileRepublishDecision::None
+        );
+    }
+
+    #[test]
+    fn profile_republish_failure_schedules_retry_on_reconnected_unless_disconnected() {
+        let mut mode = EffectiveNetworkMode::Normal;
+        let mut reconnecting = false;
+        let mut disconnected = false;
+        let mut pending = false;
+
+        assert_eq!(
+            plan_set_network_profile(
+                &mut mode,
+                reconnecting,
+                disconnected,
+                &mut pending,
+                EffectiveNetworkMode::Survival,
+            ),
+            ProfileRepublishDecision::Republish(EffectiveNetworkMode::Survival)
+        );
+        // Simulate publish_track failure right before RoomEvent::Reconnecting arrives.
+        on_profile_republish_failed(disconnected, &mut pending);
+        assert!(pending);
+
+        on_room_reconnecting(&mut reconnecting);
+        assert_eq!(
+            on_room_reconnected(mode, &mut reconnecting, disconnected, &mut pending),
+            ProfileRepublishDecision::Republish(EffectiveNetworkMode::Survival)
+        );
+        assert!(!pending);
+
+        // If disconnected, a failure must not schedule a pending republish.
+        disconnected = true;
+        on_profile_republish_failed(disconnected, &mut pending);
+        assert!(!pending);
     }
 }

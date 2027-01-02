@@ -242,12 +242,31 @@ impl MobileUi {
         &mut self.stack
     }
 
-    /// Replaces the root screen on the stack and cleans up active chat state
-    /// if leaving a `Chat` screen.
+    /// Replaces the root screen on the stack and cleans up transient state
+    /// from any exited screens, overlays, or active chats.
     pub fn replace_root(&mut self, root: ScreenId) {
         self.sync_active_chat();
+        let next_screens = [root];
+        self.cleanup_exited_ui_state(&next_screens);
         self.stack.replace_root(root);
         self.sync_active_chat();
+    }
+
+    /// Atomically replaces the stack with `[ScreenId::Chats, ScreenId::Chat(chat_id)]`,
+    /// cleaning up exited screens/overlays and any previously active different chat
+    /// without queuing a stale `SelectChat { chat_id: None }`.
+    pub fn open_chat_from_root(&mut self, chat_id: Uuid) {
+        self.sync_active_chat();
+        let next_screens = [ScreenId::Chats, ScreenId::Chat(chat_id)];
+        self.cleanup_exited_ui_state(&next_screens);
+        self.stack.replace_root(ScreenId::Chats);
+        self.stack.push_screen(ScreenId::Chat(chat_id));
+        if self.active_chat_id.is_some_and(|prev| prev != chat_id) {
+            self.cleanup_chat_exit_state();
+        }
+        self.pending_commands
+            .retain(|cmd| !matches!(cmd, CoreCommand::SelectChat { .. }));
+        self.active_chat_id = Some(chat_id);
     }
 
     #[must_use]
@@ -825,7 +844,7 @@ impl MobileUi {
         }
     }
 
-    fn cleanup_chat_exit(&mut self) {
+    fn cleanup_chat_exit_state(&mut self) {
         self.close_picker();
         self.chat.reset();
         self.pinned_images.clear();
@@ -833,6 +852,10 @@ impl MobileUi {
         self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
         self.ime.set_focused_field(None);
         self.active_chat_id = None;
+    }
+
+    fn cleanup_chat_exit(&mut self) {
+        self.cleanup_chat_exit_state();
         let next_chat_id = self.stack.screens().iter().rev().find_map(|s| match s {
             ScreenId::Chat(id) => Some(*id),
             _ => None,
@@ -840,6 +863,66 @@ impl MobileUi {
         self.pending_commands.push(CoreCommand::SelectChat {
             chat_id: next_chat_id,
         });
+    }
+
+    fn cleanup_exited_ui_state(&mut self, next_screens: &[ScreenId]) {
+        let mut had_new_chat_sheet = false;
+        let mut had_chat_sheet = false;
+        for overlay in self.stack.overlays() {
+            if let OverlayKind::BottomSheet { kind, .. } = &overlay.kind {
+                match kind {
+                    BottomSheetKind::NewChatOrGroup => had_new_chat_sheet = true,
+                    BottomSheetKind::ChatMembersAndSearch => had_chat_sheet = true,
+                    _ => {}
+                }
+            }
+        }
+        let had_interactive_overlay = self.stack.has_interactive_overlay();
+        let had_call = self.stack.screens().contains(&ScreenId::Call);
+        let had_settings = self.stack.screens().contains(&ScreenId::Settings);
+        let had_media_viewer = self.stack.screens().contains(&ScreenId::MediaViewer);
+        let prev_screen = self.stack.current_screen();
+
+        if had_new_chat_sheet {
+            self.cleanup_sheet(BottomSheetKind::NewChatOrGroup);
+        }
+        if had_chat_sheet {
+            self.cleanup_sheet(BottomSheetKind::ChatMembersAndSearch);
+        }
+        if had_interactive_overlay {
+            self.ime.set_focused_field(None);
+        }
+        if self.ime.is_picker_open() {
+            self.close_picker();
+        }
+        self.scroller.abort();
+        self.fling_in_picker = false;
+        self.recognizer.reset();
+
+        if !next_screens.contains(&ScreenId::Call)
+            && (had_call || self.fullscreen_live || self.call.is_fullscreen())
+        {
+            self.fullscreen_live = false;
+            self.call.reset();
+            self.pinch_zoom.reset();
+        }
+        if !next_screens.contains(&ScreenId::Settings) && had_settings {
+            self.cleanup_settings_exit();
+        }
+        if !next_screens.contains(&ScreenId::MediaViewer)
+            && (had_media_viewer || self.media_viewer.item().is_some())
+        {
+            self.pinch_zoom.reset();
+            self.media_viewer.reset();
+            self.ime.set_focused_field(None);
+        }
+        if !next_screens.contains(&ScreenId::Chats) && self.chats.is_search_open() {
+            self.chats.set_search_open(false);
+            self.ime_texts.remove(&ImeFieldId::ChatsSearch);
+        }
+        if next_screens.last().copied() != Some(prev_screen) {
+            self.ime.set_focused_field(None);
+        }
     }
 
     fn clear_settings_upgrade_ime(&mut self) {

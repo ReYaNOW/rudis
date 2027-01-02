@@ -370,6 +370,13 @@ pub(super) struct ActiveScreenShare {
     pub(super) capture: CaptureSession,
     pub(super) video: ScreenVideoPublisher,
     pub(super) audio: Option<ScreenAudioPublisher>,
+    pub(super) pending_audio_republish_mode: Option<ScreenAudioMode>,
+}
+
+#[derive(Debug)]
+pub(super) struct ScreenAudioRepublishError {
+    pub(super) message: String,
+    pub(super) events: Vec<WorkerEvent>,
 }
 
 #[derive(Default)]
@@ -413,30 +420,124 @@ impl ScreenShareManager {
         &mut self,
         room: &R,
         mode: EffectiveNetworkMode,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<WorkerEvent>, ScreenAudioRepublishError> {
         self.effective_mode = mode;
         if self.pending_update_audio_dirty {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(active) = self.active.as_mut() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        let Some(old_audio) = active.audio.take() else {
-            return Ok(());
+        if let Some(old_audio) = active.audio.take() {
+            active.pending_audio_republish_mode = None;
+            let old_sid = old_audio.sid.clone();
+            let source = old_audio.source.clone();
+            let _ = room.unpublish_track(&old_sid).await;
+            return match publish_screen_audio_with_source(room, source, mode).await {
+                Ok(new_pub) => {
+                    active.audio = Some(new_pub);
+                    Ok(Vec::new())
+                }
+                Err(err) => {
+                    active.capture.set_audio_sink(None);
+                    let previous_audio_mode =
+                        std::mem::replace(&mut active.config.audio_mode, ScreenAudioMode::None);
+                    active.pending_audio_republish_mode =
+                        (!matches!(previous_audio_mode, ScreenAudioMode::None))
+                            .then_some(previous_audio_mode);
+                    let ctrl_tx = active.capture.ctrl_sender();
+                    if let Err(rollback_err) = send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateAudio {
+                            audio_mode: ScreenAudioMode::None,
+                            reply,
+                        },
+                        "timed out rolling back screen capture audio mode",
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "failed to roll back screen capture audio mode after republish error: {rollback_err}"
+                        );
+                    }
+                    let (width, height) = target_bounding_box(active.config.resolution);
+                    let events = vec![WorkerEvent::ScreenShareUpdated {
+                        width,
+                        height,
+                        fps: screen_fps_value(active.config.fps),
+                        audio_active: false,
+                    }];
+                    Err(ScreenAudioRepublishError {
+                        message: err,
+                        events,
+                    })
+                }
+            };
+        }
+
+        let Some(restore_mode) = active.pending_audio_republish_mode.take() else {
+            return Ok(Vec::new());
         };
-        let old_sid = old_audio.sid.clone();
-        let source = old_audio.source.clone();
-        let _ = room.unpublish_track(&old_sid).await;
-        match publish_screen_audio_with_source(room, source, mode).await {
-            Ok(new_pub) => {
-                active.audio = Some(new_pub);
-                Ok(())
+        let ctrl_tx = active.capture.ctrl_sender();
+        let restore_for_ctrl = restore_mode.clone();
+        match send_capture_ctrl(
+            &ctrl_tx,
+            |reply| CaptureControlMsg::UpdateAudio {
+                audio_mode: restore_for_ctrl,
+                reply,
+            },
+            "timed out restoring screen capture audio mode",
+        )
+        .await
+        {
+            Ok((true, unavailable_reason)) => match publish_screen_audio(room, mode).await {
+                Ok((audio_pub, audio_src)) => {
+                    active.capture.set_audio_sink(Some(audio_src));
+                    active.audio = Some(audio_pub);
+                    active.config.audio_mode = restore_mode;
+                    let mut events = Vec::new();
+                    if let Some(reason) = unavailable_reason {
+                        events.push(WorkerEvent::ScreenAudioUnavailable { reason });
+                    }
+                    let (width, height) = target_bounding_box(active.config.resolution);
+                    events.push(WorkerEvent::ScreenShareUpdated {
+                        width,
+                        height,
+                        fps: screen_fps_value(active.config.fps),
+                        audio_active: true,
+                    });
+                    Ok(events)
+                }
+                Err(err) => {
+                    active.pending_audio_republish_mode = Some(restore_mode);
+                    if let Err(rollback_err) = send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateAudio {
+                            audio_mode: ScreenAudioMode::None,
+                            reply,
+                        },
+                        "timed out rolling back screen capture audio mode",
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "failed to roll back screen capture audio mode after restore publish error: {rollback_err}"
+                        );
+                    }
+                    Err(ScreenAudioRepublishError {
+                        message: err,
+                        events: Vec::new(),
+                    })
+                }
+            },
+            Ok((false, unavailable_reason)) => {
+                let mut events = Vec::new();
+                if let Some(reason) = unavailable_reason {
+                    events.push(WorkerEvent::ScreenAudioUnavailable { reason });
+                }
+                Ok(events)
             }
-            Err(err) => {
-                active.capture.set_audio_sink(None);
-                active.config.audio_mode = ScreenAudioMode::None;
-                Err(err)
-            }
+            Err(err) => Ok(vec![WorkerEvent::ScreenAudioUnavailable { reason: err }]),
         }
     }
 
@@ -619,6 +720,7 @@ impl ScreenShareManager {
             capture,
             video: video_pub,
             audio: audio_pub,
+            pending_audio_republish_mode: None,
         });
         events.push(WorkerEvent::ScreenShareStarted {
             width,
@@ -680,6 +782,9 @@ impl ScreenShareManager {
         let effective_mode = self.effective_mode;
         self.pending_update_video_dirty = video_changed;
         self.pending_update_audio_dirty = audio_changed;
+        if audio_changed && let Some(active) = self.active.as_mut() {
+            active.pending_audio_republish_mode = None;
+        }
         self.pending_task = Some(tokio::spawn(async move {
             let is_current = || gen_atomic.load(Ordering::Acquire) == generation;
             let mut guard = PendingPublishGuard::new(Arc::clone(&room));
@@ -967,6 +1072,7 @@ impl ScreenShareManager {
             }
 
             if outcome.audio_changed {
+                active.pending_audio_republish_mode = None;
                 active.config.audio_mode = if outcome.new_audio.is_some() {
                     outcome.audio_mode
                 } else {
@@ -986,6 +1092,7 @@ impl ScreenShareManager {
                     events.push(WorkerEvent::ScreenAudioUnavailable { reason });
                 }
             } else if audio_torn_down {
+                active.pending_audio_republish_mode = None;
                 active.capture.set_audio_sink(None);
                 active.audio = None;
                 active.config.audio_mode = ScreenAudioMode::None;
@@ -1051,6 +1158,7 @@ impl ScreenShareManager {
                 };
                 active.capture.set_audio_sink(None);
                 active.config.audio_mode = ScreenAudioMode::None;
+                active.pending_audio_republish_mode = None;
                 if let Some(audio) = active.audio.take()
                     && let Some(room) = room
                 {
@@ -2467,6 +2575,96 @@ mod tests {
                 assert!(opts[2].dtx);
                 assert!(opts[2].red);
                 assert_eq!(opts[2].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
+            }
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn republish_audio_for_mode_failure_cleans_up_capture_emits_updated_and_recovers_on_retry() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let room = Arc::new(OrderedRoomOps::new(Arc::clone(&log), None, Some(2)));
+            let mut mgr = ScreenShareManager::default();
+            mgr.set_effective_mode(EffectiveNetworkMode::Normal);
+            let cfg = test_cfg(
+                "mock-republish-fail",
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = Box::new(OrderedUpdateSession {
+                events: Arc::clone(&log),
+                audio_active: true,
+            });
+            let start_outcome = ScreenStartOutcome {
+                generation: gen_id,
+                config: cfg,
+                result: Ok(session),
+            };
+            let started = mgr
+                .complete_start(start_outcome, Some(room.as_ref()), false, shm, tx, false)
+                .await;
+            assert!(started.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareStarted {
+                    audio_active: true,
+                    ..
+                }
+            )));
+
+            // 2nd audio publish fails (simulating mid-reconnect failure): must roll back capture
+            // audio with UpdateAudio(None), clear active.audio/config, and emit ScreenShareUpdated.
+            let err = mgr
+                .republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect_err("second audio publish must fail");
+            assert!(err.events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: false,
+                    ..
+                }
+            )));
+            assert!(
+                log.lock().unwrap().contains(&"capture:update_audio_none"),
+                "failed republish must send UpdateAudio(None) to capture session"
+            );
+            {
+                let active = mgr.active.as_ref().expect("active screen share");
+                assert!(active.audio.is_none());
+                assert_eq!(active.config.audio_mode, ScreenAudioMode::None);
+                assert_eq!(
+                    active.pending_audio_republish_mode,
+                    Some(ScreenAudioMode::System)
+                );
+            }
+
+            // Subsequent retry (e.g. on RoomEvent::Reconnected) must restore screen-share audio.
+            let recovered = mgr
+                .republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect("retry after reconnect must succeed");
+            assert!(recovered.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: true,
+                    ..
+                }
+            )));
+            assert!(
+                log.lock().unwrap().contains(&"capture:update_audio_other"),
+                "retry must re-enable capture audio mode"
+            );
+            {
+                let active = mgr.active.as_ref().expect("active screen share");
+                assert!(active.audio.is_some());
+                assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
+                assert_eq!(active.pending_audio_republish_mode, None);
             }
 
             let _ = mgr.stop_active(Some(room.as_ref())).await;

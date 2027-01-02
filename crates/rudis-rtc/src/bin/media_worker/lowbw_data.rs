@@ -305,71 +305,27 @@ impl LowBwDataEngine {
         self.encoder_hook.has_subscribers() || self.active_subscription.is_some()
     }
 
+    /// Updates the local tile decoder subscription state without emitting `WantScreenTiles` or
+    /// `StopScreenTiles` control packets (`SurvivalVideoArbiter` is the sole sender via
+    /// `SendRoomData` on both Desktop and Android).
     pub(super) fn set_tile_subscription(
         &mut self,
         sub: Option<TileScreenSubscription>,
     ) -> Vec<OutgoingDataPacket> {
-        let mut outgoing = Vec::new();
         let prev_sharer = self.active_subscription.as_ref().map(|s| s.sharer_id);
         let next_sharer = sub.as_ref().map(|s| s.sharer_id);
-
-        if let Some(old_id) = prev_sharer
-            && next_sharer != Some(old_id)
-        {
+        if prev_sharer != next_sharer {
             self.decoder.reset();
-            if let Ok(payload) = serde_json::to_vec(&LowBwControlMessage::StopScreenTiles {
-                target_user_id: old_id,
-            }) {
-                outgoing.push(OutgoingDataPacket {
-                    topic: LOWBW_DATA_TOPIC,
-                    payload,
-                    reliable: true,
-                    destination_identities: vec![old_id],
-                });
-            }
         }
-
-        if let Some(next) = sub {
-            if prev_sharer != Some(next.sharer_id) {
-                self.decoder.reset();
-            }
-            if let Ok(payload) = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
-                target_user_id: next.sharer_id,
-                max_w: next.max_w,
-                max_h: next.max_h,
-                budget_kbps: next.budget_kbps,
-            }) {
-                outgoing.push(OutgoingDataPacket {
-                    topic: LOWBW_DATA_TOPIC,
-                    payload,
-                    reliable: true,
-                    destination_identities: vec![next.sharer_id],
-                });
-            }
-            self.active_subscription = Some(next);
-        } else {
-            self.decoder.reset();
-            self.active_subscription = None;
-        }
-
-        outgoing
+        self.active_subscription = sub;
+        Vec::new()
     }
 
+    /// Re-sending `WantScreenTiles` after reconnect is owned by
+    /// `SurvivalVideoArbiter::on_reconnected` (triggered by `WorkerEvent::Connected`),
+    /// so the worker never emits a duplicate control packet here.
     pub(super) fn resend_active_subscription(&self) -> Option<OutgoingDataPacket> {
-        let sub = self.active_subscription.as_ref()?;
-        let payload = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
-            target_user_id: sub.sharer_id,
-            max_w: sub.max_w,
-            max_h: sub.max_h,
-            budget_kbps: sub.budget_kbps,
-        })
-        .ok()?;
-        Some(OutgoingDataPacket {
-            topic: LOWBW_DATA_TOPIC,
-            payload,
-            reliable: true,
-            destination_identities: vec![sub.sharer_id],
-        })
+        None
     }
 
     pub(super) fn on_screen_share_stopped(&mut self) {
@@ -658,23 +614,34 @@ mod tests {
         let mut sender_engine = LowBwDataEngine::new(sharer_id);
         let mut viewer_engine = LowBwDataEngine::new(viewer_id);
 
-        // Viewer subscribes to sharer -> emits WantScreenTiles.
+        // Viewer subscribes to sharer: LowBwDataEngine only updates local decoder state
+        // (SurvivalVideoArbiter is the sole sender of WantScreenTiles/StopScreenTiles).
         let want_pkts = viewer_engine.set_tile_subscription(Some(TileScreenSubscription {
             sharer_id,
             max_w: 160,
             max_h: 90,
             budget_kbps: 120,
         }));
-        assert_eq!(want_pkts.len(), 1);
-        assert_eq!(want_pkts[0].topic, LOWBW_DATA_TOPIC);
+        assert!(
+            want_pkts.is_empty(),
+            "LowBwDataEngine must not duplicate WantScreenTiles emitted by SurvivalVideoArbiter"
+        );
 
-        // Sharer receives WantScreenTiles via DataReceived (sender identity = viewer_id).
+        // Sharer receives WantScreenTiles emitted by SurvivalVideoArbiter via DataReceived
+        // (sender identity = viewer_id).
+        let want_payload = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
+            target_user_id: sharer_id,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 120,
+        })
+        .expect("serialize WantScreenTiles");
         let viewer_str = viewer_id.to_string();
         assert_eq!(
             sender_engine.on_data_received(
                 Some(&viewer_str),
                 Some(LOWBW_DATA_TOPIC),
-                &want_pkts[0].payload,
+                &want_payload,
                 &shm_writer,
                 true,
                 t0,
@@ -1033,5 +1000,51 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn set_tile_subscription_and_reconnect_resend_do_not_duplicate_control_packets() {
+        let sharer_a = Uuid::new_v4();
+        let sharer_b = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let mut viewer_engine = LowBwDataEngine::new(viewer_id);
+
+        let sub_a = TileScreenSubscription {
+            sharer_id: sharer_a,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 120,
+        };
+        let sub_b = TileScreenSubscription {
+            sharer_id: sharer_b,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 48,
+        };
+
+        // Initial subscribe updates local state without emitting duplicate WantScreenTiles.
+        assert!(
+            viewer_engine
+                .set_tile_subscription(Some(sub_a.clone()))
+                .is_empty()
+        );
+        assert!(viewer_engine.needs_pacing());
+
+        // Repeated call with the same target emits no control packets and keeps state active.
+        assert!(viewer_engine.set_tile_subscription(Some(sub_a)).is_empty());
+        assert!(viewer_engine.needs_pacing());
+
+        // Reconnect resend is owned by SurvivalVideoArbiter::on_reconnected.
+        assert!(viewer_engine.resend_active_subscription().is_none());
+
+        // Switching target resets local decoder state without emitting duplicate Stop/Want packets.
+        assert!(viewer_engine.set_tile_subscription(Some(sub_b)).is_empty());
+        assert!(viewer_engine.needs_pacing());
+        assert!(viewer_engine.decoder.rgba_frame().is_none());
+
+        // Unsubscribing clears local state without emitting duplicate StopScreenTiles.
+        assert!(viewer_engine.set_tile_subscription(None).is_empty());
+        assert!(!viewer_engine.needs_pacing());
+        assert!(viewer_engine.resend_active_subscription().is_none());
     }
 }

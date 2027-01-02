@@ -1078,4 +1078,119 @@ mod tests {
         let survival_actions = arbiter.set_mode(EffectiveNetworkMode::Survival, false, now);
         assert!(has_track_sub(&survival_actions, "TR_1", true, None, false));
     }
+
+    fn tile_control_messages(actions: &[ArbiterAction]) -> Vec<(LowBwControlMessage, Vec<Uuid>)> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                ArbiterAction::SendRoomData {
+                    topic,
+                    payload,
+                    destination_identities,
+                    ..
+                } if topic == LOWBW_DATA_TOPIC => {
+                    let msg: LowBwControlMessage =
+                        serde_json::from_slice(payload).expect("valid lowbw control JSON");
+                    matches!(
+                        msg,
+                        LowBwControlMessage::WantScreenTiles { .. }
+                            | LowBwControlMessage::StopScreenTiles { .. }
+                    )
+                    .then_some((msg, destination_identities.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tile_subscription_emits_single_control_packet_per_transition_and_reconnect() {
+        let mut arbiter = SurvivalVideoArbiter::new();
+        let sharer_a = Uuid::new_v4();
+        let sharer_b = Uuid::new_v4();
+        let now = Instant::now();
+
+        let _ = arbiter.set_mode(EffectiveNetworkMode::Survival, false, now);
+
+        // Initial subscribe emits exactly one WantScreenTiles to sharer_a.
+        let sub_actions = arbiter.on_remote_track_published(
+            sharer_a,
+            RemoteTrackKind::ScreenShare,
+            "TR_S1".to_string(),
+            now,
+        );
+        let sub_msgs = tile_control_messages(&sub_actions);
+        assert_eq!(sub_msgs.len(), 1);
+        assert!(matches!(
+            sub_msgs[0].0,
+            LowBwControlMessage::WantScreenTiles { target_user_id, .. }
+                if target_user_id == sharer_a
+        ));
+        assert_eq!(sub_msgs[0].1, vec![sharer_a]);
+
+        // Repeated call with the same target emits zero Want/Stop packets.
+        let repeat_actions = arbiter.set_pinned_user(Some(sharer_a), now);
+        assert!(tile_control_messages(&repeat_actions).is_empty());
+
+        // Reconnect emits exactly one WantScreenTiles; inventory re-publish emits zero.
+        let reconnect_actions = arbiter.on_reconnected();
+        let reconnect_msgs = tile_control_messages(&reconnect_actions);
+        assert_eq!(reconnect_msgs.len(), 1);
+        assert!(matches!(
+            reconnect_msgs[0].0,
+            LowBwControlMessage::WantScreenTiles { target_user_id, .. }
+                if target_user_id == sharer_a
+        ));
+        assert_eq!(reconnect_msgs[0].1, vec![sharer_a]);
+        let repub_actions = arbiter.on_remote_track_published(
+            sharer_a,
+            RemoteTrackKind::ScreenShare,
+            "TR_S1".to_string(),
+            now,
+        );
+        assert!(tile_control_messages(&repub_actions).is_empty());
+
+        // Publishing a second sharer while sharer_a is pinned does not switch or re-send.
+        let second_pub = arbiter.on_remote_track_published(
+            sharer_b,
+            RemoteTrackKind::ScreenShare,
+            "TR_S2".to_string(),
+            now,
+        );
+        assert!(tile_control_messages(&second_pub).is_empty());
+
+        // Switching target emits StopScreenTiles(sharer_a) + WantScreenTiles(sharer_b) once each.
+        let switch_actions = arbiter.set_pinned_user(Some(sharer_b), now);
+        let switch_msgs = tile_control_messages(&switch_actions);
+        assert_eq!(switch_msgs.len(), 2);
+        assert_eq!(
+            switch_msgs[0],
+            (
+                LowBwControlMessage::StopScreenTiles {
+                    target_user_id: sharer_a,
+                },
+                vec![sharer_a],
+            )
+        );
+        assert!(matches!(
+            switch_msgs[1].0,
+            LowBwControlMessage::WantScreenTiles { target_user_id, .. }
+                if target_user_id == sharer_b
+        ));
+        assert_eq!(switch_msgs[1].1, vec![sharer_b]);
+
+        // Unsubscribing on return to Normal emits exactly one StopScreenTiles(sharer_b).
+        let normal_actions = arbiter.set_mode(EffectiveNetworkMode::Normal, false, now);
+        let normal_msgs = tile_control_messages(&normal_actions);
+        assert_eq!(normal_msgs.len(), 1);
+        assert_eq!(
+            normal_msgs[0],
+            (
+                LowBwControlMessage::StopScreenTiles {
+                    target_user_id: sharer_b,
+                },
+                vec![sharer_b],
+            )
+        );
+    }
 }

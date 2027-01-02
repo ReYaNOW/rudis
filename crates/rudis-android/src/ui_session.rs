@@ -853,10 +853,7 @@ impl<E: Executor> UiSession<E> {
                         let _ = self.mobile_ui.on_back();
                     }
                     if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
-                        self.mobile_ui.replace_root(ScreenId::Chats);
-                        self.mobile_ui
-                            .stack_mut()
-                            .push_screen(ScreenId::Chat(target_chat_id));
+                        self.mobile_ui.open_chat_from_root(target_chat_id);
                     }
                     send_cmd(CoreCommand::SelectChat {
                         chat_id: Some(target_chat_id),

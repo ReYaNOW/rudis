@@ -440,16 +440,19 @@ impl PartFileStorage for PlatformStateStorage {
     fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
         let (part_path, meta_path) = self.resolve_part_paths(key)?;
         let (_, dest_path) = self.resolve_rel(dest_rel_path, false)?;
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
-        }
         {
-            let file =
-                fs::File::open(&part_path).map_err(|err| StorageError::Io(err.to_string()))?;
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .map_err(|err| StorageError::Io(err.to_string()))?;
             file.sync_all()
                 .map_err(|err| StorageError::Io(err.to_string()))?;
         }
-        fs::rename(&part_path, &dest_path).map_err(|err| StorageError::Io(err.to_string()))?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        rudis_platform::replace_file_with_retry(&part_path, &dest_path)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
         let _ = rudis_platform::remove_path_entry(&meta_path);
         Ok(())
     }
@@ -929,6 +932,50 @@ mod tests {
 
         storage.delete_file("settings.json").unwrap();
         assert_eq!(storage.read_file("settings.json").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_file_storage_commit_atomic_overwrites_existing_and_preserves_on_missing_part() {
+        let root = temp_test_dir("part-commit-atomic");
+        let storage = PlatformStateStorage::new(root.clone());
+        let dest_rel = "cache/attachments/sample.bin";
+
+        // 1. Initial multi-chunk commit creates destination and cleans up part + meta files.
+        assert_eq!(storage.append_chunk("dl-1", b"hello ").unwrap(), 6);
+        assert_eq!(storage.append_chunk("dl-1", b"world").unwrap(), 11);
+        storage.write_meta("dl-1", br#"{"etag":"v1"}"#).unwrap();
+        storage.commit_atomic("dl-1", dest_rel).unwrap();
+
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(storage.file_len("dl-1").unwrap(), 0);
+        assert_eq!(storage.read_meta("dl-1").unwrap(), None);
+
+        // 2. Committing a new part over an existing destination atomically replaces it.
+        assert_eq!(storage.append_chunk("dl-2", b"replaced-v2").unwrap(), 11);
+        storage.write_meta("dl-2", br#"{"etag":"v2"}"#).unwrap();
+        storage.commit_atomic("dl-2", dest_rel).unwrap();
+
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"replaced-v2".to_vec())
+        );
+        assert_eq!(storage.file_len("dl-2").unwrap(), 0);
+        assert_eq!(storage.read_meta("dl-2").unwrap(), None);
+
+        // 3. Missing part file returns an I/O error without disturbing the existing destination.
+        assert!(matches!(
+            storage.commit_atomic("missing-part", dest_rel),
+            Err(StorageError::Io(_))
+        ));
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"replaced-v2".to_vec())
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
