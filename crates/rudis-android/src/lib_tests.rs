@@ -113,8 +113,14 @@ fn test_snapshot_observer_tracks_suspend_and_logout_without_activity() {
     let (snap_tx, snap_rx) = watch::channel(Arc::new(initial));
     let (shut_tx, shut_rx) = watch::channel(false);
 
-    let handle = spawn_snapshot_observer(snap_rx, shut_rx, shell.clone(), Arc::clone(&epoch))
-        .expect("spawn observer");
+    let media = Arc::new(AndroidMediaEngine::new(
+        Arc::new(NoopCallBridge),
+        Arc::new(CountingUiWaker::new()),
+        Arc::new(AudioPipelineState::new()),
+    ));
+    let handle =
+        spawn_snapshot_observer(snap_rx, shut_rx, shell.clone(), Arc::clone(&epoch), media)
+            .expect("spawn observer");
 
     // Wait for observer thread to observe initial non-suspended state.
     for _ in 0..50 {

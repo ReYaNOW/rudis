@@ -560,9 +560,6 @@ impl AndroidMediaEngine {
                 transport,
                 available_incoming_bitrate_kbps,
             } => {
-                if self.tile_sub_active.load(Ordering::Acquire) {
-                    let _ = self.poll_tile_ack_keepalive();
-                }
                 return self.emit_event_for_session(
                     call_session_id,
                     MediaEvent::ConnectionQualityChanged {
@@ -635,8 +632,7 @@ impl AndroidMediaEngine {
                     {
                         let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
                         lowbw.clear_participant(user_id);
-                        self.tile_sub_active
-                            .store(lowbw.active_tile_sub.is_some(), Ordering::Release);
+                        self.set_tile_sub_active(lowbw.active_tile_sub.is_some());
                     }
                     return self.emit_event_for_session(
                         call_session_id,
@@ -692,11 +688,9 @@ impl AndroidMediaEngine {
         sub: Option<TileScreenSubscription>,
     ) -> Result<(), MediaEngineError> {
         let active = sub.is_some();
-        self.lowbw
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_tile_subscription(sub);
-        self.tile_sub_active.store(active, Ordering::Release);
+        let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+        lowbw.set_tile_subscription(sub);
+        self.set_tile_sub_active(active);
         Ok(())
     }
 

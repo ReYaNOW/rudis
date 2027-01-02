@@ -18,7 +18,7 @@ use rudis_denoise::{
     TARGET_SAMPLE_RATE, VoiceGate, VoiceNoiseSuppressor, fast_enhancer_available, soft_clip,
 };
 use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
 use crate::protocol::{
@@ -747,6 +747,7 @@ pub struct AndroidMediaEngine {
     next_session_id: AtomicU64,
     call_session_id: AtomicU64,
     tile_sub_active: AtomicBool,
+    tile_sub_watch_tx: watch::Sender<bool>,
     events_tx: broadcast::Sender<MediaEvent>,
     state: Mutex<MediaEngineState>,
     video_slots: Mutex<HashMap<VideoSlot, VideoSlotState>>,
@@ -761,6 +762,7 @@ impl AndroidMediaEngine {
         audio_pipeline: Arc<AudioPipelineState>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(128);
+        let (tile_sub_watch_tx, _) = watch::channel(false);
         Self {
             bridge,
             waker,
@@ -768,11 +770,30 @@ impl AndroidMediaEngine {
             next_session_id: AtomicU64::new(1),
             call_session_id: AtomicU64::new(0),
             tile_sub_active: AtomicBool::new(false),
+            tile_sub_watch_tx,
             events_tx,
             state: Mutex::new(MediaEngineState::new()),
             video_slots: Mutex::new(HashMap::new()),
             lowbw: Mutex::new(media_lowbw::LowBwDataState::new()),
         }
+    }
+
+    /// Subscribes to tile-screen subscription active/inactive transitions.
+    #[must_use]
+    pub(crate) fn subscribe_tile_sub_active(&self) -> watch::Receiver<bool> {
+        self.tile_sub_watch_tx.subscribe()
+    }
+
+    pub(super) fn set_tile_sub_active(&self, active: bool) {
+        self.tile_sub_active.store(active, Ordering::Release);
+        self.tile_sub_watch_tx.send_if_modified(|current| {
+            if *current == active {
+                false
+            } else {
+                *current = active;
+                true
+            }
+        });
     }
 
     #[must_use]
@@ -1086,8 +1107,10 @@ impl MediaEngine for AndroidMediaEngine {
             };
 
             self.call_session_id.store(sid, Ordering::Release);
-            self.tile_sub_active.store(false, Ordering::Release);
-            self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            {
+                self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+                self.set_tile_sub_active(false);
+            }
             self.video_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1174,8 +1197,10 @@ impl MediaEngine for AndroidMediaEngine {
             }
 
             self.audio_pipeline.set_active_session(0);
-            self.tile_sub_active.store(false, Ordering::Release);
-            self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            {
+                self.lowbw.lock().unwrap_or_else(|e| e.into_inner()).reset();
+                self.set_tile_sub_active(false);
+            }
             self.video_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

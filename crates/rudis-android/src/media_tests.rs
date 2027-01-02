@@ -914,3 +914,212 @@ fn android_pipeline_uses_silence_bypass_with_preroll() {
     assert_eq!(pipeline.fe_calls_for_test(), calls_before_non48k);
     assert!(pipeline.desired_webrtc_ns());
 }
+
+#[test]
+fn android_tile_ack_background_timer_flushes_without_stats_and_stops_on_unsubscribe_or_leave() {
+    use rudis_core::{MediaEngine as _, SecretStoreError};
+    use rudis_media::tile_codec::TileAck;
+
+    struct NoopKeystore;
+    impl crate::storage::KeystoreBridge for NoopKeystore {
+        fn save_secret(&self, _: &str, _: &[u8]) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+        fn load_secret(&self, _: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
+            Ok(None)
+        }
+        fn delete_secret(&self, _: &str) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+    }
+
+    struct NoopNotifications;
+    impl crate::NotificationBridge for NoopNotifications {
+        fn notify_message(&self, _: Uuid, _: &str, _: &str) {}
+        fn start_ringtone(&self, _: Uuid, _: &str) {}
+        fn stop_ringtone(&self) {}
+        fn play_message_sound(&self) {}
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    struct NoopShell;
+    impl crate::HostShellBridge for NoopShell {
+        fn set_network_callback_active(&self, _: bool) {}
+        fn clear_upload_cache(&self) {}
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let files_dir = std::env::temp_dir().join(format!("rudis-tile-timer-{}", Uuid::new_v4()));
+    let bridge = Arc::new(RecordingLowBwBridge::default());
+    let host = crate::RudisCoreHost::new(
+        crate::HostInitConfig {
+            files_dir: files_dir.clone(),
+            device_label: "Test".to_string(),
+            default_server_url: None,
+            os_version: "Android 15".to_string(),
+        },
+        crate::HostBridges {
+            keystore: Arc::new(NoopKeystore),
+            media: bridge.clone(),
+            notifications: Arc::new(NoopNotifications),
+            shell: Arc::new(NoopShell),
+            waker: Arc::new(rudis_core::CountingUiWaker::new()),
+        },
+    )
+    .expect("host init");
+
+    host.media()
+        .set_leave_ack_timeout(Duration::from_millis(20));
+
+    let sharer_id = Uuid::new_v4();
+    rt.block_on(async {
+        host.media()
+            .join_room(JoinParams {
+                url: "wss://lk.example".into(),
+                token: "tok-timer".into(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: Some(CAMERA_FRONT_ID.into()),
+                ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Survival,
+                probe_pending: false,
+            })
+            .await
+            .expect("join_room");
+    });
+    let sid = host.media().current_call_session_id();
+    assert_ne!(sid, 0);
+
+    let sub = rudis_core::TileScreenSubscription {
+        sharer_id,
+        max_w: 64,
+        max_h: 64,
+        budget_kbps: 45,
+    };
+    host.media()
+        .set_tile_screen_subscription(Some(sub.clone()))
+        .expect("subscribe tiles");
+
+    // First tile emits an immediate TileAck; second tile right after is batched for 200ms.
+    let batch1 = make_zstd_tile_batch(1, 64, 64, 0, 1, [0x11, 0x22, 0x33]);
+    let batch2 = make_zstd_tile_batch(1, 64, 64, 1, 2, [0x44, 0x55, 0x66]);
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch1,
+    ));
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch2,
+    ));
+    assert_eq!(
+        bridge.published_data.lock().unwrap().len(),
+        1,
+        "second tile ACK must be pending until ACK_BATCH_INTERVAL elapses"
+    );
+
+    // Without any ConnectionQualityChanged event, the 250ms background timer must flush ACK #2.
+    for _ in 0..60 {
+        if bridge.published_data.lock().unwrap().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    {
+        let sent = bridge.published_data.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "background timer must publish deferred TileAck without ConnectionQualityChanged"
+        );
+        assert_eq!(sent[1].0, sid);
+        assert_eq!(sent[1].1, rudis_proto::SCREEN_TILE_DATA_TOPIC);
+        assert!(!sent[1].3, "TileAck must be sent lossy");
+        assert_eq!(sent[1].4, vec![sharer_id]);
+        let ack = TileAck::decode(&sent[1].2).expect("valid deferred TileAck");
+        assert_eq!(ack.stream_epoch, 1);
+        assert_eq!(ack.entries.len(), 1);
+        assert_eq!(ack.entries[0].tile_idx, 1);
+        assert_eq!(ack.entries[0].tile_ver, 2);
+    }
+
+    // Unsubscribing must stop further timer-driven ACKs.
+    host.media()
+        .set_tile_screen_subscription(None)
+        .expect("unsubscribe tiles");
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        bridge.published_data.lock().unwrap().len(),
+        2,
+        "no TileAck should be published after unsubscribing"
+    );
+
+    // ParticipantDisconnected for the active sharer must deactivate the timer.
+    host.media()
+        .set_tile_screen_subscription(Some(sub.clone()))
+        .expect("resubscribe for disconnect check");
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch1,
+    ));
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch2,
+    ));
+    assert_eq!(bridge.published_data.lock().unwrap().len(), 3);
+    assert!(host.media().on_room_event(
+        sid,
+        crate::protocol::AndroidRoomEvent::ParticipantDisconnected {
+            identity: sharer_id.to_string(),
+        },
+    ));
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        bridge.published_data.lock().unwrap().len(),
+        3,
+        "no deferred TileAck should fire after sharer ParticipantDisconnected"
+    );
+
+    // leave_room must deactivate the timer and prevent deferred TileAck publication.
+    host.media()
+        .set_tile_screen_subscription(Some(sub))
+        .expect("resubscribe for leave check");
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch1,
+    ));
+    assert!(host.media().on_room_data_received(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch2,
+    ));
+    assert_eq!(bridge.published_data.lock().unwrap().len(), 4);
+    rt.block_on(async {
+        host.media().leave_room().await.expect("leave_room");
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        bridge.published_data.lock().unwrap().len(),
+        4,
+        "no deferred TileAck should fire after leave_room"
+    );
+
+    // Dropping host must shut down the observer thread cleanly without hanging.
+    drop(host);
+    let _ = std::fs::remove_dir_all(&files_dir);
+}
