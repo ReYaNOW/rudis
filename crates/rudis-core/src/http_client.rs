@@ -1320,8 +1320,28 @@ impl HttpClient {
         }
 
         let complete_url = self.endpoint(&["api", "v1", "uploads", &upload_seg, "complete"])?;
-        self.send_authed_json(Method::POST, complete_url, Option::<&()>::None)
+        match self
+            .send_authed_json(Method::POST, complete_url, Option::<&()>::None)
             .await
+        {
+            Ok(attachment) => Ok(attachment),
+            Err(err) => {
+                let should_abort = match &err {
+                    HttpError::Api { error, .. } => matches!(
+                        error.code,
+                        ErrorCode::AttachmentInvalid
+                            | ErrorCode::PayloadTooLarge
+                            | ErrorCode::ValidationError
+                    ),
+                    HttpError::HttpStatus { status, .. } => matches!(status, 413 | 415 | 422),
+                    _ => false,
+                };
+                if should_abort {
+                    let _ = self.abort_resumable_upload(upload_id).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Aborts a resumable upload on the server (`DELETE /api/v1/uploads/{upload_id}`).
@@ -3077,5 +3097,166 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(av2, AvatarFetchOutcome::NotModified);
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_aborts_on_terminal_complete_4xx_only() {
+        use axum::Json;
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{delete, post, put};
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        enum CompleteReply {
+            Plain(u16),
+            Api(u16, ErrorCode, &'static str),
+        }
+
+        let chat_id = Uuid::new_v4();
+        let upload_id = Uuid::new_v4();
+        let complete_reply = Arc::new(StdMutex::new(CompleteReply::Plain(422)));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+
+        let complete_reply_route = Arc::clone(&complete_reply);
+        let delete_calls_route = Arc::clone(&delete_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/chats/{chat_id}/uploads/init",
+                post(move || async move {
+                    Json(ResumableUploadInitResponse {
+                        upload_id,
+                        chunk_size: 16,
+                        received_bytes: 0,
+                        status: ResumableUploadStatus::Uploading,
+                        attachment: None,
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/chunk",
+                put(move |AxumPath(id): AxumPath<Uuid>| async move {
+                    Json(ResumableUploadChunkResponse {
+                        upload_id: id,
+                        received_bytes: 16,
+                        total_bytes: 16,
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/complete",
+                post(move || {
+                    let reply = Arc::clone(&complete_reply_route);
+                    async move {
+                        let next = reply.lock().unwrap().clone();
+                        match next {
+                            CompleteReply::Plain(status) => {
+                                let code = StatusCode::from_u16(status)
+                                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                                (code, "complete failed").into_response()
+                            }
+                            CompleteReply::Api(status, err_code, msg) => {
+                                let code = StatusCode::from_u16(status)
+                                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                                (code, Json(ApiError::new(err_code, msg))).into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/auth/refresh",
+                post(|| async { StatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                delete(move || {
+                    let calls = Arc::clone(&delete_calls_route);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).unwrap();
+        client.set_tokens(Some(test_tokens())).await;
+
+        let payload = vec![0xABu8; 16];
+        let spec = ResumableUploadSpec {
+            chat_id,
+            client_upload_id: Uuid::new_v4(),
+            mode: AttachmentUploadMode::File,
+            filename: "bad.bin",
+            mime_type: "application/octet-stream",
+            sha256_expected: None,
+            chunk_size: 16,
+        };
+
+        // Terminal plain HTTP statuses (413, 415, 422) and terminal API validation errors
+        // must trigger best-effort DELETE abort.
+        let mut expected_deletes = 0usize;
+        for (reply, expected_status) in [
+            (CompleteReply::Plain(422), 422u16),
+            (CompleteReply::Plain(413), 413),
+            (CompleteReply::Plain(415), 415),
+            (
+                CompleteReply::Api(400, ErrorCode::AttachmentInvalid, "invalid image"),
+                400,
+            ),
+            (
+                CompleteReply::Api(413, ErrorCode::PayloadTooLarge, "file too large"),
+                413,
+            ),
+            (
+                CompleteReply::Api(400, ErrorCode::ValidationError, "bad mime"),
+                400,
+            ),
+        ] {
+            client.set_tokens(Some(test_tokens())).await;
+            *complete_reply.lock().unwrap() = reply;
+            let err = client
+                .upload_attachment_resumable(&spec, &payload, |_, _| {})
+                .await
+                .expect_err("terminal complete error must fail");
+            assert_eq!(err.status(), Some(expected_status));
+            expected_deletes += 1;
+            assert_eq!(delete_calls.load(Ordering::SeqCst), expected_deletes);
+        }
+
+        // Non-terminal errors (including 400 BadRequest "upload is incomplete", 401/403/409,
+        // 404/408/410/429/503) must NOT abort the upload.
+        for (reply, expected_status) in [
+            (
+                CompleteReply::Api(400, ErrorCode::BadRequest, "upload is incomplete"),
+                400u16,
+            ),
+            (CompleteReply::Plain(400), 400),
+            (CompleteReply::Plain(401), 401),
+            (CompleteReply::Plain(403), 403),
+            (CompleteReply::Plain(404), 404),
+            (CompleteReply::Plain(408), 408),
+            (CompleteReply::Plain(409), 409),
+            (CompleteReply::Plain(410), 410),
+            (CompleteReply::Plain(429), 429),
+            (CompleteReply::Plain(503), 503),
+        ] {
+            client.set_tokens(Some(test_tokens())).await;
+            *complete_reply.lock().unwrap() = reply;
+            let err = client
+                .upload_attachment_resumable(&spec, &payload, |_, _| {})
+                .await
+                .expect_err("non-2xx complete must fail");
+            assert_eq!(err.status(), Some(expected_status));
+            assert_eq!(
+                delete_calls.load(Ordering::SeqCst),
+                expected_deletes,
+                "status {expected_status} must not trigger abort"
+            );
+        }
     }
 }

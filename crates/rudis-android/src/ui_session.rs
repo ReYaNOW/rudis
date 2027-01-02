@@ -23,6 +23,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::RudisCoreHost;
+use crate::egl::PresentOutcome;
 use crate::protocol::{ActivityEvent, ProtocolError, TrimLevel, parse_activity_event};
 use crate::storage::AndroidStateStorage;
 
@@ -36,7 +37,7 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub trait SurfaceBackend: Send {
     fn resize_surface(&mut self, width: u32, height: u32);
     fn destroy_surface(&mut self);
-    fn present(&mut self);
+    fn present(&mut self) -> PresentOutcome;
 }
 
 /// Generation-guarded [`UiWaker`] holding an atomic/weak binding to the active `MainActivity`.
@@ -545,18 +546,22 @@ impl<E: Executor> UiSession<E> {
         true
     }
 
-    /// Handles `surfaceDestroyed`: resets all GPU caches via [`MobileUi::on_gpu_lost`] and
-    /// drops the executor without issuing any GL calls, then releases the EGL surface.
-    pub fn on_surface_destroyed(&mut self, activity_gen: u64) -> bool {
-        if !self.is_active_gen(activity_gen) {
-            return false;
-        }
+    fn release_gpu_surface(&mut self) {
         self.mobile_ui
             .on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos);
         self.executor = None;
         self.surface_backend.destroy_surface();
         self.viewport_px = (0, 0);
         self.last_sent_ime_fields = None;
+    }
+
+    /// Handles `surfaceDestroyed`: resets all GPU caches via [`MobileUi::on_gpu_lost`] and
+    /// drops the executor without issuing any GL calls, then releases the EGL surface.
+    pub fn on_surface_destroyed(&mut self, activity_gen: u64) -> bool {
+        if !self.is_active_gen(activity_gen) {
+            return false;
+        }
+        self.release_gpu_surface();
         true
     }
 
@@ -859,12 +864,33 @@ impl<E: Executor> UiSession<E> {
             output.orientation = retry.orientation;
         }
 
-        if let Some(executor) = self.executor.as_mut() {
+        let present_outcome = if let Some(executor) = self.executor.as_mut() {
             if !self.prep_draw_list.cmds().is_empty() {
                 executor.execute(&self.prep_draw_list);
             }
             executor.execute(&self.draw_list);
-            self.surface_backend.present();
+            Some(self.surface_backend.present())
+        } else {
+            None
+        };
+
+        if let Some(outcome) = present_outcome {
+            match outcome {
+                PresentOutcome::Ok => {}
+                PresentOutcome::ContextLost => {
+                    tracing::warn!(
+                        "present: EGL context lost; resetting GPU caches and releasing surface"
+                    );
+                    self.release_gpu_surface();
+                }
+                PresentOutcome::SurfaceLost => {
+                    tracing::warn!("present: EGL surface lost; releasing surface until recreated");
+                    self.release_gpu_surface();
+                }
+                PresentOutcome::OtherError(code) => {
+                    tracing::warn!("present: eglSwapBuffers error 0x{code:x}");
+                }
+            }
         }
 
         output

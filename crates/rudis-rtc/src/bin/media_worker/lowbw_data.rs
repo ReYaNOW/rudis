@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rudis_core::traits::{TileScreenSubscription, VideoSlot};
 use rudis_media::tile_codec::{
-    MAX_TILE_PACKET_RECV, PACKET_TYPE_ACK, PACKET_TYPE_BATCH, TILE_MAGIC, TileDecoder, TileEncoder,
-    TileSubscriberParams,
+    MAX_TILE_PACKET_RECV, PACKET_TYPE_ACK, PACKET_TYPE_BATCH, PACKET_TYPE_SCROLL, TILE_MAGIC,
+    TileDecoder, TileEncoder, TileSubscriberParams,
 };
 use rudis_proto::lowbw::{LOWBW_DATA_TOPIC, LowBwControlMessage, SCREEN_TILE_DATA_TOPIC};
 use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent};
@@ -435,7 +435,7 @@ impl LowBwDataEngine {
                         self.encoder_hook.on_tile_ack(sender_id, payload, now);
                         DataReceivedAction::Handled
                     }
-                    PACKET_TYPE_BATCH => {
+                    PACKET_TYPE_BATCH | PACKET_TYPE_SCROLL => {
                         if self
                             .active_subscription
                             .as_ref()
@@ -480,10 +480,11 @@ impl LowBwDataEngine {
     ) -> Vec<OutgoingDataPacket> {
         let mut outgoing = Vec::new();
         for (sub_id, pkt) in self.encoder_hook.poll_outgoing_packets(speech_active, now) {
+            let reliable = pkt.get(2) == Some(&PACKET_TYPE_SCROLL);
             outgoing.push(OutgoingDataPacket {
                 topic: SCREEN_TILE_DATA_TOPIC,
                 payload: pkt,
-                reliable: false,
+                reliable,
                 destination_identities: vec![sub_id],
             });
         }

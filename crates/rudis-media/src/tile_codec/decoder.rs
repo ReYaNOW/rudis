@@ -13,9 +13,9 @@ use super::codecs::{
     decode_vp8_tile_raw,
 };
 use super::protocol::{
-    MAX_ACK_ENTRIES_PER_PACKET, PACKET_TYPE_BATCH, PACKET_TYPE_SCROLL, ScrollShift, TILE_MAGIC,
-    TILE_RGB_BYTES, TileAck, TileAckEntry, TileBatch, TileCodecError, TileCodecKind,
-    decompress_zstd_tile, seq_gt,
+    ACK_FLAG_HAS_SCROLL_SEQ, ACK_SCROLL_SEQ_MASK, MAX_ACK_ENTRIES_PER_PACKET, PACKET_TYPE_BATCH,
+    PACKET_TYPE_SCROLL, ScrollShift, TILE_MAGIC, TILE_RGB_BYTES, TileAck, TileAckEntry, TileBatch,
+    TileCodecError, TileCodecKind, decompress_zstd_tile, seq_gt,
 };
 use super::{MAX_TILE_PACKET_RECV, TILE_SIZE};
 
@@ -49,6 +49,8 @@ pub struct TileDecoder {
     tile_states: Vec<DecodedTileState>,
     pending_acks: BTreeMap<u16, (u16, u8)>,
     last_ack_sent_at: Option<Instant>,
+    applied_scroll_seq: u16,
+    scroll_ack_pending: bool,
 }
 
 impl Default for TileDecoder {
@@ -71,6 +73,8 @@ impl TileDecoder {
             tile_states: Vec::new(),
             pending_acks: BTreeMap::new(),
             last_ack_sent_at: None,
+            applied_scroll_seq: 0,
+            scroll_ack_pending: false,
         }
     }
 
@@ -85,6 +89,8 @@ impl TileDecoder {
         self.tile_states.clear();
         self.pending_acks.clear();
         self.last_ack_sent_at = None;
+        self.applied_scroll_seq = 0;
+        self.scroll_ack_pending = false;
     }
 
     /// Returns the decoded opaque `RGBA8` frame if at least one epoch has been initialized.
@@ -138,6 +144,11 @@ impl TileDecoder {
 
         if batch.stream_epoch < self.current_epoch {
             return Err(TileCodecError::StaleEpoch);
+        }
+
+        let batch_scroll_seq = u16::from(batch.flags >> 1);
+        if batch.stream_epoch == self.current_epoch && batch_scroll_seq != self.applied_scroll_seq {
+            return Ok(false);
         }
 
         let new_w = u32::from(batch.frame_w);
@@ -258,6 +269,20 @@ impl TileDecoder {
             return Ok(false);
         }
 
+        let scroll_seq = scroll.reserved;
+        if scroll_seq != 0 {
+            if scroll_seq <= self.applied_scroll_seq {
+                // Duplicate or already-applied ScrollShift: avoid double-shift, re-ACK.
+                self.scroll_ack_pending = true;
+                return Ok(false);
+            }
+            if scroll_seq != self.applied_scroll_seq.saturating_add(1) {
+                // Out-of-order scroll after a dropped earlier ScrollShift: do not apply.
+                self.scroll_ack_pending = true;
+                return Ok(false);
+            }
+        }
+
         let abs_dy = u32::from(scroll.dy.unsigned_abs());
         if abs_dy == 0 || abs_dy >= self.frame_h {
             return Err(TileCodecError::InvalidPayload);
@@ -361,17 +386,30 @@ impl TileDecoder {
             self.pending_acks.clear();
         }
 
+        if scroll_seq != 0 {
+            self.applied_scroll_seq = scroll_seq;
+            self.scroll_ack_pending = true;
+        }
+
         Ok(true)
     }
 
     /// Returns an encoded `TileAck` when either:
+    /// - A `ScrollShift` acknowledgement is pending (flushed immediately),
     /// - Pending tile ACKs are ready to flush (`150-250 ms` cadence), or
     /// - The `3 s` keepalive interval elapsed on a still screen (`ack_count = 0`).
     pub fn take_pending_ack(&mut self, now: Instant) -> Option<Vec<u8>> {
-        if !self.pending_acks.is_empty() {
-            let due = self
-                .last_ack_sent_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= ACK_BATCH_INTERVAL);
+        let ack_flags = if self.applied_scroll_seq > 0 {
+            ACK_FLAG_HAS_SCROLL_SEQ | ((self.applied_scroll_seq as u8) & ACK_SCROLL_SEQ_MASK)
+        } else {
+            0
+        };
+
+        if self.scroll_ack_pending || !self.pending_acks.is_empty() {
+            let due = self.scroll_ack_pending
+                || self
+                    .last_ack_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= ACK_BATCH_INTERVAL);
             if !due {
                 return None;
             }
@@ -394,10 +432,11 @@ impl TileDecoder {
                 }
             }
 
+            self.scroll_ack_pending = false;
             self.last_ack_sent_at = Some(now);
             let ack = TileAck {
                 stream_epoch: self.current_epoch,
-                flags: 0,
+                flags: ack_flags,
                 entries,
             };
             return ack.encode().ok();
@@ -411,7 +450,7 @@ impl TileDecoder {
             self.last_ack_sent_at = Some(now);
             let ack = TileAck {
                 stream_epoch: self.current_epoch,
-                flags: 0,
+                flags: ack_flags,
                 entries: Vec::new(),
             };
             return ack.encode().ok();
@@ -439,6 +478,8 @@ impl TileDecoder {
         self.tile_states
             .resize(tile_count, DecodedTileState::default());
         self.pending_acks.clear();
+        self.applied_scroll_seq = 0;
+        self.scroll_ack_pending = false;
     }
 
     fn queue_ack(&mut self, tile_idx: u16, tile_ver: u16, res_flag: u8) {

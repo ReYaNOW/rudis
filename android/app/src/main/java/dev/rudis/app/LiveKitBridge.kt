@@ -651,6 +651,8 @@ class LiveKitBridge(
                             },
                             isAppInBackground = { networkProfileState.isAppInBackground() },
                             setCameraStarting = { starting -> cameraStarting = starting },
+                            isCameraFgsUpgraded = { CallForegroundService.isDesiredWithVideo() },
+                            upgradeCameraFgs = { CallForegroundService.upgradeToCameraOrThrow(appContext) },
                             enableCameraTrack = { room.localParticipant.setCameraEnabled(true) },
                             disableCameraTrack = { room.localParticipant.setCameraEnabled(false) },
                             onCameraEnabled = {
@@ -850,16 +852,26 @@ class LiveKitBridge(
                     val existingCam = room.localParticipant
                         .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
                     if (existingCam != null) {
-                        try {
-                            detachSinkByKey("local_preview")
-                            room.localParticipant.unpublishTrack(existingCam, stopOnUnpublish = true)
-                            if (activeSessionId.get() != callSessionId) return@applyNetworkProfileLocked
-                            if (!networkProfileState.isAppInBackground()) {
-                                startLocalCameraLocked(callSessionId, room)
-                            }
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            Log.w(TAG, "setNetworkProfile camera republish failed: $e")
+                        val cameraOutcome = republishCameraForProfile(
+                            isSessionActive = {
+                                shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)
+                            },
+                            isAppInBackground = { networkProfileState.isAppInBackground() },
+                            detachLocalPreview = { detachSinkByKey("local_preview") },
+                            unpublishExistingCamera = {
+                                room.localParticipant.unpublishTrack(existingCam, stopOnUnpublish = true)
+                            },
+                            startLocalCamera = { startLocalCameraLocked(callSessionId, room) },
+                            hasLiveCameraTrack = {
+                                room.localParticipant
+                                    .getTrackPublication(Track.Source.CAMERA)?.track is LocalVideoTrack
+                            },
+                            reattachLocalPreview = { attachLocalCameraSink(callSessionId, room) },
+                            rollbackFailedCameraStart = { rollbackFailedCameraStart(callSessionId) },
+                            onWarning = { msg -> Log.w(TAG, msg) },
+                        )
+                        if (cameraOutcome == CameraRepublishOutcome.STALE_SESSION) {
+                            return@applyNetworkProfileLocked
                         }
                     } else {
                         appliedProfileSessionId = callSessionId
@@ -987,6 +999,8 @@ class LiveKitBridge(
                 },
                 isAppInBackground = { networkProfileState.isAppInBackground() },
                 setCameraStarting = { starting -> cameraStarting = starting },
+                isCameraFgsUpgraded = { CallForegroundService.isDesiredWithVideo() },
+                upgradeCameraFgs = { CallForegroundService.upgradeToCameraOrThrow(appContext) },
                 enableCameraTrack = { room.localParticipant.setCameraEnabled(true) },
                 disableCameraTrack = { room.localParticipant.setCameraEnabled(false) },
                 onCameraEnabled = {
@@ -1961,6 +1975,47 @@ internal fun handleCameraFgsPromotionFailed(
     }
 }
 
+internal enum class CameraRepublishOutcome {
+    STALE_SESSION,
+    BACKGROUNDED,
+    REPUBLISHED,
+    REATTACHED_EXISTING,
+    ROLLED_BACK,
+}
+
+internal suspend fun republishCameraForProfile(
+    isSessionActive: () -> Boolean,
+    isAppInBackground: () -> Boolean,
+    detachLocalPreview: () -> Unit,
+    unpublishExistingCamera: suspend () -> Unit,
+    startLocalCamera: suspend () -> Unit,
+    hasLiveCameraTrack: () -> Boolean,
+    reattachLocalPreview: () -> Unit,
+    rollbackFailedCameraStart: () -> Unit,
+    onWarning: (String) -> Unit,
+): CameraRepublishOutcome {
+    if (!isSessionActive()) return CameraRepublishOutcome.STALE_SESSION
+    try {
+        detachLocalPreview()
+        unpublishExistingCamera()
+        if (!isSessionActive()) return CameraRepublishOutcome.STALE_SESSION
+        if (isAppInBackground()) return CameraRepublishOutcome.BACKGROUNDED
+        startLocalCamera()
+        return CameraRepublishOutcome.REPUBLISHED
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        onWarning("setNetworkProfile camera republish failed: $e")
+        if (!isSessionActive()) return CameraRepublishOutcome.STALE_SESSION
+        return if (hasLiveCameraTrack()) {
+            reattachLocalPreview()
+            CameraRepublishOutcome.REATTACHED_EXISTING
+        } else {
+            rollbackFailedCameraStart()
+            CameraRepublishOutcome.ROLLED_BACK
+        }
+    }
+}
+
 internal enum class CameraEnableOutcome {
     STALE_SESSION,
     ROLLED_BACK_BACKGROUND,
@@ -1978,11 +2033,29 @@ internal suspend fun enableCameraWithBackgroundGuard(
     onRollbackBackground: () -> Unit,
     onRollbackFailed: () -> Unit,
     onWarning: (String) -> Unit,
+    isCameraFgsUpgraded: () -> Boolean = { true },
+    upgradeCameraFgs: () -> Unit = {},
 ): CameraEnableOutcome {
     if (!isSessionActive()) return CameraEnableOutcome.STALE_SESSION
     if (isAppInBackground()) {
         onRollbackBackground()
         return CameraEnableOutcome.ROLLED_BACK_BACKGROUND
+    }
+    if (!isCameraFgsUpgraded()) {
+        try {
+            upgradeCameraFgs()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            onWarning("upgradeToCameraOrThrow failed: $e")
+            if (!isSessionActive()) return CameraEnableOutcome.STALE_SESSION
+            onRollbackFailed()
+            return CameraEnableOutcome.FAILED
+        }
+        if (!isSessionActive()) return CameraEnableOutcome.STALE_SESSION
+        if (isAppInBackground()) {
+            onRollbackBackground()
+            return CameraEnableOutcome.ROLLED_BACK_BACKGROUND
+        }
     }
     setCameraStarting(true)
     try {

@@ -20,6 +20,10 @@ pub const PACKET_TYPE_SCROLL: u8 = 0x03;
 pub const SCROLL_PACKET_LEN: usize = 12;
 /// `TileBatch.flags` bit indicating the body after the 14-byte header is a single zstd frame.
 pub const BATCH_FLAG_ZSTD_BODY: u8 = 0x01;
+/// `TileAck.flags` bit indicating bits `0..7` carry the decoder's `applied_scroll_seq`.
+pub const ACK_FLAG_HAS_SCROLL_SEQ: u8 = 0x80;
+/// Bitmask for the 7-bit `applied_scroll_seq` stored in `TileAck.flags` (and `TileBatch.flags >> 1`).
+pub const ACK_SCROLL_SEQ_MASK: u8 = 0x7F;
 /// Hard ceiling on decompressed bytes for a single tile (`32 * 32 * 4 = 4096`).
 pub const MAX_TILE_DECOMPRESSED_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 4;
 /// Hard ceiling on decompressed bytes for a zstd-compressed `TileBatch` body (`16 KiB`).

@@ -63,3 +63,23 @@
 14. **Авто-пауза локальной камеры арбитром в `Survival` не обновляет `camera_on` в сигналинге звонка** (`crates/rudis-core/src/runtime_lowbw.rs:295-312`)
     - **Поведение:** при падении канала ниже 45 кбит/с арбитр шлёт `PauseLocalCamera` (и позже `ResumeLocalCamera`), но не отправляет `UpdateCallStateRequest { camera_on }`, из-за чего у собеседников плитка участника остаётся в статусе `camera_on = true` (замершая/пустая плитка вместо аватара).
     - **Вопрос:** нужно ли синхронизировать `camera_on = false` с сервером при временной авто-паузе канала, или оставлять как есть, чтобы у собеседников не прыгал layout и плитка автоматически оживала при восстановлении скорости?
+
+15. **Android `AvatarPickedFile` читает файл до 16 МБ синхронно на UI/GL-потоке** (`crates/rudis-android/src/ui_session.rs:682-691`)
+    - **Поведение:** при выборе аватара из галереи `std::fs::read(&path)` выполняется синхронно на UI-потоке (нарушение инварианта «никакого disk I/O на render-потоке», возможен фриз кадра на медленном хранилище).
+    - **Вопрос:** выносить чтение файла в фоновую задачу/поток?
+
+16. **Android `set_audio_output` эмитит `AudioOutputSwitched` даже если устройство не найдено** (`crates/rudis-android/src/media.rs:1079-1086`, `android/app/src/main/java/dev/rudis/app/LiveKitBridge.kt:712-724`)
+    - **Поведение:** если выбранный `device_id` уже отключён (`match == null` в Kotlin), Rust всё равно оптимистично эмитит `AudioOutputSwitched(device_id)` вместо возврата ошибки/актуального устройства.
+    - **Вопрос:** перевести подтверждение `AudioOutputSwitched` строго на ответ от `AudioOutputObserver` / Kotlin?
+
+17. **Android: двойная эмиссия `connected` и `emitRemoteParticipantsInventory` при первичном входе в комнату** (`android/app/src/main/java/dev/rudis/app/LiveKitBridge.kt:1000-1003,1319-1325`)
+    - **Поведение:** при первом подключении к LiveKit оба события отправляются из `RoomEvent.Connected` и повторно из `connectAndPublishInitial`.
+    - **Вопрос:** оставить как идемпотентную страховку или дедуплицировать?
+
+18. **Сервер: `PUT /chunk` на `aborted`-загрузке возвращает `409 Conflict` вместо `410 Gone`** (`crates/rudis-server/src/routes_uploads.rs:583-586`)
+    - **Поведение:** `init_upload` (`368`), `complete_upload` (`732`) и гонка `rows_affected == 0` в том же `upload_chunk` (`669-671`) возвращают `410 Gone`, а явная ветка `status == "aborted"` в `upload_chunk` возвращает `409 Conflict`.
+    - **Вопрос:** унифицировать статус `aborted` везде на `410 Gone`?
+
+19. **Low-bw `spawn_upload_attachment_from_path_lowbw` читает весь файл в RAM перед чанкованной загрузкой** (`crates/rudis-core/src/runtime_lowbw.rs:930-946`)
+    - **Поведение:** несмотря на чанкованную загрузку на сервер, файл сначала целиком загружается в память (`tokio::fs::read`), что при крупных файлах (до 1 GiB) грозит OOM на мобильных устройствах.
+    - **Вопрос:** перевести `upload_attachment_resumable` на потоковое чтение чанков с диска (по `offset`) без загрузки всего файла в RAM?

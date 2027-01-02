@@ -17,8 +17,8 @@ use reqwest::header::{
 use reqwest::multipart::{Form, Part};
 use reqwest::{Client, Response, StatusCode};
 use rudis_proto::{
-    AttachmentDto, AttachmentUploadMode, AuthResponse, ChatDto, CreateGroupRequest,
-    RegisterRequest, ResumableUploadChunkResponse, ResumableUploadConflict,
+    ApiError, AttachmentDto, AttachmentUploadMode, AuthResponse, ChatDto, CreateGroupRequest,
+    ErrorCode, RegisterRequest, ResumableUploadChunkResponse, ResumableUploadConflict,
     ResumableUploadInitRequest, ResumableUploadInitResponse, ResumableUploadStatus,
     SendMessageRequest,
 };
@@ -1199,5 +1199,126 @@ async fn resumable_upload_complete_enforces_attachment_upload_rate_limit_429(poo
     assert!(
         hit_rate_limit,
         "expected 429 Too Many Requests after exhausting ATTACHMENT_UPLOAD_RPM"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn resumable_upload_terminal_complete_errors_abort_and_do_not_leak_quota(pool: PgPool) {
+    let srv = Stage4Server::start(pool.clone(), false).await;
+
+    let alice = srv.register_user("term_err").await;
+    let chat = srv
+        .create_group(&alice.tokens.access_token, "Terminal Err Chat", vec![])
+        .await;
+    let init_path = format!("/api/v1/chats/{}/uploads/init", chat.id);
+
+    for i in 0..MAX_ACTIVE_UPLOADS_PER_USER {
+        let (mode, filename, mime_type, payload, sha256_expected) = if i % 2 == 0 {
+            (
+                AttachmentUploadMode::File,
+                format!("bad_sha_{i}.bin"),
+                "application/octet-stream".to_owned(),
+                b"mismatched-sha-payload".to_vec(),
+                Some("0".repeat(64)),
+            )
+        } else {
+            (
+                AttachmentUploadMode::Image,
+                format!("bad_img_{i}.png"),
+                "image/png".to_owned(),
+                b"not-a-valid-image-payload".to_vec(),
+                None,
+            )
+        };
+
+        let init_resp = srv
+            .post_json(
+                &alice.tokens.access_token,
+                &init_path,
+                &ResumableUploadInitRequest {
+                    client_upload_id: Uuid::new_v4(),
+                    mode,
+                    filename,
+                    mime_type,
+                    total_bytes: payload.len() as i64,
+                    sha256_expected,
+                },
+            )
+            .await;
+        assert_eq!(
+            init_resp.status(),
+            StatusCode::CREATED,
+            "init {i} must succeed"
+        );
+        let init_body: ResumableUploadInitResponse = init_resp.json().await.expect("init json");
+
+        let chunk_resp = srv
+            .client
+            .put(srv.url(&format!(
+                "/api/v1/uploads/{}/chunk?offset=0",
+                init_body.upload_id
+            )))
+            .bearer_auth(&alice.tokens.access_token)
+            .body(payload)
+            .send()
+            .await
+            .expect("chunk request");
+        assert_eq!(chunk_resp.status(), StatusCode::OK);
+
+        let part_path = resumable_part_path(&srv.storage_dir, init_body.upload_id);
+        assert!(part_path.exists(), ".part file must exist before complete");
+
+        let complete_resp = srv
+            .client
+            .post(srv.url(&format!("/api/v1/uploads/{}/complete", init_body.upload_id)))
+            .bearer_auth(&alice.tokens.access_token)
+            .send()
+            .await
+            .expect("complete request");
+        assert_eq!(
+            complete_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "terminal validation error {i} must return 400"
+        );
+        let err_body: ApiError = complete_resp.json().await.expect("error json");
+        assert_eq!(
+            err_body.code,
+            ErrorCode::AttachmentInvalid,
+            "terminal validation error {i} must return AttachmentInvalid"
+        );
+
+        let db_status: String =
+            sqlx::query_scalar("SELECT status FROM resumable_uploads WHERE id = $1")
+                .bind(init_body.upload_id)
+                .fetch_one(&pool)
+                .await
+                .expect("load status");
+        assert_eq!(db_status, "aborted");
+        assert!(
+            !part_path.exists(),
+            ".part file must be removed after terminal complete error"
+        );
+    }
+
+    // 5th init after 4 terminal complete errors must succeed (not 429 RateLimited).
+    let fifth_init = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &init_path,
+            &ResumableUploadInitRequest {
+                client_upload_id: Uuid::new_v4(),
+                mode: AttachmentUploadMode::File,
+                filename: "fifth_ok.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                total_bytes: 32,
+                sha256_expected: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        fifth_init.status(),
+        StatusCode::CREATED,
+        "5th upload init must not be blocked by 429 quota leak"
     );
 }

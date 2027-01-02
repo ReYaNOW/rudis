@@ -3968,7 +3968,8 @@ impl CoreWorker {
                 camera,
             } => {
                 let mut audio_devices_changed = false;
-                if audio_in != self.state.settings.selected_audio_input {
+                let audio_in_changed = audio_in != self.state.settings.selected_audio_input;
+                if audio_in_changed {
                     match self.media.set_audio_input(audio_in.clone()) {
                         Ok(()) => {
                             record_pending_rollback(
@@ -3986,7 +3987,12 @@ impl CoreWorker {
                         }
                     }
                 }
-                if audio_out != self.state.settings.selected_audio_output {
+                if audio_out != self.state.settings.selected_audio_output
+                    || (self.state.active_audio_output.is_some()
+                        && audio_out != self.state.active_audio_output
+                        && !audio_in_changed
+                        && camera == self.state.settings.selected_camera)
+                {
                     match self.media.set_audio_output(audio_out.clone()) {
                         Ok(()) => {
                             record_pending_rollback(
@@ -6695,6 +6701,7 @@ mod tests {
     struct RecordingCameraMedia {
         inner: crate::traits::MockMediaEngine,
         camera_calls: Mutex<Vec<(bool, Option<DeviceId>)>>,
+        audio_output_calls: Mutex<Vec<Option<DeviceId>>>,
         fail_camera: Mutex<Option<String>>,
     }
 
@@ -6703,6 +6710,7 @@ mod tests {
             Self {
                 inner: crate::traits::MockMediaEngine::new(),
                 camera_calls: Mutex::new(Vec::new()),
+                audio_output_calls: Mutex::new(Vec::new()),
                 fail_camera: Mutex::new(None),
             }
         }
@@ -6713,6 +6721,13 @@ mod tests {
 
         fn camera_calls(&self) -> Vec<(bool, Option<DeviceId>)> {
             self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn audio_output_calls(&self) -> Vec<Option<DeviceId>> {
+            self.audio_output_calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
@@ -6737,6 +6752,10 @@ mod tests {
         }
 
         fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.audio_output_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(device_id.clone());
             self.inner.set_audio_output(device_id)
         }
 
@@ -6980,6 +6999,72 @@ mod tests {
             snapshot_rx.borrow().active_audio_output.as_deref(),
             Some("bluetooth")
         );
+    }
+
+    #[tokio::test]
+    async fn test_select_audio_output_reapplies_when_active_output_diverged() {
+        let media = Arc::new(RecordingCameraMedia::new());
+        let mut worker = CoreWorker::new(
+            AppState::new(),
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx: watch::channel(Arc::new(AppState::new().snapshot())).0,
+                cmd_rx: mpsc::unbounded_channel().1,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                effective_network_mode: Arc::new(Mutex::new(EffectiveNetworkMode::Normal)),
+                meta_notify_rx: mpsc::unbounded_channel().1,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        worker.state.settings.selected_audio_output = Some("speaker".to_owned());
+        worker.state.active_audio_output = Some("bluetooth:1".to_owned());
+
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: Some("speaker".to_owned()),
+                    camera: None,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(media.audio_output_calls(), vec![Some("speaker".to_owned())]);
+
+        // Changing camera must NOT re-apply audio_out when selected_audio_output did not change.
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: Some("speaker".to_owned()),
+                    camera: Some("cam-1".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(media.audio_output_calls(), vec![Some("speaker".to_owned())]);
+
+        // UpdateClientSettings with the same selected_audio_output must NOT re-apply audio_out.
+        let mut updated_settings = worker.state.settings.clone();
+        updated_settings.selected_audio_output = Some("speaker".to_owned());
+        worker
+            .handle_command(
+                CoreCommand::UpdateClientSettings(Box::new(updated_settings)),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(media.audio_output_calls(), vec![Some("speaker".to_owned())]);
     }
 
     #[test]

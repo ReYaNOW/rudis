@@ -686,6 +686,43 @@ pub async fn upload_chunk(
         .into_response())
 }
 
+fn is_terminal_complete_validation_error(err: &AppError) -> bool {
+    matches!(
+        err.0.code,
+        ErrorCode::AttachmentInvalid | ErrorCode::PayloadTooLarge | ErrorCode::ValidationError
+    )
+}
+
+async fn abort_failed_upload(pool: &PgPool, storage_dir: &Path, upload_id: Uuid) {
+    if let Err(err) = sqlx::query(
+        "UPDATE resumable_uploads \
+         SET status = 'aborted' \
+         WHERE id = $1 AND status = 'uploading'",
+    )
+    .bind(upload_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            upload_id = %upload_id,
+            error = %err,
+            "failed to mark terminally invalid resumable upload as aborted"
+        );
+    }
+
+    let part_path = resumable_part_path(storage_dir, upload_id);
+    if let Err(err) = tokio::fs::remove_file(&part_path).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            upload_id = %upload_id,
+            path = %part_path.display(),
+            error = %err,
+            "failed to remove terminally invalid upload part file"
+        );
+    }
+}
+
 /// `POST /api/v1/uploads/{upload_id}/complete` — validates, finalizes, and commits an attachment.
 pub async fn complete_upload(
     State(state): State<AppState>,
@@ -796,6 +833,7 @@ pub async fn complete_upload(
     drop(part_file);
 
     if actual_len != total_bytes_u64 {
+        abort_failed_upload(&state.pool, &state.config.storage_dir, upload_id).await;
         return Err(AppError::new(
             ErrorCode::AttachmentInvalid,
             "uploaded file size does not match declared total_bytes",
@@ -806,6 +844,7 @@ pub async fn complete_upload(
     if let Some(expected_hex) = sha256_expected.as_deref() {
         let actual_hex = hex_encode(&raw_sha256_bytes);
         if actual_hex != expected_hex.to_ascii_lowercase() {
+            abort_failed_upload(&state.pool, &state.config.storage_dir, upload_id).await;
             return Err(AppError::new(
                 ErrorCode::AttachmentInvalid,
                 "sha256 mismatch",
@@ -814,7 +853,7 @@ pub async fn complete_upload(
     }
 
     let attachment_id = Uuid::new_v4();
-    let finalized = finalize_staged_attachment(StagedAttachmentInput {
+    let finalized = match finalize_staged_attachment(StagedAttachmentInput {
         source_path: &part_path,
         mode,
         attachment_id,
@@ -826,7 +865,16 @@ pub async fn complete_upload(
         image_transcode_sem: &state.image_transcode_sem,
         move_source: false,
     })
-    .await?;
+    .await
+    {
+        Ok(finalized) => finalized,
+        Err(err) => {
+            if is_terminal_complete_validation_error(&err) {
+                abort_failed_upload(&state.pool, &state.config.storage_dir, upload_id).await;
+            }
+            return Err(err);
+        }
+    };
 
     let FinalizedAttachment {
         kind,

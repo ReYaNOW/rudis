@@ -19,9 +19,10 @@ use super::frame_ops::{
     scroll_source_tile_row, tile_differs_rgb,
 };
 use super::protocol::{
-    BATCH_ENTRY_HEADER_LEN, BATCH_FLAG_ZSTD_BODY, BATCH_HEADER_LEN, MAX_BATCH_DECOMPRESSED_BYTES,
-    SCROLL_PACKET_LEN, SOLID_FILL_BYTES, ScrollShift, TILE_RGB_BYTES, TileAck, TileBatch,
-    TileCodecError, TileEntry, append_batch_entry, seq_gt, write_batch_header,
+    ACK_FLAG_HAS_SCROLL_SEQ, ACK_SCROLL_SEQ_MASK, BATCH_ENTRY_HEADER_LEN, BATCH_FLAG_ZSTD_BODY,
+    BATCH_HEADER_LEN, MAX_BATCH_DECOMPRESSED_BYTES, SCROLL_PACKET_LEN, SOLID_FILL_BYTES,
+    ScrollShift, TILE_RGB_BYTES, TileAck, TileBatch, TileCodecError, TileEntry, append_batch_entry,
+    seq_gt, write_batch_header,
 };
 use super::{
     MAX_BUDGET_KBPS, MAX_SUBSCRIBER_H, MAX_SUBSCRIBER_W, MAX_SUBSCRIBERS, MAX_TILE_PACKET_SEND,
@@ -35,6 +36,8 @@ const DEFAULT_VP8_QUALITY: u8 = 45;
 const DIRTY_DEADBAND_LSB: u8 = 2;
 const AGE_BONUS_PER_SEC: f32 = 40.0;
 const MAX_PENDING_SCROLLS: usize = 8;
+const MAX_SCROLL_SEQ_PER_EPOCH: u16 = ACK_SCROLL_SEQ_MASK as u16;
+const MAX_SCROLL_RETRANSMITS: u8 = 4;
 const MAX_BUCKET_BURST_BYTES: f64 = (MAX_TILE_PACKET_SEND as f64) * 1.25;
 /// Maximum per-epoch tile version span from initial version `1` before triggering
 /// a clean `stream_epoch` rollover. Keeping all tile versions strictly inside
@@ -114,6 +117,14 @@ struct SubscriberTileState {
     last_sent_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingScroll {
+    seq: u16,
+    dy: i16,
+    last_sent_at: Option<Instant>,
+    attempts: u8,
+}
+
 #[derive(Debug, Clone)]
 struct SubscriberState {
     params: TileSubscriberParams,
@@ -122,7 +133,9 @@ struct SubscriberState {
     tokens_bytes: f64,
     cursor_idx: usize,
     has_sent_in_epoch: bool,
-    pending_scrolls: VecDeque<i16>,
+    next_scroll_seq: u16,
+    acked_scroll_seq: u16,
+    pending_scrolls: VecDeque<PendingScroll>,
     tiles: Vec<SubscriberTileState>,
 }
 
@@ -284,6 +297,8 @@ impl TileEncoder {
                 tokens_bytes: 0.0,
                 cursor_idx: 0,
                 has_sent_in_epoch: false,
+                next_scroll_seq: 0,
+                acked_scroll_seq: 0,
                 pending_scrolls: VecDeque::new(),
                 tiles: vec![SubscriberTileState::default(); tile_count],
             },
@@ -315,6 +330,26 @@ impl TileEncoder {
         if ack.stream_epoch != self.stream_epoch || self.stream_epoch == 0 {
             return;
         }
+
+        let ack_scroll_seq = if (ack.flags & ACK_FLAG_HAS_SCROLL_SEQ) != 0 {
+            let seq = u16::from(ack.flags & ACK_SCROLL_SEQ_MASK);
+            if seq > sub.acked_scroll_seq && seq <= sub.next_scroll_seq {
+                sub.acked_scroll_seq = seq;
+                while sub.pending_scrolls.front().is_some_and(|s| s.seq <= seq) {
+                    sub.pending_scrolls.pop_front();
+                }
+            }
+            seq
+        } else {
+            0
+        };
+
+        // Ignore tile ACKs from an older scroll coordinate grid so shifted tiles
+        // are never falsely marked acknowledged.
+        if !sub.pending_scrolls.is_empty() || ack_scroll_seq != sub.next_scroll_seq {
+            return;
+        }
+
         for entry in ack.entries {
             let idx = usize::from(entry.tile_idx);
             if let Some(st) = sub.tiles.get_mut(idx) {
@@ -376,70 +411,87 @@ impl TileEncoder {
                 None
             };
 
-            if let Some(dy_tiles) = scroll_dy_tiles {
-                self.apply_scroll_shift(dy_tiles);
-            }
+            let scroll_overflow = scroll_dy_tiles.is_some()
+                && self.subscribers.values().any(|sub| {
+                    sub.has_sent_in_epoch
+                        && (sub.pending_scrolls.len() >= MAX_PENDING_SCROLLS
+                            || sub.next_scroll_seq >= MAX_SCROLL_SEQ_PER_EPOCH)
+                });
 
-            let deadband = if self.use_legacy_mode() {
-                0
-            } else {
-                DIRTY_DEADBAND_LSB
-            };
-
-            let mut dirty_count = 0usize;
-            let mut version_rollover = false;
-            for ty in 0..self.rows {
-                let row_forced_dirty =
-                    is_row_invalidated_by_scroll(ty, self.frame_h, scroll_dy_tiles);
-                for tx in 0..self.cols {
-                    let idx = (ty * self.cols + tx) as usize;
-                    let differs = row_forced_dirty
-                        || tile_differs_rgb(
-                            &self.current_rgb,
-                            &self.prev_rgb,
-                            self.frame_w,
-                            self.frame_h,
-                            tx,
-                            ty,
-                            deadband,
-                        );
-                    if differs {
-                        dirty_count += 1;
-                        if let Some(ver) = self.tile_versions.get_mut(idx) {
-                            let next_ver = ver.wrapping_add(1);
-                            if next_ver.wrapping_sub(1) >= MAX_EPOCH_VERSION_SPAN {
-                                version_rollover = true;
-                            }
-                            *ver = next_ver;
-                        }
-                        copy_tile_rgb(
-                            &self.current_rgb,
-                            &mut self.prev_rgb,
-                            self.frame_w,
-                            self.frame_h,
-                            tx,
-                            ty,
-                        );
-                        let (is_solid, edge_energy) =
-                            analyze_tile_rgb(&self.current_rgb, self.frame_w, self.frame_h, tx, ty);
-                        if let Some(s) = self.tile_is_solid.get_mut(idx) {
-                            *s = is_solid;
-                        }
-                        if let Some(e) = self.tile_edge_energy.get_mut(idx) {
-                            *e = edge_energy;
-                        }
-                        if let Some(t) = self.tile_dirty_at.get_mut(idx) {
-                            *t = Some(now);
-                        }
-                    }
-                }
-            }
-            if version_rollover {
+            if scroll_overflow {
                 self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
                 self.sync_full_prev_and_metrics(now);
             } else {
-                self.supertile_active = dirty_count.saturating_mul(100)
-                    > tile_count.saturating_mul(SUPERTILE_DIRTY_PCT);
+                if let Some(dy_tiles) = scroll_dy_tiles {
+                    self.apply_scroll_shift(dy_tiles);
+                }
+
+                let deadband = if self.use_legacy_mode() {
+                    0
+                } else {
+                    DIRTY_DEADBAND_LSB
+                };
+
+                let mut dirty_count = 0usize;
+                let mut version_rollover = false;
+                for ty in 0..self.rows {
+                    let row_forced_dirty =
+                        is_row_invalidated_by_scroll(ty, self.frame_h, scroll_dy_tiles);
+                    for tx in 0..self.cols {
+                        let idx = (ty * self.cols + tx) as usize;
+                        let differs = row_forced_dirty
+                            || tile_differs_rgb(
+                                &self.current_rgb,
+                                &self.prev_rgb,
+                                self.frame_w,
+                                self.frame_h,
+                                tx,
+                                ty,
+                                deadband,
+                            );
+                        if differs {
+                            dirty_count += 1;
+                            if let Some(ver) = self.tile_versions.get_mut(idx) {
+                                let next_ver = ver.wrapping_add(1);
+                                if next_ver.wrapping_sub(1) >= MAX_EPOCH_VERSION_SPAN {
+                                    version_rollover = true;
+                                }
+                                *ver = next_ver;
+                            }
+                            copy_tile_rgb(
+                                &self.current_rgb,
+                                &mut self.prev_rgb,
+                                self.frame_w,
+                                self.frame_h,
+                                tx,
+                                ty,
+                            );
+                            let (is_solid, edge_energy) = analyze_tile_rgb(
+                                &self.current_rgb,
+                                self.frame_w,
+                                self.frame_h,
+                                tx,
+                                ty,
+                            );
+                            if let Some(s) = self.tile_is_solid.get_mut(idx) {
+                                *s = is_solid;
+                            }
+                            if let Some(e) = self.tile_edge_energy.get_mut(idx) {
+                                *e = edge_energy;
+                            }
+                            if let Some(t) = self.tile_dirty_at.get_mut(idx) {
+                                *t = Some(now);
+                            }
+                        }
+                    }
+                }
+                if version_rollover {
+                    self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
+                    self.sync_full_prev_and_metrics(now);
+                } else {
+                    self.supertile_active = dirty_count.saturating_mul(100)
+                        > tile_count.saturating_mul(SUPERTILE_DIRTY_PCT);
+                }
             }
         } else {
             self.supertile_active = false;
@@ -469,6 +521,7 @@ impl TileEncoder {
 
         let sub_ids: Vec<Uuid> = self.subscribers.keys().copied().collect();
         let mut outgoing = Vec::new();
+        let mut needs_epoch_resync = false;
 
         for sub_id in sub_ids {
             let Some(sub) = self.subscribers.get_mut(&sub_id) else {
@@ -484,30 +537,33 @@ impl TileEncoder {
             sub.tokens_bytes = (sub.tokens_bytes + dt * bytes_per_sec).min(MAX_BUCKET_BURST_BYTES);
             sub.last_refill_at = now;
 
-            // Send queued 12-byte ScrollShift commands FIRST before new tiles.
-            while let Some(&dy) = sub.pending_scrolls.front() {
-                if sub.tokens_bytes < SCROLL_PACKET_LEN as f64 {
-                    break;
+            // Send queued 12-byte ScrollShift commands one-by-one with ACK/retransmit
+            // BEFORE any TileBatches so a lost or reordered ScrollShift never corrupts
+            // the viewer canvas.
+            if let Some(front) = sub.pending_scrolls.front_mut() {
+                let waiting_cooldown = front
+                    .last_sent_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < RETRANSMIT_COOLDOWN);
+                if !waiting_cooldown {
+                    if front.attempts >= MAX_SCROLL_RETRANSMITS {
+                        needs_epoch_resync = true;
+                        break;
+                    }
+                    if sub.tokens_bytes >= SCROLL_PACKET_LEN as f64 {
+                        let scroll = ScrollShift {
+                            stream_epoch: self.stream_epoch,
+                            dy: front.dy,
+                            flags: 0,
+                            reserved: front.seq,
+                        };
+                        if let Ok(pkt) = scroll.encode() {
+                            front.last_sent_at = Some(now);
+                            front.attempts = front.attempts.saturating_add(1);
+                            sub.tokens_bytes = (sub.tokens_bytes - pkt.len() as f64).max(0.0);
+                            outgoing.push((sub_id, pkt));
+                        }
+                    }
                 }
-                let scroll = ScrollShift {
-                    stream_epoch: self.stream_epoch,
-                    dy,
-                    flags: 0,
-                    reserved: 0,
-                };
-                sub.pending_scrolls.pop_front();
-                if let Ok(pkt) = scroll.encode() {
-                    sub.tokens_bytes = (sub.tokens_bytes - pkt.len() as f64).max(0.0);
-                    outgoing.push((sub_id, pkt));
-                }
-            }
-
-            // Do not send TileBatches ahead of an unsent ScrollShift for this subscriber.
-            if self
-                .subscribers
-                .get(&sub_id)
-                .is_some_and(|s| !s.pending_scrolls.is_empty())
-            {
                 continue;
             }
 
@@ -534,6 +590,13 @@ impl TileEncoder {
                 outgoing.push((sub_id, pkt));
                 emitted_for_sub += 1;
             }
+        }
+
+        if needs_epoch_resync {
+            let tile_count = self.tile_versions.len();
+            self.advance_epoch(self.frame_w, self.frame_h, self.cols, self.rows, tile_count);
+            self.sync_full_prev_and_metrics(now);
+            outgoing.clear();
         }
 
         outgoing
@@ -611,10 +674,13 @@ impl TileEncoder {
             }
             sub.tiles = new_tiles;
             if sub.has_sent_in_epoch {
-                if sub.pending_scrolls.len() >= MAX_PENDING_SCROLLS {
-                    sub.pending_scrolls.pop_front();
-                }
-                sub.pending_scrolls.push_back(dy_px);
+                sub.next_scroll_seq = sub.next_scroll_seq.saturating_add(1);
+                sub.pending_scrolls.push_back(PendingScroll {
+                    seq: sub.next_scroll_seq,
+                    dy: dy_px,
+                    last_sent_at: None,
+                    attempts: 0,
+                });
             }
         }
     }
@@ -766,6 +832,7 @@ impl TileEncoder {
         }
 
         self.finalize_batch_wire(
+            sub_id,
             entries.len(),
             &raw_body,
             last_compressed,
@@ -837,12 +904,15 @@ impl TileEncoder {
             return None;
         }
 
+        let scroll_flags = self.subscribers.get(&sub_id).map_or(0, |s| {
+            ((s.acked_scroll_seq as u8) & ACK_SCROLL_SEQ_MASK) << 1
+        });
         let batch = TileBatch {
             stream_epoch: self.stream_epoch,
             frame_w: self.frame_w as u16,
             frame_h: self.frame_h as u16,
             tile_size: TILE_SIZE as u8,
-            flags: 0,
+            flags: scroll_flags,
             entries,
         };
         batch.encode().ok()
@@ -951,6 +1021,7 @@ impl TileEncoder {
         }
 
         self.finalize_batch_wire(
+            sub_id,
             entries.len(),
             &raw_body,
             last_compressed,
@@ -961,6 +1032,7 @@ impl TileEncoder {
 
     fn finalize_batch_wire(
         &self,
+        sub_id: Uuid,
         entry_count: usize,
         raw_body: &[u8],
         last_compressed: Option<Vec<u8>>,
@@ -970,6 +1042,10 @@ impl TileEncoder {
         if entry_count == 0 || entry_count > u8::MAX as usize {
             return None;
         }
+
+        let scroll_flags = self.subscribers.get(&sub_id).map_or(0, |s| {
+            ((s.acked_scroll_seq as u8) & ACK_SCROLL_SEQ_MASK) << 1
+        });
 
         if use_zstd {
             let compressed = last_compressed.or_else(|| zstd::bulk::compress(raw_body, 3).ok());
@@ -984,7 +1060,7 @@ impl TileEncoder {
                     self.frame_w as u16,
                     self.frame_h as u16,
                     TILE_SIZE as u8,
-                    BATCH_FLAG_ZSTD_BODY,
+                    BATCH_FLAG_ZSTD_BODY | scroll_flags,
                     entry_count as u8,
                 );
                 out.extend_from_slice(&comp);
@@ -1000,7 +1076,7 @@ impl TileEncoder {
                 self.frame_w as u16,
                 self.frame_h as u16,
                 TILE_SIZE as u8,
-                0,
+                scroll_flags,
                 entry_count as u8,
             );
             out.extend_from_slice(raw_body);
@@ -1025,7 +1101,7 @@ impl TileEncoder {
             return false;
         };
         let is_outdated = !st.has_acked || seq_gt(cur_ver, st.acked_ver);
-        let needs_refine = st.has_acked && !st.acked_full_res;
+        let needs_refine = st.has_acked && !st.acked_full_res && !is_outdated;
         let matches_pass = if pass == 0 { is_outdated } else { needs_refine };
         if !matches_pass {
             return false;
@@ -1191,6 +1267,8 @@ impl TileEncoder {
             sub.tiles.resize(tile_count, SubscriberTileState::default());
             sub.cursor_idx = 0;
             sub.has_sent_in_epoch = false;
+            sub.next_scroll_seq = 0;
+            sub.acked_scroll_seq = 0;
             sub.pending_scrolls.clear();
         }
     }

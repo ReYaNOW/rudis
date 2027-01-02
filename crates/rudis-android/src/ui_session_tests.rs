@@ -17,6 +17,7 @@ use rudis_ui::mobile::{
 use uuid::Uuid;
 
 use super::{ActivityUiWaker, SurfaceBackend, UiSession, serialize_frame_output};
+use crate::egl::PresentOutcome;
 use crate::media::{CallMediaBridge, JoinRoomCommand, PlayoutVolumes, RoomConnectionState};
 use crate::storage::KeystoreBridge;
 use crate::{HostBridges, HostInitConfig, HostShellBridge, NotificationBridge, RudisCoreHost};
@@ -40,8 +41,26 @@ impl SurfaceBackend for CountingBackend {
     fn destroy_surface(&mut self) {
         self.destroys.fetch_add(1, Ordering::SeqCst);
     }
-    fn present(&mut self) {
+    fn present(&mut self) -> PresentOutcome {
         self.presents.fetch_add(1, Ordering::SeqCst);
+        PresentOutcome::Ok
+    }
+}
+
+struct ScriptedPresentBackend {
+    destroys: Arc<AtomicUsize>,
+    presents: Arc<AtomicUsize>,
+    outcome: PresentOutcome,
+}
+
+impl SurfaceBackend for ScriptedPresentBackend {
+    fn resize_surface(&mut self, _width: u32, _height: u32) {}
+    fn destroy_surface(&mut self) {
+        self.destroys.fetch_add(1, Ordering::SeqCst);
+    }
+    fn present(&mut self) -> PresentOutcome {
+        self.presents.fetch_add(1, Ordering::SeqCst);
+        self.outcome
     }
 }
 
@@ -1318,4 +1337,146 @@ fn test_logout_transition_and_no_duplicate_wake_on_regular_activity_events() {
 
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_present_context_lost_resets_gpu_caches_and_stops_rendering() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let presents = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(ScriptedPresentBackend {
+            destroys: Arc::clone(&destroys),
+            presents: Arc::clone(&presents),
+            outcome: PresentOutcome::ContextLost,
+        }),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+    let frame = UiVideoFrame {
+        slot: VideoSlot::LocalPreview,
+        version: 1,
+        width: 2,
+        height: 2,
+        premul_rgba: Arc::from(vec![255u8; 16]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
+    };
+    let mut list = DrawList::new();
+    list.begin(100, 100, 1.0, None);
+    let _ = session.videos_mut().bind_frame(&mut list, &frame);
+    assert!(
+        list.cmds()
+            .iter()
+            .any(|c| matches!(c, DrawCmd::UploadTexture(_)))
+    );
+
+    let snapshot = AppStateSnapshot::default();
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    assert_eq!(presents.load(Ordering::SeqCst), 1);
+    assert_eq!(destroys.load(Ordering::SeqCst), 1);
+    assert!(!session.has_executor());
+    assert_eq!(session.viewport_px, (0, 0));
+
+    let exec_after_first = exec_calls.load(Ordering::SeqCst);
+    assert!(exec_after_first >= 1);
+
+    // Subsequent frame before surface recreation must not execute GL or call present().
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 2_000_000, |_| {});
+    assert_eq!(presents.load(Ordering::SeqCst), 1);
+    assert_eq!(destroys.load(Ordering::SeqCst), 1);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), exec_after_first);
+
+    // VideoTexturePool must re-upload unchanged version after on_gpu_lost.
+    let mut list_after = DrawList::new();
+    list_after.begin(100, 100, 1.0, None);
+    let _ = session.videos_mut().bind_frame(&mut list_after, &frame);
+    assert!(
+        list_after
+            .cmds()
+            .iter()
+            .any(|c| matches!(c, DrawCmd::UploadTexture(_))),
+        "after ContextLost -> on_gpu_lost, VideoTexturePool must re-upload"
+    );
+}
+
+#[test]
+fn test_present_surface_lost_releases_surface_without_spam() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let presents = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(ScriptedPresentBackend {
+            destroys: Arc::clone(&destroys),
+            presents: Arc::clone(&presents),
+            outcome: PresentOutcome::SurfaceLost,
+        }),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+    let snapshot = AppStateSnapshot::default();
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    assert_eq!(presents.load(Ordering::SeqCst), 1);
+    assert_eq!(destroys.load(Ordering::SeqCst), 1);
+    assert!(!session.has_executor());
+    assert_eq!(session.viewport_px, (0, 0));
+
+    let exec_after_first = exec_calls.load(Ordering::SeqCst);
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 2_000_000, |_| {});
+    assert_eq!(presents.load(Ordering::SeqCst), 1);
+    assert_eq!(destroys.load(Ordering::SeqCst), 1);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), exec_after_first);
+}
+
+#[test]
+fn test_present_other_error_keeps_surface_alive() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let presents = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(ScriptedPresentBackend {
+            destroys: Arc::clone(&destroys),
+            presents: Arc::clone(&presents),
+            outcome: PresentOutcome::OtherError(0x3003),
+        }),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+    let snapshot = AppStateSnapshot::default();
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    assert_eq!(presents.load(Ordering::SeqCst), 1);
+    assert_eq!(destroys.load(Ordering::SeqCst), 0);
+    assert!(session.has_executor());
+    assert_eq!(session.viewport_px, (800, 1600));
 }

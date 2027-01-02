@@ -1242,3 +1242,355 @@ fn load_or_synthesize_1280x720() -> Vec<u8> {
     }
     rgba
 }
+
+#[test]
+fn scroll_overflow_advances_epoch_and_converges() {
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: W as u16,
+            max_h: H as u16,
+            budget_kbps: 120,
+        },
+        t0,
+    );
+
+    let frame0 = make_scrollable_document_1280x720(0);
+    enc.push_frame_rgba(&frame0, W, H, t0);
+
+    // Converge frame0 so the subscriber has_sent_in_epoch == true.
+    let mut now = t0;
+    for _ in 0..160 {
+        now += Duration::from_millis(200);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            break;
+        }
+        for (_, pkt) in pkts {
+            dec.on_packet(&pkt, now).expect("decode f0");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+    now += Duration::from_millis(250);
+    if let Some(ack) = dec.take_pending_ack(now) {
+        enc.on_tile_ack(sub_id, &ack, now);
+    }
+
+    let epoch_before = enc.stream_epoch();
+    assert!(epoch_before >= 1);
+
+    // Push 9 consecutive scrolls without draining pending_scrolls (> MAX_PENDING_SCROLLS = 8).
+    let mut last_frame = Vec::new();
+    for step in 1..=9u32 {
+        now += Duration::from_millis(16);
+        last_frame = make_scrollable_document_1280x720(step * TILE_SIZE);
+        enc.push_frame_rgba(&last_frame, W, H, now);
+    }
+
+    assert!(
+        enc.stream_epoch() > epoch_before,
+        "overflowing >8 pending scrolls must advance stream_epoch instead of dropping scrolls"
+    );
+
+    // Drain the new epoch and verify decoder converges cleanly to the 9th scrolled frame.
+    for _ in 0..240 {
+        now += Duration::from_millis(200);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            break;
+        }
+        for (_, pkt) in pkts {
+            assert_ne!(
+                pkt.get(2),
+                Some(&PACKET_TYPE_SCROLL),
+                "stale ScrollShift packets must be cleared after epoch rollover"
+            );
+            dec.on_packet(&pkt, now).expect("decode post-overflow");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+
+    let view = dec.canvas_view().expect("decoded canvas");
+    assert_eq!(view.stream_epoch, enc.stream_epoch());
+    let psnr = psnr_rgba(&last_frame, view.rgba, W, 0, 0, W, H);
+    assert!(
+        psnr >= 38.0,
+        "expected converged canvas after scroll overflow epoch rollover (PSNR >= 38 dB), got {psnr:.2} dB"
+    );
+}
+
+#[test]
+fn scroll_shift_packet_loss_and_reordering_converges() {
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: W as u16,
+            max_h: H as u16,
+            budget_kbps: 120,
+        },
+        t0,
+    );
+
+    let frame0 = make_scrollable_document_1280x720(0);
+    enc.push_frame_rgba(&frame0, W, H, t0);
+
+    // Converge frame0 and save a pre-scroll TileBatch to simulate late reordering.
+    let mut now = t0;
+    let mut saved_pre_scroll_batch: Option<Vec<u8>> = None;
+    for _ in 0..160 {
+        now += Duration::from_millis(200);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            break;
+        }
+        for (_, pkt) in pkts {
+            if saved_pre_scroll_batch.is_none() && pkt.get(2) == Some(&PACKET_TYPE_BATCH) {
+                saved_pre_scroll_batch = Some(pkt.clone());
+            }
+            dec.on_packet(&pkt, now).expect("decode f0");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+    now += Duration::from_millis(250);
+    if let Some(ack) = dec.take_pending_ack(now) {
+        enc.on_tile_ack(sub_id, &ack, now);
+    }
+
+    // Push scrolled frame1 and DROP the very first ScrollShift packet in transit.
+    let frame1 = make_scrollable_document_1280x720(96);
+    enc.push_frame_rgba(&frame1, W, H, now);
+
+    let mut dropped_first_scroll = false;
+    let mut saved_scroll_pkt: Option<Vec<u8>> = None;
+    let mut idle_ticks = 0u32;
+
+    for _ in 0..240 {
+        now += Duration::from_millis(150);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            idle_ticks += 1;
+            if idle_ticks >= 5 {
+                break;
+            }
+        } else {
+            idle_ticks = 0;
+        }
+        for (_, pkt) in pkts {
+            if pkt.get(2) == Some(&PACKET_TYPE_SCROLL) && !dropped_first_scroll {
+                dropped_first_scroll = true;
+                saved_scroll_pkt = Some(pkt);
+                continue;
+            }
+            dec.on_packet(&pkt, now).expect("decode f1");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+
+    assert!(
+        dropped_first_scroll,
+        "expected a ScrollShift packet to drop"
+    );
+
+    // Re-delivering the dropped/duplicate ScrollShift or a stale pre-scroll TileBatch
+    // must be ignored without corrupting the converged canvas.
+    if let Some(dup_scroll) = saved_scroll_pkt {
+        assert!(
+            !dec.on_packet(&dup_scroll, now).expect("duplicate scroll"),
+            "duplicate ScrollShift must not shift the canvas twice"
+        );
+    }
+    if let Some(stale_batch) = saved_pre_scroll_batch {
+        assert!(
+            !dec.on_packet(&stale_batch, now)
+                .expect("stale pre-scroll batch"),
+            "delayed pre-scroll TileBatch must be ignored after ScrollShift"
+        );
+    }
+
+    let (canvas1, _, _) = dec.rgba_frame().expect("frame1 present");
+    let psnr1 = psnr_rgba(&frame1, canvas1, W, 0, 0, W, H);
+    assert!(
+        psnr1 >= 38.0,
+        "canvas must converge after dropped ScrollShift retransmit (PSNR >= 38 dB), got {psnr1:.2} dB"
+    );
+
+    // Persistent ScrollShift loss: drop EVERY ScrollShift packet for frame2 and verify
+    // encoder falls back to advance_epoch() so the canvas still converges cleanly.
+    let epoch_before_loss = enc.stream_epoch();
+    let frame2 = make_scrollable_document_1280x720(192);
+    enc.push_frame_rgba(&frame2, W, H, now);
+
+    let mut idle_ticks = 0u32;
+    for _ in 0..320 {
+        now += Duration::from_millis(150);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            idle_ticks += 1;
+            if enc.stream_epoch() > epoch_before_loss && idle_ticks >= 4 {
+                break;
+            }
+        } else {
+            idle_ticks = 0;
+        }
+        for (_, pkt) in pkts {
+            if pkt.get(2) == Some(&PACKET_TYPE_SCROLL) {
+                continue;
+            }
+            dec.on_packet(&pkt, now).expect("decode f2");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+
+    assert!(
+        enc.stream_epoch() > epoch_before_loss,
+        "persistent ScrollShift loss must trigger epoch rollover"
+    );
+    let (canvas2, _, _) = dec.rgba_frame().expect("frame2 present");
+    let psnr2 = psnr_rgba(&frame2, canvas2, W, 0, 0, W, H);
+    assert!(
+        psnr2 >= 38.0,
+        "canvas must converge after persistent ScrollShift loss fallback (PSNR >= 38 dB), got {psnr2:.2} dB"
+    );
+}
+
+#[test]
+fn prioritized_zstd_batch_has_no_duplicate_tile_entries_after_supertile() {
+    use std::collections::HashSet;
+
+    const W: u32 = 160;
+    const H: u32 = 96;
+
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: W as u16,
+            max_h: H as u16,
+            budget_kbps: 120,
+        },
+        t0,
+    );
+
+    // Frame 0: solid dark background, deliver and ACK completely.
+    let mut frame0 = vec![0u8; (W * H * 4) as usize];
+    for px in frame0.as_chunks_mut::<4>().0 {
+        *px = [20, 20, 20, 255];
+    }
+    enc.push_frame_rgba(&frame0, W, H, t0);
+
+    let mut now = t0;
+    for _ in 0..20 {
+        now += Duration::from_millis(250);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            break;
+        }
+        for (_, pkt) in pkts {
+            dec.on_packet(&pkt, now).expect("decode f0");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+
+    // Frame 1: change all 15 tiles (> 35%) to activate supertile (scale = 2) mode.
+    let mut frame1 = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let off = ((y * W + x) * 4) as usize;
+            frame1[off] = ((x / TILE_SIZE) * 40 + 40) as u8;
+            frame1[off + 1] = ((y / TILE_SIZE) * 60 + 50) as u8;
+            frame1[off + 2] = 140;
+            frame1[off + 3] = 255;
+        }
+    }
+    enc.push_frame_rgba(&frame1, W, H, now);
+
+    // Deliver and ACK supertile batches so tiles have has_acked == true, acked_full_res == false.
+    let mut saw_supertile = false;
+    for _ in 0..10 {
+        now += Duration::from_millis(300);
+        let pkts = enc.poll_outgoing_packets(false, now);
+        if pkts.is_empty() {
+            break;
+        }
+        for (_, pkt) in pkts {
+            if let Ok(batch) = TileBatch::decode(&pkt)
+                && batch.entries.iter().any(|e| e.scale == 2)
+            {
+                saw_supertile = true;
+            }
+            dec.on_packet(&pkt, now).expect("decode f1 supertile");
+        }
+        if let Some(ack) = dec.take_pending_ack(now) {
+            enc.on_tile_ack(sub_id, &ack, now);
+        }
+    }
+    assert!(saw_supertile, "expected scale=2 supertile batch for frame1");
+
+    // Frame 2: modify only tile (0, 0) (< 35%) so supertile_active becomes false while
+    // tile 0 is both outdated (ver > acked_ver) AND coarse (!acked_full_res).
+    let mut frame2 = frame1.clone();
+    for y in 0..TILE_SIZE {
+        for x in 0..TILE_SIZE {
+            let off = ((y * W + x) * 4) as usize;
+            frame2[off] = 230;
+            frame2[off + 1] = 40;
+            frame2[off + 2] = 40;
+            frame2[off + 3] = 255;
+        }
+    }
+    enc.push_frame_rgba(&frame2, W, H, now);
+
+    now += Duration::from_millis(300);
+    let pkts = enc.poll_outgoing_packets(false, now);
+    assert!(
+        !pkts.is_empty(),
+        "expected prioritized zstd TileBatch after leaving supertile_active"
+    );
+
+    for (_, pkt) in pkts {
+        if pkt.get(2) != Some(&PACKET_TYPE_BATCH) {
+            continue;
+        }
+        let batch = TileBatch::decode(&pkt).expect("decode batch");
+        let mut seen = HashSet::new();
+        for entry in &batch.entries {
+            assert!(
+                seen.insert(entry.tile_idx),
+                "duplicate TileEntry for tile_idx={} in single TileBatch",
+                entry.tile_idx
+            );
+        }
+    }
+}

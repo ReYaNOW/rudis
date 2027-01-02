@@ -888,4 +888,232 @@ class LiveKitBridgeMediaSyncTest {
         assertEquals(0, disableTrackCalls)
         assertEquals(0, backgroundRollbackCalls)
     }
+
+    // ---- Wave 5: FGS camera upgrade before opening camera (ResumeLocalCamera / auto-resume) ----
+
+    @Test
+    fun cameraStartUpgradesFgsWhenNotDesiredWithVideoAndEnablesCamera() = runBlocking {
+        val events = mutableListOf<String>()
+        var fgsUpgraded = false
+        var rollbackFailedCalls = 0
+
+        val outcome = enableCameraWithBackgroundGuard(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            setCameraStarting = {},
+            isCameraFgsUpgraded = { fgsUpgraded },
+            upgradeCameraFgs = {
+                fgsUpgraded = true
+                events.add("upgrade_fgs")
+            },
+            enableCameraTrack = {
+                assertTrue(fgsUpgraded)
+                events.add("enable_track")
+                true
+            },
+            disableCameraTrack = {},
+            onCameraEnabled = { events.add("camera_enabled") },
+            onRollbackBackground = {},
+            onRollbackFailed = { rollbackFailedCalls += 1 },
+            onWarning = {},
+        )
+
+        assertEquals(CameraEnableOutcome.ENABLED, outcome)
+        assertTrue(fgsUpgraded)
+        assertEquals(listOf("upgrade_fgs", "enable_track", "camera_enabled"), events)
+        assertEquals(0, rollbackFailedCalls)
+    }
+
+    @Test
+    fun cameraStartSkipsFgsUpgradeWhenAlreadyDesiredWithVideo() = runBlocking {
+        var upgradeCalls = 0
+        var enableCalls = 0
+
+        val outcome = enableCameraWithBackgroundGuard(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            setCameraStarting = {},
+            isCameraFgsUpgraded = { true },
+            upgradeCameraFgs = { upgradeCalls += 1 },
+            enableCameraTrack = {
+                enableCalls += 1
+                true
+            },
+            disableCameraTrack = {},
+            onCameraEnabled = {},
+            onRollbackBackground = {},
+            onRollbackFailed = {},
+            onWarning = {},
+        )
+
+        assertEquals(CameraEnableOutcome.ENABLED, outcome)
+        assertEquals(0, upgradeCalls)
+        assertEquals(1, enableCalls)
+    }
+
+    @Test
+    fun cameraStartRollsBackAndDoesNotOpenCameraWhenFgsUpgradeThrowsSecurityException() = runBlocking {
+        var enableCalls = 0
+        var cameraEnabled = false
+        var rollbackFailedCalls = 0
+        val warnings = mutableListOf<String>()
+
+        val outcome = enableCameraWithBackgroundGuard(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            setCameraStarting = {},
+            isCameraFgsUpgraded = { false },
+            upgradeCameraFgs = { throw SecurityException("CAMERA permission not granted") },
+            enableCameraTrack = {
+                enableCalls += 1
+                true
+            },
+            disableCameraTrack = {},
+            onCameraEnabled = { cameraEnabled = true },
+            onRollbackBackground = {},
+            onRollbackFailed = { rollbackFailedCalls += 1 },
+            onWarning = { warnings.add(it) },
+        )
+
+        assertEquals(CameraEnableOutcome.FAILED, outcome)
+        assertEquals(0, enableCalls)
+        assertFalse(cameraEnabled)
+        assertEquals(1, rollbackFailedCalls)
+        assertTrue(warnings.any { it.contains("CAMERA permission not granted") })
+    }
+
+    @Test
+    fun cameraStartRollsBackWhenFgsUpgradeThrowsStartNotAllowed() = runBlocking {
+        var enableCalls = 0
+        var rollbackFailedCalls = 0
+        val warnings = mutableListOf<String>()
+
+        val outcome = enableCameraWithBackgroundGuard(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            setCameraStarting = {},
+            isCameraFgsUpgraded = { false },
+            upgradeCameraFgs = { throw IllegalStateException("ForegroundServiceStartNotAllowed") },
+            enableCameraTrack = {
+                enableCalls += 1
+                true
+            },
+            disableCameraTrack = {},
+            onCameraEnabled = {},
+            onRollbackBackground = {},
+            onRollbackFailed = { rollbackFailedCalls += 1 },
+            onWarning = { warnings.add(it) },
+        )
+
+        assertEquals(CameraEnableOutcome.FAILED, outcome)
+        assertEquals(0, enableCalls)
+        assertEquals(1, rollbackFailedCalls)
+        assertTrue(warnings.any { it.contains("ForegroundServiceStartNotAllowed") })
+    }
+
+    // ---- Wave 5: setNetworkProfile camera republish failure recovery ----
+
+    @Test
+    fun cameraRepublishReattachesPreviewWhenErrorLeavesLiveTrack() = runBlocking {
+        var detachCalls = 0
+        var startCalls = 0
+        var reattachCalls = 0
+        var rollbackCalls = 0
+        val warnings = mutableListOf<String>()
+
+        val outcome = republishCameraForProfile(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            detachLocalPreview = { detachCalls += 1 },
+            unpublishExistingCamera = { throw IllegalStateException("unpublish rejected") },
+            startLocalCamera = { startCalls += 1 },
+            hasLiveCameraTrack = { true },
+            reattachLocalPreview = { reattachCalls += 1 },
+            rollbackFailedCameraStart = { rollbackCalls += 1 },
+            onWarning = { warnings.add(it) },
+        )
+
+        assertEquals(CameraRepublishOutcome.REATTACHED_EXISTING, outcome)
+        assertEquals(1, detachCalls)
+        assertEquals(0, startCalls)
+        assertEquals(1, reattachCalls)
+        assertEquals(0, rollbackCalls)
+        assertTrue(warnings.any { it.contains("unpublish rejected") })
+    }
+
+    @Test
+    fun cameraRepublishRollsBackWhenErrorLeavesNoLiveTrack() = runBlocking {
+        var detachCalls = 0
+        var reattachCalls = 0
+        var rollbackCalls = 0
+        val warnings = mutableListOf<String>()
+
+        val outcome = republishCameraForProfile(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            detachLocalPreview = { detachCalls += 1 },
+            unpublishExistingCamera = { throw IllegalStateException("track stopped") },
+            startLocalCamera = {},
+            hasLiveCameraTrack = { false },
+            reattachLocalPreview = { reattachCalls += 1 },
+            rollbackFailedCameraStart = { rollbackCalls += 1 },
+            onWarning = { warnings.add(it) },
+        )
+
+        assertEquals(CameraRepublishOutcome.ROLLED_BACK, outcome)
+        assertEquals(1, detachCalls)
+        assertEquals(0, reattachCalls)
+        assertEquals(1, rollbackCalls)
+        assertTrue(warnings.any { it.contains("track stopped") })
+    }
+
+    @Test
+    fun cameraRepublishSucceedsOnNormalTransition() = runBlocking {
+        val events = mutableListOf<String>()
+        var reattachCalls = 0
+        var rollbackCalls = 0
+
+        val outcome = republishCameraForProfile(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            detachLocalPreview = { events.add("detach") },
+            unpublishExistingCamera = { events.add("unpublish") },
+            startLocalCamera = { events.add("start") },
+            hasLiveCameraTrack = { true },
+            reattachLocalPreview = { reattachCalls += 1 },
+            rollbackFailedCameraStart = { rollbackCalls += 1 },
+            onWarning = {},
+        )
+
+        assertEquals(CameraRepublishOutcome.REPUBLISHED, outcome)
+        assertEquals(listOf("detach", "unpublish", "start"), events)
+        assertEquals(0, reattachCalls)
+        assertEquals(0, rollbackCalls)
+    }
+
+    @Test
+    fun cameraRepublishSkipsErrorRecoveryWhenSessionBecomesStale() = runBlocking {
+        var sessionActive = true
+        var reattachCalls = 0
+        var rollbackCalls = 0
+
+        val outcome = republishCameraForProfile(
+            isSessionActive = { sessionActive },
+            isAppInBackground = { false },
+            detachLocalPreview = {},
+            unpublishExistingCamera = {
+                sessionActive = false
+                throw IllegalStateException("room closed")
+            },
+            startLocalCamera = {},
+            hasLiveCameraTrack = { false },
+            reattachLocalPreview = { reattachCalls += 1 },
+            rollbackFailedCameraStart = { rollbackCalls += 1 },
+            onWarning = {},
+        )
+
+        assertEquals(CameraRepublishOutcome.STALE_SESSION, outcome)
+        assertEquals(0, reattachCalls)
+        assertEquals(0, rollbackCalls)
+    }
 }
