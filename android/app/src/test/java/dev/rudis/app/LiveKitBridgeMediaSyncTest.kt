@@ -807,4 +807,85 @@ class LiveKitBridgeMediaSyncTest {
         assertEquals(2, stopCalls)
         assertEquals(listOf(42L), emittedSessions)
     }
+
+    // ---- Wave 4: Backgrounding while setCameraEnabled(true) is in flight ----
+
+    @Test
+    fun cameraStartRollsBackWhenAppBackgroundedDuringCameraOpen() = runBlocking {
+        val openingStarted = CompletableDeferred<Unit>()
+        val finishOpening = CompletableDeferred<Unit>()
+        var inBackground = false
+        var cameraStarting = false
+        var cameraActive = false
+        var disableTrackCalls = 0
+        var backgroundRollbackCalls = 0
+        var failedRollbackCalls = 0
+        var observedStartingInFlight = false
+
+        val job = launch(Dispatchers.Default) {
+            val outcome = enableCameraWithBackgroundGuard(
+                isSessionActive = { true },
+                isAppInBackground = { inBackground },
+                setCameraStarting = { starting -> cameraStarting = starting },
+                enableCameraTrack = {
+                    openingStarted.complete(Unit)
+                    finishOpening.await()
+                    true
+                },
+                disableCameraTrack = { disableTrackCalls += 1 },
+                onCameraEnabled = { cameraActive = true },
+                onRollbackBackground = {
+                    cameraActive = false
+                    backgroundRollbackCalls += 1
+                },
+                onRollbackFailed = { failedRollbackCalls += 1 },
+                onWarning = {},
+            )
+            assertEquals(CameraEnableOutcome.ROLLED_BACK_BACKGROUND, outcome)
+        }
+
+        openingStarted.await()
+        observedStartingInFlight = cameraStarting
+        inBackground = true
+        finishOpening.complete(Unit)
+        job.join()
+
+        assertTrue(observedStartingInFlight)
+        assertFalse(cameraStarting)
+        assertFalse(cameraActive)
+        assertEquals(1, disableTrackCalls)
+        assertEquals(1, backgroundRollbackCalls)
+        assertEquals(0, failedRollbackCalls)
+    }
+
+    @Test
+    fun cameraStartSucceedsInForegroundAndKeepsStartingFlagUntilActive() = runBlocking {
+        var cameraStarting = false
+        var cameraActive = false
+        var startingWhenActivated = false
+        var disableTrackCalls = 0
+        var backgroundRollbackCalls = 0
+
+        val outcome = enableCameraWithBackgroundGuard(
+            isSessionActive = { true },
+            isAppInBackground = { false },
+            setCameraStarting = { starting -> cameraStarting = starting },
+            enableCameraTrack = { true },
+            disableCameraTrack = { disableTrackCalls += 1 },
+            onCameraEnabled = {
+                startingWhenActivated = cameraStarting
+                cameraActive = true
+            },
+            onRollbackBackground = { backgroundRollbackCalls += 1 },
+            onRollbackFailed = {},
+            onWarning = {},
+        )
+
+        assertEquals(CameraEnableOutcome.ENABLED, outcome)
+        assertTrue(startingWhenActivated)
+        assertFalse(cameraStarting)
+        assertTrue(cameraActive)
+        assertEquals(0, disableTrackCalls)
+        assertEquals(0, backgroundRollbackCalls)
+    }
 }

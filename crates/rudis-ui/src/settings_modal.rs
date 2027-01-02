@@ -198,6 +198,11 @@ pub struct SettingsModalState {
     pub audio_scroll: ScrollArea,
     pub admin_users_scroll: ScrollArea,
     pub metrics_scroll: ScrollArea,
+    pub(crate) mic_test_requested: bool,
+    pub(crate) preview_requested: bool,
+    pub(crate) mic_test_stop_sent: bool,
+    pub(crate) preview_stop_sent: bool,
+    pending_commands: Vec<CoreCommand>,
     admin_create_invite_pending: Option<AdminCreateInvitePending>,
     synced_user_id: Option<Uuid>,
     synced_user_kind: Option<UserKind>,
@@ -246,6 +251,11 @@ impl SettingsModalState {
             audio_scroll: ScrollArea::new(),
             admin_users_scroll: ScrollArea::new(),
             metrics_scroll: ScrollArea::new(),
+            mic_test_requested: false,
+            preview_requested: false,
+            mic_test_stop_sent: false,
+            preview_stop_sent: false,
+            pending_commands: Vec::new(),
             admin_create_invite_pending: None,
             synced_user_id: None,
             synced_user_kind: None,
@@ -465,10 +475,14 @@ impl SettingsModalState {
             self.local_avatar_error = None;
             self.admin_create_invite_pending = None;
             self.unfocus_all_inputs();
-            if snapshot.mic_test_active {
+            if snapshot.mic_test_active || self.mic_test_requested {
+                self.mic_test_requested = false;
+                self.mic_test_stop_sent = snapshot.mic_test_active;
                 actions.push(UiAction::Core(CoreCommand::SetMicTest(false)));
             }
-            if snapshot.camera_preview_active {
+            if snapshot.camera_preview_active || self.preview_requested {
+                self.preview_requested = false;
+                self.preview_stop_sent = snapshot.camera_preview_active;
                 actions.push(UiAction::Core(CoreCommand::SetCameraPreview(false)));
             }
         }
@@ -490,10 +504,14 @@ impl SettingsModalState {
         }
 
         if self.active_tab == SettingsTab::AudioVideo && target != SettingsTab::AudioVideo {
-            if snapshot.mic_test_active {
+            if snapshot.mic_test_active || self.mic_test_requested {
+                self.mic_test_requested = false;
+                self.mic_test_stop_sent = snapshot.mic_test_active;
                 actions.push(UiAction::Core(CoreCommand::SetMicTest(false)));
             }
-            if snapshot.camera_preview_active {
+            if snapshot.camera_preview_active || self.preview_requested {
+                self.preview_requested = false;
+                self.preview_stop_sent = snapshot.camera_preview_active;
                 actions.push(UiAction::Core(CoreCommand::SetCameraPreview(false)));
             }
         }
@@ -545,10 +563,21 @@ impl SettingsModalState {
         self.audio_scroll.set_offset_dp(0.0, 1.0);
         self.admin_users_scroll.set_offset_dp(0.0, 1.0);
         self.metrics_scroll.set_offset_dp(0.0, 1.0);
+        self.mic_test_requested = false;
+        self.preview_requested = false;
+        self.mic_test_stop_sent = false;
+        self.preview_stop_sent = false;
+        self.pending_commands.clear();
         self.synced_user_id = None;
         self.synced_user_kind = None;
         self.synced_avatar_hash = None;
         self.unfocus_all_inputs();
+    }
+
+    /// Drains background [`CoreCommand`]s queued during snapshot sync (e.g. stopping a leaked
+    /// mic test or camera preview after closing Settings or switching away from AudioVideo).
+    pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
+        std::mem::take(&mut self.pending_commands)
     }
 
     /// Syncs state with a new snapshot; leaves `Admin` immediately if `is_admin` drops.
@@ -570,6 +599,37 @@ impl SettingsModalState {
         if is_admin_tab(self.active_tab) && !is_admin_user(snapshot) {
             self.active_tab = SettingsTab::Profile;
             self.unfocus_all_inputs();
+        }
+        if !snapshot.mic_test_active {
+            self.mic_test_stop_sent = false;
+        }
+        if !snapshot.camera_preview_active {
+            self.preview_stop_sent = false;
+        }
+        if !self.open || self.active_tab != SettingsTab::AudioVideo {
+            if snapshot.mic_test_active && !self.mic_test_stop_sent {
+                self.mic_test_requested = false;
+                self.mic_test_stop_sent = true;
+                if !self
+                    .pending_commands
+                    .iter()
+                    .any(|c| matches!(c, CoreCommand::SetMicTest(false)))
+                {
+                    self.pending_commands.push(CoreCommand::SetMicTest(false));
+                }
+            }
+            if snapshot.camera_preview_active && !self.preview_stop_sent {
+                self.preview_requested = false;
+                self.preview_stop_sent = true;
+                if !self
+                    .pending_commands
+                    .iter()
+                    .any(|c| matches!(c, CoreCommand::SetCameraPreview(false)))
+                {
+                    self.pending_commands
+                        .push(CoreCommand::SetCameraPreview(false));
+                }
+            }
         }
         self.sync_profile_fields(snapshot);
     }
@@ -1691,5 +1751,203 @@ mod tests {
         let body_h = (card_h - 76.0).max(160.0);
         assert!(profile_content_height(true, false, false, false) <= body_h);
         assert!(profile_content_height(true, true, false, false) <= body_h);
+    }
+
+    #[test]
+    fn close_stops_pending_camera_preview_and_mic_test_before_snapshot_confirms() {
+        use rudis_core::traits::MediaDevice;
+
+        let mut snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            audio_inputs: vec![MediaDevice {
+                id: "mic-1".to_string(),
+                name: "USB Mic".to_string(),
+                is_default: true,
+            }],
+            cameras: vec![MediaDevice {
+                id: "cam-1".to_string(),
+                name: "Webcam".to_string(),
+                is_default: true,
+            }],
+            ..AppStateSnapshot::default()
+        };
+        let viewport = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut modal = SettingsModalState::new();
+        let _ = modal.open_on_tab(SettingsTab::AudioVideo, &snapshot);
+        modal.compute_layout(&snapshot, &mut ts, viewport);
+
+        let mic_r = modal.layout.mic_test_rect.expect("mic test button rect");
+        let cam_r = modal
+            .layout
+            .camera_preview_rect
+            .expect("camera preview button rect");
+
+        let mic_actions = modal.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: mic_r.x + mic_r.w * 0.5,
+                y_dp: mic_r.y + mic_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        assert!(mic_actions.contains(&UiAction::Core(CoreCommand::SetMicTest(true))));
+
+        let cam_actions = modal.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: cam_r.x + cam_r.w * 0.5,
+                y_dp: cam_r.y + cam_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        assert!(cam_actions.contains(&UiAction::Core(CoreCommand::SetCameraPreview(true))));
+
+        // Close Settings BEFORE snapshot reports mic_test_active/camera_preview_active == true.
+        let close_actions = modal.close(&snapshot);
+        assert!(
+            close_actions.contains(&UiAction::Core(CoreCommand::SetMicTest(false))),
+            "closing Settings while mic test start is in-flight must emit SetMicTest(false)"
+        );
+        assert!(
+            close_actions.contains(&UiAction::Core(CoreCommand::SetCameraPreview(false))),
+            "closing Settings while camera preview start is in-flight must emit SetCameraPreview(false)"
+        );
+
+        // If a late snapshot still reports active=true while closed, sync_from_snapshot queues stops.
+        snapshot.mic_test_active = true;
+        snapshot.camera_preview_active = true;
+        modal.sync_from_snapshot(&snapshot);
+        let pending = modal.drain_pending_commands();
+        assert!(pending.contains(&CoreCommand::SetMicTest(false)));
+        assert!(pending.contains(&CoreCommand::SetCameraPreview(false)));
+    }
+
+    #[test]
+    fn switching_tab_stops_pending_camera_preview_and_mic_test_before_snapshot_confirms() {
+        use rudis_core::traits::MediaDevice;
+
+        let mut snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            audio_inputs: vec![MediaDevice {
+                id: "mic-1".to_string(),
+                name: "USB Mic".to_string(),
+                is_default: true,
+            }],
+            cameras: vec![MediaDevice {
+                id: "cam-1".to_string(),
+                name: "Webcam".to_string(),
+                is_default: true,
+            }],
+            ..AppStateSnapshot::default()
+        };
+        let viewport = Viewport::new(1280, 720, 1.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut modal = SettingsModalState::new();
+        let _ = modal.open_on_tab(SettingsTab::AudioVideo, &snapshot);
+        modal.compute_layout(&snapshot, &mut ts, viewport);
+
+        let mic_r = modal.layout.mic_test_rect.expect("mic test button rect");
+        let cam_r = modal
+            .layout
+            .camera_preview_rect
+            .expect("camera preview button rect");
+        let _ = modal.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: mic_r.x + mic_r.w * 0.5,
+                y_dp: mic_r.y + mic_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+        let _ = modal.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: cam_r.x + cam_r.w * 0.5,
+                y_dp: cam_r.y + cam_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            viewport,
+        );
+
+        let tab_actions = modal.select_tab(SettingsTab::Profile, &snapshot);
+        assert!(tab_actions.contains(&UiAction::Core(CoreCommand::SetMicTest(false))));
+        assert!(tab_actions.contains(&UiAction::Core(CoreCommand::SetCameraPreview(false))));
+
+        snapshot.mic_test_active = true;
+        snapshot.camera_preview_active = true;
+        modal.sync_from_snapshot(&snapshot);
+        let pending = modal.drain_pending_commands();
+        assert!(pending.contains(&CoreCommand::SetMicTest(false)));
+        assert!(pending.contains(&CoreCommand::SetCameraPreview(false)));
+    }
+
+    #[test]
+    fn sync_from_snapshot_latches_stop_commands_until_inactive() {
+        let mut snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            mic_test_active: true,
+            camera_preview_active: true,
+            ..AppStateSnapshot::default()
+        };
+        let mut modal = SettingsModalState::new();
+
+        // Modal is closed: first sync queues one stop command for each active test/preview.
+        modal.sync_from_snapshot(&snapshot);
+        let pending = modal.drain_pending_commands();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&CoreCommand::SetMicTest(false)));
+        assert!(pending.contains(&CoreCommand::SetCameraPreview(false)));
+
+        // Repeated snapshots while still active must not re-queue stop commands.
+        modal.sync_from_snapshot(&snapshot);
+        assert!(modal.drain_pending_commands().is_empty());
+        modal.sync_from_snapshot(&snapshot);
+        assert!(modal.drain_pending_commands().is_empty());
+
+        // Once snapshot confirms inactive, latch resets so a subsequent cycle works again.
+        snapshot.mic_test_active = false;
+        snapshot.camera_preview_active = false;
+        modal.sync_from_snapshot(&snapshot);
+        assert!(modal.drain_pending_commands().is_empty());
+
+        snapshot.mic_test_active = true;
+        snapshot.camera_preview_active = true;
+        modal.sync_from_snapshot(&snapshot);
+        let pending = modal.drain_pending_commands();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&CoreCommand::SetMicTest(false)));
+        assert!(pending.contains(&CoreCommand::SetCameraPreview(false)));
+        modal.sync_from_snapshot(&snapshot);
+        assert!(modal.drain_pending_commands().is_empty());
+
+        // Closing while already active sets the latch so the next active snapshot does not duplicate stops.
+        snapshot.mic_test_active = false;
+        snapshot.camera_preview_active = false;
+        modal.sync_from_snapshot(&snapshot);
+        let _ = modal.open_on_tab(SettingsTab::AudioVideo, &snapshot);
+        snapshot.mic_test_active = true;
+        snapshot.camera_preview_active = true;
+        modal.sync_from_snapshot(&snapshot);
+        let close_actions = modal.close(&snapshot);
+        assert!(close_actions.contains(&UiAction::Core(CoreCommand::SetMicTest(false))));
+        assert!(close_actions.contains(&UiAction::Core(CoreCommand::SetCameraPreview(false))));
+        modal.sync_from_snapshot(&snapshot);
+        assert!(modal.drain_pending_commands().is_empty());
     }
 }

@@ -708,6 +708,7 @@ impl UiApp {
     pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
         let mut cmds = self.chat_feed.drain_pending_commands();
         cmds.extend(self.avatar_textures.drain_pending_commands());
+        cmds.extend(self.settings_modal.drain_pending_commands());
         cmds
     }
 
@@ -833,6 +834,17 @@ impl UiApp {
             );
             actions.extend(auth_actions);
             return actions;
+        }
+
+        // Floating incoming DM call card takes priority over Settings and ScreenSharePicker modals.
+        if self.screen_share_picker.is_open() || self.settings_modal.is_open() {
+            let (incoming_consumed, incoming_actions) =
+                self.call_panel
+                    .handle_incoming_event(&event, &self.snapshot, self.viewport);
+            actions.extend(incoming_actions);
+            if incoming_consumed {
+                return actions;
+            }
         }
 
         // Screen-share picker modal captures all input while open (Esc beats Fullscreen).
@@ -1598,8 +1610,6 @@ impl UiApp {
                     .render_overlays(&mut rctx, &self.snapshot, vp);
                 self.members_search
                     .render_modal(&mut rctx, &self.snapshot, vp);
-                self.call_panel
-                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
             }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
@@ -1614,14 +1624,24 @@ impl UiApp {
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
-            if self.settings_modal.is_visible() {
-                self.set_cursor(self.settings_modal.desired_cursor());
-            } else if self.screen_share_picker.is_open() {
-                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
-            } else if let Some(incoming_cursor) =
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
+            }
+            if let Some(incoming_cursor) =
                 call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
             {
                 self.set_cursor(incoming_cursor);
+            } else if self.settings_modal.is_visible() {
+                self.set_cursor(self.settings_modal.desired_cursor());
+            } else if self.screen_share_picker.is_open() {
+                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
             } else if self.members_search.has_open_modal() {
                 self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
             } else if let Some(call_overlay_cursor) =
@@ -1738,8 +1758,6 @@ impl UiApp {
                     .render_overlays(&mut rctx, &self.snapshot, vp);
                 self.members_search
                     .render_modal(&mut rctx, &self.snapshot, vp);
-                self.call_panel
-                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
             }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
@@ -1754,14 +1772,24 @@ impl UiApp {
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
-            if self.settings_modal.is_visible() {
-                self.set_cursor(self.settings_modal.desired_cursor());
-            } else if self.screen_share_picker.is_open() {
-                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
-            } else if let Some(incoming_cursor) =
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
+            }
+            if let Some(incoming_cursor) =
                 call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
             {
                 self.set_cursor(incoming_cursor);
+            } else if self.settings_modal.is_visible() {
+                self.set_cursor(self.settings_modal.desired_cursor());
+            } else if self.screen_share_picker.is_open() {
+                self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
             } else if self.members_search.has_open_modal() {
                 self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
             } else if let Some(call_overlay_cursor) =
@@ -1935,30 +1963,84 @@ mod tests {
             "clicking incoming call card over members_search must emit DeclineCall, got {all_actions:?}"
         );
 
-        // When settings_modal is open above incoming_call, settings_modal captures clicks
-        // so incoming_call never invisibly intercepts them.
+        // When settings_modal is open, incoming_call renders above it and Accept immediately
+        // accepts the call without closing Settings.
         app.settings_modal
             .open_on_tab(SettingsTab::Profile, &app.snapshot);
-        let press_under_settings = app.handle_event(UiInputEvent::MouseButton {
+        assert!(app.settings_modal.is_open());
+
+        let accept_r = app.call_panel.incoming_layout().accept_audio_rect;
+        let ax = accept_r.x + accept_r.w * 0.5;
+        let ay = accept_r.y + accept_r.h * 0.5;
+        let _ = app.handle_event(UiInputEvent::MouseMove { x_dp: ax, y_dp: ay });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::Pointer);
+
+        let press_over_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: ax,
+            y_dp: ay,
+            modifiers: Modifiers::default(),
+        });
+        let release_over_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: ax,
+            y_dp: ay,
+            modifiers: Modifiers::default(),
+        });
+        let settings_actions: Vec<UiAction> = press_over_settings
+            .into_iter()
+            .chain(release_over_settings)
+            .collect();
+        assert!(
+            settings_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::AcceptCall {
+                    call_id: id,
+                    with_video: false,
+                }) if *id == call_id
+            )),
+            "clicking Accept on incoming call card while Settings is open must emit AcceptCall, got {settings_actions:?}"
+        );
+        assert!(
+            app.settings_modal.is_open(),
+            "clicking incoming call card must not close Settings modal"
+        );
+
+        // Same for screen_share_picker: Decline answers the call instead of closing the picker.
+        let _ = app.settings_modal.close(&app.snapshot);
+        app.screen_share_picker.open_start(&app.snapshot);
+        assert!(app.screen_share_picker.is_open());
+        let press_over_picker = app.handle_event(UiInputEvent::MouseButton {
             button: MouseButtonKind::Left,
             state: ElementState::Pressed,
             x_dp: cx,
             y_dp: cy,
             modifiers: Modifiers::default(),
         });
-        let release_under_settings = app.handle_event(UiInputEvent::MouseButton {
+        let release_over_picker = app.handle_event(UiInputEvent::MouseButton {
             button: MouseButtonKind::Left,
             state: ElementState::Released,
             x_dp: cx,
             y_dp: cy,
             modifiers: Modifiers::default(),
         });
+        let picker_actions: Vec<UiAction> = press_over_picker
+            .into_iter()
+            .chain(release_over_picker)
+            .collect();
         assert!(
-            !press_under_settings
-                .into_iter()
-                .chain(release_under_settings)
-                .any(|a| matches!(a, UiAction::Core(CoreCommand::DeclineCall { .. }))),
-            "incoming call card must not intercept clicks when covered by settings_modal"
+            picker_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::DeclineCall { call_id: id }) if *id == call_id
+            )),
+            "clicking Decline on incoming call card while ScreenSharePicker is open must emit DeclineCall, got {picker_actions:?}"
+        );
+        assert!(
+            app.screen_share_picker.is_open(),
+            "clicking incoming call card must not close ScreenSharePicker"
         );
     }
 }

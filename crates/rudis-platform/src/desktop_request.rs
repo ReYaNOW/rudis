@@ -232,18 +232,15 @@ pub fn save_file_with_filter(
     }
 }
 
-pub fn reveal_path(requests: &ExternalRequestSink, path: &Path) -> io::Result<Child> {
+pub fn reveal_path(requests: &ExternalRequestSink, path: &Path) -> io::Result<()> {
     if intercept_external(
         headless_policy(),
         requests,
         ExternalRequest::RevealPath(path.to_path_buf()),
     ) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "disabled in headless mode",
-        ));
+        return Ok(());
     }
-    spawn_reveal_path(path, false)
+    spawn_reveal_path(path, false).and_then(reap_child)
 }
 
 fn spawn_reveal_path(path: &Path, always_select: bool) -> io::Result<Child> {
@@ -504,5 +501,36 @@ mod tests {
     fn missing_xdg_open_is_not_found_error() {
         let error = xdg_open_from(None).expect_err("missing opener must fail");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn reveal_path_intercepted_records_request_and_returns_ok() {
+        let mut log = ExternalRequestLog::new(true);
+        let path = PathBuf::from("/tmp/rudis-reveal-test.txt");
+        assert!(reveal_path(log.sink(), &path).is_ok());
+        assert_eq!(log.take(), Some(ExternalRequest::RevealPath(path)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_child_reaps_exited_process_without_zombie() {
+        let program = crate::resolve_executable(std::ffi::OsStr::new("true"))
+            .expect("true must exist on PATH");
+        let child = Command::new(program).spawn().expect("spawn true");
+        let pid = child.id();
+        reap_child(child).expect("reap_child must succeed");
+
+        let stat_path = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::read_to_string(&stat_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(stat) => panic!("child pid {pid} was not reaped in time: {stat}"),
+                Err(error) => panic!("unexpected error reading {stat_path}: {error}"),
+            }
+        }
     }
 }

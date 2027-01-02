@@ -1285,7 +1285,17 @@ async fn mute_deafen_vad_ptt_and_peer_volume_clamp() {
             "input={input} expected={expected}"
         );
     }
-    assert!(!server.call_state_updates.lock().unwrap().is_empty());
+    let call_state_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if !server.call_state_updates.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < call_state_deadline,
+            "expected CallStateSyncWorker to deliver at least one UpdateCallState request"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

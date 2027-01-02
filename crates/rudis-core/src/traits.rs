@@ -1110,6 +1110,12 @@ pub trait PartFileStorage: Send + Sync + std::fmt::Debug + 'static {
     fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
     /// Atomically writes sidecar metadata bytes for `key`.
     fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Removes all partial files and sidecar metadata (e.g. `.parts/` contents).
+    ///
+    /// Implementations should treat a missing or empty `.parts/` directory as a clean no-op.
+    fn clear_all(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 }
 
 /// Platform-independent secret storage trait (OS keyring / sealed secret in `rudis-desktop`).
@@ -2034,6 +2040,18 @@ impl PartFileStorage for MemoryPartFileStorage {
         metas.insert(k, bytes.to_vec());
         Ok(())
     }
+
+    fn clear_all(&self) -> Result<(), StorageError> {
+        {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.clear();
+        }
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.clear();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2078,5 +2096,33 @@ mod part_storage_tests {
         // Invalid keys / traversal paths must be rejected.
         assert!(storage.append_chunk("../escape", b"x").is_err());
         assert!(storage.commit_atomic(key, "../escape").is_err());
+    }
+
+    #[test]
+    fn part_file_storage_clear_all_removes_parts_and_metas_and_handles_empty() {
+        let storage = MemoryPartFileStorage::new();
+        storage.clear_all().unwrap();
+
+        storage.append_chunk("att-1", b"partial-1").unwrap();
+        storage.write_meta("att-1", br#"{"etag":"e1"}"#).unwrap();
+        storage.append_chunk("att-2", b"partial-2").unwrap();
+        storage.write_meta("att-2", br#"{"etag":"e2"}"#).unwrap();
+        storage.append_chunk("att-committed", b"final").unwrap();
+        storage
+            .commit_atomic("att-committed", "cache/attachments/att-committed.bin")
+            .unwrap();
+
+        storage.clear_all().unwrap();
+
+        assert_eq!(storage.file_len("att-1").unwrap(), 0);
+        assert_eq!(storage.read_meta("att-1").unwrap(), None);
+        assert_eq!(storage.file_len("att-2").unwrap(), 0);
+        assert_eq!(storage.read_meta("att-2").unwrap(), None);
+        assert_eq!(
+            storage.read_committed("cache/attachments/att-committed.bin"),
+            Some(b"final".to_vec())
+        );
+
+        storage.clear_all().unwrap();
     }
 }

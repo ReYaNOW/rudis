@@ -766,7 +766,9 @@ impl ChatFeedState {
             self.last_load_newer_seq = None;
             self.jump_to_latest_in_flight = false;
             self.reply_to = None;
-            self.editing_message_id = None;
+            if self.editing_message_id.take().is_some() {
+                self.composer.set_value("");
+            }
             self.local_error = None;
             self.attach_menu_open = false;
             self.file_drag_hover = None;
@@ -4919,6 +4921,38 @@ mod tests {
             feed.composer.value().is_empty(),
             "cancelling edit via banner close must clear composer text"
         );
+    }
+
+    #[test]
+    fn switching_chat_while_editing_clears_composer_and_edit_state() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let snap_a = AppStateSnapshot {
+            selected_chat_id: Some(chat_a),
+            ..AppStateSnapshot::default()
+        };
+        let snap_b = AppStateSnapshot {
+            selected_chat_id: Some(chat_b),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        feed.sync_from_snapshot(&snap_a);
+        feed.editing_message_id = Some(msg_id);
+        feed.composer.set_value("Edited message from chat A");
+
+        feed.sync_from_snapshot(&snap_b);
+
+        assert_eq!(feed.editing_message_id, None);
+        assert!(
+            feed.composer.value().is_empty(),
+            "switching chats while editing must clear composer text"
+        );
+
+        // Non-editing draft text is preserved across chat switch.
+        feed.composer.set_value("Unsent draft");
+        feed.sync_from_snapshot(&snap_a);
+        assert_eq!(feed.composer.value(), "Unsent draft");
     }
 
     #[test]

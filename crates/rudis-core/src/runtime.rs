@@ -769,6 +769,7 @@ struct CoreWorker {
     attachment_upload_rx: mpsc::UnboundedReceiver<AttachmentUploadOutcome>,
     next_attachment_task_id: u64,
     in_flight_attachment_tasks: HashMap<u64, tokio::task::AbortHandle>,
+    in_flight_attachments: HashSet<Uuid>,
 }
 
 impl CoreWorker {
@@ -901,6 +902,7 @@ impl CoreWorker {
             attachment_upload_rx,
             next_attachment_task_id: 0,
             in_flight_attachment_tasks: HashMap::new(),
+            in_flight_attachments: HashSet::new(),
         }
     }
 
@@ -927,6 +929,7 @@ impl CoreWorker {
         for (_, handle) in self.in_flight_attachment_tasks.drain() {
             handle.abort();
         }
+        self.in_flight_attachments.clear();
         while self.token_refresh_rx.try_recv().is_ok() {}
         while self.outbox_drain_rx.try_recv().is_ok() {}
         while self.image_preview_rx.try_recv().is_ok() {}
@@ -1403,6 +1406,7 @@ impl CoreWorker {
         for (_, handle) in self.in_flight_attachment_tasks.drain() {
             handle.abort();
         }
+        self.in_flight_attachments.clear();
         self.telemetry_flush_deadline = None;
         if self.state.auth_phase == AuthPhase::Authenticated
             && let Some(http) = self.http.clone()
@@ -2350,7 +2354,11 @@ impl CoreWorker {
             .get(&chat_id)
             .and_then(|c| c.muted_until)
             .is_some_and(|until| until > now);
-        if is_muted || (self.window_focused && self.state.selected_chat_id == Some(chat_id)) {
+        if is_muted
+            || (self.window_focused
+                && !self.app_in_background
+                && self.state.selected_chat_id == Some(chat_id))
+        {
             return;
         }
 
@@ -2734,6 +2742,7 @@ impl CoreWorker {
         if let Some(cache) = cache_to_clear {
             let _ = cache.clear_background().await;
         }
+        self.clear_parts_background().await;
         self.state.auth_error = Some(reason);
         self.last_unread_badge = Some(0);
         self.notifications.set_unread_badge(0);
@@ -3030,19 +3039,50 @@ impl CoreWorker {
         });
     }
 
+    async fn clear_parts_background(&self) {
+        let _ = clear_parts_storage_background(
+            Arc::clone(&self.config.part_storage),
+            Arc::clone(&self.storage),
+        )
+        .await;
+    }
+
     fn spawn_clear_media_cache(&mut self) {
-        let Some(cache) = self.state.attachment_cache.clone() else {
-            self.state.media_cache_bytes = 0;
+        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+            handle.abort();
+        }
+        let mut state_changed = false;
+        for att_id in self.in_flight_attachments.drain() {
+            if matches!(
+                self.state.attachment_states.get(&att_id),
+                Some(AttachmentLoadState::Loading { .. })
+            ) {
+                self.state
+                    .attachment_states
+                    .insert(att_id, AttachmentLoadState::Idle);
+                state_changed = true;
+            }
+        }
+        if state_changed {
             self.commit();
-            return;
-        };
+        }
+        let cache = self.state.attachment_cache.clone();
+        let part_storage = Arc::clone(&self.config.part_storage);
+        let storage = Arc::clone(&self.storage);
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
         tokio::spawn(async move {
-            let result = cache
-                .clear_contents_background()
+            let cache_res = match cache {
+                Some(cache) => cache
+                    .clear_contents_background()
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Ok(()),
+            };
+            let parts_res = clear_parts_storage_background(part_storage, storage)
                 .await
                 .map_err(|e| e.to_string());
+            let result = cache_res.and(parts_res);
             let _ = tx.send(AttachmentOpOutcome::MediaCacheCleared {
                 session_epoch,
                 result,
@@ -3080,6 +3120,9 @@ impl CoreWorker {
         attachment_id: Uuid,
         save_path: Option<String>,
     ) {
+        if !self.in_flight_attachments.insert(attachment_id) {
+            return;
+        }
         self.state.attachment_states.insert(
             attachment_id,
             AttachmentLoadState::Loading { progress_pct: None },
@@ -3190,6 +3233,7 @@ impl CoreWorker {
                 if session_epoch != self.session_epoch {
                     return;
                 }
+                self.in_flight_attachments.remove(&attachment_id);
                 if let Some(total) = cache_total_bytes {
                     self.state.media_cache_bytes = total;
                 }
@@ -3324,6 +3368,7 @@ impl CoreWorker {
         if let Some(cache) = cache_to_clear {
             let _ = cache.clear_background().await;
         }
+        self.clear_parts_background().await;
         self.last_unread_badge = Some(0);
         self.notifications.set_unread_badge(0);
         self.enter_suspend_if_needed();
@@ -5162,6 +5207,23 @@ impl PartFileStorage for StorageSyncedPartStorage {
     fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.inner.write_meta(key, bytes)
     }
+
+    fn clear_all(&self) -> Result<(), StorageError> {
+        self.inner.clear_all()
+    }
+}
+
+async fn clear_parts_storage_background(
+    part_storage: Arc<dyn PartFileStorage>,
+    storage: Arc<dyn StateStorage>,
+) -> Result<(), StorageError> {
+    tokio::task::spawn_blocking(move || {
+        let part_res = part_storage.clear_all();
+        let dir_res = storage.remove_dir_all(".parts");
+        part_res.and(dir_res)
+    })
+    .await
+    .map_err(|err| StorageError::Io(format!("clear parts task failed: {err}")))?
 }
 
 async fn download_resumable_cancellable(
@@ -7520,5 +7582,213 @@ mod tests {
             ws.stop();
         }
         server_task.abort();
+    }
+
+    #[test]
+    fn maybe_notify_message_not_suppressed_when_app_in_background() {
+        struct RecordingNotificationSink {
+            notified: AtomicUsize,
+            sounds: AtomicUsize,
+        }
+
+        impl NotificationSink for RecordingNotificationSink {
+            fn notify_message(&self, _chat_id: Uuid, _title: &str, _body: &str) {
+                self.notified.fetch_add(1, Ordering::Relaxed);
+            }
+            fn start_ringtone(&self, _call_id: Uuid, _caller_name: &str) {}
+            fn stop_ringtone(&self) {}
+            fn play_message_sound(&self) {
+                self.sounds.fetch_add(1, Ordering::Relaxed);
+            }
+            fn set_unread_badge(&self, _count: u32) {}
+        }
+
+        let sink = Arc::new(RecordingNotificationSink {
+            notified: AtomicUsize::new(0),
+            sounds: AtomicUsize::new(0),
+        });
+        let mut state = AppState::new();
+        let chat_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        state.selected_chat_id = Some(chat_id);
+        state.settings.notifications_enabled = true;
+        state.settings.sounds_enabled = true;
+
+        let initial_snapshot = Arc::new(state.snapshot());
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_snapshot);
+        let mut worker = CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::new(crate::traits::MockMediaEngine::new()),
+                notifications: Arc::clone(&sink) as Arc<dyn NotificationSink>,
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                effective_network_mode: Arc::new(Mutex::new(EffectiveNetworkMode::Normal)),
+                meta_notify_rx,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+
+        // Foreground + focused on selected chat -> suppressed.
+        worker.window_focused = true;
+        worker.app_in_background = false;
+        worker.maybe_notify_message(chat_id, sender_id, "hello", false);
+        assert_eq!(sink.notified.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.sounds.load(Ordering::Relaxed), 0);
+
+        // Android background: window_focused stays true, app_in_background is true -> must notify.
+        worker.window_focused = true;
+        worker.app_in_background = true;
+        worker.maybe_notify_message(chat_id, sender_id, "hello in bg", false);
+        assert_eq!(sink.notified.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.sounds.load(Ordering::Relaxed), 1);
+
+        // Unfocused foreground -> must notify.
+        worker.window_focused = false;
+        worker.app_in_background = false;
+        worker.maybe_notify_message(chat_id, sender_id, "hello unfocused", false);
+        assert_eq!(sink.notified.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.sounds.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn spawn_load_attachment_deduplicates_in_flight_and_clears_on_completion() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        let attachment_id = Uuid::new_v4();
+        let epoch = worker.session_epoch;
+
+        worker.spawn_load_attachment(http.clone(), attachment_id, None);
+        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert!(worker.in_flight_attachments.contains(&attachment_id));
+
+        // Duplicate requests while in flight must not spawn extra tasks.
+        worker.spawn_load_attachment(http.clone(), attachment_id, None);
+        worker.spawn_load_attachment(http.clone(), attachment_id, None);
+        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+
+        // Stale outcome from another session epoch must not clear the current in-flight guard.
+        let first_task_id = *worker
+            .in_flight_attachment_tasks
+            .keys()
+            .next()
+            .expect("task id");
+        worker
+            .handle_attachment_op_outcome(AttachmentOpOutcome::Download {
+                session_epoch: epoch.wrapping_add(99),
+                task_id: u64::MAX,
+                attachment_id,
+                result: Err("stale".to_string()),
+                cache_total_bytes: None,
+            })
+            .await;
+        assert!(worker.in_flight_attachments.contains(&attachment_id));
+
+        // Completing the download clears the guard and allows a subsequent request.
+        worker
+            .handle_attachment_op_outcome(AttachmentOpOutcome::Download {
+                session_epoch: epoch,
+                task_id: first_task_id,
+                attachment_id,
+                result: Ok(DownloadedAttachment {
+                    local_path: Some("cache/att.bin".to_string()),
+                }),
+                cache_total_bytes: None,
+            })
+            .await;
+        assert!(!worker.in_flight_attachments.contains(&attachment_id));
+        assert!(worker.in_flight_attachment_tasks.is_empty());
+
+        worker.spawn_load_attachment(http, attachment_id, None);
+        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert!(worker.in_flight_attachments.contains(&attachment_id));
+
+        // Session epoch bump (logout / session revoked) aborts tasks and clears the guard.
+        worker.bump_session_epoch();
+        assert!(worker.in_flight_attachments.is_empty());
+        assert!(worker.in_flight_attachment_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn logout_session_revoked_and_clear_media_cache_clear_part_storage() {
+        let part_storage = Arc::new(crate::traits::MemoryPartFileStorage::new());
+        let state = AppState::new();
+        let initial_snapshot = Arc::new(state.snapshot());
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_snapshot);
+        let mut worker = CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::new(crate::traits::MockMediaEngine::new()),
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                effective_network_mode: Arc::new(Mutex::new(EffectiveNetworkMode::Normal)),
+                meta_notify_rx,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default()
+                .with_part_storage(Arc::clone(&part_storage) as Arc<dyn PartFileStorage>),
+        );
+
+        part_storage.append_chunk("att-logout", b"chunk").unwrap();
+        part_storage.write_meta("att-logout", b"meta").unwrap();
+        worker.handle_logout().await;
+        assert_eq!(part_storage.file_len("att-logout").unwrap(), 0);
+        assert_eq!(part_storage.read_meta("att-logout").unwrap(), None);
+
+        part_storage.append_chunk("att-revoked", b"chunk").unwrap();
+        part_storage.write_meta("att-revoked", b"meta").unwrap();
+        worker
+            .handle_session_revoked("Session revoked".to_string())
+            .await;
+        assert_eq!(part_storage.file_len("att-revoked").unwrap(), 0);
+        assert_eq!(part_storage.read_meta("att-revoked").unwrap(), None);
+
+        part_storage.append_chunk("att-cache", b"chunk").unwrap();
+        part_storage.write_meta("att-cache", b"meta").unwrap();
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        let in_flight_id = Uuid::new_v4();
+        worker.spawn_load_attachment(http, in_flight_id, None);
+        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert!(worker.in_flight_attachments.contains(&in_flight_id));
+        assert!(matches!(
+            worker.state.attachment_states.get(&in_flight_id),
+            Some(AttachmentLoadState::Loading { .. })
+        ));
+        worker.spawn_clear_media_cache();
+        assert!(worker.in_flight_attachment_tasks.is_empty());
+        assert!(worker.in_flight_attachments.is_empty());
+        assert_eq!(
+            worker.state.attachment_states.get(&in_flight_id),
+            Some(&AttachmentLoadState::Idle)
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(2), worker.attachment_op_rx.recv())
+            .await
+            .expect("clear media cache outcome")
+            .expect("channel open");
+        worker.handle_attachment_op_outcome(outcome).await;
+        assert_eq!(part_storage.file_len("att-cache").unwrap(), 0);
+        assert_eq!(part_storage.read_meta("att-cache").unwrap(), None);
     }
 }

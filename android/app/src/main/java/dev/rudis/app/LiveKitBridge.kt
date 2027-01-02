@@ -192,6 +192,9 @@ class LiveKitBridge(
     private var cameraActive: Boolean = false
 
     @Volatile
+    private var cameraStarting: Boolean = false
+
+    @Volatile
     private var currentCameraFacing: CameraPosition = CameraPosition.FRONT
 
     @Volatile
@@ -299,7 +302,8 @@ class LiveKitBridge(
         CallForegroundService.downgradeToMicrophone(context)
     }
 
-    override fun isCameraActive(): Boolean = cameraActive || networkProfileState.hasDeferredCamera()
+    override fun isCameraActive(): Boolean =
+        cameraActive || cameraStarting || networkProfileState.hasDeferredCamera()
 
     override fun onAppForegroundChanged(foreground: Boolean) {
         networkProfileState.onAppForegroundChanged(foreground)
@@ -623,6 +627,7 @@ class LiveKitBridge(
                 try {
                     if (enabled) {
                         if (networkProfileState.isAppInBackground()) {
+                            networkProfileState.onCameraRequested(false)
                             rollbackFailedCameraStart(callSessionId)
                             return@withLock
                         }
@@ -640,19 +645,30 @@ class LiveKitBridge(
                             buildVideoTrackPublishDefaults(survival)
                         room.localParticipant.videoTrackCaptureDefaults =
                             buildVideoTrackCaptureDefaults(targetPosition, survival)
-                        val ok = room.localParticipant.setCameraEnabled(true)
-                        if (!shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) {
-                            return@withLock
-                        }
-                        if (ok) {
-                            currentCameraFacing = targetPosition
-                            cameraActive = true
-                            appliedProfileSessionId = callSessionId
-                            appliedSurvivalVideo = survival
-                            attachLocalCameraSink(callSessionId, room)
-                        } else {
-                            rollbackFailedCameraStart(callSessionId)
-                        }
+                        enableCameraWithBackgroundGuard(
+                            isSessionActive = {
+                                shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)
+                            },
+                            isAppInBackground = { networkProfileState.isAppInBackground() },
+                            setCameraStarting = { starting -> cameraStarting = starting },
+                            enableCameraTrack = { room.localParticipant.setCameraEnabled(true) },
+                            disableCameraTrack = { room.localParticipant.setCameraEnabled(false) },
+                            onCameraEnabled = {
+                                currentCameraFacing = targetPosition
+                                cameraActive = true
+                                appliedProfileSessionId = callSessionId
+                                appliedSurvivalVideo = survival
+                                attachLocalCameraSink(callSessionId, room)
+                            },
+                            onRollbackBackground = {
+                                networkProfileState.onCameraRequested(false)
+                                rollbackFailedCameraStart(callSessionId)
+                            },
+                            onRollbackFailed = {
+                                rollbackFailedCameraStart(callSessionId)
+                            },
+                            onWarning = { msg -> Log.w(TAG, msg) },
+                        )
                     } else {
                         cameraActive = false
                         detachSinkByKey("local_preview")
@@ -965,23 +981,29 @@ class LiveKitBridge(
                 buildVideoTrackPublishDefaults(survival)
             room.localParticipant.videoTrackCaptureDefaults =
                 buildVideoTrackCaptureDefaults(currentCameraFacing, survival)
-            val ok = try {
-                room.localParticipant.setCameraEnabled(true)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                Log.w(TAG, "setCameraEnabled(true) failed: $e")
-                false
-            }
-            if (activeSessionId.get() == callSessionId) {
-                if (ok) {
+            enableCameraWithBackgroundGuard(
+                isSessionActive = {
+                    shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)
+                },
+                isAppInBackground = { networkProfileState.isAppInBackground() },
+                setCameraStarting = { starting -> cameraStarting = starting },
+                enableCameraTrack = { room.localParticipant.setCameraEnabled(true) },
+                disableCameraTrack = { room.localParticipant.setCameraEnabled(false) },
+                onCameraEnabled = {
                     cameraActive = true
                     appliedProfileSessionId = callSessionId
                     appliedSurvivalVideo = survival
                     attachLocalCameraSink(callSessionId, room)
-                } else {
+                },
+                onRollbackBackground = {
+                    networkProfileState.onCameraRequested(false)
                     rollbackFailedCameraStart(callSessionId)
-                }
-            }
+                },
+                onRollbackFailed = {
+                    rollbackFailedCameraStart(callSessionId)
+                },
+                onWarning = { msg -> Log.w(TAG, msg) },
+            )
         } else if (activeSessionId.get() == callSessionId) {
             rollbackFailedCameraStart(callSessionId)
         }
@@ -1936,5 +1958,69 @@ internal fun handleCameraFgsPromotionFailed(
     stopCamera()
     if (activeSessionId > 0L) {
         emitCameraFailed(activeSessionId)
+    }
+}
+
+internal enum class CameraEnableOutcome {
+    STALE_SESSION,
+    ROLLED_BACK_BACKGROUND,
+    ENABLED,
+    FAILED,
+}
+
+internal suspend fun enableCameraWithBackgroundGuard(
+    isSessionActive: () -> Boolean,
+    isAppInBackground: () -> Boolean,
+    setCameraStarting: (Boolean) -> Unit,
+    enableCameraTrack: suspend () -> Boolean,
+    disableCameraTrack: suspend () -> Unit,
+    onCameraEnabled: () -> Unit,
+    onRollbackBackground: () -> Unit,
+    onRollbackFailed: () -> Unit,
+    onWarning: (String) -> Unit,
+): CameraEnableOutcome {
+    if (!isSessionActive()) return CameraEnableOutcome.STALE_SESSION
+    if (isAppInBackground()) {
+        onRollbackBackground()
+        return CameraEnableOutcome.ROLLED_BACK_BACKGROUND
+    }
+    setCameraStarting(true)
+    try {
+        val ok = try {
+            enableCameraTrack()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            onWarning("setCameraEnabled(true) failed: $e")
+            false
+        }
+        if (!isSessionActive()) {
+            if (ok) {
+                try {
+                    disableCameraTrack()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    onWarning("stale session camera rollback failed: $e")
+                }
+            }
+            return CameraEnableOutcome.STALE_SESSION
+        }
+        if (!ok) {
+            onRollbackFailed()
+            return CameraEnableOutcome.FAILED
+        }
+        if (isAppInBackground()) {
+            try {
+                disableCameraTrack()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                onWarning("background camera rollback failed: $e")
+            }
+            onRollbackBackground()
+            return CameraEnableOutcome.ROLLED_BACK_BACKGROUND
+        }
+        onCameraEnabled()
+        return CameraEnableOutcome.ENABLED
+    } finally {
+        setCameraStarting(false)
     }
 }

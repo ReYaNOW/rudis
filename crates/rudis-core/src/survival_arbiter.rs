@@ -358,12 +358,18 @@ impl SurvivalVideoArbiter {
         actions
     }
 
-    /// Re-announces `PeerModeAnnounce` and active `WantScreenTiles` after LiveKit reconnect.
+    /// Re-announces `PeerModeAnnounce` and active `WantScreenTiles`, and resets cached
+    /// track subscription state so tracks are re-subscribed after LiveKit reconnect.
     pub fn on_reconnected(&mut self) -> Vec<ArbiterAction> {
-        if self.effective_mode != EffectiveNetworkMode::Survival || self.probe_pending {
+        self.track_subs.clear();
+        if self.effective_mode == EffectiveNetworkMode::Normal && !self.probe_pending {
             return Vec::new();
         }
         let mut actions = Vec::new();
+        if self.probe_pending {
+            self.reconcile_probe(&mut actions);
+            return actions;
+        }
         self.announced_survival = true;
         push_control_message(
             &mut actions,
@@ -385,6 +391,7 @@ impl SurvivalVideoArbiter {
                 vec![sub.sharer_id],
             );
         }
+        self.reconcile_survival(Instant::now(), &mut actions);
         actions
     }
 
@@ -401,6 +408,10 @@ impl SurvivalVideoArbiter {
         }
         self.next_publish_seq = self.next_publish_seq.saturating_add(1);
         let seq = self.next_publish_seq;
+        // Clear any stale cached subscription state for this SID so a re-published track
+        // (e.g. from `emitRemoteParticipantsInventory` after reconnect) always emits
+        // `SetRemoteTrackSubscription`.
+        self.track_subs.remove(&track_sid);
         self.remote_tracks.insert(
             track_sid.clone(),
             PublishedRemoteTrack {
@@ -908,5 +919,163 @@ fn push_control_message(
             reliable: true,
             destination_identities,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_track_sub(
+        actions: &[ArbiterAction],
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> bool {
+        actions.iter().any(|action| {
+            matches!(
+                action,
+                ArbiterAction::SetRemoteTrackSubscription {
+                    track_sid: sid,
+                    subscribed: sub,
+                    quality: q,
+                    disable_fec: fec,
+                    ..
+                } if sid == track_sid && *sub == subscribed && *q == quality && *fec == disable_fec
+            )
+        })
+    }
+
+    #[test]
+    fn survival_reconnect_resubscribes_existing_and_republished_audio_and_video() {
+        let mut arbiter = SurvivalVideoArbiter::new();
+        let peer = Uuid::new_v4();
+        let now = Instant::now();
+
+        let _ = arbiter.set_mode(EffectiveNetworkMode::Survival, false, now);
+        let init_audio = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Microphone,
+            "TR_1".to_string(),
+            now,
+        );
+        assert!(has_track_sub(&init_audio, "TR_1", true, None, false));
+
+        let init_video = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Camera,
+            "TR_2".to_string(),
+            now,
+        );
+        assert!(has_track_sub(
+            &init_video,
+            "TR_2",
+            true,
+            Some(RemoteVideoQuality::Low),
+            true,
+        ));
+
+        // Simulate disconnect -> reconnect (auto_subscribe = false): cached track_subs must be
+        // cleared and known tracks re-subscribed immediately.
+        let reconnect_actions = arbiter.on_reconnected();
+        assert!(has_track_sub(&reconnect_actions, "TR_1", true, None, false));
+        assert!(has_track_sub(
+            &reconnect_actions,
+            "TR_2",
+            true,
+            Some(RemoteVideoQuality::Low),
+            true,
+        ));
+
+        // Simulate `emitRemoteParticipantsInventory` re-emitting RemoteTrackPublished with the
+        // same track SIDs after reconnect: arbiter must emit SetRemoteTrackSubscription again.
+        let repub_audio = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Microphone,
+            "TR_1".to_string(),
+            now,
+        );
+        assert!(has_track_sub(&repub_audio, "TR_1", true, None, false));
+
+        let repub_video = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Camera,
+            "TR_2".to_string(),
+            now,
+        );
+        assert!(has_track_sub(
+            &repub_video,
+            "TR_2",
+            true,
+            Some(RemoteVideoQuality::Low),
+            true,
+        ));
+    }
+
+    #[test]
+    fn probe_reconnect_resubscribes_microphone_without_survival_announce() {
+        let mut arbiter = SurvivalVideoArbiter::new();
+        let peer = Uuid::new_v4();
+        let now = Instant::now();
+
+        let _ = arbiter.set_mode(EffectiveNetworkMode::Normal, true, now);
+        let init_audio = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Microphone,
+            "TR_1".to_string(),
+            now,
+        );
+        assert!(has_track_sub(&init_audio, "TR_1", true, None, false));
+        let init_video = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Camera,
+            "TR_2".to_string(),
+            now,
+        );
+        assert!(init_video.is_empty());
+
+        let reconnect_actions = arbiter.on_reconnected();
+        assert!(has_track_sub(&reconnect_actions, "TR_1", true, None, false));
+        assert!(
+            !reconnect_actions
+                .iter()
+                .any(|a| matches!(a, ArbiterAction::SendRoomData { .. }))
+        );
+        assert!(!has_track_sub(
+            &reconnect_actions,
+            "TR_2",
+            true,
+            Some(RemoteVideoQuality::Low),
+            true,
+        ));
+
+        let repub_audio = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Microphone,
+            "TR_1".to_string(),
+            now,
+        );
+        assert!(has_track_sub(&repub_audio, "TR_1", true, None, false));
+    }
+
+    #[test]
+    fn normal_reconnect_emits_zero_actions_and_preserves_later_survival_transition() {
+        let mut arbiter = SurvivalVideoArbiter::new();
+        let peer = Uuid::new_v4();
+        let now = Instant::now();
+
+        let _ = arbiter.set_mode(EffectiveNetworkMode::Normal, false, now);
+        let _ = arbiter.on_remote_track_published(
+            peer,
+            RemoteTrackKind::Microphone,
+            "TR_1".to_string(),
+            now,
+        );
+
+        assert!(arbiter.on_reconnected().is_empty());
+
+        let survival_actions = arbiter.set_mode(EffectiveNetworkMode::Survival, false, now);
+        assert!(has_track_sub(&survival_actions, "TR_1", true, None, false));
     }
 }

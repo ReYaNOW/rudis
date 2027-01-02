@@ -470,7 +470,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
         if (!isChangingConfigurations) {
             val controller = RudisApp.callServiceController
-            val hadCamera = controller.isCameraActive()
+            val hadCamera = controller.isCameraActive() || CallForegroundService.isDesiredWithVideo()
             controller.onAppForegroundChanged(false)
             if (hadCamera) {
                 controller.stopCameraForBackground()
