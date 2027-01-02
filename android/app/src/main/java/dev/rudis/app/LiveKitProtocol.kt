@@ -16,6 +16,29 @@ internal data class ParsedPlayoutVolumes(
 
 internal const val EFFECTIVE_MODE_NORMAL = "normal"
 internal const val EFFECTIVE_MODE_SURVIVAL = "survival"
+internal const val AUDIO_BITRATE_NORMAL_BPS = 64_000
+internal const val AUDIO_BITRATE_LOW_BW_BPS = 16_000
+
+internal data class AudioPublishProfileSpec(
+    val bitrateBps: Int,
+    val dtx: Boolean,
+    val red: Boolean,
+)
+
+internal fun resolveAudioPublishProfileSpec(lowBw: Boolean): AudioPublishProfileSpec =
+    if (lowBw) {
+        AudioPublishProfileSpec(
+            bitrateBps = AUDIO_BITRATE_LOW_BW_BPS,
+            dtx = true,
+            red = true,
+        )
+    } else {
+        AudioPublishProfileSpec(
+            bitrateBps = AUDIO_BITRATE_NORMAL_BPS,
+            dtx = true,
+            red = true,
+        )
+    }
 
 internal fun normalizeEffectiveNetworkMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
     EFFECTIVE_MODE_SURVIVAL -> EFFECTIVE_MODE_SURVIVAL
@@ -45,20 +68,23 @@ internal data class ProfileUpdateAction(
 internal class CallNetworkProfileState {
     private var effectiveMode: String = EFFECTIVE_MODE_NORMAL
     private var probePending: Boolean = false
-    private var deferredCameraRequested: Boolean = false
+    private var initialConnectCompleted: Boolean = false
+    private var pendingCameraStart: Boolean = false
 
     @Synchronized
     fun onJoinStarted(effectiveMode: String, probePending: Boolean, withVideo: Boolean) {
         this.effectiveMode = normalizeEffectiveNetworkMode(effectiveMode)
         this.probePending = probePending
-        this.deferredCameraRequested = withVideo && probePending
+        this.initialConnectCompleted = false
+        this.pendingCameraStart = withVideo
     }
 
     @Synchronized
     fun reset() {
         effectiveMode = EFFECTIVE_MODE_NORMAL
         probePending = false
-        deferredCameraRequested = false
+        initialConnectCompleted = false
+        pendingCameraStart = false
     }
 
     @Synchronized
@@ -66,6 +92,9 @@ internal class CallNetworkProfileState {
 
     @Synchronized
     fun isProbePending(): Boolean = probePending
+
+    @Synchronized
+    fun isInitialConnectCompleted(): Boolean = initialConnectCompleted
 
     @Synchronized
     fun isSurvival(): Boolean = effectiveMode == EFFECTIVE_MODE_SURVIVAL
@@ -77,27 +106,47 @@ internal class CallNetworkProfileState {
     fun shouldUseLowBwAudio(): Boolean = shouldUseLowBwAudioProfile(effectiveMode, probePending)
 
     @Synchronized
-    fun shouldStartCameraOnInitialConnect(withVideo: Boolean): Boolean = withVideo && !probePending
+    fun shouldStartCameraOnInitialConnect(): Boolean {
+        initialConnectCompleted = true
+        if (!pendingCameraStart || probePending) {
+            return false
+        }
+        pendingCameraStart = false
+        return true
+    }
 
     @Synchronized
-    fun hasDeferredCamera(): Boolean = deferredCameraRequested
+    fun consumePendingCameraStartIfReady(): Boolean {
+        if (!initialConnectCompleted || probePending || !pendingCameraStart) {
+            return false
+        }
+        pendingCameraStart = false
+        return true
+    }
+
+    @Synchronized
+    fun hasDeferredCamera(): Boolean = pendingCameraStart
 
     @Synchronized
     fun onCameraRequested(enabled: Boolean): Boolean {
         if (!enabled) {
-            deferredCameraRequested = false
+            pendingCameraStart = false
             return false
         }
-        if (probePending) {
-            deferredCameraRequested = true
+        if (probePending || !initialConnectCompleted) {
+            pendingCameraStart = true
             return true
         }
-        deferredCameraRequested = false
+        pendingCameraStart = false
         return false
     }
 
     @Synchronized
-    fun onNetworkProfileUpdated(mode: String, probePending: Boolean): ProfileUpdateAction {
+    fun onNetworkProfileUpdated(
+        mode: String,
+        probePending: Boolean,
+        consumeDeferredCamera: Boolean = true,
+    ): ProfileUpdateAction {
         val prevLowBwAudio = shouldUseLowBwAudioProfile(this.effectiveMode, this.probePending)
         val prevSurvival = this.effectiveMode == EFFECTIVE_MODE_SURVIVAL
         val normalizedMode = normalizeEffectiveNetworkMode(mode)
@@ -106,9 +155,9 @@ internal class CallNetworkProfileState {
 
         val newLowBwAudio = shouldUseLowBwAudioProfile(normalizedMode, probePending)
         val newSurvival = normalizedMode == EFFECTIVE_MODE_SURVIVAL
-        val startDeferred = deferredCameraRequested && !probePending
-        if (startDeferred) {
-            deferredCameraRequested = false
+        val startDeferred = initialConnectCompleted && pendingCameraStart && !probePending
+        if (startDeferred && consumeDeferredCamera) {
+            pendingCameraStart = false
         }
         return ProfileUpdateAction(
             effectiveMode = normalizedMode,

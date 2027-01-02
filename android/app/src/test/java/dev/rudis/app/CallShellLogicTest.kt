@@ -749,7 +749,7 @@ class CallShellLogicTest {
         profile.onJoinStarted(probeJoin.effectiveMode, probeJoin.probePending, probeJoin.withVideo)
         assertFalse(profile.shouldAutoSubscribe())
         assertTrue(profile.shouldUseLowBwAudio())
-        assertFalse(profile.shouldStartCameraOnInitialConnect(probeJoin.withVideo))
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
         assertTrue(profile.hasDeferredCamera())
 
         // Reconnect via refreshToken while still in Probe MUST keep autoSubscribe=false.
@@ -831,5 +831,104 @@ class CallShellLogicTest {
         )
         assertEquals(emptyList<String>(), parseDestinationIdentitiesJson("[]"))
         assertEquals(emptyList<String>(), parseDestinationIdentitiesJson("not-json"))
+    }
+
+    // ---- 12. Stage 4B Fix 1: I1 (Probe/initialConnect camera races) & I4 (Normal DTX) ----
+
+    @Test
+    fun probeExitBeforeInitialConnectDefersCameraUntilConnectCompletes() {
+        val profile = CallNetworkProfileState()
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = true,
+            withVideo = true,
+        )
+        assertFalse(profile.isInitialConnectCompleted())
+        assertTrue(profile.hasDeferredCamera())
+
+        // Probe exits before room.connect() finishes -> must NOT start camera prematurely
+        // and must preserve pendingCameraStart for connectAndPublishInitial().
+        val beforeConnect = profile.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertFalse(beforeConnect.startDeferredCamera)
+        assertFalse(profile.isInitialConnectCompleted())
+        assertTrue(profile.hasDeferredCamera())
+        assertFalse(profile.consumePendingCameraStartIfReady())
+
+        // Once room.connect() completes, connectAndPublishInitial() consumes the pending camera start.
+        assertTrue(profile.shouldStartCameraOnInitialConnect())
+        assertTrue(profile.isInitialConnectCompleted())
+        assertFalse(profile.hasDeferredCamera())
+        // Idempotent: a second call must not double-start the camera.
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+    }
+
+    @Test
+    fun cameraCancelDuringProbeOrBeforeConnectPreventsDeferredAndInitialStart() {
+        val profile = CallNetworkProfileState()
+
+        // Case 1: user/background cancels camera during Probe, then Probe finishes BEFORE connect.
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = true,
+            withVideo = true,
+        )
+        assertFalse(profile.onCameraRequested(false))
+        assertFalse(profile.hasDeferredCamera())
+        val probeDoneBeforeConnect = profile.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertFalse(probeDoneBeforeConnect.startDeferredCamera)
+        // Even though join had withVideo=true and Probe is done, initial connect MUST respect cancellation.
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+        assertFalse(profile.consumePendingCameraStartIfReady())
+
+        // Case 2: connect finishes during Probe, then Probe exits, then background cancels before
+        // setNetworkProfile coroutine acquires mediaPublishMutex and consumes pendingCameraStart.
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_SURVIVAL,
+            probePending = true,
+            withVideo = true,
+        )
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+        assertTrue(profile.isInitialConnectCompleted())
+        assertTrue(profile.hasDeferredCamera())
+        val probeDoneAfterConnect = profile.onNetworkProfileUpdated(
+            mode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            consumeDeferredCamera = false,
+        )
+        assertTrue(probeDoneAfterConnect.startDeferredCamera)
+        assertTrue(profile.hasDeferredCamera())
+        // Background/user cancels before mutex consumer runs -> consumePendingCameraStartIfReady() is false.
+        assertFalse(profile.onCameraRequested(false))
+        assertFalse(profile.consumePendingCameraStartIfReady())
+
+        // Case 3: normal join (no Probe) where user/background cancels camera before connect finishes.
+        profile.onJoinStarted(
+            effectiveMode = EFFECTIVE_MODE_NORMAL,
+            probePending = false,
+            withVideo = true,
+        )
+        assertFalse(profile.onCameraRequested(false))
+        assertFalse(profile.shouldStartCameraOnInitialConnect())
+    }
+
+    @Test
+    fun audioPublishProfileEnablesDtxAndRedInBothNormalAndLowBwModes() {
+        val normal = resolveAudioPublishProfileSpec(lowBw = false)
+        assertEquals(64_000, normal.bitrateBps)
+        assertTrue(normal.dtx)
+        assertTrue(normal.red)
+
+        val lowBw = resolveAudioPublishProfileSpec(lowBw = true)
+        assertEquals(16_000, lowBw.bitrateBps)
+        assertTrue(lowBw.dtx)
+        assertTrue(lowBw.red)
     }
 }

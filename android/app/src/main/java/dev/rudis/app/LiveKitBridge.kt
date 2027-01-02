@@ -46,6 +46,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import livekit.org.webrtc.RTCStatsReport
 import livekit.org.webrtc.VideoFrame
@@ -76,8 +78,6 @@ class LiveKitBridge(
         private const val NS_POLL_INTERVAL_MS = 250L
         private const val RTC_STATS_INTERVAL_MS = 2000L
         private const val RECONNECT_TIMEOUT_MS = 15_000L
-        private const val AUDIO_BITRATE_NORMAL_BPS = 64_000
-        private const val AUDIO_BITRATE_LOW_BW_BPS = 16_000
         private const val SURVIVAL_VIDEO_WIDTH = 320
         private const val SURVIVAL_VIDEO_HEIGHT = 180
         private const val SURVIVAL_VIDEO_FPS = 8
@@ -91,10 +91,20 @@ class LiveKitBridge(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val roomLock = Any()
+    private val mediaPublishMutex = Mutex()
 
     private val activeSessionId = AtomicLong(0L)
     private val refreshMachine = RefreshTokenStateMachine()
     private val networkProfileState = CallNetworkProfileState()
+
+    @Volatile
+    private var appliedProfileSessionId: Long = 0L
+
+    @Volatile
+    private var appliedLowBwAudio: Boolean? = null
+
+    @Volatile
+    private var appliedSurvivalVideo: Boolean? = null
 
     @Volatile
     private var activeRoom: Room? = null
@@ -227,15 +237,22 @@ class LiveKitBridge(
             cameraActive = false
             return
         }
+        networkProfileState.onCameraRequested(false)
         cameraActive = false
         val room = activeRoom ?: return
         detachSinkByKey("local_preview")
         scope.launch {
-            if (activeSessionId.get() != sid) return@launch
-            try {
-                room.localParticipant.setCameraEnabled(false)
-            } catch (e: Exception) {
-                Log.w(TAG, "stopCameraForBackground failed: $e")
+            mediaPublishMutex.withLock {
+                if (activeSessionId.get() != sid) return@withLock
+                cameraActive = false
+                detachSinkByKey("local_preview")
+                if (!networkProfileState.isInitialConnectCompleted()) return@withLock
+                try {
+                    room.localParticipant.setCameraEnabled(false)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "stopCameraForBackground failed: $e")
+                }
             }
         }
     }
@@ -287,6 +304,9 @@ class LiveKitBridge(
             lastAppliedWebRtcNs = cmd.desiredWebRtcNs
             lastStatsBytesReceived = null
             lastStatsElapsedMs = null
+            appliedProfileSessionId = 0L
+            appliedLowBwAudio = null
+            appliedSurvivalVideo = null
             networkProfileState.onJoinStarted(cmd.effectiveMode, cmd.probePending, cmd.withVideo)
             activeSessionId.set(cmd.callSessionId)
             refreshMachine.onJoinStarted(cmd.callSessionId, cmd.url, cmd.token)
@@ -422,6 +442,9 @@ class LiveKitBridge(
             cameraActive = false
             lastStatsBytesReceived = null
             lastStatsElapsedMs = null
+            appliedProfileSessionId = 0L
+            appliedLowBwAudio = null
+            appliedSurvivalVideo = null
             networkProfileState.reset()
             activeSessionId.compareAndSet(callSessionId, 0L)
             refreshMachine.clearSessionIfMatches(callSessionId)
@@ -465,50 +488,59 @@ class LiveKitBridge(
             return
         }
         scope.launch {
-            if (activeSessionId.get() != callSessionId) return@launch
-            try {
-                if (enabled) {
-                    val existing = room.localParticipant
-                        .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-                    if (cameraActive && existing != null && currentCameraFacing != targetPosition) {
-                        existing.switchCamera(position = targetPosition)
-                        if (activeSessionId.get() == callSessionId) {
-                            currentCameraFacing = targetPosition
-                        }
-                        return@launch
-                    }
-                    val survival = networkProfileState.isSurvival()
-                    room.localParticipant.videoTrackPublishDefaults =
-                        buildVideoTrackPublishDefaults(survival)
-                    room.localParticipant.videoTrackCaptureDefaults =
-                        buildVideoTrackCaptureDefaults(targetPosition, survival)
-                    val ok = room.localParticipant.setCameraEnabled(true)
-                    if (!shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) return@launch
-                    if (ok) {
-                        currentCameraFacing = targetPosition
-                        cameraActive = true
-                        attachLocalCameraSink(callSessionId, room)
-                    } else {
-                        rollbackFailedCameraStart(callSessionId)
-                    }
-                } else {
-                    cameraActive = false
-                    detachSinkByKey("local_preview")
-                    room.localParticipant.setCameraEnabled(false)
-                    if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) {
-                        CallForegroundService.downgradeToMicrophone(appContext)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "setCameraEnabled($enabled) failed: $e")
-                if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId) &&
-                    (!enabled || !cameraActive)
-                ) {
+            mediaPublishMutex.withLock {
+                if (activeSessionId.get() != callSessionId) return@withLock
+                try {
                     if (enabled) {
-                        rollbackFailedCameraStart(callSessionId)
+                        val existing = room.localParticipant
+                            .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
+                        if (cameraActive && existing != null && currentCameraFacing != targetPosition) {
+                            existing.switchCamera(position = targetPosition)
+                            if (activeSessionId.get() == callSessionId) {
+                                currentCameraFacing = targetPosition
+                            }
+                            return@withLock
+                        }
+                        val survival = networkProfileState.isSurvival()
+                        room.localParticipant.videoTrackPublishDefaults =
+                            buildVideoTrackPublishDefaults(survival)
+                        room.localParticipant.videoTrackCaptureDefaults =
+                            buildVideoTrackCaptureDefaults(targetPosition, survival)
+                        val ok = room.localParticipant.setCameraEnabled(true)
+                        if (!shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) {
+                            return@withLock
+                        }
+                        if (ok) {
+                            currentCameraFacing = targetPosition
+                            cameraActive = true
+                            appliedProfileSessionId = callSessionId
+                            appliedSurvivalVideo = survival
+                            attachLocalCameraSink(callSessionId, room)
+                        } else {
+                            rollbackFailedCameraStart(callSessionId)
+                        }
                     } else {
                         cameraActive = false
-                        CallForegroundService.downgradeToMicrophone(appContext)
+                        detachSinkByKey("local_preview")
+                        if (networkProfileState.isInitialConnectCompleted()) {
+                            room.localParticipant.setCameraEnabled(false)
+                        }
+                        if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)) {
+                            CallForegroundService.downgradeToMicrophone(appContext)
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "setCameraEnabled($enabled) failed: $e")
+                    if (shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId) &&
+                        (!enabled || !cameraActive)
+                    ) {
+                        if (enabled) {
+                            rollbackFailedCameraStart(callSessionId)
+                        } else {
+                            cameraActive = false
+                            CallForegroundService.downgradeToMicrophone(appContext)
+                        }
                     }
                 }
             }
@@ -575,54 +607,84 @@ class LiveKitBridge(
         probePending: Boolean,
     ) {
         if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
-        val action = networkProfileState.onNetworkProfileUpdated(mode, probePending)
+        networkProfileState.onNetworkProfileUpdated(
+            mode = mode,
+            probePending = probePending,
+            consumeDeferredCamera = false,
+        )
         val room = synchronized(roomLock) {
             if (activeSessionId.get() == callSessionId) activeRoom else null
         } ?: return
 
         scope.launch {
-            if (activeSessionId.get() != callSessionId) return@launch
-            room.localParticipant.audioTrackPublishDefaults =
-                buildAudioTrackPublishDefaults(action.useLowBwAudio)
-            room.localParticipant.videoTrackPublishDefaults =
-                buildVideoTrackPublishDefaults(action.isSurvival)
-            room.localParticipant.videoTrackCaptureDefaults =
-                buildVideoTrackCaptureDefaults(currentCameraFacing, action.isSurvival)
+            mediaPublishMutex.withLock {
+                if (activeSessionId.get() != callSessionId) return@withLock
+                if (!networkProfileState.isInitialConnectCompleted()) return@withLock
+                if (appliedProfileSessionId != callSessionId) {
+                    appliedLowBwAudio = null
+                    appliedSurvivalVideo = null
+                }
 
-            if (action.audioProfileChanged) {
-                val existingMic = room.localParticipant
-                    .getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
-                if (existingMic != null) {
-                    try {
-                        room.localParticipant.unpublishTrack(existingMic, stopOnUnpublish = true)
-                        if (activeSessionId.get() == callSessionId) {
-                            room.localParticipant.setMicrophoneEnabled(true)
+                val targetLowBwAudio = networkProfileState.shouldUseLowBwAudio()
+                val targetSurvival = networkProfileState.isSurvival()
+                val audioChanged = appliedLowBwAudio != targetLowBwAudio
+                val videoChanged = appliedSurvivalVideo != targetSurvival
+
+                room.localParticipant.audioTrackPublishDefaults =
+                    buildAudioTrackPublishDefaults(targetLowBwAudio)
+                room.localParticipant.videoTrackPublishDefaults =
+                    buildVideoTrackPublishDefaults(targetSurvival)
+                room.localParticipant.videoTrackCaptureDefaults =
+                    buildVideoTrackCaptureDefaults(currentCameraFacing, targetSurvival)
+
+                if (audioChanged) {
+                    val existingMic = room.localParticipant
+                        .getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                    if (existingMic != null) {
+                        try {
+                            room.localParticipant.unpublishTrack(existingMic, stopOnUnpublish = true)
+                            if (activeSessionId.get() == callSessionId) {
+                                room.localParticipant.setMicrophoneEnabled(true)
+                                appliedProfileSessionId = callSessionId
+                                appliedLowBwAudio = targetLowBwAudio
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "setNetworkProfile mic republish failed: $e")
                         }
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        Log.w(TAG, "setNetworkProfile mic republish failed: $e")
+                    } else {
+                        appliedProfileSessionId = callSessionId
+                        appliedLowBwAudio = targetLowBwAudio
                     }
                 }
-            }
 
-            if (activeSessionId.get() != callSessionId) return@launch
-            if (action.videoProfileChanged && cameraActive) {
-                val existingCam = room.localParticipant
-                    .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-                if (existingCam != null) {
-                    try {
-                        detachSinkByKey("local_preview")
-                        room.localParticipant.unpublishTrack(existingCam, stopOnUnpublish = true)
-                        if (activeSessionId.get() == callSessionId) {
-                            startLocalCamera(callSessionId, room)
+                if (activeSessionId.get() != callSessionId) return@withLock
+                val startDeferredCamera = networkProfileState.consumePendingCameraStartIfReady()
+                if (videoChanged && cameraActive) {
+                    val existingCam = room.localParticipant
+                        .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
+                    if (existingCam != null) {
+                        try {
+                            detachSinkByKey("local_preview")
+                            room.localParticipant.unpublishTrack(existingCam, stopOnUnpublish = true)
+                            if (activeSessionId.get() == callSessionId) {
+                                startLocalCameraLocked(callSessionId, room)
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "setNetworkProfile camera republish failed: $e")
                         }
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        Log.w(TAG, "setNetworkProfile camera republish failed: $e")
+                    } else {
+                        appliedProfileSessionId = callSessionId
+                        appliedSurvivalVideo = targetSurvival
+                    }
+                } else {
+                    appliedProfileSessionId = callSessionId
+                    appliedSurvivalVideo = targetSurvival
+                    if (startDeferredCamera && !cameraActive) {
+                        startLocalCameraLocked(callSessionId, room)
                     }
                 }
-            } else if (action.startDeferredCamera && !cameraActive) {
-                startLocalCamera(callSessionId, room)
             }
         }
     }
@@ -713,20 +775,14 @@ class LiveKitBridge(
 
     // ---- Internal Room / Coroutine helpers ----
 
-    private fun buildAudioTrackPublishDefaults(lowBw: Boolean): AudioTrackPublishDefaults =
-        if (lowBw) {
-            AudioTrackPublishDefaults(
-                audioBitrate = AUDIO_BITRATE_LOW_BW_BPS,
-                dtx = true,
-                red = true,
-            )
-        } else {
-            AudioTrackPublishDefaults(
-                audioBitrate = AUDIO_BITRATE_NORMAL_BPS,
-                dtx = false,
-                red = true,
-            )
-        }
+    private fun buildAudioTrackPublishDefaults(lowBw: Boolean): AudioTrackPublishDefaults {
+        val spec = resolveAudioPublishProfileSpec(lowBw)
+        return AudioTrackPublishDefaults(
+            audioBitrate = spec.bitrateBps,
+            dtx = spec.dtx,
+            red = spec.red,
+        )
+    }
 
     private fun buildVideoTrackPublishDefaults(survival: Boolean): VideoTrackPublishDefaults =
         if (survival) {
@@ -777,7 +833,7 @@ class LiveKitBridge(
             )
         }
 
-    private suspend fun startLocalCamera(callSessionId: Long, room: Room) {
+    private suspend fun startLocalCameraLocked(callSessionId: Long, room: Room) {
         if (activeSessionId.get() != callSessionId) return
         if (CallForegroundService.hasCameraPermission(appContext)) {
             val survival = networkProfileState.isSurvival()
@@ -795,6 +851,8 @@ class LiveKitBridge(
             if (activeSessionId.get() == callSessionId) {
                 if (ok) {
                     cameraActive = true
+                    appliedProfileSessionId = callSessionId
+                    appliedSurvivalVideo = survival
                     attachLocalCameraSink(callSessionId, room)
                 } else {
                     rollbackFailedCameraStart(callSessionId)
@@ -816,18 +874,31 @@ class LiveKitBridge(
             room.connect(cmd.url, cmd.token, ConnectOptions(autoSubscribe = autoSubscribe))
             if (activeSessionId.get() != cmd.callSessionId) return
 
-            room.localParticipant.audioTrackCaptureDefaults = LocalAudioTrackOptions(
-                noiseSuppression = cmd.desiredWebRtcNs,
-                echoCancellation = true,
-                autoGainControl = false,
-            )
-            room.localParticipant.audioTrackPublishDefaults =
-                buildAudioTrackPublishDefaults(networkProfileState.shouldUseLowBwAudio())
-            room.localParticipant.videoTrackPublishDefaults =
-                buildVideoTrackPublishDefaults(networkProfileState.isSurvival())
-            room.localParticipant.videoTrackCaptureDefaults =
-                buildVideoTrackCaptureDefaults(currentCameraFacing, networkProfileState.isSurvival())
-            room.localParticipant.setMicrophoneEnabled(true)
+            mediaPublishMutex.withLock {
+                if (activeSessionId.get() != cmd.callSessionId) return@withLock
+                val targetLowBwAudio = networkProfileState.shouldUseLowBwAudio()
+                val targetSurvival = networkProfileState.isSurvival()
+                room.localParticipant.audioTrackCaptureDefaults = LocalAudioTrackOptions(
+                    noiseSuppression = cmd.desiredWebRtcNs,
+                    echoCancellation = true,
+                    autoGainControl = false,
+                )
+                room.localParticipant.audioTrackPublishDefaults =
+                    buildAudioTrackPublishDefaults(targetLowBwAudio)
+                room.localParticipant.videoTrackPublishDefaults =
+                    buildVideoTrackPublishDefaults(targetSurvival)
+                room.localParticipant.videoTrackCaptureDefaults =
+                    buildVideoTrackCaptureDefaults(currentCameraFacing, targetSurvival)
+                room.localParticipant.setMicrophoneEnabled(true)
+                if (activeSessionId.get() != cmd.callSessionId) return@withLock
+                appliedProfileSessionId = cmd.callSessionId
+                appliedLowBwAudio = targetLowBwAudio
+                appliedSurvivalVideo = targetSurvival
+
+                if (networkProfileState.shouldStartCameraOnInitialConnect()) {
+                    startLocalCameraLocked(cmd.callSessionId, room)
+                }
+            }
             if (activeSessionId.get() != cmd.callSessionId) return
 
             desiredAudioOutputId?.let { targetId ->
@@ -841,10 +912,6 @@ class LiveKitBridge(
             }
 
             applyPlayoutVolumes(room, latestVolumes)
-
-            if (networkProfileState.shouldStartCameraOnInitialConnect(cmd.withVideo)) {
-                startLocalCamera(cmd.callSessionId, room)
-            }
 
             if (refreshMachine.onRoomConnected(cmd.callSessionId)) {
                 emitRoomEvent(cmd.callSessionId, JSONObject().put("kind", "connected"))
@@ -884,26 +951,35 @@ class LiveKitBridge(
         lastStatsElapsedMs = null
         val desiredNs = NativeBridge.nativeDesiredWebRtcNs()
         lastAppliedWebRtcNs = desiredNs
-        val lowBwAudio = networkProfileState.shouldUseLowBwAudio()
-        val survival = networkProfileState.isSurvival()
-        room.localParticipant.audioTrackCaptureDefaults = LocalAudioTrackOptions(
-            noiseSuppression = desiredNs,
-            echoCancellation = true,
-            autoGainControl = false,
-        )
-        room.localParticipant.audioTrackPublishDefaults =
-            buildAudioTrackPublishDefaults(lowBwAudio)
-        room.localParticipant.videoTrackPublishDefaults =
-            buildVideoTrackPublishDefaults(survival)
-        room.localParticipant.videoTrackCaptureDefaults =
-            buildVideoTrackCaptureDefaults(currentCameraFacing, survival)
-        room.localParticipant.setMicrophoneEnabled(true)
+        mediaPublishMutex.withLock {
+            if (activeSessionId.get() != callSessionId) return@withLock
+            val lowBwAudio = networkProfileState.shouldUseLowBwAudio()
+            val survival = networkProfileState.isSurvival()
+            room.localParticipant.audioTrackCaptureDefaults = LocalAudioTrackOptions(
+                noiseSuppression = desiredNs,
+                echoCancellation = true,
+                autoGainControl = false,
+            )
+            room.localParticipant.audioTrackPublishDefaults =
+                buildAudioTrackPublishDefaults(lowBwAudio)
+            room.localParticipant.videoTrackPublishDefaults =
+                buildVideoTrackPublishDefaults(survival)
+            room.localParticipant.videoTrackCaptureDefaults =
+                buildVideoTrackCaptureDefaults(currentCameraFacing, survival)
+            room.localParticipant.setMicrophoneEnabled(true)
+            if (activeSessionId.get() != callSessionId) return@withLock
+            appliedProfileSessionId = callSessionId
+            appliedLowBwAudio = lowBwAudio
+            appliedSurvivalVideo = survival
+
+            val shouldStartPendingCamera = networkProfileState.shouldStartCameraOnInitialConnect()
+            if (cameraActive || shouldStartPendingCamera) {
+                startLocalCameraLocked(callSessionId, room)
+            }
+        }
         if (activeSessionId.get() != callSessionId) return
         applyPlayoutVolumes(room, latestVolumes)
         emitRemoteParticipantsInventory(callSessionId, room)
-        if (cameraActive) {
-            startLocalCamera(callSessionId, room)
-        }
     }
 
     private fun startSessionCoroutinesLocked(callSessionId: Long, room: Room) {
