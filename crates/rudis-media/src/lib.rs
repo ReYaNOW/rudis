@@ -6,6 +6,8 @@ mod jxl;
 mod raster;
 #[cfg(feature = "thumbhash")]
 mod thumbhash;
+#[cfg(feature = "tile-codec")]
+pub mod tile_codec;
 
 use std::fmt;
 
