@@ -607,4 +607,229 @@ class CallShellLogicTest {
             smLeaving.onRefreshToken(10L, "wss://lk.example", "tok-2", "disconnected"),
         )
     }
+
+    // ---- 10. Stage 4B: RTC quality availableIncomingBitrate + bytesReceived delta ----
+
+    @Test
+    fun extractRtcQualityReadsAvailableIncomingBitrateAndBytesDelta() {
+        val statsWithBitrate = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.055,
+                    "availableIncomingBitrate" to 420_000.0,
+                    "localCandidateId" to "cand-1",
+                )
+            ),
+            "cand-1" to (
+                "local-candidate" to mapOf<String, Any>(
+                    "candidateType" to "host",
+                    "protocol" to "udp",
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.012,
+                    "packetsLost" to 2L,
+                    "packetsReceived" to 98L,
+                    "bytesReceived" to 18_000L,
+                )
+            ),
+            "in-video" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.008,
+                    "packetsLost" to 0L,
+                    "packetsReceived" to 100L,
+                    "bytesReceived" to 7_000L,
+                )
+            ),
+        )
+        val parsed = extractRtcQualityFromStatsMap(
+            statsById = statsWithBitrate,
+            previousBytesReceived = 10_000L,
+            elapsedMs = 2_000L,
+        )
+        assertNotNull(parsed)
+        assertEquals(55, parsed!!.rttMs)
+        assertEquals(420, parsed.availableIncomingBitrateKbps)
+        assertEquals(25_000L, parsed.totalBytesReceived)
+        assertEquals(15_000L, parsed.bytesReceivedDelta)
+
+        // Fallback to bytesReceived delta when availableIncomingBitrate is absent.
+        val statsFallback = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.040,
+                )
+            ),
+            "in-1" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "bytesReceived" to 35_000L,
+                )
+            ),
+        )
+        val fallback = extractRtcQualityFromStatsMap(
+            statsById = statsFallback,
+            previousBytesReceived = 10_000L,
+            elapsedMs = 2_000L,
+        )
+        assertNotNull(fallback)
+        assertEquals(25_000L, fallback!!.bytesReceivedDelta)
+        // 25_000 bytes * 8 / 2_000 ms = 100 kbps
+        assertEquals(100, fallback.availableIncomingBitrateKbps)
+
+        // Negative cases: garbage, NaN, Infinity, negative numbers, and counter reset/wrap.
+        val statsMalformed = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.030,
+                    "availableIncomingBitrate" to -5000.0,
+                )
+            ),
+            "in-bad-1" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to Double.NaN,
+                    "packetsLost" to -10L,
+                    "packetsReceived" to "not-a-number",
+                    "bytesReceived" to -100L,
+                )
+            ),
+            "in-bad-2" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "bytesReceived" to Double.POSITIVE_INFINITY,
+                )
+            ),
+            "in-ok" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "bytesReceived" to 500L,
+                )
+            ),
+        )
+        val malformed = extractRtcQualityFromStatsMap(
+            statsById = statsMalformed,
+            previousBytesReceived = 1_000L, // counter reset (500 < 1000) -> delta must be null
+            elapsedMs = 2_000L,
+        )
+        assertNotNull(malformed)
+        assertEquals(30, malformed!!.rttMs)
+        assertEquals(0, malformed.jitterMs)
+        assertNull(malformed.availableIncomingBitrateKbps)
+        assertEquals(500L, malformed.totalBytesReceived)
+        assertNull(malformed.bytesReceivedDelta)
+    }
+
+    // ---- 11. Stage 4B: autoSubscribe invariant, Probe/Survival profile, deferred camera, DataReceived ----
+
+    @Test
+    fun connectOptionsDisablesAutoSubscribeInProbeAndSurvivalIncludingRefreshTokenAndDefersCamera() {
+        // 1. Probe on Cellular with video requested -> autoSubscribe=false, 16k audio, camera deferred.
+        val probeJoin = parseJoinRoomCommandJson(
+            """
+            {
+              "call_session_id": 51,
+              "url": "wss://lk.rudis.dev",
+              "token": "jwt-probe",
+              "local_user_id": "11111111-1111-1111-1111-111111111111",
+              "with_video": true,
+              "effective_mode": "survival",
+              "probe_pending": true
+            }
+            """.trimIndent(),
+        )
+        assertNotNull(probeJoin)
+        assertEquals(EFFECTIVE_MODE_SURVIVAL, probeJoin!!.effectiveMode)
+        assertTrue(probeJoin.probePending)
+
+        val profile = CallNetworkProfileState()
+        profile.onJoinStarted(probeJoin.effectiveMode, probeJoin.probePending, probeJoin.withVideo)
+        assertFalse(profile.shouldAutoSubscribe())
+        assertTrue(profile.shouldUseLowBwAudio())
+        assertFalse(profile.shouldStartCameraOnInitialConnect(probeJoin.withVideo))
+        assertTrue(profile.hasDeferredCamera())
+
+        // Reconnect via refreshToken while still in Probe MUST keep autoSubscribe=false.
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(51L, probeJoin.url, probeJoin.token)
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(51L, isLocalLeave = false))
+        val reconnectInProbe = sm.onRefreshToken(51L, probeJoin.url, "jwt-probe-2", "disconnected")
+        assertTrue(reconnectInProbe is RefreshTokenDecision.ReconnectNow)
+        assertFalse(profile.shouldAutoSubscribe())
+        assertTrue(sm.onReconnectFinished(51L, true))
+
+        // Probe resolves to Survival -> still autoSubscribe=false, audio profile unchanged (no republish),
+        // deferred camera released to start.
+        val toSurvival = profile.onNetworkProfileUpdated(EFFECTIVE_MODE_SURVIVAL, probePending = false)
+        assertFalse(profile.shouldAutoSubscribe())
+        assertTrue(toSurvival.useLowBwAudio)
+        assertFalse(toSurvival.audioProfileChanged)
+        assertTrue(toSurvival.startDeferredCamera)
+        assertFalse(profile.hasDeferredCamera())
+
+        // Reconnect via refreshToken in Survival MUST still keep autoSubscribe=false.
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(51L, isLocalLeave = false))
+        val reconnectInSurvival = sm.onRefreshToken(51L, probeJoin.url, "jwt-surv-2", "disconnected")
+        assertTrue(reconnectInSurvival is RefreshTokenDecision.ReconnectNow)
+        assertFalse(profile.shouldAutoSubscribe())
+
+        // Cancelling camera during Probe prevents deferred camera start when Probe finishes to Normal.
+        profile.onJoinStarted(EFFECTIVE_MODE_NORMAL, probePending = true, withVideo = true)
+        assertFalse(profile.shouldAutoSubscribe())
+        assertTrue(profile.hasDeferredCamera())
+        profile.onCameraRequested(false)
+        assertFalse(profile.hasDeferredCamera())
+        val toNormal = profile.onNetworkProfileUpdated(EFFECTIVE_MODE_NORMAL, probePending = false)
+        assertTrue(profile.shouldAutoSubscribe())
+        assertFalse(toNormal.useLowBwAudio)
+        assertTrue(toNormal.audioProfileChanged)
+        assertFalse(toNormal.startDeferredCamera)
+
+        // Negative case 1: unknown effective_mode in join_room JSON safely defaults to normal.
+        val unknownModeJoin = parseJoinRoomCommandJson(
+            """
+            {
+              "call_session_id": 52,
+              "url": "wss://lk.rudis.dev",
+              "token": "jwt-normal",
+              "effective_mode": "unknown_turbo_mode",
+              "probe_pending": false
+            }
+            """.trimIndent(),
+        )
+        assertNotNull(unknownModeJoin)
+        assertEquals(EFFECTIVE_MODE_NORMAL, unknownModeJoin!!.effectiveMode)
+        assertFalse(unknownModeJoin.probePending)
+        assertTrue(shouldAutoSubscribe(unknownModeJoin.effectiveMode, unknownModeJoin.probePending))
+
+        // Negative case 2: DataReceived guard rejects empty/blank senderUuid, topic, empty data, or bad session.
+        assertNull(prepareIncomingDataPacket(51L, "", "rudis.screen_tile.v1", byteArrayOf(1, 2)))
+        assertNull(prepareIncomingDataPacket(51L, "   ", "rudis.screen_tile.v1", byteArrayOf(1, 2)))
+        assertNull(prepareIncomingDataPacket(51L, "peer-1", "", byteArrayOf(1, 2)))
+        assertNull(prepareIncomingDataPacket(51L, "peer-1", "   ", byteArrayOf(1, 2)))
+        assertNull(prepareIncomingDataPacket(51L, "peer-1", "rudis.lowbw.v1", ByteArray(0)))
+        assertNull(prepareIncomingDataPacket(0L, "peer-1", "rudis.lowbw.v1", byteArrayOf(1)))
+
+        // Valid DataReceived produces exact-capacity direct ByteBuffer for JNI GetDirectBufferCapacity.
+        val payload = byteArrayOf(0x10, 0x20, 0x30, 0x40, 0x50)
+        val directBuf = prepareIncomingDataPacket(51L, "peer-1", "rudis.screen_tile.v1", payload)
+        assertNotNull(directBuf)
+        assertTrue(directBuf!!.isDirect)
+        assertEquals(payload.size, directBuf.capacity())
+        assertEquals(payload.size, directBuf.remaining())
+        val extracted = ByteArray(payload.size)
+        directBuf.get(extracted)
+        assertArrayEquals(payload, extracted)
+
+        // Destination identities JSON parser handles valid, empty, and malformed inputs.
+        assertEquals(
+            listOf("u1", "u2"),
+            parseDestinationIdentitiesJson("""["u1", " u2 ", ""]"""),
+        )
+        assertEquals(emptyList<String>(), parseDestinationIdentitiesJson("[]"))
+        assertEquals(emptyList<String>(), parseDestinationIdentitiesJson("not-json"))
+    }
 }

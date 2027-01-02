@@ -14,6 +14,149 @@ internal data class ParsedPlayoutVolumes(
     val screenVolumes: Map<String, Float>,
 )
 
+internal const val EFFECTIVE_MODE_NORMAL = "normal"
+internal const val EFFECTIVE_MODE_SURVIVAL = "survival"
+
+internal fun normalizeEffectiveNetworkMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    EFFECTIVE_MODE_SURVIVAL -> EFFECTIVE_MODE_SURVIVAL
+    else -> EFFECTIVE_MODE_NORMAL
+}
+
+internal fun shouldAutoSubscribe(effectiveMode: String, probePending: Boolean): Boolean =
+    !probePending && normalizeEffectiveNetworkMode(effectiveMode) != EFFECTIVE_MODE_SURVIVAL
+
+internal fun shouldUseLowBwAudioProfile(effectiveMode: String, probePending: Boolean): Boolean =
+    probePending || normalizeEffectiveNetworkMode(effectiveMode) == EFFECTIVE_MODE_SURVIVAL
+
+internal data class ProfileUpdateAction(
+    val effectiveMode: String,
+    val probePending: Boolean,
+    val useLowBwAudio: Boolean,
+    val isSurvival: Boolean,
+    val audioProfileChanged: Boolean,
+    val videoProfileChanged: Boolean,
+    val startDeferredCamera: Boolean,
+)
+
+/**
+ * Pure JVM-testable state machine tracking the active call's `EffectiveNetworkMode`,
+ * `probePending` flag, `autoSubscribe` invariant, and deferred camera start during `Probe`.
+ */
+internal class CallNetworkProfileState {
+    private var effectiveMode: String = EFFECTIVE_MODE_NORMAL
+    private var probePending: Boolean = false
+    private var deferredCameraRequested: Boolean = false
+
+    @Synchronized
+    fun onJoinStarted(effectiveMode: String, probePending: Boolean, withVideo: Boolean) {
+        this.effectiveMode = normalizeEffectiveNetworkMode(effectiveMode)
+        this.probePending = probePending
+        this.deferredCameraRequested = withVideo && probePending
+    }
+
+    @Synchronized
+    fun reset() {
+        effectiveMode = EFFECTIVE_MODE_NORMAL
+        probePending = false
+        deferredCameraRequested = false
+    }
+
+    @Synchronized
+    fun currentMode(): String = effectiveMode
+
+    @Synchronized
+    fun isProbePending(): Boolean = probePending
+
+    @Synchronized
+    fun isSurvival(): Boolean = effectiveMode == EFFECTIVE_MODE_SURVIVAL
+
+    @Synchronized
+    fun shouldAutoSubscribe(): Boolean = shouldAutoSubscribe(effectiveMode, probePending)
+
+    @Synchronized
+    fun shouldUseLowBwAudio(): Boolean = shouldUseLowBwAudioProfile(effectiveMode, probePending)
+
+    @Synchronized
+    fun shouldStartCameraOnInitialConnect(withVideo: Boolean): Boolean = withVideo && !probePending
+
+    @Synchronized
+    fun hasDeferredCamera(): Boolean = deferredCameraRequested
+
+    @Synchronized
+    fun onCameraRequested(enabled: Boolean): Boolean {
+        if (!enabled) {
+            deferredCameraRequested = false
+            return false
+        }
+        if (probePending) {
+            deferredCameraRequested = true
+            return true
+        }
+        deferredCameraRequested = false
+        return false
+    }
+
+    @Synchronized
+    fun onNetworkProfileUpdated(mode: String, probePending: Boolean): ProfileUpdateAction {
+        val prevLowBwAudio = shouldUseLowBwAudioProfile(this.effectiveMode, this.probePending)
+        val prevSurvival = this.effectiveMode == EFFECTIVE_MODE_SURVIVAL
+        val normalizedMode = normalizeEffectiveNetworkMode(mode)
+        this.effectiveMode = normalizedMode
+        this.probePending = probePending
+
+        val newLowBwAudio = shouldUseLowBwAudioProfile(normalizedMode, probePending)
+        val newSurvival = normalizedMode == EFFECTIVE_MODE_SURVIVAL
+        val startDeferred = deferredCameraRequested && !probePending
+        if (startDeferred) {
+            deferredCameraRequested = false
+        }
+        return ProfileUpdateAction(
+            effectiveMode = normalizedMode,
+            probePending = probePending,
+            useLowBwAudio = newLowBwAudio,
+            isSurvival = newSurvival,
+            audioProfileChanged = (newLowBwAudio != prevLowBwAudio),
+            videoProfileChanged = (newSurvival != prevSurvival),
+            startDeferredCamera = startDeferred,
+        )
+    }
+}
+
+/**
+ * Validates an incoming LiveKit DataChannel packet and packs it into an exact-capacity
+ * direct `ByteBuffer` matching Rust's `GetDirectBufferCapacity` JNI contract.
+ */
+internal fun prepareIncomingDataPacket(
+    sessionId: Long,
+    senderUuid: String?,
+    topic: String?,
+    data: ByteArray?,
+): ByteBuffer? {
+    if (sessionId <= 0L) return null
+    if (senderUuid.isNullOrBlank() || topic.isNullOrBlank()) return null
+    if (data == null || data.isEmpty()) return null
+    val directBuf = ByteBuffer.allocateDirect(data.size)
+    directBuf.put(data)
+    directBuf.flip()
+    return directBuf
+}
+
+internal fun parseDestinationIdentitiesJson(json: String): List<String> {
+    if (json.isBlank()) return emptyList()
+    val trimmed = json.trim()
+    if (!trimmed.startsWith("[")) return emptyList()
+    val wrapped = MiniJson.parseObject("{\"d\":$trimmed}") ?: return emptyList()
+    val arr = wrapped["d"] as? List<*> ?: return emptyList()
+    val out = ArrayList<String>(arr.size)
+    for (item in arr) {
+        val s = (item as? String)?.trim()
+        if (!s.isNullOrEmpty()) {
+            out.add(s)
+        }
+    }
+    return out
+}
+
 internal data class ParsedJoinRoomCommand(
     val callSessionId: Long,
     val url: String,
@@ -26,6 +169,8 @@ internal data class ParsedJoinRoomCommand(
     val deafened: Boolean,
     val desiredWebRtcNs: Boolean,
     val playoutVolumes: ParsedPlayoutVolumes,
+    val effectiveMode: String = EFFECTIVE_MODE_NORMAL,
+    val probePending: Boolean = false,
 )
 
 /**
@@ -260,6 +405,8 @@ internal fun parseJoinRoomCommandJson(json: String): ParsedJoinRoomCommand? {
     val micMuted = map["mic_muted"] as? Boolean ?: false
     val deafened = map["deafened"] as? Boolean ?: false
     val desiredWebRtcNs = map["desired_webrtc_ns"] as? Boolean ?: false
+    val effectiveMode = normalizeEffectiveNetworkMode(map["effective_mode"] as? String)
+    val probePending = map["probe_pending"] as? Boolean ?: false
     @Suppress("UNCHECKED_CAST")
     val volumes = parsePlayoutVolumesFromMap(map["playout_volumes"] as? Map<String, Any?>)
         ?: ParsedPlayoutVolumes(
@@ -281,6 +428,8 @@ internal fun parseJoinRoomCommandJson(json: String): ParsedJoinRoomCommand? {
         deafened = deafened,
         desiredWebRtcNs = desiredWebRtcNs,
         playoutVolumes = volumes,
+        effectiveMode = effectiveMode,
+        probePending = probePending,
     )
 }
 
@@ -636,6 +785,9 @@ internal data class RtcQualitySnapshot(
     val jitterMs: Int,
     val lossPct: Float,
     val transport: String,
+    val availableIncomingBitrateKbps: Int? = null,
+    val totalBytesReceived: Long = 0L,
+    val bytesReceivedDelta: Long? = null,
 )
 
 /**
@@ -643,12 +795,17 @@ internal data class RtcQualitySnapshot(
  */
 internal fun extractRtcQualityFromStatsMap(
     statsById: Map<String, Pair<String, Map<String, Any>>>,
+    previousBytesReceived: Long? = null,
+    elapsedMs: Long? = null,
 ): RtcQualitySnapshot? {
     var rttMs: Int? = null
     var transport = "udp"
     var jitterMs = 0
     var packetsLost = 0L
     var packetsReceived = 0L
+    var availableIncomingBitrateKbps: Int? = null
+    var totalBytesReceived = 0L
+    var sawBytesReceived = false
 
     var nominatedPairLocalId: String? = null
     for ((_, entry) in statsById) {
@@ -661,6 +818,12 @@ internal fun extractRtcQualityFromStatsMap(
                 if (rttSec != null && rttSec.isFinite() && rttSec >= 0.0) {
                     rttMs = (rttSec * 1000.0).roundToInt().coerceAtLeast(0)
                     nominatedPairLocalId = members["localCandidateId"] as? String
+                    val availBps = (members["availableIncomingBitrate"] as? Number)?.toDouble()
+                    if (availBps != null && availBps.isFinite() && availBps >= 0.0) {
+                        availableIncomingBitrateKbps = (availBps / 1000.0).roundToInt().coerceAtLeast(0)
+                    } else if (nominated) {
+                        availableIncomingBitrateKbps = null
+                    }
                     if (nominated) break
                 }
             }
@@ -689,7 +852,41 @@ internal fun extractRtcQualityFromStatsMap(
             val recv = (members["packetsReceived"] as? Number)?.toLong() ?: 0L
             if (lost > 0L) packetsLost += lost
             if (recv > 0L) packetsReceived += recv
+
+            val bytesNum = (members["bytesReceived"] as? Number)?.toDouble()
+            if (bytesNum != null && bytesNum.isFinite() && bytesNum >= 0.0 &&
+                bytesNum <= Long.MAX_VALUE.toDouble()
+            ) {
+                val bytes = bytesNum.toLong()
+                totalBytesReceived = if (Long.MAX_VALUE - totalBytesReceived < bytes) {
+                    Long.MAX_VALUE
+                } else {
+                    totalBytesReceived + bytes
+                }
+                sawBytesReceived = true
+            }
         }
+    }
+
+    val bytesReceivedDelta = if (
+        sawBytesReceived &&
+        previousBytesReceived != null &&
+        previousBytesReceived >= 0L &&
+        totalBytesReceived >= previousBytesReceived
+    ) {
+        totalBytesReceived - previousBytesReceived
+    } else {
+        null
+    }
+
+    val effectiveBitrateKbps = availableIncomingBitrateKbps ?: if (
+        bytesReceivedDelta != null &&
+        elapsedMs != null &&
+        elapsedMs > 0L
+    ) {
+        ((bytesReceivedDelta.toDouble() * 8.0) / elapsedMs.toDouble()).roundToInt().coerceAtLeast(0)
+    } else {
+        null
     }
 
     val total = packetsLost + packetsReceived
@@ -705,5 +902,8 @@ internal fun extractRtcQualityFromStatsMap(
         jitterMs = jitterMs,
         lossPct = lossPct,
         transport = transport,
+        availableIncomingBitrateKbps = effectiveBitrateKbps,
+        totalBytesReceived = totalBytesReceived,
+        bytesReceivedDelta = bytesReceivedDelta,
     )
 }

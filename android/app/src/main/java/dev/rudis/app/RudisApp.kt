@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,62 +17,176 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 
+internal data class NetworkChangeEvent(
+    val forceReconnect: Boolean,
+    val transport: String,
+)
+
 /**
  * Pure JVM-testable state machine for `ConnectivityManager.NetworkCallback`.
  *
  * Rules:
  * - While inactive, all callbacks are ignored.
  * - Upon activation with an active default network (`initialHandle != null`), the immediate
- *   baseline `onAvailable(initialHandle)` emitted by Android upon registration is ignored,
- *   while a different handle or `onLost -> onAvailable` emits `NetworkChanged`.
+ *   baseline `onAvailable(initialHandle)` / `onCapabilitiesChanged(initialHandle, initialTransport)`
+ *   emitted by Android upon registration is ignored, while a different handle or `onLost -> onAvailable`
+ *   emits `NetworkChanged(force_reconnect = true, transport)`.
+ * - `onCapabilitiesChanged` deduplicates `(networkHandle, transport)`: repeated RSSI/link-speed
+ *   updates with the same handle and transport are ignored, while a transport change on the same
+ *   handle emits `NetworkChanged(force_reconnect = false, transport)`.
  * - Upon activation while offline (`initialHandle == null`), baseline is already known to be
- *   offline so the very first `onAvailable` (`offline -> online`) emits `NetworkChanged`.
+ *   offline so the very first `onAvailable`/`onCapabilitiesChanged` (`offline -> online`) emits
+ *   `NetworkChanged(force_reconnect = true, transport)`.
  */
 internal class NetworkMonitorLogic {
+    companion object {
+        const val TRANSPORT_UNKNOWN = "unknown"
+        const val TRANSPORT_WIFI_OR_ETHERNET = "wifi_or_ethernet"
+        const val TRANSPORT_CELLULAR = "cellular"
+        const val TRANSPORT_OFFLINE = "offline"
+
+        fun normalizeTransport(raw: String?): String = when (raw?.trim()?.lowercase()) {
+            TRANSPORT_WIFI_OR_ETHERNET -> TRANSPORT_WIFI_OR_ETHERNET
+            TRANSPORT_CELLULAR -> TRANSPORT_CELLULAR
+            TRANSPORT_OFFLINE -> TRANSPORT_OFFLINE
+            else -> TRANSPORT_UNKNOWN
+        }
+    }
+
     private var active: Boolean = false
     private var hasReceivedInitial: Boolean = false
     private var lastNetworkHandle: Long? = null
+    private var lastTransport: String = TRANSPORT_UNKNOWN
 
     val isActive: Boolean
         get() = active
 
-    fun setActive(enabled: Boolean, initialHandle: Long? = null): Boolean {
+    val currentTransport: String
+        get() = lastTransport
+
+    fun setActive(
+        enabled: Boolean,
+        initialHandle: Long? = null,
+        initialTransport: String = if (initialHandle == null) TRANSPORT_OFFLINE else TRANSPORT_UNKNOWN,
+    ): Boolean {
         if (active == enabled) return false
         active = enabled
         if (enabled) {
             hasReceivedInitial = (initialHandle == null)
             lastNetworkHandle = initialHandle
+            lastTransport = normalizeTransport(initialTransport)
         } else {
             hasReceivedInitial = false
             lastNetworkHandle = null
+            lastTransport = TRANSPORT_UNKNOWN
         }
         return true
     }
 
     /** Returns `true` when `NetworkChanged(force_reconnect = true)` should be emitted. */
-    fun onAvailable(networkHandle: Long): Boolean {
-        if (!active) return false
+    fun onAvailable(networkHandle: Long): Boolean =
+        onAvailableEvent(networkHandle, TRANSPORT_UNKNOWN)?.forceReconnect == true
+
+    /**
+     * Handles `NetworkCallback.onAvailable` with optional classified transport.
+     * Returns a [NetworkChangeEvent] when Rust should be notified, or `null` if deduplicated.
+     */
+    fun onAvailableEvent(
+        networkHandle: Long,
+        transport: String = TRANSPORT_UNKNOWN,
+    ): NetworkChangeEvent? {
+        if (!active) return null
+        val normTransport = normalizeTransport(transport)
         if (!hasReceivedInitial) {
             hasReceivedInitial = true
             if (lastNetworkHandle == networkHandle) {
-                return false
+                if (normTransport != TRANSPORT_UNKNOWN && normTransport != lastTransport) {
+                    lastTransport = normTransport
+                    return NetworkChangeEvent(forceReconnect = false, transport = normTransport)
+                }
+                return null
             }
             lastNetworkHandle = networkHandle
-            return true
+            lastTransport = normTransport
+            return NetworkChangeEvent(forceReconnect = true, transport = normTransport)
         }
         if (lastNetworkHandle == networkHandle) {
-            return false
+            if (normTransport != TRANSPORT_UNKNOWN && normTransport != lastTransport) {
+                lastTransport = normTransport
+                return NetworkChangeEvent(forceReconnect = false, transport = normTransport)
+            }
+            return null
         }
         lastNetworkHandle = networkHandle
-        return true
+        lastTransport = normTransport
+        return NetworkChangeEvent(forceReconnect = true, transport = normTransport)
+    }
+
+    /**
+     * Handles `NetworkCallback.onCapabilitiesChanged` with deduplication on `(networkHandle, transport)`.
+     * - Same handle + same transport -> `null` (ignore frequent RSSI updates).
+     * - Same handle + different transport -> `NetworkChangeEvent(forceReconnect = false, transport)`.
+     * - Handle changed or recovering from offline (`lastNetworkHandle == null`) ->
+     *   `NetworkChangeEvent(forceReconnect = true, transport)`.
+     */
+    fun onCapabilitiesChanged(networkHandle: Long, transport: String): NetworkChangeEvent? {
+        if (!active) return null
+        val normTransport = normalizeTransport(transport)
+        if (!hasReceivedInitial) {
+            hasReceivedInitial = true
+            if (lastNetworkHandle == networkHandle) {
+                if (lastTransport == normTransport) {
+                    return null
+                }
+                lastTransport = normTransport
+                return NetworkChangeEvent(forceReconnect = false, transport = normTransport)
+            }
+            lastNetworkHandle = networkHandle
+            lastTransport = normTransport
+            return NetworkChangeEvent(forceReconnect = true, transport = normTransport)
+        }
+        if (lastNetworkHandle == null || lastNetworkHandle != networkHandle) {
+            lastNetworkHandle = networkHandle
+            lastTransport = normTransport
+            return NetworkChangeEvent(forceReconnect = true, transport = normTransport)
+        }
+        if (lastTransport == normTransport) {
+            return null
+        }
+        lastTransport = normTransport
+        return NetworkChangeEvent(forceReconnect = false, transport = normTransport)
     }
 
     fun onLost(networkHandle: Long) {
-        if (!active) return
+        onLostEvent(networkHandle)
+    }
+
+    fun onLostEvent(networkHandle: Long): NetworkChangeEvent? {
+        if (!active) return null
         if (lastNetworkHandle == networkHandle) {
             lastNetworkHandle = null
             hasReceivedInitial = true
+            val changed = lastTransport != TRANSPORT_OFFLINE
+            lastTransport = TRANSPORT_OFFLINE
+            return if (changed) {
+                NetworkChangeEvent(forceReconnect = false, transport = TRANSPORT_OFFLINE)
+            } else {
+                null
+            }
         }
+        return null
+    }
+}
+
+internal fun classifyNetworkCapabilities(caps: NetworkCapabilities?): String {
+    if (caps == null) return NetworkMonitorLogic.TRANSPORT_UNKNOWN
+    return when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+            NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+            NetworkMonitorLogic.TRANSPORT_CELLULAR
+        else -> NetworkMonitorLogic.TRANSPORT_UNKNOWN
     }
 }
 
@@ -101,6 +216,30 @@ interface CallMediaDelegate {
     fun setAudioOutput(context: Context, deviceId: String?) {}
     fun setPlayoutVolumes(context: Context, callSessionId: Long, volumesJson: String) {}
     fun listAudioOutputsJson(context: Context): String = "[]"
+    fun setNetworkProfile(
+        context: Context,
+        callSessionId: Long,
+        mode: String,
+        transport: String,
+        probePending: Boolean,
+    ) {}
+    fun setRemoteTrackSubscription(
+        context: Context,
+        callSessionId: Long,
+        userId: String,
+        trackSid: String,
+        subscribed: Boolean,
+        quality: String?,
+        disableFec: Boolean,
+    ) {}
+    fun publishData(
+        context: Context,
+        callSessionId: Long,
+        topic: String,
+        payload: ByteArray,
+        reliable: Boolean,
+        destinationIdentitiesJson: String,
+    ) {}
 }
 
 /** Delegate for `HostShellBridge.clearUploadCache` (extended in Task 15: `PickersBridge`). */
@@ -224,18 +363,42 @@ class RudisApp : Application() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val handle = network.networkHandle
-            if (networkLogic.onAvailable(handle)) {
-                val payload = JSONObject()
-                    .put("type", "network_changed")
-                    .put("force_reconnect", true)
-                NativeBridge.sendHostEventJson(payload)
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val transport = classifyNetworkCapabilities(
+                try {
+                    cm?.getNetworkCapabilities(network)
+                } catch (_: RuntimeException) {
+                    null
+                },
+            )
+            networkLogic.onAvailableEvent(network.networkHandle, transport)?.let { event ->
+                emitNetworkChanged(event)
+            }
+        }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities,
+        ) {
+            val transport = classifyNetworkCapabilities(networkCapabilities)
+            networkLogic.onCapabilitiesChanged(network.networkHandle, transport)?.let { event ->
+                emitNetworkChanged(event)
             }
         }
 
         override fun onLost(network: Network) {
-            networkLogic.onLost(network.networkHandle)
+            networkLogic.onLostEvent(network.networkHandle)?.let { event ->
+                emitNetworkChanged(event)
+            }
         }
+    }
+
+    private fun emitNetworkChanged(event: NetworkChangeEvent) {
+        val payload = JSONObject()
+            .put("type", "network_changed")
+            .put("force_reconnect", event.forceReconnect)
+            .put("transport", event.transport)
+        NativeBridge.sendHostEventJson(payload)
     }
 
     override fun onCreate() {
@@ -283,8 +446,21 @@ class RudisApp : Application() {
     private fun applyNetworkCallbackOnMain(active: Boolean) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         if (active) {
-            val initialHandle = cm.activeNetwork?.networkHandle
-            if (!networkLogic.setActive(true, initialHandle) && networkRegistered) {
+            val activeNetwork = cm.activeNetwork
+            val initialHandle = activeNetwork?.networkHandle
+            val initialTransport = if (activeNetwork == null) {
+                NetworkMonitorLogic.TRANSPORT_OFFLINE
+            } else {
+                classifyNetworkCapabilities(
+                    try {
+                        cm.getNetworkCapabilities(activeNetwork)
+                    } catch (_: RuntimeException) {
+                        null
+                    },
+                )
+            }
+            val newlyActivated = networkLogic.setActive(true, initialHandle, initialTransport)
+            if (!newlyActivated && networkRegistered) {
                 return
             }
             if (!networkRegistered) {
@@ -294,7 +470,16 @@ class RudisApp : Application() {
                 } catch (e: RuntimeException) {
                     networkLogic.setActive(false)
                     Log.w(TAG, "registerDefaultNetworkCallback failed: $e")
+                    return
                 }
+            }
+            if (newlyActivated && initialTransport != NetworkMonitorLogic.TRANSPORT_UNKNOWN) {
+                emitNetworkChanged(
+                    NetworkChangeEvent(
+                        forceReconnect = false,
+                        transport = initialTransport,
+                    ),
+                )
             }
         } else {
             networkLogic.setActive(false)
@@ -430,6 +615,63 @@ object CallMediaBridge {
     @JvmStatic
     fun listAudioOutputsJson(context: Context): String =
         RudisApp.callMediaDelegate.listAudioOutputsJson(context)
+
+    @JvmStatic
+    fun setNetworkProfile(
+        context: Context,
+        callSessionId: Long,
+        mode: String,
+        transport: String,
+        probePending: Boolean,
+    ) {
+        RudisApp.callMediaDelegate.setNetworkProfile(
+            context,
+            callSessionId,
+            mode,
+            transport,
+            probePending,
+        )
+    }
+
+    @JvmStatic
+    fun setRemoteTrackSubscription(
+        context: Context,
+        callSessionId: Long,
+        userId: String,
+        trackSid: String,
+        subscribed: Boolean,
+        quality: String?,
+        disableFec: Boolean,
+    ) {
+        RudisApp.callMediaDelegate.setRemoteTrackSubscription(
+            context,
+            callSessionId,
+            userId,
+            trackSid,
+            subscribed,
+            quality,
+            disableFec,
+        )
+    }
+
+    @JvmStatic
+    fun publishData(
+        context: Context,
+        callSessionId: Long,
+        topic: String,
+        payload: ByteArray,
+        reliable: Boolean,
+        destinationIdentitiesJson: String,
+    ) {
+        RudisApp.callMediaDelegate.publishData(
+            context,
+            callSessionId,
+            topic,
+            payload,
+            reliable,
+            destinationIdentitiesJson,
+        )
+    }
 }
 
 /**

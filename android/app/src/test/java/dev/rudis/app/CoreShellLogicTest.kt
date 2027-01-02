@@ -200,6 +200,99 @@ class CoreShellLogicTest {
         assertTrue(monitor.onAvailable(200L))
     }
 
+    @Test
+    fun networkMonitorDeduplicatesCapabilitiesChangesWithSameHandle() {
+        val monitor = NetworkMonitorLogic()
+
+        // Activate with known cellular network on handle 100.
+        assertTrue(
+            monitor.setActive(
+                enabled = true,
+                initialHandle = 100L,
+                initialTransport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+        )
+        // Baseline onAvailable / repeated RSSI onCapabilitiesChanged with same (handle, transport) are ignored.
+        assertNull(monitor.onAvailableEvent(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+
+        // Transport change on the SAME handle emits force_reconnect=false with the new transport.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+            monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET),
+        )
+        // Subsequent identical capabilities updates are deduplicated.
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET))
+
+        // Negative case: unknown/garbage transport normalizes safely and deduplicates on repeat.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_UNKNOWN,
+            ),
+            monitor.onCapabilitiesChanged(100L, "invalid_transport_xyz"),
+        )
+        assertNull(monitor.onCapabilitiesChanged(100L, "another_garbage_value"))
+    }
+
+    @Test
+    fun networkMonitorForcesReconnectOnHandleChangeOrOfflineRecovery() {
+        val monitor = NetworkMonitorLogic()
+
+        assertTrue(
+            monitor.setActive(
+                enabled = true,
+                initialHandle = 100L,
+                initialTransport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+        )
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET))
+
+        // Switching to a new network handle forces reconnect and reports new transport.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+            monitor.onCapabilitiesChanged(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR),
+        )
+        assertNull(monitor.onCapabilitiesChanged(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+
+        // Losing active network emits offline without force_reconnect; duplicate onLost is ignored.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_OFFLINE,
+            ),
+            monitor.onLostEvent(200L),
+        )
+        assertNull(monitor.onLostEvent(200L))
+
+        // Recovering from offline (even with the same handle 200L) forces reconnect.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+            monitor.onAvailableEvent(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR),
+        )
+
+        // Starting while offline -> first capabilities callback forces reconnect.
+        assertTrue(monitor.setActive(false))
+        assertTrue(monitor.setActive(enabled = true, initialHandle = null))
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+            monitor.onCapabilitiesChanged(300L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET),
+        )
+    }
+
     // ---- 3. O2 Orientation controller ----
 
     @Test
