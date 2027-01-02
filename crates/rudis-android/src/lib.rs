@@ -250,10 +250,13 @@ impl RudisCoreHost {
     /// Dispatches a parsed `Application`-scope [`HostEvent`] without requiring an `Activity`.
     pub fn dispatch_host_event(&self, event: HostEvent) {
         match event {
-            HostEvent::NetworkChanged { force_reconnect } => {
+            HostEvent::NetworkChanged {
+                force_reconnect,
+                transport,
+            } => {
                 let _ = self.runtime.send_command(CoreCommand::NetworkChanged {
                     force_reconnect,
-                    transport: rudis_proto::NetworkTransportClass::Unknown,
+                    transport,
                 });
             }
             HostEvent::SetMuted { muted } => {

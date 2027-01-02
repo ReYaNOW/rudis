@@ -1,6 +1,7 @@
 use std::sync::mpsc;
 
 use super::*;
+use crate::protocol::AndroidRoomEvent;
 
 impl AudioPipelineState {
     pub(crate) fn set_simulated_fe_duration(&self, duration: Option<Duration>) {
@@ -346,6 +347,521 @@ fn on_camera_failed_resets_camera_state_and_rejects_stale_session() {
     let mut sink = CountingSink(0);
     engine.poll_video_frames(&mut sink);
     assert_eq!(sink.0, 0);
+}
+
+#[derive(Default)]
+struct RecordingLowBwBridge {
+    join_cmds: Mutex<Vec<JoinRoomCommand>>,
+    network_profiles: Mutex<
+        Vec<(
+            u64,
+            rudis_proto::EffectiveNetworkMode,
+            rudis_proto::NetworkTransportClass,
+            bool,
+        )>,
+    >,
+    track_subs: Mutex<
+        Vec<(
+            u64,
+            Uuid,
+            String,
+            bool,
+            Option<rudis_core::RemoteVideoQuality>,
+            bool,
+        )>,
+    >,
+    published_data: Mutex<Vec<(u64, String, Vec<u8>, bool, Vec<Uuid>)>>,
+}
+
+impl CallMediaBridge for RecordingLowBwBridge {
+    fn join_room(&self, cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
+        self.join_cmds.lock().unwrap().push(cmd);
+        Ok(())
+    }
+    fn refresh_token(
+        &self,
+        _call_session_id: u64,
+        _url: &str,
+        _token: &str,
+        _state: RoomConnectionState,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn leave_room(&self, _call_session_id: u64) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_camera_enabled(&self, _: u64, _: bool, _: &str) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn switch_camera(&self, _: u64, _: &str) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_audio_output(&self, _: Option<&str>) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn set_playout_volumes(&self, _: u64, _: &PlayoutVolumes) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+    fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+        Ok(Vec::new())
+    }
+    fn set_network_profile(
+        &self,
+        call_session_id: u64,
+        mode: rudis_proto::EffectiveNetworkMode,
+        transport: rudis_proto::NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.network_profiles.lock().unwrap().push((
+            call_session_id,
+            mode,
+            transport,
+            probe_pending,
+        ));
+        Ok(())
+    }
+    fn set_remote_track_subscription(
+        &self,
+        call_session_id: u64,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<rudis_core::RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.track_subs.lock().unwrap().push((
+            call_session_id,
+            user_id,
+            track_sid.to_string(),
+            subscribed,
+            quality,
+            disable_fec,
+        ));
+        Ok(())
+    }
+    fn publish_data(
+        &self,
+        call_session_id: u64,
+        topic: &str,
+        payload: &[u8],
+        reliable: bool,
+        destination_identities: &[Uuid],
+    ) -> Result<(), MediaEngineError> {
+        self.published_data.lock().unwrap().push((
+            call_session_id,
+            topic.to_string(),
+            payload.to_vec(),
+            reliable,
+            destination_identities.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+fn make_zstd_tile_batch(
+    stream_epoch: u32,
+    frame_w: u16,
+    frame_h: u16,
+    tile_idx: u16,
+    tile_ver: u16,
+    rgb_fill: [u8; 3],
+) -> Vec<u8> {
+    use rudis_media::tile_codec::{
+        TILE_SIZE, TileBatch, TileEncoder, TileEntry, TileSubscriberParams,
+    };
+
+    let mut enc = TileEncoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: 160,
+            max_h: 96,
+            budget_kbps: 120,
+        },
+        t0,
+    );
+    let mut rgba = Vec::with_capacity(160 * 96 * 4);
+    for _ in 0..(160 * 96) {
+        rgba.extend_from_slice(&[rgb_fill[0], rgb_fill[1], rgb_fill[2], 0xFF]);
+    }
+    enc.push_frame_rgba(&rgba, 160, 96, t0);
+    let pkts = enc.poll_outgoing_packets(false, t0 + Duration::from_secs(1));
+    assert!(!pkts.is_empty(), "TileEncoder must emit at least one batch");
+    let decoded = TileBatch::decode(&pkts[0].1).expect("decode generated batch");
+    let sample = &decoded.entries[0];
+
+    let batch = TileBatch {
+        stream_epoch,
+        frame_w,
+        frame_h,
+        tile_size: TILE_SIZE as u8,
+        flags: 0,
+        entries: vec![TileEntry {
+            tile_idx,
+            tile_ver,
+            codec: sample.codec,
+            scale: 1,
+            payload: sample.payload.clone(),
+        }],
+    };
+    batch.encode().expect("encode tile batch")
+}
+
+#[test]
+fn android_media_engine_decodes_screen_tile_directly_into_remote_screen_rgba_slot() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bridge = Arc::new(RecordingLowBwBridge::default());
+    let engine = AndroidMediaEngine::new(
+        bridge.clone(),
+        Arc::new(rudis_core::CountingUiWaker::new()),
+        Arc::new(AudioPipelineState::new()),
+    );
+    let sharer_id = Uuid::new_v4();
+
+    rt.block_on(async {
+        engine
+            .join_room(JoinParams {
+                url: "wss://lk.example".into(),
+                token: "tok-1".into(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: Some(CAMERA_FRONT_ID.into()),
+                ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Survival,
+                probe_pending: true,
+            })
+            .await
+            .unwrap();
+    });
+    let sid = engine.current_call_session_id();
+
+    let joins = bridge.join_cmds.lock().unwrap();
+    assert_eq!(joins.len(), 1);
+    assert_eq!(
+        joins[0].effective_mode,
+        rudis_proto::EffectiveNetworkMode::Survival
+    );
+    assert!(joins[0].probe_pending);
+    drop(joins);
+
+    engine
+        .set_tile_screen_subscription(Some(rudis_core::TileScreenSubscription {
+            sharer_id,
+            max_w: 64,
+            max_h: 64,
+            budget_kbps: 45,
+        }))
+        .unwrap();
+
+    let batch_bytes = make_zstd_tile_batch(1, 64, 64, 0, 1, [0x11, 0x22, 0x33]);
+    let now = Instant::now();
+    assert!(engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch_bytes,
+        now,
+    ));
+
+    struct CaptureSink(Vec<UiVideoFrame>);
+    impl FrameSink for CaptureSink {
+        fn on_frame(&mut self, frame: &UiVideoFrame) {
+            self.0.push(frame.clone());
+        }
+    }
+    let mut sink = CaptureSink(Vec::new());
+    engine.poll_video_frames(&mut sink);
+    let screen_frame = sink
+        .0
+        .iter()
+        .find(|f| f.slot == VideoSlot::RemoteScreen(sharer_id))
+        .expect("decoded tile must populate VideoSlot::RemoteScreen");
+    assert_eq!(screen_frame.width, 64);
+    assert_eq!(screen_frame.height, 64);
+    assert!(screen_frame.yuv_i420.is_none());
+    assert_eq!(screen_frame.premul_rgba.len(), 64 * 64 * 4);
+    assert_eq!(&screen_frame.premul_rgba[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+}
+
+#[test]
+fn android_media_engine_drops_invalid_uuid_topic_and_oversized_data_packets() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bridge = Arc::new(RecordingLowBwBridge::default());
+    let engine = AndroidMediaEngine::new(
+        bridge.clone(),
+        Arc::new(rudis_core::CountingUiWaker::new()),
+        Arc::new(AudioPipelineState::new()),
+    );
+    let mut rx = engine.subscribe_events();
+    let sharer_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+
+    rt.block_on(async {
+        engine
+            .join_room(JoinParams {
+                url: "wss://lk.example".into(),
+                token: "tok-1".into(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: Some(CAMERA_FRONT_ID.into()),
+                ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Survival,
+                probe_pending: false,
+            })
+            .await
+            .unwrap();
+    });
+    let sid = engine.current_call_session_id();
+    engine
+        .set_tile_screen_subscription(Some(rudis_core::TileScreenSubscription {
+            sharer_id,
+            max_w: 64,
+            max_h: 64,
+            budget_kbps: 45,
+        }))
+        .unwrap();
+
+    let now = Instant::now();
+    // Invalid UUID.
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        "not-a-uuid",
+        rudis_proto::LOWBW_DATA_TOPIC,
+        br#"{"type":"peer_mode_announce","mode":"survival","max_video_kbps":48}"#,
+        now,
+    ));
+    // Unknown topic.
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        "rudis.unknown.v1",
+        b"hello",
+        now,
+    ));
+    // Oversized lowbw packet (> 2048 B).
+    let huge_lowbw = vec![b'a'; 2049];
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::LOWBW_DATA_TOPIC,
+        &huge_lowbw,
+        now,
+    ));
+    // Oversized screen_tile packet (> 1400 B).
+    let huge_tile = vec![0u8; 1401];
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &huge_tile,
+        now,
+    ));
+    // Wrong sharer (sender_id != active_sharer_id) for screen_tile.
+    let valid_tile = make_zstd_tile_batch(1, 64, 64, 0, 1, [0xAA, 0xBB, 0xCC]);
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &other_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &valid_tile,
+        now,
+    ));
+    // Out-of-bounds tile_idx (for 64x64: cols=2, rows=2 => valid 0..4, idx 4 is OOB).
+    let mut oob_tile = valid_tile.clone();
+    // tile_idx is at bytes 14..16 in TileBatch wire format.
+    oob_tile[14] = 0;
+    oob_tile[15] = 4;
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &oob_tile,
+        now,
+    ));
+    // Invalid stream_epoch = 0.
+    let mut zero_epoch = valid_tile.clone();
+    zero_epoch[3..7].copy_from_slice(&0u32.to_be_bytes());
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &zero_epoch,
+        now,
+    ));
+
+    // No events or frames should have been emitted.
+    assert!(rx.try_recv().is_err());
+    struct CountingSink(usize);
+    impl FrameSink for CountingSink {
+        fn on_frame(&mut self, _frame: &UiVideoFrame) {
+            self.0 += 1;
+        }
+    }
+    let mut sink = CountingSink(0);
+    engine.poll_video_frames(&mut sink);
+    assert_eq!(sink.0, 0);
+
+    // Rate-limit: 10 pkt/s for rudis.lowbw.v1 (11th within 1s dropped, next second accepted).
+    let payload = br#"{"type":"peer_mode_announce","mode":"survival","max_video_kbps":48}"#;
+    for _ in 0..10 {
+        assert!(engine.on_room_data_received_at(
+            sid,
+            &other_id.to_string(),
+            rudis_proto::LOWBW_DATA_TOPIC,
+            payload,
+            now,
+        ));
+    }
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &other_id.to_string(),
+        rudis_proto::LOWBW_DATA_TOPIC,
+        payload,
+        now + Duration::from_millis(500),
+    ));
+    assert!(engine.on_room_data_received_at(
+        sid,
+        &other_id.to_string(),
+        rudis_proto::LOWBW_DATA_TOPIC,
+        payload,
+        now + Duration::from_secs(1),
+    ));
+
+    // Rate-limit: 60 pkt/s for rudis.screen_tile.v1 (61st within 1s dropped).
+    let tile_t0 = now + Duration::from_secs(2);
+    for i in 1..=60u16 {
+        let pkt = make_zstd_tile_batch(1, 64, 64, 0, i, [i as u8, 0, 0]);
+        assert!(engine.on_room_data_received_at(
+            sid,
+            &sharer_id.to_string(),
+            rudis_proto::SCREEN_TILE_DATA_TOPIC,
+            &pkt,
+            tile_t0,
+        ));
+    }
+    let pkt_61 = make_zstd_tile_batch(1, 64, 64, 0, 61, [61, 0, 0]);
+    assert!(!engine.on_room_data_received_at(
+        sid,
+        &sharer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &pkt_61,
+        tile_t0 + Duration::from_millis(100),
+    ));
+}
+
+#[test]
+fn android_media_engine_forwards_lowbw_json_to_core_and_emits_tile_ack_keepalive() {
+    use rudis_media::tile_codec::TileAck;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bridge = Arc::new(RecordingLowBwBridge::default());
+    let engine = AndroidMediaEngine::new(
+        bridge.clone(),
+        Arc::new(rudis_core::CountingUiWaker::new()),
+        Arc::new(AudioPipelineState::new()),
+    );
+    let mut rx = engine.subscribe_events();
+    let peer_id = Uuid::new_v4();
+
+    rt.block_on(async {
+        engine
+            .join_room(JoinParams {
+                url: "wss://lk.example".into(),
+                token: "tok-1".into(),
+                local_user_id: Uuid::new_v4(),
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: Some(CAMERA_FRONT_ID.into()),
+                ai_noise_suppression: false,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Survival,
+                probe_pending: false,
+            })
+            .await
+            .unwrap();
+    });
+    let sid = engine.current_call_session_id();
+    let t0 = Instant::now();
+
+    // 1) Forward rudis.lowbw.v1 JSON to rudis-core via MediaEvent::RoomDataReceived.
+    let json_payload = br#"{"type":"peer_mode_announce","mode":"survival","max_video_kbps":48}"#;
+    assert!(engine.on_room_data_received_at(
+        sid,
+        &peer_id.to_string(),
+        rudis_proto::LOWBW_DATA_TOPIC,
+        json_payload,
+        t0,
+    ));
+    let ev = rx.try_recv().expect("expected RoomDataReceived event");
+    assert_eq!(
+        ev,
+        MediaEvent::RoomDataReceived {
+            sender_id: peer_id,
+            topic: rudis_proto::LOWBW_DATA_TOPIC.to_string(),
+            payload: json_payload.to_vec(),
+        }
+    );
+
+    // 2) TileAck on decoded tile + 3s keepalive TileAck on still screen.
+    engine
+        .set_tile_screen_subscription(Some(rudis_core::TileScreenSubscription {
+            sharer_id: peer_id,
+            max_w: 64,
+            max_h: 64,
+            budget_kbps: 45,
+        }))
+        .unwrap();
+    let batch_bytes = make_zstd_tile_batch(2, 64, 64, 1, 7, [0x10, 0x20, 0x30]);
+    assert!(engine.on_room_data_received_at(
+        sid,
+        &peer_id.to_string(),
+        rudis_proto::SCREEN_TILE_DATA_TOPIC,
+        &batch_bytes,
+        t0,
+    ));
+
+    // Initial ACK should be emitted via CallMediaBridge::publish_data.
+    {
+        let sent = bridge.published_data.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, sid);
+        assert_eq!(sent[0].1, rudis_proto::SCREEN_TILE_DATA_TOPIC);
+        assert!(!sent[0].3, "TileAck must be sent lossy (reliable=false)");
+        assert_eq!(sent[0].4, vec![peer_id]);
+        let ack = TileAck::decode(&sent[0].2).expect("valid TileAck");
+        assert_eq!(ack.stream_epoch, 2);
+        assert_eq!(ack.entries.len(), 1);
+        assert_eq!(ack.entries[0].tile_idx, 1);
+        assert_eq!(ack.entries[0].tile_ver, 7);
+    }
+
+    // Before 3s elapses, no keepalive should fire.
+    assert!(!engine.poll_tile_ack_keepalive_at(t0 + Duration::from_secs(2)));
+    assert_eq!(bridge.published_data.lock().unwrap().len(), 1);
+
+    // At 3s on still screen, keepalive TileAck (ack_count == 0) must fire.
+    assert!(engine.poll_tile_ack_keepalive_at(t0 + Duration::from_secs(3)));
+    {
+        let sent = bridge.published_data.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let keepalive = TileAck::decode(&sent[1].2).expect("valid keepalive TileAck");
+        assert_eq!(keepalive.stream_epoch, 2);
+        assert!(keepalive.entries.is_empty());
+    }
 }
 
 #[test]
