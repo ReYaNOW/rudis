@@ -239,6 +239,7 @@ pub enum SurvivalVideoStatus {
 /// Local client preferences persisted in `StateStorage`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClientSettingsView {
+    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     pub notifications_enabled: bool,
     pub sounds_enabled: bool,
@@ -286,7 +287,7 @@ pub struct ClientSettingsView {
 impl Default for ClientSettingsView {
     fn default() -> Self {
         Self {
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             notifications_enabled: true,
             sounds_enabled: true,
             voice_mode: VoiceMode::default(),

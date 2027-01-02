@@ -48,7 +48,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use update_bridge::{
     CloseAction, DesktopConfig, DesktopLaunchMode, PlatformUpdateInstaller, decide_close_action,
-    decide_window_close_action, parse_cli_args, should_ignore_tray_quit,
+    parse_cli_args, should_ignore_tray_quit,
 };
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
@@ -914,19 +914,6 @@ impl RudisDesktopApp {
         self.flush_pending_ui_commands();
     }
 
-    fn close_window_or_ignore(&mut self, event_loop: &ActiveEventLoop) {
-        self.sync_snapshot_from_core();
-        match decide_window_close_action(&self.ui.snapshot().update) {
-            CloseAction::Ignore => {}
-            CloseAction::Exit | CloseAction::MinimizeToTray => {
-                if self.runtime.is_some() {
-                    self.persist_window_state();
-                }
-                event_loop.exit();
-            }
-        }
-    }
-
     fn minimize_to_tray_or_exit(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_snapshot_from_core();
         let snapshot = self.ui.snapshot();
@@ -1315,7 +1302,7 @@ impl ApplicationHandler<DesktopUserEvent> for RudisDesktopApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.close_window_or_ignore(event_loop);
+                self.minimize_to_tray_or_exit(event_loop);
             }
             WindowEvent::Moved(pos) => {
                 if !self.last_fullscreen

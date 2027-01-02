@@ -268,7 +268,7 @@ mod tests {
         let snap = AppStateSnapshot::default();
         assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
         assert_eq!(snap.ws_state, WsConnectionState::Disconnected);
-        assert!(!snap.settings.minimize_to_tray);
+        assert!(snap.settings.minimize_to_tray);
         assert!(snap.settings.notifications_enabled);
         assert!(snap.settings.sounds_enabled);
         assert!(!snap.settings.autoscroll_on_typing);
@@ -515,6 +515,19 @@ mod tests {
             })
         );
         assert_eq!(hotkeys.toggle_deafen, None);
+
+        let omitted_tray_json = r#"{
+            "notifications_enabled": true,
+            "sounds_enabled": true,
+            "voice_mode": { "mode": "vad", "threshold_db": -42.0 },
+            "vad_threshold": -42.0,
+            "selected_audio_input": null,
+            "selected_audio_output": null,
+            "selected_camera": null
+        }"#;
+        let omitted_tray: ClientSettingsView = serde_json::from_str(omitted_tray_json)
+            .expect("settings without minimize_to_tray must deserialize");
+        assert!(omitted_tray.minimize_to_tray);
 
         let empty_nested_json = r#"{
             "minimize_to_tray": false,
