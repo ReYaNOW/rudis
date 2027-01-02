@@ -96,6 +96,10 @@ pub enum ShellEffect {
         filename: String,
         mime: String,
     },
+    OpenFile {
+        local_path: String,
+        mime: String,
+    },
     CopyToClipboard(String),
 }
 
@@ -592,6 +596,9 @@ impl MobileUi {
         if let Some(eff) = self.media_viewer.sync_pending_save(ctx.snapshot) {
             self.pending_shell_effects.push(eff);
         }
+        if let Some(eff) = self.chat.sync_pending_open(ctx.snapshot) {
+            self.pending_shell_effects.push(eff);
+        }
         ctx.list
             .begin(ctx.viewport_px.0, ctx.viewport_px.1, scale, None);
         if self.stack.current_screen() == ScreenId::Auth
@@ -766,6 +773,13 @@ impl MobileUi {
         self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
         self.ime.set_focused_field(None);
         self.active_chat_id = None;
+        let next_chat_id = self.stack.screens().iter().rev().find_map(|s| match s {
+            ScreenId::Chat(id) => Some(*id),
+            _ => None,
+        });
+        self.pending_commands.push(CoreCommand::SelectChat {
+            chat_id: next_chat_id,
+        });
     }
 
     fn clear_settings_upgrade_ime(&mut self) {
@@ -1468,3 +1482,72 @@ impl MobileUi {
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_back_from_chat_emits_select_chat_none_when_no_chat_remains() {
+        let mut ui = MobileUi::new();
+        let chat_id = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chats);
+        ui.stack.push_screen(ScreenId::Chat(chat_id));
+        ui.sync_chat_lifecycle();
+        ui.pending_commands.clear();
+
+        assert_eq!(
+            ui.on_back(),
+            BackResult::PoppedScreen(ScreenId::Chat(chat_id))
+        );
+        assert!(
+            ui.pending_commands
+                .iter()
+                .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+        );
+    }
+
+    #[test]
+    fn test_back_from_nested_chat_keeps_selection_when_another_chat_in_stack() {
+        let mut ui = MobileUi::new();
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chats);
+        ui.stack.push_screen(ScreenId::Chat(chat_a));
+        ui.stack.push_screen(ScreenId::Call);
+        ui.stack.push_screen(ScreenId::Chat(chat_b));
+        ui.sync_chat_lifecycle();
+        ui.pending_commands.clear();
+
+        assert_eq!(
+            ui.on_back(),
+            BackResult::PoppedScreen(ScreenId::Chat(chat_b))
+        );
+        assert!(
+            !ui.pending_commands
+                .iter()
+                .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+        );
+    }
+
+    #[test]
+    fn test_back_from_nested_chat_restores_underlying_chat_selection() {
+        let mut ui = MobileUi::new();
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chats);
+        ui.stack.push_screen(ScreenId::Chat(chat_a));
+        ui.stack.push_screen(ScreenId::Call);
+        ui.stack.push_screen(ScreenId::Chat(chat_b));
+        ui.sync_chat_lifecycle();
+        ui.pending_commands.clear();
+
+        assert_eq!(
+            ui.on_back(),
+            BackResult::PoppedScreen(ScreenId::Chat(chat_b))
+        );
+        assert!(ui.pending_commands.iter().any(
+            |cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_a)
+        ));
+    }
+}

@@ -216,6 +216,8 @@ pub struct MobileChatScreen {
     sheet_hits: Vec<(GestureNodeId, Rect, SheetHitAction)>,
     has_newer_or_around: bool,
     attachment_local_paths: HashMap<Uuid, String>,
+    pending_open_attachment_id: Option<Uuid>,
+    pending_open_attachment_mime: String,
     pending_upload_ids: Vec<Uuid>,
     dismissed_pending_uploads: HashSet<Uuid>,
     pinned_image_ids: HashSet<Uuid>,
@@ -249,6 +251,8 @@ impl MobileChatScreen {
             sheet_hits: Vec::new(),
             has_newer_or_around: false,
             attachment_local_paths: HashMap::new(),
+            pending_open_attachment_id: None,
+            pending_open_attachment_mime: String::new(),
             pending_upload_ids: Vec::new(),
             dismissed_pending_uploads: HashSet::new(),
             pinned_image_ids: HashSet::new(),
@@ -274,6 +278,8 @@ impl MobileChatScreen {
         self.sheet_hits.clear();
         self.has_newer_or_around = false;
         self.attachment_local_paths.clear();
+        self.pending_open_attachment_id = None;
+        self.pending_open_attachment_mime.clear();
         self.pending_upload_ids.clear();
         self.dismissed_pending_uploads.clear();
         self.pinned_image_ids.clear();
@@ -549,6 +555,9 @@ impl MobileChatScreen {
             ChatHitAction::RemovePendingUpload(att_id) => {
                 self.dismissed_pending_uploads.insert(att_id);
                 self.pending_upload_ids.retain(|id| *id != att_id);
+                out.commands.push(CoreCommand::RemovePendingUpload {
+                    attachment_id: att_id,
+                });
             }
             ChatHitAction::SendMessage => {
                 let raw = ime_texts
@@ -600,11 +609,25 @@ impl MobileChatScreen {
                     user_initiated: true,
                 });
             }
-            FeedHitAction::DownloadFile(attachment_id) => {
-                out.commands.push(CoreCommand::DownloadAttachment {
-                    attachment_id,
-                    save_path: None,
-                });
+            FeedHitAction::DownloadFile {
+                attachment_id,
+                mime_type,
+            } => {
+                if let Some(local_path) = self.attachment_local_paths.get(&attachment_id).cloned() {
+                    self.pending_open_attachment_id = None;
+                    self.pending_open_attachment_mime.clear();
+                    out.shell_effects.push(ShellEffect::OpenFile {
+                        local_path,
+                        mime: mime_type,
+                    });
+                } else {
+                    self.pending_open_attachment_id = Some(attachment_id);
+                    self.pending_open_attachment_mime = mime_type;
+                    out.commands.push(CoreCommand::DownloadAttachment {
+                        attachment_id,
+                        save_path: None,
+                    });
+                }
             }
             FeedHitAction::ToggleFavoriteGif {
                 gif_key,
@@ -707,6 +730,30 @@ impl MobileChatScreen {
             });
         }
         out
+    }
+
+    /// Emits [`ShellEffect::OpenFile`] once if a queued file download just
+    /// transitioned to [`AttachmentLoadState::Ready`].
+    pub fn sync_pending_open(&mut self, snapshot: &AppStateSnapshot) -> Option<ShellEffect> {
+        let att_id = self.pending_open_attachment_id?;
+        match snapshot.attachment_states.get(&att_id) {
+            Some(AttachmentLoadState::Ready {
+                local_path: Some(path),
+            }) => {
+                self.pending_open_attachment_id = None;
+                let mime = std::mem::take(&mut self.pending_open_attachment_mime);
+                Some(ShellEffect::OpenFile {
+                    local_path: path.clone(),
+                    mime,
+                })
+            }
+            Some(AttachmentLoadState::Failed(_)) => {
+                self.pending_open_attachment_id = None;
+                self.pending_open_attachment_mime.clear();
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Renders the `Chat` screen and returns any lazy media preview commands.
@@ -1691,4 +1738,112 @@ fn draw_left_text(
     let x = round_px(rect.x, scale) / scale;
     let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
     ts.draw_paragraph(list, &p, x, y);
+}
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_file_tap_opens_immediately_when_ready() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        screen
+            .attachment_local_paths
+            .insert(att_id, "/cache/report.pdf".to_owned());
+
+        let out = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att_id,
+                mime_type: "application/pdf".to_owned(),
+            },
+            chat_id,
+        );
+        assert!(out.commands.is_empty());
+        assert_eq!(
+            out.shell_effects,
+            vec![ShellEffect::OpenFile {
+                local_path: "/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            }]
+        );
+        assert_eq!(screen.pending_open_attachment_id, None);
+    }
+
+    #[test]
+    fn test_file_tap_downloads_then_opens_once_on_ready_and_clears_on_reset() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+
+        let out = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att_id,
+                mime_type: "application/pdf".to_owned(),
+            },
+            chat_id,
+        );
+        assert!(out.shell_effects.is_empty());
+        assert!(out.commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::DownloadAttachment {
+                attachment_id,
+                save_path: None
+            } if *attachment_id == att_id
+        )));
+        assert_eq!(screen.pending_open_attachment_id, Some(att_id));
+
+        let mut snap = AppStateSnapshot::default();
+        snap.attachment_states.insert(
+            att_id,
+            AttachmentLoadState::Ready {
+                local_path: Some("/cache/report.pdf".to_owned()),
+            },
+        );
+        assert_eq!(
+            screen.sync_pending_open(&snap),
+            Some(ShellEffect::OpenFile {
+                local_path: "/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            })
+        );
+        // Must fire only once.
+        assert_eq!(screen.sync_pending_open(&snap), None);
+
+        // Reset clears pending open state.
+        let att2 = Uuid::new_v4();
+        let _ = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att2,
+                mime_type: "text/plain".to_owned(),
+            },
+            chat_id,
+        );
+        assert_eq!(screen.pending_open_attachment_id, Some(att2));
+        screen.reset();
+        assert_eq!(screen.pending_open_attachment_id, None);
+    }
+
+    #[test]
+    fn test_remove_pending_upload_emits_core_command() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        screen.pending_upload_ids.push(att_id);
+        let node = GestureNodeId(9002);
+        screen.hits.push((
+            node,
+            Rect::new(0.0, 0.0, 24.0, 24.0),
+            ChatHitAction::RemovePendingUpload(att_id),
+        ));
+
+        let out = screen.handle_tap(node, chat_id, &HashMap::new(), false);
+        assert!(screen.dismissed_pending_uploads.contains(&att_id));
+        assert!(!screen.pending_upload_ids.contains(&att_id));
+        assert!(out.commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::RemovePendingUpload { attachment_id } if *attachment_id == att_id
+        )));
+    }
 }

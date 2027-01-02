@@ -67,7 +67,10 @@ pub(super) enum FeedHitAction {
     },
     OpenMedia(AttachmentDto),
     LoadImagePreview(Uuid),
-    DownloadFile(Uuid),
+    DownloadFile {
+        attachment_id: Uuid,
+        mime_type: String,
+    },
     ToggleFavoriteGif {
         gif_key: String,
         attachment_id: Uuid,
@@ -849,7 +852,10 @@ pub(super) fn render_feed_overlays(
                 out.hits.push((
                     GestureNodeId(*out.next_node),
                     abs,
-                    FeedHitAction::DownloadFile(att.id),
+                    FeedHitAction::DownloadFile {
+                        attachment_id: att.id,
+                        mime_type: att.mime_type.clone(),
+                    },
                 ));
                 *out.next_node += 1;
             }

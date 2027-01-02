@@ -999,6 +999,7 @@ impl RudisDesktopApp {
                 self.hidden_to_tray = false;
                 if let Some(runtime) = self.runtime.as_ref() {
                     if let Some(native) = runtime.window.native() {
+                        native.set_minimized(false);
                         native.set_visible(true);
                         native.focus_window();
                     }

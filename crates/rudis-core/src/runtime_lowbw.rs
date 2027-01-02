@@ -928,7 +928,7 @@ impl CoreWorker {
             });
         });
 
-        self.in_flight_attachment_tasks
+        self.in_flight_upload_tasks
             .insert(task_id, handle.abort_handle());
     }
 
@@ -949,6 +949,8 @@ impl CoreWorker {
             }
             return;
         };
+        let task_id = self.next_attachment_task_id;
+        self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
         let mut epoch_rx = self.session_epoch_tx.subscribe();
@@ -959,7 +961,19 @@ impl CoreWorker {
             NORMAL_UPLOAD_CHUNK_BYTES
         };
 
-        tokio::spawn(async move {
+        struct DeleteSourceOnDrop(Option<std::path::PathBuf>);
+
+        impl Drop for DeleteSourceOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
+        let mut delete_guard = DeleteSourceOnDrop(delete_source.then(|| path.clone()));
+
+        let handle = tokio::spawn(async move {
             let outcome = tokio::select! {
                 biased;
                 _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
@@ -997,16 +1011,20 @@ impl CoreWorker {
                     }
                 } => Some(result),
             };
-            if delete_source {
-                let _ = tokio::fs::remove_file(&path).await;
+            if let Some(p) = delete_guard.0.take() {
+                let _ = tokio::fs::remove_file(&p).await;
             }
             if let Some(result) = outcome {
                 let _ = tx.send(AttachmentOpOutcome::UploadFromPath {
                     session_epoch,
+                    task_id,
                     result,
                 });
             }
         });
+
+        self.in_flight_upload_tasks
+            .insert(task_id, handle.abort_handle());
     }
 
     // -----------------------------------------------------------------------

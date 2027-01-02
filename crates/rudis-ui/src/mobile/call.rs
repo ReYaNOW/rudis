@@ -333,6 +333,9 @@ impl MobileCallScreen {
                 }
             }
             CallHitAction::OpenChat(chat_id) => {
+                out.commands.push(CoreCommand::SelectChat {
+                    chat_id: Some(chat_id),
+                });
                 out.push_screen = Some(ScreenId::Chat(chat_id));
             }
             CallHitAction::OpenMoreSheet => {
@@ -1412,3 +1415,27 @@ pub(crate) fn fit_video_rect(
 #[cfg(test)]
 #[path = "call_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_call_open_chat_emits_select_chat_and_pushes_screen() {
+        let mut screen = MobileCallScreen::new();
+        let chat_id = Uuid::new_v4();
+        let node = GestureNodeId(9001);
+        screen.hits.push((
+            node,
+            Rect::new(0.0, 0.0, 48.0, 48.0),
+            CallHitAction::OpenChat(chat_id),
+        ));
+
+        let out = screen.handle_tap(node, false);
+        assert_eq!(out.push_screen, Some(ScreenId::Chat(chat_id)));
+        assert!(out.commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::SelectChat { chat_id: Some(id) } if *id == chat_id
+        )));
+    }
+}

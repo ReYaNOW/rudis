@@ -173,6 +173,10 @@ enum ShellEffectJson<'a> {
         filename: &'a str,
         mime: &'a str,
     },
+    OpenFile {
+        local_path: Cow<'a, str>,
+        mime: &'a str,
+    },
     CopyToClipboard {
         text: &'a str,
     },
@@ -327,6 +331,19 @@ fn shell_effect_to_json<'a>(
             ShellEffectJson::SaveToDownloads {
                 local_path: resolved_path,
                 filename,
+                mime,
+            }
+        }
+        ShellEffect::OpenFile { local_path, mime } => {
+            let resolved_path = if Path::new(local_path).is_absolute() {
+                Cow::Borrowed(local_path.as_str())
+            } else if let Some(resolved) = storage.and_then(|s| s.resolve_path(local_path)) {
+                Cow::Owned(resolved.to_string_lossy().into_owned())
+            } else {
+                Cow::Borrowed(local_path.as_str())
+            };
+            ShellEffectJson::OpenFile {
+                local_path: resolved_path,
                 mime,
             }
         }
@@ -1057,3 +1074,31 @@ struct FramePassCtx<'a> {
 #[cfg(test)]
 #[path = "ui_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_open_file_shell_effect_json() {
+        let output = MobileOutput {
+            shell_effects: vec![ShellEffect::OpenFile {
+                local_path: "/data/user/0/dev.rudis.app/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            }],
+            ..MobileOutput::default()
+        };
+        let bytes = serialize_frame_output(&output, None, None, None, false, false, false);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
+        let effects = parsed["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0]["type"], "open_file");
+        assert_eq!(
+            effects[0]["local_path"],
+            "/data/user/0/dev.rudis.app/cache/report.pdf"
+        );
+        assert_eq!(effects[0]["mime"], "application/pdf");
+    }
+}

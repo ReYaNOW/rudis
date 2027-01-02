@@ -38,6 +38,101 @@ const AEC_DELAY_MAX_MS: i32 = 250;
 const AEC_DELAY_HYSTERESIS_MS: i32 = 5;
 const AEC_DELAY_EMA_ALPHA: f32 = 0.1;
 const DEFAULT_HW_CALLBACK_MS: f32 = 10.0;
+const STREAM_RECOVERY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+
+fn stream_recovery_backoff(attempt: usize) -> Duration {
+    let idx = attempt.min(STREAM_RECOVERY_BACKOFF_MS.len().saturating_sub(1));
+    Duration::from_millis(STREAM_RECOVERY_BACKOFF_MS[idx])
+}
+
+fn stream_recovery_device(preferred_device: Option<&str>, attempt: usize) -> Option<&str> {
+    if attempt == 0 { preferred_device } else { None }
+}
+
+fn wait_recovery_backoff(
+    duration: Duration,
+    stop_flag: &AtomicBool,
+    wake: &AudioWakeSignal,
+) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        let _ = wake.wait_timeout(remaining);
+    }
+}
+
+fn reopen_failed_audio_stream<T, E, F>(
+    kind: &'static str,
+    preferred_device: Option<&str>,
+    stop_flag: &AtomicBool,
+    wake: &AudioWakeSignal,
+    mut open_fn: F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    F: FnMut(Option<&str>) -> Result<T, E>,
+{
+    reopen_failed_audio_stream_with_wait(
+        kind,
+        preferred_device,
+        stop_flag,
+        |backoff| wait_recovery_backoff(backoff, stop_flag, wake),
+        &mut open_fn,
+    )
+}
+
+fn reopen_failed_audio_stream_with_wait<T, E, W, F>(
+    kind: &'static str,
+    preferred_device: Option<&str>,
+    stop_flag: &AtomicBool,
+    mut wait_fn: W,
+    mut open_fn: F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    W: FnMut(Duration) -> bool,
+    F: FnMut(Option<&str>) -> Result<T, E>,
+{
+    tracing::warn!(
+        "audio {kind} stream failed (device={:?}); attempting recovery",
+        preferred_device
+    );
+    let mut attempt = 0usize;
+    while !stop_flag.load(Ordering::Acquire) {
+        let backoff = stream_recovery_backoff(attempt);
+        if !wait_fn(backoff) || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let target_device = stream_recovery_device(preferred_device, attempt);
+        match open_fn(target_device) {
+            Ok(stream) => {
+                tracing::info!(
+                    "audio {kind} stream recovered on attempt {} (device={:?})",
+                    attempt + 1,
+                    target_device
+                );
+                return Some(stream);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "audio {kind} stream recovery attempt {} failed (device={:?}): {err}",
+                    attempt + 1,
+                    target_device
+                );
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+    None
+}
 
 #[inline]
 fn f32_norm_to_i16(x: f32) -> i16 {
@@ -942,7 +1037,7 @@ pub(super) fn spawn_audio_capture_thread(
                 return;
             }
 
-            let stream = match AudioInputStream::open_spsc(
+            let mut stream = match AudioInputStream::open_spsc(
                 device_id.as_deref(),
                 MAX_CAPTURE_PENDING_SAMPLES,
                 Some(Arc::clone(&wake_for_thread)),
@@ -967,6 +1062,29 @@ pub(super) fn spawn_audio_capture_thread(
             stream.clear_pending();
 
             while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_failed() {
+                    drop(stream);
+                    let Some(recovered) = reopen_failed_audio_stream(
+                        "capture",
+                        device_id.as_deref(),
+                        &stop_for_thread,
+                        &wake_for_thread,
+                        |dev| {
+                            AudioInputStream::open_spsc(
+                                dev,
+                                MAX_CAPTURE_PENDING_SAMPLES,
+                                Some(Arc::clone(&wake_for_thread)),
+                                Some(Arc::clone(&audio_metrics)),
+                            )
+                        },
+                    ) else {
+                        return;
+                    };
+                    stream = recovered;
+                    stream.clear_pending();
+                    continue;
+                }
+
                 let q_ms = stream.queued_ms();
                 AudioIoMetrics::store_opt_ms(&audio_metrics.capture_queue_ms_bits, q_ms);
                 audio_state.set_capture_queued_ms(q_ms);
@@ -1146,6 +1264,27 @@ pub(super) fn spawn_audio_playout_thread(
             }
 
             while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_failed() {
+                    drop(stream);
+                    let Some(recovered) = reopen_failed_audio_stream(
+                        "playout",
+                        device_id.as_deref(),
+                        &stop_for_thread,
+                        &wake_for_thread,
+                        |dev| {
+                            AudioOutputStream::open_with_wake(
+                                dev,
+                                Some(Arc::clone(&wake_for_thread)),
+                                Some(Arc::clone(&audio_metrics)),
+                            )
+                        },
+                    ) else {
+                        return;
+                    };
+                    stream = recovered;
+                    continue;
+                }
+
                 let q_ms = stream.queued_ms();
                 audio_state.set_playout_queued_ms(q_ms);
                 if let Some(cb_ms) = stream.observed_callback_ms() {
@@ -2847,5 +2986,68 @@ mod tests {
             "released PTT in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
         );
         assert!(audio_state.apm_applied_ns());
+    }
+
+    #[test]
+    fn stream_recovery_backoff_and_default_device_fallback() {
+        assert_eq!(stream_recovery_backoff(0), Duration::from_millis(200));
+        assert_eq!(stream_recovery_backoff(1), Duration::from_millis(500));
+        assert_eq!(stream_recovery_backoff(2), Duration::from_millis(1000));
+        assert_eq!(stream_recovery_backoff(3), Duration::from_millis(2000));
+        assert_eq!(stream_recovery_backoff(10), Duration::from_millis(2000));
+
+        let stop_flag = AtomicBool::new(false);
+        let mut waits = Vec::new();
+        let mut attempted_devices = Vec::new();
+
+        let recovered = reopen_failed_audio_stream_with_wait(
+            "capture",
+            Some("usb-mic-1"),
+            &stop_flag,
+            |d| {
+                waits.push(d);
+                true
+            },
+            |dev| {
+                attempted_devices.push(dev.map(str::to_owned));
+                if attempted_devices.len() < 3 {
+                    Err("device disconnected")
+                } else {
+                    Ok("recovered-stream")
+                }
+            },
+        );
+
+        assert_eq!(recovered, Some("recovered-stream"));
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(200),
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+            ]
+        );
+        assert_eq!(
+            attempted_devices,
+            vec![Some("usb-mic-1".to_string()), None, None]
+        );
+
+        let stop_during_wait = AtomicBool::new(false);
+        let mut attempts_after_stop = 0usize;
+        let cancelled = reopen_failed_audio_stream_with_wait(
+            "playout",
+            Some("usb-headset"),
+            &stop_during_wait,
+            |_| {
+                stop_during_wait.store(true, Ordering::Release);
+                false
+            },
+            |_| -> Result<(), &str> {
+                attempts_after_stop += 1;
+                Ok(())
+            },
+        );
+        assert!(cancelled.is_none());
+        assert_eq!(attempts_after_stop, 0);
     }
 }

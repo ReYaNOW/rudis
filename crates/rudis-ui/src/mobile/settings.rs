@@ -473,13 +473,17 @@ impl MobileSettingsScreen {
                     .push(CoreCommand::SetNetworkModePreference(pref));
             }
             SettingsHitAction::ToggleVoiceMode => {
-                let next = match self.cached_settings.voice_mode {
-                    VoiceMode::Vad { .. } => VoiceMode::PushToTalk { active: false },
-                    VoiceMode::PushToTalk { .. } => VoiceMode::Vad {
-                        threshold_db: self.cached_settings.vad_threshold,
-                    },
-                };
-                out.commands.push(CoreCommand::SetVoiceMode(next));
+                if matches!(
+                    self.cached_settings.voice_mode,
+                    VoiceMode::PushToTalk { .. }
+                ) {
+                    let mut next = self.cached_settings.clone();
+                    next.voice_mode = VoiceMode::Vad {
+                        threshold_db: next.vad_threshold,
+                    };
+                    out.commands
+                        .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+                }
             }
             SettingsHitAction::ToggleAiNoise => {
                 let mut next = self.cached_settings.clone();
@@ -1144,10 +1148,7 @@ impl MobileSettingsScreen {
         args.list
             .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
 
-        let voice_val = match args.snapshot.settings.voice_mode {
-            VoiceMode::Vad { .. } => "Активация по голосу ›",
-            VoiceMode::PushToTalk { .. } => "Нажми и говори ›",
-        };
+        let voice_val = "Активация голосом";
         let r0 = snap_rect(Rect::new(x, card_y, w, row_h), s);
         draw_value_row(
             args.list,
@@ -1652,3 +1653,50 @@ fn draw_left_text(
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_voice_mode_tap_does_not_switch_vad_to_ptt() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.voice_mode = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        screen.hits.push((
+            NODE_SETTINGS_VOICE_MODE,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleVoiceMode,
+        ));
+
+        let out = screen.handle_tap(NODE_SETTINGS_VOICE_MODE, &HashMap::new());
+        assert!(out.commands.is_empty());
+    }
+
+    #[test]
+    fn test_voice_mode_tap_resets_ptt_back_to_vad_via_update_client_settings() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.vad_threshold = -38.0;
+        screen.cached_settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        screen.hits.push((
+            NODE_SETTINGS_VOICE_MODE,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleVoiceMode,
+        ));
+
+        let out = screen.handle_tap(NODE_SETTINGS_VOICE_MODE, &HashMap::new());
+        assert_eq!(out.commands.len(), 1);
+        match &out.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert_eq!(
+                    settings.voice_mode,
+                    VoiceMode::Vad {
+                        threshold_db: -38.0,
+                    }
+                );
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+}

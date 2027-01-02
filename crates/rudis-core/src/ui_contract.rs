@@ -713,6 +713,9 @@ pub enum CoreCommand {
         bytes: Vec<u8>,
         mode: AttachmentUploadMode,
     },
+    RemovePendingUpload {
+        attachment_id: Uuid,
+    },
     DownloadAttachment {
         attachment_id: Uuid,
         save_path: Option<String>,

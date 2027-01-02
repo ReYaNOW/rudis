@@ -1456,6 +1456,18 @@ impl AppState {
         self.bump_revision();
     }
 
+    /// Removes a single attachment from `pending_uploads` by ID.
+    /// Returns `true` if at least one entry was removed.
+    pub fn remove_pending_upload(&mut self, attachment_id: Uuid) -> bool {
+        let before = self.pending_uploads.len();
+        self.pending_uploads.retain(|att| att.id != attachment_id);
+        let removed = self.pending_uploads.len() != before;
+        if removed {
+            self.bump_revision();
+        }
+        removed
+    }
+
     /// Replaces the message slice for `chat_id` after `GET /chats/{id}/messages` resync.
     pub fn replace_chat_messages(&mut self, chat_id: Uuid, page: MessagesPageResponse) {
         let mut msgs = page.messages;

@@ -655,6 +655,7 @@ struct DownloadedAttachment {
 enum AttachmentOpOutcome {
     UploadFromPath {
         session_epoch: u64,
+        task_id: u64,
         result: Result<AttachmentDto, HttpError>,
     },
     DownloadProgress {
@@ -768,7 +769,8 @@ struct CoreWorker {
     attachment_upload_tx: mpsc::UnboundedSender<AttachmentUploadOutcome>,
     attachment_upload_rx: mpsc::UnboundedReceiver<AttachmentUploadOutcome>,
     next_attachment_task_id: u64,
-    in_flight_attachment_tasks: HashMap<u64, tokio::task::AbortHandle>,
+    in_flight_download_tasks: HashMap<u64, tokio::task::AbortHandle>,
+    in_flight_upload_tasks: HashMap<u64, tokio::task::AbortHandle>,
     in_flight_attachments: HashSet<Uuid>,
 }
 
@@ -901,7 +903,8 @@ impl CoreWorker {
             attachment_upload_tx,
             attachment_upload_rx,
             next_attachment_task_id: 0,
-            in_flight_attachment_tasks: HashMap::new(),
+            in_flight_download_tasks: HashMap::new(),
+            in_flight_upload_tasks: HashMap::new(),
             in_flight_attachments: HashSet::new(),
         }
     }
@@ -926,7 +929,10 @@ impl CoreWorker {
         self.transient_failed_image_previews.clear();
         self.image_preview_sem =
             Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS));
-        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+        for (_, handle) in self.in_flight_download_tasks.drain() {
+            handle.abort();
+        }
+        for (_, handle) in self.in_flight_upload_tasks.drain() {
             handle.abort();
         }
         self.in_flight_attachments.clear();
@@ -1227,7 +1233,7 @@ impl CoreWorker {
                 }
                 maybe_upload = self.attachment_upload_rx.recv() => {
                     if let Some(outcome) = maybe_upload {
-                        self.in_flight_attachment_tasks.remove(&outcome.task_id);
+                        self.in_flight_upload_tasks.remove(&outcome.task_id);
                         if outcome.session_epoch == self.session_epoch {
                             self.handle_attachment_upload_outcome(outcome.result).await;
                         }
@@ -1403,7 +1409,10 @@ impl CoreWorker {
         }
 
         self.drain_pending_token_refreshes();
-        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+        for (_, handle) in self.in_flight_download_tasks.drain() {
+            handle.abort();
+        }
+        for (_, handle) in self.in_flight_upload_tasks.drain() {
             handle.abort();
         }
         self.in_flight_attachments.clear();
@@ -3048,11 +3057,21 @@ impl CoreWorker {
     }
 
     fn spawn_clear_media_cache(&mut self) {
-        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+        for (_, handle) in self.in_flight_download_tasks.drain() {
             handle.abort();
         }
+        self.chat_generation = self.chat_generation.saturating_add(1);
+        self.active_chat_cancel.cancel();
+        self.active_chat_cancel = CancellationToken::new();
+        self.image_preview_retries.clear();
+        self.image_preview_attempts.clear();
+
         let mut state_changed = false;
-        for att_id in self.in_flight_attachments.drain() {
+        for att_id in self
+            .in_flight_attachments
+            .drain()
+            .chain(self.in_flight_image_previews.drain())
+        {
             if matches!(
                 self.state.attachment_states.get(&att_id),
                 Some(AttachmentLoadState::Loading { .. })
@@ -3169,7 +3188,7 @@ impl CoreWorker {
             });
         });
 
-        self.in_flight_attachment_tasks
+        self.in_flight_download_tasks
             .insert(task_id, handle.abort_handle());
     }
 
@@ -3177,8 +3196,10 @@ impl CoreWorker {
         match outcome {
             AttachmentOpOutcome::UploadFromPath {
                 session_epoch,
+                task_id,
                 result,
             } => {
+                self.in_flight_upload_tasks.remove(&task_id);
                 if session_epoch != self.session_epoch {
                     return;
                 }
@@ -3229,7 +3250,7 @@ impl CoreWorker {
                 result,
                 cache_total_bytes,
             } => {
-                self.in_flight_attachment_tasks.remove(&task_id);
+                self.in_flight_download_tasks.remove(&task_id);
                 if session_epoch != self.session_epoch {
                     return;
                 }
@@ -4179,6 +4200,11 @@ impl CoreWorker {
             }
             CoreCommand::ClearMediaCache => {
                 self.spawn_clear_media_cache();
+            }
+            CoreCommand::RemovePendingUpload { attachment_id } => {
+                if self.state.remove_pending_upload(attachment_id) {
+                    self.commit();
+                }
             }
             authed => {
                 let Some(http) = self.require_http() else {
@@ -7755,17 +7781,17 @@ mod tests {
         let epoch = worker.session_epoch;
 
         worker.spawn_load_attachment(http.clone(), attachment_id, None);
-        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert_eq!(worker.in_flight_download_tasks.len(), 1);
         assert!(worker.in_flight_attachments.contains(&attachment_id));
 
         // Duplicate requests while in flight must not spawn extra tasks.
         worker.spawn_load_attachment(http.clone(), attachment_id, None);
         worker.spawn_load_attachment(http.clone(), attachment_id, None);
-        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert_eq!(worker.in_flight_download_tasks.len(), 1);
 
         // Stale outcome from another session epoch must not clear the current in-flight guard.
         let first_task_id = *worker
-            .in_flight_attachment_tasks
+            .in_flight_download_tasks
             .keys()
             .next()
             .expect("task id");
@@ -7793,16 +7819,16 @@ mod tests {
             })
             .await;
         assert!(!worker.in_flight_attachments.contains(&attachment_id));
-        assert!(worker.in_flight_attachment_tasks.is_empty());
+        assert!(worker.in_flight_download_tasks.is_empty());
 
         worker.spawn_load_attachment(http, attachment_id, None);
-        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert_eq!(worker.in_flight_download_tasks.len(), 1);
         assert!(worker.in_flight_attachments.contains(&attachment_id));
 
         // Session epoch bump (logout / session revoked) aborts tasks and clears the guard.
         worker.bump_session_epoch();
         assert!(worker.in_flight_attachments.is_empty());
-        assert!(worker.in_flight_attachment_tasks.is_empty());
+        assert!(worker.in_flight_download_tasks.is_empty());
     }
 
     #[tokio::test]
@@ -7855,14 +7881,14 @@ mod tests {
         let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
         let in_flight_id = Uuid::new_v4();
         worker.spawn_load_attachment(http, in_flight_id, None);
-        assert_eq!(worker.in_flight_attachment_tasks.len(), 1);
+        assert_eq!(worker.in_flight_download_tasks.len(), 1);
         assert!(worker.in_flight_attachments.contains(&in_flight_id));
         assert!(matches!(
             worker.state.attachment_states.get(&in_flight_id),
             Some(AttachmentLoadState::Loading { .. })
         ));
         worker.spawn_clear_media_cache();
-        assert!(worker.in_flight_attachment_tasks.is_empty());
+        assert!(worker.in_flight_download_tasks.is_empty());
         assert!(worker.in_flight_attachments.is_empty());
         assert_eq!(
             worker.state.attachment_states.get(&in_flight_id),
@@ -7875,5 +7901,130 @@ mod tests {
         worker.handle_attachment_op_outcome(outcome).await;
         assert_eq!(part_storage.file_len("att-cache").unwrap(), 0);
         assert_eq!(part_storage.read_meta("att-cache").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn remove_pending_upload_removes_matching_and_ignores_missing() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let chat_id = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let keep_id = Uuid::new_v4();
+        let remove_id = Uuid::new_v4();
+        let missing_id = Uuid::new_v4();
+
+        let make_att = |id: Uuid, name: &str| AttachmentDto {
+            id,
+            chat_id,
+            uploader_id,
+            kind: rudis_proto::AttachmentKind::File,
+            original_filename: name.to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            size_bytes: 128,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        };
+
+        worker
+            .state
+            .pending_uploads
+            .push(make_att(keep_id, "keep.bin"));
+        worker
+            .state
+            .pending_uploads
+            .push(make_att(remove_id, "remove.bin"));
+        worker.commit();
+        let rev_before = snapshot_rx.borrow().revision;
+
+        // Removing a non-existent attachment ID is a safe no-op and does not bump revision.
+        worker
+            .handle_command(
+                CoreCommand::RemovePendingUpload {
+                    attachment_id: missing_id,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(worker.state.pending_uploads.len(), 2);
+        assert_eq!(snapshot_rx.borrow().revision, rev_before);
+
+        // Removing an existing attachment ID removes only that entry and publishes a new snapshot.
+        worker
+            .handle_command(
+                CoreCommand::RemovePendingUpload {
+                    attachment_id: remove_id,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(worker.state.pending_uploads.len(), 1);
+        assert_eq!(worker.state.pending_uploads[0].id, keep_id);
+        let snap = snapshot_rx.borrow().clone();
+        assert!(snap.revision > rev_before);
+        assert_eq!(snap.pending_uploads.len(), 1);
+        assert_eq!(snap.pending_uploads[0].id, keep_id);
+    }
+
+    #[tokio::test]
+    async fn clear_media_cache_aborts_downloads_and_previews_but_preserves_uploads() {
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        worker.http = Some(http.clone());
+
+        let chat_id = Uuid::new_v4();
+        let download_id = Uuid::new_v4();
+        let preview_id = Uuid::new_v4();
+
+        // Spawn a download, an image preview guard, an in-memory upload, and a from-path upload.
+        worker.spawn_load_attachment(http.clone(), download_id, None);
+        let preview_cancel_token = worker.active_chat_cancel.clone();
+        worker.in_flight_image_previews.insert(preview_id);
+        worker.state.attachment_states.insert(
+            preview_id,
+            AttachmentLoadState::Loading { progress_pct: None },
+        );
+        worker.spawn_upload_attachment_lowbw(
+            http,
+            chat_id,
+            "mem.bin".to_string(),
+            "application/octet-stream".to_string(),
+            vec![1, 2, 3],
+            rudis_proto::AttachmentUploadMode::File,
+        );
+        worker.spawn_upload_attachment_from_path_lowbw(
+            chat_id,
+            PathBuf::from("/nonexistent/rudis-test-upload.bin"),
+            "path.bin".to_string(),
+            "application/octet-stream".to_string(),
+            rudis_proto::AttachmentUploadMode::File,
+            false,
+        );
+
+        assert_eq!(worker.in_flight_download_tasks.len(), 1);
+        assert_eq!(worker.in_flight_upload_tasks.len(), 2);
+        assert!(worker.in_flight_image_previews.contains(&preview_id));
+        assert!(!preview_cancel_token.is_cancelled());
+
+        // Clearing media cache aborts downloads & cancels previews, but leaves uploads untouched.
+        worker.spawn_clear_media_cache();
+        assert!(worker.in_flight_download_tasks.is_empty());
+        assert!(worker.in_flight_attachments.is_empty());
+        assert!(worker.in_flight_image_previews.is_empty());
+        assert!(preview_cancel_token.is_cancelled());
+        assert!(!worker.active_chat_cancel.is_cancelled());
+        assert_eq!(
+            worker.state.attachment_states.get(&preview_id),
+            Some(&AttachmentLoadState::Idle)
+        );
+        assert_eq!(worker.in_flight_upload_tasks.len(), 2);
+
+        // Logout / session epoch bump aborts both download and upload tasks.
+        worker.bump_session_epoch();
+        assert!(worker.in_flight_download_tasks.is_empty());
+        assert!(worker.in_flight_upload_tasks.is_empty());
     }
 }

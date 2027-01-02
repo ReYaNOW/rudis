@@ -1703,7 +1703,7 @@ fn test_open_from_notification_waits_for_chats_loaded_before_resolving() {
     assert!(
         !other_cmds
             .iter()
-            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: Some(_) }))
     );
 }
 
