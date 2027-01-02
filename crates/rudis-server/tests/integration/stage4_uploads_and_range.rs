@@ -416,12 +416,13 @@ async fn download_attachment_range_206_416_and_404_rbac_uncompressed() {
     let artifact_name = "rudis-linux-x64.tar.gz";
     std::fs::write(releases_dir.join(artifact_name), &artifact_bytes).expect("write artifact");
     let manifest_json = serde_json::json!({
+        "schema_version": 1,
         "version": "0.9.9",
         "published_at": "2027-01-01T00:00:00Z",
-        "notes": "stage4 test",
+        "release_notes": "stage4 test",
         "targets": {
             "linux-x86_64": {
-                "filename": artifact_name,
+                "url": format!("/api/v1/updates/artifacts/{artifact_name}"),
                 "size_bytes": artifact_bytes.len(),
                 "sha256": sha256_hex(&artifact_bytes)
             }
