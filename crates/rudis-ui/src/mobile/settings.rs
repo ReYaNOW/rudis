@@ -15,7 +15,7 @@ use rudis_core::ui_contract::{
     AppStateSnapshot, ClientSettingsView, CoreCommand, WsConnectionState,
 };
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_proto::UserKind;
+use rudis_proto::{EffectiveNetworkMode, NetworkModePreference, UserKind};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 
 use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
@@ -55,6 +55,9 @@ const NODE_SETTINGS_AUTOSCROLL: GestureNodeId = GestureNodeId(60_022);
 const NODE_SETTINGS_GIF_META: GestureNodeId = GestureNodeId(60_023);
 const NODE_SETTINGS_CLEAR_CACHE: GestureNodeId = GestureNodeId(60_030);
 const NODE_SETTINGS_LOGOUT: GestureNodeId = GestureNodeId(60_031);
+const NODE_SETTINGS_NET_AUTO: GestureNodeId = GestureNodeId(60_040);
+const NODE_SETTINGS_NET_NORMAL: GestureNodeId = GestureNodeId(60_041);
+const NODE_SETTINGS_NET_LOWBW: GestureNodeId = GestureNodeId(60_042);
 
 /// Recorded layout geometry from the last render of [`MobileSettingsScreen`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,6 +74,10 @@ pub struct MobileSettingsLayout {
     pub guest_upgrade_submit_rect: Option<Rect>,
     pub guest_upgrade_cancel_rect: Option<Rect>,
     pub guest_upgrade_error: Option<String>,
+    pub network_mode_auto_rect: Rect,
+    pub network_mode_normal_rect: Rect,
+    pub network_mode_lowbw_rect: Rect,
+    pub network_mode_status: String,
     pub voice_mode_row_rect: Rect,
     pub ai_noise_row_rect: Rect,
     pub audio_output_row_rect: Rect,
@@ -105,6 +112,7 @@ enum SettingsHitAction {
     FocusUpgradePassword,
     SubmitGuestUpgrade,
     CancelGuestUpgrade,
+    SetNetworkMode(NetworkModePreference),
     ToggleVoiceMode,
     ToggleAiNoise,
     CycleAudioOutput,
@@ -460,6 +468,10 @@ impl MobileSettingsScreen {
             SettingsHitAction::SubmitGuestUpgrade => {
                 return self.submit_guest_upgrade(ime_texts);
             }
+            SettingsHitAction::SetNetworkMode(pref) => {
+                out.commands
+                    .push(CoreCommand::SetNetworkModePreference(pref));
+            }
             SettingsHitAction::ToggleVoiceMode => {
                 let next = match self.cached_settings.voice_mode {
                     VoiceMode::Vad { .. } => VoiceMode::PushToTalk { active: false },
@@ -582,6 +594,7 @@ impl MobileSettingsScreen {
             self.guest_upgrade_open = false;
             self.guest_upgrade_error = None;
         }
+        cy = self.render_network_section(&mut args, pad, iw, cy, s);
         cy = self.render_audio_video_section(&mut args, pad, iw, cy, s);
         cy = self.render_notifications_section(&mut args, pad, iw, cy, s);
         cy = self.render_storage_account_section(&mut args, pad, iw, cy, s);
@@ -652,6 +665,9 @@ impl MobileSettingsScreen {
         if let Some(r) = &mut self.layout.guest_upgrade_cancel_rect {
             shift(r);
         }
+        shift(&mut self.layout.network_mode_auto_rect);
+        shift(&mut self.layout.network_mode_normal_rect);
+        shift(&mut self.layout.network_mode_lowbw_rect);
         shift(&mut self.layout.voice_mode_row_rect);
         shift(&mut self.layout.ai_noise_row_rect);
         shift(&mut self.layout.audio_output_row_rect);
@@ -1028,6 +1044,88 @@ impl MobileSettingsScreen {
         ));
 
         (card.bottom() + 18.0).round()
+    }
+
+    fn render_network_section(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        draw_section_header(args.list, args.text, x, cy, w, "СЕТЬ И ТРАФИК", s);
+        if args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
+            let status = "Активен: 12–15 КБ/с";
+            self.layout.network_mode_status = status.to_owned();
+            let mut p = Paragraph::new(Wrap::Words);
+            p.push(status, TextStyle::sans_bold(11.0, palette::WARNING));
+            p.layout(args.text, (w * 0.5).max(80.0), s);
+            let tw = p.max_line_width_px() / s;
+            let sx = round_px(x + w - tw - 4.0, s) / s;
+            let sy = round_px(cy + 2.0, s) / s;
+            args.text.draw_paragraph(args.list, &p, sx, sy);
+        }
+
+        let card_y = (cy + 22.0).round();
+        let card_h = 48.0;
+        let card = snap_rect(Rect::new(x, card_y, w, card_h), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let inner_pad = 6.0;
+        let gap = 4.0;
+        let seg_w = ((w - inner_pad * 2.0 - gap * 2.0) / 3.0).max(40.0).floor();
+        let seg_h = (card_h - inner_pad * 2.0).round();
+        let seg_y = (card_y + inner_pad).round();
+        let active = args.snapshot.network_mode_pref;
+
+        let items = [
+            (NODE_SETTINGS_NET_AUTO, NetworkModePreference::Auto, "Авто"),
+            (
+                NODE_SETTINGS_NET_NORMAL,
+                NetworkModePreference::Normal,
+                "Обычный",
+            ),
+            (
+                NODE_SETTINGS_NET_LOWBW,
+                NetworkModePreference::LowBandwidth,
+                "12–15 КБ/с",
+            ),
+        ];
+
+        for (idx, (node, pref, label)) in items.into_iter().enumerate() {
+            let sx = (x + inner_pad + (seg_w + gap) * idx as f32).round();
+            let sw = if idx == 2 {
+                (x + w - inner_pad - sx).max(seg_w).round()
+            } else {
+                seg_w
+            };
+            let rect = snap_rect(Rect::new(sx, seg_y, sw, seg_h), s);
+            let is_selected = active == pref;
+            let bg = if is_selected {
+                palette::ACCENT
+            } else {
+                palette::BG
+            };
+            let fg = if is_selected {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            args.list.rounded_rect(rect, [10.0; 4], bg);
+            draw_centered_text(args.list, args.text, rect, label, 12.5, fg, s);
+            match pref {
+                NetworkModePreference::Auto => self.layout.network_mode_auto_rect = rect,
+                NetworkModePreference::Normal => self.layout.network_mode_normal_rect = rect,
+                NetworkModePreference::LowBandwidth => self.layout.network_mode_lowbw_rect = rect,
+            }
+            self.hits
+                .push((node, rect, SettingsHitAction::SetNetworkMode(pref)));
+        }
+
+        (card.bottom() + 14.0).round()
     }
 
     fn render_audio_video_section(

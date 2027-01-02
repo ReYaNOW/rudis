@@ -2,6 +2,7 @@
 
 use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
+use rudis_proto::NetworkModePreference;
 use rudis_text::{TextStyle, TextSystem};
 
 use crate::call_context_menu::{format_route_breakdown_line, format_self_rtt_line, local_rtt_ms};
@@ -9,6 +10,7 @@ use crate::widgets::snap_rect;
 
 use super::{
     CallSheetHitAction, CallTapOutcome, MobileCallScreen, NODE_CALL_SHEET_DYNAMIC_BASE,
+    NODE_CALL_SHEET_NET_AUTO, NODE_CALL_SHEET_NET_LOWBW, NODE_CALL_SHEET_NET_NORMAL,
     NODE_CALL_SHEET_SCRIM, NODE_CALL_SHEET_SETTINGS, draw_centered_text, draw_left_text,
 };
 use crate::mobile::gesture::GestureNodeId;
@@ -62,6 +64,10 @@ impl MobileCallScreen {
                     camera: self.cached.selected_camera.clone(),
                 });
                 out.close_sheet = true;
+            }
+            CallSheetHitAction::SetNetworkMode(pref) => {
+                out.commands
+                    .push(CoreCommand::SetNetworkModePreference(pref));
             }
         }
         out
@@ -124,6 +130,80 @@ impl MobileCallScreen {
             s,
         );
         cy = (cy + 26.0).round();
+
+        // Quick 3-position network mode selector.
+        draw_left_text(
+            list,
+            text,
+            Rect::new(pad, cy, iw, 18.0),
+            "Режим сети",
+            TextStyle::sans_bold(12.0, palette::TEXT_SECONDARY),
+            s,
+        );
+        cy = (cy + 20.0).round();
+        let gap = 4.0;
+        let seg_w = ((iw - gap * 2.0) / 3.0).max(40.0).floor();
+        let seg_h = 32.0;
+        let active_pref = snapshot.network_mode_pref;
+        let net_items = [
+            (
+                NODE_CALL_SHEET_NET_AUTO,
+                NetworkModePreference::Auto,
+                "Авто",
+            ),
+            (
+                NODE_CALL_SHEET_NET_NORMAL,
+                NetworkModePreference::Normal,
+                "Обычный",
+            ),
+            (
+                NODE_CALL_SHEET_NET_LOWBW,
+                NetworkModePreference::LowBandwidth,
+                "12–15 КБ/с",
+            ),
+        ];
+        for (idx, (node, pref, label)) in net_items.into_iter().enumerate() {
+            let sx = (pad + (seg_w + gap) * idx as f32).round();
+            let sw = if idx == 2 {
+                (pad + iw - sx).max(seg_w).round()
+            } else {
+                seg_w
+            };
+            let rect = snap_rect(Rect::new(sx, cy, sw, seg_h), s);
+            let is_selected = active_pref == pref;
+            list.rounded_rect(
+                rect,
+                [8.0; 4],
+                if is_selected {
+                    palette::ACCENT
+                } else {
+                    palette::BG
+                },
+            );
+            draw_centered_text(
+                list,
+                text,
+                rect,
+                label,
+                12.0,
+                if is_selected {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
+                s,
+            );
+            match pref {
+                NetworkModePreference::Auto => self.layout.sheet_network_auto_rect = Some(rect),
+                NetworkModePreference::Normal => self.layout.sheet_network_normal_rect = Some(rect),
+                NetworkModePreference::LowBandwidth => {
+                    self.layout.sheet_network_lowbw_rect = Some(rect)
+                }
+            }
+            self.sheet_hits
+                .push((node, rect, CallSheetHitAction::SetNetworkMode(pref)));
+        }
+        cy = (cy + seg_h + 10.0).round();
 
         let me_id = snapshot.me.as_ref().map(|u| u.id);
         let mut next_node = NODE_CALL_SHEET_DYNAMIC_BASE;

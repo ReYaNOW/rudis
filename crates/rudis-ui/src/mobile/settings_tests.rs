@@ -3,7 +3,7 @@ use rudis_core::ui_contract::{
     AppStateSnapshot, AuthPhase, ConnectionQuality, CoreCommand, WsConnectionState,
 };
 use rudis_draw::{DrawList, Rect};
-use rudis_proto::{UserDto, UserKind};
+use rudis_proto::{EffectiveNetworkMode, NetworkModePreference, UserDto, UserKind};
 use rudis_text::TextSystem;
 use uuid::Uuid;
 
@@ -286,4 +286,74 @@ fn test_settings_toggles_emit_update_client_settings_and_zero_viewport_no_panic(
     tap_rect(&mut ui, back_rect, 2.0, 50_000_000);
     let _ = render_frame(&mut ui, &snap, (824, 1830), 80_000_000);
     assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+}
+
+#[test]
+fn mobile_settings_network_mode_selector_emits_command() {
+    let mut snap = make_settings_snapshot(UserKind::Registered);
+    snap.network_mode_pref = NetworkModePreference::Auto;
+    snap.effective_network_mode = EffectiveNetworkMode::Normal;
+
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Settings);
+    let _ = render_frame(&mut ui, &snap, (824, 1830), 2_000_000);
+
+    let layout = ui.settings().layout().clone();
+    assert!(layout.network_mode_auto_rect.w > 0.0 && layout.network_mode_auto_rect.h > 0.0);
+    assert!(layout.network_mode_normal_rect.w > 0.0 && layout.network_mode_normal_rect.h > 0.0);
+    assert!(layout.network_mode_lowbw_rect.w > 0.0 && layout.network_mode_lowbw_rect.h > 0.0);
+    assert!(
+        layout.network_mode_status.is_empty(),
+        "Normal mode must not show Survival status noise, got: {}",
+        layout.network_mode_status
+    );
+
+    // Tap «12–15 КБ/с» -> CoreCommand::SetNetworkModePreference(LowBandwidth).
+    tap_rect(&mut ui, layout.network_mode_lowbw_rect, 2.0, 10_000_000);
+    let out = render_frame(&mut ui, &snap, (824, 1830), 40_000_000);
+    assert!(
+        out.commands
+            .contains(&CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::LowBandwidth
+            )),
+        "expected LowBandwidth command, got: {:?}",
+        out.commands
+    );
+
+    // Tap «Обычный» -> CoreCommand::SetNetworkModePreference(Normal).
+    tap_rect(&mut ui, layout.network_mode_normal_rect, 2.0, 50_000_000);
+    let out = render_frame(&mut ui, &snap, (824, 1830), 80_000_000);
+    assert!(
+        out.commands
+            .contains(&CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::Normal
+            )),
+        "expected Normal command, got: {:?}",
+        out.commands
+    );
+
+    // Tap «Авто» -> CoreCommand::SetNetworkModePreference(Auto).
+    tap_rect(&mut ui, layout.network_mode_auto_rect, 2.0, 90_000_000);
+    let out = render_frame(&mut ui, &snap, (824, 1830), 120_000_000);
+    assert!(
+        out.commands
+            .contains(&CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::Auto
+            )),
+        "expected Auto command, got: {:?}",
+        out.commands
+    );
+
+    // When effective mode transitions to Survival, status indicator is shown.
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    let _ = render_frame(&mut ui, &snap, (824, 1830), 130_000_000);
+    assert!(
+        ui.settings()
+            .layout()
+            .network_mode_status
+            .contains("12–15 КБ/с"),
+        "Survival mode should show active status label"
+    );
 }

@@ -576,6 +576,12 @@ impl MobileChatScreen {
                     height: att.height,
                 });
             }
+            FeedHitAction::LoadImagePreview(attachment_id) => {
+                out.commands.push(CoreCommand::RequestImagePreview {
+                    attachment_id,
+                    user_initiated: true,
+                });
+            }
             FeedHitAction::DownloadFile(attachment_id) => {
                 out.commands.push(CoreCommand::DownloadAttachment {
                     attachment_id,

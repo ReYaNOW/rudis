@@ -12,9 +12,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rudis_core::ui_contract::{AppStateSnapshot, CoreCommand};
+use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
 use rudis_draw::{DrawList, Rect, palette};
-use rudis_proto::{AttachmentDto, AttachmentKind, MessageDto, ReactionDto};
+use rudis_media::decode_thumbhash_premul;
+use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode, MessageDto, ReactionDto};
 use rudis_text::{Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -51,6 +52,7 @@ pub struct RenderedMessageRow {
     pub has_read_checkmark: bool,
     pub has_reply_quote: bool,
     pub attachment_rects: Vec<(Uuid, Rect)>,
+    pub attachment_badges: Vec<(Uuid, String)>,
     pub reaction_rects: Vec<(String, Rect)>,
 }
 
@@ -61,6 +63,7 @@ pub(super) enum FeedHitAction {
         seq: i64,
     },
     OpenMedia(AttachmentDto),
+    LoadImagePreview(Uuid),
     DownloadFile(Uuid),
     ToggleFavoriteGif {
         gif_key: String,
@@ -551,7 +554,9 @@ pub(super) fn render_feed_overlays(
             *out.next_node += 1;
         }
 
+        let is_survival = ctx.snapshot.effective_network_mode == EffectiveNetworkMode::Survival;
         let mut att_rects = Vec::new();
+        let mut att_badges = Vec::new();
         for (att, rel_r) in item
             .attachments
             .iter()
@@ -559,8 +564,11 @@ pub(super) fn render_feed_overlays(
         {
             let abs = snap_rect(Rect::new(rel_r.x, row_y + rel_r.y, rel_r.w, rel_r.h), s);
             att_rects.push((att.id, abs));
+            let load_state = ctx.snapshot.attachment_states.get(&att.id);
             if att.kind == AttachmentKind::Image {
                 out.pinned_images.insert(att.id);
+                let is_gif =
+                    att.mime_type.eq_ignore_ascii_case("image/gif") || att.source_gif_key.is_some();
                 if let Some(decoded) = ctx.snapshot.decoded_images.get(&att.id)
                     && let Some(tid) = ctx.images.get_or_upload(
                         ImageCacheKey::Attachment {
@@ -574,20 +582,75 @@ pub(super) fn render_feed_overlays(
                     )
                 {
                     ctx.list.image(abs, tid, [0.0, 0.0, 1.0, 1.0], 10.0, 1.0);
+                    out.hits.push((
+                        GestureNodeId(*out.next_node),
+                        abs,
+                        FeedHitAction::OpenMedia(att.clone()),
+                    ));
+                    *out.next_node += 1;
                 } else {
-                    out.commands.push(CoreCommand::RequestImagePreview {
-                        attachment_id: att.id,
-                        user_initiated: false,
-                    });
-                }
-                out.hits.push((
-                    GestureNodeId(*out.next_node),
-                    abs,
-                    FeedHitAction::OpenMedia(att.clone()),
-                ));
-                *out.next_node += 1;
+                    if let Some(hash) = att.thumbhash.as_deref()
+                        && let Ok(thumb) = decode_thumbhash_premul(hash)
+                        && let Some(tid) = ctx.images.get_or_upload(
+                            ImageCacheKey::Attachment {
+                                id: att.id,
+                                max_dim: 0,
+                            },
+                            thumb.w,
+                            thumb.h,
+                            &thumb.rgba,
+                            ctx.list,
+                        )
+                    {
+                        ctx.list.image(abs, tid, [0.0, 0.0, 1.0, 1.0], 10.0, 1.0);
+                    }
 
-                if att.mime_type.eq_ignore_ascii_case("image/gif") || att.source_gif_key.is_some() {
+                    if let Some(AttachmentLoadState::Loading { progress_pct }) = load_state {
+                        let label = format_loading_progress(*progress_pct);
+                        draw_centered_progress_pill(
+                            ctx.list,
+                            ctx.text,
+                            abs,
+                            &label,
+                            *progress_pct,
+                            s,
+                        );
+                        att_badges.push((att.id, label));
+                        out.hits.push((
+                            GestureNodeId(*out.next_node),
+                            abs,
+                            if is_survival {
+                                FeedHitAction::LoadImagePreview(att.id)
+                            } else {
+                                FeedHitAction::OpenMedia(att.clone())
+                            },
+                        ));
+                        *out.next_node += 1;
+                    } else if is_survival {
+                        let badge_text = format_survival_media_badge(is_gif, att.size_bytes);
+                        draw_centered_media_pill(ctx.list, ctx.text, abs, &badge_text, s);
+                        att_badges.push((att.id, badge_text));
+                        out.hits.push((
+                            GestureNodeId(*out.next_node),
+                            abs,
+                            FeedHitAction::LoadImagePreview(att.id),
+                        ));
+                        *out.next_node += 1;
+                    } else {
+                        out.commands.push(CoreCommand::RequestImagePreview {
+                            attachment_id: att.id,
+                            user_initiated: false,
+                        });
+                        out.hits.push((
+                            GestureNodeId(*out.next_node),
+                            abs,
+                            FeedHitAction::OpenMedia(att.clone()),
+                        ));
+                        *out.next_node += 1;
+                    }
+                }
+
+                if is_gif {
                     let badge = snap_rect(Rect::new(abs.x + 8.0, abs.y + 8.0, 34.0, 20.0), s);
                     ctx.list
                         .rounded_rect(badge, [6.0; 4], palette::CODE_BG.with_alpha(0.75));
@@ -615,6 +678,11 @@ pub(super) fn render_feed_overlays(
                     *out.next_node += 1;
                 }
             } else {
+                if let Some(AttachmentLoadState::Loading { progress_pct }) = load_state {
+                    let label = format_loading_progress(*progress_pct);
+                    draw_file_progress_overlay(ctx.list, ctx.text, abs, &label, *progress_pct, s);
+                    att_badges.push((att.id, label));
+                }
                 out.hits.push((
                     GestureNodeId(*out.next_node),
                     abs,
@@ -651,6 +719,7 @@ pub(super) fn render_feed_overlays(
             has_read_checkmark: false,
             has_reply_quote: item.reply_quote.is_some(),
             attachment_rects: att_rects,
+            attachment_badges: att_badges,
             reaction_rects: react_rects,
         });
     }
@@ -742,4 +811,143 @@ fn draw_small_label(
     let x = round_px(rect.x + (rect.w - tw) * 0.5, scale) / scale;
     let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
     ts.draw_paragraph(list, &p, x, y);
+}
+
+fn format_media_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} МБ", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{} КБ", (bytes + KIB / 2) / KIB)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn format_survival_media_badge(is_gif: bool, size_bytes: i64) -> String {
+    if size_bytes <= 0 {
+        return "Загрузить".to_owned();
+    }
+    let size_str = format_media_size(size_bytes as u64);
+    if is_gif {
+        format!("GIF · {size_str}")
+    } else {
+        format!("Фото · {size_str}")
+    }
+}
+
+fn format_loading_progress(progress_pct: Option<u8>) -> String {
+    match progress_pct {
+        Some(pct) => format!("{}%", pct.min(100)),
+        None => "Загрузка…".to_owned(),
+    }
+}
+
+fn draw_centered_media_pill(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    card: Rect,
+    label: &str,
+    scale: f32,
+) {
+    let pill_w = ((label.chars().count() as f32 * 7.0) + 24.0)
+        .clamp(76.0, (card.w - 16.0).max(76.0))
+        .round();
+    let pill_h = 28.0;
+    let pill = snap_rect(
+        Rect::new(
+            (card.x + (card.w - pill_w) * 0.5).round(),
+            (card.y + (card.h - pill_h) * 0.5).round(),
+            pill_w,
+            pill_h,
+        ),
+        scale,
+    );
+    list.rounded_rect(pill, [14.0; 4], palette::CODE_BG.with_alpha(0.84));
+    list.rounded_rect_border(pill, [14.0; 4], 1.0, palette::BORDER);
+    draw_small_label(list, ts, pill, label, palette::TEXT, scale);
+}
+
+fn draw_centered_progress_pill(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    card: Rect,
+    label: &str,
+    progress_pct: Option<u8>,
+    scale: f32,
+) {
+    let pill_w = ((label.chars().count() as f32 * 7.0) + 28.0)
+        .clamp(76.0, (card.w - 16.0).max(76.0))
+        .round();
+    let pill_h = 32.0;
+    let pill = snap_rect(
+        Rect::new(
+            (card.x + (card.w - pill_w) * 0.5).round(),
+            (card.y + (card.h - pill_h) * 0.5).round(),
+            pill_w,
+            pill_h,
+        ),
+        scale,
+    );
+    list.rounded_rect(pill, [14.0; 4], palette::CODE_BG.with_alpha(0.88));
+    list.rounded_rect_border(pill, [14.0; 4], 1.0, palette::ACCENT.with_alpha(0.8));
+    let text_rect = Rect::new(pill.x, pill.y + 1.0, pill.w, pill.h - 6.0);
+    draw_small_label(list, ts, text_rect, label, palette::TEXT, scale);
+
+    if let Some(pct) = progress_pct {
+        let frac = f32::from(pct.min(100)) / 100.0;
+        let track_w = (pill.w - 20.0).max(16.0);
+        let track = snap_rect(
+            Rect::new(pill.x + 10.0, pill.bottom() - 6.0, track_w, 3.0),
+            scale,
+        );
+        list.rounded_rect(track, [1.5; 4], palette::SURFACE);
+        let fill_w = (track.w * frac).round();
+        if fill_w > 0.0 {
+            let fill = snap_rect(Rect::new(track.x, track.y, fill_w, track.h), scale);
+            list.rounded_rect(fill, [1.5; 4], palette::ACCENT);
+        }
+    }
+}
+
+fn draw_file_progress_overlay(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    card: Rect,
+    label: &str,
+    progress_pct: Option<u8>,
+    scale: f32,
+) {
+    let pill_w = ((label.chars().count() as f32 * 6.8) + 18.0)
+        .clamp(48.0, (card.w * 0.45).max(48.0))
+        .round();
+    let pill_h = 22.0;
+    let pill = snap_rect(
+        Rect::new(
+            (card.right() - pill_w - 8.0).max(card.x + 8.0).round(),
+            (card.y + (card.h - pill_h) * 0.5).round(),
+            pill_w,
+            pill_h,
+        ),
+        scale,
+    );
+    list.rounded_rect(pill, [11.0; 4], palette::CODE_BG.with_alpha(0.86));
+    list.rounded_rect_border(pill, [11.0; 4], 1.0, palette::ACCENT.with_alpha(0.75));
+    draw_small_label(list, ts, pill, label, palette::TEXT, scale);
+
+    if let Some(pct) = progress_pct {
+        let frac = f32::from(pct.min(100)) / 100.0;
+        let track_w = (card.w - 16.0).max(16.0);
+        let track = snap_rect(
+            Rect::new(card.x + 8.0, card.bottom() - 5.0, track_w, 3.0),
+            scale,
+        );
+        list.rounded_rect(track, [1.5; 4], palette::BG);
+        let fill_w = (track.w * frac).round();
+        if fill_w > 0.0 {
+            let fill = snap_rect(Rect::new(track.x, track.y, fill_w, track.h), scale);
+            list.rounded_rect(fill, [1.5; 4], palette::ACCENT);
+        }
+    }
 }

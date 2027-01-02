@@ -1088,3 +1088,223 @@ fn test_chat_rebuild_preserves_scroll_anchor_when_unpinned() {
         "pinned-to-bottom reader must stay at the latest message after rebuild"
     );
 }
+
+#[test]
+fn mobile_chat_survival_tap_emits_user_initiated_preview_and_shows_size_badge() {
+    use rudis_media::encode_thumbhash;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let thumb_rgba = vec![120u8; 16 * 16 * 4];
+    let valid_hash = encode_thumbhash(&thumb_rgba, 16, 16).ok();
+
+    let gif_att_id = Uuid::new_v4();
+    let zero_att_id = Uuid::new_v4();
+    let mut msg = make_message(chat_id, 1, peer_id, "Смотри демку", 0, None);
+    msg.attachments = vec![
+        AttachmentDto {
+            id: gif_att_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "cat.gif".to_owned(),
+            mime_type: "image/gif".to_owned(),
+            size_bytes: 1_468_006, // ~1.4 МБ
+            width: Some(320),
+            height: Some(240),
+            thumbhash: valid_hash,
+            sha256: None,
+            source_gif_key: Some("klipy:cat".to_owned()),
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: zero_att_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "unknown.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 0,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+    snap.messages.push(msg);
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let out = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Survival mode must NOT auto-request image previews.
+    assert!(
+        !out.commands
+            .iter()
+            .any(|c| matches!(c, CoreCommand::RequestImagePreview { .. })),
+        "Survival mode must not auto-request image previews, got: {:?}",
+        out.commands
+    );
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == gif_att_id))
+        .expect("message row with attachments must be rendered");
+
+    let gif_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == gif_att_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(gif_badge, Some("GIF · 1.4 МБ"));
+
+    let zero_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == zero_att_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(zero_badge, Some("Загрузить"));
+
+    let gif_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == gif_att_id)
+        .map(|(_, r)| *r)
+        .expect("gif attachment rect");
+
+    // Tapping un-decoded media in Survival emits RequestImagePreview with user_initiated: true.
+    tap_rect(&mut ui, gif_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: gif_att_id,
+            user_initiated: true,
+        }),
+        "expected user_initiated RequestImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_renders_download_progress_percent() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let img_pct_id = Uuid::new_v4();
+    let img_clamped_id = Uuid::new_v4();
+    let file_none_id = Uuid::new_v4();
+
+    let mut msg = make_message(chat_id, 1, peer_id, "Загрузки", 0, None);
+    msg.attachments = vec![
+        AttachmentDto {
+            id: img_pct_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 512_000,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: img_clamped_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "over.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 128_000,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: file_none_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::File,
+            original_filename: "archive.zip".to_owned(),
+            mime_type: "application/zip".to_owned(),
+            size_bytes: 2_500_000,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        img_pct_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(47),
+        },
+    );
+    snap.attachment_states.insert(
+        img_clamped_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(150),
+        },
+    );
+    snap.attachment_states.insert(
+        file_none_id,
+        AttachmentLoadState::Loading { progress_pct: None },
+    );
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == img_pct_id))
+        .expect("message row with loading attachments must be rendered");
+
+    let badge_of = |target: Uuid| {
+        row.attachment_badges
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, s)| s.as_str())
+    };
+    assert_eq!(badge_of(img_pct_id), Some("47%"));
+    assert_eq!(
+        badge_of(img_clamped_id),
+        Some("100%"),
+        "progress_pct > 100 must clamp to 100%"
+    );
+    assert_eq!(
+        badge_of(file_none_id),
+        Some("Загрузка…"),
+        "progress_pct: None must fall back to Загрузка…"
+    );
+}

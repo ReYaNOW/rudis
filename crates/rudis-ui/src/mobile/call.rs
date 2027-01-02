@@ -15,8 +15,11 @@ mod sheet;
 
 use chrono::Utc;
 use rudis_core::traits::{DeviceId, MediaDevice, UiVideoFrame, VideoSlot};
-use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, CoreCommand};
+use rudis_core::ui_contract::{
+    ActiveCallState, AppStateSnapshot, CoreCommand, SurvivalVideoStatus,
+};
 use rudis_draw::{Color, DrawList, Rect, palette};
+use rudis_proto::{EffectiveNetworkMode, NetworkModePreference};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -43,6 +46,7 @@ const NODE_CALL_AUDIO_OUT: GestureNodeId = GestureNodeId(50_001);
 const NODE_CALL_CAM_SWITCH: GestureNodeId = GestureNodeId(50_002);
 const NODE_CALL_LIVE_EXPAND: GestureNodeId = GestureNodeId(50_003);
 const NODE_CALL_FULLSCREEN_EXIT: GestureNodeId = GestureNodeId(50_004);
+const NODE_CALL_SCREEN_AUDIO: GestureNodeId = GestureNodeId(50_005);
 const NODE_CALL_DOCK_MIC: GestureNodeId = GestureNodeId(50_010);
 const NODE_CALL_DOCK_DEAFEN: GestureNodeId = GestureNodeId(50_011);
 const NODE_CALL_DOCK_CAMERA: GestureNodeId = GestureNodeId(50_012);
@@ -54,6 +58,9 @@ const NODE_CALL_FULLSCREEN_PAN: GestureNodeId = GestureNodeId(50_090);
 
 pub(super) const NODE_CALL_SHEET_SCRIM: GestureNodeId = GestureNodeId(51_000);
 pub(super) const NODE_CALL_SHEET_SETTINGS: GestureNodeId = GestureNodeId(51_001);
+pub(super) const NODE_CALL_SHEET_NET_AUTO: GestureNodeId = GestureNodeId(51_010);
+pub(super) const NODE_CALL_SHEET_NET_NORMAL: GestureNodeId = GestureNodeId(51_011);
+pub(super) const NODE_CALL_SHEET_NET_LOWBW: GestureNodeId = GestureNodeId(51_012);
 pub(super) const NODE_CALL_SHEET_DYNAMIC_BASE: u64 = 51_100;
 const CALL_SHEET_DRAG_ID: u8 = 4;
 
@@ -81,9 +88,12 @@ pub struct MobileCallLayout {
     pub audio_output_rect: Rect,
     pub camera_switch_rect: Rect,
     pub header_subtitle: String,
+    pub survival_badge_label: Option<String>,
+    pub survival_video_status_label: Option<String>,
     pub live_label: Option<String>,
     pub live_card_rect: Option<Rect>,
     pub live_expand_rect: Option<Rect>,
+    pub screen_audio_toggle_rect: Option<Rect>,
     pub fullscreen_exit_rect: Option<Rect>,
     pub participant_tiles: Vec<RenderedCallTile>,
     pub dock_mic_rect: Rect,
@@ -94,6 +104,9 @@ pub struct MobileCallLayout {
     pub dock_hangup_rect: Rect,
     pub more_sheet_route_lines: Vec<String>,
     pub sheet_rect: Option<Rect>,
+    pub sheet_network_auto_rect: Option<Rect>,
+    pub sheet_network_normal_rect: Option<Rect>,
+    pub sheet_network_lowbw_rect: Option<Rect>,
 }
 
 /// Outcome of handling a tap on [`MobileCallScreen`] or its sheets.
@@ -117,6 +130,7 @@ enum CallHitAction {
     EnterLiveFullscreen(Uuid),
     EnterVideoFullscreen(Uuid),
     ExitFullscreen,
+    ToggleScreenShareAudio,
     ToggleMic,
     ToggleDeafen,
     ToggleCamera,
@@ -132,6 +146,7 @@ pub(super) enum CallSheetHitAction {
     AdjustPeerVolume { user_id: Uuid, gain: f32 },
     AdjustScreenVolume { user_id: Uuid, gain: f32 },
     SelectAudioOutput(DeviceId),
+    SetNetworkMode(NetworkModePreference),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,6 +155,7 @@ struct CachedCallContext {
     muted: bool,
     deafened: bool,
     camera_on: bool,
+    screen_audio_override: bool,
     selected_audio_in: Option<DeviceId>,
     selected_audio_out: Option<DeviceId>,
     selected_camera: Option<DeviceId>,
@@ -295,6 +311,11 @@ impl MobileCallScreen {
                 self.fullscreen = None;
                 out.reset_pinch = true;
             }
+            CallHitAction::ToggleScreenShareAudio => {
+                out.commands.push(CoreCommand::SetScreenShareAudioOverride(
+                    !self.cached.screen_audio_override,
+                ));
+            }
             CallHitAction::ToggleMic => {
                 out.commands.push(CoreCommand::SetMuted(!self.cached.muted));
             }
@@ -415,6 +436,7 @@ impl MobileCallScreen {
                 .as_ref()
                 .map_or(snapshot.local_deafened, |c| c.deafened),
             camera_on: snapshot.active_call.as_ref().is_some_and(|c| c.camera_on),
+            screen_audio_override: snapshot.screen_audio_override,
             selected_audio_in: snapshot.settings.selected_audio_input.clone(),
             selected_audio_out: snapshot.settings.selected_audio_output.clone(),
             selected_camera: snapshot.settings.selected_camera.clone(),
@@ -482,7 +504,14 @@ impl MobileCallScreen {
         let bar_y = (top_dp + 10.0).round();
         let exit_size = 40.0;
         let exit_x = (safe_right - exit_size).max(safe_left).round();
-        let max_pill_w = (exit_x - safe_left - 12.0).max(88.0);
+        let show_screen_audio = matches!(target, CallFullscreenTarget::ScreenShare(_))
+            && args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival;
+        let pill_right_limit = if show_screen_audio {
+            (exit_x - 116.0).max(safe_left + 88.0)
+        } else {
+            exit_x - 12.0
+        };
+        let max_pill_w = (pill_right_limit - safe_left).max(88.0);
         let mut pill_para = Paragraph::new(Wrap::Words);
         pill_para.push(&title, TextStyle::sans_bold(13.5, palette::TEXT).ellipsis());
         pill_para.layout(args.text, (max_pill_w - 28.0).max(40.0), s);
@@ -498,6 +527,50 @@ impl MobileCallScreen {
             s,
         ) / s;
         args.text.draw_paragraph(args.list, &pill_para, ptx, pty);
+
+        if show_screen_audio {
+            let btn_w = 104.0;
+            let audio_btn = snap_rect(
+                Rect::new(
+                    (exit_x - btn_w - 8.0).max(safe_left),
+                    bar_y + 2.0,
+                    btn_w,
+                    36.0,
+                ),
+                s,
+            );
+            let bg = if args.snapshot.screen_audio_override {
+                palette::ACCENT
+            } else {
+                palette::BG_PANEL.with_alpha(0.88)
+            };
+            args.list.rounded_rect(audio_btn, [18.0; 4], bg);
+            args.list.rounded_rect_border(
+                audio_btn,
+                [18.0; 4],
+                1.0,
+                if args.snapshot.screen_audio_override {
+                    palette::ACCENT_FOCUS
+                } else {
+                    palette::BORDER
+                },
+            );
+            draw_centered_text(
+                args.list,
+                args.text,
+                audio_btn,
+                "Звук демки",
+                12.0,
+                palette::TEXT,
+                s,
+            );
+            self.layout.screen_audio_toggle_rect = Some(audio_btn);
+            self.hits.push((
+                NODE_CALL_SCREEN_AUDIO,
+                audio_btn,
+                CallHitAction::ToggleScreenShareAudio,
+            ));
+        }
 
         let exit_rect = snap_rect(Rect::new(exit_x, bar_y, exit_size, exit_size), s);
         args.list
@@ -669,7 +742,54 @@ impl MobileCallScreen {
             s,
         );
         self.layout.header_subtitle = subtitle;
-        (y + h).round()
+        let base_bottom = (y + h).round();
+        if args.snapshot.effective_network_mode != EffectiveNetworkMode::Survival {
+            return base_bottom;
+        }
+
+        let strip_y = (base_bottom + 4.0).round();
+        let badge_label = "12–15 КБ/с";
+        let badge_rect = snap_rect(Rect::new(14.0, strip_y, 88.0, 22.0), s);
+        args.list
+            .rounded_rect(badge_rect, [11.0; 4], palette::WARNING.with_alpha(0.18));
+        args.list.rounded_rect_border(
+            badge_rect,
+            [11.0; 4],
+            1.0,
+            palette::WARNING.with_alpha(0.75),
+        );
+        draw_centered_text(
+            args.list,
+            args.text,
+            badge_rect,
+            badge_label,
+            11.5,
+            palette::WARNING,
+            s,
+        );
+        self.layout.survival_badge_label = Some(badge_label.to_owned());
+
+        let status_label = match args.snapshot.survival_video_status {
+            SurvivalVideoStatus::TileScreen => Some("Тайловая демка"),
+            SurvivalVideoStatus::SingleWebcam(_) => Some("1 вебка"),
+            SurvivalVideoStatus::SuspendedForVoice => Some("Видео на паузе ради голоса"),
+            SurvivalVideoStatus::Inactive => None,
+        };
+        if let Some(status_text) = status_label {
+            let sx = (badge_rect.right() + 8.0).round();
+            let sw = (vw - sx - 14.0).max(60.0);
+            draw_left_text(
+                args.list,
+                args.text,
+                Rect::new(sx, strip_y, sw, 22.0),
+                status_text,
+                TextStyle::sans(12.0, palette::TEXT_SECONDARY),
+                s,
+            );
+            self.layout.survival_video_status_label = Some(status_text.to_owned());
+        }
+
+        (strip_y + 24.0).round()
     }
 
     fn render_live_card(
@@ -727,6 +847,51 @@ impl MobileCallScreen {
             rect,
             CallHitAction::EnterLiveFullscreen(sharer_id),
         ));
+
+        if args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
+            let btn_w = 104.0;
+            let btn_h = 28.0;
+            let audio_btn = snap_rect(
+                Rect::new(
+                    (rect.right() - btn_w - 10.0).max(rect.x + 10.0),
+                    (rect.bottom() - btn_h - 10.0).max(rect.y + 42.0),
+                    btn_w,
+                    btn_h,
+                ),
+                s,
+            );
+            let bg = if args.snapshot.screen_audio_override {
+                palette::ACCENT
+            } else {
+                palette::CODE_BG.with_alpha(0.86)
+            };
+            args.list.rounded_rect(audio_btn, [14.0; 4], bg);
+            args.list.rounded_rect_border(
+                audio_btn,
+                [14.0; 4],
+                1.0,
+                if args.snapshot.screen_audio_override {
+                    palette::ACCENT_FOCUS
+                } else {
+                    palette::BORDER
+                },
+            );
+            draw_centered_text(
+                args.list,
+                args.text,
+                audio_btn,
+                "Звук демки",
+                11.5,
+                palette::TEXT,
+                s,
+            );
+            self.layout.screen_audio_toggle_rect = Some(audio_btn);
+            self.hits.push((
+                NODE_CALL_SCREEN_AUDIO,
+                audio_btn,
+                CallHitAction::ToggleScreenShareAudio,
+            ));
+        }
     }
 
     fn render_participant_grid(
