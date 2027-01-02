@@ -1292,9 +1292,8 @@ pub(crate) fn call_panel_top_cursor(
     cursor
 }
 
-/// Returns `Some(cursor)` when `pointer` lies over a floating call overlay
-/// (incoming DM call card, participant context menu, volume popover, or screen menu).
-pub(crate) fn call_panel_overlay_cursor(
+/// Returns `Some(cursor)` when `pointer` lies over the floating incoming DM call card.
+pub(crate) fn call_panel_incoming_cursor(
     panel: &CallPanelState,
     snapshot: &AppStateSnapshot,
     pointer: Option<(f32, f32)>,
@@ -1318,6 +1317,20 @@ pub(crate) fn call_panel_overlay_cursor(
         apply_pointer_cursor(incoming.decline_rect, pointer, false, &mut cursor);
         return Some(cursor);
     }
+    None
+}
+
+/// Returns `Some(cursor)` when `pointer` lies over a floating call overlay
+/// (incoming DM call card, participant context menu, volume popover, or screen menu).
+pub(crate) fn call_panel_overlay_cursor(
+    panel: &CallPanelState,
+    snapshot: &AppStateSnapshot,
+    pointer: Option<(f32, f32)>,
+) -> Option<UiCursor> {
+    if let Some(cursor) = call_panel_incoming_cursor(panel, snapshot, pointer) {
+        return Some(cursor);
+    }
+    let (x, y) = pointer?;
     let call_layout = panel.call_layout();
     if snapshot.active_call.is_some() {
         if panel.context_menu.is_some()

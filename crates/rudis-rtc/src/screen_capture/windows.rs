@@ -142,7 +142,7 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
-    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
         IsWindow, IsWindowVisible,
@@ -505,11 +505,28 @@ mod imp {
         matches!(err, WasapiError::Windows(e) if e.code().0 == 0x8889_0004_u32 as i32)
     }
 
-    fn init_com_mta() -> Result<(), String> {
+    #[must_use]
+    struct CoUninitializeGuard {
+        should_uninit: bool,
+    }
+
+    impl Drop for CoUninitializeGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Paired with a successful `CoInitializeEx` (`S_OK` or `S_FALSE`) on this
+                // thread; bound before any COM objects so they drop before `CoUninitialize`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn init_com_mta() -> Result<CoUninitializeGuard, String> {
         // SAFETY: Initializes COM in multithreaded apartment mode on the dedicated audio thread.
         let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
         match hr {
-            S_OK | S_FALSE => Ok(()),
+            S_OK | S_FALSE => Ok(CoUninitializeGuard {
+                should_uninit: true,
+            }),
             RPC_E_CHANGED_MODE => Err("COM apartment already initialized in STA mode".to_string()),
             other => Err(format!("HRESULT 0x{:08X}", other as u32)),
         }
@@ -596,13 +613,16 @@ mod imp {
                 .spawn(move || {
                     // Dropping `_done_tx` on any return or panic unblocks `stop()`'s watchdog.
                     let _done_tx = done_tx;
-                    if let Err(err) = init_com_mta() {
-                        if let Ok(mut g) = unavail.lock() {
-                            *g = Some(format!("WASAPI MTA init failed: {err}"));
+                    let _com_guard = match init_com_mta() {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            if let Ok(mut g) = unavail.lock() {
+                                *g = Some(format!("WASAPI MTA init failed: {err}"));
+                            }
+                            let _ = ready_tx.send(());
+                            return;
                         }
-                        let _ = ready_tx.send(());
-                        return;
-                    }
+                    };
 
                     // Explicit 48 kHz stereo S16 WaveFormat with AUTOCONVERTPCM | SRC_DEFAULT_QUALITY.
                     // Never call `get_mixformat()` or `get_buffer_size()` on process loopback clients!

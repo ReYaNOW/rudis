@@ -45,6 +45,9 @@ const MAX_AVATAR_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROBE_DOWNLOAD_BYTES: usize = 256 * 1024;
 const MAX_RESUMABLE_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_UPLOAD_CONFLICT_RESYNCS: usize = 5;
+const MAX_UPLOAD_CHUNK_RETRIES: usize = 3;
+const MAX_UPLOAD_TOTAL_RETRIES: usize = 8;
+const UPLOAD_CHUNK_RETRY_BACKOFFS_MS: [u64; MAX_UPLOAD_CHUNK_RETRIES] = [250, 750, 1500];
 const MAX_PICKER_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -1110,7 +1113,7 @@ impl HttpClient {
             sha256_expected: spec.sha256_expected.map(ToOwned::to_owned),
         };
         let init_resp: ResumableUploadInitResponse = self
-            .send_authed_json(Method::POST, init_url, Some(&init_req))
+            .send_authed_json(Method::POST, init_url.clone(), Some(&init_req))
             .await?;
 
         if init_resp.status == ResumableUploadStatus::Completed
@@ -1120,7 +1123,7 @@ impl HttpClient {
             return Ok(attachment);
         }
 
-        let upload_id = init_resp.upload_id;
+        let mut upload_id = init_resp.upload_id;
         let server_chunk_size = usize::try_from(init_resp.chunk_size)
             .unwrap_or(MAX_RESUMABLE_CHUNK_BYTES)
             .max(1);
@@ -1145,8 +1148,10 @@ impl HttpClient {
 
         on_progress(offset as u64, total_bytes_u64);
 
-        let upload_seg = upload_id.to_string();
+        let mut upload_seg = upload_id.to_string();
         let mut conflict_resyncs = 0usize;
+        let mut consecutive_retries = 0usize;
+        let mut total_retries = 0usize;
 
         while offset < data.len() {
             let end = offset.saturating_add(effective_chunk_size).min(data.len());
@@ -1163,64 +1168,155 @@ impl HttpClient {
                     .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                     .body(chunk.clone())
             });
-            let mut resp = tokio::time::timeout(self.stall_timeout, send_fut)
-                .await
-                .map_err(|_| {
-                    HttpError::Transport(format!(
-                        "upload chunk stalled after {}s",
-                        self.stall_timeout.as_secs()
-                    ))
-                })??;
-
-            let status = resp.status();
-            if status.is_success() {
-                let parsed: ResumableUploadChunkResponse = parse_json_response(resp).await?;
-                let next_offset = usize::try_from(parsed.received_bytes).map_err(|_| {
-                    HttpError::Transport(format!(
-                        "invalid received_bytes in chunk response: {}",
-                        parsed.received_bytes
-                    ))
-                })?;
-                if next_offset <= offset || next_offset > data.len() {
-                    return Err(HttpError::Transport(format!(
-                        "server returned out-of-range received_bytes {next_offset} (prev {offset}, total {})",
-                        data.len()
-                    )));
-                }
-                offset = next_offset;
-                on_progress(offset as u64, total_bytes_u64);
-                continue;
-            }
-
-            if status == StatusCode::CONFLICT {
-                let err_bytes = read_error_body_capped(&mut resp, self.stall_timeout).await?;
-                if let Ok(conflict) = serde_json::from_slice::<ResumableUploadConflict>(&err_bytes)
-                {
-                    let server_offset = usize::try_from(conflict.received_bytes).ok();
-                    if let Some(valid_offset) = server_offset
-                        && valid_offset <= data.len()
-                        && conflict_resyncs < MAX_UPLOAD_CONFLICT_RESYNCS
-                    {
-                        conflict_resyncs += 1;
-                        offset = valid_offset;
-                        on_progress(offset as u64, total_bytes_u64);
-                        continue;
+            let chunk_err = match tokio::time::timeout(self.stall_timeout, send_fut).await {
+                Ok(Ok(mut resp)) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        match parse_json_response::<ResumableUploadChunkResponse>(resp).await {
+                            Ok(parsed) => {
+                                let next_offset =
+                                    usize::try_from(parsed.received_bytes).map_err(|_| {
+                                        HttpError::Transport(format!(
+                                            "invalid received_bytes in chunk response: {}",
+                                            parsed.received_bytes
+                                        ))
+                                    })?;
+                                if next_offset <= offset || next_offset > data.len() {
+                                    return Err(HttpError::Transport(format!(
+                                        "server returned out-of-range received_bytes {next_offset} (prev {offset}, total {})",
+                                        data.len()
+                                    )));
+                                }
+                                offset = next_offset;
+                                consecutive_retries = 0;
+                                on_progress(offset as u64, total_bytes_u64);
+                                continue;
+                            }
+                            Err(err) => err,
+                        }
+                    } else if status == StatusCode::CONFLICT {
+                        match read_error_body_capped(&mut resp, self.stall_timeout).await {
+                            Ok(err_bytes) => {
+                                if let Ok(conflict) =
+                                    serde_json::from_slice::<ResumableUploadConflict>(&err_bytes)
+                                    && let Ok(valid_offset) =
+                                        usize::try_from(conflict.received_bytes)
+                                    && valid_offset <= data.len()
+                                    && conflict_resyncs < MAX_UPLOAD_CONFLICT_RESYNCS
+                                {
+                                    conflict_resyncs += 1;
+                                    if valid_offset > offset {
+                                        consecutive_retries = 0;
+                                    }
+                                    offset = valid_offset;
+                                    on_progress(offset as u64, total_bytes_u64);
+                                    continue;
+                                }
+                                return Err(decode_error_body(status, &err_bytes));
+                            }
+                            Err(err) => err,
+                        }
+                    } else {
+                        match read_error_body_capped(&mut resp, self.stall_timeout).await {
+                            Ok(err_bytes) => {
+                                let err = decode_error_body(status, &err_bytes);
+                                if !is_retryable_upload_chunk_error(&err) {
+                                    if status.is_client_error()
+                                        && status != StatusCode::GONE
+                                        && status != StatusCode::NOT_FOUND
+                                        && status != StatusCode::TOO_MANY_REQUESTS
+                                        && status != StatusCode::REQUEST_TIMEOUT
+                                    {
+                                        let _ = self.abort_resumable_upload(upload_id).await;
+                                    }
+                                    return Err(err);
+                                }
+                                err
+                            }
+                            Err(err) => err,
+                        }
                     }
                 }
-                return Err(decode_error_body(status, &err_bytes));
+                Ok(Err(err)) => err,
+                Err(_) => HttpError::Transport(format!(
+                    "upload chunk stalled after {}s",
+                    self.stall_timeout.as_secs()
+                )),
+            };
+
+            if !is_retryable_upload_chunk_error(&chunk_err)
+                || consecutive_retries >= MAX_UPLOAD_CHUNK_RETRIES
+                || total_retries >= MAX_UPLOAD_TOTAL_RETRIES
+            {
+                return Err(chunk_err);
             }
 
-            let err_bytes = read_error_body_capped(&mut resp, self.stall_timeout).await?;
-            let err = decode_error_body(status, &err_bytes);
-            if status.is_client_error()
-                && status != StatusCode::GONE
-                && status != StatusCode::NOT_FOUND
-                && status != StatusCode::TOO_MANY_REQUESTS
-                && status != StatusCode::REQUEST_TIMEOUT
+            let backoff_ms = UPLOAD_CHUNK_RETRY_BACKOFFS_MS
+                .get(consecutive_retries)
+                .copied()
+                .unwrap_or(1500);
+            consecutive_retries += 1;
+            total_retries += 1;
+            tracing::warn!(
+                %upload_id,
+                offset,
+                attempt = consecutive_retries,
+                backoff_ms,
+                error = %chunk_err,
+                "resumable upload chunk failed transiently; backing off and resyncing offset"
+            );
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+
+            match self
+                .send_authed_json::<_, ResumableUploadInitResponse>(
+                    Method::POST,
+                    init_url.clone(),
+                    Some(&init_req),
+                )
+                .await
             {
-                let _ = self.abort_resumable_upload(upload_id).await;
+                Ok(resumed) => {
+                    if resumed.status == ResumableUploadStatus::Completed
+                        && let Some(attachment) = resumed.attachment
+                    {
+                        on_progress(total_bytes_u64, total_bytes_u64);
+                        return Ok(attachment);
+                    }
+                    let server_offset = usize::try_from(resumed.received_bytes).map_err(|_| {
+                        HttpError::Transport(format!(
+                            "invalid negative received_bytes from upload resume init: {}",
+                            resumed.received_bytes
+                        ))
+                    })?;
+                    if server_offset > data.len() {
+                        let _ = self.abort_resumable_upload(resumed.upload_id).await;
+                        return Err(HttpError::Transport(format!(
+                            "server received_bytes {server_offset} exceeds local payload length {}",
+                            data.len()
+                        )));
+                    }
+                    if resumed.upload_id != upload_id {
+                        upload_id = resumed.upload_id;
+                        upload_seg = upload_id.to_string();
+                    }
+                    if server_offset > offset {
+                        consecutive_retries = 0;
+                    }
+                    offset = server_offset;
+                    on_progress(offset as u64, total_bytes_u64);
+                }
+                Err(resync_err) if !is_retryable_upload_chunk_error(&resync_err) => {
+                    return Err(resync_err);
+                }
+                Err(resync_err) => {
+                    tracing::warn!(
+                        %upload_id,
+                        offset,
+                        error = %resync_err,
+                        "resumable upload offset resync failed transiently; retrying chunk at last known offset"
+                    );
+                }
             }
-            return Err(err);
         }
 
         let complete_url = self.endpoint(&["api", "v1", "uploads", &upload_seg, "complete"])?;
@@ -2180,6 +2276,19 @@ fn decode_error_body(status: StatusCode, bytes: &[u8]) -> HttpError {
     }
 }
 
+fn is_retryable_upload_chunk_error(err: &HttpError) -> bool {
+    match err {
+        HttpError::Transport(_) => true,
+        HttpError::Api { status, .. } | HttpError::HttpStatus { status, .. } => {
+            *status >= 500 || *status == 408 || *status == 429
+        }
+        HttpError::InvalidUrl(_)
+        | HttpError::InvalidJson { .. }
+        | HttpError::NoSession
+        | HttpError::Validation(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2931,18 +3040,12 @@ mod tests {
             chunk_size: 16,
         };
 
-        // Attempt 1: hits transient 503 after first 16 bytes
-        let first_err = client
-            .upload_attachment_resumable(&spec, &payload, |_, _| {})
-            .await
-            .expect_err("first attempt must fail on simulated 503 drop");
-        assert_eq!(first_err.status(), Some(503));
-
-        // Attempt 2: resumes from 16, hits 409 with received_bytes=32, resyncs to 32, completes 48.
+        // Single call recovers automatically from transient 503 drop on chunk 2 (offset 16),
+        // resyncs via init, handles 409 Conflict with received_bytes=32, and completes 48 bytes.
         let dto = client
             .upload_attachment_resumable(&spec, &payload, |_, _| {})
             .await
-            .expect("second attempt must resume, handle 409 offset, and complete");
+            .expect("resumable upload must retry transient 503, handle 409 offset, and complete");
         assert_eq!(dto.id, att_id);
         assert_eq!(dto.size_bytes, 48);
         assert_eq!(state.lock().await.buf, payload);

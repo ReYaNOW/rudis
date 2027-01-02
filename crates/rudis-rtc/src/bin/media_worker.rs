@@ -423,6 +423,7 @@ fn main() {
     let _ = logging::init_worker_logging();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
     {
@@ -435,7 +436,12 @@ fn main() {
         }
     };
 
-    runtime.block_on(run_worker());
+    if let Err(err) = runtime.block_on(async { tokio::spawn(run_worker()).await }) {
+        emit_event(&WorkerEvent::Error {
+            message: format!("media worker task failed: {err}"),
+        });
+        std::process::exit(1);
+    }
 }
 
 async fn run_worker() {
@@ -505,7 +511,7 @@ async fn run_worker() {
                             effective_mode,
                             probe_pending,
                         };
-                        match start_call(cfg).await {
+                        match Box::pin(start_call(cfg)).await {
                             Ok((call, rx)) => {
                                 emit_event(&WorkerEvent::Connected);
                                 if let Some(room) = call.room.as_deref() {
@@ -533,14 +539,14 @@ async fn run_worker() {
                     }
                     Some(other) => {
                         if let Some(call) = active_call.as_mut() {
-                            handle_runtime_command(
+                            Box::pin(handle_runtime_command(
                                 call,
                                 &mut room_events,
                                 &switch_tx,
                                 &screen_start_tx,
                                 &screen_update_tx,
                                 other,
-                            )
+                            ))
                             .await;
                         }
                     }
@@ -630,7 +636,7 @@ async fn run_worker() {
                     continue;
                 };
                 if let Some(call) = active_call.as_mut() {
-                    let disconnected_reason = handle_room_event(call, event).await;
+                    let disconnected_reason = Box::pin(handle_room_event(call, event)).await;
                     if let Some(reason) = disconnected_reason {
                         room_events = None;
                         call.teardown_room_streams(Some("Соединение прервано")).await;

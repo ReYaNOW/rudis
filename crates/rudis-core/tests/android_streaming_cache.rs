@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -24,8 +25,9 @@ use rudis_media::DecodedRgba;
 use rudis_proto::{
     ApiError, AttachmentDto, AttachmentKind, AttachmentUploadMode, AuthResponse, AuthTokensDto,
     CallDto, CallKind, CallParticipantDto, CallParticipantState, CallStatus, ChatDto, ChatKind,
-    ChatMemberDto, ChatMemberRole, ErrorCode, ServerInfoDto, StartCallRequest, StartCallResponse,
-    TelemetryBatchRequest, TelemetryBatchResponse, UserDto, UserKind, WsTicketResponse,
+    ChatMemberDto, ChatMemberRole, ChatSyncSummary, ClientWsFrame, ErrorCode, ServerInfoDto,
+    ServerWsFrame, StartCallRequest, StartCallResponse, TelemetryBatchRequest,
+    TelemetryBatchResponse, UserDto, UserKind, WsTicketResponse,
 };
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -328,6 +330,14 @@ async fn spawn_harness(state: HarnessState) -> String {
             }),
         )
         .route(
+            "/api/v1/ws",
+            get(
+                |ws: WebSocketUpgrade, State(st): State<HarnessState>| async move {
+                    ws.on_upgrade(move |socket| handle_ws(socket, st))
+                },
+            ),
+        )
+        .route(
             "/api/v1/chats/{chat_id}/attachments",
             post(
                 |State(st): State<HarnessState>,
@@ -517,6 +527,39 @@ async fn spawn_harness(state: HarnessState) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+async fn handle_ws(mut socket: WebSocket, st: HarnessState) {
+    if let Some(Ok(AxumWsMessage::Text(text))) = socket.recv().await
+        && let Ok(ClientWsFrame::Hello { .. }) = serde_json::from_str(&text)
+    {
+        let ack = ServerWsFrame::HelloAck {
+            chats: vec![ChatSyncSummary {
+                chat_id: st.chat_id,
+                last_msg_seq: 0,
+                last_event_seq: 0,
+                unread_count: 0,
+                resync_required: false,
+            }],
+            online_user_ids: vec![st.user_id, st.peer_id],
+            active_calls: Vec::new(),
+            negotiated_capabilities: Vec::new(),
+        };
+        if let Ok(payload) = serde_json::to_string(&ack)
+            && socket
+                .send(AxumWsMessage::Text(payload.into()))
+                .await
+                .is_err()
+        {
+            return;
+        }
+    }
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        if matches!(msg, AxumWsMessage::Close(_)) {
+            break;
+        }
+    }
 }
 
 async fn wait_snapshot<F>(rt: &CoreRuntime, timeout: Duration, mut pred: F) -> Arc<AppStateSnapshot>

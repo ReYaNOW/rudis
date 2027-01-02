@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rudis_core::ui_contract::{
-    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand, WsConnectionState,
+    AppStateSnapshot, AttachmentLoadState, ChatSummaryView, CoreCommand, OutboxItemView,
+    OutboxStatus, WsConnectionState,
 };
 use rudis_draw::{Color, DrawList, Rect, TextureId, palette};
 use rudis_media::{DecodedRgba, decode_thumbhash_premul};
@@ -150,6 +151,7 @@ pub struct ChatFeedLayout {
     pub image_hits: Vec<(Uuid, Rect)>,
     pub gif_star_hits: Vec<GifAttachmentStarHit>,
     pub file_hits: Vec<(Uuid, String, Rect)>,
+    pub outbox_retry_hits: Vec<(Uuid, Rect)>,
     pub own_avatar_hits: Vec<Rect>,
     pub reply_hits: Vec<ReplyHeaderHit>,
     pub hover_actions: Vec<HoverActionHit>,
@@ -284,8 +286,8 @@ pub struct ChatFeedState {
     last_ws_state: Option<WsConnectionState>,
     last_scale: f32,
     requested_preview_urls: HashSet<String>,
-    in_flight_uploads: usize,
-    last_seen_pending_uploads: usize,
+    in_flight_uploads: HashMap<Uuid, usize>,
+    last_seen_pending_uploads: HashMap<Uuid, usize>,
     last_status_banner: Option<String>,
     last_status_banner_seq: u64,
     dismissed_status_banner_seq: Option<u64>,
@@ -360,8 +362,8 @@ impl ChatFeedState {
             last_ws_state: None,
             last_scale: 1.0,
             requested_preview_urls: HashSet::new(),
-            in_flight_uploads: 0,
-            last_seen_pending_uploads: 0,
+            in_flight_uploads: HashMap::new(),
+            last_seen_pending_uploads: HashMap::new(),
             last_status_banner: None,
             last_status_banner_seq: 0,
             dismissed_status_banner_seq: None,
@@ -708,14 +710,48 @@ impl ChatFeedState {
         cmds
     }
 
+    fn in_flight_uploads_for(&self, chat_id: Uuid) -> usize {
+        self.in_flight_uploads.get(&chat_id).copied().unwrap_or(0)
+    }
+
     pub fn sync_from_snapshot(&mut self, snapshot: &AppStateSnapshot) {
-        let pending_len = snapshot.selected_chat_id.map_or(0, |chat_id| {
-            snapshot
-                .pending_uploads
-                .iter()
-                .filter(|a| a.chat_id == chat_id)
-                .count()
-        });
+        let mut pending_counts: HashMap<Uuid, usize> = HashMap::new();
+        for att in &snapshot.pending_uploads {
+            *pending_counts.entry(att.chat_id).or_insert(0) += 1;
+        }
+        let error_arrived = snapshot.status_banner.is_some()
+            && (snapshot.status_banner != self.last_status_banner
+                || snapshot.status_banner_seq != self.last_status_banner_seq);
+        if error_arrived {
+            self.in_flight_uploads.clear();
+        } else {
+            let tracked_chats: HashSet<Uuid> = self
+                .in_flight_uploads
+                .keys()
+                .chain(self.last_seen_pending_uploads.keys())
+                .chain(pending_counts.keys())
+                .copied()
+                .collect();
+            for cid in tracked_chats {
+                let cur = pending_counts.get(&cid).copied().unwrap_or(0);
+                let prev = self
+                    .last_seen_pending_uploads
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(0);
+                if cur == 0 && prev > 0 {
+                    self.in_flight_uploads.remove(&cid);
+                } else if cur > prev {
+                    let delta = cur - prev;
+                    if let Some(count) = self.in_flight_uploads.get_mut(&cid) {
+                        *count = count.saturating_sub(delta);
+                        if *count == 0 {
+                            self.in_flight_uploads.remove(&cid);
+                        }
+                    }
+                }
+            }
+        }
         let prev_first_id = self.last_window_first_id;
         let prev_last_id = self.last_window_last_id;
         let chat_changed = self.last_chat_id != snapshot.selected_chat_id;
@@ -725,7 +761,6 @@ impl ChatFeedState {
                 .is_some_and(|prev| prev != WsConnectionState::Connected);
         self.last_ws_state = Some(snapshot.ws_state);
         if chat_changed {
-            self.in_flight_uploads = 0;
             self.last_chat_id = snapshot.selected_chat_id;
             self.last_load_older_seq = None;
             self.last_load_newer_seq = None;
@@ -786,18 +821,9 @@ impl ChatFeedState {
                 self.pending_scroll_to_bottom = true;
             }
         } else {
-            let error_arrived = snapshot.status_banner.is_some()
-                && (snapshot.status_banner != self.last_status_banner
-                    || snapshot.status_banner_seq != self.last_status_banner_seq);
             if error_arrived {
                 self.pending_reply_jump = None;
                 self.jump_to_latest_in_flight = false;
-            }
-            if error_arrived || (pending_len == 0 && self.last_seen_pending_uploads > 0) {
-                self.in_flight_uploads = 0;
-            } else if pending_len > self.last_seen_pending_uploads {
-                let delta = pending_len - self.last_seen_pending_uploads;
-                self.in_flight_uploads = self.in_flight_uploads.saturating_sub(delta);
             }
             self.prune_evicted_decoded_textures(snapshot);
             if ws_reconnected {
@@ -866,7 +892,7 @@ impl ChatFeedState {
         }
         self.last_window_first_id = snapshot.messages.first().map(|m| m.id);
         self.last_window_last_id = snapshot.messages.last().map(|m| m.id);
-        self.last_seen_pending_uploads = pending_len;
+        self.last_seen_pending_uploads = pending_counts;
         if snapshot.status_banner != self.last_status_banner
             || snapshot.status_banner_seq != self.last_status_banner_seq
         {
@@ -999,8 +1025,8 @@ impl ChatFeedState {
         self.last_window_first_id = None;
         self.last_window_last_id = None;
         self.pending_prepend_anchor = None;
-        self.in_flight_uploads = 0;
-        self.last_seen_pending_uploads = 0;
+        self.in_flight_uploads.clear();
+        self.last_seen_pending_uploads.clear();
         self.last_status_banner = None;
         self.last_status_banner_seq = 0;
         self.dismissed_status_banner_seq = None;
@@ -1441,14 +1467,16 @@ impl ChatFeedState {
                 .iter()
                 .filter(|a| a.chat_id == chat_id)
                 .count();
-            if pending_count.saturating_add(self.in_flight_uploads) >= MAX_ATTACHMENTS_PER_MSG {
+            let in_flight = self.in_flight_uploads_for(chat_id);
+            if pending_count.saturating_add(in_flight) >= MAX_ATTACHMENTS_PER_MSG {
                 self.local_error = Some(format!(
                     "Можно прикрепить не более {MAX_ATTACHMENTS_PER_MSG} файлов к одному сообщению"
                 ));
                 return (actions, outcome);
             }
             self.local_error = None;
-            self.in_flight_uploads = self.in_flight_uploads.saturating_add(1);
+            self.in_flight_uploads
+                .insert(chat_id, in_flight.saturating_add(1));
             actions.push(UiAction::Core(CoreCommand::UploadAttachment {
                 chat_id,
                 filename: filename.clone(),
@@ -2093,6 +2121,16 @@ impl ChatFeedState {
                             return (actions, outcome);
                         }
                     }
+
+                    // Outbox retry buttons.
+                    for (client_msg_id, r) in &self.layout.outbox_retry_hits {
+                        if rect_contains(*r, *x_dp, *y_dp) {
+                            actions.push(UiAction::Core(CoreCommand::RetryOutbox {
+                                client_msg_id: *client_msg_id,
+                            }));
+                            return (actions, outcome);
+                        }
+                    }
                 }
 
                 // Banner close (local error / status banner / reply / edit).
@@ -2337,7 +2375,7 @@ impl ChatFeedState {
         if body.is_empty() && att_ids.is_empty() {
             return;
         }
-        self.in_flight_uploads = 0;
+        self.in_flight_uploads.remove(&chat_id);
         actions.push(UiAction::Core(CoreCommand::SendMessage {
             chat_id,
             body,
@@ -2432,11 +2470,13 @@ impl ChatFeedState {
             area,
         );
 
+        let in_flight_uploads = self.in_flight_uploads_for(chat_id);
         let status_banner = self.active_status_banner(snapshot);
         let has_banner = self.local_error.is_some()
             || status_banner.is_some()
             || self.reply_to.is_some()
             || self.editing_message_id.is_some()
+            || in_flight_uploads > 0
             || snapshot
                 .pending_uploads
                 .iter()
@@ -2499,6 +2539,7 @@ impl ChatFeedState {
                 emoji_picker_open: self.emoji_picker == Some(EmojiPickerTarget::Composer)
                     && self.picker.active_tab == PickerTab::Emojis,
                 hovered_btn: self.hovered_btn,
+                in_flight_uploads,
             },
             render_ctx.list,
             render_ctx.ts,
@@ -2642,7 +2683,17 @@ impl ChatFeedState {
         vp: Rect,
     ) {
         let s = safe_scale(render_ctx.list.scale());
-        if snapshot.messages.is_empty() && snapshot.outbox.is_empty() {
+        let outbox_items: Vec<&OutboxItemView> = snapshot
+            .selected_chat_id
+            .map(|cid| {
+                snapshot
+                    .outbox
+                    .iter()
+                    .filter(|o| o.chat_id == cid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if snapshot.messages.is_empty() && outbox_items.is_empty() {
             let mut ep = Paragraph::new(Wrap::Words);
             ep.push(
                 "В этом чате пока нет сообщений. Напишите первое сообщение ниже.",
@@ -2703,6 +2754,17 @@ impl ChatFeedState {
             total_h += h;
         }
         self.y_offsets.push(total_h);
+        let mut outbox_offsets: Vec<f32> = Vec::with_capacity(outbox_items.len());
+        let mut outbox_est_heights: Vec<f32> = Vec::with_capacity(outbox_items.len());
+        for (i, item) in outbox_items.iter().enumerate() {
+            if !snapshot.messages.is_empty() || i > 0 {
+                total_h += MESSAGE_GAP_NEW_GROUP_DP;
+            }
+            outbox_offsets.push(total_h);
+            let est_h = estimate_outbox_item_height(item, vp.w, s);
+            outbox_est_heights.push(est_h);
+            total_h += est_h;
+        }
         total_h += 20.0;
 
         let prev_max_scroll = self.scroll.max_scroll_dp();
@@ -2869,6 +2931,26 @@ impl ChatFeedState {
         if let (Some(chat_id), Some(last_idx)) = (snapshot.selected_chat_id, last_rendered_idx) {
             self.enqueue_visible_image_previews(snapshot, chat_id, Some(first_idx..=last_idx));
         }
+        let mut outbox_height_delta = 0.0f32;
+        for (idx, item) in outbox_items.iter().enumerate() {
+            let item_y = outbox_offsets[idx] + height_delta + outbox_height_delta;
+            let est_h = outbox_est_heights[idx];
+            if item_y > vis_bot {
+                break;
+            }
+            if item_y + est_h < vis_top {
+                continue;
+            }
+            let draw_y = snap_dp(vp.y + item_y - scroll_off, s);
+            let measured_h = self.render_outbox_item(
+                render_ctx,
+                snapshot,
+                item,
+                Rect::new(vp.x + 16.0, draw_y, (vp.w - 32.0).max(120.0), 0.0),
+            );
+            outbox_height_delta += measured_h - est_h;
+        }
+        height_delta += outbox_height_delta;
         let compensate_above = !self.stick_to_bottom
             && !self.scroll.is_animating()
             && above_viewport_delta.abs() > 0.01;
@@ -2899,7 +2981,7 @@ impl ChatFeedState {
 
         self.scroll.draw_scrollbar(render_ctx.list, vp, s);
 
-        let show_scroll_down = !snapshot.messages.is_empty()
+        let show_scroll_down = (!snapshot.messages.is_empty() || !outbox_items.is_empty())
             && (snapshot.has_newer_messages
                 || (self.scroll.max_scroll_dp() - self.scroll.offset_dp(s)) > 64.0);
         if show_scroll_down {
@@ -2950,6 +3032,115 @@ impl ChatFeedState {
         }
 
         render_ctx.list.pop_clip();
+    }
+
+    fn render_outbox_item(
+        &mut self,
+        render_ctx: &mut RenderCtx<'_>,
+        snapshot: &AppStateSnapshot,
+        item: &OutboxItemView,
+        origin: Rect,
+    ) -> f32 {
+        let list = &mut *render_ctx.list;
+        let ts = &mut *render_ctx.ts;
+        let avatars = &mut *render_ctx.avatars;
+        let s = safe_scale(list.scale());
+        let av_size = 38.0;
+        let av_gap = 14.0;
+        let content_x = snap_dp(origin.x + av_size + av_gap, s);
+        let content_w = (origin.w - av_size - av_gap).max(80.0);
+        let mut cy = snap_dp(origin.y + 4.0, s);
+
+        let sender_id = snapshot.me.as_ref().map_or_else(Uuid::nil, |m| m.id);
+        let sender_name = snapshot
+            .me
+            .as_ref()
+            .map_or("Вы", |m| m.display_name.as_str());
+        let av_rect = snap_rect(Rect::new(origin.x, cy, av_size, av_size), s);
+        let av_hash = resolve_user_avatar_hash(snapshot, Some(item.chat_id), sender_id);
+        draw_user_avatar(
+            list,
+            ts,
+            avatars,
+            snapshot,
+            UserAvatarSpec {
+                rect: av_rect,
+                display_name: sender_name,
+                user_id: sender_id,
+                avatar_hash: av_hash,
+                is_group: false,
+                scale: s,
+            },
+        );
+
+        let (status_label, status_color) = match &item.status {
+            OutboxStatus::Sending => ("В очереди", palette::TEXT_MUTED),
+            OutboxStatus::Failed { .. } => ("Ошибка отправки", palette::ERROR),
+        };
+        let mut header_p = Paragraph::new(Wrap::Words);
+        header_p.push(sender_name, TextStyle::sans_bold(15.0, palette::TEXT));
+        header_p.push("  ", TextStyle::sans(12.0, palette::TEXT_MUTED));
+        header_p.push(
+            &format_short_time(item.created_at),
+            TextStyle::sans(12.0, palette::TEXT_MUTED).tnum(),
+        );
+        header_p.push("  •  ", TextStyle::sans(12.0, palette::TEXT_MUTED));
+        header_p.push(status_label, TextStyle::sans_bold(12.0, status_color));
+        header_p.layout(ts, content_w, s);
+        ts.draw_paragraph(list, &header_p, content_x, cy);
+        cy = snap_dp(cy + (header_p.height_px() as f32 / s).ceil() + 4.0, s);
+
+        let body_text = if !item.body.trim().is_empty() {
+            item.body.clone()
+        } else if !item.attachment_ids.is_empty() {
+            format!("Вложений: {}", item.attachment_ids.len())
+        } else {
+            String::new()
+        };
+        if !body_text.is_empty() {
+            let mut body_p = Paragraph::new(Wrap::Words);
+            body_p.push(&body_text, TextStyle::sans(14.5, palette::TEXT_SECONDARY));
+            body_p.layout(ts, content_w, s);
+            ts.draw_paragraph(list, &body_p, content_x, cy);
+            cy = snap_dp(cy + (body_p.height_px() as f32 / s).ceil() + 4.0, s);
+        }
+
+        if let OutboxStatus::Failed { error, .. } = &item.status {
+            let err_trimmed = error.trim();
+            if !err_trimmed.is_empty() {
+                let mut err_p = Paragraph::new(Wrap::Words);
+                err_p.push(err_trimmed, TextStyle::sans(12.0, palette::ERROR));
+                err_p.layout(ts, content_w, s);
+                ts.draw_paragraph(list, &err_p, content_x, cy);
+                cy = snap_dp(cy + (err_p.height_px() as f32 / s).ceil() + 6.0, s);
+            }
+            let btn_w = 96.0;
+            let btn_h = 26.0;
+            let btn_r = snap_rect(Rect::new(content_x, cy, btn_w, btn_h), s);
+            let hovered = self
+                .pointer_pos
+                .is_some_and(|(x, y)| rect_contains(btn_r, x, y));
+            let (fill, border) = if hovered {
+                (Color::hex(0x3B3E4D), palette::ACCENT_FOCUS)
+            } else {
+                (palette::SURFACE, palette::BORDER)
+            };
+            draw_card_with_fill(list, btn_r, 6.0, fill, border, s);
+            let mut rp = Paragraph::new(Wrap::Words);
+            rp.push("Повторить", TextStyle::sans_bold(12.0, palette::TEXT));
+            rp.layout(ts, btn_r.w - 12.0, s);
+            let tw = rp.max_line_width_px() / s;
+            let th = rp.height_px() as f32 / s;
+            let tx = round_px(btn_r.x + (btn_r.w - tw) * 0.5, s) / s;
+            let ty = round_px(btn_r.y + (btn_r.h - th) * 0.5, s) / s;
+            ts.draw_paragraph(list, &rp, tx, ty);
+            self.layout
+                .outbox_retry_hits
+                .push((item.client_msg_id, btn_r));
+            cy = snap_dp(cy + btn_h + 6.0, s);
+        }
+
+        snap_dp((cy - origin.y + 4.0).max(av_size + 8.0), s)
     }
 
     fn render_single_message(
@@ -3798,6 +3989,28 @@ fn estimate_message_height_with_preview(
     }
 }
 
+fn estimate_outbox_item_height(item: &OutboxItemView, viewport_w: f32, s: f32) -> f32 {
+    let content_w = (viewport_w - 32.0 - 38.0 - 14.0).max(80.0);
+    let chars_per_line = (content_w / 7.5).max(12.0) as usize;
+    let body_lines = if item.body.trim().is_empty() {
+        usize::from(!item.attachment_ids.is_empty())
+    } else {
+        item.body
+            .lines()
+            .map(|l| (l.chars().count() / chars_per_line).max(1))
+            .sum::<usize>()
+            .max(1)
+    };
+    let mut h = 28.0 + (body_lines as f32) * 20.0;
+    if let OutboxStatus::Failed { error, .. } = &item.status {
+        if !error.trim().is_empty() {
+            h += 22.0;
+        }
+        h += 32.0;
+    }
+    snap_dp(h.max(46.0), s)
+}
+
 fn render_file_drag_overlay(
     list: &mut DrawList,
     ts: &mut TextSystem,
@@ -4229,7 +4442,7 @@ mod tests {
             );
             assert_eq!(actions.len(), 1, "upload {i} should be accepted");
         }
-        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG);
+        assert_eq!(feed.in_flight_uploads_for(chat_id), MAX_ATTACHMENTS_PER_MSG);
 
         // 1st upload finishes: pending_uploads becomes 1, so in_flight must drop from 10 to 9.
         snapshot.pending_uploads.push(AttachmentDto {
@@ -4248,8 +4461,14 @@ mod tests {
             created_at: chrono::Utc::now(),
         });
         feed.sync_from_snapshot(&snapshot);
-        assert_eq!(feed.in_flight_uploads, MAX_ATTACHMENTS_PER_MSG - 1);
-        assert_eq!(feed.last_seen_pending_uploads, 1);
+        assert_eq!(
+            feed.in_flight_uploads_for(chat_id),
+            MAX_ATTACHMENTS_PER_MSG - 1
+        );
+        assert_eq!(
+            feed.last_seen_pending_uploads.get(&chat_id).copied(),
+            Some(1)
+        );
 
         // 11th attachment must still be rejected (1 pending + 9 in-flight == 10).
         let (actions_over, _) = feed.handle_event(
@@ -4273,7 +4492,138 @@ mod tests {
         // An upload error banner resets in_flight_uploads so the user isn't stuck.
         snapshot.status_banner = Some("Failed to upload attachment".to_string());
         feed.sync_from_snapshot(&snapshot);
-        assert_eq!(feed.in_flight_uploads, 0);
+        assert_eq!(feed.in_flight_uploads_for(chat_id), 0);
+    }
+
+    #[test]
+    fn in_flight_uploads_persists_across_chat_switch() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let mut snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_a),
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let area = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let viewport = Viewport::new(640, 480, 1.0);
+
+        feed.sync_from_snapshot(&snapshot);
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::FilePicked {
+                target_chat_id: Some(chat_a),
+                mode: FilePickMode::File,
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                bytes: vec![1, 2, 3],
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(feed.in_flight_uploads_for(chat_a), 1);
+
+        // Switch to chat_b and back to chat_a: in_flight_uploads for chat_a must survive.
+        snapshot.selected_chat_id = Some(chat_b);
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads_for(chat_b), 0);
+        assert_eq!(feed.in_flight_uploads_for(chat_a), 1);
+
+        snapshot.selected_chat_id = Some(chat_a);
+        feed.sync_from_snapshot(&snapshot);
+        assert_eq!(feed.in_flight_uploads_for(chat_a), 1);
+        let banner = crate::chat_overlays::composer_banner_info(
+            None,
+            None,
+            None,
+            None,
+            &snapshot,
+            chat_a,
+            feed.in_flight_uploads_for(chat_a),
+        );
+        let (_, text, _) = banner.expect("in-flight upload banner must remain visible");
+        assert!(text.contains("Загрузка файлов: 1"));
+    }
+
+    #[test]
+    fn outbox_renders_status_and_retry_click_emits_retry_command() {
+        let chat_id = Uuid::new_v4();
+        let sending_id = Uuid::new_v4();
+        let failed_id = Uuid::new_v4();
+        let snapshot = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            outbox: vec![
+                OutboxItemView {
+                    client_msg_id: sending_id,
+                    chat_id,
+                    body: "Отправляется...".to_string(),
+                    reply_to_id: None,
+                    attachment_ids: Vec::new(),
+                    created_at: chrono::Utc::now(),
+                    status: OutboxStatus::Sending,
+                },
+                OutboxItemView {
+                    client_msg_id: failed_id,
+                    chat_id,
+                    body: "Не доставлено".to_string(),
+                    reply_to_id: None,
+                    attachment_ids: Vec::new(),
+                    created_at: chrono::Utc::now(),
+                    status: OutboxStatus::Failed {
+                        error: "Сеть недоступна".to_string(),
+                        retryable: true,
+                    },
+                },
+            ],
+            ..AppStateSnapshot::default()
+        };
+        let mut feed = ChatFeedState::new();
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let viewport = Viewport::new(800, 600, 1.0);
+
+        feed.sync_from_snapshot(&snapshot);
+        let mut list = DrawList::new();
+        list.begin(viewport.width_px, viewport.height_px, viewport.scale, None);
+        ts.begin_frame(&mut list);
+        {
+            let mut ctx = RenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                avatars: &mut avatars,
+            };
+            feed.render(&mut ctx, &snapshot, area, viewport);
+        }
+        assert_eq!(feed.layout.outbox_retry_hits.len(), 1);
+        let (hit_id, retry_r) = feed.layout.outbox_retry_hits[0];
+        assert_eq!(hit_id, failed_id);
+
+        let (actions, _) = feed.handle_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: retry_r.x + retry_r.w * 0.5,
+                y_dp: retry_r.y + retry_r.h * 0.5,
+                modifiers: crate::Modifiers::default(),
+            },
+            &snapshot,
+            &mut ts,
+            area,
+            viewport,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::RetryOutbox { client_msg_id })
+                    if *client_msg_id == failed_id
+            )),
+            "clicking retry button must emit CoreCommand::RetryOutbox, got {actions:?}"
+        );
     }
 
     #[test]
@@ -4326,6 +4676,7 @@ mod tests {
             feed.reply_to,
             &snapshot,
             chat_id,
+            0,
         );
         let (_, text, color) = banner.expect("status banner must be returned");
         assert_eq!(text, "Failed to import GIF: payload too large");

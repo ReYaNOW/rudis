@@ -615,25 +615,21 @@ class LiveKitBridge(
         if (callSessionId <= 0L || activeSessionId.get() != callSessionId) return
         val targetPosition = if (deviceId == "back") CameraPosition.BACK else CameraPosition.FRONT
         launchSessionJob(callSessionId) { room ->
-            if (activeSessionId.get() != callSessionId) return@launchSessionJob
-            val track = room.localParticipant
-                .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-            if (track == null) {
-                if (activeSessionId.get() == callSessionId) {
-                    currentCameraFacing = targetPosition
-                }
-                return@launchSessionJob
-            }
-            try {
-                track.switchCamera(position = targetPosition)
-                if (activeSessionId.get() == callSessionId) {
-                    currentCameraFacing = targetPosition
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                // Do not flip currentCameraFacing if switchCamera was rejected/failed.
-                Log.w(TAG, "switchCamera($targetPosition) failed: $e")
-            }
+            switchCameraWithSync(
+                mediaPublishMutex = mediaPublishMutex,
+                isSessionActive = {
+                    shouldMutateCameraStateForSession(activeSessionId.get(), callSessionId)
+                },
+                isInitialConnectCompleted = { networkProfileState.isInitialConnectCompleted() },
+                isCameraActive = { cameraActive },
+                getLiveCameraTrack = {
+                    room.localParticipant
+                        .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
+                },
+                switchLiveTrack = { track -> track.switchCamera(position = targetPosition) },
+                updateCameraFacing = { currentCameraFacing = targetPosition },
+                onWarning = { msg -> Log.w(TAG, "switchCamera($targetPosition): $msg") },
+            )
         }
     }
 
@@ -699,16 +695,53 @@ class LiveKitBridge(
                     val existingMic = room.localParticipant
                         .getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
                     if (existingMic != null) {
-                        try {
-                            room.localParticipant.unpublishTrack(existingMic, stopOnUnpublish = true)
-                            if (activeSessionId.get() != callSessionId) return@withLock
-                            room.localParticipant.setMicrophoneEnabled(true)
-                            if (activeSessionId.get() != callSessionId) return@withLock
-                            appliedProfileSessionId = callSessionId
-                            appliedLowBwAudio = targetLowBwAudio
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            Log.w(TAG, "setNetworkProfile mic republish failed: $e")
+                        val previousLowBwAudio = appliedLowBwAudio
+                        when (
+                            republishMicrophoneForProfile(
+                                isSessionActive = { activeSessionId.get() == callSessionId },
+                                targetLowBwAudio = targetLowBwAudio,
+                                previousLowBwAudio = previousLowBwAudio,
+                                applyAudioPublishDefaults = { lowBw ->
+                                    room.localParticipant.audioTrackPublishDefaults =
+                                        buildAudioTrackPublishDefaults(lowBw)
+                                },
+                                unpublishExistingMic = {
+                                    room.localParticipant.unpublishTrack(
+                                        existingMic,
+                                        stopOnUnpublish = true,
+                                    )
+                                },
+                                enableMicrophone = {
+                                    room.localParticipant.setMicrophoneEnabled(true)
+                                },
+                                hasActiveMicTrack = {
+                                    room.localParticipant
+                                        .getTrackPublication(Track.Source.MICROPHONE)?.track is LocalAudioTrack
+                                },
+                                onWarning = { msg -> Log.w(TAG, msg) },
+                                onMicLostError = { msg ->
+                                    emitRoomEvent(
+                                        callSessionId,
+                                        JSONObject()
+                                            .put("kind", "error")
+                                            .put("message", msg),
+                                    )
+                                },
+                            )
+                        ) {
+                            MicRepublishOutcome.APPLIED -> {
+                                appliedProfileSessionId = callSessionId
+                                appliedLowBwAudio = targetLowBwAudio
+                            }
+                            MicRepublishOutcome.ROLLED_BACK -> {
+                                appliedProfileSessionId = callSessionId
+                                appliedLowBwAudio = previousLowBwAudio ?: !targetLowBwAudio
+                            }
+                            MicRepublishOutcome.FAILED -> {
+                                appliedProfileSessionId = callSessionId
+                                appliedLowBwAudio = null
+                            }
+                            MicRepublishOutcome.STALE_SESSION -> return@withLock
                         }
                     } else {
                         appliedProfileSessionId = callSessionId
@@ -1647,5 +1680,149 @@ class LiveKitBridge(
             .put("type", "audio_focus_changed")
             .put("state", state)
         NativeBridge.sendHostEventJson(payload)
+    }
+}
+
+internal enum class MicRepublishOutcome {
+    APPLIED,
+    ROLLED_BACK,
+    FAILED,
+    STALE_SESSION,
+}
+
+internal suspend fun republishMicrophoneForProfile(
+    isSessionActive: () -> Boolean,
+    targetLowBwAudio: Boolean,
+    previousLowBwAudio: Boolean?,
+    applyAudioPublishDefaults: (Boolean) -> Unit,
+    unpublishExistingMic: suspend () -> Unit,
+    enableMicrophone: suspend () -> Boolean,
+    hasActiveMicTrack: () -> Boolean,
+    onWarning: (String) -> Unit,
+    onMicLostError: (String) -> Unit,
+): MicRepublishOutcome {
+    if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+
+    val fallbackLowBw = previousLowBwAudio ?: !targetLowBwAudio
+    applyAudioPublishDefaults(targetLowBwAudio)
+
+    val failureReason: String
+    try {
+        unpublishExistingMic()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        onWarning("setNetworkProfile mic unpublish failed: $e")
+        if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+        applyAudioPublishDefaults(fallbackLowBw)
+        if (hasActiveMicTrack()) {
+            return MicRepublishOutcome.ROLLED_BACK
+        }
+        failureReason = "unpublish failed: $e"
+        return attemptMicRollbackRecovery(
+            isSessionActive = isSessionActive,
+            fallbackLowBw = fallbackLowBw,
+            failureReason = failureReason,
+            applyAudioPublishDefaults = applyAudioPublishDefaults,
+            enableMicrophone = enableMicrophone,
+            onWarning = onWarning,
+            onMicLostError = onMicLostError,
+        )
+    }
+
+    if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+
+    val republishedResult = try {
+        if (enableMicrophone()) {
+            if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+            return MicRepublishOutcome.APPLIED
+        }
+        "setMicrophoneEnabled(true) returned false"
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        e.toString()
+    }
+
+    onWarning("setNetworkProfile mic republish failed (targetLowBw=$targetLowBwAudio): $republishedResult")
+    return attemptMicRollbackRecovery(
+        isSessionActive = isSessionActive,
+        fallbackLowBw = fallbackLowBw,
+        failureReason = republishedResult,
+        applyAudioPublishDefaults = applyAudioPublishDefaults,
+        enableMicrophone = enableMicrophone,
+        onWarning = onWarning,
+        onMicLostError = onMicLostError,
+    )
+}
+
+private suspend fun attemptMicRollbackRecovery(
+    isSessionActive: () -> Boolean,
+    fallbackLowBw: Boolean,
+    failureReason: String,
+    applyAudioPublishDefaults: (Boolean) -> Unit,
+    enableMicrophone: suspend () -> Boolean,
+    onWarning: (String) -> Unit,
+    onMicLostError: (String) -> Unit,
+): MicRepublishOutcome {
+    if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+    applyAudioPublishDefaults(fallbackLowBw)
+    val rollbackFailure = try {
+        if (enableMicrophone()) {
+            if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+            onWarning("setNetworkProfile mic republish rolled back to lowBw=$fallbackLowBw")
+            return MicRepublishOutcome.ROLLED_BACK
+        }
+        "rollback setMicrophoneEnabled(true) returned false"
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        "rollback failed: $e"
+    }
+
+    if (!isSessionActive()) return MicRepublishOutcome.STALE_SESSION
+    val detail = "$failureReason; $rollbackFailure"
+    onWarning("setNetworkProfile mic rollback failed: $detail")
+    onMicLostError("Microphone republish failed during network profile switch: $detail")
+    return MicRepublishOutcome.FAILED
+}
+
+internal enum class SwitchCameraOutcome {
+    SWITCHED_TRACK,
+    UPDATED_FACING_ONLY,
+    FAILED,
+    STALE_SESSION,
+}
+
+internal suspend fun <T : Any> switchCameraWithSync(
+    mediaPublishMutex: Mutex,
+    isSessionActive: () -> Boolean,
+    isInitialConnectCompleted: () -> Boolean,
+    isCameraActive: () -> Boolean,
+    getLiveCameraTrack: () -> T?,
+    switchLiveTrack: suspend (T) -> Unit,
+    updateCameraFacing: () -> Unit,
+    onWarning: (String) -> Unit,
+): SwitchCameraOutcome = mediaPublishMutex.withLock {
+    if (!isSessionActive()) return@withLock SwitchCameraOutcome.STALE_SESSION
+    if (!isInitialConnectCompleted() || !isCameraActive()) {
+        if (isSessionActive()) {
+            updateCameraFacing()
+        }
+        return@withLock SwitchCameraOutcome.UPDATED_FACING_ONLY
+    }
+    val track = getLiveCameraTrack()
+    if (track == null) {
+        if (isSessionActive()) {
+            updateCameraFacing()
+        }
+        return@withLock SwitchCameraOutcome.UPDATED_FACING_ONLY
+    }
+    try {
+        switchLiveTrack(track)
+        if (!isSessionActive()) return@withLock SwitchCameraOutcome.STALE_SESSION
+        updateCameraFacing()
+        SwitchCameraOutcome.SWITCHED_TRACK
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        onWarning("switchCamera failed: $e")
+        SwitchCameraOutcome.FAILED
     }
 }

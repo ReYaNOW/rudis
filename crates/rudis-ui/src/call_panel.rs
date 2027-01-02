@@ -46,7 +46,9 @@ use overlay::{
     VolumePopoverView, handle_screen_menu_event, handle_volume_popover_event,
     render_active_call_body, render_group_banner, render_incoming_overlay, render_volume_popover,
 };
-pub(crate) use overlay::{call_panel_overlay_cursor, call_panel_top_cursor};
+pub(crate) use overlay::{
+    call_panel_incoming_cursor, call_panel_overlay_cursor, call_panel_top_cursor,
+};
 
 const CALL_HEADER_H: f32 = 41.0;
 const CALL_CONTROLS_H: f32 = 53.0;
@@ -1128,7 +1130,9 @@ impl CallPanelState {
         }
     }
 
-    /// Renders floating call overlays (volume popover, active screen menu, participant context menu, and incoming DM card).
+    /// Renders floating call overlays (volume popover, active screen menu, and participant context menu).
+    /// Call [`Self::render_incoming_overlay`] separately above regular modals so the incoming DM call
+    /// card stays visible and aligned with its hit-test priority.
     pub fn render_overlays(
         &mut self,
         ctx: &mut RenderCtx<'_>,
@@ -1254,7 +1258,16 @@ impl CallPanelState {
                 s,
             );
         }
+    }
 
+    /// Renders the floating incoming DM call card above regular modals (such as members/search).
+    pub fn render_incoming_overlay(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        snapshot: &AppStateSnapshot,
+        viewport: Viewport,
+    ) {
+        let s = safe_scale(viewport.scale);
         if let Some(incoming) = snapshot.incoming_call.as_ref() {
             self.compute_incoming_layout(viewport);
             let btn_state = |id, disabled| ButtonState {

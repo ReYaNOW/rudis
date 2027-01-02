@@ -60,7 +60,7 @@ pub use call_panel::{
     GroupCallBannerLayout, IncomingCallLayout, VideoTexturePool, VolumePopoverState, VolumeTarget,
     active_group_banner_summary, effective_mic_gain, is_visible_call_participant,
 };
-use call_panel::{call_panel_overlay_cursor, call_panel_top_cursor};
+use call_panel::{call_panel_incoming_cursor, call_panel_overlay_cursor, call_panel_top_cursor};
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
     HoverActionHit, HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock,
@@ -1598,6 +1598,8 @@ impl UiApp {
                     .render_overlays(&mut rctx, &self.snapshot, vp);
                 self.members_search
                     .render_modal(&mut rctx, &self.snapshot, vp);
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
             }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
@@ -1616,6 +1618,10 @@ impl UiApp {
                 self.set_cursor(self.settings_modal.desired_cursor());
             } else if self.screen_share_picker.is_open() {
                 self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
+            } else if let Some(incoming_cursor) =
+                call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(incoming_cursor);
             } else if self.members_search.has_open_modal() {
                 self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
             } else if let Some(call_overlay_cursor) =
@@ -1732,6 +1738,8 @@ impl UiApp {
                     .render_overlays(&mut rctx, &self.snapshot, vp);
                 self.members_search
                     .render_modal(&mut rctx, &self.snapshot, vp);
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
             }
             self.screen_share_picker
                 .render(list, ts, icons, &self.snapshot, vp);
@@ -1750,6 +1758,10 @@ impl UiApp {
                 self.set_cursor(self.settings_modal.desired_cursor());
             } else if self.screen_share_picker.is_open() {
                 self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
+            } else if let Some(incoming_cursor) =
+                call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(incoming_cursor);
             } else if self.members_search.has_open_modal() {
                 self.set_cursor(self.members_search.desired_modal_cursor(self.pointer_pos));
             } else if let Some(call_overlay_cursor) =
@@ -1854,5 +1866,99 @@ pub fn key_matches_binding(key: KeyCode, binding: &str) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rudis_core::ui_contract::IncomingCallState;
+
+    #[test]
+    fn incoming_dm_call_renders_above_members_search_and_matches_hit_test() {
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let caller_id = Uuid::new_v4();
+        let mut app = UiApp::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            selected_chat_id: Some(chat_id),
+            incoming_call: Some(IncomingCallState {
+                call_id,
+                chat_id,
+                caller_id,
+                caller_name: "Алиса".to_string(),
+                with_video: false,
+                received_at: chrono::Utc::now(),
+            }),
+            ..AppStateSnapshot::default()
+        };
+        app.apply_snapshot(snapshot);
+        app.members_search.open_search();
+        assert!(app.members_search.has_open_modal());
+
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut list = DrawList::new();
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let decline_r = app.call_panel.incoming_layout().decline_rect;
+        let cx = decline_r.x + decline_r.w * 0.5;
+        let cy = decline_r.y + decline_r.h * 0.5;
+
+        // Cursor over incoming call card beats members_search modal.
+        let _ = app.handle_event(UiInputEvent::MouseMove { x_dp: cx, y_dp: cy });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::Pointer);
+
+        // Clicking decline on the visible incoming call card emits DeclineCall.
+        let press_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let release_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let all_actions: Vec<UiAction> = press_actions.into_iter().chain(release_actions).collect();
+        assert!(
+            all_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::DeclineCall { call_id: id }) if *id == call_id)),
+            "clicking incoming call card over members_search must emit DeclineCall, got {all_actions:?}"
+        );
+
+        // When settings_modal is open above incoming_call, settings_modal captures clicks
+        // so incoming_call never invisibly intercepts them.
+        app.settings_modal
+            .open_on_tab(SettingsTab::Profile, &app.snapshot);
+        let press_under_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let release_under_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            !press_under_settings
+                .into_iter()
+                .chain(release_under_settings)
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::DeclineCall { .. }))),
+            "incoming call card must not intercept clicks when covered by settings_modal"
+        );
     }
 }

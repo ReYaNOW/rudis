@@ -963,4 +963,130 @@ mod tests {
             );
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_mobile_evo_w2_outbox_and_uploads_renders_valid_png() {
+        use rudis_core::ui_contract::{OutboxItemView, OutboxStatus};
+
+        let snaps = PreparedMobileSnapshots::from_real_runtime().expect("prepare snapshots");
+        let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)
+            .expect("mobile render env");
+        let mut ui = MobileUi::new();
+        ui.on_insets(DEFAULT_INSETS);
+
+        let mut snap = snaps.chat_media.clone();
+        let now = Utc::now();
+        let sending_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2101);
+        let failed_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2102);
+        let upload_img_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2111);
+        let upload_file_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2112);
+
+        snap.outbox = vec![
+            OutboxItemView {
+                client_msg_id: sending_id,
+                chat_id: GROUP_CHAT_ID,
+                body: "Отправляется с телефона в слабой сети".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+                created_at: now - Duration::seconds(10),
+                status: OutboxStatus::Sending,
+            },
+            OutboxItemView {
+                client_msg_id: failed_id,
+                chat_id: GROUP_CHAT_ID,
+                body: "Не удалось отправить — нажми «Повторить»".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+                created_at: now - Duration::seconds(5),
+                status: OutboxStatus::Failed {
+                    error: "Нет связи с сервером".to_owned(),
+                    retryable: true,
+                },
+            },
+        ];
+        snap.pending_uploads = vec![
+            AttachmentDto {
+                id: upload_img_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: ME_USER_ID,
+                kind: AttachmentKind::Image,
+                original_filename: "photo-2027.jpg".to_owned(),
+                mime_type: "image/jpeg".to_owned(),
+                size_bytes: 245_760,
+                width: Some(1280),
+                height: Some(720),
+                thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(3),
+            },
+            AttachmentDto {
+                id: upload_file_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: ME_USER_ID,
+                kind: AttachmentKind::File,
+                original_filename: "report-w2.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                size_bytes: 1_048_576,
+                width: None,
+                height: None,
+                thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(2),
+            },
+        ];
+        snap.revision = snap.revision.saturating_add(1);
+
+        let _ = env
+            .render_frame(&mut ui, &snap, &[], 130_000_000)
+            .expect("initial frame");
+        ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
+        let (rgba, _) = env
+            .render_frame(&mut ui, &snap, &[], 140_000_000)
+            .expect("chat outbox + pending_uploads frame");
+
+        assert!(
+            ui.chat().layout().pending_uploads_rect.is_some(),
+            "mobile chat must render pending_uploads tray"
+        );
+        assert_eq!(
+            ui.chat().layout().pending_upload_remove_rects.len(),
+            2,
+            "pending_uploads tray must render remove buttons for both attachments"
+        );
+        let failed_row = ui
+            .chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .find(|r| r.message_id == failed_id)
+            .expect("failed outbox row must be rendered");
+        assert!(
+            failed_row.outbox_retry_rect.is_some(),
+            "failed outbox row must render retry button"
+        );
+
+        let out_dir = PathBuf::from("/tmp/rudis-evo-w2-ui");
+        std::fs::create_dir_all(&out_dir).expect("create /tmp/rudis-evo-w2-ui");
+        let path = out_dir.join("mobile-outbox-and-uploads.png");
+        write_png(&path, MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT, &rgba)
+            .expect("write mobile-outbox-and-uploads.png");
+
+        let file = std::fs::File::open(&path).expect("open mobile-outbox-and-uploads.png");
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().expect("read png info");
+        let info = reader.info();
+        assert_eq!(
+            (info.width, info.height),
+            (MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)
+        );
+        let mut buf = vec![0_u8; reader.output_buffer_size().expect("buf size")];
+        let frame_info = reader.next_frame(&mut buf).expect("decode png");
+        assert!(
+            is_non_uniform_rgba(&buf[..frame_info.buffer_size()]),
+            "mobile-outbox-and-uploads must render visible content"
+        );
+    }
 }

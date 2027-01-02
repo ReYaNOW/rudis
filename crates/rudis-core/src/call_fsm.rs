@@ -5,6 +5,8 @@
 //! ringtone notifications (`NotificationSink`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -16,6 +18,8 @@ use rudis_proto::{
     StartCallRequest, StartCallResponse, UpdateCallStateRequest, VAD_THRESHOLD_MAX_DB,
     VAD_THRESHOLD_MIN_DB, mic_gain_permille_to_f32, vad_tenths_to_db,
 };
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -126,6 +130,13 @@ struct LevelVadState {
     hold_deadline: Option<Instant>,
 }
 
+#[derive(Debug)]
+struct CallStateSyncWorker {
+    call_id: Uuid,
+    tx: mpsc::UnboundedSender<UpdateCallStateRequest>,
+    abort_handle: AbortHandle,
+}
+
 /// Client-side call finite state machine enforcing single-active-call, glare resolution,
 /// multidevice ringtone sync, periodic LiveKit token refresh, and media controls.
 #[derive(Debug)]
@@ -143,6 +154,14 @@ pub struct CallFsm {
     network_transport: rudis_proto::NetworkTransportClass,
     probe_pending: bool,
     deferred_camera_after_probe: bool,
+    call_state_sync_gen: Arc<AtomicU64>,
+    call_state_sync: Option<CallStateSyncWorker>,
+}
+
+impl Drop for CallFsm {
+    fn drop(&mut self) {
+        self.cancel_call_state_sync();
+    }
 }
 
 impl Default for CallFsm {
@@ -175,7 +194,71 @@ impl CallFsm {
             network_transport: rudis_proto::NetworkTransportClass::Unknown,
             probe_pending: false,
             deferred_camera_after_probe: false,
+            call_state_sync_gen: Arc::new(AtomicU64::new(0)),
+            call_state_sync: None,
         }
+    }
+
+    fn cancel_call_state_sync(&mut self) {
+        self.call_state_sync_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(worker) = self.call_state_sync.take() {
+            worker.abort_handle.abort();
+        }
+    }
+
+    /// Dispatches `POST /calls/{call_id}/state` on a per-call background task so slow or stalled
+    /// HTTP requests never block the `CoreWorker` event loop while preserving FIFO ordering and
+    /// cancelling stale updates when leaving or switching calls.
+    pub(crate) fn enqueue_call_state_update(
+        &mut self,
+        http: &HttpClient,
+        call_id: Uuid,
+        req: UpdateCallStateRequest,
+    ) {
+        if let Some(worker) = self.call_state_sync.as_ref()
+            && worker.call_id == call_id
+            && worker.tx.send(req.clone()).is_ok()
+        {
+            return;
+        }
+
+        self.cancel_call_state_sync();
+        let worker_gen = self.call_state_sync_gen.load(Ordering::Acquire);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                %call_id,
+                "no tokio runtime available for background update_call_state"
+            );
+            return;
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if tx.send(req).is_err() {
+            return;
+        }
+        let client = http.clone();
+        let latest_gen = Arc::clone(&self.call_state_sync_gen);
+        let join_handle = handle.spawn(async move {
+            while let Some(update) = rx.recv().await {
+                if latest_gen.load(Ordering::Acquire) != worker_gen {
+                    break;
+                }
+                if let Err(err) = client.update_call_state(call_id, &update).await
+                    && latest_gen.load(Ordering::Acquire) == worker_gen
+                {
+                    tracing::warn!(
+                        %call_id,
+                        error = %err,
+                        "background update_call_state failed"
+                    );
+                }
+            }
+        });
+        self.call_state_sync = Some(CallStateSyncWorker {
+            call_id,
+            tx,
+            abort_handle: join_handle.abort_handle(),
+        });
     }
 
     /// Updates the network profile context applied on room join and token refresh.
@@ -943,7 +1026,7 @@ impl CallFsm {
                 camera_on: None,
             };
             if let Some(client) = http {
-                let _ = client.update_call_state(call_id, &req).await;
+                self.enqueue_call_state_update(client, call_id, req);
             }
         }
         if prev_muted != muted && state.settings.sounds_enabled {
@@ -987,7 +1070,7 @@ impl CallFsm {
                 camera_on: None,
             };
             if let Some(client) = http {
-                let _ = client.update_call_state(call_id, &req).await;
+                self.enqueue_call_state_update(client, call_id, req);
             }
         }
         if prev_deafened != deafened && state.settings.sounds_enabled {
@@ -1033,7 +1116,7 @@ impl CallFsm {
                 camera_on: Some(enabled),
             };
             if let Some(client) = http {
-                let _ = client.update_call_state(call_id, &req).await;
+                self.enqueue_call_state_update(client, call_id, req);
             }
         }
         state.bump_revision();
@@ -1326,6 +1409,7 @@ impl CallFsm {
         notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) -> Option<Uuid> {
+        self.cancel_call_state_sync();
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
         self.remote_screens.clear();
@@ -1444,7 +1528,7 @@ impl CallFsm {
                 deafened: Some(initial_deafened),
                 camera_on: None,
             };
-            let _ = http.update_call_state(resp.call.id, &req).await;
+            self.enqueue_call_state_update(http, resp.call.id, req);
         }
 
         self.worker_exit_recoveries = 0;
@@ -1546,6 +1630,7 @@ impl CallFsm {
         notifications: &dyn NotificationSink,
         state: &mut AppState,
     ) {
+        self.cancel_call_state_sync();
         self.token_refresh_deadline = None;
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();

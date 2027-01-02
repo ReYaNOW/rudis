@@ -12,7 +12,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
+use rudis_core::ui_contract::{
+    AppStateSnapshot, AttachmentLoadState, CoreCommand, OutboxItemView, OutboxStatus,
+};
 use rudis_draw::{DrawList, Rect, palette};
 use rudis_media::decode_thumbhash_premul;
 use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode, MessageDto, ReactionDto};
@@ -54,6 +56,7 @@ pub struct RenderedMessageRow {
     pub attachment_rects: Vec<(Uuid, Rect)>,
     pub attachment_badges: Vec<(Uuid, String)>,
     pub reaction_rects: Vec<(String, Rect)>,
+    pub outbox_retry_rect: Option<Rect>,
 }
 
 /// Action attached to a feed hit-target.
@@ -77,6 +80,7 @@ pub(super) enum FeedHitAction {
         emoji: String,
     },
     ReplyToMessage(Uuid),
+    RetryOutbox(Uuid),
 }
 
 struct DrawnParagraph {
@@ -100,6 +104,7 @@ pub(super) struct MobileMessageItem {
     pub(super) attachments: Vec<AttachmentDto>,
     pub(super) reactions: Vec<ReactionDto>,
     pub(super) me_id: Option<Uuid>,
+    pub(super) outbox_status: Option<OutboxStatus>,
     pub(super) fingerprint: u64,
     scale: f32,
     cached_height_px: u32,
@@ -108,6 +113,7 @@ pub(super) struct MobileMessageItem {
     code_rects_rel: Vec<Rect>,
     attachment_rects_rel: Vec<Rect>,
     reaction_rects_rel: Vec<(String, bool, Rect)>,
+    retry_btn_rect_rel: Option<Rect>,
 }
 
 impl MobileMessageItem {
@@ -167,6 +173,7 @@ impl MobileMessageItem {
             attachments: msg.attachments.clone(),
             reactions: msg.reactions.clone(),
             me_id,
+            outbox_status: None,
             fingerprint,
             scale,
             cached_height_px: 0,
@@ -175,6 +182,54 @@ impl MobileMessageItem {
             code_rects_rel: Vec::new(),
             attachment_rects_rel: Vec::new(),
             reaction_rects_rel: Vec::new(),
+            retry_btn_rect_rel: None,
+        }
+    }
+
+    pub(super) fn from_outbox(
+        item: &OutboxItemView,
+        snapshot: &AppStateSnapshot,
+        scale: f32,
+    ) -> Self {
+        let me_id = snapshot.me.as_ref().map(|m| m.id);
+        let sender_id = me_id.unwrap_or_else(Uuid::nil);
+        let sender_name = "Вы".to_owned();
+        let time_label = item.created_at.format("%H:%M").to_string();
+        let blocks = if !item.body.trim().is_empty() {
+            parse_message_blocks(&item.body)
+        } else if !item.attachment_ids.is_empty() {
+            vec![MessageBlock::Text(vec![InlineToken::Plain(format!(
+                "Вложений: {}",
+                item.attachment_ids.len()
+            ))])]
+        } else {
+            Vec::new()
+        };
+        let fingerprint = outbox_item_fingerprint(item, &sender_name);
+        Self {
+            id: item.client_msg_id,
+            seq: 0,
+            sender_id,
+            sender_name,
+            time_label,
+            is_grouped: false,
+            is_own: true,
+            is_deleted: false,
+            reply_quote: None,
+            blocks,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            me_id,
+            outbox_status: Some(item.status.clone()),
+            fingerprint,
+            scale,
+            cached_height_px: 0,
+            paragraphs: Vec::new(),
+            reply_rect_rel: None,
+            code_rects_rel: Vec::new(),
+            attachment_rects_rel: Vec::new(),
+            reaction_rects_rel: Vec::new(),
+            retry_btn_rect_rel: None,
         }
     }
 
@@ -185,6 +240,9 @@ impl MobileMessageItem {
         snapshot: &AppStateSnapshot,
         reply_lookup: &HashMap<Uuid, &MessageDto>,
     ) -> bool {
+        if self.outbox_status.is_some() {
+            return false;
+        }
         let is_grouped = is_message_grouped(prev, msg);
         if self.id != msg.id || self.seq != msg.seq || self.is_grouped != is_grouped {
             return false;
@@ -211,8 +269,18 @@ impl MobileMessageItem {
         self.fingerprint == message_item_fingerprint(msg, is_grouped, &sender_name, &reply_quote)
     }
 
+    pub(super) fn matches_outbox(
+        &self,
+        item: &OutboxItemView,
+        _snapshot: &AppStateSnapshot,
+    ) -> bool {
+        self.outbox_status.is_some()
+            && self.id == item.client_msg_id
+            && self.fingerprint == outbox_item_fingerprint(item, &self.sender_name)
+    }
+
     pub(super) fn can_react(&self) -> bool {
-        !self.is_deleted && self.seq > 0 && !self.id.is_nil()
+        self.outbox_status.is_none() && !self.is_deleted && self.seq > 0 && !self.id.is_nil()
     }
 }
 
@@ -227,6 +295,7 @@ impl WindowItem for MobileMessageItem {
         self.code_rects_rel.clear();
         self.attachment_rects_rel.clear();
         self.reaction_rects_rel.clear();
+        self.retry_btn_rect_rel = None;
 
         let mut cy: f32 = if self.is_grouped { 3.0 } else { 10.0 };
 
@@ -240,6 +309,13 @@ impl WindowItem for MobileMessageItem {
             hdr.push(&self.sender_name, TextStyle::sans_bold(13.5, name_color));
             let time_str = format!("  {}", self.time_label);
             hdr.push(&time_str, TextStyle::sans(11.5, palette::TEXT_MUTED));
+            if let Some(status) = &self.outbox_status {
+                let (label, color) = match status {
+                    OutboxStatus::Sending => ("  •  В очереди", palette::TEXT_MUTED),
+                    OutboxStatus::Failed { .. } => ("  •  Ошибка отправки", palette::ERROR),
+                };
+                hdr.push(label, TextStyle::sans_bold(11.5, color));
+            }
             hdr.layout(ts, content_w, s);
             let h_dp = (hdr.height_px() as f32 / s).ceil();
             self.paragraphs.push(DrawnParagraph {
@@ -371,6 +447,37 @@ impl WindowItem for MobileMessageItem {
             cy = (cy + pill_h + 6.0).round();
         }
 
+        if let Some(OutboxStatus::Failed { error, .. }) = &self.outbox_status {
+            let err_trimmed = error.trim();
+            if !err_trimmed.is_empty() {
+                let mut ep = Paragraph::new(Wrap::Words);
+                ep.push(err_trimmed, TextStyle::sans(12.0, palette::ERROR));
+                ep.layout(ts, content_w, s);
+                let eh = (ep.height_px() as f32 / s).ceil().max(16.0);
+                self.paragraphs.push(DrawnParagraph {
+                    x_dp: FEED_CONTENT_X_DP,
+                    y_dp: cy.round(),
+                    para: ep,
+                });
+                cy = (cy + eh + 6.0).round();
+            }
+            let btn_w = 104.0;
+            let btn_h = 30.0;
+            let btn_r = Rect::new(FEED_CONTENT_X_DP, cy, btn_w, btn_h);
+            let mut rp = Paragraph::new(Wrap::Words);
+            rp.push("Повторить", TextStyle::sans_bold(12.5, palette::TEXT));
+            rp.layout(ts, btn_w - 12.0, s);
+            let tw = rp.max_line_width_px() / s;
+            let th = rp.height_px() as f32 / s;
+            self.paragraphs.push(DrawnParagraph {
+                x_dp: (btn_r.x + (btn_r.w - tw) * 0.5).round(),
+                y_dp: (btn_r.y + (btn_r.h - th) * 0.5).round(),
+                para: rp,
+            });
+            self.retry_btn_rect_rel = Some(btn_r);
+            cy = (cy + btn_h + 6.0).round();
+        }
+
         let bottom_pad = if self.is_grouped { 3.0 } else { 8.0 };
         let total_dp = (cy + bottom_pad)
             .max(if self.is_grouped { 24.0 } else { 48.0 })
@@ -419,6 +526,12 @@ impl WindowItem for MobileMessageItem {
             }
         }
 
+        if let Some(rr) = self.retry_btn_rect_rel {
+            let r = snap_rect(Rect::new(rr.x, y_dp + rr.y, rr.w, rr.h), s);
+            list.rounded_rect(r, [8.0; 4], palette::BTN_NEUTRAL);
+            list.rounded_rect_border(r, [8.0; 4], 1.0, palette::ACCENT_FOCUS);
+        }
+
         for dp in &self.paragraphs {
             let x = round_px(dp.x_dp, s) / s;
             let py = round_px(y_dp + dp.y_dp, s) / s;
@@ -454,8 +567,13 @@ pub(super) fn build_feed_window(
         .iter()
         .filter(|m| m.chat_id == chat_id)
         .collect();
+    let outbox_items: Vec<&OutboxItemView> = snapshot
+        .outbox
+        .iter()
+        .filter(|o| o.chat_id == chat_id)
+        .collect();
     let reply_lookup: HashMap<Uuid, &MessageDto> = msgs.iter().map(|m| (m.id, *m)).collect();
-    let mut items = Vec::with_capacity(msgs.len());
+    let mut items = Vec::with_capacity(msgs.len() + outbox_items.len());
     for (idx, msg) in msgs.iter().enumerate() {
         let prev = idx.checked_sub(1).map(|p| msgs[p]);
         items.push(MobileMessageItem::from_dto(
@@ -465,6 +583,9 @@ pub(super) fn build_feed_window(
             &reply_lookup,
             scale,
         ));
+    }
+    for item in outbox_items {
+        items.push(MobileMessageItem::from_outbox(item, snapshot, scale));
     }
     Window::new(items)
 }
@@ -527,13 +648,29 @@ pub(super) fn render_feed_overlays(
             );
         }
 
-        // Body tap target for reply.
-        out.hits.push((
-            GestureNodeId(*out.next_node),
-            row_rect,
-            FeedHitAction::ReplyToMessage(item.id),
-        ));
-        *out.next_node += 1;
+        // Body tap target for reply (only for confirmed messages, not outbox items).
+        if item.outbox_status.is_none() {
+            out.hits.push((
+                GestureNodeId(*out.next_node),
+                row_rect,
+                FeedHitAction::ReplyToMessage(item.id),
+            ));
+            *out.next_node += 1;
+        }
+
+        let mut outbox_retry_rect = None;
+        if item.outbox_status.is_some()
+            && let Some(rr) = item.retry_btn_rect_rel
+        {
+            let abs = snap_rect(Rect::new(rr.x, row_y + rr.y, rr.w, rr.h), s);
+            outbox_retry_rect = Some(abs);
+            out.hits.push((
+                GestureNodeId(*out.next_node),
+                abs,
+                FeedHitAction::RetryOutbox(item.id),
+            ));
+            *out.next_node += 1;
+        }
 
         // Long-press target for emoji reaction picker (only real server messages).
         if item.can_react() {
@@ -747,8 +884,29 @@ pub(super) fn render_feed_overlays(
             attachment_rects: att_rects,
             attachment_badges: att_badges,
             reaction_rects: react_rects,
+            outbox_retry_rect,
         });
     }
+}
+
+fn outbox_item_fingerprint(item: &OutboxItemView, sender_name: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    item.client_msg_id.hash(&mut h);
+    item.chat_id.hash(&mut h);
+    sender_name.hash(&mut h);
+    item.body.hash(&mut h);
+    item.attachment_ids.hash(&mut h);
+    item.created_at.timestamp().hash(&mut h);
+    item.created_at.timestamp_subsec_nanos().hash(&mut h);
+    match &item.status {
+        OutboxStatus::Sending => 0u8.hash(&mut h),
+        OutboxStatus::Failed { error, retryable } => {
+            1u8.hash(&mut h);
+            error.hash(&mut h);
+            retryable.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn message_item_fingerprint(

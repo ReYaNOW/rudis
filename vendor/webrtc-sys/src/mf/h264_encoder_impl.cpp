@@ -218,12 +218,6 @@ int32_t MFH264EncoderImpl::InitEncode(const VideoCodec* inst,
     ReportError();
     return ret;
   }
-  ret = ConfigureTransform();
-  if (ret != WEBRTC_VIDEO_CODEC_OK) {
-    Release();
-    ReportError();
-    return ret;
-  }
 
   RTC_LOG(LS_INFO) << "MediaFoundation H264 encoder initialized ("
                    << friendly_name_ << "): " << codec_.width << "x"
@@ -335,7 +329,15 @@ int32_t MFH264EncoderImpl::CreateTransform() {
     codec_api_ = std::move(codec_api);
     is_async_ = candidate_is_async;
     friendly_name_ = std::move(candidate_name);
-    break;
+
+    if (ConfigureTransform() == WEBRTC_VIDEO_CODEC_OK) {
+      break;
+    }
+
+    RTC_LOG(LS_WARNING) << "H264 encoder MFT \"" << friendly_name_
+                        << "\" failed to configure; trying next candidate.";
+    Release();
+    friendly_name_.clear();
   }
 
   for (UINT32 i = 0; i < count; ++i) {
@@ -509,11 +511,6 @@ int32_t MFH264EncoderImpl::ReinitTransform() {
   }
   encoded_image_callback_ = callback;
   ret = CreateTransform();
-  if (ret != WEBRTC_VIDEO_CODEC_OK) {
-    Release();
-    return ret;
-  }
-  ret = ConfigureTransform();
   if (ret != WEBRTC_VIDEO_CODEC_OK) {
     Release();
     return ret;

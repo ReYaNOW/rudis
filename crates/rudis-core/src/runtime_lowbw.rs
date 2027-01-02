@@ -363,23 +363,12 @@ impl CoreWorker {
                                 let call_id = active.call_id;
                                 self.state.bump_revision();
                                 if let Some(http) = self.http.clone() {
-                                    let session_epoch = self.session_epoch;
-                                    let mut epoch_rx = self.session_epoch_tx.subscribe();
                                     let req = UpdateCallStateRequest {
                                         muted: None,
                                         deafened: None,
                                         camera_on: Some(true),
                                     };
-                                    tokio::spawn(async move {
-                                        if *epoch_rx.borrow() != session_epoch {
-                                            return;
-                                        }
-                                        tokio::select! {
-                                            biased;
-                                            _ = epoch_rx.wait_for(|&e| e != session_epoch) => {}
-                                            _ = http.update_call_state(call_id, &req) => {}
-                                        }
-                                    });
+                                    self.call_fsm.enqueue_call_state_update(&http, call_id, req);
                                 }
                             }
                         }

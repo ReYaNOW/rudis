@@ -1507,3 +1507,151 @@ fn mobile_chat_thumbhash_uploads_once_across_frames() {
         "subsequent frames must hit ImageTextureCache without re-uploading thumbhash"
     );
 }
+
+#[test]
+fn mobile_chat_renders_outbox_and_retry_tap_emits_retry_command() {
+    use rudis_core::ui_contract::{OutboxItemView, OutboxStatus};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let sending_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.outbox = vec![
+        OutboxItemView {
+            client_msg_id: sending_id,
+            chat_id,
+            body: "Отправляется с мобильного".to_owned(),
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            created_at: Utc::now(),
+            status: OutboxStatus::Sending,
+        },
+        OutboxItemView {
+            client_msg_id: failed_id,
+            chat_id,
+            body: "Ошибка отправки с мобильного".to_owned(),
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            created_at: Utc::now(),
+            status: OutboxStatus::Failed {
+                error: "Нет связи".to_owned(),
+                retryable: true,
+            },
+        },
+    ];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let rows = &ui.chat().layout().rendered_rows;
+    let sending_row = rows
+        .iter()
+        .find(|r| r.message_id == sending_id)
+        .expect("sending outbox item must be rendered");
+    assert!(sending_row.outbox_retry_rect.is_none());
+
+    let failed_row = rows
+        .iter()
+        .find(|r| r.message_id == failed_id)
+        .expect("failed outbox item must be rendered");
+    let retry_rect = failed_row
+        .outbox_retry_rect
+        .expect("failed outbox item must render a retry button");
+
+    tap_rect(&mut ui, retry_rect, 2.0, 3_000_000);
+    let out = run_frame(&mut ui, &snap, 4_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RetryOutbox {
+            client_msg_id: failed_id,
+        }),
+        "tapping retry must emit CoreCommand::RetryOutbox, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_pending_uploads_tray_remove_and_send_attachments() {
+    use rudis_proto::{AttachmentDto, AttachmentKind};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let att_keep = Uuid::new_v4();
+    let att_drop = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.pending_uploads = vec![
+        AttachmentDto {
+            id: att_keep,
+            chat_id,
+            uploader_id: me_id,
+            kind: AttachmentKind::Image,
+            original_filename: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            size_bytes: 12_345,
+            width: Some(640),
+            height: Some(480),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: att_drop,
+            chat_id,
+            uploader_id: me_id,
+            kind: AttachmentKind::File,
+            original_filename: "notes.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 512,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+    let drop_rect = ui
+        .chat()
+        .layout()
+        .pending_upload_remove_rects
+        .iter()
+        .find(|(id, _)| *id == att_drop)
+        .map(|(_, r)| *r)
+        .expect("pending upload remove button must be rendered");
+
+    // Remove the second pending upload before sending.
+    tap_rect(&mut ui, drop_rect, 2.0, 3_000_000);
+    let _ = run_frame(&mut ui, &snap, 4_000_000);
+    assert_eq!(ui.chat().layout().pending_upload_remove_rects.len(), 1);
+    assert_eq!(
+        ui.chat().layout().pending_upload_remove_rects[0].0,
+        att_keep
+    );
+
+    // Send with empty text: remaining attachment_id must be sent.
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 5_000_000);
+    let out = run_frame(&mut ui, &snap, 6_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::SendMessage {
+            chat_id,
+            body: String::new(),
+            reply_to_id: None,
+            attachment_ids: vec![att_keep],
+        }),
+        "SendMessage must include kept pending attachment_ids, got: {:?}",
+        out.commands
+    );
+}
