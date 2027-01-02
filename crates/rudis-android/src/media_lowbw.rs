@@ -634,6 +634,10 @@ impl AndroidMediaEngine {
                         lowbw.clear_participant(user_id);
                         self.set_tile_sub_active(lowbw.active_tile_sub.is_some());
                     }
+                    self.video_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&VideoSlot::RemoteScreen(user_id));
                     return self.emit_event_for_session(
                         call_session_id,
                         MediaEvent::ParticipantDisconnected { user_id },

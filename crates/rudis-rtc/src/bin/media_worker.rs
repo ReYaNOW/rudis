@@ -1182,9 +1182,6 @@ async fn handle_runtime_command(
                 mixer.screen_volumes.insert(user_id, clamp_peer_gain(gain));
             }
         }
-        WorkerCommand::SetHwH264Disabled { disabled } => {
-            set_hw_h264_session_disabled(disabled);
-        }
         WorkerCommand::ForcePttRelease => {
             if let Ok(mut gate) = call.audio_state.voice_gate.lock() {
                 gate.force_release();
@@ -1278,15 +1275,15 @@ async fn handle_runtime_command(
                             continue;
                         }
                         pub_.set_subscribed(subscribed);
-                        if let Some(q) = quality {
-                            let lk_q = match q {
-                                RemoteVideoQuality::Low => VideoQuality::Low,
-                                RemoteVideoQuality::Medium => VideoQuality::Medium,
-                                RemoteVideoQuality::High => VideoQuality::High,
-                            };
-                            pub_.set_video_quality(lk_q);
-                        }
                         if pub_.kind() == TrackKind::Video {
+                            if let Some(q) = quality {
+                                let lk_q = match q {
+                                    RemoteVideoQuality::Low => VideoQuality::Low,
+                                    RemoteVideoQuality::Medium => VideoQuality::Medium,
+                                    RemoteVideoQuality::High => VideoQuality::High,
+                                };
+                                pub_.set_video_quality(lk_q);
+                            }
                             pub_.set_fec_protection(if disable_fec {
                                 FecProtection::DISABLED
                             } else {
@@ -1326,7 +1323,10 @@ async fn handle_runtime_command(
                 }
             }
         }
-        WorkerCommand::Join { .. } | WorkerCommand::Leave | WorkerCommand::ListScreenSources => {}
+        WorkerCommand::Join { .. }
+        | WorkerCommand::Leave
+        | WorkerCommand::ListScreenSources
+        | WorkerCommand::SetHwH264Disabled { .. } => {}
     }
 }
 

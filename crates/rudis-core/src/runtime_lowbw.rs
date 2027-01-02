@@ -416,6 +416,9 @@ impl CoreWorker {
         self.survival_arbiter.set_local_camera_wanted(with_video);
         self.state.screen_audio_override = false;
         let tr = self.network_mode.on_call_starting(Instant::now());
+        if tr.cancel_probe {
+            self.cancel_in_flight_network_probe();
+        }
         self.apply_effective_network_mode(tr.effective_mode);
         let transport = self.network_mode.transport();
         self.call_fsm
@@ -658,9 +661,9 @@ impl CoreWorker {
             .disk_outbox
             .as_mut()
             .and_then(|outbox| outbox.retry_explicit(client_msg_id));
-        self.sync_outbox_to_state(true);
-        self.publish_snapshot();
         if let Some(entry) = entry {
+            self.sync_outbox_to_state(true);
+            self.publish_snapshot();
             self.spawn_single_outbox_entry(http, entry);
         } else {
             self.maybe_spawn_outbox_drain();

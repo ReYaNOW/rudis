@@ -171,6 +171,8 @@ internal class CallNetworkProfileState {
     }
 }
 
+internal const val MAX_INCOMING_DATA_PACKET_BYTES: Int = 2048
+
 /**
  * Validates an incoming LiveKit DataChannel packet and packs it into an exact-capacity
  * direct `ByteBuffer` matching Rust's `GetDirectBufferCapacity` JNI contract.
@@ -183,7 +185,7 @@ internal fun prepareIncomingDataPacket(
 ): ByteBuffer? {
     if (sessionId <= 0L) return null
     if (senderUuid.isNullOrBlank() || topic.isNullOrBlank()) return null
-    if (data == null || data.isEmpty()) return null
+    if (data == null || data.isEmpty() || data.size > MAX_INCOMING_DATA_PACKET_BYTES) return null
     val directBuf = ByteBuffer.allocateDirect(data.size)
     directBuf.put(data)
     directBuf.flip()

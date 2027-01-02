@@ -633,7 +633,7 @@ impl WsSyncClient {
         );
 
         if *stop_rx.borrow() {
-            let _ = ws_stream.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
             return SessionEnd::Stop;
         }
 
@@ -663,12 +663,14 @@ impl WsSyncClient {
             tokio::select! {
                 biased;
                 () = wait_for_stop(stop_rx) => {
-                    let _ = ws_stream.close(None).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                     return SessionEnd::Stop;
                 }
                 new_gen = wait_for_reconnect(reconnect_rx, loop_state.seen_reconnect_gen) => {
                     loop_state.seen_reconnect_gen = new_gen;
-                    let _ = ws_stream.close(None).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                     return SessionEnd::ForceReconnectNow;
                 }
                 Some((chat_id, synced_event_seq)) = resync_cursor_rx.recv() => {
@@ -683,7 +685,8 @@ impl WsSyncClient {
                     }
                 } => {
                     let _ = event_tx.send(WsSyncEvent::PingTimeout);
-                    let _ = ws_stream.close(None).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                     return SessionEnd::Reconnect;
                 }
                 maybe_msg = ws_stream.next() => {
@@ -694,7 +697,11 @@ impl WsSyncClient {
                             match serde_json::from_str::<ServerWsFrame>(&text) {
                                 Ok(frame) => {
                                     if process_inbound_frame(frame, loop_state, event_tx) {
-                                        let _ = ws_stream.close(None).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            ws_stream.close(None),
+                                        )
+                                        .await;
                                         return SessionEnd::Stop;
                                     }
                                 }
@@ -702,7 +709,11 @@ impl WsSyncClient {
                                     let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
                                         "malformed ws frame: {err}"
                                     )));
-                                    let _ = ws_stream.close(None).await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws_stream.close(None),
+                                    )
+                                    .await;
                                     return SessionEnd::Reconnect;
                                 }
                             }
@@ -714,14 +725,22 @@ impl WsSyncClient {
                                 let _ = event_tx.send(WsSyncEvent::ProtocolError(
                                     "unexpected binary ws frame".to_string(),
                                 ));
-                                let _ = ws_stream.close(None).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    ws_stream.close(None),
+                                )
+                                .await;
                                 return SessionEnd::Reconnect;
                             }
                             match decode_server_binary_frames(&payload) {
                                 Ok(frames) => {
                                     for frame in frames {
                                         if process_inbound_frame(frame, loop_state, event_tx) {
-                                            let _ = ws_stream.close(None).await;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                ws_stream.close(None),
+                                            )
+                                            .await;
                                             return SessionEnd::Stop;
                                         }
                                     }
@@ -730,7 +749,11 @@ impl WsSyncClient {
                                     let _ = event_tx.send(WsSyncEvent::ProtocolError(format!(
                                         "ws_zstd_v1 decode error: {err}"
                                     )));
-                                    let _ = ws_stream.close(None).await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws_stream.close(None),
+                                    )
+                                    .await;
                                     return SessionEnd::Reconnect;
                                 }
                             }

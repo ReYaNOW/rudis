@@ -910,9 +910,11 @@ impl HttpClient {
         let if_range_val: Option<String> = if let Some(etag) = spec.if_range_etag {
             Some(etag.to_string())
         } else if let Some(sha) = spec.expected_sha256 {
-            let trimmed = sha.trim();
-            if trimmed.starts_with('"') {
-                Some(trimmed.to_string())
+            let trimmed = sha.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                stored_etag
+            } else if trimmed.starts_with('"') {
+                Some(trimmed)
             } else {
                 Some(format!("\"{trimmed}\""))
             }

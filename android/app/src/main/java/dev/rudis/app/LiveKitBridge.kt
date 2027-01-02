@@ -1045,6 +1045,8 @@ class LiveKitBridge(
             }
             is RoomEvent.Reconnected -> {
                 if (refreshMachine.onRoomConnected(callSessionId)) {
+                    lastStatsBytesReceived = null
+                    lastStatsElapsedMs = null
                     applyPlayoutVolumes(room, latestVolumes)
                     emitRoomEvent(callSessionId, JSONObject().put("kind", "reconnected"))
                     emitRemoteParticipantsInventory(callSessionId, room)
