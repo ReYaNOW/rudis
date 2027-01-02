@@ -1400,7 +1400,7 @@ fn mobile_chat_normal_failed_loading_ready_do_not_auto_retry() {
         .iter()
         .find(|(id, _)| *id == failed_id)
         .map(|(_, label)| label.as_str());
-    assert_eq!(failed_badge, Some("Повторить"));
+    assert_eq!(failed_badge, Some("Ошибка · повторить"));
 
     let failed_rect = row
         .attachment_rects
@@ -1739,4 +1739,188 @@ fn mobile_chat_multitap_send_with_attachment_does_not_duplicate_and_allows_new_u
         "new pending upload must send normally, got: {:?}",
         out3.commands
     );
+}
+
+#[test]
+fn mobile_chat_survival_failed_label_and_loading_tap_cancels_preview() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let loading_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let make_img = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 120_000,
+        width: Some(640),
+        height: Some(480),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+    let mut msg = make_message(chat_id, 1, peer_id, "Фото в Survival", 0, None);
+    msg.attachments = vec![
+        make_img(loading_id, "loading.jpg"),
+        make_img(failed_id, "failed.jpg"),
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        loading_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(35),
+        },
+    );
+    snap.attachment_states
+        .insert(failed_id, AttachmentLoadState::Failed("timeout".to_owned()));
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == loading_id))
+        .expect("message row must be rendered");
+
+    let failed_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(failed_badge, Some("Ошибка · повторить"));
+
+    let loading_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == loading_id)
+        .map(|(_, r)| *r)
+        .expect("loading attachment rect");
+
+    tap_rect(&mut ui, loading_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::CancelImagePreview {
+            attachment_id: loading_id,
+        }),
+        "tapping Loading image in Survival must emit CancelImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_attach_button_opens_picker_sheet_with_photo_and_file() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let snap = base_snapshot(chat_id, me_id, peer_id);
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Tap paperclip -> opens ChatAttachPicker sheet without immediately firing OpenPhotoPicker.
+    let attach_rect = ui.chat().layout().attach_rect;
+    tap_rect(&mut ui, attach_rect, 2.0, 10_000_000);
+    let out_open = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(out_open.shell_effects.is_empty());
+    let photo_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_photo_rect
+        .expect("attach sheet must show Фото / видео");
+    let file_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_file_rect
+        .expect("attach sheet must show Файл");
+
+    // Tap "Фото / видео" -> ShellEffect::OpenPhotoPicker and closes sheet.
+    tap_rect(&mut ui, photo_rect, 2.0, 60_000_000);
+    let out_photo = run_frame(&mut ui, &snap, 90_000_000);
+    assert!(
+        out_photo
+            .shell_effects
+            .contains(&ShellEffect::OpenPhotoPicker)
+    );
+    assert_eq!(ui.chat().layout().attach_sheet_photo_rect, None);
+
+    // Re-open attach sheet and tap "Файл" -> ShellEffect::OpenFilePicker.
+    let attach_rect = ui.chat().layout().attach_rect;
+    tap_rect(&mut ui, attach_rect, 2.0, 120_000_000);
+    let _ = run_frame(&mut ui, &snap, 150_000_000);
+    let file_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_file_rect
+        .unwrap_or(file_rect);
+    tap_rect(&mut ui, file_rect, 2.0, 180_000_000);
+    let out_file = run_frame(&mut ui, &snap, 210_000_000);
+    assert!(
+        out_file
+            .shell_effects
+            .contains(&ShellEffect::OpenFilePicker)
+    );
+    assert_eq!(ui.chat().layout().attach_sheet_file_rect, None);
+}
+
+#[test]
+fn mobile_chat_leave_group_waits_for_snapshot_removal_before_popping() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.chats_loaded = true;
+    snap.chats[0].kind = rudis_proto::ChatKind::Group;
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Open members sheet and tap "Выйти из группы".
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 5_000_000);
+    let _ = run_frame(&mut ui, &snap, 10_000_000);
+    let leave_rect = ui
+        .chat()
+        .layout()
+        .sheet_leave_rect
+        .expect("group members sheet must expose leave button");
+    tap_rect(&mut ui, leave_rect, 2.0, 20_000_000);
+    let out_leave = run_frame(&mut ui, &snap, 50_000_000);
+
+    assert!(
+        out_leave
+            .commands
+            .contains(&CoreCommand::LeaveChat { chat_id }),
+        "tapping leave must emit LeaveChat, got: {:?}",
+        out_leave.commands
+    );
+    assert_eq!(
+        ui.stack().current_screen(),
+        ScreenId::Chat(chat_id),
+        "chat screen must remain open until server removes chat from snapshot.chats"
+    );
+    assert!(!ui.stack().has_interactive_overlay());
+
+    // Once server confirms leave and removes chat from snapshot.chats, sync_chat_lifecycle pops it.
+    snap.chats.clear();
+    let _ = run_frame(&mut ui, &snap, 80_000_000);
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
 }

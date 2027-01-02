@@ -320,12 +320,141 @@ impl Default for PeerAudioQueue {
     }
 }
 
+const ADAPTIVE_MIXER_MIN_FRAMES: usize = TARGET_MIXER_BUFFER_SAMPLES / FRAME_SAMPLES_10MS;
+const ADAPTIVE_MIXER_MAX_FRAMES: usize = 4;
+const ADAPTIVE_MIXER_UNDERRUN_WINDOW: Duration = Duration::from_secs(5);
+const ADAPTIVE_MIXER_UNDERRUN_THRESHOLD: usize = 3;
+const ADAPTIVE_MIXER_STEP_UP_COOLDOWN: Duration = Duration::from_secs(4);
+const ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS: u32 = 3_000;
+
+/// Zero-allocation adaptive target buffer controller for the RX playout mixer.
+///
+/// Starts at `min_frames` (20 ms) to preserve low latency on wired/stable links, steps up
+/// by 10 ms (up to 40 ms) when >= 3 playout underruns occur within a sliding 5 s window
+/// (with a step-up cooldown), and steps back down by 10 ms after 30 s of clean active playout.
+pub(super) struct AdaptiveMixerBuffer {
+    min_frames: usize,
+    max_frames: usize,
+    current_frames: usize,
+    underrun_times: [Option<Instant>; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD],
+    underrun_write_idx: usize,
+    last_step_up: Option<Instant>,
+    clean_active_ticks: u32,
+}
+
+impl AdaptiveMixerBuffer {
+    pub(super) fn new() -> Self {
+        let max_allowed = (MAX_MIXER_BUFFER_SAMPLES / FRAME_SAMPLES_10MS).max(1);
+        let min_frames = ADAPTIVE_MIXER_MIN_FRAMES.clamp(1, max_allowed);
+        let max_frames = ADAPTIVE_MIXER_MAX_FRAMES.clamp(min_frames, max_allowed);
+        Self {
+            min_frames,
+            max_frames,
+            current_frames: min_frames,
+            underrun_times: [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD],
+            underrun_write_idx: 0,
+            last_step_up: None,
+            clean_active_ticks: 0,
+        }
+    }
+
+    pub(super) fn target_frames(&self) -> usize {
+        self.current_frames
+    }
+
+    pub(super) fn target_samples(&self) -> usize {
+        self.target_frames()
+            .saturating_mul(FRAME_SAMPLES_10MS)
+            .min(MAX_MIXER_BUFFER_SAMPLES)
+    }
+
+    pub(super) fn record_underrun(&mut self, now: Instant) -> bool {
+        self.clean_active_ticks = 0;
+        self.underrun_times[self.underrun_write_idx] = Some(now);
+        self.underrun_write_idx = (self.underrun_write_idx + 1) % ADAPTIVE_MIXER_UNDERRUN_THRESHOLD;
+
+        let recent_count = self
+            .underrun_times
+            .iter()
+            .flatten()
+            .filter(|&&ts| now.saturating_duration_since(ts) <= ADAPTIVE_MIXER_UNDERRUN_WINDOW)
+            .count();
+
+        if recent_count < ADAPTIVE_MIXER_UNDERRUN_THRESHOLD {
+            return false;
+        }
+
+        let cooldown_elapsed = self.last_step_up.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= ADAPTIVE_MIXER_STEP_UP_COOLDOWN
+        });
+        if !cooldown_elapsed || self.current_frames >= self.max_frames {
+            return false;
+        }
+
+        self.current_frames += 1;
+        self.last_step_up = Some(now);
+        self.underrun_times = [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD];
+        self.underrun_write_idx = 0;
+        tracing::debug!(
+            target_frames = self.current_frames,
+            target_ms = self.current_frames * 10,
+            "adaptive mixer buffer stepped up after underruns"
+        );
+        true
+    }
+
+    pub(super) fn record_underruns(&mut self, now: Instant, count: u64) -> bool {
+        let clamped = count.min(ADAPTIVE_MIXER_UNDERRUN_THRESHOLD as u64);
+        let mut stepped_up = false;
+        for _ in 0..clamped {
+            if self.record_underrun(now) {
+                stepped_up = true;
+            }
+        }
+        stepped_up
+    }
+
+    pub(super) fn on_active_playout_tick(&mut self) -> bool {
+        if self.current_frames <= self.min_frames {
+            self.clean_active_ticks = 0;
+            return false;
+        }
+        self.clean_active_ticks = self.clean_active_ticks.saturating_add(1);
+        if self.clean_active_ticks < ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS {
+            return false;
+        }
+        self.current_frames = self.current_frames.saturating_sub(1).max(self.min_frames);
+        self.clean_active_ticks = 0;
+        tracing::debug!(
+            target_frames = self.current_frames,
+            target_ms = self.current_frames * 10,
+            "adaptive mixer buffer stepped down after clean playout"
+        );
+        true
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.current_frames = self.min_frames;
+        self.underrun_times = [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD];
+        self.underrun_write_idx = 0;
+        self.last_step_up = None;
+        self.clean_active_ticks = 0;
+    }
+}
+
+impl Default for AdaptiveMixerBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RxMixerState {
     pub(super) peer_volumes: HashMap<Uuid, f32>,
     pub(super) screen_volumes: HashMap<Uuid, f32>,
     pub(super) voice_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
     pub(super) screen_audio_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
+    pub(super) adaptive_buffer: AdaptiveMixerBuffer,
     #[cfg(test)]
     pub(super) last_mixed_playout_frame: Option<Vec<i16>>,
 }
@@ -1339,6 +1468,9 @@ pub(super) fn mix_playout_frame_10ms(
                 any = true;
             }
         }
+        if any {
+            mixer.adaptive_buffer.on_active_playout_tick();
+        }
         any
     } else {
         false
@@ -1426,6 +1558,13 @@ pub(super) fn spawn_audio_playout_thread(
                 return;
             }
 
+            if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
+                mixer.adaptive_buffer.reset();
+            }
+            let mut observed_underruns = audio_metrics
+                .playout_underrun_events
+                .load(Ordering::Relaxed);
+
             while !stop_for_thread.load(Ordering::Acquire) {
                 if stream.is_failed() {
                     drop(stream);
@@ -1445,6 +1584,12 @@ pub(super) fn spawn_audio_playout_thread(
                         return;
                     };
                     stream = recovered;
+                    if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
+                        mixer.adaptive_buffer.reset();
+                    }
+                    observed_underruns = audio_metrics
+                        .playout_underrun_events
+                        .load(Ordering::Relaxed);
                     continue;
                 }
 
@@ -1452,6 +1597,19 @@ pub(super) fn spawn_audio_playout_thread(
                 audio_state.set_playout_queued_ms(q_ms);
                 if let Some(cb_ms) = stream.observed_callback_ms() {
                     audio_state.set_hw_cb_ms(cb_ms);
+                }
+
+                let current_underruns = audio_metrics
+                    .playout_underrun_events
+                    .load(Ordering::Relaxed);
+                let new_underruns = current_underruns.saturating_sub(observed_underruns);
+                observed_underruns = current_underruns;
+                if new_underruns > 0
+                    && let Ok(mut mixer) = audio_state.rx_mixer.lock()
+                {
+                    mixer
+                        .adaptive_buffer
+                        .record_underruns(Instant::now(), new_underruns);
                 }
 
                 if stream.is_queue_full() {
@@ -1559,6 +1717,7 @@ pub(super) async fn pump_remote_audio_stream(
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
+            let target_buffer_samples = mixer.adaptive_buffer.target_samples();
             let init_gain = if is_screen_audio {
                 mixer.screen_volumes.get(&peer_id).copied().unwrap_or(1.0)
             } else {
@@ -1579,7 +1738,7 @@ pub(super) async fn pump_remote_audio_stream(
                 &mut queue.samples,
                 samples,
                 1,
-                TARGET_MIXER_BUFFER_SAMPLES,
+                target_buffer_samples,
                 MAX_MIXER_BUFFER_SAMPLES,
                 CROSSFADE_FRAMES_48K,
             );
@@ -3576,5 +3735,121 @@ mod tests {
         );
         assert!(cancelled.is_none());
         assert_eq!(attempts_after_stop, 0);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_starts_at_20ms_and_ignores_rare_underruns() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), TARGET_MIXER_BUFFER_SAMPLES);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 2);
+
+        let t0 = Instant::now();
+        assert!(!buf.record_underrun(t0));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(1)));
+        assert_eq!(buf.target_frames(), 2);
+
+        // Once the first two underruns age out of the 5 s window, another 1-2 rare underruns
+        // still must not trigger a step-up.
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(6_100)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(7)));
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 2);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_steps_up_20_to_30_to_40ms_with_cooldown_and_cap() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        // First burst of 3 underruns within 5 s: 20 ms -> 30 ms.
+        assert!(!buf.record_underrun(t0));
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(500)));
+        assert!(buf.record_underrun(t0 + Duration::from_secs(1)));
+        assert_eq!(buf.target_frames(), 3);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 3);
+
+        // Another burst inside the cooldown window must not jump immediately to 40 ms.
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(1_500)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(2)));
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(2_500)));
+        assert_eq!(buf.target_frames(), 3);
+
+        // After cooldown elapses and the suppressed burst ages out of the 5 s window,
+        // a new burst steps up: 30 ms -> 40 ms.
+        let t_after_cooldown = t0 + Duration::from_secs(8);
+        assert!(!buf.record_underrun(t_after_cooldown));
+        assert!(!buf.record_underrun(t_after_cooldown + Duration::from_millis(300)));
+        assert!(buf.record_underrun(t_after_cooldown + Duration::from_millis(600)));
+        assert_eq!(buf.target_frames(), 4);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 4);
+        assert!(buf.target_samples() <= MAX_MIXER_BUFFER_SAMPLES);
+
+        // Further underruns after cooldown must respect the 40 ms ceiling.
+        let t_capped = t_after_cooldown + Duration::from_secs(6);
+        assert!(!buf.record_underruns(t_capped, 5));
+        assert_eq!(buf.target_frames(), 4);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 4);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_steps_down_40_to_30_to_20ms_after_clean_playout() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        // Raise to 40 ms (4 frames).
+        assert!(buf.record_underruns(t0, 3));
+        assert_eq!(buf.target_frames(), 3);
+        assert!(buf.record_underruns(t0 + Duration::from_secs(5), 3));
+        assert_eq!(buf.target_frames(), 4);
+
+        // 29.99 s of clean ticks is not enough; an underrun resets the clean counter.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert_eq!(buf.target_frames(), 4);
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(35)));
+
+        // Full 30 s of clean active ticks steps down: 40 ms -> 30 ms.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert!(buf.on_active_playout_tick());
+        assert_eq!(buf.target_frames(), 3);
+
+        // Another 30 s of clean active ticks steps down: 30 ms -> 20 ms.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert!(buf.on_active_playout_tick());
+        assert_eq!(buf.target_frames(), 2);
+
+        // Stays clamped at 20 ms floor.
+        for _ in 0..ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert_eq!(buf.target_frames(), 2);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_reset_restores_20ms_and_clears_history() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        assert!(buf.record_underruns(t0, 3));
+        assert!(buf.record_underruns(t0 + Duration::from_secs(5), 3));
+        assert_eq!(buf.target_frames(), 4);
+
+        // Add partial underrun history before reset.
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(6)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(7)));
+
+        buf.reset();
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), TARGET_MIXER_BUFFER_SAMPLES);
+
+        // One underrun right after reset must not combine with pre-reset history.
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(8)));
+        assert_eq!(buf.target_frames(), 2);
     }
 }

@@ -439,6 +439,106 @@ pub struct UiSession<E: Executor = GlExecutor> {
     was_authenticated: bool,
     surface_lost: bool,
     last_sent_ime_fields: Option<Vec<ImeFieldSpec>>,
+    composer_selection_utf16: Option<(usize, usize)>,
+}
+
+/// Converts a UTF-16 code unit offset into a valid UTF-8 byte index in `text`.
+/// Clamps out-of-bounds offsets to `text.len()` and snaps offsets that fall
+/// inside a UTF-16 surrogate pair to the start of that scalar value so the
+/// returned index is always a valid UTF-8 char boundary.
+fn utf16_offset_to_utf8_index(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16_pos >= utf16_offset {
+            return byte_idx;
+        }
+        let next_utf16 = utf16_pos.saturating_add(ch.len_utf16());
+        if utf16_offset < next_utf16 {
+            return byte_idx;
+        }
+        utf16_pos = next_utf16;
+    }
+    text.len()
+}
+
+/// Inserts `insertion` into `text`, replacing the UTF-16 range `selection_start..selection_end`.
+/// Safely normalizes inverted ranges (`start > end`) and clamps out-of-bounds offsets.
+/// Returns `(updated_text, new_cursor_utf16)`.
+fn insert_at_utf16_selection(
+    text: &str,
+    selection_start: usize,
+    selection_end: usize,
+    insertion: &str,
+) -> (String, usize) {
+    let total_utf16 = text.encode_utf16().count();
+    let (raw_start, raw_end) = if selection_start <= selection_end {
+        (selection_start, selection_end)
+    } else {
+        (selection_end, selection_start)
+    };
+    let clamped_start = raw_start.min(total_utf16);
+    let clamped_end = raw_end.min(total_utf16);
+
+    let start_byte = utf16_offset_to_utf8_index(text, clamped_start);
+    let end_byte = utf16_offset_to_utf8_index(text, clamped_end);
+    let (start_byte, end_byte) = if start_byte <= end_byte {
+        (start_byte, end_byte)
+    } else {
+        (end_byte, start_byte)
+    };
+
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_sub(end_byte.saturating_sub(start_byte))
+            .saturating_add(insertion.len()),
+    );
+    out.push_str(&text[..start_byte]);
+    out.push_str(insertion);
+    out.push_str(&text[end_byte..]);
+
+    let prefix_utf16 = text[..start_byte].encode_utf16().count();
+    let inserted_utf16 = insertion.encode_utf16().count();
+    let new_cursor_utf16 = prefix_utf16.saturating_add(inserted_utf16);
+    (out, new_cursor_utf16)
+}
+
+/// Reads and cleans up a temporary picked avatar file on a background thread,
+/// verifying the session epoch and size limit before emitting [`CoreCommand::UploadMyAvatar`].
+fn process_picked_avatar_file(
+    path: &str,
+    filename: String,
+    session_epoch: u64,
+    current_epoch: impl Fn() -> u64,
+    mut send_cmd: impl FnMut(CoreCommand),
+) {
+    if session_epoch != current_epoch() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() <= MAX_AVATAR_FILE_BYTES => match std::fs::read(path) {
+            Ok(bytes) => {
+                if session_epoch == current_epoch() && (bytes.len() as u64) <= MAX_AVATAR_FILE_BYTES
+                {
+                    send_cmd(CoreCommand::UploadMyAvatar { bytes, filename });
+                }
+            }
+            Err(err) => {
+                tracing::warn!("avatar_picked_file: failed to read {path}: {err}");
+            }
+        },
+        Ok(meta) => {
+            tracing::warn!(
+                "avatar_picked_file: file exceeds {} bytes ({} bytes), ignoring",
+                MAX_AVATAR_FILE_BYTES,
+                meta.len()
+            );
+        }
+        Err(err) => {
+            tracing::warn!("avatar_picked_file: failed to stat {path}: {err}");
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn resolve_call_join_command(
@@ -496,6 +596,7 @@ impl<E: Executor> UiSession<E> {
             was_authenticated: false,
             surface_lost: false,
             last_sent_ime_fields: None,
+            composer_selection_utf16: None,
         }
     }
 
@@ -546,6 +647,7 @@ impl<E: Executor> UiSession<E> {
             self.pending_exit_app = false;
             self.surface_lost = false;
             self.last_sent_ime_fields = None;
+            self.composer_selection_utf16 = None;
         }
         self.activity_gen = activity_gen;
         let _ = self.waker.attach(activity_gen, wake_cb);
@@ -565,6 +667,7 @@ impl<E: Executor> UiSession<E> {
         self.pending_notification_target = None;
         self.surface_lost = false;
         self.last_sent_ime_fields = None;
+        self.composer_selection_utf16 = None;
         true
     }
 
@@ -631,6 +734,13 @@ impl<E: Executor> UiSession<E> {
         if !self.is_active_gen(activity_gen) {
             return false;
         }
+        let track_picker_insert = self.mobile_ui.ime().is_picker_open()
+            && matches!(self.mobile_ui.stack().current_screen(), ScreenId::Chat(_));
+        let composer_before = if track_picker_insert {
+            Some(self.mobile_ui.ime_text(ImeFieldId::ChatComposer).to_owned())
+        } else {
+            None
+        };
         self.mobile_ui.on_touch(TouchInput {
             action,
             pointer_id,
@@ -638,7 +748,30 @@ impl<E: Executor> UiSession<E> {
             y,
             time_nanos,
         });
+        if let Some(before) = composer_before {
+            self.reposition_picker_emoji_insertion(&before);
+        }
         true
+    }
+
+    fn reposition_picker_emoji_insertion(&mut self, before: &str) {
+        let after = self.mobile_ui.ime_text(ImeFieldId::ChatComposer);
+        let Some(inserted) = after.strip_prefix(before) else {
+            return;
+        };
+        if inserted.is_empty() {
+            return;
+        }
+        let Some((sel_start, sel_end)) = self.composer_selection_utf16 else {
+            return;
+        };
+        let (updated, new_cursor_utf16) =
+            insert_at_utf16_selection(before, sel_start, sel_end, inserted);
+        self.composer_selection_utf16 = Some((new_cursor_utf16, new_cursor_utf16));
+        if updated != after {
+            self.mobile_ui
+                .on_ime_text(ImeFieldId::ChatComposer, updated);
+        }
     }
 
     pub fn on_insets(
@@ -685,7 +818,7 @@ impl<E: Executor> UiSession<E> {
     pub fn on_activity_event(
         &mut self,
         activity_gen: u64,
-        host: &RudisCoreHost,
+        host: &Arc<RudisCoreHost>,
         bytes: &[u8],
     ) -> Result<bool, ProtocolError> {
         if !self.is_active_gen(activity_gen) {
@@ -696,7 +829,7 @@ impl<E: Executor> UiSession<E> {
         Ok(true)
     }
 
-    fn dispatch_activity_event(&mut self, host: &RudisCoreHost, event: ActivityEvent) {
+    fn dispatch_activity_event(&mut self, host: &Arc<RudisCoreHost>, event: ActivityEvent) {
         match event {
             ActivityEvent::SetAppForeground { foreground } => {
                 if foreground {
@@ -713,13 +846,24 @@ impl<E: Executor> UiSession<E> {
                     self.pending_exit_app = true;
                 }
             }
-            ActivityEvent::TextInput { field_id, text, .. } => {
+            ActivityEvent::TextInput {
+                field_id,
+                text,
+                selection_start,
+                selection_end,
+            } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
+                    if id == ImeFieldId::ChatComposer {
+                        self.composer_selection_utf16 = Some((selection_start, selection_end));
+                    }
                     self.mobile_ui.on_ime_text(id, text);
                 }
             }
             ActivityEvent::TextSubmit { field_id } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
+                    if id == ImeFieldId::ChatComposer {
+                        self.composer_selection_utf16 = None;
+                    }
                     self.mobile_ui.on_ime_submit(id);
                 }
             }
@@ -756,19 +900,23 @@ impl<E: Executor> UiSession<E> {
                 path,
                 filename,
             } => {
-                if session_epoch != host.session_epoch() {
-                    let _ = std::fs::remove_file(&path);
-                    return;
+                let host = Arc::clone(host);
+                let spawn_res = std::thread::Builder::new()
+                    .name("rudis-avatar-read".to_owned())
+                    .spawn(move || {
+                        process_picked_avatar_file(
+                            &path,
+                            filename,
+                            session_epoch,
+                            || host.session_epoch(),
+                            |cmd| {
+                                let _ = host.runtime().send_command(cmd);
+                            },
+                        );
+                    });
+                if let Err(err) = spawn_res {
+                    tracing::warn!("avatar_picked_file: failed to spawn reader thread: {err}");
                 }
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.len() <= MAX_AVATAR_FILE_BYTES
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    let _ = host
-                        .runtime()
-                        .send_command(CoreCommand::UploadMyAvatar { bytes, filename });
-                }
-                let _ = std::fs::remove_file(&path);
             }
             ActivityEvent::PermissionResult { .. } => {}
             ActivityEvent::CallJoinApproved {
@@ -779,6 +927,7 @@ impl<E: Executor> UiSession<E> {
                 let snapshot = host.runtime().snapshot();
                 let cmd = resolve_call_join_command(&snapshot, chat_id, with_video, accept_call_id);
                 let _ = host.runtime().send_command(cmd);
+                self.open_call_screen();
             }
             ActivityEvent::SetCameraEnabled { enabled } => {
                 let _ = host
@@ -817,6 +966,19 @@ impl<E: Executor> UiSession<E> {
                     let _ = host.runtime().send_command(cmd);
                 });
             }
+        }
+    }
+
+    fn open_call_screen(&mut self) {
+        self.dismiss_overlays_and_picker();
+        if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
+            let _ = self.mobile_ui.on_back();
+        }
+        if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
+            self.mobile_ui.replace_root(ScreenId::Chats);
+        }
+        if self.mobile_ui.stack().current_screen() != ScreenId::Call {
+            self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
         }
     }
 
@@ -863,16 +1025,7 @@ impl<E: Executor> UiSession<E> {
             }
             PendingNotificationTarget::Call => {
                 if snapshot.active_call.is_some() {
-                    self.dismiss_overlays_and_picker();
-                    if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
-                        let _ = self.mobile_ui.on_back();
-                    }
-                    if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
-                        self.mobile_ui.replace_root(ScreenId::Chats);
-                    }
-                    if self.mobile_ui.stack().current_screen() != ScreenId::Call {
-                        self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
-                    }
+                    self.open_call_screen();
                 }
                 self.pending_notification_target = None;
             }
@@ -965,8 +1118,12 @@ impl<E: Executor> UiSession<E> {
         if self.was_authenticated && !is_authenticated {
             self.mobile_ui.on_logout(&mut self.avatars);
             self.pending_notification_target = None;
+            self.composer_selection_utf16 = None;
         } else if snapshot.auth_phase == AuthPhase::LoggedOut && !snapshot.restoring_session {
             self.pending_notification_target = None;
+        }
+        if self.mobile_ui.ime_text(ImeFieldId::ChatComposer).is_empty() {
+            self.composer_selection_utf16 = None;
         }
         self.was_authenticated = is_authenticated;
         self.apply_pending_notification_target(snapshot, &mut send_cmd);

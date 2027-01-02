@@ -75,6 +75,8 @@ pub(super) const NODE_SHEET_TAB_SEARCH: GestureNodeId = GestureNodeId(11_002);
 pub(super) const NODE_SHEET_SEARCH_FIELD: GestureNodeId = GestureNodeId(11_003);
 pub(super) const NODE_SHEET_LEAVE_CHAT: GestureNodeId = GestureNodeId(11_004);
 pub(super) const NODE_SHEET_BODY: GestureNodeId = GestureNodeId(11_005);
+pub(super) const NODE_SHEET_ATTACH_PHOTO: GestureNodeId = GestureNodeId(11_006);
+pub(super) const NODE_SHEET_ATTACH_FILE: GestureNodeId = GestureNodeId(11_007);
 pub(super) const NODE_SHEET_DYNAMIC_BASE: u64 = 11_100;
 const NODE_FEED_DYNAMIC_BASE: u64 = 12_000;
 
@@ -124,6 +126,8 @@ pub(super) enum SheetHitAction {
     AddMember(Uuid),
     LeaveChat,
     JumpToResult { seq: i64 },
+    PickPhotoAttachment,
+    PickFileAttachment,
 }
 
 /// Recorded layout geometry from the last render of [`MobileChatScreen`].
@@ -153,6 +157,9 @@ pub struct MobileChatLayout {
     pub sheet_tab_search_rect: Option<Rect>,
     pub sheet_search_rect: Option<Rect>,
     pub sheet_search_result_rects: Vec<(i64, Rect)>,
+    pub sheet_leave_rect: Option<Rect>,
+    pub attach_sheet_photo_rect: Option<Rect>,
+    pub attach_sheet_file_rect: Option<Rect>,
 }
 
 /// Outcome of handling a tap on [`MobileChatScreen`].
@@ -546,7 +553,7 @@ impl MobileChatScreen {
                 self.reply_to_id = None;
             }
             ChatHitAction::OpenAttach => {
-                out.shell_effects.push(ShellEffect::OpenPhotoPicker);
+                out.open_sheet = Some(BottomSheetKind::ChatAttachPicker);
             }
             ChatHitAction::FocusComposer => {
                 out.focus_field = Some(Some(ImeFieldId::ChatComposer));
@@ -610,6 +617,10 @@ impl MobileChatScreen {
                     attachment_id,
                     user_initiated: true,
                 });
+            }
+            FeedHitAction::CancelImagePreview(attachment_id) => {
+                out.commands
+                    .push(CoreCommand::CancelImagePreview { attachment_id });
             }
             FeedHitAction::DownloadFile {
                 attachment_id,
@@ -924,25 +935,41 @@ impl MobileChatScreen {
 
         if let Some(overlay) = args.stack.top_interactive_overlay()
             && let OverlayKind::BottomSheet {
-                kind: BottomSheetKind::ChatMembersAndSearch,
+                kind,
                 drag_offset_px,
                 ..
             } = overlay.kind
         {
-            self.draw_members_search_sheet(SheetDrawArgs {
-                list: args.list,
-                text: args.text,
-                avatars: args.avatars,
-                snapshot: args.snapshot,
-                chat_id: args.chat_id,
-                ime_texts: args.ime_texts,
-                focused: args.focused_field,
-                native_ime_overlay: args.native_ime_overlay,
-                insets: args.insets,
-                vp: (vw, vh),
-                drag_dp: (drag_offset_px / s).round(),
-                s,
-            });
+            let drag_dp = (drag_offset_px / s).round();
+            match kind {
+                BottomSheetKind::ChatMembersAndSearch => {
+                    self.draw_members_search_sheet(SheetDrawArgs {
+                        list: args.list,
+                        text: args.text,
+                        avatars: args.avatars,
+                        snapshot: args.snapshot,
+                        chat_id: args.chat_id,
+                        ime_texts: args.ime_texts,
+                        focused: args.focused_field,
+                        native_ime_overlay: args.native_ime_overlay,
+                        insets: args.insets,
+                        vp: (vw, vh),
+                        drag_dp,
+                        s,
+                    });
+                }
+                BottomSheetKind::ChatAttachPicker => {
+                    self.draw_attach_picker_sheet(
+                        args.list,
+                        args.text,
+                        args.insets,
+                        (vw, vh),
+                        drag_dp,
+                        s,
+                    );
+                }
+                _ => {}
+            }
         }
 
         commands

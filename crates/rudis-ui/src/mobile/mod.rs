@@ -158,6 +158,15 @@ pub struct MobileOutput {
     pub orientation: MobileOrientation,
 }
 
+const PENDING_CREATED_CHAT_TIMEOUT_NS: u64 = 15_000_000_000;
+
+#[derive(Clone, Debug)]
+struct PendingCreatedChat {
+    prev_selected_chat_id: Option<Uuid>,
+    known_chat_ids: HashSet<Uuid>,
+    armed_at_ns: u64,
+}
+
 /// Root mobile UI state machine and dispatcher.
 pub struct MobileUi {
     stack: ScreenStack,
@@ -182,6 +191,9 @@ pub struct MobileUi {
     fullscreen_live: bool,
     had_active_call: bool,
     active_chat_id: Option<Uuid>,
+    pending_created_chat: Option<PendingCreatedChat>,
+    last_selected_chat_id: Option<Uuid>,
+    last_known_chat_ids: HashSet<Uuid>,
     native_ime_overlay: bool,
     pending_commands: Vec<CoreCommand>,
     pending_shell_effects: Vec<ShellEffect>,
@@ -223,6 +235,9 @@ impl MobileUi {
             fullscreen_live: false,
             had_active_call: false,
             active_chat_id: None,
+            pending_created_chat: None,
+            last_selected_chat_id: None,
+            last_known_chat_ids: HashSet::new(),
             native_ime_overlay: false,
             pending_commands: Vec::new(),
             pending_shell_effects: Vec::new(),
@@ -245,6 +260,7 @@ impl MobileUi {
     /// Replaces the root screen on the stack and cleans up transient state
     /// from any exited screens, overlays, or active chats.
     pub fn replace_root(&mut self, root: ScreenId) {
+        self.pending_created_chat = None;
         self.sync_active_chat();
         let next_screens = [root];
         self.cleanup_exited_ui_state(&next_screens);
@@ -256,6 +272,7 @@ impl MobileUi {
     /// cleaning up exited screens/overlays and any previously active different chat
     /// without queuing a stale `SelectChat { chat_id: None }`.
     pub fn open_chat_from_root(&mut self, chat_id: Uuid) {
+        self.pending_created_chat = None;
         self.sync_active_chat();
         let next_screens = [ScreenId::Chats, ScreenId::Chat(chat_id)];
         self.cleanup_exited_ui_state(&next_screens);
@@ -718,6 +735,7 @@ impl MobileUi {
                     self.media_viewer.reset();
                     self.had_active_call = false;
                     self.active_chat_id = None;
+                    self.pending_created_chat = None;
                 }
             }
             AuthPhase::Authenticated => {
@@ -748,6 +766,14 @@ impl MobileUi {
                 Some(BottomSheetKind::CallMore | BottomSheetKind::AudioOutputPicker)
             ) {
                 let _ = self.dismiss_top_overlay();
+            }
+            if self.stack.screens().contains(&ScreenId::Call) {
+                let was_on_call = self.stack.current_screen() == ScreenId::Call;
+                self.stack
+                    .retain_screens(|s| s != ScreenId::Call, ScreenId::Chats);
+                if was_on_call {
+                    self.ime.set_focused_field(None);
+                }
             }
             videos.clear_all(list);
         } else if !has_active_call && !snapshot.camera_preview_active {
@@ -782,16 +808,76 @@ impl MobileUi {
                     _ => None,
                 });
                 if prev_top_chat != next_top_chat {
-                    while self.top_sheet_kind() == Some(BottomSheetKind::ChatMembersAndSearch) {
+                    while self.is_chat_sheet_open() {
                         let _ = self.dismiss_top_overlay();
                     }
                     self.cleanup_chat_exit();
                     self.active_chat_id = next_top_chat;
+                    self.last_selected_chat_id = snapshot.selected_chat_id;
+                    self.last_known_chat_ids.clear();
+                    self.last_known_chat_ids
+                        .extend(snapshot.chats.iter().map(|c| c.id));
                     return;
                 }
             }
         }
+        self.sync_pending_created_chat(snapshot);
+        self.last_selected_chat_id = snapshot.selected_chat_id;
+        self.last_known_chat_ids.clear();
+        self.last_known_chat_ids
+            .extend(snapshot.chats.iter().map(|c| c.id));
         self.sync_active_chat();
+    }
+
+    pub(super) fn arm_pending_created_chat(&mut self, commands: &[CoreCommand], now_ns: u64) {
+        let creating_chat = commands.iter().any(|c| {
+            matches!(
+                c,
+                CoreCommand::CreateDm { .. } | CoreCommand::CreateGroup { .. }
+            )
+        });
+        if creating_chat {
+            self.pending_created_chat = Some(PendingCreatedChat {
+                prev_selected_chat_id: self.last_selected_chat_id,
+                known_chat_ids: self.last_known_chat_ids.clone(),
+                armed_at_ns: now_ns,
+            });
+        }
+    }
+
+    fn sync_pending_created_chat(&mut self, snapshot: &AppStateSnapshot) {
+        let Some(pending) = self.pending_created_chat.as_ref() else {
+            return;
+        };
+        if self.stack.current_screen() != ScreenId::Chats
+            || self
+                .last_frame_time_nanos
+                .saturating_sub(pending.armed_at_ns)
+                > PENDING_CREATED_CHAT_TIMEOUT_NS
+        {
+            self.pending_created_chat = None;
+            return;
+        }
+        let target_chat_id = snapshot
+            .selected_chat_id
+            .filter(|id| {
+                Some(*id) != pending.prev_selected_chat_id
+                    && snapshot.chats.iter().any(|c| c.id == *id)
+            })
+            .or_else(|| {
+                snapshot
+                    .chats
+                    .iter()
+                    .find(|c| !pending.known_chat_ids.contains(&c.id))
+                    .map(|c| c.id)
+            });
+        if let Some(chat_id) = target_chat_id {
+            self.pending_created_chat = None;
+            self.stack.push_screen(ScreenId::Chat(chat_id));
+            self.pending_commands.push(CoreCommand::SelectChat {
+                chat_id: Some(chat_id),
+            });
+        }
     }
 
     fn sync_active_chat(&mut self) {
@@ -828,7 +914,10 @@ impl MobileUi {
     }
 
     fn is_chat_sheet_open(&self) -> bool {
-        self.top_sheet_kind() == Some(BottomSheetKind::ChatMembersAndSearch)
+        matches!(
+            self.top_sheet_kind(),
+            Some(BottomSheetKind::ChatMembersAndSearch | BottomSheetKind::ChatAttachPicker)
+        )
     }
 
     fn close_picker(&mut self) {
@@ -1249,9 +1338,11 @@ impl MobileUi {
         if (chats::CHATS_NODE_MIN..=chats::CHATS_NODE_MAX).contains(&node_id.0) {
             let sheet_open = self.is_new_chat_sheet_open();
             let outcome = self.chats.handle_tap(node_id, &self.ime_texts, sheet_open);
+            self.arm_pending_created_chat(&outcome.commands, now_ns);
             self.pending_commands.extend(outcome.commands);
             self.pending_shell_effects.extend(outcome.shell_effects);
             if let Some(screen) = outcome.push_screen {
+                self.pending_created_chat = None;
                 self.stack.push_screen(screen);
             }
             if let Some(kind) = outcome.open_sheet {
@@ -1403,8 +1494,13 @@ impl MobileUi {
             self.close_picker();
             self.stack.open_bottom_sheet(kind, now_ns);
         }
-        if out.dismiss_sheet_scrim && self.stack.try_dismiss_scrim_tap(now_ns) {
-            self.cleanup_sheet(BottomSheetKind::ChatMembersAndSearch);
+        if out.dismiss_sheet_scrim {
+            let sheet_kind = self.top_sheet_kind();
+            if self.stack.try_dismiss_scrim_tap(now_ns)
+                && let Some(kind) = sheet_kind
+            {
+                self.cleanup_sheet(kind);
+            }
         }
         if out.close_sheet {
             let _ = self.dismiss_top_overlay();
@@ -2011,5 +2107,168 @@ mod wave8_tests {
             frame_time_nanos: 3_000_000,
         });
         assert!(videos.texture_id(VideoSlot::LocalPreview).is_none());
+    }
+
+    #[test]
+    fn test_remote_call_end_removes_call_screen_and_clears_ime_focus() {
+        let mut ui = MobileUi::new();
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+        let chat_id = Uuid::new_v4();
+
+        let in_call = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            chats_loaded: true,
+            chats: vec![rudis_core::ui_contract::ChatSummaryView {
+                id: chat_id,
+                kind: rudis_proto::ChatKind::Dm,
+                title: "Алиса".to_owned(),
+                raw_title: None,
+                peer_user_id: None,
+                peer_online: false,
+                member_count: 2,
+                my_role: None,
+                last_msg_seq: 0,
+                last_read_seq: 0,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            }],
+            active_call: Some(ActiveCallState {
+                call_id: Uuid::new_v4(),
+                chat_id,
+                kind: CallKind::Dm,
+                status: CallStatus::Active,
+                started_at: Utc::now(),
+                connected: true,
+                reconnecting: false,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                local_screen_share: None,
+                participants: Vec::new(),
+            }),
+            ..AppStateSnapshot::default()
+        };
+
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &in_call,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 1_000_000,
+        });
+        ui.stack.push_screen(ScreenId::Chat(chat_id));
+        ui.stack.push_screen(ScreenId::Call);
+        ui.ime.set_focused_field(Some(ImeFieldId::ChatComposer));
+        assert_eq!(ui.stack.current_screen(), ScreenId::Call);
+
+        // Remote hangup: active_call transitions Some -> None.
+        let mut ended = in_call;
+        ended.active_call = None;
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &ended,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 2_000_000,
+        });
+
+        assert!(
+            !ui.stack.screens().contains(&ScreenId::Call),
+            "ScreenId::Call must be removed when call ends remotely, stack={:?}",
+            ui.stack.screens()
+        );
+        assert_eq!(ui.stack.current_screen(), ScreenId::Chat(chat_id));
+        assert_eq!(ui.ime.focused_field(), None);
+    }
+
+    #[test]
+    fn test_created_chat_auto_opens_when_selected_in_snapshot() {
+        let mut ui = MobileUi::new();
+        let existing_id = Uuid::new_v4();
+        let new_chat_id = Uuid::new_v4();
+        ui.stack.replace_root(ScreenId::Chats);
+
+        let before = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            chats_loaded: true,
+            chats: vec![rudis_core::ui_contract::ChatSummaryView {
+                id: existing_id,
+                kind: rudis_proto::ChatKind::Dm,
+                title: "Старый".to_owned(),
+                raw_title: None,
+                peer_user_id: None,
+                peer_online: false,
+                member_count: 2,
+                my_role: None,
+                last_msg_seq: 0,
+                last_read_seq: 0,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            }],
+            selected_chat_id: None,
+            ..AppStateSnapshot::default()
+        };
+        ui.last_frame_time_nanos = 1_000_000;
+        ui.sync_chat_lifecycle(&before);
+
+        ui.arm_pending_created_chat(
+            &[CoreCommand::CreateGroup {
+                title: "Новая группа".to_owned(),
+                member_ids: Vec::new(),
+            }],
+            1_000_000,
+        );
+
+        // Same snapshot before server responds: stays on Chats.
+        ui.last_frame_time_nanos = 2_000_000;
+        ui.sync_chat_lifecycle(&before);
+        assert_eq!(ui.stack.current_screen(), ScreenId::Chats);
+
+        // Server responds and CoreRuntime inserts + selects the new chat.
+        let mut after = before;
+        after.chats.push(rudis_core::ui_contract::ChatSummaryView {
+            id: new_chat_id,
+            kind: rudis_proto::ChatKind::Group,
+            title: "Новая группа".to_owned(),
+            raw_title: Some("Новая группа".to_owned()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 0,
+            last_read_seq: 0,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        });
+        after.selected_chat_id = Some(new_chat_id);
+        ui.last_frame_time_nanos = 3_000_000;
+        ui.sync_chat_lifecycle(&after);
+
+        assert_eq!(ui.stack.current_screen(), ScreenId::Chat(new_chat_id));
+        assert!(ui.pending_commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::SelectChat { chat_id: Some(id) } if *id == new_chat_id
+        )));
+        assert!(ui.pending_created_chat.is_none());
     }
 }

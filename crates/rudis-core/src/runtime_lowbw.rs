@@ -123,6 +123,7 @@ pub(super) struct NetworkProbeOutcome {
 pub(super) struct ImagePreviewOutcome {
     pub session_epoch: u64,
     pub chat_generation: u64,
+    pub request_id: u64,
     pub attachment_id: Uuid,
     pub user_initiated: bool,
     pub is_original_request: bool,
@@ -1156,24 +1157,20 @@ impl CoreWorker {
                     let use_resumable = net_mode == EffectiveNetworkMode::Survival
                         || file_len >= RESUMABLE_UPLOAD_THRESHOLD_BYTES as u64;
                     if use_resumable {
-                        let bytes = tokio::fs::read(&path).await.map_err(|err| {
-                            HttpError::Transport(format!("failed to read upload file: {err}"))
-                        })?;
-                        let sha256 = hex_sha256(&bytes);
                         let spec = ResumableUploadSpec {
                             chat_id,
                             client_upload_id: Uuid::new_v4(),
                             mode,
                             filename: &filename,
                             mime_type: &mime_type,
-                            sha256_expected: Some(&sha256),
+                            sha256_expected: None,
                             chunk_size,
                         };
                         let tracker_map = Arc::clone(&active_uploads);
                         let tracker_http = http.clone();
-                        http.upload_attachment_resumable_tracked(
+                        http.upload_attachment_resumable_from_file(
                             &spec,
-                            &bytes,
+                            &path,
                             |_, _| {},
                             move |upload_id| {
                                 Self::track_resumable_upload_id(
@@ -1236,6 +1233,12 @@ impl CoreWorker {
         self.chat_generation = self.chat_generation.saturating_add(1);
         self.active_chat_cancel.cancel();
         self.active_chat_cancel = CancellationToken::new();
+        for (_, (_, handle)) in self.in_flight_image_preview_tasks.drain() {
+            handle.abort();
+        }
+        for (_, (_, handle)) in self.in_flight_image_original_tasks.drain() {
+            handle.abort();
+        }
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
         self.transient_failed_image_originals.clear();
@@ -1259,6 +1262,33 @@ impl CoreWorker {
         }
         if state_changed {
             self.state.bump_revision();
+        }
+    }
+
+    /// Cancels any in-flight preview or original image load for `attachment_id`, clears pending
+    /// retry/transient-failure tracking, and reverts `AttachmentLoadState::Loading` back to `Idle`.
+    pub(super) fn cancel_image_preview_lowbw(&mut self, attachment_id: Uuid) {
+        if let Some((_, handle)) = self.in_flight_image_preview_tasks.remove(&attachment_id) {
+            handle.abort();
+        }
+        if let Some((_, handle)) = self.in_flight_image_original_tasks.remove(&attachment_id) {
+            handle.abort();
+        }
+        self.in_flight_image_previews.remove(&attachment_id);
+        self.in_flight_image_originals.remove(&attachment_id);
+        self.image_preview_retries.remove(&attachment_id);
+        self.image_preview_attempts.remove(&attachment_id);
+        self.transient_failed_image_previews.remove(&attachment_id);
+        self.transient_failed_image_originals.remove(&attachment_id);
+
+        if matches!(
+            self.state.attachment_states.get(&attachment_id),
+            Some(AttachmentLoadState::Loading { .. })
+        ) {
+            self.state
+                .attachment_states
+                .insert(attachment_id, AttachmentLoadState::Idle);
+            self.commit();
         }
     }
 
@@ -1468,6 +1498,12 @@ impl CoreWorker {
             self.commit();
         }
 
+        self.next_image_preview_request_id = self.next_image_preview_request_id.wrapping_add(1);
+        if self.next_image_preview_request_id == 0 {
+            self.next_image_preview_request_id = 1;
+        }
+        let request_id = self.next_image_preview_request_id;
+
         let tx = self.image_preview_tx.clone();
         let sem = Arc::clone(&self.image_preview_sem);
         let session_epoch = self.session_epoch;
@@ -1480,7 +1516,7 @@ impl CoreWorker {
         let max_dim = self.config.max_decoded_image_dim;
         let max_bytes = Some(self.state.decoded_image_max_bytes());
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let permit = tokio::select! {
                 biased;
                 _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
@@ -1491,6 +1527,7 @@ impl CoreWorker {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
+                    request_id,
                     attachment_id,
                     user_initiated,
                     is_original_request: force_original,
@@ -1503,6 +1540,7 @@ impl CoreWorker {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
+                    request_id,
                     attachment_id,
                     user_initiated,
                     is_original_request: force_original,
@@ -1547,6 +1585,7 @@ impl CoreWorker {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
+                    request_id,
                     attachment_id,
                     user_initiated,
                     is_original_request: force_original,
@@ -1570,6 +1609,7 @@ impl CoreWorker {
                             let _ = tx.send(ImagePreviewOutcome {
                                 session_epoch,
                                 chat_generation,
+                                request_id,
                                 attachment_id,
                                 user_initiated,
                                 is_original_request: force_original,
@@ -1610,6 +1650,7 @@ impl CoreWorker {
                         let _ = tx.send(ImagePreviewOutcome {
                             session_epoch,
                             chat_generation,
+                            request_id,
                             attachment_id,
                             user_initiated,
                             is_original_request: force_original,
@@ -1659,6 +1700,7 @@ impl CoreWorker {
                         let _ = tx.send(ImagePreviewOutcome {
                             session_epoch,
                             chat_generation,
+                            request_id,
                             attachment_id,
                             user_initiated,
                             is_original_request: force_original,
@@ -1685,6 +1727,7 @@ impl CoreWorker {
                         let _ = tx.send(ImagePreviewOutcome {
                             session_epoch,
                             chat_generation,
+                            request_id,
                             attachment_id,
                             user_initiated,
                             is_original_request: force_original,
@@ -1701,6 +1744,7 @@ impl CoreWorker {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
+                    request_id,
                     attachment_id,
                     user_initiated,
                     is_original_request: force_original,
@@ -1722,6 +1766,7 @@ impl CoreWorker {
                                     let _ = tx.send(ImagePreviewOutcome {
                                         session_epoch,
                                         chat_generation,
+                                        request_id,
                                         attachment_id,
                                         user_initiated,
                                         is_original_request: force_original,
@@ -1738,6 +1783,7 @@ impl CoreWorker {
                                     let _ = tx.send(ImagePreviewOutcome {
                                         session_epoch,
                                         chat_generation,
+                                        request_id,
                                         attachment_id,
                                         user_initiated,
                                         is_original_request: force_original,
@@ -1879,6 +1925,7 @@ impl CoreWorker {
                 let _ = tx.send(ImagePreviewOutcome {
                     session_epoch,
                     chat_generation,
+                    request_id,
                     attachment_id,
                     user_initiated,
                     is_original_request: force_original,
@@ -1891,6 +1938,7 @@ impl CoreWorker {
             let _ = tx.send(ImagePreviewOutcome {
                 session_epoch,
                 chat_generation,
+                request_id,
                 attachment_id,
                 user_initiated,
                 is_original_request: force_original,
@@ -1901,6 +1949,19 @@ impl CoreWorker {
                 cache_total_bytes,
             });
         });
+        if force_original {
+            if let Some((_, prev)) = self
+                .in_flight_image_original_tasks
+                .insert(attachment_id, (request_id, handle.abort_handle()))
+            {
+                prev.abort();
+            }
+        } else if let Some((_, prev)) = self
+            .in_flight_image_preview_tasks
+            .insert(attachment_id, (request_id, handle.abort_handle()))
+        {
+            prev.abort();
+        }
     }
 
     pub(super) fn handle_image_preview_outcome_lowbw(&mut self, outcome: ImagePreviewOutcome) {
@@ -1910,12 +1971,30 @@ impl CoreWorker {
         {
             return;
         }
+        // Guard against ABA races (Request -> Cancel -> Request): ignore any outcome whose
+        // request_id does not match the currently tracked in-flight task for this attachment.
+        let is_current_request = if outcome.is_original_request {
+            self.in_flight_image_original_tasks
+                .get(&outcome.attachment_id)
+                .is_some_and(|(id, _)| *id == outcome.request_id)
+        } else {
+            self.in_flight_image_preview_tasks
+                .get(&outcome.attachment_id)
+                .is_some_and(|(id, _)| *id == outcome.request_id)
+        };
+        if !is_current_request {
+            return;
+        }
         if self.http.is_none() {
             if outcome.is_original_request {
                 self.in_flight_image_originals
                     .remove(&outcome.attachment_id);
+                self.in_flight_image_original_tasks
+                    .remove(&outcome.attachment_id);
             } else {
                 self.in_flight_image_previews.remove(&outcome.attachment_id);
+                self.in_flight_image_preview_tasks
+                    .remove(&outcome.attachment_id);
             }
             return;
         }
@@ -1928,8 +2007,12 @@ impl CoreWorker {
                 if outcome.is_original_request {
                     self.in_flight_image_originals
                         .remove(&outcome.attachment_id);
+                    self.in_flight_image_original_tasks
+                        .remove(&outcome.attachment_id);
                 } else {
                     self.in_flight_image_previews.remove(&outcome.attachment_id);
+                    self.in_flight_image_preview_tasks
+                        .remove(&outcome.attachment_id);
                 }
                 if !self
                     .in_flight_image_previews
@@ -1952,6 +2035,16 @@ impl CoreWorker {
                 decoded,
                 local_path,
             } => {
+                let still_tracked = if outcome.is_original_request {
+                    self.in_flight_image_originals
+                        .contains(&outcome.attachment_id)
+                } else {
+                    self.in_flight_image_previews
+                        .contains(&outcome.attachment_id)
+                };
+                if !still_tracked {
+                    return;
+                }
                 // Intentionally keep `outcome.attachment_id` in `in_flight_image_previews`
                 // until Phase 2 finishes so `reconcile_requested_attachments` cannot trigger
                 // a duplicate `RequestImagePreview`.
@@ -1967,11 +2060,18 @@ impl CoreWorker {
                 }
             }
             ImagePreviewPhase::Complete { result, is_preview } => {
-                if outcome.is_original_request {
-                    self.in_flight_image_originals
+                let was_tracked = if outcome.is_original_request {
+                    self.in_flight_image_original_tasks
                         .remove(&outcome.attachment_id);
+                    self.in_flight_image_originals
+                        .remove(&outcome.attachment_id)
                 } else {
-                    self.in_flight_image_previews.remove(&outcome.attachment_id);
+                    self.in_flight_image_preview_tasks
+                        .remove(&outcome.attachment_id);
+                    self.in_flight_image_previews.remove(&outcome.attachment_id)
+                };
+                if !was_tracked {
+                    return;
                 }
                 match result {
                     Ok((decoded, stored)) => {
@@ -2261,7 +2361,10 @@ mod tests {
     use tokio::sync::{broadcast, mpsc, watch};
     use uuid::Uuid;
 
-    use super::{CAMERA_PAUSED_LOW_BW_BANNER, ImagePreviewOutcome, ImagePreviewPhase};
+    use super::{
+        CAMERA_PAUSED_LOW_BW_BANNER, ImagePreviewError, ImagePreviewOutcome, ImagePreviewPhase,
+        ImagePreviewRetryEntry,
+    };
     use crate::http_client::{HttpClient, SessionTokens};
     use crate::runtime::{CoreRuntimeConfig, CoreWorker, SharedRenderTelemetry, WorkerDeps};
     use crate::store::{AppState, AttachmentCache};
@@ -2272,7 +2375,7 @@ mod tests {
         JoinParams, MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine,
         NoopNotificationSink, VoiceMode,
     };
-    use crate::ui_contract::{ActiveCallState, AttachmentLoadState};
+    use crate::ui_contract::{ActiveCallState, AttachmentLoadState, CoreCommand};
 
     struct ToggleFailCameraMedia {
         inner: MockMediaEngine,
@@ -2679,6 +2782,10 @@ mod tests {
 
         // Simulate Phase 1 (FirstFrameStatic) completed in Chat A while Phase 2 is still in flight.
         worker.in_flight_image_previews.insert(gif_id);
+        let dummy_task = tokio::spawn(std::future::pending::<()>());
+        worker
+            .in_flight_image_preview_tasks
+            .insert(gif_id, (1, dummy_task.abort_handle()));
         let static_frame = Arc::new(DecodedRgba {
             w: 4,
             h: 4,
@@ -2689,6 +2796,7 @@ mod tests {
         worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
             session_epoch: worker.session_epoch,
             chat_generation: worker.chat_generation,
+            request_id: 1,
             attachment_id: gif_id,
             user_initiated: true,
             is_original_request: false,
@@ -3746,6 +3854,318 @@ mod tests {
             Some(8)
         );
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_image_preview_aborts_in_flight_task_and_reverts_loading_to_idle() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let att_id = Uuid::new_v4();
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let release_response = Arc::new(tokio::sync::Notify::new());
+        let started_srv = Arc::clone(&request_started);
+        let release_srv = Arc::clone(&release_response);
+
+        let app = Router::new().route(
+            &format!("/api/v1/attachments/{att_id}"),
+            get(move || {
+                let started_srv = Arc::clone(&started_srv);
+                let release_srv = Arc::clone(&release_srv);
+                async move {
+                    started_srv.notify_one();
+                    release_srv.notified().await;
+                    (StatusCode::OK, Vec::<u8>::new()).into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        let snapshot_rx = worker.snapshot_tx.subscribe();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Start an in-flight preview download and seed retry / transient-failure tracking.
+        worker.spawn_request_image_preview_lowbw(http, att_id, true);
+        tokio::time::timeout(Duration::from_secs(3), request_started.notified())
+            .await
+            .expect("preview HTTP request started");
+
+        worker.image_preview_retries.insert(
+            att_id,
+            ImagePreviewRetryEntry {
+                next_retry_at: tokio::time::Instant::now() + Duration::from_secs(30),
+                user_initiated: true,
+                chat_generation: worker.chat_generation,
+                force_original: false,
+            },
+        );
+        worker.transient_failed_image_originals.insert(att_id);
+
+        assert!(worker.in_flight_image_previews.contains(&att_id));
+        assert!(worker.in_flight_image_preview_tasks.contains_key(&att_id));
+        assert!(matches!(
+            snapshot_rx.borrow().attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Loading { .. })
+        ));
+        let rev_before = snapshot_rx.borrow().revision;
+
+        // Cancel via CoreCommand::CancelImagePreview.
+        worker
+            .handle_command(
+                CoreCommand::CancelImagePreview {
+                    attachment_id: att_id,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert!(!worker.in_flight_image_previews.contains(&att_id));
+        assert!(!worker.in_flight_image_originals.contains(&att_id));
+        assert!(!worker.in_flight_image_preview_tasks.contains_key(&att_id));
+        assert!(!worker.in_flight_image_original_tasks.contains_key(&att_id));
+        assert!(!worker.image_preview_retries.contains_key(&att_id));
+        assert!(!worker.transient_failed_image_originals.contains(&att_id));
+        assert_eq!(
+            worker.state.attachment_states.get(&att_id),
+            Some(&AttachmentLoadState::Idle)
+        );
+        assert_eq!(
+            snapshot_rx.borrow().attachment_states.get(&att_id),
+            Some(&AttachmentLoadState::Idle)
+        );
+        assert!(snapshot_rx.borrow().revision > rev_before);
+
+        // Even if the server is released, the aborted task must not send a completion outcome.
+        release_response.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(worker.image_preview_rx.try_recv().is_err());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_restart_image_preview_ignores_stale_outcome_aba_race() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let att_id = Uuid::new_v4();
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let release_response = Arc::new(tokio::sync::Notify::new());
+        let started_srv = Arc::clone(&request_started);
+        let release_srv = Arc::clone(&release_response);
+
+        let app = Router::new().route(
+            &format!("/api/v1/attachments/{att_id}"),
+            get(move || {
+                let started_srv = Arc::clone(&started_srv);
+                let release_srv = Arc::clone(&release_srv);
+                async move {
+                    started_srv.notify_one();
+                    release_srv.notified().await;
+                    (StatusCode::OK, Vec::<u8>::new()).into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Task 1 starts (req1).
+        worker.spawn_request_image_preview_lowbw(http.clone(), att_id, true);
+        tokio::time::timeout(Duration::from_secs(3), request_started.notified())
+            .await
+            .expect("task 1 HTTP request started");
+        let req1 = worker
+            .in_flight_image_preview_tasks
+            .get(&att_id)
+            .expect("task 1 tracked")
+            .0;
+        assert!(req1 > 0);
+
+        // Cancel Task 1.
+        worker
+            .handle_command(
+                CoreCommand::CancelImagePreview {
+                    attachment_id: att_id,
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert!(!worker.in_flight_image_previews.contains(&att_id));
+        assert!(!worker.in_flight_image_preview_tasks.contains_key(&att_id));
+
+        // Task 2 starts (req2) for the same attachment.
+        worker.spawn_request_image_preview_lowbw(http, att_id, true);
+        tokio::time::timeout(Duration::from_secs(3), request_started.notified())
+            .await
+            .expect("task 2 HTTP request started");
+        let (req2, task2_handle) = {
+            let entry = worker
+                .in_flight_image_preview_tasks
+                .get(&att_id)
+                .expect("task 2 tracked");
+            (entry.0, entry.1.clone())
+        };
+        assert!(req2 > req1);
+
+        // Stale Cancelled outcome from Task 1 (req1) must be ignored.
+        worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
+            session_epoch: worker.session_epoch,
+            chat_generation: worker.chat_generation,
+            request_id: req1,
+            attachment_id: att_id,
+            user_initiated: true,
+            is_original_request: false,
+            phase: ImagePreviewPhase::Cancelled,
+            cache_total_bytes: None,
+        });
+        assert!(worker.in_flight_image_previews.contains(&att_id));
+        assert_eq!(
+            worker
+                .in_flight_image_preview_tasks
+                .get(&att_id)
+                .map(|(id, _)| *id),
+            Some(req2)
+        );
+        assert!(matches!(
+            worker.state.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Loading { .. })
+        ));
+
+        // Stale transient failure from Task 1 (req1) must not clear Task 2 or schedule retries.
+        worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
+            session_epoch: worker.session_epoch,
+            chat_generation: worker.chat_generation,
+            request_id: req1,
+            attachment_id: att_id,
+            user_initiated: true,
+            is_original_request: false,
+            phase: ImagePreviewPhase::Complete {
+                result: Err(ImagePreviewError {
+                    message: "stale timeout".to_string(),
+                    transient: true,
+                }),
+                is_preview: true,
+            },
+            cache_total_bytes: None,
+        });
+        assert!(worker.in_flight_image_previews.contains(&att_id));
+        assert_eq!(
+            worker
+                .in_flight_image_preview_tasks
+                .get(&att_id)
+                .map(|(id, _)| *id),
+            Some(req2)
+        );
+        assert!(matches!(
+            worker.state.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Loading { .. })
+        ));
+        assert!(!worker.image_preview_retries.contains_key(&att_id));
+        assert!(!worker.transient_failed_image_previews.contains(&att_id));
+
+        // Stale Ok outcome from Task 1 (req1) must not overwrite decoded image or untrack Task 2.
+        let stale_decoded = Arc::new(DecodedRgba {
+            w: 2,
+            h: 2,
+            has_alpha: false,
+            rgba: vec![1; 2 * 2 * 4],
+            frames: Vec::new(),
+        });
+        worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
+            session_epoch: worker.session_epoch,
+            chat_generation: worker.chat_generation,
+            request_id: req1,
+            attachment_id: att_id,
+            user_initiated: true,
+            is_original_request: false,
+            phase: ImagePreviewPhase::Complete {
+                result: Ok((stale_decoded, None)),
+                is_preview: true,
+            },
+            cache_total_bytes: None,
+        });
+        assert!(worker.in_flight_image_previews.contains(&att_id));
+        assert!(!worker.state.has_decoded_image(att_id));
+
+        // Current outcome from Task 2 (req2) completes cleanly and releases tracking.
+        let fresh_decoded = Arc::new(DecodedRgba {
+            w: 6,
+            h: 6,
+            has_alpha: false,
+            rgba: vec![200; 6 * 6 * 4],
+            frames: Vec::new(),
+        });
+        worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
+            session_epoch: worker.session_epoch,
+            chat_generation: worker.chat_generation,
+            request_id: req2,
+            attachment_id: att_id,
+            user_initiated: true,
+            is_original_request: false,
+            phase: ImagePreviewPhase::Complete {
+                result: Ok((fresh_decoded, None)),
+                is_preview: true,
+            },
+            cache_total_bytes: None,
+        });
+        assert!(!worker.in_flight_image_previews.contains(&att_id));
+        assert!(!worker.in_flight_image_preview_tasks.contains_key(&att_id));
+        assert!(worker.state.has_decoded_image(att_id));
+        assert_eq!(
+            worker
+                .state
+                .snapshot()
+                .decoded_images
+                .get(&att_id)
+                .map(|d| d.w),
+            Some(6)
+        );
+        assert!(matches!(
+            worker.state.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Ready { local_path: None })
+        ));
+
+        task2_handle.abort();
         server_task.abort();
     }
 }

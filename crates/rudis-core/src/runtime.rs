@@ -765,6 +765,9 @@ struct CoreWorker {
     image_preview_sem: Arc<tokio::sync::Semaphore>,
     in_flight_image_previews: HashSet<Uuid>,
     in_flight_image_originals: HashSet<Uuid>,
+    next_image_preview_request_id: u64,
+    in_flight_image_preview_tasks: HashMap<Uuid, (u64, tokio::task::AbortHandle)>,
+    in_flight_image_original_tasks: HashMap<Uuid, (u64, tokio::task::AbortHandle)>,
     image_preview_retries: HashMap<Uuid, ImagePreviewRetryEntry>,
     image_preview_attempts: HashMap<Uuid, u8>,
     transient_failed_image_previews: HashSet<Uuid>,
@@ -902,6 +905,9 @@ impl CoreWorker {
             image_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS)),
             in_flight_image_previews: HashSet::new(),
             in_flight_image_originals: HashSet::new(),
+            next_image_preview_request_id: 0,
+            in_flight_image_preview_tasks: HashMap::new(),
+            in_flight_image_original_tasks: HashMap::new(),
             image_preview_retries: HashMap::new(),
             image_preview_attempts: HashMap::new(),
             transient_failed_image_previews: HashSet::new(),
@@ -936,6 +942,12 @@ impl CoreWorker {
         self.remote_audio_queue.clear();
         self.in_flight_image_previews.clear();
         self.in_flight_image_originals.clear();
+        for (_, (_, handle)) in self.in_flight_image_preview_tasks.drain() {
+            handle.abort();
+        }
+        for (_, (_, handle)) in self.in_flight_image_original_tasks.drain() {
+            handle.abort();
+        }
         self.image_preview_retries.clear();
         self.image_preview_attempts.clear();
         self.transient_failed_image_previews.clear();
@@ -3069,6 +3081,12 @@ impl CoreWorker {
         for (_, handle) in self.in_flight_download_tasks.drain() {
             handle.abort();
         }
+        for (_, (_, handle)) in self.in_flight_image_preview_tasks.drain() {
+            handle.abort();
+        }
+        for (_, (_, handle)) in self.in_flight_image_original_tasks.drain() {
+            handle.abort();
+        }
         self.chat_generation = self.chat_generation.saturating_add(1);
         self.active_chat_cancel.cancel();
         self.active_chat_cancel = CancellationToken::new();
@@ -4232,6 +4250,9 @@ impl CoreWorker {
                 if self.state.remove_pending_upload(attachment_id) {
                     self.commit();
                 }
+            }
+            CoreCommand::CancelImagePreview { attachment_id } => {
+                self.cancel_image_preview_lowbw(attachment_id);
             }
             authed => {
                 let Some(http) = self.require_http() else {

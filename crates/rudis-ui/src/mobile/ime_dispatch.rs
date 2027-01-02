@@ -103,6 +103,7 @@ impl MobileUi {
                     && self.is_new_chat_sheet_open() =>
             {
                 let out = self.chats.submit_create_group(&self.ime_texts);
+                self.arm_pending_created_chat(&out.commands, self.last_frame_time_nanos);
                 self.pending_commands.extend(out.commands);
                 self.pending_shell_effects.extend(out.shell_effects);
                 if out.close_sheet {

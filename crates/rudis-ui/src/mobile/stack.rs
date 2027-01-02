@@ -29,6 +29,7 @@ pub enum ScreenId {
 pub enum BottomSheetKind {
     NewChatOrGroup,
     ChatMembersAndSearch,
+    ChatAttachPicker,
     CallMore,
     AudioOutputPicker,
     GifEmojiPicker,

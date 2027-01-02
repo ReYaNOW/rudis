@@ -675,24 +675,40 @@ fn mobile_call_survival_shows_badge_and_screen_audio_toggle_while_normal_is_clea
     assert_eq!(normal_layout.survival_video_status_label, None);
     assert_eq!(normal_layout.screen_audio_toggle_rect, None);
 
-    // 2. Survival mode with TileScreen: shows "12–15 КБ/с", "Тайловая демка", and "Звук демки" button.
+    // 2. Survival mode with TileScreen: shows "12–15 КБ/с" and "Тайловая демка",
+    //    but hides "Звук демки" while the sharer has no screen audio track.
     snap.effective_network_mode = EffectiveNetworkMode::Survival;
     snap.network_mode_pref = NetworkModePreference::LowBandwidth;
     snap.survival_video_status = SurvivalVideoStatus::TileScreen;
     snap.screen_audio_override = false;
     let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 3_000_000);
-    let surv_layout = ui.call().layout().clone();
+    let no_audio_layout = ui.call().layout().clone();
     assert_eq!(
-        surv_layout.survival_badge_label.as_deref(),
+        no_audio_layout.survival_badge_label.as_deref(),
         Some("12–15 КБ/с")
     );
     assert_eq!(
-        surv_layout.survival_video_status_label.as_deref(),
+        no_audio_layout.survival_video_status_label.as_deref(),
         Some("Тайловая демка")
     );
+    assert_eq!(
+        no_audio_layout.screen_audio_toggle_rect, None,
+        "Звук демки must be hidden when sharer has screen_audio_active == false"
+    );
+
+    // 2b. Once sharer publishes screen audio, "Звук демки" button appears.
+    if let Some(call) = snap.active_call.as_mut() {
+        for p in &mut call.participants {
+            if p.screen_sharing {
+                p.screen_audio_active = true;
+            }
+        }
+    }
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 4_000_000);
+    let surv_layout = ui.call().layout().clone();
     let audio_btn = surv_layout
         .screen_audio_toggle_rect
-        .expect("Survival LIVE card must expose screen audio toggle");
+        .expect("Survival LIVE card must expose screen audio toggle when screen_audio_active");
 
     // Tapping "Звук демки" emits SetScreenShareAudioOverride(true) and does NOT enter fullscreen.
     tap_rect(&mut ui, audio_btn, 2.0, 10_000_000);

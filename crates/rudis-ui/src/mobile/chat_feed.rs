@@ -67,6 +67,7 @@ pub(super) enum FeedHitAction {
     },
     OpenMedia(AttachmentDto),
     LoadImagePreview(Uuid),
+    CancelImagePreview(Uuid),
     DownloadFile {
         attachment_id: Uuid,
         mime_type: String,
@@ -762,7 +763,7 @@ pub(super) fn render_feed_overlays(
                                 GestureNodeId(*out.next_node),
                                 abs,
                                 if is_survival {
-                                    FeedHitAction::LoadImagePreview(att.id)
+                                    FeedHitAction::CancelImagePreview(att.id)
                                 } else {
                                     FeedHitAction::OpenMedia(att.clone())
                                 },
@@ -770,7 +771,7 @@ pub(super) fn render_feed_overlays(
                             *out.next_node += 1;
                         }
                         Some(AttachmentLoadState::Failed(_)) => {
-                            let label = "Повторить".to_owned();
+                            let label = "Ошибка · повторить".to_owned();
                             draw_centered_media_pill(ctx.list, ctx.text, abs, &label, s);
                             att_badges.push((att.id, label));
                             out.hits.push((

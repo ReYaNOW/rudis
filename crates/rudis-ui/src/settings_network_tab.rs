@@ -18,7 +18,7 @@ use crate::{UiAction, UiCursor};
 
 const MODE_CARD_H: f32 = 164.0;
 const CARD_GAP: f32 = 14.0;
-const ENCODER_CARD_H: f32 = 106.0;
+const ENCODER_CARD_H: f32 = 124.0;
 
 pub(crate) fn compute_network_layout(
     layout: &mut SettingsModalLayout,
@@ -48,7 +48,7 @@ pub(crate) fn compute_network_layout(
     let sw_y = snap_dp(enc_y + 42.0, s);
     layout.toggle_hw_h264_disabled_rect = Some(snap_rect(Rect::new(sw_x, sw_y, 42.0, 22.0), s));
     layout.toggle_hw_h264_disabled_row_rect = Some(snap_rect(
-        Rect::new(cx + 12.0, sw_y - 4.0, (cw - 24.0).max(160.0), 52.0),
+        Rect::new(cx + 12.0, sw_y - 4.0, (cw - 24.0).max(160.0), 68.0),
         s,
     ));
 }
@@ -244,6 +244,15 @@ impl SettingsModalState {
                 TextStyle::sans(11.5, palette::TEXT_MUTED).ellipsis(),
                 s,
             );
+            draw_text(
+                list,
+                ts,
+                (snap_dp(enc_card.x + 16.0, s), snap_dp(sw.y + 44.0, s)),
+                (enc_card.w - 32.0).max(120.0),
+                "Применится со следующего запуска демки или звонка",
+                TextStyle::sans(11.5, palette::TEXT_MUTED),
+                s,
+            );
         }
     }
 }
@@ -398,5 +407,54 @@ mod tests {
         snap.hw_h264_disabled = true;
         let actions = click_center(&mut modal, &snap, &mut ts, vp, hw_r);
         assert!(actions.contains(&UiAction::Core(CoreCommand::SetHwH264Disabled(false))));
+    }
+
+    #[test]
+    fn settings_network_hw_h264_row_fits_without_overlap_on_desktop_viewports() {
+        let snap = AppStateSnapshot::default();
+        for vp in [
+            Viewport::new(2560, 1440, 1.333),
+            Viewport::new(1280, 720, 1.0),
+        ] {
+            let mut ts = TextSystem::without_fallback();
+            let mut icons = IconRasterizer::new(vp.scale);
+            let mut avatars = AvatarTextureCache::new();
+            let mut video_textures = VideoTexturePool::new();
+            let video_frames = HashMap::new();
+            let mut modal = SettingsModalState::new();
+            modal.open_on_tab(SettingsTab::Network, &snap);
+
+            let mut list = DrawList::new();
+            list.begin(vp.width_px, vp.height_px, vp.scale, None);
+            ts.begin_frame(&mut list);
+            let mut ctx = CallRenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                video_frames: &video_frames,
+                video_textures: &mut video_textures,
+                avatars: &mut avatars,
+            };
+            modal.render(&mut ctx, &snap, vp);
+
+            let layout = modal.layout();
+            let mode_r = layout.network_mode_auto_rect.expect("mode rect");
+            let hw_sw = layout.toggle_hw_h264_disabled_rect.expect("hw toggle");
+            let hw_row = layout
+                .toggle_hw_h264_disabled_row_rect
+                .expect("hw toggle row");
+            assert!(
+                mode_r.bottom() < hw_row.y,
+                "mode buttons must not overlap hw h264 row on {vp:?}"
+            );
+            assert!(
+                hw_row.y <= hw_sw.y && hw_sw.bottom() <= hw_row.bottom(),
+                "hw switch must sit inside its row rect on {vp:?}"
+            );
+            assert!(
+                hw_row.bottom() <= layout.card_rect.bottom(),
+                "hw h264 row must fit inside modal card on {vp:?}"
+            );
+        }
     }
 }

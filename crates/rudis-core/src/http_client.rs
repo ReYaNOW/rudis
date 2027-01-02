@@ -27,7 +27,7 @@ use rudis_proto::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::io::ReaderStream;
 use url::Url;
@@ -1174,6 +1174,78 @@ impl HttpClient {
         &self,
         spec: &ResumableUploadSpec<'_>,
         data: &[u8],
+        on_progress: F,
+        on_upload_id: G,
+    ) -> Result<AttachmentDto, HttpError>
+    where
+        F: FnMut(u64, u64),
+        G: FnMut(Option<Uuid>),
+    {
+        self.upload_attachment_resumable_source(
+            spec,
+            ResumableUploadSource::Bytes(data),
+            on_progress,
+            on_upload_id,
+        )
+        .await
+    }
+
+    /// Streams an attachment directly from `path` using the resumable chunked protocol
+    /// (`uploads/init` -> `uploads/{id}/chunk?offset=N` -> `uploads/{id}/complete`), computing
+    /// `total_bytes` and SHA-256 in a blocking streaming pass and reading only one chunk at a time
+    /// from disk.
+    pub async fn upload_attachment_resumable_from_file<F, G>(
+        &self,
+        spec: &ResumableUploadSpec<'_>,
+        path: &Path,
+        on_progress: F,
+        on_upload_id: G,
+    ) -> Result<AttachmentDto, HttpError>
+    where
+        F: FnMut(u64, u64),
+        G: FnMut(Option<Uuid>),
+    {
+        let path_owned = path.to_path_buf();
+        let (total_bytes, computed_sha256) =
+            tokio::task::spawn_blocking(move || compute_file_size_and_sha256_hex(&path_owned))
+                .await
+                .map_err(|err| {
+                    HttpError::Transport(format!("failed to hash upload file: {err}"))
+                })??;
+
+        if total_bytes == 0 {
+            return Err(HttpError::Validation(
+                "resumable upload payload must not be empty".to_string(),
+            ));
+        }
+
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|err| HttpError::Transport(format!("failed to open upload file: {err}")))?;
+
+        let effective_spec = ResumableUploadSpec {
+            chat_id: spec.chat_id,
+            client_upload_id: spec.client_upload_id,
+            mode: spec.mode,
+            filename: spec.filename,
+            mime_type: spec.mime_type,
+            sha256_expected: Some(spec.sha256_expected.unwrap_or(computed_sha256.as_str())),
+            chunk_size: spec.chunk_size,
+        };
+
+        self.upload_attachment_resumable_source(
+            &effective_spec,
+            ResumableUploadSource::File { file, total_bytes },
+            on_progress,
+            on_upload_id,
+        )
+        .await
+    }
+
+    async fn upload_attachment_resumable_source<F, G>(
+        &self,
+        spec: &ResumableUploadSpec<'_>,
+        mut source: ResumableUploadSource<'_>,
         mut on_progress: F,
         mut on_upload_id: G,
     ) -> Result<AttachmentDto, HttpError>
@@ -1181,14 +1253,14 @@ impl HttpClient {
         F: FnMut(u64, u64),
         G: FnMut(Option<Uuid>),
     {
-        if data.is_empty() {
+        let total_bytes_u64 = source.len();
+        if total_bytes_u64 == 0 {
             return Err(HttpError::Validation(
                 "resumable upload payload must not be empty".to_string(),
             ));
         }
-        let total_bytes_i64 = i64::try_from(data.len())
+        let total_bytes_i64 = i64::try_from(total_bytes_u64)
             .map_err(|_| HttpError::Validation("upload size overflows i64".to_string()))?;
-        let total_bytes_u64 = data.len() as u64;
 
         let chat_seg = spec.chat_id.to_string();
         let init_url = self.endpoint(&["api", "v1", "chats", &chat_seg, "uploads", "init"])?;
@@ -1221,31 +1293,32 @@ impl HttpClient {
             .min(server_chunk_size)
             .min(MAX_RESUMABLE_CHUNK_BYTES);
 
-        let mut offset = usize::try_from(init_resp.received_bytes).map_err(|_| {
+        let mut offset = u64::try_from(init_resp.received_bytes).map_err(|_| {
             HttpError::Transport(format!(
                 "invalid negative received_bytes from upload init: {}",
                 init_resp.received_bytes
             ))
         })?;
-        if offset > data.len() {
+        if offset > total_bytes_u64 {
             let _ = self.abort_resumable_upload(upload_id).await;
             on_upload_id(None);
             return Err(HttpError::Transport(format!(
-                "server received_bytes {offset} exceeds local payload length {}",
-                data.len()
+                "server received_bytes {offset} exceeds local payload length {total_bytes_u64}"
             )));
         }
 
-        on_progress(offset as u64, total_bytes_u64);
+        on_progress(offset, total_bytes_u64);
 
         let mut upload_seg = upload_id.to_string();
         let mut conflict_resyncs = 0usize;
         let mut consecutive_retries = 0usize;
         let mut total_retries = 0usize;
 
-        while offset < data.len() {
-            let end = offset.saturating_add(effective_chunk_size).min(data.len());
-            let chunk = data[offset..end].to_vec();
+        while offset < total_bytes_u64 {
+            let remaining = total_bytes_u64.saturating_sub(offset);
+            let chunk_len = usize::try_from(remaining.min(effective_chunk_size as u64))
+                .unwrap_or(effective_chunk_size);
+            let chunk = source.read_chunk(offset, chunk_len).await?;
             let mut chunk_url = self.endpoint(&["api", "v1", "uploads", &upload_seg, "chunk"])?;
             chunk_url
                 .query_pairs_mut()
@@ -1265,21 +1338,20 @@ impl HttpClient {
                         match parse_json_response::<ResumableUploadChunkResponse>(resp).await {
                             Ok(parsed) => {
                                 let next_offset =
-                                    usize::try_from(parsed.received_bytes).map_err(|_| {
+                                    u64::try_from(parsed.received_bytes).map_err(|_| {
                                         HttpError::Transport(format!(
                                             "invalid received_bytes in chunk response: {}",
                                             parsed.received_bytes
                                         ))
                                     })?;
-                                if next_offset <= offset || next_offset > data.len() {
+                                if next_offset <= offset || next_offset > total_bytes_u64 {
                                     return Err(HttpError::Transport(format!(
-                                        "server returned out-of-range received_bytes {next_offset} (prev {offset}, total {})",
-                                        data.len()
+                                        "server returned out-of-range received_bytes {next_offset} (prev {offset}, total {total_bytes_u64})"
                                     )));
                                 }
                                 offset = next_offset;
                                 consecutive_retries = 0;
-                                on_progress(offset as u64, total_bytes_u64);
+                                on_progress(offset, total_bytes_u64);
                                 continue;
                             }
                             Err(err) => err,
@@ -1289,9 +1361,8 @@ impl HttpClient {
                             Ok(err_bytes) => {
                                 if let Ok(conflict) =
                                     serde_json::from_slice::<ResumableUploadConflict>(&err_bytes)
-                                    && let Ok(valid_offset) =
-                                        usize::try_from(conflict.received_bytes)
-                                    && valid_offset <= data.len()
+                                    && let Ok(valid_offset) = u64::try_from(conflict.received_bytes)
+                                    && valid_offset <= total_bytes_u64
                                     && conflict_resyncs < MAX_UPLOAD_CONFLICT_RESYNCS
                                 {
                                     conflict_resyncs += 1;
@@ -1299,7 +1370,7 @@ impl HttpClient {
                                         consecutive_retries = 0;
                                     }
                                     offset = valid_offset;
-                                    on_progress(offset as u64, total_bytes_u64);
+                                    on_progress(offset, total_bytes_u64);
                                     continue;
                                 }
                                 return Err(decode_error_body(status, &err_bytes));
@@ -1374,18 +1445,17 @@ impl HttpClient {
                         on_progress(total_bytes_u64, total_bytes_u64);
                         return Ok(attachment);
                     }
-                    let server_offset = usize::try_from(resumed.received_bytes).map_err(|_| {
+                    let server_offset = u64::try_from(resumed.received_bytes).map_err(|_| {
                         HttpError::Transport(format!(
                             "invalid negative received_bytes from upload resume init: {}",
                             resumed.received_bytes
                         ))
                     })?;
-                    if server_offset > data.len() {
+                    if server_offset > total_bytes_u64 {
                         let _ = self.abort_resumable_upload(resumed.upload_id).await;
                         on_upload_id(None);
                         return Err(HttpError::Transport(format!(
-                            "server received_bytes {server_offset} exceeds local payload length {}",
-                            data.len()
+                            "server received_bytes {server_offset} exceeds local payload length {total_bytes_u64}"
                         )));
                     }
                     if resumed.upload_id != upload_id {
@@ -1397,7 +1467,7 @@ impl HttpClient {
                         consecutive_retries = 0;
                     }
                     offset = server_offset;
-                    on_progress(offset as u64, total_bytes_u64);
+                    on_progress(offset, total_bytes_u64);
                 }
                 Err(resync_err) if !is_retryable_upload_chunk_error(&resync_err) => {
                     return Err(resync_err);
@@ -2288,6 +2358,83 @@ fn parse_content_range_header(raw: &str) -> Option<(u64, u64, u64)> {
 fn parse_content_range_unsatisfied(raw: &str) -> Option<u64> {
     let rest = raw.trim().strip_prefix("bytes */")?;
     rest.parse::<u64>().ok()
+}
+
+enum ResumableUploadSource<'a> {
+    Bytes(&'a [u8]),
+    File {
+        file: tokio::fs::File,
+        total_bytes: u64,
+    },
+}
+
+impl ResumableUploadSource<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(data) => data.len() as u64,
+            Self::File { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    async fn read_chunk(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, HttpError> {
+        match self {
+            Self::Bytes(data) => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    HttpError::Transport(format!("upload offset {offset} overflows usize"))
+                })?;
+                let end = start.saturating_add(len).min(data.len());
+                Ok(data[start..end].to_vec())
+            }
+            Self::File { file, total_bytes } => {
+                file.seek(std::io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(|err| {
+                        HttpError::Transport(format!(
+                            "failed to seek upload file at offset {offset}: {err}"
+                        ))
+                    })?;
+                let mut buf = vec![0u8; len];
+                let mut filled = 0usize;
+                while filled < len {
+                    let n = file.read(&mut buf[filled..]).await.map_err(|err| {
+                        HttpError::Transport(format!(
+                            "failed to read upload chunk at offset {}: {err}",
+                            offset.saturating_add(filled as u64)
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(HttpError::Transport(format!(
+                            "upload file truncated at offset {} (expected {total_bytes} bytes)",
+                            offset.saturating_add(filled as u64)
+                        )));
+                    }
+                    filled += n;
+                }
+                Ok(buf)
+            }
+        }
+    }
+}
+
+fn compute_file_size_and_sha256_hex(path: &Path) -> Result<(u64, String), HttpError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| HttpError::Transport(format!("failed to open upload file: {err}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| HttpError::Transport(format!("failed to read upload file: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
+    }
+    Ok((total_bytes, encode_hex_lower(&hasher.finalize())))
 }
 
 fn compute_part_sha256_hex(
@@ -3538,5 +3685,160 @@ mod tests {
             .expect("legacy 400 fallback download");
         assert_eq!(legacy.bytes, b"legacy-orig");
         assert_eq!(legacy.variant, Some(AttachmentVariant::Original));
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_from_file_streams_chunks_and_errors_on_missing_file() {
+        use axum::Json;
+        use axum::extract::{Path as AxumPath, Query};
+        use axum::response::IntoResponse;
+        use axum::routing::{post, put};
+        use chrono::Utc;
+        use rudis_proto::AttachmentKind;
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct FileUploadMockState {
+            init_total_bytes: Option<i64>,
+            init_sha256: Option<String>,
+            chunk_offsets: Vec<u64>,
+            buf: Vec<u8>,
+        }
+
+        let state = Arc::new(tokio::sync::Mutex::new(FileUploadMockState::default()));
+        let upload_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+
+        let st_init = Arc::clone(&state);
+        let st_chunk = Arc::clone(&state);
+        let st_complete = Arc::clone(&state);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/chats/{chat_id}/uploads/init",
+                post(move |Json(req): Json<ResumableUploadInitRequest>| {
+                    let st = Arc::clone(&st_init);
+                    async move {
+                        let mut guard = st.lock().await;
+                        guard.init_total_bytes = Some(req.total_bytes);
+                        guard.init_sha256 = req.sha256_expected;
+                        Json(ResumableUploadInitResponse {
+                            upload_id,
+                            chunk_size: 32,
+                            received_bytes: guard.buf.len() as i64,
+                            status: ResumableUploadStatus::Uploading,
+                            attachment: None,
+                        })
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/chunk",
+                put(
+                    move |AxumPath(id): AxumPath<Uuid>,
+                          Query(q): Query<HashMap<String, u64>>,
+                          body: axum::body::Bytes| {
+                        let st = Arc::clone(&st_chunk);
+                        async move {
+                            let offset = *q.get("offset").unwrap_or(&0);
+                            let mut guard = st.lock().await;
+                            guard.chunk_offsets.push(offset);
+                            guard.buf.extend_from_slice(&body);
+                            Json(ResumableUploadChunkResponse {
+                                upload_id: id,
+                                received_bytes: guard.buf.len() as i64,
+                                total_bytes: guard.init_total_bytes.unwrap_or(0),
+                            })
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/uploads/{id}/complete",
+                post(move || {
+                    let st = Arc::clone(&st_complete);
+                    async move {
+                        let guard = st.lock().await;
+                        let sha = encode_hex_lower(&Sha256::digest(&guard.buf));
+                        Json(AttachmentDto {
+                            id: att_id,
+                            chat_id,
+                            uploader_id: Uuid::new_v4(),
+                            kind: AttachmentKind::File,
+                            original_filename: "streamed.bin".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            size_bytes: guard.buf.len() as i64,
+                            width: None,
+                            height: None,
+                            thumbhash: None,
+                            sha256: Some(sha),
+                            source_gif_key: None,
+                            created_at: Utc::now(),
+                        })
+                    }
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).expect("http client");
+        client.set_tokens(Some(test_tokens())).await;
+
+        let payload: Vec<u8> = (0u8..100).collect();
+        let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+        let temp_path =
+            std::env::temp_dir().join(format!("rudis-resumable-stream-{}.bin", Uuid::new_v4()));
+        std::fs::write(&temp_path, &payload).expect("write temp upload file");
+
+        let spec = ResumableUploadSpec {
+            chat_id,
+            client_upload_id: Uuid::new_v4(),
+            mode: AttachmentUploadMode::File,
+            filename: "streamed.bin",
+            mime_type: "application/octet-stream",
+            sha256_expected: None,
+            chunk_size: 32,
+        };
+
+        let mut progress_events = Vec::new();
+        let mut tracked_ids = Vec::new();
+        let dto = client
+            .upload_attachment_resumable_from_file(
+                &spec,
+                &temp_path,
+                |sent, total| progress_events.push((sent, total)),
+                |id| tracked_ids.push(id),
+            )
+            .await
+            .expect("streaming file resumable upload must succeed");
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(dto.id, att_id);
+        assert_eq!(dto.size_bytes, 100);
+        assert_eq!(dto.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(tracked_ids, vec![Some(upload_id), None]);
+        assert_eq!(progress_events.first().copied(), Some((0, 100)));
+        assert_eq!(progress_events.last().copied(), Some((100, 100)));
+
+        let guard = state.lock().await;
+        assert_eq!(guard.init_total_bytes, Some(100));
+        assert_eq!(guard.init_sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(guard.chunk_offsets, vec![0, 32, 64, 96]);
+        assert_eq!(guard.buf, payload);
+        drop(guard);
+
+        // Negative case: missing file must return Transport error without panicking.
+        let missing_path =
+            std::env::temp_dir().join(format!("rudis-resumable-missing-{}.bin", Uuid::new_v4()));
+        let missing_err = client
+            .upload_attachment_resumable_from_file(&spec, &missing_path, |_, _| {}, |_| {})
+            .await
+            .expect_err("missing file must fail");
+        assert!(
+            matches!(missing_err, HttpError::Transport(ref msg) if msg.contains("failed to open upload file")),
+            "unexpected error for missing file: {missing_err:?}"
+        );
     }
 }

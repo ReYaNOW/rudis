@@ -2029,3 +2029,255 @@ fn test_notification_from_call_settings_media_viewer_resets_ui_and_selects_chat_
     assert!(!select_cmds.contains(&None));
     assert_eq!(select_cmds.last().copied(), Some(Some(chat_b)));
 }
+
+#[test]
+fn test_insert_at_utf16_selection_cyrillic_surrogates_replace_and_negative_bounds() {
+    // Cyrillic (1 UTF-16 unit, 2 UTF-8 bytes) + surrogate-pair emoji (2 UTF-16 units, 4 UTF-8 bytes):
+    // "Привет " = 7 UTF-16, "😀" = 2 UTF-16 (7..9), " " = 1 UTF-16 (9..10), "мир" = 3 UTF-16 (10..13).
+    let base = "Привет 😀 мир";
+
+    // Insert in the middle before the space + emoji.
+    let (res, cursor) = super::insert_at_utf16_selection(base, 6, 6, "🚀");
+    assert_eq!(res, "Привет🚀 😀 мир");
+    assert_eq!(cursor, 8);
+
+    // Insert right after the existing surrogate-pair emoji.
+    let (res, cursor) = super::insert_at_utf16_selection(base, 9, 9, "🔥");
+    assert_eq!(res, "Привет 😀🔥 мир");
+    assert_eq!(cursor, 11);
+
+    // Replace a non-empty selection covering "😀 " (UTF-16 7..10).
+    let (res, cursor) = super::insert_at_utf16_selection(base, 7, 10, "🔥");
+    assert_eq!(res, "Привет 🔥мир");
+    assert_eq!(cursor, 9);
+
+    // Inverted selection (selection_start > selection_end) safely normalizes to 10..13 ("мир").
+    let (res, cursor) = super::insert_at_utf16_selection(base, 13, 10, "🔥");
+    assert_eq!(res, "Привет 😀 🔥");
+    assert_eq!(cursor, 12);
+
+    // Out-of-bounds selection safely clamps to end of string.
+    let (res, cursor) = super::insert_at_utf16_selection(base, 999, 1000, "🔥");
+    assert_eq!(res, "Привет 😀 мир🔥");
+    assert_eq!(cursor, 15);
+
+    // Mid-surrogate UTF-16 offset (8 inside "😀" at 7..9) snaps to char boundary without panicking.
+    let (res, cursor) = super::insert_at_utf16_selection(base, 8, 8, "🔥");
+    assert_eq!(res, "Привет 🔥😀 мир");
+    assert_eq!(cursor, 9);
+}
+
+#[test]
+fn test_picker_emoji_tap_inserts_at_utf16_cursor_and_updates_selection() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-emoji-cursor");
+    let chat_id = Uuid::new_v4();
+    let snapshot = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        selected_chat_id: Some(chat_id),
+        chats: vec![make_test_chat_summary(chat_id, "Alice")],
+        ..AppStateSnapshot::default()
+    };
+
+    session.mobile_ui.open_chat_from_root(chat_id);
+    // Send TextInput with cursor in the middle of Cyrillic + surrogate emoji text (UTF-16 offset 9).
+    let text_input = serde_json::json!({
+        "type": "text_input",
+        "field_id": "chat_composer",
+        "text": "Привет 😀 мир",
+        "selection_start": 9,
+        "selection_end": 9,
+    });
+    assert!(
+        session
+            .on_activity_event(1, &host, text_input.to_string().as_bytes())
+            .expect("text_input")
+    );
+    assert_eq!(session.composer_selection_utf16, Some((9, 9)));
+
+    // Open composer emoji picker and render a frame so emoji_rects are populated.
+    session
+        .mobile_ui
+        .picker_mut()
+        .open_composer(rudis_ui::mobile::PickerTab::Emoji);
+    session.mobile_ui.ime_mut().set_picker_open(true);
+    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    let (emoji, rect) = *session
+        .mobile_ui
+        .picker()
+        .layout()
+        .emoji_rects
+        .first()
+        .expect("picker must render at least one emoji");
+    let tap_x = (rect.x + rect.w * 0.5) * 3.0;
+    let tap_y = (rect.y + rect.h * 0.5) * 3.0;
+
+    assert!(session.on_touch(1, TouchAction::Down, 0, tap_x, tap_y, 2_000_000));
+    assert!(session.on_touch(1, TouchAction::Up, 0, tap_x, tap_y, 20_000_000));
+
+    let expected = format!("Привет 😀{emoji} мир");
+    let expected_cursor = 9 + emoji.encode_utf16().count();
+    assert_eq!(
+        session.mobile_ui.ime_text(ImeFieldId::ChatComposer),
+        expected
+    );
+    assert_eq!(
+        session.composer_selection_utf16,
+        Some((expected_cursor, expected_cursor))
+    );
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_call_join_approved_opens_call_screen_without_duplicates() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+
+    let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-call-join-open");
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    // From an active chat screen, CallJoinApproved pushes ScreenId::Call.
+    session.mobile_ui.open_chat_from_root(chat_id);
+    let payload = format!(
+        r#"{{"type":"call_join_approved","chat_id":"{chat_id}","with_video":false,"accept_call_id":"{call_id}"}}"#
+    );
+    assert!(
+        session
+            .on_activity_event(1, &host, payload.as_bytes())
+            .expect("call_join_approved")
+    );
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Call);
+    assert_eq!(
+        session.mobile_ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Chat(chat_id), ScreenId::Call]
+    );
+
+    // Repeating CallJoinApproved when already on ScreenId::Call does not duplicate it.
+    assert!(
+        session
+            .on_activity_event(1, &host, payload.as_bytes())
+            .expect("repeat call_join_approved")
+    );
+    assert_eq!(
+        session.mobile_ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Chat(chat_id), ScreenId::Call]
+    );
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_avatar_picked_file_async_dispatch_and_missing_file_no_panic() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+
+    let (host, dir) = make_test_host(Arc::clone(&waker), "rudis-ui-avatar-async");
+    let epoch = host.session_epoch();
+
+    // 1. Missing file via ActivityEvent must not panic and returns Ok(true).
+    let missing_path = dir.join("does-not-exist-avatar.png");
+    let missing_payload = serde_json::json!({
+        "type": "avatar_picked_file",
+        "session_epoch": epoch,
+        "path": missing_path.to_string_lossy(),
+        "filename": "avatar.png",
+    });
+    assert!(
+        session
+            .on_activity_event(1, &host, missing_payload.to_string().as_bytes())
+            .expect("missing avatar_picked_file")
+    );
+
+    // 2. Direct helper verification: emits UploadMyAvatar and deletes the temporary file.
+    let helper_path = dir.join("helper-avatar.png");
+    let avatar_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    std::fs::write(&helper_path, &avatar_bytes).expect("write helper avatar");
+    let mut emitted = Vec::new();
+    super::process_picked_avatar_file(
+        &helper_path.to_string_lossy(),
+        "avatar.png".to_owned(),
+        epoch,
+        || epoch,
+        |cmd| emitted.push(cmd),
+    );
+    assert_eq!(emitted.len(), 1);
+    assert!(matches!(
+        &emitted[0],
+        CoreCommand::UploadMyAvatar { bytes, filename }
+            if bytes == &avatar_bytes && filename == "avatar.png"
+    ));
+    assert!(
+        !helper_path.exists(),
+        "temporary avatar file must be removed after reading"
+    );
+
+    // 3. Stale session epoch drops upload and removes temp file.
+    let stale_path = dir.join("stale-avatar.png");
+    std::fs::write(&stale_path, b"stale").expect("write stale avatar");
+    let mut stale_emitted = Vec::new();
+    super::process_picked_avatar_file(
+        &stale_path.to_string_lossy(),
+        "stale.png".to_owned(),
+        epoch.saturating_add(1),
+        || epoch,
+        |cmd| stale_emitted.push(cmd),
+    );
+    assert!(stale_emitted.is_empty());
+    assert!(!stale_path.exists());
+
+    // 4. Real temp file via ActivityEvent is processed and cleaned up asynchronously.
+    let async_path = dir.join("async-avatar.png");
+    std::fs::write(&async_path, &avatar_bytes).expect("write async avatar");
+    let async_payload = serde_json::json!({
+        "type": "avatar_picked_file",
+        "session_epoch": epoch,
+        "path": async_path.to_string_lossy(),
+        "filename": "async.png",
+    });
+    assert!(
+        session
+            .on_activity_event(1, &host, async_payload.to_string().as_bytes())
+            .expect("async avatar_picked_file")
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while async_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !async_path.exists(),
+        "background thread must read and delete temporary avatar file"
+    );
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}

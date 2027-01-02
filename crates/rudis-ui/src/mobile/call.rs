@@ -509,8 +509,13 @@ impl MobileCallScreen {
         let bar_y = (top_dp + 10.0).round();
         let exit_size = 40.0;
         let exit_x = (safe_right - exit_size).max(safe_left).round();
-        let show_screen_audio = matches!(target, CallFullscreenTarget::ScreenShare(_))
-            && args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival;
+        let show_screen_audio = match target {
+            CallFullscreenTarget::ScreenShare(sharer_id) => {
+                args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival
+                    && sharer_has_screen_audio(args.snapshot, sharer_id)
+            }
+            _ => false,
+        };
         let pill_right_limit = if show_screen_audio {
             (exit_x - 116.0).max(safe_left + 88.0)
         } else {
@@ -853,7 +858,9 @@ impl MobileCallScreen {
             CallHitAction::EnterLiveFullscreen(sharer_id),
         ));
 
-        if args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
+        if args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival
+            && sharer_has_screen_audio(args.snapshot, sharer_id)
+        {
             let btn_w = 104.0;
             let btn_h = 28.0;
             let audio_btn = snap_rect(
@@ -1220,6 +1227,14 @@ fn find_participant_frame(
     } else {
         frames.iter().find(|f| f.slot == VideoSlot::Remote(user_id))
     }
+}
+
+fn sharer_has_screen_audio(snapshot: &AppStateSnapshot, sharer_id: Uuid) -> bool {
+    snapshot.active_call.as_ref().is_some_and(|call| {
+        call.participants
+            .iter()
+            .any(|p| p.user_id == sharer_id && p.screen_audio_active)
+    })
 }
 
 fn resolve_fullscreen_media<'a>(

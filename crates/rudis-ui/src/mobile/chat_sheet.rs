@@ -18,13 +18,14 @@ use crate::widgets::{round_px, snap_rect};
 
 use super::chat_feed::{resolve_sender_name, truncate_single_line};
 use super::{
-    ChatSheetTab, ChatTapOutcome, MobileChatScreen, NODE_SHEET_BODY, NODE_SHEET_DYNAMIC_BASE,
-    NODE_SHEET_LEAVE_CHAT, NODE_SHEET_SCRIM, NODE_SHEET_SEARCH_FIELD, NODE_SHEET_TAB_MEMBERS,
-    NODE_SHEET_TAB_SEARCH, SheetHitAction,
+    ChatSheetTab, ChatTapOutcome, MobileChatScreen, NODE_SHEET_ATTACH_FILE,
+    NODE_SHEET_ATTACH_PHOTO, NODE_SHEET_BODY, NODE_SHEET_DYNAMIC_BASE, NODE_SHEET_LEAVE_CHAT,
+    NODE_SHEET_SCRIM, NODE_SHEET_SEARCH_FIELD, NODE_SHEET_TAB_MEMBERS, NODE_SHEET_TAB_SEARCH,
+    SheetHitAction,
 };
-use crate::mobile::MobileInsets;
 use crate::mobile::gesture::GestureNodeId;
 use crate::mobile::ime::{COMPOSER_MIN_HEIGHT_DP, ImeFieldId};
+use crate::mobile::{MobileInsets, ShellEffect};
 
 pub(super) struct SheetDrawArgs<'a> {
     pub(super) list: &'a mut DrawList,
@@ -79,7 +80,6 @@ impl MobileChatScreen {
                 out.commands.push(CoreCommand::LeaveChat { chat_id });
                 out.close_sheet = true;
                 out.clear_sheet_fields = true;
-                out.pop_chat = true;
             }
             SheetHitAction::JumpToResult { seq } => {
                 out.commands
@@ -89,8 +89,111 @@ impl MobileChatScreen {
                 out.focus_field = Some(None);
                 self.pinned_to_bottom = false;
             }
+            SheetHitAction::PickPhotoAttachment => {
+                out.shell_effects.push(ShellEffect::OpenPhotoPicker);
+                out.close_sheet = true;
+            }
+            SheetHitAction::PickFileAttachment => {
+                out.shell_effects.push(ShellEffect::OpenFilePicker);
+                out.close_sheet = true;
+            }
         }
         out
+    }
+
+    pub(super) fn draw_attach_picker_sheet(
+        &mut self,
+        list: &mut DrawList,
+        text: &mut TextSystem,
+        insets: MobileInsets,
+        vp: (f32, f32),
+        drag_dp: f32,
+        s: f32,
+    ) {
+        let (vw, vh) = vp;
+        let full = Rect::new(0.0, 0.0, vw, vh);
+        list.rounded_rect(full, [0.0; 4], Color::hex(0x000000).with_alpha(0.55));
+        self.sheet_hits
+            .push((NODE_SHEET_SCRIM, full, SheetHitAction::ScrimTap));
+
+        let bot_dp = (insets.bottom_px.max(0) as f32 / s).round();
+        let pad = 16.0;
+        let btn_h = 48.0;
+        let gap = 10.0;
+        let sheet_h = (26.0 + 26.0 + 12.0 + btn_h + gap + btn_h + 16.0 + bot_dp)
+            .min((vh - 48.0).max(160.0))
+            .round();
+        let sy = (vh - sheet_h + drag_dp.max(0.0)).max(32.0).round();
+        let sr = snap_rect(Rect::new(0.0, sy, vw, (vh - sy).max(0.0)), s);
+        self.layout.sheet_rect = Some(sr);
+        list.rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
+        self.sheet_hits
+            .push((NODE_SHEET_BODY, sr, SheetHitAction::ConsumeSheetTap));
+
+        let handle = snap_rect(Rect::new((vw - 40.0) * 0.5, sy + 8.0, 40.0, 4.0), s);
+        list.rounded_rect(handle, [2.0; 4], palette::BORDER);
+
+        let iw = (vw - pad * 2.0).max(80.0);
+        let title_r = snap_rect(Rect::new(pad, sy + 20.0, iw, 24.0), s);
+        let mut title_p = Paragraph::new(Wrap::Words);
+        title_p.push("Прикрепить", TextStyle::sans_bold(15.0, palette::TEXT));
+        title_p.layout(text, title_r.w, s);
+        let tx = round_px(title_r.x, s) / s;
+        let ty = round_px(
+            title_r.y + ((title_r.h - title_p.height_px() as f32 / s) * 0.5).max(0.0),
+            s,
+        ) / s;
+        text.draw_paragraph(list, &title_p, tx, ty);
+
+        let photo_y = (title_r.bottom() + 12.0).round();
+        let photo_r = snap_rect(Rect::new(pad, photo_y, iw, btn_h), s);
+        list.rounded_rect(photo_r, [12.0; 4], palette::BTN_NEUTRAL);
+        list.rounded_rect_border(photo_r, [12.0; 4], 1.0, palette::BORDER);
+        draw_left_text(
+            list,
+            text,
+            Rect::new(
+                photo_r.x + 16.0,
+                photo_r.y,
+                (photo_r.w - 32.0).max(40.0),
+                photo_r.h,
+            ),
+            "Фото / видео",
+            15.0,
+            palette::TEXT,
+            s,
+        );
+        self.layout.attach_sheet_photo_rect = Some(photo_r);
+        self.sheet_hits.push((
+            NODE_SHEET_ATTACH_PHOTO,
+            photo_r,
+            SheetHitAction::PickPhotoAttachment,
+        ));
+
+        let file_y = (photo_r.bottom() + gap).round();
+        let file_r = snap_rect(Rect::new(pad, file_y, iw, btn_h), s);
+        list.rounded_rect(file_r, [12.0; 4], palette::BTN_NEUTRAL);
+        list.rounded_rect_border(file_r, [12.0; 4], 1.0, palette::BORDER);
+        draw_left_text(
+            list,
+            text,
+            Rect::new(
+                file_r.x + 16.0,
+                file_r.y,
+                (file_r.w - 32.0).max(40.0),
+                file_r.h,
+            ),
+            "Файл",
+            15.0,
+            palette::TEXT,
+            s,
+        );
+        self.layout.attach_sheet_file_rect = Some(file_r);
+        self.sheet_hits.push((
+            NODE_SHEET_ATTACH_FILE,
+            file_r,
+            SheetHitAction::PickFileAttachment,
+        ));
     }
 
     pub(super) fn draw_members_search_sheet(&mut self, args: SheetDrawArgs<'_>) {
@@ -302,6 +405,7 @@ impl MobileChatScreen {
 
                     let leave_r =
                         snap_rect(Rect::new(pad, (bot_limit - 44.0).max(cy), iw, 44.0), s);
+                    self.layout.sheet_leave_rect = Some(leave_r);
                     args.list.rounded_rect(leave_r, [10.0; 4], palette::ERROR);
                     draw_centered_text(
                         args.list,
