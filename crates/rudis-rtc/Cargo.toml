@@ -30,6 +30,7 @@ worker = [
     "screen-capture",
     "dep:livekit",
     "dep:libwebrtc",
+    "rudis-denoise/fast-enhancer",
 ]
 
 [[bin]]
@@ -48,6 +49,7 @@ livekit = { workspace = true, optional = true }
 memmap2 = { workspace = true }
 nokhwa = { workspace = true, optional = true }
 rudis-core = { path = "../rudis-core" }
+rudis-denoise = { path = "../rudis-denoise", default-features = false }
 rudis-platform = { path = "../rudis-platform", default-features = false }
 rudis-proto = { path = "../rudis-proto" }
 serde = { workspace = true }

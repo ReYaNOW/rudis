@@ -1,6 +1,7 @@
 //! WebSocket synchronization client with exponential backoff, jitter, and per-chat resync.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -135,6 +136,7 @@ pub enum WsSyncEvent {
 pub struct WsSyncHandle {
     outbound_tx: mpsc::UnboundedSender<ClientWsFrame>,
     stop_tx: watch::Sender<bool>,
+    abort_handle: Arc<tokio::task::AbortHandle>,
 }
 
 impl WsSyncHandle {
@@ -162,6 +164,13 @@ impl WsSyncHandle {
     /// Signals the WS sync loop to stop cleanly.
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+    }
+
+    /// Immediately aborts the background WS sync task, cancelling any in-flight
+    /// `create_ws_ticket`, `connect_async`, or `handle_hello_ack` futures.
+    pub fn abort(&self) {
+        let _ = self.stop_tx.send(true);
+        self.abort_handle.abort();
     }
 }
 
@@ -226,7 +235,7 @@ impl WsSyncClient {
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let client = self.clone();
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             client
                 .run_loop(initial_cursors, event_tx, outbound_rx, stop_rx)
                 .await;
@@ -236,6 +245,7 @@ impl WsSyncClient {
             WsSyncHandle {
                 outbound_tx,
                 stop_tx,
+                abort_handle: Arc::new(join_handle.abort_handle()),
             },
             event_rx,
         )

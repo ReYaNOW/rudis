@@ -48,7 +48,7 @@ pub use diagnostics::{
     decode_pending_crash_marker, detect_os_version, encode_pending_crash_marker,
     is_pending_crash_path, normalize_diagnostic_server_url, pending_crash_storage_path,
     read_tail_sanitized_log, sanitize_diagnostic_text, set_active_diagnostic_context,
-    telemetry_queue_storage_path,
+    set_os_version_override, telemetry_queue_storage_path,
 };
 pub use format::format_human_bytes;
 pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
@@ -58,8 +58,8 @@ pub use store::{
     MAX_AVATAR_IMAGE_BYTES, MAX_AVATAR_IMAGE_COUNT, MAX_DECODED_IMAGE_BYTES,
     MAX_DECODED_IMAGE_COUNT, MAX_GIF_ANIMATED_BYTES, MAX_GIF_ANIMATED_COUNT, MAX_GIF_COMPACT_BYTES,
     MAX_GIF_COMPACT_COUNT, MAX_GIF_PREVIEW_COUNT, OutboxEntry, PEER_TELEMETRY_TTL,
-    PeerTelemetryEntry, SECRET_STORE_WARNING, SESSION_SECRET_KEY, StoredSession,
-    dedup_favorite_gifs, normalize_gif_url_key,
+    PeerTelemetryEntry, SECRET_STORE_CORRUPTED_WARNING, SECRET_STORE_WARNING, SESSION_SECRET_KEY,
+    StoredSession, dedup_favorite_gifs, normalize_gif_url_key,
 };
 pub use telemetry::{
     CALL_SAMPLE_MIN_INTERVAL, DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_BUFFERED_EVENTS,
@@ -78,14 +78,14 @@ pub use traits::{
     ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, RemoteScreenState,
     ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
     ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller, VideoSlot,
-    VoiceMode, parse_legacy_ptt_key,
+    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller,
+    VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame, parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, DiagnosticReportStatus,
-    GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus, UpdateOfferView,
-    UpdateUiState, WsConnectionState,
+    GifPreviewState, IncomingCallState, MemoryTrimLevel, OutboxItemView, OutboxStatus,
+    UpdateOfferView, UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,
@@ -170,6 +170,9 @@ mod tests {
             width: 2,
             height: 2,
             premul_rgba: Arc::from(vec![255u8; 16]),
+            yuv_i420: None,
+            rotation_deg: 0,
+            mirror: false,
         };
         mock.set_video_frames(vec![frame.clone()]);
         let mut sink = CollectingSink { frames: Vec::new() };

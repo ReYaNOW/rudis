@@ -488,6 +488,9 @@ fn upload_stage2_video_frames(app: &mut UiApp, version: u64, include_local_scree
         width: 160,
         height: 90,
         premul_rgba: synthetic_camera_frame_rgba(160, 90),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     app.update_video_frame(UiVideoFrame {
         slot: VideoSlot::RemoteScreen(OLEG_ID),
@@ -495,6 +498,9 @@ fn upload_stage2_video_frames(app: &mut UiApp, version: u64, include_local_scree
         width: 640,
         height: 360,
         premul_rgba: synthetic_screen_frame_rgba(640, 360, 0),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     if include_local_screen {
         app.update_video_frame(UiVideoFrame {
@@ -503,6 +509,9 @@ fn upload_stage2_video_frames(app: &mut UiApp, version: u64, include_local_scree
             width: 640,
             height: 360,
             premul_rgba: synthetic_screen_frame_rgba(640, 360, 1),
+            yuv_i420: None,
+            rotation_deg: 0,
+            mirror: false,
         });
     }
 }

@@ -1263,13 +1263,14 @@ impl CallFsm {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    async fn leave_active_call(
+    /// Leaves the local media room and resets call state without sending `POST /calls/{id}/leave`.
+    /// Returns the departed `call_id` so the caller can notify the server under a custom timeout.
+    pub async fn leave_call_local(
         &mut self,
-        http: &HttpClient,
         media: &dyn MediaEngine,
         notifications: &dyn NotificationSink,
         state: &mut AppState,
-    ) {
+    ) -> Option<Uuid> {
         self.worker_exit_recoveries = 0;
         self.vad_by_user.clear();
         self.remote_screens.clear();
@@ -1277,13 +1278,12 @@ impl CallFsm {
         let Some(active) = state.active_call.take() else {
             self.token_refresh_deadline = None;
             reset_ptt_if_active(state, media);
-            return;
+            return None;
         };
         clear_chat_call_banner_on_local_leave(&active, state);
         self.token_refresh_deadline = None;
         let _ = media.leave_room().await;
         reset_ptt_if_active(state, media);
-        let _ = http.leave_call(active.call_id).await;
         state.local_mic_level = 0.0;
         state.connection_quality = ConnectionQuality::default();
         state.call_pipeline_telemetry = CallPipelineTelemetry::default();
@@ -1292,6 +1292,19 @@ impl CallFsm {
             notifications.play_call_leave_sound();
         }
         state.bump_revision();
+        Some(active.call_id)
+    }
+
+    async fn leave_active_call(
+        &mut self,
+        http: &HttpClient,
+        media: &dyn MediaEngine,
+        notifications: &dyn NotificationSink,
+        state: &mut AppState,
+    ) {
+        if let Some(call_id) = self.leave_call_local(media, notifications, state).await {
+            let _ = http.leave_call(call_id).await;
+        }
     }
 
     async fn enter_call_room(

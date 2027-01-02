@@ -1,6 +1,6 @@
 //! Shared GPU texture cache and circular renderer for user avatars.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,39 @@ impl AvatarTextureCache {
         }
     }
 
+    /// Reclaims GL textures whose `user_id` is not in `pinned_user_ids`
+    /// (used under critical memory pressure).
+    pub fn prune_unpinned(&mut self, pinned_user_ids: &HashSet<Uuid>) {
+        let mut evicted_keys = Vec::new();
+        self.textures.retain(|key, tid| {
+            if pinned_user_ids.contains(&key.0) {
+                true
+            } else {
+                self.pending_frees.push(*tid);
+                evicted_keys.push(key.clone());
+                false
+            }
+        });
+        for key in evicted_keys {
+            self.requested.remove(&key);
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
+    }
+
+    #[must_use]
+    pub fn pending_free_count(&self) -> usize {
+        self.pending_frees.len()
+    }
+
     /// Clears session-bound avatar state and queues all uploaded textures for GPU
     /// reclamation on the next frame.
     pub fn reset_session(&mut self) {
@@ -109,6 +142,14 @@ impl AvatarTextureCache {
         }
         self.requested.clear();
         self.pending_commands.clear();
+    }
+
+    /// Drops tracked GPU texture handles without emitting GL `FreeTexture`
+    /// commands (for EGL/GL context loss where handles are already gone),
+    /// preserving `requested` deduplication state and `pending_commands`.
+    pub fn reset_gpu(&mut self) {
+        self.textures.clear();
+        self.pending_frees.clear();
     }
 
     /// Removes pending/failed request markers for avatars that do not yet have
@@ -319,6 +360,56 @@ mod tests {
         assert!(
             cache.mark_request_if_needed(failed_key, t0 + Duration::from_secs(1)),
             "cleared failed key must be requestable immediately"
+        );
+    }
+
+    #[test]
+    fn test_avatar_cache_reset_gpu_clears_textures_and_pending_frees_keeps_requested() {
+        let mut cache = AvatarTextureCache::new();
+        let uid1 = Uuid::from_u128(10);
+        let uid2 = Uuid::from_u128(20);
+        let key1 = (uid1, "hash_1".to_string());
+        let key2 = (uid2, "hash_2".to_string());
+        let decoded = Arc::new(DecodedRgba {
+            w: 2,
+            h: 2,
+            has_alpha: true,
+            rgba: vec![255u8; 16],
+            frames: Vec::new(),
+        });
+
+        let mut list = DrawList::new();
+        list.begin(100, 100, 1.0, None);
+        assert!(
+            cache
+                .ensure_texture(&mut list, key1.clone(), &decoded)
+                .is_some()
+        );
+        assert!(cache.mark_request_if_needed(key2.clone(), Instant::now()));
+        cache.pending_frees.push(TextureId(AVATAR_TEX_BASE + 99));
+        cache.pending_commands.push(CoreCommand::RequestUserAvatar {
+            user_id: uid2,
+            avatar_hash: "hash_2".to_string(),
+        });
+
+        cache.reset_gpu();
+
+        assert!(cache.textures.is_empty());
+        assert!(cache.pending_frees.is_empty());
+        assert!(cache.requested.contains_key(&key2));
+        assert_eq!(cache.pending_commands.len(), 1);
+
+        // No FreeTexture commands should be emitted after reset_gpu.
+        list.begin(100, 100, 1.0, None);
+        cache.flush_pending_frees(&mut list);
+        assert!(list.cmds().is_empty());
+
+        // Re-ensuring the same key re-uploads the texture on the new context.
+        assert!(cache.ensure_texture(&mut list, key1, &decoded).is_some());
+        assert!(
+            list.cmds()
+                .iter()
+                .any(|c| matches!(c, rudis_draw::DrawCmd::UploadTexture(_)))
         );
     }
 }

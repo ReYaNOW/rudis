@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use rudis_media::DecodedRgba;
 use rudis_proto::{
     AddChatMemberRequest, AppVersion, AttachmentDto, AttachmentUploadMode, AuthResponse,
     AuthTokensDto, CALL_TELEMETRY_MAX_RTT_MS, ChatDto, ClientWsFrame, CreateDmRequest,
@@ -41,10 +42,14 @@ use crate::diagnostics::{
     encode_pending_crash_marker, is_pending_crash_path, normalize_diagnostic_server_url,
     pending_crash_storage_path, pending_crash_to_report_request, read_tail_sanitized_log,
     sanitize_diagnostic_summary, sanitize_diagnostic_text, set_active_diagnostic_context,
-    truncate_utf8_tail,
+    set_os_version_override, truncate_utf8_tail,
 };
 use crate::http_client::{HttpClient, HttpError, SessionTokens};
-use crate::store::{AppState, AttachmentCache, OutboxEntry, SESSION_SECRET_KEY, StoredSession};
+use crate::store::{
+    AppState, AttachmentCache, MAX_AVATAR_IMAGE_BYTES, MAX_DECODED_IMAGE_BYTES,
+    MAX_GIF_ANIMATED_BYTES, MAX_GIF_COMPACT_BYTES, OutboxEntry, SECRET_STORE_CORRUPTED_WARNING,
+    SESSION_SECRET_KEY, StoredSession,
+};
 use crate::telemetry::{
     DEFAULT_TELEMETRY_RETRY_BASE_DELAY, MAX_TELEMETRY_BATCH_SIZE, PipelineTelemetryTracker,
     ScreenShareTelemetryTracker, TELEMETRY_FLUSH_INTERVAL, TelemetryCollector,
@@ -54,12 +59,12 @@ use crate::telemetry::{
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
-    NotificationSink, ScreenSourceInfo, SecretStore, StateStorage, StorageError, UiWaker,
-    UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
+    NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError, StateStorage, StorageError,
+    UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
-    CoreCommand, DiagnosticReportStatus, OutboxStatus, WsConnectionState,
+    CoreCommand, DiagnosticReportStatus, WsConnectionState,
 };
 use crate::ws_sync::{BackoffPolicy, WsSyncClient, WsSyncEvent, WsSyncHandle};
 
@@ -254,6 +259,12 @@ pub struct CoreRuntimeConfig {
     pub current_version: AppVersion,
     pub target_platform: String,
     pub update_installer: Arc<dyn UpdateInstaller>,
+    pub os_version: Option<String>,
+    pub decoded_image_cache_bytes: usize,
+    pub gif_compact_cache_bytes: usize,
+    pub gif_animated_cache_bytes: usize,
+    pub avatar_image_cache_bytes: usize,
+    pub max_decoded_image_dim: Option<u32>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -266,6 +277,12 @@ impl Default for CoreRuntimeConfig {
             current_version: crate::current_app_version(),
             target_platform: crate::current_target_platform(),
             update_installer: Arc::new(NoopUpdateInstaller),
+            os_version: None,
+            decoded_image_cache_bytes: MAX_DECODED_IMAGE_BYTES,
+            gif_compact_cache_bytes: MAX_GIF_COMPACT_BYTES,
+            gif_animated_cache_bytes: MAX_GIF_ANIMATED_BYTES,
+            avatar_image_cache_bytes: MAX_AVATAR_IMAGE_BYTES,
+            max_decoded_image_dim: None,
         }
     }
 }
@@ -283,12 +300,36 @@ impl CoreRuntimeConfig {
             ..Self::default()
         }
     }
+
+    /// Builds the Android mobile configuration with bounded RAM caches, image downscaling,
+    /// `android-aarch64` target platform, and [`NoopUpdateInstaller`].
+    #[must_use]
+    pub fn for_android(
+        device_label: String,
+        default_server_url: Option<String>,
+        os_version: String,
+    ) -> Self {
+        Self {
+            device_label,
+            default_server_url,
+            current_version: crate::current_app_version(),
+            target_platform: "android-aarch64".to_owned(),
+            update_installer: Arc::new(NoopUpdateInstaller),
+            os_version: Some(os_version),
+            decoded_image_cache_bytes: 16 * 1024 * 1024,
+            gif_compact_cache_bytes: 16 * 1024 * 1024,
+            gif_animated_cache_bytes: 16 * 1024 * 1024,
+            avatar_image_cache_bytes: 8 * 1024 * 1024,
+            max_decoded_image_dim: Some(1600),
+            ..Self::default()
+        }
+    }
 }
 
 /// Facade owning the background `rudis-core` Tokio worker and non-blocking UI channels.
 pub struct CoreRuntime {
     cmd_tx: mpsc::UnboundedSender<CoreCommand>,
-    snapshot_rx: watch::Receiver<AppStateSnapshot>,
+    snapshot_rx: watch::Receiver<Arc<AppStateSnapshot>>,
     shutdown_tx: watch::Sender<bool>,
     media: Arc<dyn MediaEngine>,
     waker: Arc<dyn UiWaker>,
@@ -327,7 +368,16 @@ impl CoreRuntime {
         waker: Arc<dyn UiWaker>,
         config: CoreRuntimeConfig,
     ) -> Result<Self, String> {
+        if let Some(os_version) = config.os_version.as_ref() {
+            set_os_version_override(os_version.clone());
+        }
         let mut initial_state = AppState::new();
+        initial_state.configure_cache_limits(
+            config.decoded_image_cache_bytes,
+            config.gif_compact_cache_bytes,
+            config.gif_animated_cache_bytes,
+            config.avatar_image_cache_bytes,
+        );
         if let Ok(Some(raw)) = storage.read_file(SETTINGS_STORAGE_PATH)
             && let Ok(settings) = serde_json::from_slice::<ClientSettingsView>(&raw)
         {
@@ -338,12 +388,30 @@ impl CoreRuntime {
         let _ = media.set_master_output_volume(initial_state.settings.master_output_volume);
         let _ = media.set_voice_mode(initial_state.settings.voice_mode);
         let _ = media.set_ai_noise_suppression(initial_state.settings.ai_noise_suppression);
-        if AppState::load_stored_session(secret_store.as_ref()).is_some() {
-            initial_state.restoring_session = true;
-        } else if let Some(default_url) = config.default_server_url.as_ref() {
-            initial_state.server_url = default_url.clone();
+        let startup_stored_session = AppState::load_stored_session_result(secret_store.as_ref());
+        match &startup_stored_session {
+            Ok(Some(_)) => {
+                initial_state.restoring_session = true;
+            }
+            Ok(None) => {
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
+            Err(SecretStoreError::Corrupted(_)) => {
+                initial_state.secret_store_warning =
+                    Some(SECRET_STORE_CORRUPTED_WARNING.to_string());
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
+            Err(SecretStoreError::Unavailable(_) | SecretStoreError::Io(_)) => {
+                if let Some(default_url) = config.default_server_url.as_ref() {
+                    initial_state.server_url = default_url.clone();
+                }
+            }
         }
-        let initial_snapshot = initial_state.snapshot();
+        let initial_snapshot = Arc::new(initial_state.snapshot());
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
@@ -384,6 +452,7 @@ impl CoreRuntime {
                             client_log_path: worker_client_log_path,
                             telemetry_retry_base_delay: worker_telemetry_retry_base_delay,
                             meta_notify_rx,
+                            startup_stored_session,
                         },
                         config,
                     );
@@ -437,7 +506,7 @@ impl CoreRuntime {
     /// Returns a clone of the latest published [`AppStateSnapshot`] without blocking.
     #[must_use]
     pub fn snapshot(&self) -> AppStateSnapshot {
-        let mut snap = self.snapshot_rx.borrow().clone();
+        let mut snap = (**self.snapshot_rx.borrow()).clone();
         if let Some(render_ms) = self.render_telemetry.load() {
             snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
         }
@@ -449,10 +518,22 @@ impl CoreRuntime {
         snap
     }
 
-    /// Returns a watch receiver for observing snapshot updates asynchronously.
+    /// Returns a watch receiver for observing snapshot updates asynchronously without deep clones.
     #[must_use]
-    pub fn subscribe_snapshots(&self) -> watch::Receiver<AppStateSnapshot> {
+    pub fn subscribe_snapshots(&self) -> watch::Receiver<Arc<AppStateSnapshot>> {
         self.snapshot_rx.clone()
+    }
+
+    /// Returns the latest shared [`AppStateSnapshot`] only when its revision differs from
+    /// `*last_rev`, updating `*last_rev` without deep-cloning the snapshot.
+    #[must_use]
+    pub fn snapshot_if_changed(&self, last_rev: &mut u64) -> Option<Arc<AppStateSnapshot>> {
+        let current = self.snapshot_rx.borrow();
+        if current.revision == *last_rev {
+            return None;
+        }
+        *last_rev = current.revision;
+        Some(Arc::clone(&current))
     }
 
     /// Non-blocking pull of latest video frames on the UI thread.
@@ -487,12 +568,13 @@ struct WorkerDeps {
     media: Arc<dyn MediaEngine>,
     notifications: Arc<dyn NotificationSink>,
     waker: Arc<dyn UiWaker>,
-    snapshot_tx: watch::Sender<AppStateSnapshot>,
+    snapshot_tx: watch::Sender<Arc<AppStateSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
     render_telemetry: Arc<SharedRenderTelemetry>,
     client_log_path: Arc<Mutex<Option<String>>>,
     telemetry_retry_base_delay: Arc<Mutex<Duration>>,
     meta_notify_rx: mpsc::UnboundedReceiver<()>,
+    startup_stored_session: Result<Option<StoredSession>, SecretStoreError>,
 }
 
 type LinkPreviewFetchMsg = (u64, Vec<String>, Result<Vec<LinkPreviewDto>, ()>);
@@ -509,7 +591,8 @@ const MAX_CONCURRENT_IMAGE_PREVIEWS: usize = 6;
 struct ImagePreviewOutcome {
     session_epoch: u64,
     attachment_id: Uuid,
-    result: Result<(Arc<rudis_media::DecodedRgba>, Option<String>), String>,
+    result: Result<(Arc<DecodedRgba>, Option<String>), String>,
+    cache_total_bytes: Option<u64>,
 }
 
 struct TokenRefreshOutcome {
@@ -523,17 +606,47 @@ struct AttachmentUploadOutcome {
     result: Result<AttachmentDto, HttpError>,
 }
 
-struct AttachmentDownloadOutcome {
-    session_epoch: u64,
-    task_id: u64,
-    attachment_id: Uuid,
-    state: AttachmentLoadState,
-}
-
 struct DiagnosticReportOutcome {
     session_epoch: u64,
     result: Result<i64, String>,
 }
+
+struct OutboxDrainResult {
+    session_epoch: u64,
+    chat_id: Uuid,
+    client_msg_id: Uuid,
+    attachment_ids: Vec<Uuid>,
+    elapsed_ms: u32,
+    result: Result<MessageDto, HttpError>,
+}
+
+struct DownloadedAttachment {
+    local_path: Option<String>,
+}
+
+enum AttachmentOpOutcome {
+    UploadFromPath {
+        session_epoch: u64,
+        result: Result<AttachmentDto, HttpError>,
+    },
+    Download {
+        session_epoch: u64,
+        task_id: u64,
+        attachment_id: Uuid,
+        result: Result<DownloadedAttachment, String>,
+        cache_total_bytes: Option<u64>,
+    },
+    MediaCacheBytes {
+        session_epoch: u64,
+        bytes: u64,
+    },
+    MediaCacheCleared {
+        session_epoch: u64,
+        result: Result<(), String>,
+    },
+}
+
+const LOGOUT_NETWORK_BUDGET: Duration = Duration::from_secs(3);
 
 struct CoreWorker {
     state: AppState,
@@ -545,8 +658,9 @@ struct CoreWorker {
     notifications: Arc<dyn NotificationSink>,
     muted_notifications: RingtoneMutedNotificationSink,
     waker: Arc<dyn UiWaker>,
-    snapshot_tx: watch::Sender<AppStateSnapshot>,
+    snapshot_tx: watch::Sender<Arc<AppStateSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
+    startup_stored_session: Option<Result<Option<StoredSession>, SecretStoreError>>,
     deferred_cmds: VecDeque<CoreCommand>,
     http: Option<HttpClient>,
     ws_handle: Option<WsSyncHandle>,
@@ -567,12 +681,14 @@ struct CoreWorker {
     pending_audio_output_rollback: Option<Option<String>>,
     devices_dirty: bool,
     window_focused: bool,
+    app_in_background: bool,
     last_published_revision: u64,
     last_unread_badge: Option<u32>,
     last_typing_sent: HashMap<Uuid, Instant>,
     update: UpdateWorkerState,
     picker: PickerWorkerState,
     session_epoch: u64,
+    session_epoch_tx: watch::Sender<u64>,
     session_cancel: Arc<AtomicBool>,
     active_telemetry_scope: Option<(String, Uuid)>,
     telemetry: TelemetryCollector,
@@ -594,28 +710,36 @@ struct CoreWorker {
     remote_audio_queue: RemoteAudioControlQueue,
     remote_audio_tx: mpsc::UnboundedSender<RemoteAudioControlResult>,
     remote_audio_rx: mpsc::UnboundedReceiver<RemoteAudioControlResult>,
+    outbox_drain_in_flight: Option<Uuid>,
+    outbox_drain_tx: mpsc::UnboundedSender<OutboxDrainResult>,
+    outbox_drain_rx: mpsc::UnboundedReceiver<OutboxDrainResult>,
+    attachment_op_tx: mpsc::UnboundedSender<AttachmentOpOutcome>,
+    attachment_op_rx: mpsc::UnboundedReceiver<AttachmentOpOutcome>,
     image_preview_sem: Arc<tokio::sync::Semaphore>,
     in_flight_image_previews: HashSet<Uuid>,
     image_preview_tx: mpsc::UnboundedSender<ImagePreviewOutcome>,
     image_preview_rx: mpsc::UnboundedReceiver<ImagePreviewOutcome>,
     attachment_upload_tx: mpsc::UnboundedSender<AttachmentUploadOutcome>,
     attachment_upload_rx: mpsc::UnboundedReceiver<AttachmentUploadOutcome>,
-    attachment_download_tx: mpsc::UnboundedSender<AttachmentDownloadOutcome>,
-    attachment_download_rx: mpsc::UnboundedReceiver<AttachmentDownloadOutcome>,
     next_attachment_task_id: u64,
     in_flight_attachment_tasks: HashMap<u64, tokio::task::AbortHandle>,
 }
 
 impl CoreWorker {
     fn new(state: AppState, deps: WorkerDeps, config: CoreRuntimeConfig) -> Self {
+        if let Some(os_version) = config.os_version.as_ref() {
+            set_os_version_override(os_version.clone());
+        }
         let (token_refresh_tx, token_refresh_rx) = mpsc::unbounded_channel();
         let (link_preview_tx, link_preview_rx) = mpsc::unbounded_channel();
         let (remote_audio_tx, remote_audio_rx) = mpsc::unbounded_channel();
+        let (outbox_drain_tx, outbox_drain_rx) = mpsc::unbounded_channel();
+        let (attachment_op_tx, attachment_op_rx) = mpsc::unbounded_channel();
         let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
         let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
+        let (session_epoch_tx, _session_epoch_rx) = watch::channel(0u64);
         let (image_preview_tx, image_preview_rx) = mpsc::unbounded_channel();
         let (attachment_upload_tx, attachment_upload_rx) = mpsc::unbounded_channel();
-        let (attachment_download_tx, attachment_download_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let retry_base_delay = *deps
@@ -636,6 +760,7 @@ impl CoreWorker {
             waker: deps.waker,
             snapshot_tx: deps.snapshot_tx,
             cmd_rx: deps.cmd_rx,
+            startup_stored_session: Some(deps.startup_stored_session),
             deferred_cmds: VecDeque::new(),
             http: None,
             ws_handle: None,
@@ -656,12 +781,14 @@ impl CoreWorker {
             pending_audio_output_rollback: None,
             devices_dirty: false,
             window_focused: true,
+            app_in_background: false,
             last_published_revision,
             last_unread_badge: None,
             last_typing_sent: HashMap::new(),
             update: UpdateWorkerState::new(),
             picker: PickerWorkerState::new(),
             session_epoch: 0,
+            session_epoch_tx,
             session_cancel: Arc::new(AtomicBool::new(false)),
             active_telemetry_scope: None,
             telemetry,
@@ -683,14 +810,17 @@ impl CoreWorker {
             remote_audio_queue: RemoteAudioControlQueue::default(),
             remote_audio_tx,
             remote_audio_rx,
+            outbox_drain_in_flight: None,
+            outbox_drain_tx,
+            outbox_drain_rx,
+            attachment_op_tx,
+            attachment_op_rx,
             image_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS)),
             in_flight_image_previews: HashSet::new(),
             image_preview_tx,
             image_preview_rx,
             attachment_upload_tx,
             attachment_upload_rx,
-            attachment_download_tx,
-            attachment_download_rx,
             next_attachment_task_id: 0,
             in_flight_attachment_tasks: HashMap::new(),
         }
@@ -698,6 +828,7 @@ impl CoreWorker {
 
     fn bump_session_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.session_epoch_tx.send_replace(self.session_epoch);
         self.session_cancel.store(true, Ordering::Release);
         self.session_cancel = Arc::new(AtomicBool::new(false));
         if let Some(cache) = self.state.attachment_cache.as_ref() {
@@ -705,6 +836,7 @@ impl CoreWorker {
         }
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
+        self.outbox_drain_in_flight = None;
         self.in_flight_image_previews.clear();
         self.image_preview_sem =
             Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS));
@@ -713,7 +845,6 @@ impl CoreWorker {
         }
         while self.token_refresh_rx.try_recv().is_ok() {}
         while self.attachment_upload_rx.try_recv().is_ok() {}
-        while self.attachment_download_rx.try_recv().is_ok() {}
     }
 
     fn drain_pending_token_refreshes(&mut self) {
@@ -737,6 +868,193 @@ impl CoreWorker {
         set_active_diagnostic_context(None, None);
     }
 
+    fn is_suspended(&self) -> bool {
+        self.app_in_background
+            && self.state.active_call.is_none()
+            && self.state.incoming_call.is_none()
+    }
+
+    fn spawn_ws_sync(&mut self, http: HttpClient) {
+        let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
+        let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
+        self.ws_handle = Some(handle);
+        self.ws_rx = Some(rx);
+    }
+
+    fn enter_suspend_if_needed(&mut self) {
+        if !self.is_suspended() {
+            return;
+        }
+        let was_suspended = self.state.is_suspended;
+        if let Some(handle) = self.ws_handle.take() {
+            handle.abort();
+        }
+        self.ws_rx = None;
+        if self.state.ws_state != WsConnectionState::Disconnected {
+            self.state.ws_state = WsConnectionState::Disconnected;
+            self.state.bump_revision();
+        }
+        if !was_suspended {
+            self.save_telemetry_for_active_scope();
+        }
+        self.telemetry_flush_deadline = None;
+        self.peer_telemetry_dirty = false;
+        self.peer_telemetry_retry_deadline = None;
+        if !self.state.typing_by_chat.is_empty() {
+            self.state.typing_by_chat.clear();
+            self.state.bump_revision();
+        }
+        if !self.state.peer_telemetry.is_empty() {
+            self.state.peer_telemetry.clear();
+            self.state.bump_revision();
+        }
+        self.cancel_background_startup_checks();
+        if !self.state.is_suspended {
+            self.state.is_suspended = true;
+            self.state.bump_revision();
+        }
+        self.publish_snapshot();
+    }
+
+    fn handle_set_app_foreground(&mut self, foreground: bool) {
+        if !foreground {
+            self.app_in_background = true;
+            self.enter_suspend_if_needed();
+            return;
+        }
+        self.app_in_background = false;
+        if self.state.is_suspended {
+            self.state.is_suspended = false;
+            self.state.bump_revision();
+        }
+        if self.state.auth_phase == AuthPhase::Authenticated
+            && let Some(http) = self.http.clone()
+        {
+            if self.ws_handle.is_none() {
+                self.spawn_ws_sync(http);
+            }
+            if !self.telemetry.is_empty() {
+                self.schedule_telemetry_flush();
+            }
+            self.maybe_spawn_outbox_drain();
+        }
+        self.publish_snapshot();
+    }
+
+    fn handle_network_changed(&mut self, force_reconnect: bool) {
+        if self.is_suspended() || self.state.auth_phase != AuthPhase::Authenticated {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        if force_reconnect {
+            if let Some(handle) = self.ws_handle.take() {
+                handle.abort();
+            }
+            self.ws_rx = None;
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        } else if self.ws_handle.is_none() {
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        }
+    }
+
+    fn maybe_spawn_outbox_drain(&mut self) {
+        if self.is_suspended()
+            || self.state.auth_phase != AuthPhase::Authenticated
+            || self.outbox_drain_in_flight.is_some()
+        {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let Some(client_msg_id) = self
+            .state
+            .next_retryable_outbox_entry()
+            .map(|entry| entry.client_msg_id)
+        else {
+            return;
+        };
+        let Some(entry) = self.state.mark_outbox_sending(client_msg_id) else {
+            return;
+        };
+        self.outbox_drain_in_flight = Some(client_msg_id);
+        self.publish_snapshot();
+
+        let chat_id = entry.chat_id;
+        let attachment_ids = entry.attachment_ids.clone();
+        let req = SendMessageRequest {
+            client_msg_id: entry.client_msg_id,
+            body: entry.body,
+            reply_to_id: entry.reply_to_id,
+            attachment_ids: entry.attachment_ids,
+        };
+        let session_epoch = self.session_epoch;
+        let tx = self.outbox_drain_tx.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = http.send_message(chat_id, &req).await;
+            let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let _ = tx.send(OutboxDrainResult {
+                session_epoch,
+                chat_id,
+                client_msg_id: req.client_msg_id,
+                attachment_ids,
+                elapsed_ms,
+                result,
+            });
+        });
+    }
+
+    async fn handle_outbox_drain_result(&mut self, ev: OutboxDrainResult) {
+        if ev.session_epoch != self.session_epoch {
+            return;
+        }
+        if self.outbox_drain_in_flight == Some(ev.client_msg_id) {
+            self.outbox_drain_in_flight = None;
+        }
+        match ev.result {
+            Ok(msg) => {
+                self.telemetry.record_message_e2e(ev.elapsed_ms);
+                self.schedule_telemetry_flush();
+                self.state.on_send_message_ack(msg);
+                if !ev.attachment_ids.is_empty() {
+                    self.state
+                        .pending_uploads
+                        .retain(|u| !ev.attachment_ids.contains(&u.id));
+                }
+                if self
+                    .state
+                    .has_newer_by_chat
+                    .get(&ev.chat_id)
+                    .copied()
+                    .unwrap_or(false)
+                    && let Some(http) = self.http.clone()
+                {
+                    self.jump_to_latest(&http, ev.chat_id).await;
+                } else {
+                    self.publish_snapshot();
+                }
+                self.maybe_spawn_outbox_drain();
+            }
+            Err(err) if err.is_session_revoked() => {
+                self.handle_session_revoked(err.to_string()).await;
+            }
+            Err(err) => {
+                let retryable = is_retryable_outbox_error(&err);
+                self.state
+                    .on_send_message_failed(ev.client_msg_id, err.to_string(), retryable);
+                self.publish_snapshot();
+                if !retryable {
+                    self.maybe_spawn_outbox_drain();
+                }
+            }
+        }
+    }
+
     async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut media_rx = self.media.subscribe_events();
         let mut media_rx_closed = false;
@@ -758,19 +1076,36 @@ impl CoreWorker {
                 continue;
             }
 
-            let incoming_deadline = self.call_fsm.incoming_ring_deadline();
-            let token_refresh_deadline = self.call_fsm.token_refresh_deadline();
-            let speaking_hold_deadline = self.call_fsm.speaking_hold_deadline();
-            let telemetry_flush_deadline = self.telemetry_flush_deadline;
-            let typing_expiry_deadline = self
-                .state
-                .next_typing_expiry()
-                .map(tokio::time::Instant::from_std);
-            let peer_rtt_expiry_deadline = self
-                .state
-                .next_peer_rtt_expiry()
-                .map(tokio::time::Instant::from_std);
-            let peer_telemetry_retry_deadline = self.peer_telemetry_retry_deadline;
+            let suspended = self.is_suspended();
+            let incoming_deadline = (!suspended)
+                .then(|| self.call_fsm.incoming_ring_deadline())
+                .flatten();
+            let token_refresh_deadline = (!suspended)
+                .then(|| self.call_fsm.token_refresh_deadline())
+                .flatten();
+            let speaking_hold_deadline = (!suspended)
+                .then(|| self.call_fsm.speaking_hold_deadline())
+                .flatten();
+            let telemetry_flush_deadline = (!suspended)
+                .then_some(self.telemetry_flush_deadline)
+                .flatten();
+            let typing_expiry_deadline = (!suspended)
+                .then(|| {
+                    self.state
+                        .next_typing_expiry()
+                        .map(tokio::time::Instant::from_std)
+                })
+                .flatten();
+            let peer_rtt_expiry_deadline = (!suspended)
+                .then(|| {
+                    self.state
+                        .next_peer_rtt_expiry()
+                        .map(tokio::time::Instant::from_std)
+                })
+                .flatten();
+            let peer_telemetry_retry_deadline = (!suspended)
+                .then_some(self.peer_telemetry_retry_deadline)
+                .flatten();
 
             tokio::select! {
                 biased;
@@ -806,6 +1141,16 @@ impl CoreWorker {
                         && ev.session_epoch == self.session_epoch
                     {
                         self.handle_remote_audio_result(ev);
+                    }
+                }
+                maybe_outbox = self.outbox_drain_rx.recv() => {
+                    if let Some(ev) = maybe_outbox {
+                        self.handle_outbox_drain_result(ev).await;
+                    }
+                }
+                maybe_attachment_op = self.attachment_op_rx.recv() => {
+                    if let Some(outcome) = maybe_attachment_op {
+                        self.handle_attachment_op_outcome(outcome).await;
                     }
                 }
                 maybe_telemetry_outcome = self.telemetry_flush_rx.recv() => {
@@ -849,17 +1194,6 @@ impl CoreWorker {
                         }
                     }
                 }
-                maybe_download = self.attachment_download_rx.recv() => {
-                    if let Some(outcome) = maybe_download {
-                        self.in_flight_attachment_tasks.remove(&outcome.task_id);
-                        if outcome.session_epoch == self.session_epoch {
-                            self.state
-                                .attachment_states
-                                .insert(outcome.attachment_id, outcome.state);
-                            self.commit();
-                        }
-                    }
-                }
                 maybe_tokens = self.token_refresh_rx.recv() => {
                     if let Some(outcome) = maybe_tokens {
                         self.handle_token_refresh_outcome(outcome);
@@ -894,7 +1228,10 @@ impl CoreWorker {
                 } => {
                     match maybe_ws {
                         Some(event) => self.handle_ws_event(event).await,
-                        None => self.ws_rx = None,
+                        None => {
+                            self.ws_rx = None;
+                            self.ws_handle = None;
+                        }
                     }
                 }
                 media_ev = async {
@@ -924,6 +1261,7 @@ impl CoreWorker {
                         self.notifications.as_ref()
                     };
                     if self.call_fsm.on_incoming_timeout(notif, &mut self.state) {
+                        self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
                 }
@@ -950,6 +1288,7 @@ impl CoreWorker {
                             )
                             .await;
                         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                        self.enter_suspend_if_needed();
                         self.publish_snapshot();
                     }
                 }
@@ -1076,6 +1415,9 @@ impl CoreWorker {
         if self.state.revision == self.last_published_revision && !self.devices_dirty {
             return;
         }
+        if self.state.revision == self.last_published_revision {
+            self.state.bump_revision();
+        }
         let mut snap = self.state.snapshot();
         if let Some(render_ms) = self.render_telemetry.load() {
             snap.call_pipeline_telemetry.video_render_ms = Some(render_ms);
@@ -1093,7 +1435,7 @@ impl CoreWorker {
         snap.global_hotkey_status = self.global_hotkey_status.clone();
         self.last_published_revision = snap.revision;
         self.devices_dirty = false;
-        let _ = self.snapshot_tx.send(snap);
+        let _ = self.snapshot_tx.send(Arc::new(snap));
         self.waker.wake();
     }
 
@@ -1124,6 +1466,9 @@ impl CoreWorker {
     }
 
     fn schedule_telemetry_flush(&mut self) {
+        if self.is_suspended() {
+            return;
+        }
         if self.http.is_some()
             && !self.telemetry.is_empty()
             && !self.telemetry.is_in_flight()
@@ -1139,6 +1484,10 @@ impl CoreWorker {
     }
 
     fn flush_telemetry(&mut self) {
+        if self.is_suspended() {
+            self.telemetry_flush_deadline = None;
+            return;
+        }
         let Some(http) = self.http.clone() else {
             self.telemetry_flush_deadline = None;
             return;
@@ -1147,6 +1496,10 @@ impl CoreWorker {
     }
 
     fn flush_telemetry_with(&mut self, http: HttpClient) {
+        if self.is_suspended() {
+            self.telemetry_flush_deadline = None;
+            return;
+        }
         if let Some(retry_at) = self.telemetry.next_retry_at()
             && retry_at > Instant::now()
         {
@@ -1188,7 +1541,7 @@ impl CoreWorker {
                     return;
                 }
                 self.save_telemetry_for_active_scope();
-                if !self.telemetry.is_empty() && self.http.is_some() {
+                if !self.is_suspended() && !self.telemetry.is_empty() && self.http.is_some() {
                     if self.telemetry.len() >= MAX_TELEMETRY_BATCH_SIZE {
                         self.flush_telemetry();
                     } else {
@@ -1216,7 +1569,7 @@ impl CoreWorker {
                     .telemetry
                     .requeue_failed_batch(outcome.generation, retryable);
                 self.save_telemetry_for_active_scope();
-                if self.http.is_some() && !self.telemetry.is_empty() {
+                if !self.is_suspended() && self.http.is_some() && !self.telemetry.is_empty() {
                     if let Some(delay) = backoff {
                         let deadline = self
                             .telemetry
@@ -1337,6 +1690,11 @@ impl CoreWorker {
     }
 
     fn maybe_send_peer_telemetry(&mut self, force_if_allowed: bool) {
+        if self.is_suspended() {
+            self.peer_telemetry_dirty = false;
+            self.peer_telemetry_retry_deadline = None;
+            return;
+        }
         let Some(call_id) = self
             .state
             .active_call
@@ -1777,6 +2135,7 @@ impl CoreWorker {
                     )
                     .await;
                 self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                self.enter_suspend_if_needed();
                 self.sync_unread_badge();
             }
             WsSyncEvent::Frame(frame) => {
@@ -1819,6 +2178,7 @@ impl CoreWorker {
                         .on_ws_frame(cf, self.media.as_ref(), notif, &mut self.state)
                         .await;
                     self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+                    self.enter_suspend_if_needed();
                     if matches!(cf, ServerWsFrame::CallRemoteAudioControl { .. })
                         && self.state.revision != rev_before
                     {
@@ -1858,6 +2218,9 @@ impl CoreWorker {
                     .apply_ws_sync_event(WsSyncEvent::StateChanged(next_state));
                 if unexpected_drop {
                     self.record_ws_error("ws_reconnecting", None);
+                }
+                if next_state == WsConnectionState::Connected {
+                    self.maybe_spawn_outbox_drain();
                 }
             }
             other => self.state.apply_ws_sync_event(other),
@@ -1957,6 +2320,16 @@ impl CoreWorker {
                     self.pending_audio_output_rollback = None;
                 } else if self.pending_audio_output_rollback.is_some() {
                     self.pending_audio_output_rollback = Some(applied.clone());
+                }
+                if self.state.active_audio_output != *applied {
+                    self.state.active_audio_output = applied.clone();
+                    self.state.bump_revision();
+                }
+                if let Ok(outputs) = self.media.list_audio_outputs()
+                    && self.audio_outputs != outputs
+                {
+                    self.audio_outputs = outputs;
+                    self.devices_dirty = true;
                 }
             }
             MediaEvent::Disconnected { .. } => {
@@ -2204,6 +2577,7 @@ impl CoreWorker {
             )
             .await;
         self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
+        self.enter_suspend_if_needed();
         match peer_telemetry_trigger {
             PeerTelemetryTrigger::None => {}
             PeerTelemetryTrigger::Throttled => self.maybe_send_peer_telemetry(false),
@@ -2243,10 +2617,15 @@ impl CoreWorker {
         self.screen_sources.clear();
         self.screen_audio_sources.clear();
         self.requested_link_preview_urls.clear();
+        let cache_to_clear = self.state.attachment_cache.take();
         self.state.clear_local_session(self.secret_store.as_ref());
+        if let Some(cache) = cache_to_clear {
+            let _ = cache.clear_background().await;
+        }
         self.state.auth_error = Some(reason);
         self.last_unread_badge = Some(0);
         self.notifications.set_unread_badge(0);
+        self.enter_suspend_if_needed();
         self.commit();
     }
 
@@ -2332,7 +2711,7 @@ impl CoreWorker {
     }
 
     async fn restore_stored_session(&mut self) {
-        let Some(stored) = AppState::load_stored_session(self.secret_store.as_ref()) else {
+        let Some(Ok(Some(stored))) = self.startup_stored_session.take() else {
             if self.state.restoring_session {
                 self.state.restoring_session = false;
                 self.commit();
@@ -2435,6 +2814,7 @@ impl CoreWorker {
             Arc::clone(&self.storage),
         );
         self.http = Some(http.clone());
+        self.spawn_refresh_media_cache_bytes();
         self.publish_snapshot();
 
         let new_scope = (new_server_url.clone(), new_user_id);
@@ -2461,11 +2841,12 @@ impl CoreWorker {
             self.sync_unread_badge();
         }
 
-        let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
-        let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
-        self.ws_handle = Some(handle);
-        self.ws_rx = Some(rx);
-        self.publish_snapshot();
+        if self.is_suspended() {
+            self.enter_suspend_if_needed();
+        } else {
+            self.spawn_ws_sync(http);
+            self.publish_snapshot();
+        }
     }
 
     fn require_http(&mut self) -> Option<HttpClient> {
@@ -2517,6 +2898,310 @@ impl CoreWorker {
                 .insert(chat_id, page.has_more_after);
         }
         self.commit();
+    }
+
+    fn spawn_refresh_media_cache_bytes(&mut self) {
+        let Some(cache) = self.state.attachment_cache.clone() else {
+            return;
+        };
+        let tx = self.attachment_op_tx.clone();
+        let session_epoch = self.session_epoch;
+        tokio::spawn(async move {
+            if let Ok(bytes) = cache.total_bytes_background().await {
+                let _ = tx.send(AttachmentOpOutcome::MediaCacheBytes {
+                    session_epoch,
+                    bytes,
+                });
+            }
+        });
+    }
+
+    fn spawn_clear_media_cache(&mut self) {
+        let Some(cache) = self.state.attachment_cache.clone() else {
+            self.state.media_cache_bytes = 0;
+            self.commit();
+            return;
+        };
+        let tx = self.attachment_op_tx.clone();
+        let session_epoch = self.session_epoch;
+        tokio::spawn(async move {
+            let result = cache
+                .clear_contents_background()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AttachmentOpOutcome::MediaCacheCleared {
+                session_epoch,
+                result,
+            });
+        });
+    }
+
+    fn spawn_upload_attachment_from_path(
+        &mut self,
+        chat_id: Uuid,
+        path: PathBuf,
+        filename: String,
+        mime_type: String,
+        mode: AttachmentUploadMode,
+        delete_source: bool,
+    ) {
+        let Some(http) = self.require_http() else {
+            if delete_source {
+                tokio::spawn(async move {
+                    let _ = tokio::fs::remove_file(&path).await;
+                });
+            }
+            return;
+        };
+        let tx = self.attachment_op_tx.clone();
+        let session_epoch = self.session_epoch;
+        let mut epoch_rx = self.session_epoch_tx.subscribe();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+                result = http.upload_attachment_from_path(
+                    chat_id,
+                    &path,
+                    &filename,
+                    &mime_type,
+                    mode,
+                ) => Some(result),
+            };
+            if delete_source {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            if let Some(result) = outcome {
+                let _ = tx.send(AttachmentOpOutcome::UploadFromPath {
+                    session_epoch,
+                    result,
+                });
+            }
+        });
+    }
+
+    fn spawn_load_attachment(
+        &mut self,
+        http: HttpClient,
+        attachment_id: Uuid,
+        save_path: Option<String>,
+    ) {
+        self.state.attachment_states.insert(
+            attachment_id,
+            AttachmentLoadState::Loading { progress_pct: None },
+        );
+        self.commit();
+
+        let task_id = self.next_attachment_task_id;
+        self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
+        let tx = self.attachment_op_tx.clone();
+        let session_epoch = self.session_epoch;
+        let epoch_rx = self.session_epoch_tx.subscribe();
+        let session_cancel = Arc::clone(&self.session_cancel);
+        let storage = Arc::clone(&self.storage);
+        let cache = self.state.attachment_cache.clone();
+
+        let handle = tokio::spawn(async move {
+            let Some((result, cache_total_bytes)) =
+                execute_streamed_download(StreamedDownloadRequest {
+                    http,
+                    storage,
+                    cache,
+                    attachment_id,
+                    save_path,
+                    session_epoch,
+                    epoch_rx,
+                    session_cancel,
+                })
+                .await
+            else {
+                return;
+            };
+            let _ = tx.send(AttachmentOpOutcome::Download {
+                session_epoch,
+                task_id,
+                attachment_id,
+                result,
+                cache_total_bytes,
+            });
+        });
+
+        self.in_flight_attachment_tasks
+            .insert(task_id, handle.abort_handle());
+    }
+
+    async fn handle_attachment_op_outcome(&mut self, outcome: AttachmentOpOutcome) {
+        match outcome {
+            AttachmentOpOutcome::UploadFromPath {
+                session_epoch,
+                result,
+            } => {
+                if session_epoch != self.session_epoch {
+                    return;
+                }
+                match result {
+                    Ok(attachment) => {
+                        self.state.pending_uploads.push(attachment);
+                        self.commit();
+                    }
+                    Err(err) => {
+                        if !err.is_session_revoked() {
+                            let code = http_error_telemetry_code(&err);
+                            self.telemetry
+                                .record_error(TelemetryEventKind::UploadError, &code);
+                            self.flush_telemetry();
+                        }
+                        self.handle_http_failure("Failed to upload attachment", err)
+                            .await;
+                    }
+                }
+            }
+            AttachmentOpOutcome::Download {
+                session_epoch,
+                task_id,
+                attachment_id,
+                result,
+                cache_total_bytes,
+            } => {
+                self.in_flight_attachment_tasks.remove(&task_id);
+                if session_epoch != self.session_epoch {
+                    return;
+                }
+                if let Some(total) = cache_total_bytes {
+                    self.state.media_cache_bytes = total;
+                }
+                let next = match result {
+                    Ok(dl) => AttachmentLoadState::Ready {
+                        local_path: dl.local_path,
+                    },
+                    Err(err) => AttachmentLoadState::Failed(err),
+                };
+                self.state.attachment_states.insert(attachment_id, next);
+                self.commit();
+            }
+            AttachmentOpOutcome::MediaCacheBytes {
+                session_epoch,
+                bytes,
+            } => {
+                if session_epoch != self.session_epoch {
+                    return;
+                }
+                self.state.media_cache_bytes = bytes;
+                self.commit();
+            }
+            AttachmentOpOutcome::MediaCacheCleared {
+                session_epoch,
+                result,
+            } => {
+                if session_epoch != self.session_epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.state.media_cache_bytes = 0;
+                    }
+                    Err(err) => {
+                        self.state
+                            .set_status_banner(Some(format!("Failed to clear media cache: {err}")));
+                    }
+                }
+                self.commit();
+            }
+        }
+    }
+
+    async fn handle_logout(&mut self) {
+        self.bump_session_epoch();
+        self.telemetry_flush_deadline = None;
+        if let Some(handle) = self.ws_handle.take() {
+            handle.stop();
+        }
+        self.ws_rx = None;
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.last_typing_sent.clear();
+        self.requested_link_preview_urls.clear();
+        self.screen_sources.clear();
+        self.screen_audio_sources.clear();
+
+        if let Some(http) = self.http.take() {
+            let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
+            let left_call_id = self
+                .call_fsm
+                .leave_call_local(
+                    self.media.as_ref(),
+                    self.notifications.as_ref(),
+                    &mut self.state,
+                )
+                .await;
+            if let Some(old_call_id) = prev_call_id
+                && self.state.active_call.is_none()
+            {
+                self.telemetry.record_call_ended_with_context(
+                    last_quality.rtt_ms,
+                    last_quality.jitter_ms,
+                    last_quality.rtt_ms.map(|_| last_quality.loss_pct),
+                    Some(old_call_id),
+                    None,
+                );
+            }
+            let telemetry_batch = self.telemetry.take_batch();
+            let telemetry_gen = telemetry_batch.as_ref().map(|(g, _)| *g);
+            let tail_outcome = tokio::time::timeout(LOGOUT_NETWORK_BUDGET, async {
+                if let Some(call_id) = left_call_id {
+                    let _ = http.leave_call(call_id).await;
+                }
+                let batch_res = if let Some((generation, events)) = telemetry_batch {
+                    let batch = TelemetryBatchRequest { events };
+                    Some((generation, http.send_telemetry_batch(&batch).await))
+                } else {
+                    None
+                };
+                let _ = http.logout().await;
+                batch_res
+            })
+            .await;
+
+            match tail_outcome {
+                Ok(Some((generation, Ok(_)))) => {
+                    let _ = self.telemetry.on_batch_sent(generation);
+                }
+                Ok(Some((generation, Err(err)))) => {
+                    tracing::debug!(error = %err, "failed to flush telemetry batch on logout");
+                    let _ = self
+                        .telemetry
+                        .requeue_failed_batch(generation, !is_permanent_ingest_error(&err));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::debug!("timed out during logout network tail");
+                    if let Some(generation) = telemetry_gen {
+                        let _ = self.telemetry.requeue_failed_batch(generation, true);
+                    }
+                    http.clear_tokens().await;
+                }
+            }
+        }
+
+        self.reset_telemetry_for_session_change();
+        self.reset_call_telemetry_runtime_state();
+        self.pending_audio_input_rollback = None;
+        self.pending_audio_output_rollback = None;
+        self.call_fsm
+            .force_reset(
+                self.media.as_ref(),
+                self.notifications.as_ref(),
+                &mut self.state,
+            )
+            .await;
+        let cache_to_clear = self.state.attachment_cache.take();
+        self.state.clear_local_session(self.secret_store.as_ref());
+        if let Some(cache) = cache_to_clear {
+            let _ = cache.clear_background().await;
+        }
+        self.last_unread_badge = Some(0);
+        self.notifications.set_unread_badge(0);
+        self.enter_suspend_if_needed();
+        self.publish_snapshot();
     }
 
     fn handle_token_refresh_outcome(&mut self, outcome: TokenRefreshOutcome) {
@@ -2628,8 +3313,9 @@ impl CoreWorker {
                 self.handle_session_revoked(err.to_string()).await;
             }
             Err(err) => {
+                let retryable = is_retryable_outbox_error(&err);
                 self.state
-                    .on_send_message_failed(req.client_msg_id, err.to_string());
+                    .on_send_message_failed(req.client_msg_id, err.to_string(), retryable);
                 self.publish_snapshot();
             }
         }
@@ -2700,94 +3386,6 @@ impl CoreWorker {
         }
     }
 
-    fn spawn_download_attachment(
-        &mut self,
-        http: HttpClient,
-        attachment_id: Uuid,
-        save_path: Option<String>,
-    ) {
-        self.state.attachment_states.insert(
-            attachment_id,
-            AttachmentLoadState::Loading { progress_pct: None },
-        );
-        self.commit();
-
-        let task_id = self.next_attachment_task_id;
-        self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
-        let session_epoch = self.session_epoch;
-        let session_cancel = Arc::clone(&self.session_cancel);
-        let tx = self.attachment_download_tx.clone();
-        let attachment_cache = self.state.attachment_cache.clone();
-        let storage = Arc::clone(&self.storage);
-
-        let handle = tokio::spawn(async move {
-            let cached = if let Some(cache) = attachment_cache.clone() {
-                let rel_path = cache.rel_path_for(attachment_id);
-                match tokio::task::spawn_blocking(move || cache.get(attachment_id)).await {
-                    Ok(Ok(Some(bytes))) => Some((bytes, Some(rel_path))),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let fetched = if let Some(hit) = cached {
-                Ok(hit)
-            } else {
-                match http.download_attachment(attachment_id).await {
-                    Ok(bytes) => {
-                        let stored = if bytes.is_empty() {
-                            None
-                        } else if let Some(cache) = attachment_cache {
-                            cache
-                                .put_background(attachment_id, bytes.clone())
-                                .await
-                                .ok()
-                        } else {
-                            None
-                        };
-                        Ok((bytes, stored))
-                    }
-                    Err(err) => Err(err.to_string()),
-                }
-            };
-
-            let state = match fetched {
-                Ok((bytes, stored)) => match save_path {
-                    Some(rel_path) => {
-                        let path_for_write = rel_path.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            if session_cancel.load(Ordering::Acquire) {
-                                return Err(StorageError::Io("session cancelled".to_string()));
-                            }
-                            storage.write_file(&path_for_write, &bytes)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => AttachmentLoadState::Ready {
-                                local_path: Some(rel_path),
-                            },
-                            Ok(Err(err)) => AttachmentLoadState::Failed(err.to_string()),
-                            Err(err) => AttachmentLoadState::Failed(err.to_string()),
-                        }
-                    }
-                    None => AttachmentLoadState::Ready { local_path: stored },
-                },
-                Err(err) => AttachmentLoadState::Failed(err),
-            };
-
-            let _ = tx.send(AttachmentDownloadOutcome {
-                session_epoch,
-                task_id,
-                attachment_id,
-                state,
-            });
-        });
-
-        self.in_flight_attachment_tasks
-            .insert(task_id, handle.abort_handle());
-    }
-
     fn spawn_request_image_preview(&mut self, http: HttpClient, attachment_id: Uuid) {
         if self.state.has_full_decoded_image(attachment_id) {
             let _ = self.state.get_decoded_image(attachment_id);
@@ -2807,7 +3405,10 @@ impl CoreWorker {
         let tx = self.image_preview_tx.clone();
         let sem = Arc::clone(&self.image_preview_sem);
         let session_epoch = self.session_epoch;
+        let mut epoch_rx = self.session_epoch_tx.subscribe();
         let attachment_cache = self.state.attachment_cache.clone();
+        let max_dim = self.config.max_decoded_image_dim;
+        let max_bytes = Some(self.state.decoded_image_max_bytes());
 
         tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -2815,9 +3416,14 @@ impl CoreWorker {
                     session_epoch,
                     attachment_id,
                     result: Err("image preview cancelled".to_string()),
+                    cache_total_bytes: None,
                 });
                 return;
             };
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
             let cached = if let Some(cache) = attachment_cache.clone() {
                 let rel_path = cache.rel_path_for(attachment_id);
                 match tokio::task::spawn_blocking(move || cache.get(attachment_id)).await {
@@ -2828,68 +3434,138 @@ impl CoreWorker {
                 None
             };
 
+            let mut cache_total_bytes = None;
             let (fetched, from_cache) = if let Some(hit) = cached {
                 (Ok(hit), true)
+            } else if let Some(cache) = attachment_cache.as_ref() {
+                match ensure_attachment_cached(
+                    &http,
+                    cache,
+                    attachment_id,
+                    session_epoch,
+                    &mut epoch_rx,
+                )
+                .await
+                {
+                    Ok((rel_path, total)) => {
+                        cache_total_bytes = total;
+                        match read_cached_bytes(cache, attachment_id).await {
+                            Ok(Some(bytes)) => (Ok((bytes, Some(rel_path))), false),
+                            Ok(None) => (Err("cached attachment missing".to_string()), false),
+                            Err(err) => (Err(err), false),
+                        }
+                    }
+                    Err(DownloadFailure::Cancelled) => return,
+                    Err(DownloadFailure::Error(err)) => (Err(err), false),
+                }
             } else {
-                match http.download_attachment(attachment_id).await {
+                match download_attachment_cancellable(
+                    &http,
+                    attachment_id,
+                    session_epoch,
+                    &mut epoch_rx,
+                )
+                .await
+                {
                     Ok(bytes) => (Ok((bytes, None)), false),
-                    Err(err) => (Err(err.to_string()), false),
+                    Err(DownloadFailure::Cancelled) => return,
+                    Err(DownloadFailure::Error(err)) => (Err(err), false),
                 }
             };
 
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
             let result = match fetched {
                 Ok((bytes, stored)) => {
-                    match AttachmentCache::decode_image_background(bytes.clone()).await {
-                        Ok(decoded) => {
-                            let final_stored = if from_cache || bytes.is_empty() {
-                                stored
-                            } else if let Some(cache) = attachment_cache.as_ref() {
-                                cache.put_background(attachment_id, bytes).await.ok()
-                            } else {
-                                None
-                            };
-                            Ok((decoded, final_stored))
-                        }
+                    match AttachmentCache::decode_image_background(bytes, max_dim, max_bytes).await
+                    {
+                        Ok(decoded) => Ok((decoded, stored)),
                         Err(_) if from_cache => {
                             if let Some(cache) = attachment_cache.as_ref() {
                                 let _ = cache.remove_background(attachment_id).await;
-                            }
-                            match http.download_attachment(attachment_id).await {
-                                Ok(fresh_bytes) => {
-                                    match AttachmentCache::decode_image_background(
-                                        fresh_bytes.clone(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(decoded) => {
-                                            let fresh_stored = if fresh_bytes.is_empty() {
-                                                None
-                                            } else if let Some(cache) = attachment_cache.as_ref() {
-                                                cache
-                                                    .put_background(attachment_id, fresh_bytes)
-                                                    .await
-                                                    .ok()
-                                            } else {
-                                                None
-                                            };
-                                            Ok((decoded, fresh_stored))
+                                match ensure_attachment_cached(
+                                    &http,
+                                    cache,
+                                    attachment_id,
+                                    session_epoch,
+                                    &mut epoch_rx,
+                                )
+                                .await
+                                {
+                                    Ok((fresh_rel_path, total)) => {
+                                        cache_total_bytes = total;
+                                        match read_cached_bytes(cache, attachment_id).await {
+                                            Ok(Some(fresh_bytes)) => {
+                                                match AttachmentCache::decode_image_background(
+                                                    fresh_bytes,
+                                                    max_dim,
+                                                    max_bytes,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(decoded) => {
+                                                        Ok((decoded, Some(fresh_rel_path)))
+                                                    }
+                                                    Err(retry_err) => {
+                                                        let _ = cache
+                                                            .remove_background(attachment_id)
+                                                            .await;
+                                                        cache_total_bytes = cache
+                                                            .total_bytes_background()
+                                                            .await
+                                                            .ok();
+                                                        Err(retry_err.to_string())
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {
+                                                cache_total_bytes =
+                                                    cache.total_bytes_background().await.ok();
+                                                Err("cached attachment missing".to_string())
+                                            }
+                                            Err(retry_err) => {
+                                                let _ =
+                                                    cache.remove_background(attachment_id).await;
+                                                cache_total_bytes =
+                                                    cache.total_bytes_background().await.ok();
+                                                Err(retry_err)
+                                            }
                                         }
-                                        Err(retry_err) => Err(retry_err.to_string()),
+                                    }
+                                    Err(DownloadFailure::Cancelled) => return,
+                                    Err(DownloadFailure::Error(retry_err)) => {
+                                        cache_total_bytes =
+                                            cache.total_bytes_background().await.ok();
+                                        Err(retry_err)
                                     }
                                 }
-                                Err(retry_err) => Err(retry_err.to_string()),
+                            } else {
+                                Err("corrupted image cache entry".to_string())
                             }
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => {
+                            if let Some(cache) = attachment_cache.as_ref() {
+                                let _ = cache.remove_background(attachment_id).await;
+                                cache_total_bytes = cache.total_bytes_background().await.ok();
+                            }
+                            Err(err.to_string())
+                        }
                     }
                 }
                 Err(err) => Err(err),
             };
 
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
             let _ = tx.send(ImagePreviewOutcome {
                 session_epoch,
                 attachment_id,
                 result,
+                cache_total_bytes,
             });
         });
     }
@@ -2899,14 +3575,27 @@ impl CoreWorker {
         if self.http.is_none() {
             return;
         }
+        if let Some(total) = outcome.cache_total_bytes {
+            self.state.media_cache_bytes = total;
+        }
         match outcome.result {
             Ok((decoded, stored)) => {
-                self.state
-                    .cache_decoded_image(outcome.attachment_id, decoded);
-                self.state.attachment_states.insert(
-                    outcome.attachment_id,
-                    AttachmentLoadState::Ready { local_path: stored },
-                );
+                if self
+                    .state
+                    .cache_decoded_image(outcome.attachment_id, decoded)
+                {
+                    self.state.attachment_states.insert(
+                        outcome.attachment_id,
+                        AttachmentLoadState::Ready { local_path: stored },
+                    );
+                } else if !self.state.has_decoded_image(outcome.attachment_id) {
+                    self.state.attachment_states.insert(
+                        outcome.attachment_id,
+                        AttachmentLoadState::Failed(
+                            "decoded image exceeds cache budget".to_string(),
+                        ),
+                    );
+                }
             }
             Err(err) => {
                 if !self.state.has_decoded_image(outcome.attachment_id) {
@@ -2918,7 +3607,6 @@ impl CoreWorker {
         }
         self.commit();
     }
-
     async fn update_admin_user(
         &mut self,
         http: &HttpClient,
@@ -3018,94 +3706,7 @@ impl CoreWorker {
                 }
             }
             CoreCommand::Logout => {
-                self.bump_session_epoch();
-                self.telemetry_flush_deadline = None;
-                if let Some(handle) = self.ws_handle.take() {
-                    handle.stop();
-                }
-                self.ws_rx = None;
-                self.session_gen = self.session_gen.wrapping_add(1);
-                self.last_typing_sent.clear();
-                self.requested_link_preview_urls.clear();
-                self.screen_sources.clear();
-                self.screen_audio_sources.clear();
-                if let Some(http) = self.http.take() {
-                    let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
-                    self.call_fsm
-                        .leave_call(
-                            &http,
-                            self.media.as_ref(),
-                            self.notifications.as_ref(),
-                            &mut self.state,
-                        )
-                        .await;
-                    if let Some(old_call_id) = prev_call_id
-                        && self.state.active_call.is_none()
-                    {
-                        self.telemetry.record_call_ended_with_context(
-                            last_quality.rtt_ms,
-                            last_quality.jitter_ms,
-                            last_quality.rtt_ms.map(|_| last_quality.loss_pct),
-                            Some(old_call_id),
-                            None,
-                        );
-                    }
-                    if let Some((generation, events)) = self.telemetry.take_batch() {
-                        let batch = TelemetryBatchRequest { events };
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            http.send_telemetry_batch(&batch),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {
-                                let _ = self.telemetry.on_batch_sent(generation);
-                            }
-                            Ok(Err(err)) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "failed to flush telemetry batch on logout"
-                                );
-                                let _ = self.telemetry.requeue_failed_batch(
-                                    generation,
-                                    !is_permanent_ingest_error(&err),
-                                );
-                            }
-                            Err(_) => {
-                                tracing::debug!("timed out flushing telemetry batch on logout");
-                                let _ = self.telemetry.requeue_failed_batch(generation, true);
-                            }
-                        }
-                    }
-                    self.reset_telemetry_for_session_change();
-                    self.reset_call_telemetry_runtime_state();
-                    self.pending_audio_input_rollback = None;
-                    self.pending_audio_output_rollback = None;
-                    self.call_fsm
-                        .force_reset(
-                            self.media.as_ref(),
-                            self.notifications.as_ref(),
-                            &mut self.state,
-                        )
-                        .await;
-                    self.state.logout(&http, self.secret_store.as_ref()).await;
-                } else {
-                    self.reset_telemetry_for_session_change();
-                    self.reset_call_telemetry_runtime_state();
-                    self.pending_audio_input_rollback = None;
-                    self.pending_audio_output_rollback = None;
-                    self.call_fsm
-                        .force_reset(
-                            self.media.as_ref(),
-                            self.notifications.as_ref(),
-                            &mut self.state,
-                        )
-                        .await;
-                    self.state.clear_local_session(self.secret_store.as_ref());
-                }
-                self.last_unread_badge = Some(0);
-                self.notifications.set_unread_badge(0);
-                self.publish_snapshot();
+                self.handle_logout().await;
             }
             CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
             CoreCommand::ClearAroundSeq => {
@@ -3403,6 +4004,7 @@ impl CoreWorker {
                 if notify_peer_telemetry {
                     self.maybe_send_peer_telemetry(true);
                 }
+                self.enter_suspend_if_needed();
                 self.publish_snapshot();
             }
             CoreCommand::RefreshScreenSources => {
@@ -3480,7 +4082,27 @@ impl CoreWorker {
                         }
                     }
                 }
-                self.state.settings.selected_camera = camera;
+                if camera != self.state.settings.selected_camera {
+                    let call_camera_active = self
+                        .state
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|call| call.camera_on);
+                    if call_camera_active {
+                        match self.media.set_camera_enabled(true, camera.clone()) {
+                            Ok(()) => {
+                                self.state.settings.selected_camera = camera;
+                            }
+                            Err(err) => {
+                                self.state.set_status_banner(Some(format!(
+                                    "Failed to switch camera: {err}"
+                                )));
+                            }
+                        }
+                    } else {
+                        self.state.settings.selected_camera = camera;
+                    }
+                }
                 if audio_devices_changed && self.state.mic_test_active {
                     self.restart_mic_test_loopback();
                 }
@@ -3582,6 +4204,41 @@ impl CoreWorker {
                         }
                     });
                 }
+            }
+            CoreCommand::SetAppForeground(foreground) => {
+                self.handle_set_app_foreground(foreground);
+            }
+            CoreCommand::NetworkChanged { force_reconnect } => {
+                self.handle_network_changed(force_reconnect);
+            }
+            CoreCommand::UploadAttachmentFromPath {
+                chat_id,
+                path,
+                filename,
+                mime_type,
+                mode,
+                delete_source,
+            } => {
+                self.spawn_upload_attachment_from_path(
+                    chat_id,
+                    path,
+                    filename,
+                    mime_type,
+                    mode,
+                    delete_source,
+                );
+            }
+            CoreCommand::TrimMemory {
+                level,
+                pinned_image_ids,
+                pinned_avatar_ids,
+            } => {
+                self.state
+                    .trim_memory(level, &pinned_image_ids, &pinned_avatar_ids);
+                self.commit();
+            }
+            CoreCommand::ClearMediaCache => {
+                self.spawn_clear_media_cache();
             }
             authed => {
                 let Some(http) = self.require_http() else {
@@ -3801,31 +4458,20 @@ impl CoreWorker {
                 self.send_outbox_request(&http, chat_id, &req).await;
             }
             CoreCommand::RetryOutbox { client_msg_id } => {
-                let Some((chat_id, body, reply_to_id, attachment_ids)) = self
-                    .state
-                    .outbox
-                    .iter_mut()
-                    .find(|o| o.client_msg_id == client_msg_id)
-                    .map(|o| {
-                        o.status = OutboxStatus::Sending;
-                        (
-                            o.chat_id,
-                            o.body.clone(),
-                            o.reply_to_id,
-                            o.attachment_ids.clone(),
-                        )
-                    })
-                else {
+                if self.outbox_drain_in_flight == Some(client_msg_id) {
+                    return;
+                }
+                let Some(entry) = self.state.mark_outbox_sending(client_msg_id) else {
                     return;
                 };
-                self.commit();
+                self.publish_snapshot();
                 let req = SendMessageRequest {
                     client_msg_id,
-                    body,
-                    reply_to_id,
-                    attachment_ids,
+                    body: entry.body,
+                    reply_to_id: entry.reply_to_id,
+                    attachment_ids: entry.attachment_ids,
                 };
-                self.send_outbox_request(&http, chat_id, &req).await;
+                self.send_outbox_request(&http, entry.chat_id, &req).await;
             }
             CoreCommand::EditMessage {
                 chat_id,
@@ -3958,7 +4604,7 @@ impl CoreWorker {
                 attachment_id,
                 save_path,
             } => {
-                self.spawn_download_attachment(http, attachment_id, save_path);
+                self.spawn_load_attachment(http, attachment_id, save_path);
             }
             CoreCommand::RequestImagePreview { attachment_id } => {
                 self.spawn_request_image_preview(http, attachment_id);
@@ -4489,8 +5135,272 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
     settings.recent_emojis = cleaned;
 }
 
+fn is_retryable_outbox_error(err: &HttpError) -> bool {
+    match err {
+        HttpError::Transport(_) => true,
+        HttpError::Api { status, .. } | HttpError::HttpStatus { status, .. } => {
+            *status >= 500 || *status == 408 || *status == 429
+        }
+        HttpError::InvalidUrl(_)
+        | HttpError::InvalidJson { .. }
+        | HttpError::NoSession
+        | HttpError::Validation(_) => false,
+    }
+}
+
+struct StreamedDownloadRequest {
+    http: HttpClient,
+    storage: Arc<dyn StateStorage>,
+    cache: Option<AttachmentCache>,
+    attachment_id: Uuid,
+    save_path: Option<String>,
+    session_epoch: u64,
+    epoch_rx: watch::Receiver<u64>,
+    session_cancel: Arc<AtomicBool>,
+}
+
+enum DownloadFailure {
+    Cancelled,
+    Error(String),
+}
+
+fn fallback_temp_download_path(attachment_id: Uuid) -> PathBuf {
+    std::env::temp_dir().join(format!("rudis-dl-{attachment_id}-{}.part", Uuid::new_v4()))
+}
+
+async fn download_attachment_cancellable(
+    http: &HttpClient,
+    attachment_id: Uuid,
+    session_epoch: u64,
+    epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<Vec<u8>, DownloadFailure> {
+    let outcome = tokio::select! {
+        biased;
+        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+        res = http.download_attachment(attachment_id) => Some(res),
+    };
+    match outcome {
+        None => Err(DownloadFailure::Cancelled),
+        Some(Ok(bytes)) => Ok(bytes),
+        Some(Err(err)) => Err(DownloadFailure::Error(err.to_string())),
+    }
+}
+
+async fn ensure_attachment_cached(
+    http: &HttpClient,
+    cache: &AttachmentCache,
+    attachment_id: Uuid,
+    session_epoch: u64,
+    epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, Option<u64>), DownloadFailure> {
+    if *epoch_rx.borrow() != session_epoch {
+        return Err(DownloadFailure::Cancelled);
+    }
+    let check_cache = cache.clone();
+    let hit = tokio::task::spawn_blocking(move || check_cache.has_cached(attachment_id))
+        .await
+        .unwrap_or(false);
+    if *epoch_rx.borrow() != session_epoch {
+        return Err(DownloadFailure::Cancelled);
+    }
+    if hit {
+        return Ok((cache.rel_path_for(attachment_id), None));
+    }
+
+    let temp_path = cache
+        .temp_download_path(attachment_id)
+        .unwrap_or_else(|| fallback_temp_download_path(attachment_id));
+    let dl_outcome = tokio::select! {
+        biased;
+        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
+        res = http.download_attachment_to_path(attachment_id, &temp_path) => Some(res),
+    };
+    let Some(dl_res) = dl_outcome else {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Cancelled);
+    };
+    if let Err(err) = dl_res {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Error(err.to_string()));
+    }
+    if *epoch_rx.borrow() != session_epoch {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(DownloadFailure::Cancelled);
+    }
+    let (rel_path, total_bytes) = cache
+        .commit_streamed_file_background(attachment_id, temp_path)
+        .await
+        .map_err(|err| DownloadFailure::Error(err.to_string()))?;
+    Ok((rel_path, Some(total_bytes)))
+}
+
+async fn read_cached_bytes(
+    cache: &AttachmentCache,
+    attachment_id: Uuid,
+) -> Result<Option<Vec<u8>>, String> {
+    let cache = cache.clone();
+    tokio::task::spawn_blocking(move || cache.get(attachment_id))
+        .await
+        .map_err(|err| format!("attachment cache read task failed: {err}"))?
+        .map_err(|err| err.to_string())
+}
+
+async fn execute_streamed_download(
+    mut req: StreamedDownloadRequest,
+) -> Option<(Result<DownloadedAttachment, String>, Option<u64>)> {
+    let Some(rel_save_path) = req.save_path else {
+        return match req.cache.as_ref() {
+            Some(cache) => match ensure_attachment_cached(
+                &req.http,
+                cache,
+                req.attachment_id,
+                req.session_epoch,
+                &mut req.epoch_rx,
+            )
+            .await
+            {
+                Ok((rel_path, total)) => Some((
+                    Ok(DownloadedAttachment {
+                        local_path: Some(rel_path),
+                    }),
+                    total,
+                )),
+                Err(DownloadFailure::Cancelled) => None,
+                Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
+            },
+            None => match download_attachment_cancellable(
+                &req.http,
+                req.attachment_id,
+                req.session_epoch,
+                &mut req.epoch_rx,
+            )
+            .await
+            {
+                Ok(_) => Some((Ok(DownloadedAttachment { local_path: None }), None)),
+                Err(DownloadFailure::Cancelled) => None,
+                Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
+            },
+        };
+    };
+
+    if let Some(cache) = req.cache.as_ref() {
+        let cache_total = match ensure_attachment_cached(
+            &req.http,
+            cache,
+            req.attachment_id,
+            req.session_epoch,
+            &mut req.epoch_rx,
+        )
+        .await
+        {
+            Ok((_, total)) => total,
+            Err(DownloadFailure::Cancelled) => return None,
+            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
+        };
+        if *req.epoch_rx.borrow() != req.session_epoch {
+            return None;
+        }
+        if let (Some(src_abs), Some(dest_abs)) = (
+            cache.resolve_path(req.attachment_id),
+            req.storage.resolve_path(&rel_save_path),
+        ) {
+            if let Some(parent) = dest_abs.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = tokio::fs::create_dir_all(parent).await
+            {
+                return Some((Err(err.to_string()), cache_total));
+            }
+            if *req.epoch_rx.borrow() != req.session_epoch {
+                return None;
+            }
+            return match tokio::fs::copy(&src_abs, &dest_abs).await {
+                Ok(_) => Some((
+                    Ok(DownloadedAttachment {
+                        local_path: Some(rel_save_path),
+                    }),
+                    cache_total,
+                )),
+                Err(err) => Some((Err(err.to_string()), cache_total)),
+            };
+        }
+        let bytes = match read_cached_bytes(cache, req.attachment_id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Some((Err("cached attachment missing".to_string()), cache_total));
+            }
+            Err(err) => return Some((Err(err), cache_total)),
+        };
+        if *req.epoch_rx.borrow() != req.session_epoch {
+            return None;
+        }
+        let storage = Arc::clone(&req.storage);
+        let session_cancel = Arc::clone(&req.session_cancel);
+        let save_rel = rel_save_path.clone();
+        let write_res = tokio::task::spawn_blocking(move || {
+            if session_cancel.load(Ordering::Acquire) {
+                return Err(StorageError::Io("session cancelled".to_string()));
+            }
+            storage.write_file(&save_rel, &bytes)
+        })
+        .await
+        .map_err(|err| format!("save attachment task failed: {err}"))
+        .and_then(|res| res.map_err(|err| err.to_string()));
+        return match write_res {
+            Ok(()) => Some((
+                Ok(DownloadedAttachment {
+                    local_path: Some(rel_save_path),
+                }),
+                cache_total,
+            )),
+            Err(err) => Some((Err(err), cache_total)),
+        };
+    }
+
+    let bytes = match download_attachment_cancellable(
+        &req.http,
+        req.attachment_id,
+        req.session_epoch,
+        &mut req.epoch_rx,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(DownloadFailure::Cancelled) => return None,
+        Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
+    };
+    if *req.epoch_rx.borrow() != req.session_epoch {
+        return None;
+    }
+    let storage = Arc::clone(&req.storage);
+    let session_cancel = Arc::clone(&req.session_cancel);
+    let save_rel = rel_save_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || {
+        if session_cancel.load(Ordering::Acquire) {
+            return Err(StorageError::Io("session cancelled".to_string()));
+        }
+        storage.write_file(&save_rel, &bytes)
+    })
+    .await
+    .map_err(|err| format!("save attachment task failed: {err}"))
+    .and_then(|res| res.map_err(|err| err.to_string()));
+    match write_res {
+        Ok(()) => Some((
+            Ok(DownloadedAttachment {
+                local_path: Some(rel_save_path),
+            }),
+            None,
+        )),
+        Err(err) => Some((Err(err), None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::traits::{DeviceId, MediaEngineError};
+    use crate::ui_contract::ActiveCallState;
+
     use super::*;
 
     #[test]
@@ -4751,9 +5661,9 @@ mod tests {
         );
     }
 
-    fn make_test_worker() -> (CoreWorker, watch::Receiver<AppStateSnapshot>) {
+    fn make_test_worker() -> (CoreWorker, watch::Receiver<Arc<AppStateSnapshot>>) {
         let state = AppState::new();
-        let initial_snapshot = state.snapshot();
+        let initial_snapshot = Arc::new(state.snapshot());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let _keep_tx = cmd_tx;
         let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
@@ -4774,6 +5684,7 @@ mod tests {
                     DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
                 )),
                 meta_notify_rx,
+                startup_stored_session: Ok(None),
             },
             CoreRuntimeConfig::default(),
         );
@@ -5231,7 +6142,7 @@ mod tests {
         let media = Arc::new(crate::traits::MockMediaEngine::new());
         let storage = Arc::new(crate::traits::InMemoryStorage::new());
         let state = AppState::new();
-        let initial_snapshot = state.snapshot();
+        let initial_snapshot = Arc::new(state.snapshot());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let _keep_tx = cmd_tx;
         let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
@@ -5252,6 +6163,7 @@ mod tests {
                     DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
                 )),
                 meta_notify_rx,
+                startup_stored_session: Ok(None),
             },
             CoreRuntimeConfig::default(),
         );
@@ -5701,6 +6613,433 @@ mod tests {
             snapshot_rx.borrow().diagnostic_report_status,
             DiagnosticReportStatus::Failed(_)
         ));
+    }
+
+    struct CountingCorruptedSecretStore {
+        load_calls: AtomicUsize,
+    }
+
+    impl CountingCorruptedSecretStore {
+        fn new() -> Self {
+            Self {
+                load_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecretStore for CountingCorruptedSecretStore {
+        fn save_secret(&self, _key: &str, _bytes: &[u8]) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+
+        fn load_secret(&self, _key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
+            let n = self.load_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(SecretStoreError::Corrupted(
+                    "AndroidKeyStore key invalidated".to_owned(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn delete_secret(&self, _key: &str) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingCameraMedia {
+        inner: crate::traits::MockMediaEngine,
+        camera_calls: Mutex<Vec<(bool, Option<DeviceId>)>>,
+        fail_camera: Mutex<Option<String>>,
+    }
+
+    impl RecordingCameraMedia {
+        fn new() -> Self {
+            Self {
+                inner: crate::traits::MockMediaEngine::new(),
+                camera_calls: Mutex::new(Vec::new()),
+                fail_camera: Mutex::new(None),
+            }
+        }
+
+        fn set_fail_camera(&self, err: Option<String>) {
+            *self.fail_camera.lock().unwrap_or_else(|e| e.into_inner()) = err;
+        }
+
+        fn camera_calls(&self) -> Vec<(bool, Option<DeviceId>)> {
+            self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl MediaEngine for RecordingCameraMedia {
+        fn list_audio_inputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_inputs()
+        }
+
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_outputs()
+        }
+
+        fn list_cameras(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_cameras()
+        }
+
+        fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_input(device_id)
+        }
+
+        fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_output(device_id)
+        }
+
+        fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.start_mic_test(device_id)
+        }
+
+        fn stop_mic_test(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_mic_test()
+        }
+
+        fn start_camera_preview(
+            &self,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.inner.start_camera_preview(device_id)
+        }
+
+        fn stop_camera_preview(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_camera_preview()
+        }
+
+        fn join_room(
+            &self,
+            params: crate::traits::JoinParams,
+        ) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.join_room(params)
+        }
+
+        fn refresh_token(
+            &self,
+            token: String,
+        ) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.refresh_token(token)
+        }
+
+        fn leave_room(&self) -> crate::traits::BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.leave_room()
+        }
+
+        fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_mic_muted(muted)
+        }
+
+        fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_deafened(deafened)
+        }
+
+        fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
+            self.inner.set_voice_mode(mode)
+        }
+
+        fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
+            self.inner.set_peer_volume(user_id, gain)
+        }
+
+        fn set_camera_enabled(
+            &self,
+            enabled: bool,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((enabled, device_id.clone()));
+            if let Some(msg) = self
+                .fail_camera
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return Err(MediaEngineError::OperationFailed(msg));
+            }
+            self.inner.set_camera_enabled(enabled, device_id)
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
+            self.inner.subscribe_events()
+        }
+
+        fn poll_video_frames(&self, sink: &mut dyn FrameSink) {
+            self.inner.poll_video_frames(sink);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_if_changed_skips_same_revision() {
+        let runtime = CoreRuntime::with_config(
+            Arc::new(crate::traits::InMemoryStorage::new()),
+            Arc::new(crate::traits::InMemorySecretStore::new()),
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+        let mut rx = runtime.subscribe_snapshots();
+        let initial = Arc::clone(&rx.borrow());
+        let mut last_rev = initial.revision;
+        assert!(runtime.snapshot_if_changed(&mut last_rev).is_none());
+
+        assert!(runtime.send_command(CoreCommand::SelectDevices {
+            audio_in: None,
+            audio_out: None,
+            camera: Some("cam-1".to_owned()),
+        }));
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("snapshot update timeout")
+            .expect("watch channel open");
+
+        let updated = runtime
+            .snapshot_if_changed(&mut last_rev)
+            .expect("expected new Arc snapshot");
+        assert!(updated.revision > initial.revision);
+        assert_eq!(last_rev, updated.revision);
+        assert!(Arc::ptr_eq(&updated, &rx.borrow()));
+        assert!(runtime.snapshot_if_changed(&mut last_rev).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_corrupted_secret_store_read_once_shows_warning_on_auth() {
+        let secret_store = Arc::new(CountingCorruptedSecretStore::new());
+        let runtime = CoreRuntime::with_config(
+            Arc::new(crate::traits::InMemoryStorage::new()),
+            Arc::clone(&secret_store) as Arc<dyn SecretStore>,
+            Arc::new(crate::traits::MockMediaEngine::new()),
+            Arc::new(crate::traits::NoopNotificationSink),
+            Arc::new(crate::traits::CountingUiWaker::new()),
+            CoreRuntimeConfig::default(),
+        )
+        .expect("spawn runtime");
+
+        let mut rx = runtime.subscribe_snapshots();
+        assert!(runtime.send_command(CoreCommand::RefreshDevices));
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("startup + refresh timeout")
+            .expect("watch channel open");
+
+        assert_eq!(secret_store.load_calls.load(Ordering::SeqCst), 1);
+        let snap = runtime.snapshot();
+        assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
+        assert!(snap.secret_store_warning.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_select_devices_switches_active_camera_and_rolls_back_on_error() {
+        let media = Arc::new(RecordingCameraMedia::new());
+        let mut worker = CoreWorker::new(
+            AppState::new(),
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx: watch::channel(Arc::new(AppState::new().snapshot())).0,
+                cmd_rx: mpsc::unbounded_channel().1,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                meta_notify_rx: mpsc::unbounded_channel().1,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.state.settings.selected_camera = Some("front".to_owned());
+        worker.state.active_call = Some(ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: true,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("back".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert_eq!(media.camera_calls(), vec![(true, Some("back".to_owned()))]);
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(worker.state.status_banner.is_none());
+
+        media.set_fail_camera(Some("camera busy".to_owned()));
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("wide".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(worker.state.status_banner.is_some());
+        assert!(
+            worker
+                .state
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.camera_on)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_audio_output_switched_event_updates_snapshot() {
+        let (mut worker, snapshot_rx) = make_test_worker();
+        worker
+            .handle_media_event(MediaEvent::AudioOutputSwitched(Some(
+                "bluetooth".to_owned(),
+            )))
+            .await;
+        assert_eq!(
+            snapshot_rx.borrow().active_audio_output.as_deref(),
+            Some("bluetooth")
+        );
+    }
+
+    #[test]
+    fn test_for_android_config_limits() {
+        let cfg = CoreRuntimeConfig::for_android(
+            "Pixel 9".to_owned(),
+            Some("https://rudis.test".to_owned()),
+            "Android 15 (API 35)".to_owned(),
+        );
+        assert_eq!(cfg.decoded_image_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.gif_compact_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.gif_animated_cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.avatar_image_cache_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.max_decoded_image_dim, Some(1600));
+        assert_eq!(cfg.target_platform, "android-aarch64");
+        assert_eq!(cfg.os_version.as_deref(), Some("Android 15 (API 35)"));
+        assert_eq!(cfg.device_label, "Pixel 9");
+        assert_eq!(
+            cfg.default_server_url.as_deref(),
+            Some("https://rudis.test")
+        );
+    }
+
+    #[test]
+    fn test_state_storage_default_exists_and_resolve_path() {
+        let storage = crate::traits::InMemoryStorage::new();
+        assert_eq!(storage.resolve_path("cache/item.bin"), None);
+        assert!(!storage.exists_file("cache/item.bin"));
+        storage
+            .write_file("cache/item.bin", b"payload")
+            .expect("write file");
+        assert!(storage.exists_file("cache/item.bin"));
+        assert_eq!(storage.resolve_path("cache/item.bin"), None);
+    }
+
+    #[tokio::test]
+    async fn test_select_devices_camera_outside_call_or_camera_off_does_not_enable_camera() {
+        let media = Arc::new(RecordingCameraMedia::new());
+        let mut worker = CoreWorker::new(
+            AppState::new(),
+            WorkerDeps {
+                storage: Arc::new(crate::traits::InMemoryStorage::new()),
+                secret_store: Arc::new(crate::traits::InMemorySecretStore::new()),
+                media: Arc::clone(&media) as Arc<dyn MediaEngine>,
+                notifications: Arc::new(crate::traits::NoopNotificationSink),
+                waker: Arc::new(crate::traits::CountingUiWaker::new()),
+                snapshot_tx: watch::channel(Arc::new(AppState::new().snapshot())).0,
+                cmd_rx: mpsc::unbounded_channel().1,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                meta_notify_rx: mpsc::unbounded_channel().1,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        );
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("front".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("front")
+        );
+        assert!(media.camera_calls().is_empty());
+
+        worker.state.active_call = Some(ActiveCallState {
+            call_id: Uuid::new_v4(),
+            chat_id: Uuid::new_v4(),
+            kind: rudis_proto::CallKind::Group,
+            status: rudis_proto::CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+        worker
+            .handle_command(
+                CoreCommand::SelectDevices {
+                    audio_in: None,
+                    audio_out: None,
+                    camera: Some("back".to_owned()),
+                },
+                &mut shutdown_rx,
+            )
+            .await;
+        assert_eq!(
+            worker.state.settings.selected_camera.as_deref(),
+            Some("back")
+        );
+        assert!(media.camera_calls().is_empty());
     }
 
     #[test]

@@ -53,7 +53,16 @@ macro_rules! platform_screen_code {
         {
             concat!("lin_", $suffix)
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        {
+            concat!("and_", $suffix)
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android"
+        )))]
         {
             concat!("oth_", $suffix)
         }

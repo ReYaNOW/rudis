@@ -116,6 +116,22 @@ impl GifPreviewCache {
     /// Creates a cache with default production bounds.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(
+            MAX_GIF_COMPACT_COUNT,
+            MAX_GIF_COMPACT_BYTES,
+            MAX_GIF_ANIMATED_COUNT,
+            MAX_GIF_ANIMATED_BYTES,
+        )
+    }
+
+    /// Creates a cache with explicit Level 1 and Level 2 limits.
+    #[must_use]
+    pub fn with_limits(
+        max_compact_count: usize,
+        max_compact_bytes: usize,
+        max_animated_count: usize,
+        max_animated_bytes: usize,
+    ) -> Self {
         Self {
             compact: HashMap::new(),
             compact_bytes: 0,
@@ -123,11 +139,23 @@ impl GifPreviewCache {
             animated_bytes: 0,
             transient: HashMap::new(),
             clock: AccessTick::new(0),
-            max_compact_count: MAX_GIF_COMPACT_COUNT,
-            max_compact_bytes: MAX_GIF_COMPACT_BYTES,
-            max_animated_count: MAX_GIF_ANIMATED_COUNT,
-            max_animated_bytes: MAX_GIF_ANIMATED_BYTES,
+            max_compact_count,
+            max_compact_bytes,
+            max_animated_count,
+            max_animated_bytes,
         }
+    }
+
+    /// Updates the Level 1 and Level 2 byte budgets.
+    pub fn set_byte_limits(&mut self, max_compact_bytes: usize, max_animated_bytes: usize) {
+        self.max_compact_bytes = max_compact_bytes;
+        self.max_animated_bytes = max_animated_bytes;
+    }
+
+    /// Evicts all Level 2 animated frames while retaining Level 1 compact previews.
+    pub fn clear_animated(&mut self) {
+        self.animated.clear();
+        self.animated_bytes = 0;
     }
 
     fn next_tick(&self) -> u64 {
@@ -399,13 +427,33 @@ impl AvatarImageCache {
     /// Creates an empty avatar cache with default bounds.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(MAX_AVATAR_IMAGE_COUNT, MAX_AVATAR_IMAGE_BYTES)
+    }
+
+    /// Creates an empty avatar cache with explicit count and byte budgets.
+    #[must_use]
+    pub fn with_limits(max_count: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
             clock: 0,
-            max_count: MAX_AVATAR_IMAGE_COUNT,
-            max_bytes: MAX_AVATAR_IMAGE_BYTES,
+            max_count,
+            max_bytes,
         }
+    }
+
+    /// Updates the byte budget for decoded avatars.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    /// Evicts all cached avatars whose user id is not in `pinned_user_ids`.
+    pub fn trim_unpinned(&mut self, pinned_user_ids: &HashSet<Uuid>) {
+        self.entries
+            .retain(|(user_id, _), _| pinned_user_ids.contains(user_id));
+        self.total_bytes = self.entries.values().fold(0usize, |acc, (img, _)| {
+            acc.saturating_add(img.approx_bytes())
+        });
     }
 
     /// Inserts or refreshes a decoded avatar for `(user_id, avatar_hash)`.

@@ -1,0 +1,610 @@
+package dev.rudis.app
+
+import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import com.twilio.audioswitch.AudioDevice
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+
+class CallShellLogicTest {
+
+    // ---- 1. CallForegroundService FGS type resolution ----
+
+    @Test
+    fun fgsTypeUsesCameraOnlyWhenVideoAndPermissionGranted() {
+        val micOnly = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val micAndCam =
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+
+        assertEquals(micAndCam, resolveCallFgsType(withVideo = true, hasCameraPermission = true))
+        assertEquals(micOnly, resolveCallFgsType(withVideo = true, hasCameraPermission = false))
+        assertEquals(micOnly, resolveCallFgsType(withVideo = false, hasCameraPermission = true))
+        assertEquals(micOnly, resolveCallFgsType(withVideo = false, hasCameraPermission = false))
+    }
+
+    @Test
+    fun fgsDowngradeBeforeOnStartCommandCancelsPendingCameraPromotion() {
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+
+        // 1. tryStart(withVideo = true) queues ACTION_START(EXTRA_WITH_VIDEO = true) while running == false.
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+        assertTrue(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+
+        // 2. downgradeToMicrophone() arrives before onStartCommand runs (running is still false).
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+
+        // 3. Queued ACTION_START(EXTRA_WITH_VIDEO = true) must NOT promote CAMERA.
+        val effectiveVideo = CallForegroundService.resolveStartWithVideo(intentWithVideo = true)
+        assertFalse(effectiveVideo)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            resolveCallFgsType(withVideo = effectiveVideo, hasCameraPermission = true),
+        )
+
+        // 4. upgradeToCamera sets desiredWithVideo = true, and stop resets it back to false.
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+        CallForegroundService.onStopRequested()
+        assertFalse(CallForegroundService.resolveStartWithVideo(intentWithVideo = true))
+    }
+
+    @Test
+    fun fgsDowngradeThenUpgradeBeforeDowngradeIntentKeepsCameraDesired() {
+        CallForegroundService.onStopRequested()
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+
+        // 1. Normal downgrade without subsequent upgrade resolves to microphone-only.
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        assertFalse(CallForegroundService.isDesiredWithVideo())
+        assertFalse(CallForegroundService.resolveDowngradeWithVideo())
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            resolveCallFgsType(
+                withVideo = CallForegroundService.resolveDowngradeWithVideo(),
+                hasCameraPermission = true,
+            ),
+        )
+
+        // 2. Race: downgradeToMicrophone() queues ACTION_DOWNGRADE_MICROPHONE, then
+        // upgradeToCameraOrThrow() runs before onStartCommand processes ACTION_DOWNGRADE_MICROPHONE.
+        CallForegroundService.onStartRequested(effectiveVideo = true)
+        CallForegroundService.onDowngradeMicrophoneRequested()
+        CallForegroundService.onUpgradeCameraRequested()
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+
+        // 3. Delayed ACTION_DOWNGRADE_MICROPHONE must preserve desiredWithVideo == true.
+        val downgradeEffectiveVideo = CallForegroundService.resolveDowngradeWithVideo()
+        assertTrue(downgradeEffectiveVideo)
+        assertTrue(CallForegroundService.isDesiredWithVideo())
+
+        // 4. Subsequent ACTION_UPGRADE_CAMERA still promotes MICROPHONE | CAMERA.
+        val upgradeEffectiveVideo = CallForegroundService.resolveStartWithVideo(intentWithVideo = true)
+        assertTrue(upgradeEffectiveVideo)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            resolveCallFgsType(withVideo = upgradeEffectiveVideo, hasCameraPermission = true),
+        )
+
+        CallForegroundService.onStopRequested()
+    }
+
+    // ---- 2. AudioOutputObserver canonical mapping ----
+
+    @Test
+    fun audioOutputMappingProducesCanonicalIdsAndPriorityOrder() {
+        val mapped = mapAndroidOutputsToCanonical(
+            listOf(
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, "Earpiece"),
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, "Speaker"),
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_WIRED_HEADSET, "USB-C Headset"),
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "AirPods Pro", "AA:BB"),
+                // Duplicate Bluetooth A2DP with same name should deduplicate cleanly
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "AirPods Pro", "AA:BB"),
+                // Unsupported types must be ignored
+                AudioDeviceDescriptor(AudioDeviceInfo.TYPE_HDMI, "TV HDMI"),
+                AudioDeviceDescriptor(-42, "Bogus"),
+            ),
+        )
+
+        assertEquals(4, mapped.size)
+        assertEquals("bluetooth:airpods_pro", mapped[0].id)
+        assertEquals("AirPods Pro", mapped[0].name)
+        assertTrue(mapped[0].isDefault)
+
+        assertEquals("wired", mapped[1].id)
+        assertEquals("USB-C Headset", mapped[1].name)
+        assertFalse(mapped[1].isDefault)
+
+        assertEquals("speaker", mapped[2].id)
+        assertEquals(AudioOutputIds.NAME_SPEAKER, mapped[2].name)
+
+        assertEquals("earpiece", mapped[3].id)
+        assertEquals(AudioOutputIds.NAME_EARPIECE, mapped[3].name)
+
+        val json = serializeAudioOutputsJson(mapped)
+        assertTrue(json.contains("\"id\":\"bluetooth:airpods_pro\""))
+        assertTrue(json.contains("\"is_default\":true"))
+    }
+
+    @Test
+    fun audioOutputMappingHandlesEmptyAndUnknownInputs() {
+        assertTrue(mapAndroidOutputsToCanonical(emptyList()).isEmpty())
+        assertEquals("[]", serializeAudioOutputsJson(emptyList()))
+        assertTrue(
+            mapAndroidOutputsToCanonical(
+                listOf(
+                    AudioDeviceDescriptor(AudioDeviceInfo.TYPE_HDMI, "HDMI"),
+                    AudioDeviceDescriptor(9999, "Unknown"),
+                ),
+            ).isEmpty(),
+        )
+        assertEquals("bluetooth", canonicalBluetoothId("", ""))
+        assertEquals("bluetooth:sony_wh_1000xm5", canonicalBluetoothId("Sony WH-1000XM5"))
+    }
+
+    @Test
+    fun validateAudioOutputIdRejectsUnknownValues() {
+        assertEquals("speaker", validateAudioOutputId("speaker"))
+        assertEquals("earpiece", validateAudioOutputId(" earpiece "))
+        assertEquals("wired", validateAudioOutputId("wired"))
+        assertEquals("bluetooth", validateAudioOutputId("bluetooth"))
+        assertEquals("bluetooth:buds", validateAudioOutputId("bluetooth:buds"))
+
+        assertNull(validateAudioOutputId(null))
+        assertNull(validateAudioOutputId(""))
+        assertNull(validateAudioOutputId("   "))
+        assertNull(validateAudioOutputId("bluetooth:"))
+        assertNull(validateAudioOutputId("hdmi_out"))
+        assertNull(validateAudioOutputId("unknown_device"))
+    }
+
+    @Test
+    fun audioSwitchDeviceMatchingSupportsExactAndPrefixBluetooth() {
+        val bt = AudioDevice.BluetoothHeadset::class.java
+            .getDeclaredConstructor(String::class.java)
+            .newInstance("Pixel Buds")
+        val speaker = AudioDevice.Speakerphone::class.java
+            .getDeclaredConstructor()
+            .newInstance()
+        val earpiece = AudioDevice.Earpiece::class.java
+            .getDeclaredConstructor()
+            .newInstance()
+        val devices = listOf<AudioDevice>(bt, speaker, earpiece)
+
+        val (canonical, activeId) = mapAudioSwitchDevicesToCanonical(devices, bt)
+        assertEquals("bluetooth:pixel_buds", activeId)
+        assertEquals(3, canonical.size)
+        assertTrue(canonical[0].isDefault)
+
+        assertEquals(bt, findAudioSwitchDeviceById(devices, "bluetooth:pixel_buds"))
+        assertEquals(bt, findAudioSwitchDeviceById(devices, "bluetooth"))
+        assertEquals(speaker, findAudioSwitchDeviceById(devices, "speaker"))
+        assertNull(findAudioSwitchDeviceById(devices, "nonexistent_output"))
+    }
+
+    // ---- 3. refresh_token state machine & stale session protection ----
+
+    @Test
+    fun refreshTokenKeepsRoomOnNetworkDisconnectAndReconnects() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 10L, url = "wss://lk.example", token = "tok-1")
+        assertTrue(sm.onRoomConnected(10L))
+
+        // While connected, refresh_token only caches token without disconnecting.
+        val cached = sm.onRefreshToken(10L, "wss://lk.example", "tok-2", "connected")
+        assertEquals(RefreshTokenDecision.TokenCachedOnly, cached)
+        assertEquals("tok-2", sm.cachedToken)
+
+        // Network disconnect must keep Room alive for reconnect (no release).
+        assertEquals(
+            DisconnectHandling.KeepRoomForReconnect,
+            sm.onRoomDisconnected(10L, isLocalLeave = false),
+        )
+
+        // refresh_token on Disconnected triggers reconnect with latest token.
+        val reconnect = sm.onRefreshToken(10L, "wss://lk.example", "tok-3", "disconnected")
+        assertEquals(
+            RefreshTokenDecision.ReconnectNow(10L, "wss://lk.example", "tok-3"),
+            reconnect,
+        )
+        assertTrue(sm.isReconnectInFlight)
+
+        // Duplicate refresh_token while in-flight is deduplicated.
+        val dup = sm.onRefreshToken(10L, "wss://lk.example", "tok-4", "disconnected")
+        assertEquals(RefreshTokenDecision.AlreadyInFlight, dup)
+        assertEquals("tok-4", sm.cachedToken)
+
+        // First attempt fails -> clears in-flight so retry succeeds.
+        assertTrue(sm.onReconnectFinished(10L, success = false))
+        assertFalse(sm.isReconnectInFlight)
+
+        val retry = sm.onRefreshToken(10L, "wss://lk.example", "tok-5", "disconnected")
+        assertEquals(
+            RefreshTokenDecision.ReconnectNow(10L, "wss://lk.example", "tok-5"),
+            retry,
+        )
+        assertTrue(sm.onReconnectFinished(10L, success = true))
+        assertFalse(sm.isReconnectInFlight)
+    }
+
+    @Test
+    fun joinLeaveJoinRaceIgnoresStaleCallSessionCallbacks() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 1L, url = "wss://lk.example", token = "tok-a")
+        assertTrue(sm.onRoomConnected(1L))
+        assertTrue(sm.onLeaveRequested(1L))
+        assertEquals(DisconnectHandling.ReleaseRoom, sm.onRoomDisconnected(1L, isLocalLeave = true))
+        sm.clearSessionIfMatches(1L)
+
+        // New call session starts immediately (join -> leave -> join).
+        sm.onJoinStarted(callSessionId = 2L, url = "wss://lk.example", token = "tok-b")
+
+        // Stale callbacks from session 1 must be ignored and must not mutate session 2.
+        assertFalse(sm.onRoomConnected(1L))
+        assertFalse(sm.onRoomReconnecting(1L))
+        assertEquals(DisconnectHandling.IgnoreStale, sm.onRoomDisconnected(1L, isLocalLeave = false))
+        assertEquals(
+            RefreshTokenDecision.IgnoreStale,
+            sm.onRefreshToken(1L, "wss://lk.example", "tok-stale", "disconnected"),
+        )
+        assertFalse(sm.onLeaveRequested(1L))
+        assertEquals(2L, sm.sessionId)
+        assertEquals("tok-b", sm.cachedToken)
+    }
+
+    // ---- 4. YUV I420 packing (O3), odd dimensions, and negative inputs ----
+
+    @Test
+    fun yuvI420PackerHandlesOddDimensionsAndStridesWithoutPaddingLeak() {
+        val w = 5
+        val h = 3
+        // uvW = ceil(5/2) = 3, uvH = ceil(3/2) = 2 -> y=15, u=6, v=6, total=27
+        assertEquals(27, VideoFramePacker.expectedI420ByteLength(w, h))
+
+        val strideY = 8
+        val strideU = 4
+        val strideV = 4
+
+        val srcY = ByteBuffer.allocate(strideY * h)
+        for (r in 0 until h) {
+            for (c in 0 until w) {
+                srcY.put(r * strideY + c, (r * 10 + c + 1).toByte())
+            }
+            for (c in w until strideY) {
+                srcY.put(r * strideY + c, 0x7F.toByte()) // padding poison
+            }
+        }
+        val srcU = ByteBuffer.allocate(strideU * 2)
+        val srcV = ByteBuffer.allocate(strideV * 2)
+        for (r in 0 until 2) {
+            for (c in 0 until 3) {
+                srcU.put(r * strideU + c, (100 + r * 3 + c).toByte())
+                srcV.put(r * strideV + c, (200 + r * 3 + c).toByte())
+            }
+            srcU.put(r * strideU + 3, 0x55.toByte())
+            srcV.put(r * strideV + 3, 0x66.toByte())
+        }
+
+        val dst = ByteBuffer.allocateDirect(27)
+        assertTrue(
+            VideoFramePacker.packI420Planes(w, h, srcY, strideY, srcU, strideU, srcV, strideV, dst),
+        )
+        assertEquals(27, dst.limit())
+        val out = ByteArray(27)
+        dst.get(out)
+        val expectedY = byteArrayOf(
+            1, 2, 3, 4, 5,
+            11, 12, 13, 14, 15,
+            21, 22, 23, 24, 25,
+        )
+        assertArrayEquals(expectedY, out.copyOfRange(0, 15))
+        assertArrayEquals(byteArrayOf(100, 101, 102, 103, 104, 105), out.copyOfRange(15, 21))
+        assertArrayEquals(
+            byteArrayOf(200.toByte(), 201.toByte(), 202.toByte(), 203.toByte(), 204.toByte(), 205.toByte()),
+            out.copyOfRange(21, 27),
+        )
+    }
+
+    @Test
+    fun yuvI420PackerRejectsInvalidDimensionsAndShortBuffers() {
+        assertNull(VideoFramePacker.computeScaledDimensions(0, 720, 1280))
+        assertNull(VideoFramePacker.computeScaledDimensions(1280, -1, 1280))
+        assertNull(VideoFramePacker.computeScaledDimensions(1280, 720, 0))
+        assertEquals(1280 to 720, VideoFramePacker.computeScaledDimensions(2560, 1440, 1280))
+        assertEquals(1920 to 1080, VideoFramePacker.computeScaledDimensions(3840, 2160, 1920))
+
+        val tiny = ByteBuffer.allocate(4)
+        val dst = ByteBuffer.allocateDirect(4)
+        assertFalse(VideoFramePacker.packI420Planes(0, 4, tiny, 4, tiny, 2, tiny, 2, dst))
+        assertFalse(VideoFramePacker.packI420Planes(4, -2, tiny, 4, tiny, 2, tiny, 2, dst))
+        assertFalse(VideoFramePacker.packI420Planes(4, 4, tiny, 4, tiny, 2, tiny, 2, dst))
+
+        assertEquals(VideoFramePacker.COLOR_SPACE_BT601_LIMITED, VideoFramePacker.selectYuvColorSpace(640, 480))
+        assertEquals(VideoFramePacker.COLOR_SPACE_BT709_LIMITED, VideoFramePacker.selectYuvColorSpace(1280, 720))
+        assertEquals(90, VideoFramePacker.normalizeRotationDeg(90))
+        assertEquals(270, VideoFramePacker.normalizeRotationDeg(-90))
+        assertEquals(0, VideoFramePacker.normalizeRotationDeg(45))
+    }
+
+    // ---- 5. Malformed / empty JSON negative cases & RTC stats parsing ----
+
+    @Test
+    fun jsonParsersRejectEmptyAndBrokenPayloads() {
+        assertNull(parseJoinRoomCommandJson(""))
+        assertNull(parseJoinRoomCommandJson("{broken"))
+        assertNull(parseJoinRoomCommandJson("[]"))
+        assertNull(parseJoinRoomCommandJson("{\"call_session_id\":0,\"url\":\"wss://x\",\"token\":\"t\"}"))
+        assertNull(parseJoinRoomCommandJson("{\"call_session_id\":1,\"url\":\"\",\"token\":\"t\"}"))
+        assertNull(parsePlayoutVolumesJson(""))
+        assertNull(parsePlayoutVolumesJson("{bad json"))
+
+        val valid = parseJoinRoomCommandJson(
+            """
+            {
+              "call_session_id": 42,
+              "url": "wss://lk.rudis.dev",
+              "token": "jwt-token",
+              "local_user_id": "11111111-1111-1111-1111-111111111111",
+              "with_video": true,
+              "camera": "back",
+              "audio_output": "speaker",
+              "mic_muted": false,
+              "deafened": false,
+              "desired_webrtc_ns": true,
+              "playout_volumes": {
+                "deafened": false,
+                "audio_focus_muted": false,
+                "master_volume": 1.25,
+                "peer_volumes": [["22222222-2222-2222-2222-222222222222", 0.8]],
+                "screen_volumes": []
+              }
+            }
+            """.trimIndent(),
+        )
+        assertNotNull(valid)
+        assertEquals(42L, valid!!.callSessionId)
+        assertEquals("back", valid.camera)
+        assertEquals("speaker", valid.audioOutput)
+        assertTrue(valid.desiredWebRtcNs)
+        assertEquals(1.25f, valid.playoutVolumes.masterVolume, 0.001f)
+        assertEquals(0.8f, valid.playoutVolumes.peerVolumes["22222222-2222-2222-2222-222222222222"]!!, 0.001f)
+    }
+
+    @Test
+    fun rtcStatsParserExtractsRttJitterLossAndTransport() {
+        val stats = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.042,
+                    "localCandidateId" to "cand-1",
+                )
+            ),
+            "cand-1" to (
+                "local-candidate" to mapOf<String, Any>(
+                    "candidateType" to "relay",
+                    "protocol" to "udp",
+                )
+            ),
+            "in-1" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.015,
+                    "packetsLost" to 5L,
+                    "packetsReceived" to 195L,
+                )
+            ),
+        )
+        val parsed = extractRtcQualityFromStatsMap(stats)
+        assertNotNull(parsed)
+        assertEquals(42, parsed!!.rttMs)
+        assertEquals(15, parsed.jitterMs)
+        assertEquals(2.5f, parsed.lossPct, 0.01f)
+        assertEquals("relay", parsed.transport)
+    }
+
+    // ---- 6. I1: synchronous refreshToken reconnect & failure propagation ----
+
+    @Test
+    fun refreshTokenReconnectRunsSynchronouslyAndPropagatesFailureForRetry() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 7L, url = "wss://lk.example", token = "tok-1")
+        assertTrue(sm.onRoomConnected(7L))
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(7L, isLocalLeave = false))
+
+        // Failure path: throws IllegalStateException synchronously and clears in-flight so 10s retry works.
+        val dec1 = sm.onRefreshToken(7L, "wss://lk.example", "tok-2", "disconnected")
+        assertTrue(dec1 is RefreshTokenDecision.ReconnectNow)
+        var reportedError: String? = null
+        var threw = false
+        try {
+            executeRefreshTokenReconnect(
+                refreshMachine = sm,
+                decision = dec1 as RefreshTokenDecision.ReconnectNow,
+                isSessionActive = { it == 7L },
+                hasRoom = true,
+                connectAndRepublish = { throw RuntimeException("network unreachable") },
+                onError = { reportedError = it },
+            )
+        } catch (e: IllegalStateException) {
+            threw = true
+            assertTrue(e.message!!.contains("network unreachable"))
+        }
+        assertTrue(threw)
+        assertEquals("network unreachable", reportedError)
+        assertFalse(sm.isReconnectInFlight)
+
+        // Missing room while active also clears in-flight and throws.
+        val decMissingRoom = sm.onRefreshToken(7L, "wss://lk.example", "tok-3", "disconnected")
+        assertTrue(decMissingRoom is RefreshTokenDecision.ReconnectNow)
+        var missingRoomThrew = false
+        try {
+            executeRefreshTokenReconnect(
+                refreshMachine = sm,
+                decision = decMissingRoom as RefreshTokenDecision.ReconnectNow,
+                isSessionActive = { it == 7L },
+                hasRoom = false,
+                connectAndRepublish = {},
+                onError = {},
+            )
+        } catch (_: IllegalStateException) {
+            missingRoomThrew = true
+        }
+        assertTrue(missingRoomThrew)
+        assertFalse(sm.isReconnectInFlight)
+
+        // Success path: connectAndRepublish completes synchronously before returning.
+        val dec2 = sm.onRefreshToken(7L, "wss://lk.example", "tok-4", "disconnected")
+        assertTrue(dec2 is RefreshTokenDecision.ReconnectNow)
+        var completed = false
+        executeRefreshTokenReconnect(
+            refreshMachine = sm,
+            decision = dec2 as RefreshTokenDecision.ReconnectNow,
+            isSessionActive = { it == 7L },
+            hasRoom = true,
+            connectAndRepublish = { completed = true },
+            onError = { throw AssertionError("unexpected error: $it") },
+        )
+        assertTrue(completed)
+        assertFalse(sm.isReconnectInFlight)
+        assertEquals(
+            RefreshTokenDecision.TokenCachedOnly,
+            sm.onRefreshToken(7L, "wss://lk.example", "tok-5", "connected"),
+        )
+    }
+
+    @Test
+    fun refreshTokenReconnectIgnoresErrorWhenSessionBecameStale() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 1L, url = "wss://lk.example", token = "tok-1")
+        assertEquals(DisconnectHandling.KeepRoomForReconnect, sm.onRoomDisconnected(1L, isLocalLeave = false))
+        val dec = sm.onRefreshToken(1L, "wss://lk.example", "tok-2", "disconnected")
+        assertTrue(dec is RefreshTokenDecision.ReconnectNow)
+
+        // Session 1 is replaced by session 2 mid-reconnect.
+        var activeSid = 1L
+        var errorCalled = false
+        executeRefreshTokenReconnect(
+            refreshMachine = sm,
+            decision = dec as RefreshTokenDecision.ReconnectNow,
+            isSessionActive = { it == activeSid },
+            hasRoom = true,
+            connectAndRepublish = {
+                activeSid = 2L
+                sm.onJoinStarted(callSessionId = 2L, url = "wss://lk.example", token = "tok-new")
+                throw RuntimeException("disconnected due to leave")
+            },
+            onError = { errorCalled = true },
+        )
+        assertFalse(errorCalled)
+        assertEquals(2L, sm.sessionId)
+    }
+
+    // ---- 7. I2: session-scoped guards for FGS stop and camera mutations ----
+
+    @Test
+    fun sessionGuardsPreventStaleLeaveAndCameraFromAffectingNewSession() {
+        // leaveRoom FGS stop only allowed when no new session is active (activeSessionId == 0L).
+        assertTrue(shouldStopFgsAfterLeave(activeSessionId = 0L))
+        assertFalse(shouldStopFgsAfterLeave(activeSessionId = 2L))
+
+        // setCameraEnabled mutations/downgrades only allowed for the matching active session.
+        assertTrue(shouldMutateCameraStateForSession(activeSessionId = 2L, callSessionId = 2L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 2L, callSessionId = 1L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 0L, callSessionId = 1L))
+        assertFalse(shouldMutateCameraStateForSession(activeSessionId = 0L, callSessionId = 0L))
+    }
+
+    // ---- 8. I3: AudioFocus mapping and reset state on leave/join ----
+
+    @Test
+    fun audioFocusMappingAndResetPayloadClearMutedState() {
+        assertEquals(AUDIO_FOCUS_STATE_GAINED, mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_GAIN))
+        assertEquals(
+            AUDIO_FOCUS_STATE_GAINED,
+            mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT),
+        )
+        assertEquals("lost_transient", mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT))
+        assertEquals(
+            "lost_transient",
+            mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK),
+        )
+        assertEquals("lost", mapAudioFocusChangeToState(AudioManager.AUDIOFOCUS_LOSS))
+        assertNull(mapAudioFocusChangeToState(9999))
+
+        val resetJson = serializeAudioFocusChangedEventJson(AUDIO_FOCUS_STATE_GAINED)
+        val parsed = MiniJson.parseObject(resetJson)
+        assertNotNull(parsed)
+        assertEquals("audio_focus_changed", parsed!!["type"])
+        assertEquals("gained", parsed["state"])
+
+        val mutedVolumes = ParsedPlayoutVolumes(
+            deafened = true,
+            audioFocusMuted = true,
+            masterVolume = 0.75f,
+            peerVolumes = mapOf("peer-1" to 0.5f),
+            screenVolumes = mapOf("peer-2" to 1.0f),
+        )
+        val cleared = resetPlayoutAudioFocus(mutedVolumes)
+        assertFalse(cleared.audioFocusMuted)
+        assertTrue(cleared.deafened)
+        assertEquals(0.75f, cleared.masterVolume, 0.001f)
+        assertEquals(0.5f, cleared.peerVolumes["peer-1"]!!, 0.001f)
+        assertEquals(1.0f, cleared.screenVolumes["peer-2"]!!, 0.001f)
+    }
+
+    // ---- 9. S3-I2: initial connect failure transitions to Disconnected for retry ----
+
+    @Test
+    fun initialConnectFailureTransitionsToDisconnectedAndTriggersReconnectOnRefresh() {
+        val sm = RefreshTokenStateMachine()
+        sm.onJoinStarted(callSessionId = 9L, url = "wss://lk.example", token = "tok-initial")
+
+        // Before onRoomConnected ever runs, initial connect fails -> non-local disconnect.
+        assertEquals(
+            DisconnectHandling.KeepRoomForReconnect,
+            sm.onRoomDisconnected(callSessionId = 9L, isLocalLeave = false),
+        )
+        assertFalse(sm.isReconnectInFlight)
+
+        // Subsequent refresh_token must trigger ReconnectNow instead of TokenCachedOnly.
+        val decision = sm.onRefreshToken(
+            callSessionId = 9L,
+            url = "wss://lk.example",
+            token = "tok-retry",
+            reportedState = "disconnected",
+        )
+        assertEquals(
+            RefreshTokenDecision.ReconnectNow(
+                callSessionId = 9L,
+                url = "wss://lk.example",
+                token = "tok-retry",
+            ),
+            decision,
+        )
+        assertTrue(sm.isReconnectInFlight)
+
+        // If local leave was requested before connect failure callback arrives, do not reconnect.
+        val smLeaving = RefreshTokenStateMachine()
+        smLeaving.onJoinStarted(callSessionId = 10L, url = "wss://lk.example", token = "tok-1")
+        assertTrue(smLeaving.onLeaveRequested(10L))
+        assertEquals(
+            DisconnectHandling.ReleaseRoom,
+            smLeaving.onRoomDisconnected(callSessionId = 10L, isLocalLeave = false),
+        )
+        assertEquals(
+            RefreshTokenDecision.IgnoreStale,
+            smLeaving.onRefreshToken(10L, "wss://lk.example", "tok-2", "disconnected"),
+        )
+    }
+}

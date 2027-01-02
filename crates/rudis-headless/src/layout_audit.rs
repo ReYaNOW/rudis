@@ -429,7 +429,7 @@ pub fn audit_draw_list(
                                 }
                             }
                         }
-                        QuadKind::Image => {
+                        QuadKind::Image | QuadKind::YuvI420 => {
                             if let Some(run) = current_run.take() {
                                 state.check_glyph_run(run, violations);
                             }
@@ -437,7 +437,7 @@ pub fn audit_draw_list(
                     }
                 }
             }
-            DrawCmd::UploadTexture(_) | DrawCmd::FreeTexture(_) => {}
+            DrawCmd::UploadTexture(_) | DrawCmd::UploadYuvI420(_) | DrawCmd::FreeTexture(_) => {}
         }
     }
 
@@ -613,7 +613,10 @@ pub fn audit_buttons(
                         }
                     }
                 }
-                DrawCmd::Quads { .. } | DrawCmd::UploadTexture(_) | DrawCmd::FreeTexture(_) => {}
+                DrawCmd::Quads { .. }
+                | DrawCmd::UploadTexture(_)
+                | DrawCmd::UploadYuvI420(_)
+                | DrawCmd::FreeTexture(_) => {}
             }
         }
         if in_matching_clip && !epoch_glyphs.is_empty() {

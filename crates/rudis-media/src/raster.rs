@@ -514,6 +514,44 @@ pub fn decode_image_first_frame_premul_with_limits(
     })
 }
 
+fn downscale_decoded_rgba(mut decoded: DecodedRgba, max_dim: u32) -> DecodedRgba {
+    if max_dim == 0 || (decoded.w <= max_dim && decoded.h <= max_dim) {
+        return decoded;
+    }
+    let (sw, sh) = (decoded.w, decoded.h);
+    let expected_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+    let (dw, dh, rgba) = crate::downscale_rgba_box(&decoded.rgba, sw, sh, max_dim);
+    decoded.w = dw;
+    decoded.h = dh;
+    decoded.rgba = rgba;
+    for frame in &mut decoded.frames {
+        if frame.rgba.len() == expected_len {
+            let (_, _, scaled) = crate::downscale_rgba_box(&frame.rgba, sw, sh, max_dim);
+            frame.rgba = scaled;
+        }
+    }
+    decoded
+}
+
+/// Decodes an image into premultiplied RGBA8 (using [`crate::MAX_IMAGE_DIM`] and
+/// [`crate::MAX_IMAGE_PIXELS`] safety limits) and downscales the longest side to `<= max_dim`
+/// using box filtering when needed.
+pub fn decode_image_premul_scaled(bytes: &[u8], max_dim: u32) -> Result<DecodedRgba, MediaError> {
+    let decoded = decode_image_premul(bytes, crate::MAX_IMAGE_DIM, crate::MAX_IMAGE_PIXELS)?;
+    Ok(downscale_decoded_rgba(decoded, max_dim))
+}
+
+/// Decodes only the first frame of an image into premultiplied RGBA8 and downscales the longest
+/// side to `<= max_dim` using box filtering when needed.
+pub fn decode_image_first_frame_premul_scaled(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Result<DecodedFirstFrame, MediaError> {
+    let mut decoded = decode_image_first_frame_premul(bytes)?;
+    decoded.first_frame = downscale_decoded_rgba(decoded.first_frame, max_dim);
+    Ok(decoded)
+}
+
 fn encode_rgba_to_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MediaError> {
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     let mut webp_bytes = Vec::new();

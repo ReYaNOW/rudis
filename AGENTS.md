@@ -75,6 +75,7 @@ Any feature or bugfix touching visible UI is done **only when both checks pass**
   - Prefer small, surgical changes; no speculative abstractions or unrelated refactors.
   - Reuse existing helpers rather than duplicating logic.
   - Release packaging lives in `scripts/build_windows.py` and `scripts/build_macos.py` (with shared helpers in `scripts/build_common.py`).
+  - Keep reusable operational, diagnostic, and verification scripts (e.g., `adb` device smoke/perf checks, RSS/DB/E2E runners, packaging) permanently in `scripts/` rather than `/tmp/`; reserve `/tmp/` for ephemeral logs, screenshots, and throwaway outputs. In `adb` scripts, filter logs by timestamp (`adb logcat -T`) instead of clearing the device buffer with `adb logcat -c`.
 
 ## Reference docs
 

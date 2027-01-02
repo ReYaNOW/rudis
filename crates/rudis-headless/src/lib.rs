@@ -7,6 +7,8 @@
 
 pub mod egl;
 pub mod layout_audit;
+pub mod mobile_harness;
+pub mod mobile_scenes;
 pub mod stage2_scenes;
 pub mod telemetry_scenes;
 pub mod update_scenes;
@@ -14,6 +16,11 @@ pub mod update_scenes;
 mod win_polish_scenes;
 
 pub use egl::HeadlessGl;
+pub use mobile_scenes::{
+    MOBILE_ALL_SCENE, MOBILE_LANDSCAPE_HEIGHT, MOBILE_LANDSCAPE_WIDTH, MOBILE_PORTRAIT_HEIGHT,
+    MOBILE_PORTRAIT_WIDTH, MOBILE_SCALE, MOBILE_SCENES, export_mobile_scenes, is_mobile_scene,
+    mobile_scene_filename, render_mobile_scene_to_png,
+};
 pub use stage2_scenes::{scene_stage2_picker_start, scene_stage2_picker_update};
 pub use telemetry_scenes::{
     sample_call_pipeline_telemetry, scene_call_context_menu_admin, scene_call_context_menu_dm_user,
@@ -835,6 +842,9 @@ pub fn scene_call_active_grid() -> UiApp {
         width: 160,
         height: 90,
         premul_rgba: synthetic_video_rgba(160, 90),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     // Open Олег's volume popover anchored near the top-right of the call grid.
     app.call_panel_mut().open_volume_popover(

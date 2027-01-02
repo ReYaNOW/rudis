@@ -612,7 +612,7 @@ fn audit_draw_list(
                                 }
                             }
                         }
-                        QuadKind::Image => {
+                        QuadKind::Image | QuadKind::YuvI420 => {
                             if let Some(run) = current_run.take() {
                                 state.check_glyph_run(run, violations);
                             }
@@ -620,7 +620,7 @@ fn audit_draw_list(
                     }
                 }
             }
-            DrawCmd::UploadTexture(_) | DrawCmd::FreeTexture(_) => {}
+            DrawCmd::UploadTexture(_) | DrawCmd::UploadYuvI420(_) | DrawCmd::FreeTexture(_) => {}
         }
     }
 
@@ -1107,6 +1107,9 @@ fn dpi_and_resolution_matrix_full_chat_with_call_and_attachments() {
             width: 16,
             height: 9,
             premul_rgba: Arc::from(vec![110u8; 16 * 9 * 4]),
+            yuv_i420: None,
+            rotation_deg: 0,
+            mirror: false,
         });
 
         let label = format!("dpi-matrix-{}", format_resolution(vp));
@@ -1621,6 +1624,9 @@ fn dynamic_window_resize_sequence_extreme_narrow_and_recovery() {
         width: 16,
         height: 9,
         premul_rgba: Arc::from(vec![130u8; 16 * 9 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
 
     // Shared TextSystem & IconRasterizer across resize sequence (real desktop lifecycle).

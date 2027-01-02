@@ -331,15 +331,43 @@ fn system_emoji_candidates() -> Vec<PathBuf> {
     vec![windir.join("Fonts").join("seguiemj.ttf")]
 }
 
+/// Android and other non-desktop targets use the bundled sprite atlas only and
+/// intentionally return no system font candidates (never reading
+/// `/system/fonts/NotoColorEmoji.ttf`).
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn system_emoji_candidates() -> Vec<PathBuf> {
     Vec::new()
 }
 
-#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_bundled_only_emoji_raster_skips_system_candidates() {
+        let mut raster = BitmapEmojiRaster::bundled_only();
+        assert!(!raster.use_system_fallback);
+
+        // Non-bundled cluster must return None without querying OS emoji fonts
+        // (including `/system/fonts/NotoColorEmoji.ttf` on Android).
+        assert!(!raster.has_bundled("🦄"));
+        assert!(raster.raster("🦄", 32).is_none());
+
+        // Bundled clusters still rasterize from the vendored sprite atlas.
+        let bundled_cluster = bundled_atlas()
+            .and_then(|atlas| atlas.cells.keys().next().cloned())
+            .expect("bundled emoji atlas must contain at least one cluster");
+        let bmp = raster
+            .raster(&bundled_cluster, 32)
+            .expect("bundled cluster must rasterize in bundled_only mode");
+        assert_eq!(bmp.w, 32);
+        assert_eq!(bmp.h, 32);
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        assert!(system_emoji_candidates().is_empty());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn assert_system_emoji_renders(raster: &mut BitmapEmojiRaster, cluster: &str) {
         assert!(
             !raster.has_bundled(cluster),

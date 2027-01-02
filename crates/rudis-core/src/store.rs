@@ -1,6 +1,7 @@
 //! Client state store, outbox deduplication, scoped attachment LRU cache, and keyring fallback.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,8 +24,8 @@ use crate::traits::{CallPipelineTelemetry, SecretStore, StateStorage, StorageErr
 use crate::ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, DEFAULT_ADMIN_TELEMETRY_HOURS,
-    DiagnosticReportStatus, GifPreviewState, IncomingCallState, OutboxItemView, OutboxStatus,
-    UpdateUiState, WsConnectionState,
+    DiagnosticReportStatus, GifPreviewState, IncomingCallState, MemoryTrimLevel, OutboxItemView,
+    OutboxStatus, UpdateUiState, WsConnectionState,
 };
 use crate::ws_sync::WsSyncEvent;
 
@@ -53,6 +54,9 @@ pub const PEER_TELEMETRY_TTL: Duration = Duration::from_secs(6);
 /// Non-blocking banner text shown when the OS keyring/secret store is unavailable.
 pub const SECRET_STORE_WARNING: &str =
     "Системное хранилище секретов недоступно — сессия не сохранится после перезапуска";
+/// Non-blocking banner text shown when the OS secret store failed to decrypt stored credentials.
+pub const SECRET_STORE_CORRUPTED_WARNING: &str =
+    "Хранилище секретов повреждено — сохранённая сессия сброшена, войдите снова";
 
 /// Cached per-peer call telemetry reported over WebSocket or updated optimistically by an admin.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +107,19 @@ impl OutboxEntry {
             created_at: Utc::now(),
             status: OutboxStatus::Sending,
         }
+    }
+
+    /// Returns `true` if this entry failed with a transient error and is eligible for
+    /// automatic FIFO retry upon reconnect or foreground resume.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self.status,
+            OutboxStatus::Failed {
+                retryable: true,
+                ..
+            }
+        )
     }
 
     /// Converts this entry into the frozen UI contract view.
@@ -279,14 +296,216 @@ impl AttachmentCache {
             .map_err(|err| StorageError::Io(format!("attachment cache task failed: {err}")))?
     }
 
-    /// Decodes an image into premultiplied RGBA8 on a blocking thread outside the UI thread.
-    pub async fn decode_image_background(bytes: Vec<u8>) -> Result<Arc<DecodedRgba>, MediaError> {
+    /// Returns `true` if `attachment_id` is present on disk with non-zero size without reading its bytes.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
+    #[must_use]
+    pub fn has_cached(&self, attachment_id: Uuid) -> bool {
+        if self.cleared.load(Ordering::Acquire) {
+            return false;
+        }
+        let rel_path = self.rel_path_for(attachment_id);
+        if let Some(abs_path) = self.storage.resolve_path(&rel_path) {
+            match std::fs::metadata(&abs_path) {
+                Ok(meta) if meta.len() > 0 => {
+                    self.touch(&rel_path);
+                    true
+                }
+                Ok(_) => {
+                    let _ = self.remove(attachment_id);
+                    false
+                }
+                Err(_) => false,
+            }
+        } else if self.storage.exists_file(&rel_path) {
+            match self.storage.read_file(&rel_path) {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    self.touch(&rel_path);
+                    true
+                }
+                Ok(Some(_)) => {
+                    let _ = self.remove(attachment_id);
+                    false
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Resolves the absolute filesystem path for `attachment_id`, when backed by real disk storage.
+    #[must_use]
+    pub fn resolve_path(&self, attachment_id: Uuid) -> Option<PathBuf> {
+        self.storage.resolve_path(&self.rel_path_for(attachment_id))
+    }
+
+    /// Returns a unique sibling temporary path next to the final cache file, if disk-backed.
+    #[must_use]
+    pub fn temp_download_path(&self, attachment_id: Uuid) -> Option<PathBuf> {
+        let final_path = self.resolve_path(attachment_id)?;
+        Some(final_path.with_extension(format!("part.{}", Uuid::new_v4())))
+    }
+
+    /// Commits a streamed temporary file into the cache, using atomic rename when the storage
+    /// backend exposes a filesystem path or falling back to [`StateStorage::write_file`].
+    pub fn commit_streamed_file(
+        &self,
+        attachment_id: Uuid,
+        temp_path: &Path,
+    ) -> Result<String, StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        if std::fs::metadata(temp_path)
+            .ok()
+            .is_some_and(|meta| meta.len() == 0)
+        {
+            let _ = std::fs::remove_file(temp_path);
+            return Ok(rel_path);
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        if let Some(final_path) = self.storage.resolve_path(&rel_path) {
+            if let Some(parent) = final_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| StorageError::Io(format!("create cache dir failed: {err}")))?;
+            }
+            if let Err(rename_err) = std::fs::rename(temp_path, &final_path) {
+                let _ = std::fs::remove_file(&final_path);
+                if std::fs::rename(temp_path, &final_path).is_err() {
+                    std::fs::copy(temp_path, &final_path).map_err(|copy_err| {
+                        let _ = std::fs::remove_file(temp_path);
+                        StorageError::Io(format!(
+                            "commit streamed file failed (rename: {rename_err}; copy: {copy_err})"
+                        ))
+                    })?;
+                    let _ = std::fs::remove_file(temp_path);
+                }
+            }
+        } else {
+            let bytes = std::fs::read(temp_path).map_err(|err| {
+                StorageError::Io(format!("read streamed temp file failed: {err}"))
+            })?;
+            let write_res = self.storage.write_file(&rel_path, &bytes);
+            let _ = std::fs::remove_file(temp_path);
+            write_res?;
+        }
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(rel_path)
+    }
+
+    /// Commits a streamed temporary file and computes the updated cache byte total off the async
+    /// worker thread.
+    pub async fn commit_streamed_file_background(
+        &self,
+        attachment_id: Uuid,
+        temp_path: PathBuf,
+    ) -> Result<(String, u64), StorageError> {
+        let cache = self.clone();
         tokio::task::spawn_blocking(move || {
-            rudis_media::decode_image_premul(
-                &bytes,
-                rudis_media::MAX_IMAGE_DIM,
-                rudis_media::MAX_IMAGE_PIXELS,
-            )
+            let rel_path = cache.commit_streamed_file(attachment_id, &temp_path)?;
+            let total = cache.total_bytes().unwrap_or(0);
+            Ok((rel_path, total))
+        })
+        .await
+        .map_err(|err| StorageError::Io(format!("attachment cache commit task failed: {err}")))?
+    }
+
+    /// Clears the scoped disk cache on a blocking thread off the async worker.
+    pub async fn clear_background(&self) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.clear())
+            .await
+            .map_err(|err| StorageError::Io(format!("attachment cache clear task failed: {err}")))?
+    }
+
+    /// Removes cached files in the scoped disk cache on a blocking thread without disabling
+    /// future cache operations in the current session.
+    pub async fn clear_contents_background(&self) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.clear_contents())
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!(
+                    "attachment cache clear contents task failed: {err}"
+                ))
+            })?
+    }
+
+    /// Computes total cached bytes on a blocking thread off the async worker.
+    pub async fn total_bytes_background(&self) -> Result<u64, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.total_bytes())
+            .await
+            .map_err(|err| StorageError::Io(format!("attachment cache size task failed: {err}")))?
+    }
+
+    /// Decodes an image into premultiplied RGBA8 on a blocking thread outside the UI thread.
+    ///
+    /// When `max_dim` is `Some(limit)`, downscales images whose longest side exceeds `limit`.
+    /// When `max_bytes` is `Some(budget)` and the decoded result (for example a multi-frame GIF)
+    /// exceeds `budget`, falls back to the first frame if it fits within `budget`, otherwise
+    /// returns [`MediaError::TooLarge`].
+    pub async fn decode_image_background(
+        bytes: Vec<u8>,
+        max_dim: Option<u32>,
+        max_bytes: Option<usize>,
+    ) -> Result<Arc<DecodedRgba>, MediaError> {
+        tokio::task::spawn_blocking(move || {
+            let primary = match max_dim {
+                Some(limit) => rudis_media::decode_image_premul_scaled(&bytes, limit),
+                None => rudis_media::decode_image_premul(
+                    &bytes,
+                    rudis_media::MAX_IMAGE_DIM,
+                    rudis_media::MAX_IMAGE_PIXELS,
+                ),
+            };
+            match primary {
+                Ok(decoded) => {
+                    if let Some(budget) = max_bytes
+                        && decoded.approx_bytes() > budget
+                    {
+                        if decoded.is_animated() {
+                            let first = DecodedRgba {
+                                w: decoded.w,
+                                h: decoded.h,
+                                has_alpha: decoded.has_alpha,
+                                rgba: decoded.rgba,
+                                frames: Vec::new(),
+                            };
+                            if first.approx_bytes() <= budget {
+                                return Ok(first);
+                            }
+                        }
+                        return Err(MediaError::TooLarge);
+                    }
+                    Ok(decoded)
+                }
+                Err(MediaError::TooLarge)
+                    if rudis_media::detect_image_format(&bytes)
+                        == Some(rudis_media::ImageFormat::Gif) =>
+                {
+                    let first = match max_dim {
+                        Some(limit) => {
+                            rudis_media::decode_image_first_frame_premul_scaled(&bytes, limit)?
+                        }
+                        None => rudis_media::decode_image_first_frame_premul(&bytes)?,
+                    }
+                    .first_frame;
+                    if let Some(budget) = max_bytes
+                        && first.approx_bytes() > budget
+                    {
+                        return Err(MediaError::TooLarge);
+                    }
+                    Ok(first)
+                }
+                Err(err) => Err(err),
+            }
         })
         .await
         .map_err(|_| MediaError::DecodeFailed)?
@@ -380,10 +599,31 @@ impl AttachmentCache {
         self.storage.remove_dir_all(&self.scope_dir)
     }
 
-    /// Returns total currently stored bytes inside this scoped cache.
+    /// Removes cached files in the scoped cache directory without poisoning the cache for
+    /// subsequent operations in the same session.
+    ///
+    /// If the cache was already permanently cleared via [`Self::clear`] (e.g. on logout),
+    /// returns `Ok(())` without clearing the `cleared` flag.
+    pub fn clear_contents(&self) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Ok(mut map) = self.last_access.lock() {
+            map.clear();
+        }
+        self.storage.remove_dir_all(&self.scope_dir)
+    }
+
+    /// Returns total currently stored bytes inside this scoped cache, excluding in-flight
+    /// temporary `.part.<uuid>` download files.
     pub fn total_bytes(&self) -> Result<u64, StorageError> {
         let entries = self.storage.list_files(&self.scope_dir)?;
-        Ok(entries.iter().map(|e| e.size_bytes).sum())
+        Ok(entries
+            .iter()
+            .filter(|e| !is_temp_download_rel_path(&e.rel_path))
+            .map(|e| e.size_bytes)
+            .sum())
     }
 
     fn touch(&self, rel_path: &str) {
@@ -394,7 +634,12 @@ impl AttachmentCache {
     }
 
     fn evict_over_budget(&self, keep_rel_path: Option<&str>) -> Result<usize, StorageError> {
-        let mut entries = self.storage.list_files(&self.scope_dir)?;
+        let mut entries: Vec<_> = self
+            .storage
+            .list_files(&self.scope_dir)?
+            .into_iter()
+            .filter(|e| !is_temp_download_rel_path(&e.rel_path))
+            .collect();
         let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
         if total <= self.budget_bytes {
             return Ok(0);
@@ -432,6 +677,11 @@ impl AttachmentCache {
         }
         Ok(evicted)
     }
+}
+
+fn is_temp_download_rel_path(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    file_name.contains(".part.")
 }
 
 #[derive(Clone, Debug)]
@@ -485,16 +735,20 @@ impl Default for DecodedImageLru {
 }
 
 impl DecodedImageLru {
-    fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
         let (image, degraded) = if image.approx_bytes() > self.max_bytes {
             if image.is_animated() {
                 let first_only = Arc::new(static_first_frame(&image));
                 if first_only.approx_bytes() > self.max_bytes {
-                    return;
+                    return false;
                 }
                 (first_only, true)
             } else {
-                return;
+                return false;
             }
         } else {
             (image, false)
@@ -555,6 +809,14 @@ impl DecodedImageLru {
                     .saturating_sub(removed.image.approx_bytes());
             }
         }
+        true
+    }
+
+    fn trim_unpinned(&mut self, pinned: &HashSet<Uuid>) {
+        self.entries.retain(|id, _| pinned.contains(id));
+        self.total_bytes = self.entries.values().fold(0usize, |acc, entry| {
+            acc.saturating_add(entry.image.approx_bytes())
+        });
     }
 
     fn get(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
@@ -686,6 +948,9 @@ pub struct AppState {
     avatar_images: AvatarImageCache,
     pub avatar_uploading: bool,
     pub avatar_error: Option<String>,
+    pub is_suspended: bool,
+    pub active_audio_output: Option<crate::traits::DeviceId>,
+    pub media_cache_bytes: u64,
 }
 
 impl Default for AppState {
@@ -785,6 +1050,9 @@ impl AppState {
             avatar_images: AvatarImageCache::default(),
             avatar_uploading: false,
             avatar_error: None,
+            is_suspended: false,
+            active_audio_output: None,
+            media_cache_bytes: 0,
         }
     }
 
@@ -866,10 +1134,22 @@ impl AppState {
         self.bump_revision();
     }
 
+    /// Loads a previously persisted session from [`SecretStore`], preserving store errors
+    /// (such as [`crate::traits::SecretStoreError::Corrupted`]) for startup handling.
+    pub fn load_stored_session_result(
+        secret_store: &dyn SecretStore,
+    ) -> Result<Option<StoredSession>, crate::traits::SecretStoreError> {
+        let Some(bytes) = secret_store.load_secret(SESSION_SECRET_KEY)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
     /// Loads a previously persisted session from [`SecretStore`], if available.
     pub fn load_stored_session(secret_store: &dyn SecretStore) -> Option<StoredSession> {
-        let bytes = secret_store.load_secret(SESSION_SECRET_KEY).ok()??;
-        serde_json::from_slice(&bytes).ok()
+        Self::load_stored_session_result(secret_store)
+            .ok()
+            .flatten()
     }
 
     /// Performs full logout: best-effort `POST /auth/logout`, deletes secret, clears outbox,
@@ -908,6 +1188,7 @@ impl AppState {
         self.around_seq = None;
         self.decoded_images.clear();
         self.attachment_states.clear();
+        self.media_cache_bytes = 0;
         self.link_previews.clear();
         self.link_preview_order.clear();
         self.active_calls_by_chat.clear();
@@ -1136,21 +1417,84 @@ impl AppState {
     }
 
     /// Marks an outbox entry as failed if it was not already confirmed via WS.
-    pub fn on_send_message_failed(&mut self, client_msg_id: Uuid, error: String) {
+    pub fn on_send_message_failed(&mut self, client_msg_id: Uuid, error: String, retryable: bool) {
         if let Some(entry) = self
             .outbox
             .iter_mut()
             .find(|o| o.client_msg_id == client_msg_id)
         {
-            entry.status = OutboxStatus::Failed(error);
+            entry.status = OutboxStatus::Failed { error, retryable };
             self.bump_revision();
         }
     }
 
-    /// Inserts a decoded image into the bounded in-memory LRU (≤ 128 MiB / 32 images).
-    pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) {
-        self.decoded_images.insert(attachment_id, image);
+    /// Returns the next retryable failed outbox entry in FIFO order, if any.
+    #[must_use]
+    pub fn next_retryable_outbox_entry(&self) -> Option<&OutboxEntry> {
+        self.outbox.iter().find(|entry| entry.is_retryable())
+    }
+
+    /// Marks an outbox entry as `Sending` and returns a cloned copy for dispatch.
+    pub fn mark_outbox_sending(&mut self, client_msg_id: Uuid) -> Option<OutboxEntry> {
+        let entry = self
+            .outbox
+            .iter_mut()
+            .find(|o| o.client_msg_id == client_msg_id)?;
+        entry.status = OutboxStatus::Sending;
+        let cloned = entry.clone();
         self.bump_revision();
+        Some(cloned)
+    }
+
+    /// Applies custom in-memory cache byte budgets (for example mobile profiles).
+    pub fn configure_cache_limits(
+        &mut self,
+        decoded_image_bytes: usize,
+        gif_compact_bytes: usize,
+        gif_animated_bytes: usize,
+        avatar_image_bytes: usize,
+    ) {
+        self.decoded_images.set_max_bytes(decoded_image_bytes);
+        self.gif_previews
+            .set_byte_limits(gif_compact_bytes, gif_animated_bytes);
+        self.avatar_images.set_max_bytes(avatar_image_bytes);
+    }
+
+    /// Returns the configured byte budget for [`DecodedImageLru`].
+    #[must_use]
+    pub const fn decoded_image_max_bytes(&self) -> usize {
+        self.decoded_images.max_bytes
+    }
+
+    /// Releases unpinned in-memory media caches in response to OS memory pressure.
+    pub fn trim_memory(
+        &mut self,
+        level: MemoryTrimLevel,
+        pinned_image_ids: &HashSet<Uuid>,
+        pinned_avatar_ids: &HashSet<Uuid>,
+    ) {
+        match level {
+            MemoryTrimLevel::Moderate => {
+                self.gif_previews.clear_animated();
+                self.decoded_images.trim_unpinned(pinned_image_ids);
+            }
+            MemoryTrimLevel::Critical => {
+                self.gif_previews.clear();
+                self.decoded_images.trim_unpinned(pinned_image_ids);
+                self.avatar_images.trim_unpinned(pinned_avatar_ids);
+            }
+        }
+        self.bump_revision();
+    }
+
+    /// Inserts a decoded image into the bounded in-memory LRU.
+    /// Returns `false` if the image exceeds the configured byte budget and was not stored.
+    pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        let inserted = self.decoded_images.insert(attachment_id, image);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
     }
 
     /// Looks up a decoded image in the in-memory LRU, updating its recency.
@@ -2064,6 +2408,9 @@ impl AppState {
             avatar_images: self.avatar_images.snapshot_map(),
             avatar_uploading: self.avatar_uploading,
             avatar_error: self.avatar_error.clone(),
+            is_suspended: self.is_suspended,
+            active_audio_output: self.active_audio_output.clone(),
+            media_cache_bytes: self.media_cache_bytes,
         }
     }
 

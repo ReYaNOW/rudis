@@ -214,6 +214,9 @@ fn call_grid_layout_speaking_border_and_volume_popover() {
         width: 8,
         height: 4,
         premul_rgba: Arc::from(vec![128u8; 8 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
 
     let list = render_once(&mut app);
@@ -772,6 +775,9 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![200u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     let list1 = render_once(&mut app);
     let tid1 = app
@@ -801,6 +807,9 @@ fn video_frame_reuses_texture_id_and_degraded_no_camera_states() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![50u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     let list3 = render_once(&mut app);
     assert_eq!(
@@ -1072,6 +1081,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![180u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     app.update_video_frame(UiVideoFrame {
         slot: VideoSlot::Remote(anna_id),
@@ -1079,6 +1091,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![120u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     app.update_video_frame(UiVideoFrame {
         slot: VideoSlot::Remote(ivan_id),
@@ -1086,6 +1101,9 @@ fn video_textures_and_frames_reclaimed_on_call_exit_and_participant_leave() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![90u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
     let _ = render_once(&mut app);
     let tid_oleg = app
@@ -1254,6 +1272,9 @@ fn logout_clears_modals_sensitive_fields_chat_feed_and_frees_textures() {
         width: 4,
         height: 4,
         premul_rgba: Arc::from(vec![200u8; 4 * 4 * 4]),
+        yuv_i420: None,
+        rotation_deg: 0,
+        mirror: false,
     });
 
     // Populate chat feed composer/reply/edit and open Settings modal with guest upgrade credentials.

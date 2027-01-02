@@ -1,0 +1,28 @@
+[package]
+name = "rudis-android"
+version.workspace = true
+edition = "2024"
+description = "Android host core, media engine bridge, storage, and JNI protocol for Rudis"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rudis-core = { path = "../rudis-core" }
+rudis-denoise = { path = "../rudis-denoise" }
+rudis-draw = { path = "../rudis-draw" }
+rudis-gl = { path = "../rudis-gl" }
+rudis-proto = { path = "../rudis-proto" }
+rudis-text = { path = "../rudis-text" }
+rudis-ui = { path = "../rudis-ui" }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+libc = "0.2"

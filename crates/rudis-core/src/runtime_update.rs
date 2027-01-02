@@ -282,10 +282,19 @@ impl CoreWorker {
         };
         self.update.pending_last_update_error = last_err;
 
-        if let Some(stored) = AppState::load_stored_session(self.secret_store.as_ref()) {
+        if let Some(Ok(Some(stored))) = self.startup_stored_session.as_ref() {
+            let server_url = stored.server_url.clone();
             return self
-                .run_stored_session_startup(&stored.server_url, shutdown_rx)
+                .run_stored_session_startup(&server_url, shutdown_rx)
                 .await;
+        }
+        if let Some(Err(crate::traits::SecretStoreError::Corrupted(_))) =
+            self.startup_stored_session.take()
+            && self.state.secret_store_warning.is_none()
+        {
+            self.state.secret_store_warning =
+                Some(crate::store::SECRET_STORE_CORRUPTED_WARNING.to_string());
+            self.commit();
         }
 
         if self.state.restoring_session {

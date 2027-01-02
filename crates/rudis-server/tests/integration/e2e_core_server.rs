@@ -265,7 +265,7 @@ impl ControllableProxy {
 
 struct TestClient {
     runtime: CoreRuntime,
-    snapshots: watch::Receiver<AppStateSnapshot>,
+    snapshots: watch::Receiver<Arc<AppStateSnapshot>>,
     storage: Arc<dyn StateStorage>,
     secrets: Arc<InMemorySecretStore>,
     media: Arc<MockMediaEngine>,
@@ -321,7 +321,7 @@ impl TestClient {
         F: FnMut(&AppStateSnapshot) -> bool,
     {
         {
-            let current = self.snapshots.borrow().clone();
+            let current = (**self.snapshots.borrow()).clone();
             if predicate(&current) {
                 return current;
             }
@@ -331,7 +331,7 @@ impl TestClient {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                let latest = self.snapshots.borrow().clone();
+                let latest = (**self.snapshots.borrow()).clone();
                 panic!(
                     "timed out waiting for {description}; auth={:?} ws={:?} banner={:?} auth_err={:?}",
                     latest.auth_phase, latest.ws_state, latest.status_banner, latest.auth_error
@@ -339,14 +339,14 @@ impl TestClient {
             }
             match tokio::time::timeout(remaining, self.snapshots.changed()).await {
                 Ok(Ok(())) => {
-                    let current = self.snapshots.borrow().clone();
+                    let current = (**self.snapshots.borrow()).clone();
                     if predicate(&current) {
                         return current;
                     }
                 }
                 Ok(Err(_)) => panic!("snapshot channel closed while waiting for {description}"),
                 Err(_) => {
-                    let latest = self.snapshots.borrow().clone();
+                    let latest = (**self.snapshots.borrow()).clone();
                     panic!(
                         "timed out waiting for {description}; auth={:?} ws={:?} banner={:?} auth_err={:?}",
                         latest.auth_phase, latest.ws_state, latest.status_banner, latest.auth_error
@@ -1046,7 +1046,7 @@ async fn e2e_ws_reconnect_sync_and_negative_access(pool: PgPool) {
             s.status_banner.is_some()
                 || s.outbox
                     .iter()
-                    .any(|o| matches!(o.status, rudis_core::OutboxStatus::Failed(_)))
+                    .any(|o| matches!(o.status, rudis_core::OutboxStatus::Failed { .. }))
         })
         .await;
     assert!(
@@ -1766,6 +1766,7 @@ async fn e2e_auto_update_core_to_server(pool: PgPool) {
         current_version: AppVersion::new(0, 1, 0),
         target_platform,
         update_installer: Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+        ..CoreRuntimeConfig::default()
     };
     let mut client = TestClient::spawn_with(Arc::new(InMemoryStorage::new()), config);
 
@@ -1817,4 +1818,139 @@ async fn e2e_auto_update_core_to_server(pool: PgPool) {
 
     let _ = std::fs::remove_dir_all(&releases_dir);
     let _ = std::fs::remove_dir_all(&staging_dir);
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 6: Android background suspend, streaming upload, and fast logout
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn test_android_background_suspend_streaming_and_logout(pool: PgPool) {
+    let server = E2eServer::start(pool).await;
+    let mut cfg = CoreRuntimeConfig::for_android(
+        "android-e2e-pixel".to_owned(),
+        Some(server.base_url.clone()),
+        "Android 15 (API 35)".to_owned(),
+    );
+    cfg.call_fsm = CallFsmConfig::default();
+    cfg.ws_backoff = BackoffPolicy {
+        base_ms: 40,
+        max_ms: 150,
+        jitter_ratio: 0.1,
+    };
+
+    let mut android = TestClient::spawn_with(Arc::new(InMemoryStorage::new()), cfg);
+    android.send(CoreCommand::Register {
+        server_url: server.base_url.clone(),
+        username: "android_e2e".to_owned(),
+        display_name: "Android E2E".to_owned(),
+        password: "AndroidPassword123!".to_owned(),
+        invite_code: Some(server.static_invite.clone()),
+    });
+    android
+        .wait_for("android registered + WS connected", |s| {
+            s.auth_phase == AuthPhase::Authenticated
+                && s.ws_state == WsConnectionState::Connected
+                && !s.is_suspended
+        })
+        .await;
+
+    // Create a group chat so we can stream-upload an attachment into it.
+    android.send(CoreCommand::CreateGroup {
+        title: "Android Stage 3".to_owned(),
+        member_ids: Vec::new(),
+    });
+    let chat_snap = android
+        .wait_for("android group chat created", |s| {
+            s.chats.iter().any(|c| c.title == "Android Stage 3")
+        })
+        .await;
+    let chat_id = chat_snap
+        .chats
+        .iter()
+        .find(|c| c.title == "Android Stage 3")
+        .expect("group chat")
+        .id;
+    android.send(CoreCommand::SelectChat {
+        chat_id: Some(chat_id),
+    });
+
+    // 1. Backgrounding outside a call suspends WS and sets `is_suspended == true`.
+    android.send(CoreCommand::SetAppForeground(false));
+    android
+        .wait_for("android suspended in background", |s| {
+            s.is_suspended && s.ws_state == WsConnectionState::Disconnected
+        })
+        .await;
+
+    // 2. Returning to foreground clears `is_suspended` and reconnects WS cleanly.
+    android.send(CoreCommand::SetAppForeground(true));
+    android
+        .wait_for("android resumed in foreground", |s| {
+            !s.is_suspended && s.ws_state == WsConnectionState::Connected
+        })
+        .await;
+
+    // 3. Streaming attachment upload from disk (`UploadAttachmentFromPath` + `delete_source`).
+    let tmp_path =
+        std::env::temp_dir().join(format!("rudis-android-stream-{}.png", Uuid::new_v4()));
+    let png_bytes = make_minimal_png(32, 24, false, [64, 168, 224, 255]);
+    std::fs::write(&tmp_path, &png_bytes).expect("write temp attachment file");
+
+    android.send(CoreCommand::UploadAttachmentFromPath {
+        chat_id,
+        path: tmp_path.clone(),
+        filename: "android-stream.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        mode: AttachmentUploadMode::Image,
+        delete_source: true,
+    });
+    let upload_snap = android
+        .wait_for("streaming attachment uploaded", |s| {
+            !s.pending_uploads.is_empty()
+        })
+        .await;
+    let attachment = upload_snap.pending_uploads[0].clone();
+    assert_eq!(attachment.mime_type, "image/webp");
+    assert!(
+        !tmp_path.exists(),
+        "delete_source=true should remove staged file after streaming upload"
+    );
+
+    android.send(CoreCommand::SendMessage {
+        chat_id,
+        body: "streamed from android".to_owned(),
+        reply_to_id: None,
+        attachment_ids: vec![attachment.id],
+    });
+    android
+        .wait_for("streamed attachment message echoed", |s| {
+            s.messages
+                .iter()
+                .any(|m| m.attachments.iter().any(|a| a.id == attachment.id))
+        })
+        .await;
+
+    // 4. Fast logout clears auth state and stored session secret promptly.
+    let logout_started = tokio::time::Instant::now();
+    android.send(CoreCommand::Logout);
+    android
+        .wait_for("android fast logout", |s| {
+            s.auth_phase == AuthPhase::LoggedOut && s.me.is_none()
+        })
+        .await;
+    assert!(
+        logout_started.elapsed() < Duration::from_secs(3),
+        "fast logout exceeded 3s budget: {:?}",
+        logout_started.elapsed()
+    );
+    assert!(
+        android
+            .secrets
+            .load_secret(SESSION_SECRET_KEY)
+            .expect("read android secret")
+            .is_none(),
+        "session secret must be cleared on logout"
+    );
 }
