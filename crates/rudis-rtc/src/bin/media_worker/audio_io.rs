@@ -736,12 +736,14 @@ fn process_and_publish_capture_frame(
             let _ = loop_state.noise_suppressor.prepare();
         }
     }
+    let effective_apm_ns = vp.effective_apm_noise_suppression();
 
     // Fast-path B: mic_muted or PTT released after PTT_HOLD_MS (150 ms) -> keep WebRTC APM
-    // (AEC + HPF with effective_apm_ns = false) so echo canceller stays converged, skip FE,
-    // reset denoiser & VoiceGate, and emit LocalMicLevel { level: 0.0 } once.
+    // (AEC + HPF + current `effective_apm_ns`) so echo canceller stays converged without
+    // recreating APM on mute/unmute or PTT, skip FE, reset denoiser & VoiceGate, and emit
+    // LocalMicLevel { level: 0.0 } once.
     if mic_muted || ptt_inactive_after_hold {
-        run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, false);
+        run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
         loop_state.noise_suppressor.reset_for_muted();
         if let Ok(mut vg) = audio_state.voice_gate.lock() {
             vg.reset();
@@ -765,7 +767,6 @@ fn process_and_publish_capture_frame(
     }
 
     // 1-3) WebRTC APM (AEC + HPF + effective APM NS).
-    let effective_apm_ns = vp.effective_apm_noise_suppression();
     run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
 
     // 4) Built-in FastEnhancer-M post-processing with post-APM deep-silence bypass (< -60 dBFS)
@@ -2735,5 +2736,116 @@ mod tests {
             transmitted,
             "speech above -42 dBFS must open VAD and transmit audio"
         );
+    }
+
+    #[test]
+    fn desktop_mic_muted_and_ptt_preserve_apm_ns_in_webrtc_clean_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        // `ai_noise_suppression = false` -> `NoiseSuppressionMode::WebRtcClean`,
+        // where `vp.effective_apm_noise_suppression() == true`.
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            false,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "WebRtcClean must start with effective_apm_ns = true"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.25,
+            &mut frame,
+        );
+        process_and_publish_capture_frame(
+            &mut frame,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(loop_state.last_effective_apm_ns);
+        assert!(audio_state.apm_applied_ns());
+
+        // Mute mic: Fast-path B must keep `effective_apm_ns == true` so WebRTC APM is not
+        // recreated (preserving AEC state) on mute/unmute.
+        audio_state.set_mic_muted(true);
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "mic_muted in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        // Released PTT after hold must likewise preserve `effective_apm_ns == true`.
+        audio_state.set_mic_muted(false);
+        {
+            let mut vg = audio_state.voice_gate.lock().unwrap();
+            vg.set_mode(VoiceMode::PushToTalk { active: false });
+            vg.reset();
+        }
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "released PTT in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
     }
 }

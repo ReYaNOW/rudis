@@ -645,6 +645,27 @@ impl FeEngineSlot {
         }
     }
 
+    /// Non-blocking reset of streaming state and adapter buffers if `session_id` currently owns
+    /// the engine. Returns `false` if the slot lock is contended (`WouldBlock`), allowing real-time
+    /// audio threads to retry on a subsequent muted frame without blocking.
+    pub fn try_reset_for_session(&self, session_id: u64) -> bool {
+        #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+        {
+            let mut inner = match self.inner.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => return false,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            };
+            inner.reset_if_session(session_id);
+            true
+        }
+        #[cfg(not(all(feature = "fast-enhancer", has_fast_enhancer)))]
+        {
+            let _ = session_id;
+            true
+        }
+    }
+
     /// Releases native FastEnhancer-M buffers via `fe_free()` if the slot is not currently held
     /// by an active audio callback. Safe to call repeatedly; subsequent processing lazily
     /// re-initializes via `fe_init()`.
@@ -817,12 +838,13 @@ impl VoiceNoiseSuppressor {
         FE_SLOT.reset_for_session(self.session_id);
     }
 
-    /// Idempotent mute/PTT-inactive reset: clears silence-bypass state and resets `FE_SLOT`
-    /// once per active->muted transition without re-locking `FE_SLOT` on subsequent muted frames.
+    /// Idempotent, strictly non-blocking mute/PTT-inactive reset: clears silence-bypass state
+    /// and attempts to reset `FE_SLOT` via `try_lock()` once per active->muted transition.
+    /// If `FE_SLOT` is currently contended, leaves `muted_reset_done = false` so the reset
+    /// completes on a subsequent muted frame without blocking real-time audio threads.
     pub fn reset_for_muted(&mut self) {
         self.silence_bypass.reset();
-        if !self.muted_reset_done {
-            FE_SLOT.reset_for_session(self.session_id);
+        if !self.muted_reset_done && FE_SLOT.try_reset_for_session(self.session_id) {
             self.muted_reset_done = true;
         }
     }
@@ -1625,6 +1647,98 @@ mod tests {
         assert_eq!(
             suppressor.process_10ms_with_silence_bypass(&mut after_mute),
             DenoiseFrameOutcome::Processed
+        );
+    }
+
+    #[cfg(all(feature = "fast-enhancer", has_fast_enhancer))]
+    #[test]
+    fn reset_for_muted_is_non_blocking_when_fe_slot_busy_and_retries_after_unlock() {
+        let _test_guard = FE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+        let supported = suppressor.prepare();
+
+        // Process an active frame so this suppressor owns `FE_SLOT` and `muted_reset_done` is false.
+        let mut active = [4000_i16; FRAME_SAMPLES_10MS];
+        let _ = suppressor.process_10ms_with_silence_bypass(&mut active);
+        assert!(
+            !suppressor.muted_reset_done,
+            "active processing must clear muted_reset_done"
+        );
+
+        let reset_before = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+
+        // Hold `FE_SLOT.inner` and invoke `reset_for_muted()` from another thread with a timeout
+        // so a blocking `Mutex::lock()` fails cleanly instead of hanging the test runner.
+        let guard = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !FE_SLOT.try_reset_for_session(suppressor.session_id()),
+            "try_reset_for_session must return false while FE_SLOT is contended"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            suppressor.reset_for_muted();
+            let _ = done_tx.send(suppressor);
+        });
+
+        let recv = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let non_blocking = recv.is_ok();
+        drop(guard);
+
+        let mut suppressor = match recv {
+            Ok(s) => s,
+            Err(_) => done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker thread should unblock after FE_SLOT release"),
+        };
+        worker.join().expect("worker thread should join");
+
+        assert!(
+            non_blocking,
+            "reset_for_muted must not block while FE_SLOT is held"
+        );
+        assert!(
+            !suppressor.muted_reset_done,
+            "muted_reset_done must remain false when FE_SLOT is busy so reset retries on next muted frame"
+        );
+        {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                inner.reset_count, reset_before,
+                "FE_SLOT must not be reset while contended"
+            );
+        }
+
+        // Now that FE_SLOT is free, reset_for_muted must complete the reset and become idempotent.
+        suppressor.reset_for_muted();
+        assert!(
+            suppressor.muted_reset_done,
+            "muted_reset_done must become true once FE_SLOT reset succeeds"
+        );
+        let reset_after_first = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+        if supported {
+            assert_eq!(
+                reset_after_first,
+                reset_before + 1,
+                "FE_SLOT must reset once on first uncontended muted frame"
+            );
+        }
+
+        // Subsequent muted frame must be a no-op (idempotent).
+        suppressor.reset_for_muted();
+        let reset_after_second = {
+            let inner = FE_SLOT.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reset_count
+        };
+        assert_eq!(
+            reset_after_second, reset_after_first,
+            "subsequent reset_for_muted must not re-reset FE_SLOT"
         );
     }
 
